@@ -184,6 +184,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Play button on a search result now responds to accessibility actions directly, without needing a mouse hover first.
 - Song favorite buttons can be toggled with accessibility controls without hovering over the row first.
 - The heart on an album no longer shows its old tooltip after you favorite or un-favorite the album.
+- Local releases sort by their full tagged date, not only the year.
 
 ## [0.52.0] - 2026-12-05
 
