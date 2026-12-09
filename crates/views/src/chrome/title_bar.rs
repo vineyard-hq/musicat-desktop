@@ -492,15 +492,7 @@ impl Render for TitleBar {
                     .when(navigation, |this| this.child(start))
                     .when(account_left, |this| this.child(self.account(cx)))
                     .when(!expanded && dev_badge_shown(), |this| {
-                        let shift = panels::carry(Slot::TitleStart, cx);
-                        this.child(
-                            div()
-                                .min_w_0()
-                                .when(shift != Pixels::ZERO, |badge| {
-                                    badge.layer_translate(gpui::point(shift, Pixels::ZERO))
-                                })
-                                .child(dev_badge()),
-                        )
+                        this.child(div().min_w_0().child(dev_badge()))
                     }),
             )
             .when(navigation || editing, |this| {
