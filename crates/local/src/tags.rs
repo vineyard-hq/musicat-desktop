@@ -411,10 +411,20 @@ impl Draft {
         // On Unix only the owner may read the copy until it takes the file's own mode, so no one
         // the file keeps out can open it while the audio is copied in. On Linux it also takes the
         // file's own access ACL, or none, before that mode, so an entry the folder's default ACL
-        // handed it never gains the read the mode's group bits would give it. Elsewhere the copy
-        // takes whatever access its folder hands new files, as Windows does with the folder's ACL.
+        // handed it never gains the read the mode's group bits would give it. On Windows no one
+        // else may open the copy while this handle holds it, and it takes the file's own DACL
+        // before any audio reaches it, so the folder's inherited entries never widen who reads
+        // it. On macOS and the BSDs an ACL entry the folder hands new files still reaches it.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
+            options
+                .access_mode(FILE_GENERIC_WRITE.0 | WRITE_DAC.0)
+                .share_mode(0);
+        }
         for _ in 0..DRAFT_TRIES {
             let serial = DRAFTS.fetch_add(1, Ordering::Relaxed);
             let draft = target.with_file_name(format!(
@@ -435,6 +445,8 @@ impl Draft {
             };
             File::open(&draft.target)
                 .and_then(|mut original| {
+                    #[cfg(windows)]
+                    carry_dacl(&original, &copy)?;
                     std::io::copy(&mut original, &mut copy)?;
                     #[cfg(target_os = "linux")]
                     mirror_acl(&original, &copy)?;
@@ -514,6 +526,70 @@ fn mirror_acl(original: &File, copy: &File) -> std::io::Result<()> {
             0 => Ok(()),
             _ => Err(std::io::Error::last_os_error()),
         }
+    }
+}
+
+/// Gives `copy` the DACL of `original`, kept apart from the folder's inherited entries when the
+/// file's own is. A volume that keeps no ACLs, such as FAT, has none to carry; any other failure
+/// refuses the copy rather than leave it with the folder's access.
+#[cfg(windows)]
+fn carry_dacl(original: &File, copy: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    const FILE_PERSISTENT_ACLS: u32 = 0x8;
+
+    let source = HANDLE(original.as_raw_handle());
+    let mut flags = 0;
+    // SAFETY: both handles are open for the duration of the calls, every out pointer is valid,
+    // and the descriptor GetSecurityInfo allocates, which `dacl` points into, is freed once.
+    unsafe {
+        GetVolumeInformationByHandleW(source, None, None, None, Some(&mut flags), None)?;
+        if flags & FILE_PERSISTENT_ACLS == 0 {
+            return Ok(());
+        }
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        GetSecurityInfo(
+            source,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut descriptor),
+        )
+        .ok()?;
+        let mut control = 0;
+        let mut revision = 0;
+        let carried = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)
+            .and_then(|()| {
+                let inheritance = match control & SE_DACL_PROTECTED.0 != 0 {
+                    true => PROTECTED_DACL_SECURITY_INFORMATION,
+                    false => UNPROTECTED_DACL_SECURITY_INFORMATION,
+                };
+                SetSecurityInfo(
+                    HANDLE(copy.as_raw_handle()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | inheritance,
+                    None,
+                    None,
+                    Some(dacl),
+                    None,
+                )
+                .ok()
+            });
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        Ok(carried?)
     }
 }
 
