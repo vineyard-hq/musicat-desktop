@@ -23,6 +23,11 @@ use super::wire;
 const BREAKS: [char; 2] = ['\n', '\r'];
 /// How many names a copy tries before giving up, should files already take them.
 const DRAFT_TRIES: usize = 8;
+/// What every copy's name starts with, so the scan can tell one left by a crash from music.
+const DRAFT_PREFIX: &str = ".sonora-draft-";
+/// The longest extension a copy keeps. Lofty tells the format by it, and a longer one is no
+/// format it knows, so the name stays short whatever the file is called.
+const DRAFT_EXTENSION: usize = 8;
 
 /// Numbers the copies this process makes, so two never share a name.
 static DRAFTS: AtomicU64 = AtomicU64::new(0);
@@ -372,8 +377,10 @@ fn edit_in_place(path: &Path, change: impl Fn(&mut Tag)) -> Result<()> {
 }
 
 /// A copy of a file in its own folder, which takes the edit and then replaces the file. The copy
-/// keeps the file's name after a hidden prefix of its own, since lofty tells the format by the
-/// extension, and a copy that never replaced the file is removed when dropped.
+/// has a short hidden name of its own that keeps only the file's extension, since lofty tells the
+/// format by it, so a file whose name fills the folder's limit can still be copied. A copy that
+/// never replaced the file is removed when dropped, and one a crash left behind is skipped by the
+/// scan.
 struct Draft {
     path: PathBuf,
     target: PathBuf,
@@ -386,16 +393,24 @@ impl Draft {
     fn beside(path: &Path) -> Result<Self> {
         let target = std::fs::canonicalize(path)
             .with_context(|| format!("cannot find {}", path.display()))?;
-        let name = target
-            .file_name()
-            .with_context(|| format!("{} names no file", path.display()))?
-            .to_string_lossy()
-            .into_owned();
+        let extension = target
+            .extension()
+            .map(|extension| extension.to_string_lossy())
+            .filter(|extension| extension.len() <= DRAFT_EXTENSION)
+            .map_or_else(String::new, |extension| format!(".{extension}"));
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        // Only the owner may read the copy until it takes the file's own permissions, so no one
+        // the file keeps out can open it while the audio is copied in.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         for _ in 0..DRAFT_TRIES {
             let serial = DRAFTS.fetch_add(1, Ordering::Relaxed);
-            let draft =
-                target.with_file_name(format!(".sonora-{}-{serial}-{name}", std::process::id()));
-            let mut copy = match File::options().write(true).create_new(true).open(&draft) {
+            let draft = target.with_file_name(format!(
+                "{DRAFT_PREFIX}{}-{serial}{extension}",
+                std::process::id()
+            ));
+            let mut copy = match options.open(&draft) {
                 Ok(copy) => copy,
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                 Err(error) => {
@@ -423,6 +438,12 @@ impl Draft {
     fn replace(self) -> std::io::Result<()> {
         std::fs::rename(&self.path, &self.target)
     }
+}
+
+/// Whether `path` names a copy a tag edit made, which a crash may have left beside the file.
+pub(super) fn is_draft(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(DRAFT_PREFIX.as_bytes()))
 }
 
 impl Drop for Draft {
@@ -780,6 +801,20 @@ pub(super) mod tests {
         write(&path, &tags, false).unwrap();
 
         assert_eq!(std::fs::read(&other).unwrap(), b"not ours");
+        assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
+    }
+
+    /// A copy named after the file overran the folder's name limit for a long file name.
+    #[test]
+    fn saving_a_file_whose_name_fills_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(format!("{}.flac", "a".repeat(245)));
+        flac(&path, &["TITLE=Song"]);
+
+        let mut tags = read(&path).unwrap();
+        tags.title = "Renamed".to_owned();
+        write(&path, &tags, false).unwrap();
+
         assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
     }
 

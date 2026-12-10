@@ -996,11 +996,13 @@ fn folder_name(dir: &Path) -> String {
 }
 
 /// Whether the walk takes this file as music. A macOS resource fork beside a real file carries
-/// the same extension and none of its audio, so it never counts.
+/// the same extension and none of its audio, and a copy a tag edit left behind is no song of its
+/// own, so neither counts.
 pub(super) fn is_audio_file(path: &Path) -> bool {
     if path
         .file_name()
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+        || super::tags::is_draft(path)
     {
         return false;
     }
@@ -1181,6 +1183,7 @@ mod tests {
             ("._track.mp3", false),
             ("._track.flac", false),
             (".hidden.mp3", true),
+            (".sonora-draft-12-3.flac", false),
             ("track._demo.mp3", true),
             ("notes.txt", false),
             ("track.FLAC", true),
