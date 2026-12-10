@@ -794,7 +794,7 @@ pub(super) mod tests {
 
         let mut tags = read(&link).unwrap();
         tags.title = "Renamed".to_owned();
-        write(&link, &tags).unwrap();
+        write(&link, &tags, false).unwrap();
 
         assert!(link.symlink_metadata().unwrap().is_symlink());
         assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
