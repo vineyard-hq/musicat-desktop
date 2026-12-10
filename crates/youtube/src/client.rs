@@ -37,6 +37,9 @@ const EPISODES: &str = "SE";
 /// with an earlier edit, and how long it waits between reads.
 const LISTING_READS: usize = 6;
 const LISTING_RETRY: Duration = Duration::from_secs(1);
+/// How YouTube Music begins the browse id of an artist or album the listener uploaded, a page
+/// only they can open.
+const UPLOADED: &str = "FEmusic_library_privately_owned";
 
 pub struct YouTubeClient {
     api: Arc<YtMusic>,
@@ -154,7 +157,11 @@ impl MusicApi for YouTubeClient {
         self.remote.clone()
     }
 
+    /// A page of the listener's own uploads gets no link, since nobody else can open it.
     fn share_url(&self, kind: MediaKind, id: &str) -> Option<String> {
+        if id.starts_with(UPLOADED) {
+            return None;
+        }
         let id = escape::component(id);
         let url = match kind {
             MediaKind::Track => format!("https://music.youtube.com/watch?v={id}"),
