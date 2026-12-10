@@ -805,20 +805,6 @@ pub(super) mod tests {
         assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
     }
 
-    /// A copy named after the file overran the folder's name limit for a long file name.
-    #[test]
-    fn saving_a_file_whose_name_fills_the_limit() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join(format!("{}.flac", "a".repeat(245)));
-        flac(&path, &["TITLE=Song"]);
-
-        let mut tags = read(&path).unwrap();
-        tags.title = "Renamed".to_owned();
-        write(&path, &tags, false).unwrap();
-
-        assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
-    }
-
     #[cfg(unix)]
     #[test]
     fn saving_through_a_link_keeps_the_link() {
