@@ -105,6 +105,10 @@ const TEXT_SHADOW: [f32; 2] = [2., 8.];
 /// How much of the page colour the title and artist shadows carry. The text reads on the field
 /// without them, so they only hold it where something bright passes behind.
 const TEXT_SHADOW_STRENGTH: f32 = 0.45;
+/// How far the widest text shadow spreads past its glyphs: three of its deviations, as far as the
+/// renderer carries a blur. The flying metadata layer keeps this much room so it never cuts a
+/// shadow off.
+const SHADOW_BLEED: f32 = TEXT_SHADOW[1] * 3.;
 /// How hard the docked controls blur once they are all but hidden. The dock shrinks over them as
 /// they leave, so without it the last frames show the tops of the seek row cut off by its edge.
 const DOCK_BLUR: Pixels = px(8.);
@@ -1966,6 +1970,7 @@ impl Render for FullscreenView {
                             false => this.child(lifted(
                                 Flight::new("fullscreen-meta", self.meta(hide, lift, cx))
                                     .unscaled()
+                                    .reach(px(SHADOW_BLEED))
                                     .follows(self.switch.is_some()),
                                 // The column's own layer would clip the line while it
                                 // is still outside the column's new bounds.
