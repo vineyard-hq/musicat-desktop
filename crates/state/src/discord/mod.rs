@@ -471,7 +471,7 @@ impl Discord {
                 .filter(|_| duration > 0)
                 .map(|started_at| started_at.saturating_add(duration)),
             buttons: buttons(settings, session, provider.zip(track.provider_id())),
-            links: links(session, track),
+            links: links(settings, session, track),
         }))
     }
 
@@ -864,11 +864,16 @@ fn buttons(
     (!buttons.is_empty()).then_some(buttons)
 }
 
-/// The pages behind the status lines, for a song of a public streaming service. A song of the
-/// listener's own server or a file gets none, since its page means nothing to anyone else, and a
-/// link Discord would refuse is left out rather than losing the whole status.
-fn links(session: &Session, track: &Track) -> Links {
-    let Some(id) = track.provider_id() else {
+/// The pages behind the status lines, for a song of a public streaming service. A page names
+/// the service, so the lines link only while the listener keeps the button that opens the song
+/// there. A song of the listener's own server or a file gets none, since its page means nothing
+/// to anyone else, and a link Discord would refuse is left out rather than losing the whole
+/// status.
+fn links(settings: &AppSettings, session: &Session, track: &Track) -> Links {
+    let Some(id) = track
+        .provider_id()
+        .filter(|_| settings.discord_provider_button())
+    else {
         return Links::default();
     };
     let Some(client) = session
