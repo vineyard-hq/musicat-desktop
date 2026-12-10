@@ -95,7 +95,7 @@ impl ReleaseDate {
     }
 
     /// Checks whether a more precise date agrees with all the known components.
-    pub(crate) fn is_prefix_of(self, other: Self) -> bool {
+    pub fn is_prefix_of(self, other: Self) -> bool {
         let (year, month, day) = self.parts();
         let (other_year, other_month, other_day) = other.parts();
         year == other_year

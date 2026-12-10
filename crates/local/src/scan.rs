@@ -645,13 +645,20 @@ fn group_albums(parsed: &[Tagged], looks: &[Look]) -> Vec<Album> {
         .collect()
 }
 
-/// The date an album is released on: the first date any of its tracks carries, to the day when
-/// the tags give one, and the year in its folder's name when none of them does. The dates come
+/// The date an album is released on: the first date any of its tracks carries, made as precise
+/// as a later track's date that agrees with it, and the year in its folder's name when none of
+/// them carries one. A later date that disagrees is left out rather than mixed in. The dates come
 /// from the scan's own reads, so dating an album of a hundred tracks costs nothing on top.
 fn album_date(indices: &[usize], parsed: &[Tagged]) -> Option<ReleaseDate> {
-    indices
-        .iter()
-        .find_map(|&i| parsed[i].track.release_date)
+    let mut dates = indices.iter().filter_map(|&i| parsed[i].track.release_date);
+    dates
+        .next()
+        .map(|first| {
+            dates.fold(first, |date, other| match date.is_prefix_of(other) {
+                true => other,
+                false => date,
+            })
+        })
         .or_else(|| {
             parsed[indices[0]]
                 .track
@@ -1391,6 +1398,16 @@ mod tests {
             ReleaseDate::parse("2020-05-01")
         );
         assert_eq!(album_date(&[0], &parsed), ReleaseDate::parse("2019"));
+
+        let parsed = [
+            tagged("/music/Album/1.mp3", ReleaseDate::parse("2017")),
+            tagged("/music/Album/2.mp3", ReleaseDate::parse("2018-03-01")),
+            tagged("/music/Album/3.mp3", ReleaseDate::parse("2017-12-01")),
+        ];
+        assert_eq!(
+            album_date(&[0, 1, 2], &parsed),
+            ReleaseDate::parse("2017-12-01")
+        );
     }
 
     #[test]
