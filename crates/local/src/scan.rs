@@ -1257,10 +1257,7 @@ mod tests {
 
         let mut edited = super::super::tags::read(&track).unwrap();
         edited.title = "New".to_owned();
-        super::super::tags::rewrite(&track, true, |path| {
-            super::super::tags::write(path, &edited)
-        })
-        .unwrap();
+        super::super::tags::write(&track, &edited, true).unwrap();
         index.forget(std::slice::from_ref(&track));
 
         assert_eq!(fs::metadata(&track).unwrap().modified().unwrap(), long_ago);

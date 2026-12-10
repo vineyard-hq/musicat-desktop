@@ -1466,21 +1466,23 @@ impl TagEditing for LocalClient {
         let date_changed = tags::read(path)?.date != updated.date;
         let album_tracks = date_changed.then(|| self.album_track_paths(&track_id));
 
-        tags::rewrite(path, keep_dates, |path| tags::write(path, &updated))?;
+        tags::write(path, &updated, keep_dates)?;
         let mut written = vec![path.to_path_buf()];
+        let mut failed = None;
         if let Some(album_tracks) = album_tracks {
             for sibling in album_tracks.into_iter().filter(|sibling| sibling != path) {
-                tags::rewrite(&sibling, keep_dates, |sibling| {
-                    tags::write_date(sibling, &updated.date)
-                })?;
+                if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
+                    failed = Some(error);
+                    break;
+                }
                 written.push(sibling);
             }
         }
-        // A file written in place leaves its folder's time alone, and with `keep_dates` its own
-        // time too, so the next scan would trust the old tags. Dropping the rows here is what
-        // makes it read them again.
+        // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
+        // would trust the old tags. Dropping the rows of every file written, even when a later
+        // one failed, is what makes it read them again.
         self.index.forget(&written);
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 

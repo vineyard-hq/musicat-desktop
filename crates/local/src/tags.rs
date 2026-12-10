@@ -1,7 +1,8 @@
 use std::fs::{File, FileTimes};
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -20,6 +21,11 @@ use music::{Encoding, Lyrics, LyricsLine, LyricsWord, TrackTags, Voice};
 use super::wire;
 
 const BREAKS: [char; 2] = ['\n', '\r'];
+/// How many names a copy tries before giving up, should files already take them.
+const DRAFT_TRIES: usize = 8;
+
+/// Numbers the copies this process makes, so two never share a name.
+static DRAFTS: AtomicU64 = AtomicU64::new(0);
 
 /// The tags the editor and the lyrics read. Pictures are left in the file, since a cover of
 /// several megabytes is none of theirs.
@@ -261,9 +267,10 @@ fn millis(value: u32) -> Duration {
 
 /// Writes the editor's tags. The date is written only when it differs from the one the editor was
 /// shown, so a more precise date in a secondary tag survives an edit of another field.
-pub fn write(path: &Path, tags: &TrackTags) -> Result<()> {
+/// With `keep_dates` the file keeps its access and modification times.
+pub fn write(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<()> {
     let date_changed = read(path)?.date != tags.date;
-    update(path, |tag| {
+    update(path, keep_dates, |tag| {
         set(tag, ItemKey::TrackTitle, &tags.title);
         set_artists(tag, &tags.artists);
         set(tag, ItemKey::AlbumTitle, &tags.album);
@@ -285,23 +292,42 @@ pub fn write(path: &Path, tags: &TrackTags) -> Result<()> {
     })
 }
 
-pub fn write_date(path: &Path, value: &str) -> Result<()> {
-    update(path, |tag| set_date(tag, value))
+/// Writes `value` as the release date, keeping the file's times with `keep_dates`.
+pub fn write_date(path: &Path, value: &str, keep_dates: bool) -> Result<()> {
+    update(path, keep_dates, |tag| set_date(tag, value))
 }
 
-/// Runs `write` on the file at `path`. With `keep_dates` the file gets back the access and
-/// modification times it had before, so its date added in the library stays where it was.
-pub fn rewrite(
-    path: &Path,
-    keep_dates: bool,
-    write: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
-    if !keep_dates {
-        return write(path);
+/// Edits the tags of the file at `path` on a copy beside it and moves the copy over the file, so a
+/// decoder playing the file keeps reading the audio it opened rather than bytes the new tag has
+/// shifted. With `keep_dates` the copy takes the file's access and modification times before it
+/// replaces it, so its date added in the library stays where it was. A file that cannot be edited
+/// this way is left as it was and the error says why, rather than rewritten under a decoder.
+fn update(path: &Path, keep_dates: bool, change: impl Fn(&mut Tag)) -> Result<()> {
+    let times = match keep_dates {
+        true => Some(times_of(path)?),
+        false => None,
+    };
+    let draft = Draft::beside(path)?;
+    edit_in_place(&draft.path, &change)?;
+    if let Some(times) = times {
+        File::options()
+            .write(true)
+            .open(&draft.path)
+            .and_then(|file| file.set_times(times))
+            .with_context(|| format!("cannot keep the dates of {}", path.display()))?;
     }
+    draft.replace().with_context(|| {
+        format!(
+            "cannot save the tags of {}: the edited copy could not take its place, so it is unchanged",
+            path.display()
+        )
+    })
+}
+
+/// The access and modification times the file at `path` has now.
+fn times_of(path: &Path) -> Result<FileTimes> {
     let before = std::fs::metadata(path)
         .with_context(|| format!("cannot read the dates of {}", path.display()))?;
-    write(path)?;
     let mut times = FileTimes::new();
     if let Ok(modified) = before.modified() {
         times = times.set_modified(modified);
@@ -309,31 +335,7 @@ pub fn rewrite(
     if let Ok(accessed) = before.accessed() {
         times = times.set_accessed(accessed);
     }
-    File::options()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.set_times(times))
-        .with_context(|| format!("cannot restore the dates of {}", path.display()))
-}
-
-/// Applies `change` to a copy of the file and moves the copy over it, so a decoder playing the file
-/// keeps reading the audio it opened rather than bytes the new tag has shifted. A file whose folder
-/// takes no copy, or whose copy cannot replace it, is rewritten in place.
-fn update(path: &Path, change: impl Fn(&mut Tag)) -> Result<()> {
-    let Some(draft) = Draft::beside(path) else {
-        return edit_in_place(path, change);
-    };
-    edit_in_place(&draft.path, &change)?;
-    match draft.replace() {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            log::debug!(
-                "tags: cannot replace {}, rewriting it in place: {error}",
-                path.display()
-            );
-            edit_in_place(path, change)
-        }
-    }
+    Ok(times)
 }
 
 /// Applies `change` to every tag the file holds, adding its primary tag when it has none, so a
@@ -370,8 +372,8 @@ fn edit_in_place(path: &Path, change: impl Fn(&mut Tag)) -> Result<()> {
 }
 
 /// A copy of a file in its own folder, which takes the edit and then replaces the file. The copy
-/// keeps the file's name after a hidden prefix, since lofty tells the format by the extension, and
-/// a copy that never replaced the file is removed when dropped.
+/// keeps the file's name after a hidden prefix of its own, since lofty tells the format by the
+/// extension, and a copy that never replaced the file is removed when dropped.
 struct Draft {
     path: PathBuf,
     target: PathBuf,
@@ -379,31 +381,41 @@ struct Draft {
 
 impl Draft {
     /// Copies `path` beside the file it names, following a symbolic link so the link survives the
-    /// move. `None` when the copy cannot be made, or when a file of the copy's name is already
-    /// there, which is left alone.
-    fn beside(path: &Path) -> Option<Self> {
-        let target = std::fs::canonicalize(path).ok()?;
-        let name = target.file_name()?.to_string_lossy();
-        let draft = target.with_file_name(format!(".sonora-{name}"));
-        let mut copy = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&draft)
-            .inspect_err(|error| log::debug!("tags: cannot copy {}: {error}", path.display()))
-            .ok()?;
-        let draft = Self {
-            path: draft,
-            target,
-        };
-        let copied = File::open(&draft.target).and_then(|mut original| {
-            std::io::copy(&mut original, &mut copy)?;
-            copy.set_permissions(original.metadata()?.permissions())
-        });
-        if let Err(error) = copied {
-            log::debug!("tags: cannot copy {}: {error}", path.display());
-            return None;
+    /// move. The copy takes a name no file there has yet, so a file left by another program or an
+    /// earlier crash is never touched.
+    fn beside(path: &Path) -> Result<Self> {
+        let target = std::fs::canonicalize(path)
+            .with_context(|| format!("cannot find {}", path.display()))?;
+        let name = target
+            .file_name()
+            .with_context(|| format!("{} names no file", path.display()))?
+            .to_string_lossy()
+            .into_owned();
+        for _ in 0..DRAFT_TRIES {
+            let serial = DRAFTS.fetch_add(1, Ordering::Relaxed);
+            let draft =
+                target.with_file_name(format!(".sonora-{}-{serial}-{name}", std::process::id()));
+            let mut copy = match File::options().write(true).create_new(true).open(&draft) {
+                Ok(copy) => copy,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("cannot make a copy of {}", path.display()));
+                }
+            };
+            let draft = Self {
+                path: draft,
+                target,
+            };
+            File::open(&draft.target)
+                .and_then(|mut original| {
+                    std::io::copy(&mut original, &mut copy)?;
+                    copy.set_permissions(original.metadata()?.permissions())
+                })
+                .with_context(|| format!("cannot make a copy of {}", path.display()))?;
+            return Ok(draft);
         }
-        Some(draft)
+        anyhow::bail!("cannot find a free name for a copy of {}", path.display())
     }
 
     /// Moves the edited copy over the file. A decoder holding the file open goes on reading the
@@ -686,7 +698,7 @@ pub(super) mod tests {
 
         let mut tags = read(&path).unwrap();
         tags.title = "Renamed".to_owned();
-        write(&path, &tags).unwrap();
+        write(&path, &tags, false).unwrap();
 
         let tag = stored(&path);
         assert_eq!(tag.title().as_deref(), Some("Renamed"));
@@ -705,7 +717,7 @@ pub(super) mod tests {
 
         let mut tags = read(&path).unwrap();
         tags.title = "Renamed".to_owned();
-        write(&path, &tags).unwrap();
+        write(&path, &tags, false).unwrap();
 
         assert_eq!(
             stored(&path).get_string(ItemKey::RecordingDate),
@@ -722,7 +734,7 @@ pub(super) mod tests {
 
         let mut tags = read(&path).unwrap();
         tags.date = "2010".to_owned();
-        write(&path, &tags).unwrap();
+        write(&path, &tags, false).unwrap();
 
         assert_eq!(
             stored(&path).get_string(ItemKey::RecordingDate),
@@ -742,7 +754,7 @@ pub(super) mod tests {
 
         let mut tags = read(&path).unwrap();
         tags.title = "A much longer title than the one the file had".to_owned();
-        write(&path, &tags).unwrap();
+        write(&path, &tags, false).unwrap();
 
         let mut seen = Vec::new();
         playing.read_to_end(&mut seen).unwrap();
@@ -765,7 +777,7 @@ pub(super) mod tests {
 
         let mut tags = read(&path).unwrap();
         tags.title = "Renamed".to_owned();
-        write(&path, &tags).unwrap();
+        write(&path, &tags, false).unwrap();
 
         assert_eq!(std::fs::read(&other).unwrap(), b"not ours");
         assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
