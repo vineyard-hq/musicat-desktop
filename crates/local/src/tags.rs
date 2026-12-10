@@ -270,14 +270,42 @@ fn millis(value: u32) -> Duration {
     Duration::from_millis(u64::from(value))
 }
 
+/// A save of the editor's tags, planned against the file as it was before anything here read it.
+pub struct Plan {
+    /// The access and modification times the file keeps, with `keep_dates`.
+    times: Option<FileTimes>,
+    /// Whether the editor's date differs from the file's, which is when the date is written.
+    pub date_changed: bool,
+}
+
+impl Plan {
+    /// Plans a save of `tags` to the file at `path`, taking its times before reading its date.
+    pub fn of(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<Self> {
+        let times = kept_times(path, keep_dates)?;
+        let date_changed = read(path)?.date != tags.date;
+        Ok(Self {
+            times,
+            date_changed,
+        })
+    }
+}
+
 /// Writes the editor's tags. The date is written only when it differs from the one the editor was
 /// shown, so a more precise date in a secondary tag survives an edit of another field.
 /// With `keep_dates` the file keeps the access and modification times it had before anything here
 /// read it. Answers whether the date changed.
+#[cfg(test)]
 pub fn write(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<bool> {
-    let times = kept_times(path, keep_dates)?;
-    let date_changed = read(path)?.date != tags.date;
-    update(path, times, |tag| {
+    let plan = Plan::of(path, tags, keep_dates)?;
+    let date_changed = plan.date_changed;
+    write_planned(path, tags, plan)?;
+    Ok(date_changed)
+}
+
+/// Writes the editor's tags as `plan` says.
+pub fn write_planned(path: &Path, tags: &TrackTags, plan: Plan) -> Result<()> {
+    let date_changed = plan.date_changed;
+    update(path, plan.times, |tag| {
         set(tag, ItemKey::TrackTitle, &tags.title);
         set_artists(tag, &tags.artists);
         set(tag, ItemKey::AlbumTitle, &tags.album);
@@ -296,8 +324,7 @@ pub fn write(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<bool> {
         if date_changed {
             set_date(tag, &tags.date);
         }
-    })?;
-    Ok(date_changed)
+    })
 }
 
 /// Writes `value` as the release date, keeping the file's times with `keep_dates`.

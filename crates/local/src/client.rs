@@ -1463,24 +1463,34 @@ impl TagEditing for LocalClient {
         let track_id = self.current_id(track_id);
         let path = wire::path_from_track_id(&track_id)
             .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
-        let date_changed = tags::write(path, &updated, keep_dates)?;
-        let album_tracks = date_changed.then(|| self.album_track_paths(&track_id));
-        let mut written = vec![path.to_path_buf()];
-        let mut failed = None;
-        if let Some(album_tracks) = album_tracks {
-            for sibling in album_tracks.into_iter().filter(|sibling| sibling != path) {
-                if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
-                    failed = Some(error);
-                    break;
-                }
-                written.push(sibling);
+        let plan = tags::Plan::of(path, &updated, keep_dates)?;
+        let album_tracks = match plan.date_changed {
+            true => self.album_track_paths(&track_id),
+            false => Vec::new(),
+        };
+        // The album's other files take the date before this one is saved, so a save that fails
+        // part way leaves this file's date as it was, and trying the same save again still sees
+        // the date change and carries it to every file.
+        let mut written = Vec::new();
+        let mut saved = Ok(());
+        for sibling in album_tracks.into_iter().filter(|sibling| sibling != path) {
+            if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
+                saved = Err(error);
+                break;
+            }
+            written.push(sibling);
+        }
+        if saved.is_ok() {
+            saved = tags::write_planned(path, &updated, plan);
+            if saved.is_ok() {
+                written.push(path.to_path_buf());
             }
         }
         // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
         // would trust the old tags. Dropping the rows of every file written, even when a later
         // one failed, is what makes it read them again.
         self.index.forget(&written);
-        failed.map_or(Ok(()), Err)
+        saved
     }
 }
 
