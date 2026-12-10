@@ -400,8 +400,9 @@ impl Draft {
             .map_or_else(String::new, |extension| format!(".{extension}"));
         let mut options = File::options();
         options.write(true).create_new(true);
-        // Only the owner may read the copy until it takes the file's own permissions, so no one
-        // the file keeps out can open it while the audio is copied in.
+        // On Unix only the owner may read the copy until it takes the file's own mode, so no one
+        // the file keeps out can open it while the audio is copied in. Elsewhere the copy takes
+        // whatever access its folder hands new files, as Windows does with the folder's ACL.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         for _ in 0..DRAFT_TRIES {
