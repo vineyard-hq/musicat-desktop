@@ -209,6 +209,15 @@ impl Flight {
     /// layout. A layer scale of the element's own would nest a second layer inside the flight's
     /// every frame it flies. A flight leaves from and lands on the element at its shown width,
     /// while [`reports`](Self::reports) and sightings leave the presentation out.
+    /// Draws the element at `scale` of its size about its centre, the way
+    /// [`presents`](Self::presents) does, but leaves flights measured against the layout width.
+    /// Kept for an element that only knows its scale, such as a card lifted under a drag.
+    pub fn presents_at(mut self, scale: f32) -> Self {
+        self.present = scale;
+        self.shown = None;
+        self
+    }
+
     pub fn presents(mut self, shown: Pixels, painted: Pixels) -> Self {
         if painted > Pixels::ZERO {
             self.present = shown / painted;
