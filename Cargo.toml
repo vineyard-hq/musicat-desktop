@@ -77,8 +77,8 @@ fastrand = "2.5"
 futures = "0.3"
 gethostname = "1.1"
 fluent-bundle = "0.16"
-gpui = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "fbb34b2ad993a80df4db1b605b1d9cd9777c65cd" }
-gpui_platform = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "fbb34b2ad993a80df4db1b605b1d9cd9777c65cd", features = [
+gpui = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "0bb469754e04d8fdcb6e0eb8967985773c6bb0aa" }
+gpui_platform = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "0bb469754e04d8fdcb6e0eb8967985773c6bb0aa", features = [
     "font-kit",
     "wayland",
     "x11",
