@@ -272,10 +272,12 @@ fn millis(value: u32) -> Duration {
 
 /// Writes the editor's tags. The date is written only when it differs from the one the editor was
 /// shown, so a more precise date in a secondary tag survives an edit of another field.
-/// With `keep_dates` the file keeps its access and modification times.
-pub fn write(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<()> {
+/// With `keep_dates` the file keeps the access and modification times it had before anything here
+/// read it. Answers whether the date changed.
+pub fn write(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<bool> {
+    let times = kept_times(path, keep_dates)?;
     let date_changed = read(path)?.date != tags.date;
-    update(path, keep_dates, |tag| {
+    update(path, times, |tag| {
         set(tag, ItemKey::TrackTitle, &tags.title);
         set_artists(tag, &tags.artists);
         set(tag, ItemKey::AlbumTitle, &tags.album);
@@ -294,24 +296,23 @@ pub fn write(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<()> {
         if date_changed {
             set_date(tag, &tags.date);
         }
-    })
+    })?;
+    Ok(date_changed)
 }
 
 /// Writes `value` as the release date, keeping the file's times with `keep_dates`.
 pub fn write_date(path: &Path, value: &str, keep_dates: bool) -> Result<()> {
-    update(path, keep_dates, |tag| set_date(tag, value))
+    update(path, kept_times(path, keep_dates)?, |tag| {
+        set_date(tag, value)
+    })
 }
 
 /// Edits the tags of the file at `path` on a copy beside it and moves the copy over the file, so a
 /// decoder playing the file keeps reading the audio it opened rather than bytes the new tag has
-/// shifted. With `keep_dates` the copy takes the file's access and modification times before it
-/// replaces it, so its date added in the library stays where it was. A file that cannot be edited
-/// this way is left as it was and the error says why, rather than rewritten under a decoder.
-fn update(path: &Path, keep_dates: bool, change: impl Fn(&mut Tag)) -> Result<()> {
-    let times = match keep_dates {
-        true => Some(times_of(path)?),
-        false => None,
-    };
+/// shifted. Given `times`, the copy takes them before it replaces the file, so its date added in
+/// the library stays where it was. A file that cannot be edited this way is left as it was and the
+/// error says why, rather than rewritten under a decoder.
+fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> Result<()> {
     let draft = Draft::beside(path)?;
     edit_in_place(&draft.path, &change)?;
     if let Some(times) = times {
@@ -327,6 +328,11 @@ fn update(path: &Path, keep_dates: bool, change: impl Fn(&mut Tag)) -> Result<()
             path.display()
         )
     })
+}
+
+/// The times a write keeps with `keep_dates`, read before the write opens the file.
+fn kept_times(path: &Path, keep_dates: bool) -> Result<Option<FileTimes>> {
+    keep_dates.then(|| times_of(path)).transpose()
 }
 
 /// The access and modification times the file at `path` has now.
@@ -389,20 +395,24 @@ struct Draft {
 impl Draft {
     /// Copies `path` beside the file it names, following a symbolic link so the link survives the
     /// move. The copy takes a name no file there has yet, so a file left by another program or an
-    /// earlier crash is never touched.
+    /// earlier crash is never touched. Its extension is the one `path` was found by, falling back
+    /// to the target's, since a link may be the only name that says the format.
     fn beside(path: &Path) -> Result<Self> {
         let target = std::fs::canonicalize(path)
             .with_context(|| format!("cannot find {}", path.display()))?;
-        let extension = target
+        let extension = path
             .extension()
+            .or_else(|| target.extension())
             .map(|extension| extension.to_string_lossy())
             .filter(|extension| extension.len() <= DRAFT_EXTENSION)
             .map_or_else(String::new, |extension| format!(".{extension}"));
         let mut options = File::options();
         options.write(true).create_new(true);
         // On Unix only the owner may read the copy until it takes the file's own mode, so no one
-        // the file keeps out can open it while the audio is copied in. Elsewhere the copy takes
-        // whatever access its folder hands new files, as Windows does with the folder's ACL.
+        // the file keeps out can open it while the audio is copied in. On Linux it also takes the
+        // file's own access ACL, or none, before that mode, so an entry the folder's default ACL
+        // handed it never gains the read the mode's group bits would give it. Elsewhere the copy
+        // takes whatever access its folder hands new files, as Windows does with the folder's ACL.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         for _ in 0..DRAFT_TRIES {
@@ -426,6 +436,8 @@ impl Draft {
             File::open(&draft.target)
                 .and_then(|mut original| {
                     std::io::copy(&mut original, &mut copy)?;
+                    #[cfg(target_os = "linux")]
+                    mirror_acl(&original, &copy)?;
                     copy.set_permissions(original.metadata()?.permissions())
                 })
                 .with_context(|| format!("cannot make a copy of {}", path.display()))?;
@@ -450,6 +462,58 @@ pub(super) fn is_draft(path: &Path) -> bool {
 impl Drop for Draft {
     fn drop(&mut self) {
         std::fs::remove_file(&self.path).ok();
+    }
+}
+
+/// Gives `copy` the POSIX access ACL of `original`, or removes the one it inherited when
+/// `original` has none. A file system without ACLs leaves both as they are.
+#[cfg(target_os = "linux")]
+fn mirror_acl(original: &File, copy: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    const ACCESS: &std::ffi::CStr = c"system.posix_acl_access";
+    let quiet = |error: std::io::Error| match error.raw_os_error() {
+        Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(()),
+        _ => Err(error),
+    };
+    // SAFETY: both descriptors are open for the duration of the calls, the name is a C string,
+    // and every buffer passed is valid for the length given with it.
+    unsafe {
+        let size = libc::fgetxattr(
+            original.as_raw_fd(),
+            ACCESS.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        );
+        if size < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENODATA) {
+                return quiet(error);
+            }
+            return match libc::fremovexattr(copy.as_raw_fd(), ACCESS.as_ptr()) {
+                0 => Ok(()),
+                _ => quiet(std::io::Error::last_os_error()),
+            };
+        }
+        let mut value = vec![0_u8; size as usize];
+        let size = libc::fgetxattr(
+            original.as_raw_fd(),
+            ACCESS.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        );
+        if size < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        match libc::fsetxattr(
+            copy.as_raw_fd(),
+            ACCESS.as_ptr(),
+            value.as_ptr().cast(),
+            size as usize,
+            0,
+        ) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
     }
 }
 
