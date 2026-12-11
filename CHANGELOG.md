@@ -157,6 +157,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On a see-through window, the visualizer band no longer darkens and then jumps as the fullscreen player opens.
 - The player bar's controls no longer jump a pixel as the fullscreen player opens in a narrow window.
 - Sidebars open and close at the chosen animation speed.
+- Album grids no longer jitter while a sidebar opens or closes.
 - Password fields no longer copy or cut their text to the clipboard.
 - Quick taps of the queue, lyrics, sidebar and fullscreen shortcuts all register; only a held key is slowed.
 - Tooltips that follow the pointer stop at the window edge instead of running past it.

@@ -468,7 +468,7 @@ impl SearchView {
     fn grid_layout(&self, window: &Window, cx: &App) -> CardLayout {
         let pad = cx.theme().metrics.inset;
         let width = Page::content_width(window, pad * 2., cx);
-        CardGrid::layout(width, window)
+        CardGrid::layout(width, window, cx)
     }
 
     /// Every hit matching `filter`, keeping the best match in its category while still picking

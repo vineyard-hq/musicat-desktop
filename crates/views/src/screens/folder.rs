@@ -183,7 +183,7 @@ impl FolderView {
     /// The folders and playlists directly inside, folders first, a grid row at a time. Only
     /// the rows in view are built.
     fn cards(&self, window: &Window, cx: &App) -> AnyElement {
-        let grid = CardGrid::layout(self.width.get(), window);
+        let grid = CardGrid::layout(self.width.get(), window, cx);
         let columns = grid.columns.max(1);
         let contents = self.contents.clone();
         let total = contents.cards.len();
