@@ -151,8 +151,8 @@ pub struct Button {
     /// Whether the button leaves the accessibility tree to an always-painted wrapper that
     /// announces it, for a control hidden until hover.
     unannounced: bool,
-    /// The row group whose hover shows the button, for a button hidden until then.
-    hidden_until_hover: Option<SharedString>,
+    /// The row group whose hover reveals the button, and whether it is hidden until then.
+    hidden_until_hover: Option<(SharedString, bool)>,
 }
 
 impl Button {
@@ -411,11 +411,12 @@ impl Button {
         self
     }
 
-    /// Hides the button until the pointer is over `group`, while a same-sized node that stays
-    /// painted announces it and takes a screen reader's click, which a hidden button cannot.
-    /// The pointer and the screen reader run the one `on_click` handler.
-    pub fn hidden_until_hover(mut self, group: impl Into<SharedString>) -> Self {
-        self.hidden_until_hover = Some(group.into());
+    /// Announces the button through a same-sized wrapper that stays painted and takes a screen
+    /// reader's click, and when `hidden` keeps the button itself hidden until the pointer is
+    /// over `group`. The wrapper stays either way, so the node a screen reader is on survives
+    /// `hidden` flipping. The pointer and the screen reader run the one `on_click` handler.
+    pub fn hidden_until_hover(mut self, group: impl Into<SharedString>, hidden: bool) -> Self {
+        self.hidden_until_hover = Some((group.into(), hidden));
         self
     }
 
@@ -1165,7 +1166,7 @@ impl RenderOnce for Button {
             true => button.backdrop_blur(GLASS_BLUR * glow),
             false => button,
         };
-        let (Some(group), Some((name, description, expanded, toggled))) =
+        let (Some((group, hidden)), Some((name, description, expanded, toggled))) =
             (hidden_until_hover, spoken)
         else {
             return button;
@@ -1190,11 +1191,9 @@ impl RenderOnce for Button {
                     handler(&ClickEvent::default(), window, cx)
                 })
             })
-            .child(
-                button
-                    .invisible()
-                    .group_hover(group, |style| style.visible()),
-            )
+            .child(button.when(hidden, |this| {
+                this.invisible().group_hover(group, |style| style.visible())
+            }))
     }
 }
 
