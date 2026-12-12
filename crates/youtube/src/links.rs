@@ -34,8 +34,13 @@ fn browsed(id: &str) -> Option<Linked> {
     if let Some(playlist) = id.strip_prefix("VL") {
         return Some(Linked::Playlist(playlist.to_owned()));
     }
-    if id.starts_with("MPREb_") {
+    if is_album(id) {
         return Some(Linked::Album(id.to_owned()));
     }
     id.starts_with("UC").then(|| Linked::Artist(id.to_owned()))
+}
+
+/// Whether a browse id names an album, which YouTube Music marks with its `MPREb_` prefix.
+pub(super) fn is_album(id: &str) -> bool {
+    id.starts_with("MPREb_")
 }
