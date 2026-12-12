@@ -26,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Home Quick picks, search and playback work with YouTube Music without a Google account.
 - Like songs, save albums and follow artists on your Musicat account and find them on any computer you sign in on, without changing a Google or YouTube account. Your Musicat server must support it, or the buttons stay hidden.
 - Put YouTube Music songs in your Musicat playlists, from the right-click menu or when saving the queue as a playlist. They keep their place in the playlist, can be moved and removed like any other song, and play as the exact YouTube Music song you added. Saving a queue says beforehand how many songs from other services a playlist cannot hold.
+- Saved songs, albums and playlist songs keep links to their credited YouTube Music artists when available.
 - Put a `banner.jpg`, `banner.jpeg`, `banner.png` or `banner.webp` file in a local artist's folder to set the banner on their artist page.
 - With Apple Music and Spotify, an Editors' Picks shelf on Home opens a page of what the service's editors picked as new: fresh albums, new songs and updated playlists, with Apple's featured picks in a larger row at the top. Add the page to the sidebar from Customize panels.
 - A New Releases shelf on Home shows the latest from the artists you follow and opens the full list from its title.

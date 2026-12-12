@@ -47,7 +47,8 @@ playlist itself, its id and the account's token are never sent to YouTube Music.
 The library holds the account's liked songs, saved albums and followed artists, kept on the
 self-hosted Musicat API and scoped to the account, so another account never sees them. Liking a
 song, saving an album or following an artist sends the Musicat API its source (`youtube_music`),
-its id there and the title, artists, album, length and cover address the listener saw, and
+its id there and the title, artists, album, length and cover address the listener saw, with
+YouTube's own id for each credited artist when the song or album carried one, and
 unliking, unsaving or unfollowing removes it again. The app reads the library back from the API
 when it starts or the listener refreshes it, a page at a time, newest first. Before it saves
 one, the app may ask YouTube Music as a guest for that item's details, as under

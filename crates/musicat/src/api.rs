@@ -798,14 +798,18 @@ impl Row {
 
     fn track(&self) -> Track {
         let id = self.track_id();
-        let artists: Vec<ArtistRef> = self
-            .artists
-            .iter()
-            .map(|artist| ArtistRef {
-                name: artist.name.clone(),
-                ..ArtistRef::default()
-            })
-            .collect();
+        // only a YouTube Music row links its artists, and a SoundCloud row lists names alone
+        let artists: Vec<ArtistRef> = match self.source == YOUTUBE_MUSIC {
+            true => artist_refs(&self.artists),
+            false => self
+                .artists
+                .iter()
+                .map(|artist| ArtistRef {
+                    name: artist.name.clone(),
+                    ..ArtistRef::default()
+                })
+                .collect(),
+        };
         let line = artists
             .iter()
             .map(|artist| artist.name.as_str())
@@ -848,17 +852,12 @@ impl Row {
             !title.is_empty(),
             "a song needs its title to go in a musicat playlist"
         );
-        let mut artists: Vec<Credited> = track
-            .artist_refs
-            .iter()
-            .map(|artist| fit(&artist.name, ARTIST_LENGTH))
-            .filter(|name| !name.is_empty())
-            .take(ARTISTS)
-            .map(|name| Credited {
-                name,
-                provider_id: None,
-            })
-            .collect();
+        let mut artists = credits(&track.artist_refs);
+        if source == SOUNDCLOUD {
+            for artist in &mut artists {
+                artist.provider_id = None;
+            }
+        }
         let line = fit(&track.artists, ARTIST_LENGTH);
         if artists.is_empty() && !line.is_empty() {
             artists.push(Credited {
@@ -1103,10 +1102,56 @@ async fn catalogued(catalog: &dyn MusicApi, song: &TrackId) -> Result<Row> {
 
 /// Whether `id` has the form of a YouTube video id.
 fn video_id(id: &str) -> bool {
-    id.len() == 11
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    id.len() == 11 && id.bytes().all(id_byte)
+}
+
+/// Whether `id` has the form of a YouTube channel id, the id of an artist's page: `UC` and 22
+/// more characters.
+fn channel_id(id: &str) -> bool {
+    id.len() == 24 && id.starts_with("UC") && id.bytes().all(id_byte)
+}
+
+/// Whether `b` is a character of a YouTube id.
+fn id_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// The YouTube artist credits of a song as the API keeps them, in their order: each name cut to
+/// what the API keeps, an empty one left out with its id, and at most [`ARTISTS`]. A name is never
+/// split, so one with a comma stays one credit. Only an artist page's own channel id goes with
+/// it, whole: a local, empty or malformed id, or the id of a plain video channel that is not an
+/// artist, leaves the name without one.
+fn credits(refs: &[ArtistRef]) -> Vec<Credited> {
+    refs.iter()
+        .filter_map(|artist| {
+            let name = fit(&artist.name, ARTIST_LENGTH);
+            let provider_id = artist
+                .id
+                .as_ref()
+                .filter(|id| !artist.channel && !id.is_local() && channel_id(id.as_str()))
+                .map(|id| id.as_str().to_owned());
+            (!name.is_empty()).then_some(Credited { name, provider_id })
+        })
+        .take(ARTISTS)
+        .collect()
+}
+
+/// The artists of a YouTube song from the credits the API kept, in their order. A credit links
+/// to its artist only by a channel id of the right form, so text another client wrote never
+/// becomes an id the catalogue is asked about; any other credit is its name alone.
+fn artist_refs(credits: &[Credited]) -> Vec<ArtistRef> {
+    credits
+        .iter()
+        .map(|credit| ArtistRef {
+            name: credit.name.clone(),
+            id: credit
+                .provider_id
+                .as_deref()
+                .filter(|id| channel_id(id))
+                .map(ItemId::provider),
+            channel: false,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1460,6 +1505,108 @@ mod tests {
                 .named(playlist, &TrackId::outside(SOUNDCLOUD, "bbbbbbbbbbb"))
                 .is_some()
         );
+    }
+
+    /// An artist page's channel id, shared with the library tests.
+    pub(super) const CHANNEL: &str = "UCabcdefghijklmnopqrstuv";
+
+    pub(super) fn credit(name: &str, id: Option<ItemId>) -> ArtistRef {
+        ArtistRef {
+            name: name.to_owned(),
+            id,
+            channel: false,
+        }
+    }
+
+    /// A YouTube song credited to `refs`.
+    pub(super) fn song(refs: Vec<ArtistRef>) -> Track {
+        Track {
+            id: Some(TrackId::Provider("aaaaaaaaaaa".to_owned())),
+            name: "Song".to_owned(),
+            artist_refs: refs.into(),
+            ..Track::default()
+        }
+    }
+
+    /// A YouTube song's credits survive a write and a read in order: an artist's channel id goes
+    /// whole, a comma stays inside its name, and a local, malformed, non-artist or video channel
+    /// id is dropped, as is an empty name.
+    #[test]
+    fn youtube_artist_credits_survive_a_write_and_a_read() {
+        let uploader = ArtistRef {
+            channel: true,
+            ..credit("Uploader", Some(ItemId::provider(CHANNEL)))
+        };
+        let made = Row::of(&song(vec![
+            credit("Tyler, The Creator", Some(ItemId::provider(CHANNEL))),
+            credit("Featured", None),
+            credit("Folder", Some(ItemId::local(CHANNEL))),
+            credit("Album", Some(ItemId::provider("MPREb_abcdefghijk"))),
+            credit("Cut", Some(ItemId::provider(&CHANNEL[..20]))),
+            uploader,
+            credit(" ", Some(ItemId::provider(CHANNEL))),
+        ]))
+        .unwrap();
+        let ids: Vec<_> = made
+            .artists
+            .iter()
+            .map(|a| a.provider_id.as_deref())
+            .collect();
+        assert_eq!(ids, [Some(CHANNEL), None, None, None, None, None]);
+        let shown = made.track();
+        assert_eq!(
+            &*shown.artists,
+            "Tyler, The Creator, Featured, Folder, Album, Cut, Uploader"
+        );
+        assert_eq!(Row::of(&shown).unwrap().artists, made.artists);
+    }
+
+    /// Credits keep to the API's limits, each name cut and its id whole, and a song with no
+    /// credits keeps its artist line as one name.
+    #[test]
+    fn youtube_artist_credits_keep_to_the_api_limits() {
+        let long = credit(
+            &"x".repeat(ARTIST_LENGTH + 5),
+            Some(ItemId::provider(CHANNEL)),
+        );
+        let kept = credits(&vec![long; ARTISTS + 5]);
+        assert_eq!(kept.len(), ARTISTS);
+        assert_eq!(kept[0].name.encode_utf16().count(), ARTIST_LENGTH);
+        assert_eq!(kept[0].provider_id.as_deref(), Some(CHANNEL));
+
+        let line = Track {
+            artists: "One, Two".into(),
+            ..song(Vec::new())
+        };
+        let written = Row::of(&line).unwrap().artists;
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            (written[0].name.as_str(), written[0].provider_id.as_deref()),
+            ("One, Two", None)
+        );
+    }
+
+    /// A stored credit links only by a channel id of the right form, and a SoundCloud song's
+    /// artists go in as names alone.
+    #[test]
+    fn only_a_youtube_channel_id_links_a_stored_artist() {
+        let stored = |id: &str| Credited {
+            name: "A".to_owned(),
+            provider_id: Some(id.to_owned()),
+        };
+        let read = artist_refs(&[
+            stored(CHANNEL),
+            stored("UCchannel"),
+            stored("soundcloud:users:42"),
+        ]);
+        let ids: Vec<_> = read.into_iter().map(|artist| artist.id).collect();
+        assert_eq!(ids, [Some(ItemId::provider(CHANNEL)), None, None]);
+
+        let soundcloud = Track {
+            id: Some(TrackId::outside(SOUNDCLOUD, "293:track/1")),
+            ..song(vec![credit("Someone", Some(ItemId::provider(CHANNEL)))])
+        };
+        assert_eq!(Row::of(&soundcloud).unwrap().artists[0].provider_id, None);
     }
 
     #[test]
