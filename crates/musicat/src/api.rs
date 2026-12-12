@@ -19,12 +19,15 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
-use music::features::{OutsideInPlaylists, PlaylistOrder, SongFavorites};
+use music::features::{
+    OutsideInPlaylists, PlaylistManagement, PlaylistOrder, PlaylistPatch, SongFavorites,
+};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
-    CoverSize, Credit, Feed, Found, Genre, GenreDetail, GenreSection, HomeFeed, ItemId, MediaKind,
-    MusicApi, Playlist, PlaylistDetail, PlaylistPreview, ProviderSession, SavedArtist, SearchPart,
-    Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
+    Conflict, CoverSize, Credit, Feed, Found, Genre, GenreDetail, GenreSection, Gone, HomeFeed,
+    ItemId, MediaKind, MusicApi, Playlist, PlaylistDetail, PlaylistPreview, ProviderSession,
+    SavedArtist, SearchPart, Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId,
+    UserProfile,
 };
 use reqwest::header::ACCEPT;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -45,6 +48,7 @@ const YOUTUBE: &str = "youtube";
 const SOUNDCLOUD: &str = "soundcloud";
 /// The longest text the API keeps, counted in UTF-16 units as it counts them.
 const NAME_LENGTH: usize = 200;
+const DESCRIPTION_LENGTH: usize = 500;
 const TITLE_LENGTH: usize = 500;
 const ARTIST_LENGTH: usize = 200;
 const ARTWORK_LENGTH: usize = 2048;
@@ -69,6 +73,7 @@ pub(crate) fn session(
         display_name: account.label().to_owned(),
         avatar: None,
     };
+    let playlist_management = account.playlist_management;
     let api = AccountApi(Arc::new(Inner {
         account,
         base: config.api,
@@ -82,7 +87,8 @@ pub(crate) fn session(
             .features
             .with::<dyn OutsideInPlaylists>(Arc::new(api.clone()))
             .with::<dyn PlaylistOrder>(Arc::new(api.clone()))
-            .with::<dyn SongFavorites>(Arc::new(api.clone())),
+            .with::<dyn SongFavorites>(Arc::new(api.clone()))
+            .with_if::<dyn PlaylistManagement>(playlist_management, || Arc::new(api.clone())),
         api: Arc::new(api),
         playback: catalog.playback,
         shape: Shape::Saved,
@@ -125,6 +131,8 @@ struct Listing {
 struct Summary {
     id: String,
     name: String,
+    #[serde(default)]
+    description: Option<String>,
     revision: u32,
     track_count: u32,
     updated_at: String,
@@ -135,6 +143,8 @@ struct Summary {
 struct Sheet {
     id: String,
     name: String,
+    #[serde(default)]
+    description: Option<String>,
     revision: u32,
     updated_at: String,
     tracks: Vec<Row>,
@@ -172,6 +182,28 @@ struct Credited {
 struct Replace<'a> {
     base_revision: u32,
     tracks: &'a [Row],
+}
+
+/// The body of `PATCH /playlists/:id`.
+#[derive(Debug, PartialEq, Serialize)]
+struct Patch {
+    base_revision: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<Option<String>>,
+}
+
+/// The body of `DELETE /playlists/:id`.
+#[derive(Debug, PartialEq, Serialize)]
+struct DeletePlaylist {
+    base_revision: u32,
+}
+
+/// The body `DELETE /playlists/:id` answers with on success.
+#[derive(Deserialize)]
+struct Deleted {
+    ok: bool,
 }
 
 /// What the API says when it refuses.
@@ -230,24 +262,24 @@ impl AccountApi {
             }
             Err(error) => return Err(error.context("cannot sign in to the musicat api")),
         };
-        let response = request
-            .header(ACCEPT, "application/json")
-            .bearer_auth(token)
-            .send()
-            .await
-            .context("cannot reach the musicat api")?;
-        let status = response.status();
-        if status.is_success() {
-            return response
-                .json()
-                .await
-                .context("cannot read the musicat api's answer");
-        }
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            self.0.rejected.store(true, Ordering::Relaxed);
-        }
-        let refusal = response.json().await.unwrap_or_default();
-        Err(refused(status, refusal))
+        send_bearer(request, &token).await.inspect_err(|error| {
+            if error
+                .downcast_ref::<SignInFailure>()
+                .is_some_and(|failure| failure.0 == SignInProblem::Credentials)
+            {
+                self.0.rejected.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
+    /// Refuses a playlist metadata or deletion write when the API does not advertise playlist
+    /// management, before anything is sent.
+    fn playlist_management(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.0.account.playlist_management,
+            "the musicat account does not support playlist management"
+        );
+        Ok(())
     }
 
     async fn sheet(&self, id: Uuid) -> Result<Sheet> {
@@ -286,38 +318,33 @@ impl AccountApi {
         Ok(())
     }
 
-    fn listed(
-        &self,
-        id: String,
-        name: String,
-        revision: u32,
-        track_count: u32,
-        updated_at: &str,
-    ) -> Playlist {
+    fn listed(&self, summary: Summary) -> Playlist {
         Playlist {
-            id: ItemId::provider(id),
-            name,
+            id: ItemId::provider(summary.id),
+            name: summary.name,
+            description: clean_description(summary.description),
             owner: self.0.account.label().to_owned(),
             owner_id: self.0.account.id.clone(),
             owned: true,
-            track_count,
-            modified_at: music::iso_8601_to_epoch(Some(updated_at)),
-            revision: Some(revision.to_be_bytes().to_vec()),
+            track_count: summary.track_count,
+            modified_at: music::iso_8601_to_epoch(Some(&summary.updated_at)),
+            revision: Some(summary.revision.to_be_bytes().to_vec()),
             ..Playlist::default()
         }
     }
 
     fn detail(&self, sheet: Sheet) -> PlaylistDetail {
         let tracks: Vec<Track> = sheet.tracks.iter().map(Row::track).collect();
-        let count = u32::try_from(tracks.len()).unwrap_or(u32::MAX);
+        let track_count = u32::try_from(tracks.len()).unwrap_or(u32::MAX);
         PlaylistDetail {
-            playlist: self.listed(
-                sheet.id,
-                sheet.name,
-                sheet.revision,
-                count,
-                &sheet.updated_at,
-            ),
+            playlist: self.listed(Summary {
+                id: sheet.id,
+                name: sheet.name,
+                description: sheet.description,
+                revision: sheet.revision,
+                track_count,
+                updated_at: sheet.updated_at,
+            }),
             tracks,
             continuation: None,
         }
@@ -474,15 +501,7 @@ impl MusicApi for AccountApi {
         Ok(listing
             .playlists
             .into_iter()
-            .map(|summary| {
-                self.listed(
-                    summary.id,
-                    summary.name,
-                    summary.revision,
-                    summary.track_count,
-                    &summary.updated_at,
-                )
-            })
+            .map(|summary| self.listed(summary))
             .collect())
     }
 
@@ -503,11 +522,11 @@ impl MusicApi for AccountApi {
     }
 
     async fn rename_playlist(&self, _playlist_id: &str, _name: &str) -> Result<()> {
-        anyhow::bail!("the musicat api cannot rename a playlist yet")
+        anyhow::bail!("musicat playlist edits require playlist management with a base revision")
     }
 
     async fn delete_playlist(&self, _playlist_id: &str) -> Result<()> {
-        anyhow::bail!("the musicat api cannot delete a playlist yet")
+        anyhow::bail!("musicat playlist deletion requires playlist management with a base revision")
     }
 
     async fn remove_playlist_from_library(&self, _playlist_id: &str) -> Result<()> {
@@ -765,6 +784,109 @@ impl PlaylistOrder for AccountApi {
     }
 }
 
+#[async_trait]
+impl PlaylistManagement for AccountApi {
+    fn manages(&self, playlist_id: &str) -> bool {
+        manages_playlist(self.0.account.playlist_management, playlist_id)
+    }
+
+    fn name_limit(&self) -> usize {
+        NAME_LENGTH
+    }
+
+    fn description_limit(&self) -> usize {
+        DESCRIPTION_LENGTH
+    }
+
+    async fn update_playlist(
+        &self,
+        playlist_id: &str,
+        revision: Option<&[u8]>,
+        patch: &PlaylistPatch,
+    ) -> Result<PlaylistDetail> {
+        self.playlist_management()?;
+        let id = playlist_uuid(playlist_id)?;
+        let body = Patch::build(revision, patch)?;
+        let sheet: Sheet = self
+            .write(Method::PATCH, &format!("/playlists/{id}"), &body)
+            .await
+            .context("musicat did not update the playlist")?;
+        Ok(self.detail(sheet))
+    }
+
+    async fn delete_playlist(&self, playlist_id: &str, revision: Option<&[u8]>) -> Result<()> {
+        self.playlist_management()?;
+        let id = playlist_uuid(playlist_id)?;
+        let base_revision = base_revision(revision)?;
+        let deleted: Deleted = self
+            .write(
+                Method::DELETE,
+                &format!("/playlists/{id}"),
+                &DeletePlaylist { base_revision },
+            )
+            .await
+            .context("musicat did not delete the playlist")?;
+        anyhow::ensure!(deleted.ok, "musicat did not confirm deleting the playlist");
+        Ok(())
+    }
+}
+
+impl Patch {
+    /// Validates and builds the `PATCH /playlists/:id` body from `revision` and `patch`. Refuses
+    /// an empty patch, a missing or unreadable revision, a blank or over-long name, or a
+    /// description past [`DESCRIPTION_LENGTH`] UTF-16 units.
+    fn build(revision: Option<&[u8]>, patch: &PlaylistPatch) -> Result<Self> {
+        let base_revision = base_revision(revision)?;
+        anyhow::ensure!(
+            !patch.is_empty(),
+            "a playlist update must change at least one field"
+        );
+        let name = match &patch.name {
+            Some(raw) => {
+                let name = raw.trim();
+                anyhow::ensure!(!name.is_empty(), "the playlist needs a name");
+                anyhow::ensure!(
+                    !name.chars().any(char::is_control),
+                    "a musicat playlist name cannot hold control characters"
+                );
+                anyhow::ensure!(
+                    name.encode_utf16().count() <= NAME_LENGTH,
+                    "a musicat playlist name holds at most {NAME_LENGTH} UTF-16 units"
+                );
+                Some(name.to_owned())
+            }
+            None => None,
+        };
+        let description = match &patch.description {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let text = raw.trim();
+                if text.is_empty() {
+                    Some(None)
+                } else {
+                    anyhow::ensure!(
+                        !text
+                            .chars()
+                            .any(|c| c.is_control() && c != '\n' && c != '\r'),
+                        "a musicat playlist description cannot hold control characters"
+                    );
+                    anyhow::ensure!(
+                        text.encode_utf16().count() <= DESCRIPTION_LENGTH,
+                        "a musicat playlist description holds at most {DESCRIPTION_LENGTH} UTF-16 units"
+                    );
+                    Some(Some(text.to_owned()))
+                }
+            }
+        };
+        Ok(Self {
+            base_revision,
+            name,
+            description,
+        })
+    }
+}
+
 impl<'a> Held<'a> {
     /// Reads a playlist id the app handed back. It is read the way every write reads it, so an
     /// id the API would take never goes to the catalogue, even when the API cannot find it.
@@ -968,6 +1090,48 @@ fn http() -> Result<&'static Client> {
         .map_err(|error| anyhow!("cannot build the musicat api client: {error}"))
 }
 
+/// Sends `request` with `token` as its bearer credential and parses the JSON answer, turning any
+/// non-success status into a typed error through [`refused`].
+async fn send_bearer<T: DeserializeOwned>(request: RequestBuilder, token: &str) -> Result<T> {
+    let response = request
+        .header(ACCEPT, "application/json")
+        .bearer_auth(token)
+        .send()
+        .await
+        .context("cannot reach the musicat api")?;
+    let status = response.status();
+    if status.is_success() {
+        return response
+            .json()
+            .await
+            .context("cannot read the musicat api's answer");
+    }
+    let refusal = response.json().await.unwrap_or_default();
+    Err(refused(status, refusal))
+}
+
+/// Whether a Musicat account with `playlist_management` manages `playlist_id`: only when the API
+/// advertises playlist management and the id is a Musicat playlist UUID, never a catalogue id.
+fn manages_playlist(playlist_management: bool, playlist_id: &str) -> bool {
+    playlist_management && matches!(Held::read(playlist_id), Held::Account(_))
+}
+
+/// Keeps a non-empty playlist description and turns a blank one into `None`.
+fn clean_description(description: Option<String>) -> Option<String> {
+    description.filter(|text| !text.trim().is_empty())
+}
+
+/// Decodes the 32-bit big-endian playlist revision that [`AccountApi::listed`] stored on a
+/// [`Playlist`]. Refuses when no revision was carried or the bytes do not hold a `u32`, so a
+/// write never invents or silently re-fetches a revision the listener did not see.
+fn base_revision(revision: Option<&[u8]>) -> Result<u32> {
+    let bytes = revision.context("missing musicat playlist revision")?;
+    let bytes: [u8; 4] = bytes
+        .try_into()
+        .map_err(|_| anyhow!("unreadable musicat playlist revision"))?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
 /// A playlist id as the API names one, so nothing else ever reaches the request's path.
 fn playlist_uuid(id: &str) -> Result<Uuid> {
     Uuid::parse_str(id).context("not a musicat playlist id")
@@ -984,10 +1148,8 @@ fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             said.context(SignInFailure(SignInProblem::Credentials))
         }
-        StatusCode::NOT_FOUND => said.context("musicat has no such playlist"),
-        StatusCode::CONFLICT => {
-            said.context("the playlist changed somewhere else, so nothing was saved")
-        }
+        StatusCode::NOT_FOUND => said.context(Gone),
+        StatusCode::CONFLICT => said.context(Conflict),
         StatusCode::TOO_MANY_REQUESTS => said.context(Throttled),
         _ => said,
     }
@@ -1632,5 +1794,284 @@ mod tests {
             assert_eq!(Held::read(id), Held::Catalog(id));
             assert!(playlist_uuid(id).is_err());
         }
+    }
+
+    /// Playlist management is offered only when the API advertises it and only for a Musicat
+    /// playlist UUID, never for a catalogue playlist id.
+    #[test]
+    fn only_a_capable_api_manages_musicat_owned_playlists() {
+        let musicat = "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11";
+        assert!(!manages_playlist(false, musicat));
+        assert!(manages_playlist(true, musicat));
+        assert!(!manages_playlist(
+            true,
+            "VLPL4fGSI1pDJn6O1LS0XSdF3RyO0Rq_LDeI"
+        ));
+        assert!(!manages_playlist(true, "RDCLAK5uy_k"));
+        assert!(!manages_playlist(true, ""));
+    }
+
+    /// `PATCH /playlists/:uuid` serializes only the fields that changed, sends `null` to clear a
+    /// description, and enforces the 500 UTF-16 unit description and 200 UTF-16 unit name limits.
+    #[test]
+    fn playlist_patch_serializes_exact_wire_contract_and_utf16_limits() {
+        let rev = 7u32.to_be_bytes();
+
+        let renamed = Patch::build(
+            Some(&rev),
+            &PlaylistPatch {
+                name: Some("  Night drive  ".to_owned()),
+                description: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&renamed).unwrap(),
+            serde_json::json!({ "base_revision": 7, "name": "Night drive" })
+        );
+
+        let described = Patch::build(
+            Some(&rev),
+            &PlaylistPatch {
+                name: None,
+                description: Some(Some("  Synth & rain  ".to_owned())),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&described).unwrap(),
+            serde_json::json!({ "base_revision": 7, "description": "Synth & rain" })
+        );
+
+        let cleared = Patch::build(
+            Some(&rev),
+            &PlaylistPatch {
+                name: None,
+                description: Some(None),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&cleared).unwrap(),
+            serde_json::json!({ "base_revision": 7, "description": null })
+        );
+
+        let blank_clears = Patch::build(
+            Some(&rev),
+            &PlaylistPatch {
+                name: None,
+                description: Some(Some("   ".to_owned())),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&blank_clears).unwrap(),
+            serde_json::json!({ "base_revision": 7, "description": null })
+        );
+
+        // Surrogate pairs count as 2 UTF-16 units each: 250 emoji = 500 units fits, 251 does not.
+        let exact_emoji = "😀".repeat(DESCRIPTION_LENGTH / 2);
+        assert!(
+            Patch::build(
+                Some(&rev),
+                &PlaylistPatch {
+                    name: None,
+                    description: Some(Some(exact_emoji)),
+                },
+            )
+            .is_ok()
+        );
+        let over_emoji = "😀".repeat(DESCRIPTION_LENGTH / 2 + 1);
+        assert!(
+            Patch::build(
+                Some(&rev),
+                &PlaylistPatch {
+                    name: None,
+                    description: Some(Some(over_emoji)),
+                },
+            )
+            .is_err()
+        );
+
+        // Missing or malformed revisions, empty patches, and blank or over-long names are refused.
+        assert!(
+            Patch::build(
+                None,
+                &PlaylistPatch {
+                    name: Some("Mix".to_owned()),
+                    description: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(Patch::build(Some(&rev), &PlaylistPatch::default()).is_err());
+        assert!(
+            Patch::build(
+                Some(&rev),
+                &PlaylistPatch {
+                    name: Some("   ".to_owned()),
+                    description: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            Patch::build(
+                Some(&rev),
+                &PlaylistPatch {
+                    name: Some("x".repeat(NAME_LENGTH + 1)),
+                    description: None,
+                },
+            )
+            .is_err()
+        );
+    }
+
+    /// 409 maps to `music::Conflict` and 404 maps to `music::Gone`, even behind added context.
+    #[test]
+    fn api_refusals_carry_conflict_and_gone_markers() {
+        let conflict = refused(StatusCode::CONFLICT, Refusal::default())
+            .context("musicat did not update the playlist");
+        assert!(Conflict::of(&conflict));
+        assert!(!Gone::of(&conflict));
+
+        let gone = refused(StatusCode::NOT_FOUND, Refusal::default())
+            .context("musicat did not delete the playlist");
+        assert!(Gone::of(&gone));
+        assert!(!Conflict::of(&gone));
+    }
+
+    /// `PATCH` and `DELETE` against a loopback HTTP server send the exact method, path, bearer
+    /// header and JSON body, parse the full playlist or `{ok: true}`, and surface 409 / 404.
+    #[tokio::test]
+    async fn patch_and_delete_wire_round_trips_preserve_revision_and_status() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let playlist_id = "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for response in [
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "id": playlist_id,
+                        "name": "Renamed",
+                        "description": null,
+                        "revision": 4,
+                        "updated_at": "2026-12-12T00:00:00Z",
+                        "tracks": [],
+                    }),
+                ),
+                (
+                    "409 Conflict",
+                    serde_json::json!({ "error": "revision_conflict", "message": "stale" }),
+                ),
+                ("200 OK", serde_json::json!({ "ok": true })),
+                (
+                    "404 Not Found",
+                    serde_json::json!({ "error": "not_found", "message": "gone" }),
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).await.unwrap();
+                let mut headers = HashMap::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    let Some((name, value)) = line.trim_end().split_once(": ") else {
+                        break;
+                    };
+                    headers.insert(name.to_ascii_lowercase(), value.to_owned());
+                }
+                let length = headers
+                    .get("content-length")
+                    .map_or(0, |length| length.parse().unwrap());
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                seen.push((
+                    first.trim().to_owned(),
+                    headers.get("authorization").cloned(),
+                    body,
+                ));
+                let json = response.1.to_string();
+                let reply = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    response.0,
+                    json.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let client = http().unwrap();
+        let url = format!("{base}/playlists/{playlist_id}");
+        let rev3 = 3u32.to_be_bytes();
+
+        // 1. PATCH succeeds and returns full playlist at revision 4 with cleared description.
+        let patch = Patch::build(
+            Some(&rev3),
+            &PlaylistPatch {
+                name: Some("Renamed".to_owned()),
+                description: Some(None),
+            },
+        )
+        .unwrap();
+        let sheet: Sheet = send_bearer(client.request(Method::PATCH, &url).json(&patch), "tok-1")
+            .await
+            .unwrap();
+        assert_eq!(sheet.name, "Renamed");
+        assert_eq!(sheet.description, None);
+        assert_eq!(sheet.revision, 4);
+
+        // 2. Stale PATCH answers 409 Conflict.
+        let conflict =
+            send_bearer::<Sheet>(client.request(Method::PATCH, &url).json(&patch), "tok-1")
+                .await
+                .err()
+                .expect("409 must fail");
+        assert!(Conflict::of(&conflict));
+
+        // 3. DELETE with original revision sends JSON {base_revision} and accepts {ok: true}.
+        let delete = DeletePlaylist {
+            base_revision: base_revision(Some(&4u32.to_be_bytes())).unwrap(),
+        };
+        let deleted: Deleted =
+            send_bearer(client.request(Method::DELETE, &url).json(&delete), "tok-1")
+                .await
+                .unwrap();
+        assert!(deleted.ok);
+
+        // 4. DELETE on missing playlist answers 404 Gone.
+        let gone =
+            send_bearer::<Deleted>(client.request(Method::DELETE, &url).json(&delete), "tok-1")
+                .await
+                .err()
+                .expect("404 must fail");
+        assert!(Gone::of(&gone));
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            seen[0].0,
+            format!("PATCH /playlists/{playlist_id} HTTP/1.1")
+        );
+        assert_eq!(seen[0].1.as_deref(), Some("Bearer tok-1"));
+        assert_eq!(
+            seen[0].2,
+            serde_json::json!({ "base_revision": 3, "name": "Renamed", "description": null })
+        );
+        assert_eq!(
+            seen[2].0,
+            format!("DELETE /playlists/{playlist_id} HTTP/1.1")
+        );
+        assert_eq!(seen[2].2, serde_json::json!({ "base_revision": 4 }));
     }
 }

@@ -17,6 +17,10 @@ pub(crate) struct Me {
     /// send the field, which reads as `false`.
     #[serde(default)]
     pub(crate) library_sync: bool,
+    /// Whether the API lets this account edit and delete its playlists. An API that predates
+    /// playlist management does not send the field, which reads as `false`.
+    #[serde(default)]
+    pub(crate) playlist_management: bool,
 }
 
 /// Asks the API at `api` which account `access_token` signs in to.

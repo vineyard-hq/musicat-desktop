@@ -476,6 +476,7 @@ impl PlexClient {
             cover: self.image(item.composite.as_deref(), 300),
             id: ItemId::provider(item.rating_key),
             name: item.title,
+            description: None,
             owner_id: self.inner.stored.user.id.clone(),
             owner,
             owned: true,
