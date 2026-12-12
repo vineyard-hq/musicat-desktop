@@ -1,6 +1,6 @@
-# sonora
+# Musicat Desktop
 
-A native, familiar music streaming client.
+A native music player based on Sonora. The binary and Cargo package are named `sonora`.
 
 Built with Rust and [GPUI](https://github.com/zed-industries/zed), Zed's UI framework.
 Cargo workspace, edition 2024, resolver 3.
@@ -10,6 +10,7 @@ Cargo workspace, edition 2024, resolver 3.
 ```
 crates/
   sonora/     binary: main, window, actions, asset registry, HTTP client shim, tray, dock
+  cli/        command-line arguments and commands for a running player
   views/      screens, shells (Workspace, FullscreenView) and app chrome
   state/      GPUI entities holding app state, and all async orchestration
   logic/      what the app decides about listening: play order, station rules, lyrics lookup (no GPUI)
@@ -28,8 +29,8 @@ crates/
   lyric-sources/
               the standalone lyrics sources: LRCLIB, NetEase, Kugou and lrc.red
   artwork/    public cover lookup and upload for a track whose own art cannot be shared
-  identity/   the Musicat account's browser sign-in: OIDC with PKCE over a loopback listener, and
-              the Musicat API's `GET /me` (no GPUI)
+  identity/   browser sign-in, account lookup and keychain storage (no GPUI)
+  musicat/    Musicat playlists and library sync, with a guest session for browsing and playback
   probe/      ignored live tests against real accounts, and the lyrics probing examples
   storage/    the state.sqlite and cache.sqlite paths, schema and connection setup
   instance/   which Musicat this process is: the folder, instance pipe and keychain names
@@ -48,10 +49,12 @@ Dependency direction is strict. Do not create a back edge:
 ```
 sonora → views → state → logic → lyrics → music → sound
          sonora → providers → engine → music, sound
+         sonora → musicat → identity, music
+         sonora → identity → instance
+         sonora → cli
          sonora → lyric-sources → lyrics
          providers, state, views → lyrics
          state → artwork → music
-         state → identity
          spotify → soloist → music
          spotify → spotifyapis
          state, views → soloist, scrobble → music
@@ -67,8 +70,9 @@ sonora → views → state → logic → lyrics → music → sound
   change to a provider rebuilds that provider and `sonora` alone. Only `sonora/src/main.rs` names
   a concrete provider. Soloist, scrobbling, lyrics and cover lookup are not providers, so `state`
   and `views` reach them as the `soloist`, `scrobble`, `lyrics` and `artwork` crates.
-- A provider never depends on another provider. What two of them share goes into `music`, into
-  `lyrics` when it reads or ranks lyrics, or into `sound` when it touches the sound path.
+- A provider never depends on another provider. For example, `sonora` passes a guest
+  YouTube Music session to `musicat` through the shared `ProviderSession` type. Put shared
+  code in `music`, in `lyrics` when it reads or ranks lyrics, or in `sound` for the sound path.
 - `music` never depends on `gpui`. `ui` never knows about `music`, `state` or playback. Widgets
   that need app state live in `views/src/chrome/`.
 - `logic` never depends on `gpui` or a UI crate either. The Android app
@@ -264,22 +268,17 @@ nobody can see needs none.
 line saying what someone using Musicat can now do. Leave out implementation details and any work
 no user can observe.
 
-## Musicat documents
+## Desktop documentation
 
-- [docs/ROADMAP.md](docs/ROADMAP.md): goals, priorities, done criteria and dated status links. It
-  is the one current roadmap.
-- [docs/PRIVACY.md](docs/PRIVACY.md) for anything that sends data out.
-- music-app's `AGENTS.md` and `docs/DEPLOYMENT.md` for the backend and its deployment record.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) maps the repositories, the client and backend, and
-  how they fit together, as the code stands now.
+- [Architecture](docs/ARCHITECTURE.md) maps the client code and how it uses the Musicat API.
+- [Privacy](docs/PRIVACY.md) explains what leaves the device, who receives it and when.
+- [Roadmap](docs/ROADMAP.md) lists the release priorities and checks.
 
-Name a pull request with its repository (musicat-native #52, music-app #11), since both number
-from 1. Current code and the deployment record outrank any status written in a document.
+Document behaviour visible to the desktop client. Leave service internals and operational
+instructions out of these pages. Verify behaviour against the current code. A proposal becomes
+a requirement only when the owner adopts it. Name the repository when citing a pull request.
 
-## Musicat proposals and lyrics
-
-A proposal becomes a requirement only once the owner adopts it; verify any claim against current
-code, or the deployment record for backend state, before relying on it.
+## Lyrics
 
 For lyrics work, recheck any endpoint, access term or source contract you rely on before building
 on it. Preserve native timing, exact-recording validation, provenance and owner corrections. Do
@@ -287,5 +286,6 @@ not commit credentials or raw copyrighted lyrics payloads.
 
 ## Experiments and production
 
-Keep experiments on their own branch or in their own folder, and do not deploy to production, run
-an irreversible migration or merge experimental work into `main` without the owner's word.
+Keep experiments on their own branch or in their own folder. Get the owner’s explicit approval
+for each merge, deployment, production migration, production setting change or optional
+production job. Routine reviews, rebases, documentation edits and checks need no new approval.
