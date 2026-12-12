@@ -530,6 +530,50 @@ async fn button_advertises_expanded_and_toggled_state(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn hover_hidden_button_stays_announced_and_clickable(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let shown = Button::new("favorite")
+            .icon("icons/heart.svg")
+            .tooltip("play")
+            .hidden_until_hover("row")
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let disabled = Button::new("favorite")
+            .icon("icons/heart.svg")
+            .tooltip("play")
+            .hidden_until_hover("row")
+            .disabled(true)
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        format!(
+            "{}\n{}",
+            snapshot("hover-hidden", &shown),
+            snapshot("hover-hidden-disabled", &disabled)
+        )
+    });
+    let lines = rendered(&lines, "hover-hidden");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [shown, disabled] = lines[..] else {
+        panic!("expected one line per hover-hidden button: {lines:?}");
+    };
+    // The root is the painted wrapper, the only node a screen reader can reach off hover.
+    assert!(
+        shown.contains("role=Button") && shown.contains("name=Some"),
+        "hover-hidden button reads as nothing while the pointer is elsewhere: {shown}"
+    );
+    assert!(
+        shown.contains("click=true"),
+        "hover-hidden button offers no click to a screen reader off hover: {shown}"
+    );
+    assert!(
+        disabled.contains("role=Button") && disabled.contains("click=false"),
+        "disabled hover-hidden button still offers a click: {disabled}"
+    );
+}
+
+#[gpui::test]
 async fn option_card_reads_as_a_named_radio(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = OptionCard::new("theme-dark")
