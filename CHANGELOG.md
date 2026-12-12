@@ -1,6 +1,7 @@
 # Changelog
 
-All notable changes to this project are documented in this file.
+This history includes changes inherited from Sonora. Some entries describe services
+that Musicat lists as **Connection unavailable**.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -9,23 +10,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Sign in to your Musicat account in the browser, stay signed in between runs, and keep playlists of YouTube Music songs on your account.
-- Musicat playlists of up to 500 songs open at once when the pointer rested on them first. Turn it off under Settings → General → Browsing.
+- Sign in to Musicat in your browser and stay signed in between launches.
 - Album and playlist pages show their blurred cover behind the header.
 - Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
-- Profile, from the account button, shows who you are and cards for the song playing, your top songs and artists, what you played last, pinned playlists and saved albums. Edit your name, handle, bio and picture beside a live preview, and arrange the cards by dragging them between the two columns and a Hidden section only you see, where every card starts, or from each card's menu, which also picks a time range or marks a card friends only. Cards glide to their new places, and letting go anywhere over the lit Hidden section hides a card. Edits and the arrangement stay on this computer until Musicat quits and are not saved to your account. A demo shows how friends and requests could look, with made-up data, and sends nothing.
+- Open Profile from the account menu to edit your details and arrange listening cards. Changes last until you quit. Friends and requests are a demo.
 - Remove songs you already played from the queue history.
 - Close a running Musicat from the command line with `quit`, which saves your queue and settings just like Quit in the app.
 - Settings → About shows the commit an installed Musicat build was made from beside its version, so two builds of the same version can be told apart.
-- Musicat opens on a welcome screen where you sign in to your Musicat account in the browser. It is the only way in: other services and local music no longer open the app in place of your Musicat account, and signing out of Musicat comes back to it.
-- Save the queue as a playlist with the button at the top of the queue: the song playing and everything lined up after it, in order, without the suggested songs. The message says how many songs the playlist holds, and stays up when some could not be added. A song in the queue twice goes into a Musicat playlist once, at its first place.
-- Each Musicat account keeps its own queue on this computer: signing out puts it aside, and signing back in brings it back where you left it, while another account starts with an empty queue. A saved queue is checked with your account before it shows, and songs you can no longer play are left out.
-- Settings → Account has Manage account, which opens your Musicat account's settings in the browser to change your email, password and sign-in methods.
+- Save the current song and upcoming tracks as a playlist. Musicat skips suggestions and duplicates.
+- Each account keeps its own queue on this computer. Sign back in to resume with the songs you can still play.
+- Open Settings → Account → Manage account to change your email, password or sign-in methods in the browser.
 - When a song cannot be played, the message offers Find another version, which searches for the song so you can pick another recording.
-- Settings → Streaming services lists Musicat first and YouTube Music second, both always on, and lets you pick Spotify, Apple Music and the other services for later: picking one connects nothing yet, and its card says Picked · Connection unavailable.
+- Musicat and YouTube Music are always on. Picking another streaming service saves your choice without connecting it.
 - Home Quick picks, search and playback work with YouTube Music without a Google account.
-- Like songs, save albums and follow artists on your Musicat account and find them on any computer you sign in on, without changing a Google or YouTube account. Your Musicat server must support it, or the buttons stay hidden.
-- Put YouTube Music songs in your Musicat playlists, from the right-click menu or when saving the queue as a playlist. They keep their place in the playlist, can be moved and removed like any other song, and play as the exact YouTube Music song you added. Saving a queue says beforehand how many songs from other services a playlist cannot hold.
+- Like songs, save albums and follow artists across devices with your Musicat account. Your YouTube library stays unchanged.
+- Right-click a YouTube Music song to add it to a Musicat playlist. You can reorder or remove songs later.
 - Saved songs, albums and playlist songs keep links to their credited YouTube Music artists when available.
 - Put a `banner.jpg`, `banner.jpeg`, `banner.png` or `banner.webp` file in a local artist's folder to set the banner on their artist page.
 - With Apple Music and Spotify, an Editors' Picks shelf on Home opens a page of what the service's editors picked as new: fresh albums, new songs and updated playlists, with Apple's featured picks in a larger row at the top. Add the page to the sidebar from Customize panels.
@@ -55,17 +54,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Buttons leave more room between their icon and their label.
 - Settings group each section's options on a panel under its heading, with less empty space, and pages use more of the dialog's width.
-- Settings open in a window over the page you were on, with the categories and search down the side, and close back onto that page with Escape, the close button or a click outside. They always open on General at the top, or on the page a link names. A new Account category holds your Musicat profile, Manage account and Log out, apart from your streaming services.
-- The account button opens Profile, Settings and Log Out: Log Out signs you out of Musicat and back to the welcome screen. Other services are managed in Settings.
+- Settings open over the current page. Press Escape to return. Account settings are separate from streaming services.
+- Open Profile, Settings or Log Out from the account menu.
 - The Sessions button in the player bar shows a group of people instead of a speaker, and still turns into the device playing while playback is on another one.
-- Musicat no longer looks for or installs updates, since the updates it followed were Sonora's. It returns once Musicat has its own update service.
-- Musicat no longer offers to count its installation on Sonora's server.
-- Settings no longer have a Sessions section, so the Sessions button cannot be switched off there and there is no server to pick. Sessions stay unavailable until Musicat has its own server, and a server chosen in an older version is no longer used.
+- Musicat no longer checks for Sonora updates or reports installations.
+- Sessions are unavailable in release builds. The Sessions settings have been removed.
 - Your Discord status no longer carries a Get Sonora button, is named after the service you listen on, and leaves out a link that only Musicat can open.
 - Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Sonora's cover server only if you turn that on.
 - The window, taskbar, tray and system media controls say Musicat, and so do the app's messages.
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
-- Musicat signs in only with your Musicat account in the browser. Email and password sign-in, invite codes, uploads and the shared Musicat song library are no longer offered, and your account keeps your playlists.
+- Musicat now requires browser sign-in. Invite codes, uploads and the old shared song library have been retired.
 - Throttle inactive window moved out of Settings into settings.json, where `battery_saver` now takes a frame rate, such as `"battery_saver": 30`.
 - Clearing the search in a song list scrolls back to the song you picked.
 - Local artist pages and the More by row of local albums list releases newest first instead of by name.
