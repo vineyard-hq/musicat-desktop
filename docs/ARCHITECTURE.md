@@ -43,7 +43,11 @@ playlists of songs from other services, which play through the client's own prov
   `DELETE /library/:kind` removes an item of the signed-in account, where `:kind` is `tracks`
   (liked songs), `albums` (saved albums) or `artists` (followed artists). An item is a
   `youtube_music` source with that service's id (an 11-character video id for a track) and the
-  title, artists, album, length and cover. A list is newest first, 100 items a page, with a
+  title, artists, album, length and cover. A saved song or album also carries `artist_refs`, its
+  ordered credited artists as `{name, provider_id?}` in the playlist artists format (default `[]`),
+  while `artists` stays a nullable display line for legacy or incomplete credits and is derived
+  when only `artist_refs` is sent. YouTube artist ids are kept where the catalogue gives them, for
+  library and playlist songs, and never guessed from commas. A list is newest first, 100 items a page, with a
   `next_cursor` to pass as `before` for the next older page. Saving an item already kept and removing
   one that is not there both succeed without change. The client shows the like, save and follow
   controls only when `library_sync` is true. Against an older server it keeps playlists and hides

@@ -9,12 +9,15 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use music::{Album, ItemId, SavedArtist, Track, TrackId};
+use music::{Album, ArtistRef, ItemId, SavedArtist, Track, TrackId};
 use reqwest::Method;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use super::{AccountApi, Held, TITLE_LENGTH, YOUTUBE_MUSIC, artwork, fit, native, video_id};
+use super::{
+    AccountApi, Credited, Held, TITLE_LENGTH, YOUTUBE_MUSIC, artist_refs, artwork, credits, fit,
+    native, video_id,
+};
 
 /// The longest provider id the API keeps.
 const ID_LENGTH: usize = 255;
@@ -43,6 +46,10 @@ struct Entry {
     title: String,
     #[serde(default)]
     artists: Option<String>,
+    /// Who the song or album is credited to, one name and channel each. Empty for an item saved
+    /// before the API kept them, which then shows `artists` alone.
+    #[serde(default)]
+    artist_refs: Vec<Credited>,
     #[serde(default)]
     album: Option<String>,
     #[serde(default)]
@@ -60,6 +67,7 @@ struct Item {
     provider_id: String,
     title: String,
     artists: Option<String>,
+    artist_refs: Vec<Credited>,
     album: Option<String>,
     duration_ms: Option<u32>,
     artwork_url: Option<String>,
@@ -249,15 +257,34 @@ impl Entry {
         self.artwork_url.clone().filter(|url| artwork(url))
     }
 
+    /// The saved credits, and the line that names them: the joined names in full unless the
+    /// kept line says more than they do, as for an item saved before credits were kept or with
+    /// more artists than the API keeps. The line is never split into names.
+    fn credits(&self) -> (String, Vec<ArtistRef>) {
+        let refs = artist_refs(&self.artist_refs);
+        let kept = self.artists.clone().unwrap_or_default();
+        let joined = refs
+            .iter()
+            .map(|artist| artist.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        match !refs.is_empty() && joined.starts_with(kept.as_str()) {
+            true => (joined, refs),
+            false => (kept, refs),
+        }
+    }
+
     /// The saved song as a song of the catalogue, playable by its video id. `None` for a row
     /// that is not a YouTube Music video.
     fn track(&self) -> Option<Track> {
         let id = self.id().filter(|id| video_id(id))?;
+        let (artists, refs) = self.credits();
         Some(Track {
             id: Some(TrackId::Provider(id.to_owned())),
             playable: true,
             name: self.title.clone(),
-            artists: self.artists.clone().unwrap_or_default().into(),
+            artists: artists.into(),
+            artist_refs: refs.into(),
             album: self.album.clone().unwrap_or_default().into(),
             cover: self.cover().map(Into::into),
             duration: Duration::from_millis(self.duration_ms.unwrap_or(0).into()),
@@ -269,10 +296,12 @@ impl Entry {
     fn album(&self) -> Option<Album> {
         let id = self.id()?;
         let cover = self.cover();
+        let (artists, artist_refs) = self.credits();
         Some(Album {
             id: ItemId::provider(id),
             name: self.title.clone(),
-            artists: self.artists.clone().unwrap_or_default(),
+            artists,
+            artist_refs,
             cover_large: cover.clone(),
             cover,
             added_at: self.added_at(),
@@ -299,6 +328,7 @@ impl Item {
         };
         let mut item = Self::named(id, &track.name, track.cover.as_deref())?;
         item.artists = some(fit(&track.artists, TITLE_LENGTH));
+        item.artist_refs = credits(&track.artist_refs);
         item.album = some(fit(&track.album, TITLE_LENGTH));
         item.duration_ms = u32::try_from(track.duration.as_millis())
             .ok()
@@ -310,10 +340,12 @@ impl Item {
         let cover = album.cover_large.as_deref().or(album.cover.as_deref());
         let mut item = Self::named(id, &album.name, cover)?;
         item.artists = some(fit(&album.artists, TITLE_LENGTH));
+        item.artist_refs = credits(&album.artist_refs);
         Ok(item)
     }
 
-    /// An item with its id, its title and a cover the API takes, and nothing else. A cover the
+    /// An item with its id, its title and a cover the API takes, and nothing else, so a followed
+    /// artist carries no credits. A cover the
     /// API would refuse is left out rather than the item.
     fn named(id: &str, title: &str, cover: Option<&str>) -> Result<Self> {
         let title = fit(title, TITLE_LENGTH);
@@ -323,6 +355,7 @@ impl Item {
             provider_id: id.to_owned(),
             title,
             artists: None,
+            artist_refs: Vec::new(),
             album: None,
             duration_ms: None,
             artwork_url: cover.filter(|url| artwork(url)).map(str::to_owned),
@@ -372,6 +405,7 @@ fn some(text: String) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{CHANNEL, credit, song};
     use super::*;
 
     fn entry(source: &str, id: &str) -> Entry {
@@ -380,6 +414,7 @@ mod tests {
             provider_id: id.to_owned(),
             title: "Title".to_owned(),
             artists: Some("Someone, Else".to_owned()),
+            artist_refs: Vec::new(),
             album: Some("Record".to_owned()),
             duration_ms: Some(200_000),
             artwork_url: Some("https://i.ytimg.com/a.jpg".to_owned()),
@@ -444,6 +479,7 @@ mod tests {
                 "provider_id": "aaaaaaaaaaa",
                 "title": "Song",
                 "artists": "Someone",
+                "artist_refs": [],
                 "album": null,
                 "duration_ms": 3000,
                 "artwork_url": null,
@@ -475,5 +511,63 @@ mod tests {
         ] {
             assert!(item_id(bad).is_err());
         }
+    }
+
+    /// What the API would list back for `item`, read as it reads a page.
+    fn listed(item: &Item) -> Entry {
+        serde_json::from_value(serde_json::to_value(item).unwrap()).unwrap()
+    }
+
+    /// A saved song and album list back with each credit whole, a comma inside a name included,
+    /// and a line the API cut, or no line at all, gives way to the credited names in full.
+    #[test]
+    fn saved_credits_list_back_whole() {
+        let refs = vec![
+            credit("Tyler, The Creator", Some(ItemId::provider(CHANNEL))),
+            credit("Someone", None),
+        ];
+        let track = Track {
+            artists: "Tyler, The Creator & Someone".into(),
+            ..song(refs.clone())
+        };
+        let read = listed(&Item::of_track(&track).unwrap()).track().unwrap();
+        assert_eq!(&*read.artists, "Tyler, The Creator & Someone");
+        assert_eq!(&*read.artist_refs, refs.as_slice());
+        let bare = listed(&Item::of_track(&song(refs)).unwrap());
+        assert_eq!(
+            &*bare.track().unwrap().artists,
+            "Tyler, The Creator, Someone"
+        );
+
+        let names = ["a", "b", "c"].map(|c| c.repeat(190)).join(", ");
+        let long: Vec<_> = names
+            .split(", ")
+            .map(|name| credit(name, Some(ItemId::provider(CHANNEL))))
+            .collect();
+        let album = Album {
+            name: "Record".to_owned(),
+            artists: names.clone(),
+            artist_refs: long.clone(),
+            ..Album::default()
+        };
+        let read = listed(&Item::of_album("MPREb_x", &album).unwrap())
+            .album()
+            .unwrap();
+        assert_eq!((read.artists, read.artist_refs), (names, long));
+    }
+
+    /// An item saved before credits were kept shows its line unsplit and makes up no credits.
+    #[test]
+    fn a_line_alone_stays_a_line() {
+        let old: Entry = serde_json::from_value(serde_json::json!({
+            "source": "youtube_music",
+            "provider_id": "MPREb_x",
+            "title": "Record",
+            "artists": "Tyler, The Creator",
+        }))
+        .unwrap();
+        let album = old.album().unwrap();
+        assert_eq!(album.artists, "Tyler, The Creator");
+        assert!(album.artist_refs.is_empty());
     }
 }

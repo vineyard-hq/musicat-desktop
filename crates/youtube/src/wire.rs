@@ -11,7 +11,8 @@ const COVER_LARGE: u32 = 1200;
 
 /// A song as YouTube Music lists it. Only an album listing knows the song's place, so the track
 /// and disc numbers stay unknown here and [`album_detail`] sets them.
-pub fn track(source: ytmusic::Track) -> Track {
+pub fn track(mut source: ytmusic::Track) -> Track {
+    album_out_of_artists(&mut source);
     let artists = source
         .artists
         .iter()
@@ -51,6 +52,21 @@ pub fn track(source: ytmusic::Track) -> Track {
         popularity: 0,
         explicit: source.explicit,
         ..Track::default()
+    }
+}
+
+/// Moves an album that a search row listed among a song's artists back to the album, since its
+/// browse id says what it is. An album the song already names stays.
+fn album_out_of_artists(source: &mut ytmusic::Track) {
+    let (albums, artists): (Vec<_>, Vec<_>) = std::mem::take(&mut source.artists)
+        .into_iter()
+        .partition(|credit| credit.id.as_deref().is_some_and(crate::links::is_album));
+    source.artists = artists;
+    if source.album.is_none() {
+        source.album = albums.into_iter().next().map(|credit| ytmusic::AlbumRef {
+            name: credit.name,
+            id: credit.id,
+        });
     }
 }
 
@@ -356,5 +372,47 @@ mod tests {
         assert_eq!(at("s544"), shrunk("s128"));
         assert_eq!(at("s544-c"), shrunk("s64-c"));
         assert_eq!(at("w544-h306-l90-rj"), None);
+    }
+
+    /// A search row that lists the album among the artists keeps the idless artist and gets
+    /// the album back, while an album the song already names stays.
+    #[test]
+    fn an_album_listed_among_the_artists_becomes_the_album() {
+        let credit = |name: &str, id: Option<&str>| ytmusic::ArtistRef {
+            name: name.to_owned(),
+            id: id.map(str::to_owned),
+            channel: false,
+        };
+        let row = ytmusic::Track {
+            video_id: Some("b1kbLwvqugk".to_owned()),
+            title: "Anti-Hero".to_owned(),
+            artists: vec![
+                credit("Taylor Swift", None),
+                credit("Midnights", Some("MPREb_abc")),
+                credit("Bleachers", Some("UCxyz")),
+            ],
+            ..ytmusic::Track::default()
+        };
+        let moved = track(row.clone());
+        assert_eq!(&*moved.artists, "Taylor Swift, Bleachers");
+        assert_eq!(
+            moved
+                .artist_refs
+                .iter()
+                .map(|artist| (artist.name.as_str(), artist.id.is_some()))
+                .collect::<Vec<_>>(),
+            [("Taylor Swift", false), ("Bleachers", true)]
+        );
+        assert_eq!(&*moved.album, "Midnights");
+        assert_eq!(moved.album_id, Some(ItemId::provider("MPREb_abc")));
+
+        let mut named = row;
+        named.album = Some(ytmusic::AlbumRef {
+            name: "Midnights (3am Edition)".to_owned(),
+            id: Some("MPREb_own".to_owned()),
+        });
+        let named = track(named);
+        assert_eq!(&*named.album, "Midnights (3am Edition)");
+        assert_eq!(named.album_id, Some(ItemId::provider("MPREb_own")));
     }
 }
