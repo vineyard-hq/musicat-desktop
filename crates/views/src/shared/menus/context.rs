@@ -1364,11 +1364,11 @@ fn playlist_menu(
                 }
             })
     });
-    // Details and delete only where the provider can rename and remove a playlist.
+    // Details and delete only where the provider can edit and delete this playlist.
     let edits = Sonora::global(cx)
         .session
         .read(cx)
-        .edits_playlists(Shelf::of(&playlist.id));
+        .edits_playlist(&playlist);
     let actions = match playlist.owned {
         true => visibility
             .into_iter()

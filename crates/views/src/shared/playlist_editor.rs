@@ -4,13 +4,14 @@ use gpui::{
     Task, Window, div,
 };
 use i18n::t;
-use music::features::{FolderEdits, OutsideInPlaylists, PlaylistCovers};
+use music::features::{FolderEdits, OutsideInPlaylists, PlaylistCovers, PlaylistPatch};
 use music::{Filed, ItemId, Playlist, Track, TrackId};
 use state::{
     Addition, CoverEdit, Leaving, Outcome, QueuePlan, Shelf, Sonora, Toasts, cover_problem,
 };
 use ui::{
-    ActiveTheme as _, Artwork, Button, Field, Form, Input, Modal, ModalFocus, PinKind, TabBar,
+    ActiveTheme as _, Artwork, Button, Field, Form, Input, Label, Modal, ModalFocus, PinKind,
+    TabBar, Text, single_line, tabular,
 };
 
 #[derive(Clone)]
@@ -106,10 +107,36 @@ impl Edit {
 pub(crate) struct PlaylistEditor {
     edit: Option<Edit>,
     name: Entity<Input>,
+    description: Entity<Input>,
+    /// The single-line copy of the playlist's description placed into `description` when the
+    /// modal opened, so leaving the field untouched never overwrites a multiline description.
+    initial_description: String,
     /// What saving does to the cover, which the preview already shows.
     cover: CoverEdit,
     picking: Option<Task<()>>,
     focus: ModalFocus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameProblem {
+    Empty,
+    TooLong,
+}
+
+/// Live validation of the name and description fields when editing a managed playlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailsValidation {
+    name_problem: Option<NameProblem>,
+    name_limit: usize,
+    description_units: usize,
+    description_limit: usize,
+    description_too_long: bool,
+}
+
+impl DetailsValidation {
+    fn has_error(self) -> bool {
+        self.name_problem.is_some() || self.description_too_long
+    }
 }
 
 struct Installed(Entity<PlaylistEditor>);
@@ -119,12 +146,31 @@ impl Global for Installed {}
 impl PlaylistEditor {
     pub fn entity(cx: &mut App) -> Entity<Self> {
         if cx.try_global::<Installed>().is_none() {
-            let editor = cx.new(|cx| Self {
-                edit: None,
-                name: cx.new(|cx| Input::new("playlist-name-placeholder", cx)),
-                cover: CoverEdit::Keep,
-                picking: None,
-                focus: ModalFocus::new(cx),
+            let editor = cx.new(|cx| {
+                let name = cx.new(|cx| Input::new("playlist-name-placeholder", cx));
+                let description = cx.new(|cx| {
+                    Input::new("playlist-description-placeholder", cx)
+                        .name("playlist-description-label")
+                });
+                cx.observe(&name, |this: &mut Self, _, cx| {
+                    this.sync_validity(cx);
+                    cx.notify();
+                })
+                .detach();
+                cx.observe(&description, |this: &mut Self, _, cx| {
+                    this.sync_validity(cx);
+                    cx.notify();
+                })
+                .detach();
+                Self {
+                    edit: None,
+                    name,
+                    description,
+                    initial_description: String::new(),
+                    cover: CoverEdit::Keep,
+                    picking: None,
+                    focus: ModalFocus::new(cx),
+                }
             });
             cx.set_global(Installed(editor));
         }
@@ -138,11 +184,23 @@ impl PlaylistEditor {
 
     fn show(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
         let (name, hint) = edit.name();
+        let initial_description = match &edit {
+            Edit::Details(playlist) => {
+                single_line(playlist.description.as_deref().unwrap_or_default())
+            }
+            _ => String::new(),
+        };
+        self.initial_description = initial_description.clone();
         self.cover = CoverEdit::Keep;
         self.picking = None;
         self.name.update(cx, |input, cx| {
             input.set_text(name, cx);
             input.set_hint(hint, cx);
+            input.set_invalid(false, cx);
+        });
+        self.description.update(cx, |input, cx| {
+            input.set_text(initial_description, cx);
+            input.set_invalid(false, cx);
         });
         match edit.plain() {
             true => self.focus.take_own(window, cx),
@@ -152,7 +210,42 @@ impl PlaylistEditor {
             }
         }
         self.edit = Some(edit);
+        self.sync_validity(cx);
         cx.notify();
+    }
+
+    /// Validation state for `Edit::Details` when the playlist's provider supports
+    /// `PlaylistManagement`, or `None` for every other dialog and provider.
+    fn details_validation(&self, cx: &App) -> Option<DetailsValidation> {
+        let Edit::Details(playlist) = self.edit.as_ref()? else {
+            return None;
+        };
+        let management = Sonora::global(cx)
+            .session
+            .read(cx)
+            .playlist_management(playlist)?;
+        Some(validate_details(
+            self.name.read(cx).text(),
+            self.description.read(cx).text(),
+            management.name_limit(),
+            management.description_limit(),
+        ))
+    }
+
+    /// Keeps each input's invalid border in sync with the live validation state.
+    fn sync_validity(&mut self, cx: &mut Context<Self>) {
+        let (name_invalid, description_invalid) =
+            self.details_validation(cx)
+                .map_or((false, false), |validation| {
+                    (
+                        validation.name_problem.is_some(),
+                        validation.description_too_long,
+                    )
+                });
+        self.name
+            .update(cx, |input, cx| input.set_invalid(name_invalid, cx));
+        self.description
+            .update(cx, |input, cx| input.set_invalid(description_invalid, cx));
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -226,11 +319,20 @@ impl PlaylistEditor {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Save stands disabled while a field is wrong, and the field says why, so Enter does
+        // nothing more.
+        if self
+            .details_validation(cx)
+            .is_some_and(DetailsValidation::has_error)
+        {
+            return;
+        }
         let Some(edit) = self.edit.take() else {
             return;
         };
         self.focus.release(window, cx);
         let name = self.name.read(cx).text().trim().to_owned();
+        let raw_description = self.description.read(cx).text().to_owned();
         let library = Sonora::global(cx).library.clone();
 
         match edit {
@@ -243,14 +345,41 @@ impl PlaylistEditor {
                 library.update(cx, |library, cx| library.save_queue(name, tracks, cx))
             }
             Edit::Details(playlist) => {
-                let renamed = (!name.is_empty() && name != playlist.name).then_some(name);
-                let cover = std::mem::replace(&mut self.cover, CoverEdit::Keep);
-                library.update(cx, |library, cx| {
-                    library.edit_playlist(playlist.id, renamed, cover, cx);
-                })
+                let managed = Sonora::global(cx)
+                    .session
+                    .read(cx)
+                    .playlist_management(&playlist)
+                    .is_some();
+                match managed {
+                    true => {
+                        let patch = details_patch(
+                            &playlist,
+                            &name,
+                            &self.initial_description,
+                            &raw_description,
+                        );
+                        if !patch.is_empty() {
+                            library.update(cx, |library, cx| {
+                                library.edit_playlist_details(
+                                    playlist.id,
+                                    playlist.revision,
+                                    patch,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    false => {
+                        let renamed = (!name.is_empty() && name != playlist.name).then_some(name);
+                        let cover = std::mem::replace(&mut self.cover, CoverEdit::Keep);
+                        library.update(cx, |library, cx| {
+                            library.edit_playlist(playlist.id, renamed, cover, cx);
+                        });
+                    }
+                }
             }
             Edit::Delete(playlist) => library.update(cx, |library, cx| {
-                library.delete_playlist(playlist.id, cx);
+                library.delete_playlist_at(playlist.id, playlist.revision, cx);
             }),
             Edit::Again {
                 playlist,
@@ -391,7 +520,12 @@ impl PlaylistEditor {
         Some(div().flex().flex_wrap().gap_2().children(offered))
     }
 
-    fn details(&self, playlist: &Playlist, cx: &mut Context<Self>) -> impl IntoElement {
+    fn details(
+        &self,
+        playlist: &Playlist,
+        validation: Option<DetailsValidation>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = *cx.theme();
         let covers = Sonora::global(cx)
             .session
@@ -399,8 +533,53 @@ impl PlaylistEditor {
             .features_of(Shelf::of(&playlist.id))
             .has::<dyn PlaylistCovers>();
         let removable = self.cover != CoverEdit::Remove;
+        let form = match validation {
+            Some(validation) => {
+                let name_error = match validation.name_problem {
+                    Some(NameProblem::Empty) => Some(t!("playlist-name-empty")),
+                    Some(NameProblem::TooLong) => {
+                        Some(t!("playlist-name-too-long", max = validation.name_limit))
+                    }
+                    None => None,
+                };
+                let description_error = validation.description_too_long.then(|| {
+                    t!(
+                        "playlist-description-too-long",
+                        max = validation.description_limit
+                    )
+                });
+                let count_color = match validation.description_too_long {
+                    true => theme.danger,
+                    false => theme.muted_foreground,
+                };
+                let counter = Label::new(t!(
+                    "playlist-description-count",
+                    count = validation.description_units,
+                    max = validation.description_limit
+                ))
+                .text_size(theme.text(Text::Small))
+                .text_color(count_color)
+                .font_features(tabular());
+                Form::new("playlist-details-form")
+                    .name(t!("playlist-edit-title"))
+                    .gap(theme.metrics.pad * 1.5)
+                    .field(
+                        Field::new(&self.name, cx)
+                            .label(t!("playlist-name-label"))
+                            .error(name_error),
+                    )
+                    .field(
+                        Field::new(&self.description, cx)
+                            .label(t!("playlist-description-label"))
+                            .aside(counter)
+                            .error(description_error),
+                    )
+            }
+            None => self.name_form(cx),
+        };
         div()
             .flex()
+            .items_start()
             .gap(theme.metrics.pad)
             .child(
                 Artwork::new(self.preview(playlist, cx))
@@ -416,7 +595,7 @@ impl PlaylistEditor {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(self.name_form(cx))
+                    .child(form)
                     .when(covers, |column| {
                         column.child(
                             div()
@@ -477,13 +656,20 @@ impl Render for PlaylistEditor {
             _ => edit.detail(),
         };
 
+        let validation = self.details_validation(cx);
+        let invalid = validation.is_some_and(DetailsValidation::has_error);
+        let width = match validation.is_some() {
+            true => theme.metrics.cover * 3.4,
+            false => theme.metrics.cover * 2.8,
+        };
+
         Modal::new("playlist-editor", edit.title())
             .focus(self.focus.handle())
-            .w(theme.metrics.cover * 2.8)
+            .w(width)
             .when_some(detail, Modal::detail)
             .when_some(shelves, Modal::child)
             .map(|modal| match &edit {
-                Edit::Details(playlist) => modal.child(self.details(playlist, cx)),
+                Edit::Details(playlist) => modal.child(self.details(playlist, validation, cx)),
                 _ if edit.plain() => modal,
                 _ => modal.child(self.name_form(cx)),
             })
@@ -501,11 +687,137 @@ impl Render for PlaylistEditor {
                         |button| button.destructive(),
                         |button| button.primary(),
                     )
+                    .disabled(invalid)
                     .label(edit.confirm())
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             )
             .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .on_submit(cx.listener(|this, _, window, cx| this.apply(window, cx)))
             .into_any_element()
+    }
+}
+
+/// Validates the edited name and description against UTF-16 unit limits.
+fn validate_details(
+    name: &str,
+    description: &str,
+    name_limit: usize,
+    description_limit: usize,
+) -> DetailsValidation {
+    let trimmed_name = name.trim();
+    let name_units = trimmed_name.encode_utf16().count();
+    let name_problem = if trimmed_name.is_empty() {
+        Some(NameProblem::Empty)
+    } else if name_units > name_limit {
+        Some(NameProblem::TooLong)
+    } else {
+        None
+    };
+    let description_units = description.trim().encode_utf16().count();
+    DetailsValidation {
+        name_problem,
+        name_limit,
+        description_units,
+        description_limit,
+        description_too_long: description_units > description_limit,
+    }
+}
+
+/// Builds a [`PlaylistPatch`] containing only the fields the listener changed, omitting untouched
+/// fields and using `Some(None)` to clear an existing description.
+fn details_patch(
+    playlist: &Playlist,
+    trimmed_name: &str,
+    initial_description: &str,
+    raw_description: &str,
+) -> PlaylistPatch {
+    let name = (!trimmed_name.is_empty() && trimmed_name != playlist.name)
+        .then(|| trimmed_name.to_owned());
+    let description = match raw_description == initial_description {
+        true => None,
+        false => {
+            let trimmed = raw_description.trim();
+            let wanted = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            (wanted != playlist.description).then_some(wanted)
+        }
+    };
+    PlaylistPatch { name, description }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn managed_playlist(name: &str, description: Option<&str>, revision: u32) -> Playlist {
+        Playlist {
+            id: ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11"),
+            name: name.to_owned(),
+            description: description.map(str::to_owned),
+            owned: true,
+            revision: Some(revision.to_be_bytes().to_vec()),
+            ..Playlist::default()
+        }
+    }
+
+    #[test]
+    fn details_patch_emits_only_changed_fields_and_null_to_clear() {
+        let playlist = managed_playlist("Night", Some("Synth & rain"), 5);
+        assert!(
+            details_patch(&playlist, "Night", "Synth & rain", "Synth & rain").is_empty(),
+            "unchanged fields must not send a patch"
+        );
+        assert_eq!(
+            details_patch(&playlist, "Day", "Synth & rain", "Synth & rain"),
+            PlaylistPatch {
+                name: Some("Day".to_owned()),
+                description: None,
+            }
+        );
+        assert_eq!(
+            details_patch(&playlist, "Night", "Synth & rain", "   "),
+            PlaylistPatch {
+                name: None,
+                description: Some(None),
+            }
+        );
+        assert_eq!(
+            details_patch(&playlist, "Day", "Synth & rain", "  Chill  "),
+            PlaylistPatch {
+                name: Some("Day".to_owned()),
+                description: Some(Some("Chill".to_owned())),
+            }
+        );
+
+        // Leaving an existing multiline description untouched keeps it omitted from the patch.
+        let multiline = managed_playlist("Mix", Some("Line 1\nLine 2"), 9);
+        let initial = single_line(multiline.description.as_deref().unwrap_or_default());
+        assert_eq!(
+            details_patch(&multiline, "Renamed", &initial, &initial),
+            PlaylistPatch {
+                name: Some("Renamed".to_owned()),
+                description: None,
+            }
+        );
+        assert_eq!(multiline.revision, Some(9u32.to_be_bytes().to_vec()));
+    }
+
+    #[test]
+    fn details_validation_counts_utf16_units_for_name_and_description() {
+        let ok = validate_details("Mix", &"😀".repeat(250), 200, 500);
+        assert!(!ok.has_error());
+        assert_eq!(ok.description_units, 500);
+
+        let over_desc = validate_details("Mix", &"😀".repeat(251), 200, 500);
+        assert!(over_desc.has_error());
+        assert!(over_desc.description_too_long);
+        assert_eq!(over_desc.description_units, 502);
+
+        let empty_name = validate_details("   ", "", 200, 500);
+        assert_eq!(empty_name.name_problem, Some(NameProblem::Empty));
+        assert!(empty_name.has_error());
+
+        let long_name = validate_details(&"a".repeat(201), "", 200, 500);
+        assert_eq!(long_name.name_problem, Some(NameProblem::TooLong));
+        assert!(long_name.has_error());
     }
 }
