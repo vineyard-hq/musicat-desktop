@@ -438,6 +438,11 @@ pub(crate) fn released(
         .cloned()
         .collect();
     let named = !credited.is_empty() || !fallback.is_empty();
+    // with every slot filled, the rest of the line is names the cap left out on purpose
+    let fallback = match credited.len() >= CARD_LINKS {
+        true => SharedString::default(),
+        false => fallback,
+    };
     let artists = InlineLinks::artists(id, &credited, fallback, muted)
         .text_size(small)
         .truncate();
