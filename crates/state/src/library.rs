@@ -12,11 +12,13 @@ use anyhow::Context as _;
 use gpui::{App, Context, Entity, SharedString, Task};
 use music::features::{
     EditableLibrary, FolderEdits, OutsideInPlaylists, Pins, PlaylistCovers, PlaylistFiles,
-    PlaylistFolders, PlaylistOrder, PlaylistVisibility, SmartPlaylists, SongArrival, SongFavorites,
+    PlaylistFolders, PlaylistManagement, PlaylistOrder, PlaylistPatch, PlaylistVisibility,
+    SmartPlaylists, SongArrival, SongFavorites,
 };
 use music::{
     Album, Arrival, Catalog, Feature, Features, ImportedPlaylist, ItemId, MediaKind, MusicApi,
-    Page, Pages, PinTargetKind, Playlist, SavedArtist, ScanDepth, Shape, Track, TrackId,
+    Page, Pages, PinTargetKind, Playlist, PlaylistDetail, SavedArtist, ScanDepth, Shape, Track,
+    TrackId,
 };
 use tokio::sync::{Semaphore, oneshot};
 
@@ -1662,6 +1664,9 @@ pub enum LibraryEvent {
     /// A playlist a failed change may have altered in part, or whose cover changed, so a page
     /// showing it loads it again.
     PlaylistChanged(ItemId),
+    /// A playlist whose full details came back from a metadata update, so a page showing it adopts
+    /// the new snapshot immediately.
+    PlaylistUpdated(Arc<PlaylistDetail>),
     /// A remote playlist edit with the revision reported by its provider.
     PlaylistChangedRemotely(ItemId, Option<Vec<u8>>),
     /// The provider answered `open_smart_playlist`; the rules editor reads `smart_editing`.
@@ -3682,6 +3687,24 @@ impl Library {
     }
 
     pub fn rename_playlist(&mut self, id: ItemId, name: String, cx: &mut Context<Self>) {
+        if self
+            .feature::<dyn PlaylistManagement>(Shelf::of(&id), cx)
+            .is_some_and(|management| management.manages(id.as_str()))
+        {
+            let revision = self
+                .playlist(&id)
+                .and_then(|playlist| playlist.revision.clone());
+            self.edit_playlist_details(
+                id,
+                revision,
+                PlaylistPatch {
+                    name: Some(name),
+                    description: None,
+                },
+                cx,
+            );
+            return;
+        }
         let renamed = (id.clone(), name.clone());
         self.mutate_playlist(
             PlaylistMutation {
@@ -3696,6 +3719,47 @@ impl Library {
             move |this, _, cx| {
                 let (id, name) = renamed;
                 this.amend_playlist(&id, |playlist| playlist.name = name, cx);
+            },
+            cx,
+        );
+    }
+
+    /// Saves a playlist's name and/or description through [`PlaylistManagement`] against
+    /// `base_revision`, the revision the listener saw when opening the editor.
+    pub fn edit_playlist_details(
+        &mut self,
+        id: ItemId,
+        base_revision: Option<Vec<u8>>,
+        patch: PlaylistPatch,
+        cx: &mut Context<Self>,
+    ) {
+        if patch.is_empty() {
+            return;
+        }
+        let done = match patch.description.is_some() {
+            true => "toast-playlist-updated",
+            false => "toast-playlist-renamed",
+        };
+        let shelf = Shelf::of(&id);
+        let management = self.feature::<dyn PlaylistManagement>(shelf, cx);
+        self.mutate_playlist(
+            PlaylistMutation {
+                action: "update playlist",
+                done: Some(done),
+                name: None,
+                target: None,
+                shelf,
+                invalidated: vec![id.clone()],
+            },
+            move |_| async move {
+                management
+                    .context("this provider cannot edit playlist details")?
+                    .update_playlist(id.as_str(), base_revision.as_deref(), &patch)
+                    .await
+            },
+            move |this, detail, cx| {
+                this.sync_playlist(&detail.playlist, cx);
+                cx.emit(LibraryEvent::PlaylistUpdated(Arc::new(detail)));
             },
             cx,
         );
@@ -4089,6 +4153,7 @@ impl Library {
         cx.emit(LibraryEvent::TrackAdded {
             playlist: playlist_id.to_owned(),
         });
+        self.refresh_managed_revision(playlist_id, cx);
     }
 
     /// Records tracks a provider took out of a playlist, `dropped_count` rows in all.
@@ -4117,6 +4182,7 @@ impl Library {
             playlist: playlist_id.to_owned(),
             tracks: track_ids,
         });
+        self.refresh_managed_revision(playlist_id, cx);
     }
 
     pub fn remove_from_playlist(
@@ -4317,13 +4383,28 @@ impl Library {
                 if let Some(next) = self.reorders.get_mut(&id) {
                     next.base = order;
                 }
+                self.refresh_managed_revision(&id, cx);
                 cx.emit(LibraryEvent::PlaylistReordered(id));
             }
             Err(error) => {
                 log::warn!("library: cannot reorder a playlist: {error:#}");
-                Toasts::show(Outcome::Failed, "toast-playlist-failed", cx);
                 self.reorders.remove(&id);
-                cx.emit(LibraryEvent::ReorderFailed(id));
+                if music::Gone::of(&error) {
+                    Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
+                    self.forget_playlist(&id, cx);
+                } else {
+                    let key = match music::Conflict::of(&error) {
+                        true => {
+                            if Shelf::of(&id) == Shelf::Streaming {
+                                self.relist(HashMap::from([(id.clone(), None)]), cx);
+                            }
+                            "toast-playlist-conflict"
+                        }
+                        false => "toast-playlist-failed",
+                    };
+                    Toasts::show(Outcome::Failed, key, cx);
+                    cx.emit(LibraryEvent::ReorderFailed(id));
+                }
             }
         }
         if !self.reorders.is_empty() && self.reorder_timer.is_none() {
@@ -4355,17 +4436,44 @@ impl Library {
     }
 
     pub fn delete_playlist(&mut self, id: ItemId, cx: &mut Context<Self>) {
+        let revision = self
+            .playlist(&id)
+            .and_then(|playlist| playlist.revision.clone());
+        self.delete_playlist_at(id, revision, cx);
+    }
+
+    /// Deletes playlist `id`, sending `base_revision` through [`PlaylistManagement`] when the
+    /// provider manages revisions, or falling back to `MusicApi::delete_playlist` otherwise.
+    pub fn delete_playlist_at(
+        &mut self,
+        id: ItemId,
+        base_revision: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
         let deleted = id.clone();
+        let shelf = Shelf::of(&id);
+        let management = self
+            .feature::<dyn PlaylistManagement>(shelf, cx)
+            .filter(|management| management.manages(id.as_str()));
         self.mutate_playlist(
             PlaylistMutation {
                 action: "delete playlist",
                 done: Some("toast-playlist-deleted"),
                 name: None,
                 target: None,
-                shelf: Shelf::of(&id),
+                shelf,
                 invalidated: vec![id.clone()],
             },
-            move |client| async move { client.delete_playlist(id.as_str()).await },
+            move |client| async move {
+                match management {
+                    Some(management) => {
+                        management
+                            .delete_playlist(id.as_str(), base_revision.as_deref())
+                            .await
+                    }
+                    None => client.delete_playlist(id.as_str()).await,
+                }
+            },
             move |this, _, cx| this.forget_playlist(&deleted, cx),
             cx,
         );
@@ -4889,13 +4997,29 @@ impl Library {
                     }
                     Err(error) => {
                         log::warn!("library: cannot {action}: {error:#}");
-                        let key = match music::cover::unusable(&error) {
-                            Some(unusable) => cover_problem(unusable),
-                            None => "toast-playlist-failed",
-                        };
-                        Toasts::show(Outcome::Failed, key, cx);
-                        for id in invalidated {
-                            cx.emit(LibraryEvent::PlaylistChanged(id));
+                        if music::Gone::of(&error) && invalidated.len() == 1 {
+                            Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
+                            if let Some(id) = invalidated.into_iter().next() {
+                                this.forget_playlist(&id, cx);
+                            }
+                        } else {
+                            let key = if music::Conflict::of(&error) {
+                                if shelf == Shelf::Streaming && !invalidated.is_empty() {
+                                    let changed =
+                                        invalidated.iter().cloned().map(|id| (id, None)).collect();
+                                    this.relist(changed, cx);
+                                }
+                                "toast-playlist-conflict"
+                            } else {
+                                match music::cover::unusable(&error) {
+                                    Some(unusable) => cover_problem(unusable),
+                                    None => "toast-playlist-failed",
+                                }
+                            };
+                            Toasts::show(Outcome::Failed, key, cx);
+                            for id in invalidated {
+                                cx.emit(LibraryEvent::PlaylistChanged(id));
+                            }
                         }
                         on_result(this, Err(()), cx);
                     }
@@ -4985,12 +5109,58 @@ impl Library {
 
     /// Forgets a playlist on the shelf and in the pin snapshot, notifying listeners of its removal.
     fn forget_playlist(&mut self, id: &ItemId, cx: &mut Context<Self>) {
+        self.reading.remove(id);
+        self.contents.remove(id);
         if let Some(targets) = self.pin_targets.as_mut() {
             targets.retain(|target| target.kind != PinTargetKind::Playlist || target.id != *id);
         }
         cx.emit(LibraryEvent::PlaylistGone(id.to_owned()));
         self.confirm(Shelf::of(id), OutlineChange::Forget(id.clone()));
         self.drop_playlist(id, cx);
+    }
+
+    /// Updates a listed playlist from a freshly loaded or updated snapshot, preserving its new
+    /// revision along with any cover or visibility the snapshot omitted.
+    pub fn sync_playlist(&mut self, fresh: &Playlist, cx: &mut Context<Self>) {
+        let mut changed = false;
+        self.amend_playlist_quietly(&fresh.id, |listed| {
+            let mut updated = fresh.clone();
+            if updated.cover.is_none() {
+                updated.cover.clone_from(&listed.cover);
+            }
+            if updated.owner.is_empty() {
+                updated.owner.clone_from(&listed.owner);
+            }
+            if updated.owner_id.is_empty() {
+                updated.owner_id.clone_from(&listed.owner_id);
+            }
+            if updated.description.is_none()
+                && updated.revision.is_some()
+                && updated.revision == listed.revision
+            {
+                updated.description.clone_from(&listed.description);
+            }
+            updated.public = listed.public;
+            if *listed != updated {
+                *listed = updated;
+                changed = true;
+            }
+        });
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Refreshes a managed streaming playlist's listing after a track write so its stored revision
+    /// catches up to the server's new revision before a follow-up edit or delete.
+    fn refresh_managed_revision(&mut self, id: &ItemId, cx: &mut Context<Self>) {
+        if Shelf::of(id) == Shelf::Streaming
+            && self
+                .feature::<dyn PlaylistManagement>(Shelf::Streaming, cx)
+                .is_some_and(|management| management.manages(id.as_str()))
+        {
+            self.relist(HashMap::from([(id.clone(), None)]), cx);
+        }
     }
 
     fn drop_playlist(&mut self, id: &ItemId, cx: &mut Context<Self>) {
