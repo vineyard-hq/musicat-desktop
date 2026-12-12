@@ -434,16 +434,10 @@ pub(crate) fn released(
     let credited: Vec<ArtistRef> = artists
         .iter()
         .filter(|artist| !artist.name.is_empty())
-        .take(CARD_LINKS)
         .cloned()
         .collect();
     let named = !credited.is_empty() || !fallback.is_empty();
-    // with every slot filled, the rest of the line is names the cap left out on purpose
-    let fallback = match credited.len() >= CARD_LINKS {
-        true => SharedString::default(),
-        false => fallback,
-    };
-    let artists = InlineLinks::artists(id, &credited, fallback, muted)
+    let artists = InlineLinks::artists_up_to(id, &credited, fallback, muted, CARD_LINKS)
         .text_size(small)
         .truncate();
 

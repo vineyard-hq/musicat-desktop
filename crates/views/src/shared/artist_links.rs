@@ -22,6 +22,16 @@ pub(crate) trait ArtistLinks {
         fallback: impl Into<SharedString>,
         color: Hsla,
     ) -> Self;
+
+    /// Like `artists`, but keeps only the first `limit` items of the line, counting a run of
+    /// plain names as one, for a caption too narrow to show the rest.
+    fn artists_up_to(
+        id: impl Into<SharedString>,
+        artists: &[ArtistRef],
+        fallback: impl Into<SharedString>,
+        color: Hsla,
+        limit: usize,
+    ) -> Self;
 }
 
 impl ArtistLinks for InlineLinks {
@@ -31,8 +41,18 @@ impl ArtistLinks for InlineLinks {
         fallback: impl Into<SharedString>,
         color: Hsla,
     ) -> Self {
+        Self::artists_up_to(id, artists, fallback, color, usize::MAX)
+    }
+
+    fn artists_up_to(
+        id: impl Into<SharedString>,
+        artists: &[ArtistRef],
+        fallback: impl Into<SharedString>,
+        color: Hsla,
+        limit: usize,
+    ) -> Self {
         let fallback = fallback.into();
-        InlineLinks::new(id, credited(artists, &fallback), fallback, color)
+        InlineLinks::new(id, credited(artists, &fallback, limit), fallback, color)
             .on_click(|id, cx| navigate(Destination::Artist(id), cx))
             .on_rest(|id, resting, cx| rest(Peek::Artist(routed(&id)), Spot::Link, resting, cx))
             .on_secondary(|link, event, window, cx| {
@@ -65,8 +85,9 @@ impl ArtistLinks for InlineLinks {
 /// The links of a credit line whose structured artists are `artists` and whose full text is
 /// `line`. When every artist appears whole and in order between ", " separators, the text no
 /// artist claims stays as plain, unlinked items, so a credit the structure lost still shows. Any
-/// other line, such as one joined with " & ", shows the artists alone.
-fn credited(artists: &[ArtistRef], line: &str) -> Vec<InlineLink> {
+/// other line, such as one joined with " & ", shows the artists alone. Only the first `limit`
+/// links are kept, counted after the matching so a plain name keeps its place.
+fn credited(artists: &[ArtistRef], line: &str, limit: usize) -> Vec<InlineLink> {
     let linked = |artist: &ArtistRef| {
         InlineLink::new(
             artist.name.clone(),
@@ -104,11 +125,12 @@ fn credited(artists: &[ArtistRef], line: &str) -> Vec<InlineLink> {
         rest = after;
     }
     if pending.peek().is_some() {
-        return artists.iter().map(linked).collect();
+        return artists.iter().take(limit).map(linked).collect();
     }
     if !plain.is_empty() {
         links.push(InlineLink::new(plain, None));
     }
+    links.truncate(limit);
     links
 }
 
@@ -127,7 +149,7 @@ mod tests {
     }
 
     fn shown(artists: &[ArtistRef], line: &str) -> Vec<(String, bool)> {
-        credited(artists, line)
+        credited(artists, line, usize::MAX)
             .into_iter()
             .map(|link| (link.label.to_string(), link.value.is_some()))
             .collect()
@@ -147,6 +169,19 @@ mod tests {
         assert_eq!(
             shown(&[artist("Earth, Wind & Fire")], "Earth, Wind & Fire, B"),
             [label("Earth, Wind & Fire", true), label("B", false)]
+        );
+    }
+
+    #[test]
+    fn caps_after_matching() {
+        let shown = credited(&[artist("A"), artist("C"), artist("D")], "A, B, C, D", 3)
+            .into_iter()
+            .map(|link| (link.label.to_string(), link.value.is_some()))
+            .collect::<Vec<_>>();
+        let label = |name: &str, linked| (name.to_owned(), linked);
+        assert_eq!(
+            shown,
+            [label("A", true), label("B", false), label("C", true)]
         );
     }
 
