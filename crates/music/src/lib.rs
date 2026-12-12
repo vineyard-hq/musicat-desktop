@@ -21,6 +21,7 @@ pub mod progress;
 mod redact;
 pub mod smart;
 pub mod stations;
+pub mod sync;
 pub mod tls;
 pub use item_id::ItemId;
 mod track_id;

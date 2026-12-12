@@ -17,6 +17,10 @@ pub(crate) struct Me {
     /// send the field, which reads as `false`.
     #[serde(default)]
     pub(crate) library_sync: bool,
+    /// Whether the API keeps this account's listening history and playback state across devices.
+    /// An API that predates playback sync does not send the field, which reads as `false`.
+    #[serde(default)]
+    pub(crate) playback_sync: bool,
 }
 
 /// Asks the API at `api` which account `access_token` signs in to.

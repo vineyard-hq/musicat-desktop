@@ -60,6 +60,25 @@ struct Entry {
     added_at: Option<String>,
 }
 
+/// One YouTube Music song on the wire, in the same shape as a library track: shared between
+/// library saves, listening history sync and playback sync.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub(super) struct Song {
+    pub(super) source: String,
+    pub(super) provider_id: String,
+    pub(super) title: String,
+    #[serde(default)]
+    pub(super) artists: Option<String>,
+    #[serde(default)]
+    pub(super) artist_refs: Vec<Credited>,
+    #[serde(default)]
+    pub(super) album: Option<String>,
+    #[serde(default)]
+    pub(super) duration_ms: Option<u32>,
+    #[serde(default)]
+    pub(super) artwork_url: Option<String>,
+}
+
 /// The body of `PUT /library/:kind`.
 #[derive(Debug, PartialEq, Serialize)]
 struct Item {
@@ -176,7 +195,7 @@ impl AccountApi {
     /// Refuses a write the account's API would not keep, before anything is sent.
     fn library_sync(&self) -> Result<()> {
         anyhow::ensure!(
-            self.0.account.library_sync,
+            self.0.client.library_sync(),
             "the musicat account does not keep a library"
         );
         Ok(())
@@ -185,7 +204,7 @@ impl AccountApi {
     /// Every saved item of `kind`, newest first, read page by page. Nothing is asked of an API
     /// that does not keep a library.
     async fn library(&self, kind: Kind) -> Result<Vec<Entry>> {
-        if !self.0.account.library_sync {
+        if !self.0.client.library_sync() {
             return Ok(Vec::new());
         }
         let mut entries = Vec::new();
@@ -261,17 +280,7 @@ impl Entry {
     /// kept line says more than they do, as for an item saved before credits were kept or with
     /// more artists than the API keeps. The line is never split into names.
     fn credits(&self) -> (String, Vec<ArtistRef>) {
-        let refs = artist_refs(&self.artist_refs);
-        let kept = self.artists.clone().unwrap_or_default();
-        let joined = refs
-            .iter()
-            .map(|artist| artist.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        match !refs.is_empty() && joined.starts_with(kept.as_str()) {
-            true => (joined, refs),
-            false => (kept, refs),
-        }
+        merged_credits(self.artists.as_deref(), &self.artist_refs)
     }
 
     /// The saved song as a song of the catalogue, playable by its video id. `None` for a row
@@ -320,20 +329,76 @@ impl Entry {
     }
 }
 
+impl Song {
+    /// The wire song for a YouTube Music song of the account's own catalog, with its text cut to
+    /// what the API keeps. Refuses local files, radio stations, outside songs, non-video ids and
+    /// untitled tracks.
+    pub(super) fn of_track(track: &Track) -> Result<Self> {
+        let Some(id) = track.provider_id().filter(|id| video_id(id)) else {
+            anyhow::bail!("the musicat api keeps only youtube music songs by their video id");
+        };
+        let title = fit(&track.name, TITLE_LENGTH);
+        anyhow::ensure!(!title.is_empty(), "a song needs its title to be saved");
+        Ok(Self {
+            source: YOUTUBE_MUSIC.to_owned(),
+            provider_id: id.to_owned(),
+            title,
+            artists: some(fit(&track.artists, TITLE_LENGTH)),
+            artist_refs: credits(&track.artist_refs),
+            album: some(fit(&track.album, TITLE_LENGTH)),
+            duration_ms: u32::try_from(track.duration.as_millis())
+                .ok()
+                .filter(|ms| (1..=i32::MAX as u32).contains(ms)),
+            artwork_url: track
+                .cover
+                .as_deref()
+                .filter(|url| artwork(url))
+                .map(str::to_owned),
+        })
+    }
+
+    /// Whether `track` can be encoded as a wire song without sending anything.
+    pub(super) fn accepts(track: &Track) -> bool {
+        track.provider_id().is_some_and(video_id) && !fit(&track.name, TITLE_LENGTH).is_empty()
+    }
+
+    /// The wire song as a playable catalog [`Track`], setting `added_at` when given. `None` for
+    /// any source other than `youtube_music` or a non-video id.
+    pub(super) fn track(&self, added_at: Option<i64>) -> Option<Track> {
+        if self.source != YOUTUBE_MUSIC || !video_id(&self.provider_id) {
+            return None;
+        }
+        let (artists, refs) = merged_credits(self.artists.as_deref(), &self.artist_refs);
+        let cover = self.artwork_url.clone().filter(|url| artwork(url));
+        Some(Track {
+            id: Some(TrackId::Provider(self.provider_id.clone())),
+            playable: true,
+            name: self.title.clone(),
+            artists: artists.into(),
+            artist_refs: refs.into(),
+            album: self.album.clone().unwrap_or_default().into(),
+            cover: cover.map(Into::into),
+            duration: Duration::from_millis(self.duration_ms.unwrap_or(0).into()),
+            added_at,
+            ..Track::default()
+        })
+    }
+}
+
 impl Item {
     /// The item for a song of the catalogue, with its text cut to what the API keeps.
     fn of_track(track: &Track) -> Result<Self> {
-        let Some(id) = track.provider_id().filter(|id| video_id(id)) else {
-            anyhow::bail!("the musicat library keeps only youtube music songs by their video id");
-        };
-        let mut item = Self::named(id, &track.name, track.cover.as_deref())?;
-        item.artists = some(fit(&track.artists, TITLE_LENGTH));
-        item.artist_refs = credits(&track.artist_refs);
-        item.album = some(fit(&track.album, TITLE_LENGTH));
-        item.duration_ms = u32::try_from(track.duration.as_millis())
-            .ok()
-            .filter(|ms| (1..=i32::MAX as u32).contains(ms));
-        Ok(item)
+        let song = Song::of_track(track)?;
+        Ok(Self {
+            source: YOUTUBE_MUSIC,
+            provider_id: song.provider_id,
+            title: song.title,
+            artists: song.artists,
+            artist_refs: song.artist_refs,
+            album: song.album,
+            duration_ms: song.duration_ms,
+            artwork_url: song.artwork_url,
+        })
     }
 
     fn of_album(id: &str, album: &Album) -> Result<Self> {
@@ -396,6 +461,23 @@ fn older(before: Option<i64>, next: Option<&str>) -> Result<Option<i64>> {
         "the musicat api sent a library cursor that does not go back"
     );
     Ok(Some(cursor))
+}
+
+/// The saved credits, and the line that names them: the joined names in full unless the kept
+/// line says more than they do, as for an item saved before credits were kept or with more
+/// artists than the API keeps. The line is never split into names.
+fn merged_credits(kept: Option<&str>, stored: &[Credited]) -> (String, Vec<ArtistRef>) {
+    let refs = artist_refs(stored);
+    let kept = kept.unwrap_or_default();
+    let joined = refs
+        .iter()
+        .map(|artist| artist.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    match !refs.is_empty() && joined.starts_with(kept) {
+        true => (joined, refs),
+        false => (kept.to_owned(), refs),
+    }
 }
 
 /// `text`, or `None` when it is empty.

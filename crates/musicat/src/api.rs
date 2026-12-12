@@ -19,12 +19,14 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
-use music::features::{OutsideInPlaylists, PlaylistOrder, SongFavorites};
+use music::features::{
+    HistorySync, OutsideInPlaylists, PlaybackSync, PlaylistOrder, SongFavorites,
+};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
-    CoverSize, Credit, Feed, Found, Genre, GenreDetail, GenreSection, HomeFeed, ItemId, MediaKind,
-    MusicApi, Playlist, PlaylistDetail, PlaylistPreview, ProviderSession, SavedArtist, SearchPart,
-    Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
+    CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail, GenreSection, HomeFeed, ItemId,
+    MediaKind, MusicApi, Playlist, PlaylistDetail, PlaylistPreview, ProviderSession, SavedArtist,
+    SearchPart, Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
 };
 use reqwest::header::ACCEPT;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -34,6 +36,7 @@ use tokio::sync::mpsc::Sender;
 use uuid::Uuid;
 
 mod library;
+mod sync;
 
 /// How long one request to the API may take, and how long it may take to connect.
 const REQUEST_WAIT: Duration = Duration::from_secs(20);
@@ -69,25 +72,63 @@ pub(crate) fn session(
         display_name: account.label().to_owned(),
         avatar: None,
     };
-    let api = AccountApi(Arc::new(Inner {
-        account,
-        base: config.api,
+    let client = ApiClient::new(account, config.api);
+    let api = Arc::new(AccountApi(Arc::new(Inner {
+        client: client.clone(),
         catalog: catalog.api,
-        rejected: AtomicBool::new(false),
         removed: Mutex::default(),
-    }));
+    })));
+    let features = register_sync(
+        catalog
+            .features
+            .with::<dyn OutsideInPlaylists>(api.clone())
+            .with::<dyn PlaylistOrder>(api.clone())
+            .with::<dyn SongFavorites>(api.clone()),
+        &client,
+    );
     ProviderSession {
         profile,
-        features: catalog
-            .features
-            .with::<dyn OutsideInPlaylists>(Arc::new(api.clone()))
-            .with::<dyn PlaylistOrder>(Arc::new(api.clone()))
-            .with::<dyn SongFavorites>(Arc::new(api.clone())),
-        api: Arc::new(api),
+        features,
+        api,
         playback: catalog.playback,
         shape: Shape::Saved,
         authenticated: true,
     }
+}
+
+/// Registers cross-device sync features on `features` only when the account's API advertises
+/// `playback_sync` in `GET /me`.
+pub(super) fn register_sync(features: Features, client: &ApiClient) -> Features {
+    if !client.playback_sync() {
+        return features;
+    }
+    let sync = Arc::new(sync::SyncApi::new(client.clone()));
+    features
+        .with::<dyn HistorySync>(sync.clone())
+        .with::<dyn PlaybackSync>(sync)
+}
+
+/// Shared authenticated transport to the Musicat API. Clones share one account and one
+/// credential-rejection flag across playlists, library and cross-device sync.
+#[derive(Clone)]
+pub(super) struct ApiClient(Arc<ClientInner>);
+
+struct ClientInner {
+    credentials: Credentials,
+    /// The API's base address with no trailing slash.
+    base: String,
+    /// Whether the sign-in service or the API turned the account's credentials away, which
+    /// makes the session stale so the app restores it, or asks for a new sign-in.
+    rejected: AtomicBool,
+}
+
+enum Credentials {
+    Account(identity::Account),
+    #[cfg(test)]
+    Test {
+        token: String,
+        playback_sync: bool,
+    },
 }
 
 /// The Musicat API as the signed-in account sees it. Clones share the account.
@@ -95,15 +136,10 @@ pub(crate) fn session(
 struct AccountApi(Arc<Inner>);
 
 struct Inner {
-    account: identity::Account,
-    /// The API's base address with no trailing slash.
-    base: String,
+    client: ApiClient,
     /// The public catalogue every read beyond the account's own playlists goes to. It is a guest
     /// client, so it is never handed the account's token or a Musicat playlist id.
     catalog: Arc<dyn MusicApi>,
-    /// Whether the sign-in service or the API turned the account's credentials away, which
-    /// makes the session stale so the app restores it, or asks for a new sign-in.
-    rejected: AtomicBool,
     /// The rows this account's removals took out, kept so an Undo puts a song back exactly as it
     /// was, artist ids included, which the page's [`Track`] does not carry.
     removed: Mutex<Removed>,
@@ -176,11 +212,11 @@ struct Replace<'a> {
 
 /// What the API says when it refuses.
 #[derive(Default, Deserialize)]
-struct Refusal {
+pub(super) struct Refusal {
     #[serde(default)]
-    error: String,
+    pub(super) error: String,
     #[serde(default)]
-    message: String,
+    pub(super) message: String,
 }
 
 /// Where a playlist id read at the boundary lives. A Musicat id, which is a UUID, is one of the
@@ -192,7 +228,75 @@ enum Held<'a> {
     Catalog(&'a str),
 }
 
-impl AccountApi {
+impl ApiClient {
+    fn new(account: identity::Account, base: String) -> Self {
+        Self(Arc::new(ClientInner {
+            credentials: Credentials::Account(account),
+            base,
+            rejected: AtomicBool::new(false),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(base: String, token: impl Into<String>, playback_sync: bool) -> Self {
+        Self(Arc::new(ClientInner {
+            credentials: Credentials::Test {
+                token: token.into(),
+                playback_sync,
+            },
+            base,
+            rejected: AtomicBool::new(false),
+        }))
+    }
+
+    pub(super) fn alive(&self) -> bool {
+        !self.0.rejected.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn library_sync(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.library_sync,
+            #[cfg(test)]
+            Credentials::Test { .. } => false,
+        }
+    }
+
+    pub(super) fn playback_sync(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.playback_sync,
+            #[cfg(test)]
+            Credentials::Test { playback_sync, .. } => *playback_sync,
+        }
+    }
+
+    fn account_id(&self) -> &str {
+        match &self.0.credentials {
+            Credentials::Account(account) => &account.id,
+            #[cfg(test)]
+            Credentials::Test { .. } => "test-account",
+        }
+    }
+
+    fn account_label(&self) -> &str {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.label(),
+            #[cfg(test)]
+            Credentials::Test { .. } => "Test",
+        }
+    }
+
+    pub(super) fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.0.base)
+    }
+
+    async fn bearer(&self) -> Result<String> {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.bearer().await,
+            #[cfg(test)]
+            Credentials::Test { token, .. } => Ok(token.clone()),
+        }
+    }
+
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.send(http()?.get(self.url(path))).await
     }
@@ -207,21 +311,18 @@ impl AccountApi {
             .await
     }
 
-    fn removed(&self) -> std::sync::MutexGuard<'_, Removed> {
-        self.0
-            .removed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.0.base)
+    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+        self.send_refusing(request, refused).await
     }
 
     /// Sends `request` with the account's access token and reads the answer, turning a refusal
-    /// into an error that says why.
-    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
-        let token = match self.0.account.bearer().await {
+    /// into an error through `on_refusal`.
+    pub(super) async fn send_refusing<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
+    ) -> Result<T> {
+        let token = match self.bearer().await {
             Ok(token) => token,
             // the sign-in has ended, so the app asks for a new one
             Err(error) if identity::Problem::of(&error) == Some(identity::Problem::Refused) => {
@@ -247,7 +348,29 @@ impl AccountApi {
             self.0.rejected.store(true, Ordering::Relaxed);
         }
         let refusal = response.json().await.unwrap_or_default();
-        Err(refused(status, refusal))
+        Err(on_refusal(status, refusal))
+    }
+}
+
+impl AccountApi {
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.0.client.get(path).await
+    }
+
+    async fn write<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        self.0.client.write(method, path, body).await
+    }
+
+    fn removed(&self) -> std::sync::MutexGuard<'_, Removed> {
+        self.0
+            .removed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn sheet(&self, id: Uuid) -> Result<Sheet> {
@@ -297,8 +420,8 @@ impl AccountApi {
         Playlist {
             id: ItemId::provider(id),
             name,
-            owner: self.0.account.label().to_owned(),
-            owner_id: self.0.account.id.clone(),
+            owner: self.0.client.account_label().to_owned(),
+            owner_id: self.0.client.account_id().to_owned(),
             owned: true,
             track_count,
             modified_at: music::iso_8601_to_epoch(Some(updated_at)),
@@ -386,7 +509,7 @@ impl MusicApi for AccountApi {
     /// Stale once the credentials were turned away, so the heartbeat restores the session from
     /// the keychain. A request that only failed to get through leaves it alive.
     fn alive(&self) -> bool {
-        !self.0.rejected.load(Ordering::Relaxed)
+        self.0.client.alive()
     }
 
     fn cover_at(&self, cover: &str, size: CoverSize) -> Option<String> {
@@ -407,8 +530,8 @@ impl MusicApi for AccountApi {
 
     async fn profile(&self) -> Result<UserProfile> {
         Ok(UserProfile {
-            id: self.0.account.id.clone(),
-            display_name: self.0.account.label().to_owned(),
+            id: self.0.client.account_id().to_owned(),
+            display_name: self.0.client.account_label().to_owned(),
             avatar: None,
         })
     }
@@ -953,7 +1076,7 @@ impl Removed {
 
 /// The client every request goes through: no redirects, so the token never follows one, and
 /// bounded waits.
-fn http() -> Result<&'static Client> {
+pub(super) fn http() -> Result<&'static Client> {
     static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -973,8 +1096,13 @@ fn playlist_uuid(id: &str) -> Result<Uuid> {
     Uuid::parse_str(id).context("not a musicat playlist id")
 }
 
-/// What a refusal of the API means, as an error a caller can act on.
-fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
+/// Builds an error from an API refusal, attaching shared auth and rate-limit contexts before
+/// handing other statuses to `map`.
+pub(super) fn refusal_with(
+    status: StatusCode,
+    refusal: Refusal,
+    map: fn(StatusCode, anyhow::Error) -> anyhow::Error,
+) -> anyhow::Error {
     let said = anyhow!(
         "the musicat api answered {status}: {} {}",
         refusal.error,
@@ -984,13 +1112,21 @@ fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             said.context(SignInFailure(SignInProblem::Credentials))
         }
+        StatusCode::TOO_MANY_REQUESTS => said.context(Throttled),
+        _ => map(status, said),
+    }
+}
+
+/// What a refusal of the API means on playlist and library routes, as an error a caller can act
+/// on.
+fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
+    refusal_with(status, refusal, |status, said| match status {
         StatusCode::NOT_FOUND => said.context("musicat has no such playlist"),
         StatusCode::CONFLICT => {
             said.context("the playlist changed somewhere else, so nothing was saved")
         }
-        StatusCode::TOO_MANY_REQUESTS => said.context(Throttled),
         _ => said,
-    }
+    })
 }
 
 /// `rows` with `added` at the end, each song the list holds already left where it is. `None`
