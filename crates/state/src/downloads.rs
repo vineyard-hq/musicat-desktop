@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use storage::Database;
 
 use crate::catalog::CatalogSource;
+use crate::session::StorageScope;
 use crate::{
     Collection, Io, Library, LibraryEvent, Network, Outcome, Playback, Reconnected, Session,
     SessionEvent, SessionState, Shelf, Target, Toast, Toasts, join,
@@ -37,6 +39,79 @@ const SYNC_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long a change made in Sonora waits before its playlists are listed again, so a run of
 /// likes or adds costs one listing.
 const SYNC_SETTLE: Duration = Duration::from_secs(5);
+
+/// Serialises every SQLite read, write and purge of the downloads tables so a late write queued
+/// before an explicit sign-out or scoped removal never lands after it, and a read or write after
+/// a purge never sees or loses rows to a pending purge.
+static FENCES: Mutex<Option<Fences>> = Mutex::new(None);
+/// Counts purges so each pending purge has a unique id.
+static PURGES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Fences {
+    global_epoch: u64,
+    provider_epochs: HashMap<String, u64>,
+    pending: Vec<PendingPurge>,
+}
+
+/// The purge counts for one provider list when a session adopted it, checked under [`FENCES`]
+/// before any write lands.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Stamp {
+    global: u64,
+    provider: u64,
+}
+
+impl Fences {
+    fn stamp(&self, provider: &str) -> Stamp {
+        Stamp {
+            global: self.global_epoch,
+            provider: self.provider_epochs.get(provider).copied().unwrap_or(0),
+        }
+    }
+}
+
+struct PendingPurge {
+    id: u64,
+    database: Database,
+    provider: Option<String>,
+}
+
+impl PendingPurge {
+    fn covers(&self, provider: &str) -> bool {
+        self.provider.as_deref().is_none_or(|own| own == provider)
+    }
+
+    fn run(&self) -> bool {
+        let cleared = (|| -> Result<()> {
+            let connection = self
+                .database
+                .open()
+                .context("cannot open the downloads list")?;
+            match &self.provider {
+                Some(provider) => {
+                    connection.execute(
+                        "DELETE FROM downloads WHERE provider = ?",
+                        params![provider],
+                    )?;
+                    connection.execute(
+                        "DELETE FROM downloaded_sets WHERE provider = ?",
+                        params![provider],
+                    )?;
+                }
+                None => {
+                    connection
+                        .execute_batch("DELETE FROM downloads; DELETE FROM downloaded_sets;")?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = &cleared {
+            log::warn!("downloads: cannot purge the downloads list: {error:#}");
+        }
+        cleared.is_ok()
+    }
+}
 
 /// Where one track stands on its way to being downloaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +285,9 @@ pub struct Downloads {
     /// Whose lists below these are: the provider's, and the account's within it for a
     /// provider that keeps downloads per account, as [`Session::downloads_list`] names them.
     provider: Option<Arc<str>>,
+    /// The purge stamp of `provider` when it was adopted or last cleared, checked before every
+    /// SQLite write so a late write from before a purge never lands after it.
+    stamp: Stamp,
     tracks: HashMap<String, Entry>,
     sets: HashMap<(Collection, ItemId), Set>,
     /// The songs picked one by one this run while they are still to download, so the list of
@@ -345,6 +423,7 @@ impl Downloads {
             },
             io,
             provider: None,
+            stamp: Stamp::default(),
             tracks: HashMap::new(),
             sets: HashMap::new(),
             songs: HashMap::new(),
@@ -814,8 +893,8 @@ impl Downloads {
             self.songs.remove(id);
         }
         if !kept.is_empty() {
-            let provider = provider.clone();
-            self.write(move |store| store.unpin(&provider, &kept));
+            let target = provider.clone();
+            self.write_for(provider.clone(), move |store| store.unpin(&target, &kept));
         }
         self.drop_tracks(provider, &gone, Removal::Unpinned, cx);
         cx.emit(DownloadsChanged);
@@ -850,12 +929,13 @@ impl Downloads {
             self.sets.remove(key);
         }
         self.drop_tracks(provider.clone(), ids, removal, cx);
-        self.write(move |store| {
+        let target = provider.clone();
+        self.write_for(provider, move |store| {
             for (kind, id, set) in &kept {
-                store.keep_set(&provider, *kind, id.as_str(), set)?;
+                store.keep_set(&target, *kind, id.as_str(), set)?;
             }
             for (kind, id) in &emptied {
-                store.forget_set(&provider, *kind, id.as_str())?;
+                store.forget_set(&target, *kind, id.as_str())?;
             }
             Ok(())
         });
@@ -882,27 +962,43 @@ impl Downloads {
             .collect();
         self.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
         let id = id.to_string();
-        self.write(move |store| store.forget_set(&provider, kind, &id));
+        let target = provider.clone();
+        self.write_for(provider, move |store| {
+            store.forget_set(&target, kind, &id)
+        });
         cx.emit(DownloadsChanged);
         cx.notify();
     }
 
-    /// Removes every download of every provider, files and lists alike. The ones under way are
-    /// removed again as they end.
+    /// Removes every download in the active storage scope, files and lists alike. On a Musicat
+    /// account only that account's downloads go, leaving other accounts and services untouched.
+    /// Downloads under way are fenced from landing and removed again if any finish.
     pub fn remove_all(&mut self, cx: &mut Context<Self>) {
-        self.tracks.clear();
-        self.songs.clear();
-        self.sets.clear();
-        self.queue.clear();
-        for (_, run) in self.running.drain() {
-            self.abandoned.insert(run.serial, run.task);
+        match self.session.read(cx).storage_scope() {
+            StorageScope::None => return,
+            StorageScope::Account { provider, account } => {
+                let list: Arc<str> = format!("{provider}/{account}").into();
+                self.clear_active();
+                let purge = forget_provider(self.store.database.clone(), list.to_string());
+                if self.provider.as_deref() == Some(&*list) {
+                    self.stamp = stamp_of(&list);
+                }
+                self.playback.update(cx, |playback, cx| {
+                    playback.remove_account_downloads(provider, account, cx)
+                });
+                drop(self.io.spawn_blocking(purge));
+            }
+            StorageScope::All => {
+                self.clear_active();
+                let purge = forget_all(self.store.database.clone());
+                if let Some(provider) = &self.provider {
+                    self.stamp = stamp_of(provider);
+                }
+                self.playback
+                    .update(cx, |playback, cx| playback.remove_downloads(cx));
+                drop(self.io.spawn_blocking(purge));
+            }
         }
-        self.failed.clear();
-        self.stalled.clear();
-        self.fetching.clear();
-        self.playback
-            .update(cx, |playback, cx| playback.remove_downloads(cx));
-        self.write(|store| store.forget_everything());
         cx.emit(DownloadsChanged);
         cx.notify();
     }
@@ -1233,11 +1329,12 @@ impl Downloads {
                 Some((id, entry.single))
             })
             .collect();
-        self.write(move |store| {
+        let target = provider.clone();
+        self.write_for(provider, move |store| {
             if let Some((kind, id, set)) = &set {
-                store.keep_set(&provider, *kind, id.as_str(), set)?;
+                store.keep_set(&target, *kind, id.as_str(), set)?;
             }
-            store.enlist(&provider, &rows)
+            store.enlist(&target, &rows)
         });
     }
 
@@ -1367,7 +1464,8 @@ impl Downloads {
                 {
                     entry.done = true;
                     let done = id.clone();
-                    self.write(move |store| store.done(&provider, &done));
+                    let target = provider.clone();
+                    self.write_for(provider, move |store| store.done(&target, &done));
                     cx.emit(DownloadsChanged);
                 }
             }
@@ -1515,7 +1613,8 @@ impl Downloads {
         }
         self.queue.retain(|id| !ids.contains(id));
         let ids = ids.to_vec();
-        self.write(move |store| store.forget(&provider, &ids));
+        let target = provider.clone();
+        self.write_for(provider, move |store| store.forget(&target, &ids));
         self.pump(cx);
     }
 
@@ -1571,13 +1670,18 @@ impl Downloads {
             return;
         };
         self.provider = Some(provider.clone());
+        let stamp = stamp_of(&provider);
+        self.stamp = stamp;
         let store = self.store.clone();
         let read = provider.clone();
         let request = self.io.spawn_blocking(move || store.restore(&read));
         self.restore = Some(cx.spawn(async move |this, cx| {
             let restored = join(request).await;
             this.update(cx, |this, cx| {
-                if this.provider.as_ref() != Some(&provider) {
+                if this.provider.as_ref() != Some(&provider)
+                    || this.stamp != stamp
+                    || stamp_of(&provider) != stamp
+                {
                     return;
                 }
                 match restored {
@@ -1609,15 +1713,16 @@ impl Downloads {
         }));
     }
 
-    /// Forgets the lists of the provider that was up. The names of songs picked one by one stay,
-    /// since the list read when that provider is back names only their ids.
-    fn clear(&mut self, cx: &mut Context<Self>) {
-        self.provider = None;
+    /// Clears the in-memory lists and background work of the current provider while keeping
+    /// `self.provider` selected, for `remove_all`.
+    fn clear_active(&mut self) {
         self.tracks.clear();
+        self.songs.clear();
         self.sets.clear();
         self.queue.clear();
-        self.running.clear();
-        self.abandoned.clear();
+        for (_, run) in self.running.drain() {
+            self.abandoned.insert(run.serial, run.task);
+        }
         self.ticker = None;
         self.resting = None;
         self.refusals = 0;
@@ -1635,6 +1740,14 @@ impl Downloads {
         self.checking = None;
         self.settling = None;
         self.synced_at = None;
+    }
+
+    /// Forgets the lists of the provider that was up.
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.provider = None;
+        self.stamp = Stamp::default();
+        self.clear_active();
+        self.abandoned.clear();
         cx.emit(DownloadsChanged);
         cx.notify();
     }
@@ -1669,13 +1782,30 @@ impl Downloads {
         }));
     }
 
-    /// Runs one write on a blocking thread and logs what went wrong. Writes land in the order
-    /// they were asked for, since a later one may undo an earlier. The lists in memory are
-    /// already right, so nothing waits on it.
-    fn write(&self, edit: impl FnOnce(&Store) -> Result<()> + Send + 'static) {
+    /// Runs one write for `provider` on a blocking thread and logs what went wrong. Writes land
+    /// in the order they were asked for, since a later one may undo an earlier, and are dropped
+    /// if a purge moved `provider`'s stamp on since this session adopted it.
+    fn write_for(
+        &self,
+        provider: Arc<str>,
+        edit: impl FnOnce(&Store) -> Result<()> + Send + 'static,
+    ) {
+        let stamp = self.stamp;
+        let fenced = move |store: &Store| {
+            let mut guard = fences();
+            if let Some(state) = guard.as_mut() {
+                if state.stamp(&provider) != stamp {
+                    return Ok(());
+                }
+                if !run_pending(state, &provider) {
+                    return Ok(());
+                }
+            }
+            edit(store)
+        };
         let store = self.store.clone();
         let mut writes = store.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        writes.edits.push_back(Box::new(edit));
+        writes.edits.push_back(Box::new(fenced));
         if writes.draining {
             return;
         }
@@ -1706,6 +1836,71 @@ enum Removal {
     Unpinned,
     /// The provider no longer serves it: the file and its cached copies go.
     Revoked,
+}
+
+/// Arms a late-write fence for `provider` at once and returns the blocking SQLite delete of
+/// that provider's rows in `downloads` and `downloaded_sets`, leaving every other provider and
+/// account alone.
+pub(crate) fn forget_provider(
+    database: Database,
+    provider: String,
+) -> impl FnOnce() + Send + 'static {
+    arm_purge(database, Some(provider))
+}
+
+/// Arms a late-write fence for every provider at once and returns the blocking SQLite delete of
+/// every row in `downloads` and `downloaded_sets`.
+fn forget_all(database: Database) -> impl FnOnce() + Send + 'static {
+    arm_purge(database, None)
+}
+
+fn arm_purge(database: Database, provider: Option<String>) -> impl FnOnce() + Send + 'static {
+    let id = PURGES.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut guard = fences();
+        let state = guard.get_or_insert_with(Fences::default);
+        match &provider {
+            Some(provider) => {
+                *state.provider_epochs.entry(provider.clone()).or_default() += 1;
+            }
+            None => state.global_epoch += 1,
+        }
+        state.pending.push(PendingPurge {
+            id,
+            database,
+            provider,
+        });
+    }
+    move || {
+        let mut guard = fences();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if let Some(at) = state.pending.iter().position(|purge| purge.id == id)
+            && state.pending[at].run()
+        {
+            state.pending.remove(at);
+        }
+    }
+}
+
+/// Runs every pending purge covering `provider`, answering whether all of them succeeded so a
+/// following read or write is safe.
+fn run_pending(state: &mut Fences, provider: &str) -> bool {
+    state
+        .pending
+        .retain(|purge| !(purge.covers(provider) && purge.run()));
+    !state.pending.iter().any(|purge| purge.covers(provider))
+}
+
+fn stamp_of(provider: &str) -> Stamp {
+    fences()
+        .as_ref()
+        .map_or_else(Stamp::default, |state| state.stamp(provider))
+}
+
+fn fences() -> MutexGuard<'static, Option<Fences>> {
+    FENCES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a track is downloaded, for code with no handle on the [`Downloads`] entity.
@@ -1751,6 +1946,15 @@ impl Store {
     }
 
     fn restore(&self, provider: &str) -> Result<Restored> {
+        let mut guard = fences();
+        if let Some(state) = guard.as_mut()
+            && !run_pending(state, provider)
+        {
+            return Ok(Restored {
+                tracks: Vec::new(),
+                sets: Vec::new(),
+            });
+        }
         let connection = self.open()?;
         let mut statement = connection.prepare(
             "SELECT track_id, single, done FROM downloads WHERE provider = ? ORDER BY added_at",
@@ -1840,12 +2044,6 @@ impl Store {
                 params![provider, id],
             )?;
         }
-        Ok(())
-    }
-
-    fn forget_everything(&self) -> Result<()> {
-        self.open()?
-            .execute_batch("DELETE FROM downloads; DELETE FROM downloaded_sets;")?;
         Ok(())
     }
 
