@@ -894,10 +894,7 @@ impl TrackSource {
                     true => theme.primary,
                     false => theme.muted_foreground.opacity(SETTLED),
                 })
-                .when(!saved, |this| {
-                    this.invisible()
-                        .group_hover(ROW_GROUP, |style| style.visible())
-                })
+                .hidden_until_hover(ROW_GROUP, !saved)
                 .disabled(pending)
                 .on_click(move |_, _, cx| {
                     let Some(track) = source.tracks(cx).get(at).cloned() else {

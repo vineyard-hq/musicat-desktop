@@ -530,6 +530,51 @@ async fn button_advertises_expanded_and_toggled_state(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn hover_hidden_button_stays_announced_and_clickable(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let mut heart = |label: &str, hidden: bool, disabled: bool| {
+            let element = Button::new("favorite")
+                .icon("icons/heart.svg")
+                .tooltip("play")
+                .hidden_until_hover("row", hidden)
+                .disabled(disabled)
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(label, &element)
+        };
+        [
+            heart("hover-hidden", true, false),
+            heart("hover-hidden", false, false),
+            heart("hover-hidden-disabled", true, true),
+        ]
+        .join("\n")
+    });
+    let lines = rendered(&lines, "hover-hidden");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [unsaved, saved, disabled] = lines[..] else {
+        panic!("expected one line per hover-hidden button: {lines:?}");
+    };
+    // The root is the painted wrapper, the only node a screen reader can reach off hover.
+    for line in [unsaved, saved] {
+        assert!(
+            line.contains("role=Button")
+                && line.contains("name=Some")
+                && line.contains("click=true"),
+            "hover-hidden button reads as nothing or offers no click off hover: {line}"
+        );
+    }
+    assert_eq!(
+        unsaved, saved,
+        "the announced node changes when the button stops hiding, so a screen reader loses it"
+    );
+    assert!(
+        disabled.contains("role=Button") && disabled.contains("click=false"),
+        "disabled hover-hidden button still offers a click: {disabled}"
+    );
+}
+
+#[gpui::test]
 async fn option_card_reads_as_a_named_radio(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = OptionCard::new("theme-dark")

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::f32::consts::TAU;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -54,6 +55,8 @@ const POP_REST: f32 = 1e-3;
 const FIT_SLACK: f32 = 3.;
 
 type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+/// A click handler the pointer and a screen reader's click share.
+type SharedClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 type Hover = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
 
 enum Variant {
@@ -148,6 +151,8 @@ pub struct Button {
     /// Whether the button leaves the accessibility tree to an always-painted wrapper that
     /// announces it, for a control hidden until hover.
     unannounced: bool,
+    /// The row group whose hover reveals the button, and whether it is hidden until then.
+    hidden_until_hover: Option<(SharedString, bool)>,
 }
 
 impl Button {
@@ -192,6 +197,7 @@ impl Button {
             on_click: None,
             on_hover: None,
             unannounced: false,
+            hidden_until_hover: None,
         }
     }
 
@@ -405,6 +411,15 @@ impl Button {
         self
     }
 
+    /// Announces the button through a same-sized wrapper that stays painted and takes a screen
+    /// reader's click, and when `hidden` keeps the button itself hidden until the pointer is
+    /// over `group`. The wrapper stays either way, so the node a screen reader is on survives
+    /// `hidden` flipping. The pointer and the screen reader run the one `on_click` handler.
+    pub fn hidden_until_hover(mut self, group: impl Into<SharedString>, hidden: bool) -> Self {
+        self.hidden_until_hover = Some((group.into(), hidden));
+        self
+    }
+
     /// Blurs whatever the hover and press fills float over. Only for buttons
     /// that sit on real content, like the fullscreen transport over the ambient
     /// background. Anywhere else the backdrop is flat paint and the blur buys
@@ -543,6 +558,7 @@ impl RenderOnce for Button {
             on_click,
             on_hover,
             unannounced,
+            hidden_until_hover,
         } = self;
         // a button with a tooltip of its own keeps a cut-short label from raising a second one
         let tipped = tooltip.is_some();
@@ -831,13 +847,34 @@ impl RenderOnce for Button {
             ),
         };
 
+        let role = match tab {
+            true => gpui::accesskit::Role::Tab,
+            false => gpui::accesskit::Role::Button,
+        };
+        // A hidden button leaves its node to the wrapper below, which hears the same click.
+        let spoken = hidden_until_hover
+            .as_ref()
+            .map(|_| (accessible.clone(), description.clone(), expanded, toggled));
+        let on_click = on_click.map(|handler| {
+            let shape = shape.clone();
+            Rc::new(
+                move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    if belt.is_some() {
+                        shape.update(cx, |shape, cx| {
+                            shape.get_mut().sent += 1.;
+                            cx.notify();
+                        });
+                    }
+                    handler(event, window, cx)
+                },
+            ) as SharedClick
+        });
+        let spoken_click = on_click.clone().filter(|_| interactive);
+
         let has_icon = icon.is_some();
         let button = base
-            .when(!unannounced, |this| {
-                this.role(match tab {
-                    true => gpui::accesskit::Role::Tab,
-                    false => gpui::accesskit::Role::Button,
-                })
+            .when(!unannounced && hidden_until_hover.is_none(), |this| {
+                this.role(role)
             })
             .when_some(accessible, |this, name| this.aria_label(name))
             .when_some(description, |this, description| {
@@ -1105,17 +1142,8 @@ impl RenderOnce for Button {
             })
             .when(interactive, |this| {
                 this.when_some(on_click, |this, handler| {
-                    let shape = shape.clone();
                     this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |event, window, cx| {
-                            if belt.is_some() {
-                                shape.update(cx, |shape, cx| {
-                                    shape.get_mut().sent += 1.;
-                                    cx.notify();
-                                });
-                            }
-                            handler(event, window, cx)
-                        })
+                        .on_click(move |event, window, cx| handler(event, window, cx))
                 })
             });
 
@@ -1134,10 +1162,38 @@ impl RenderOnce for Button {
         };
         // A frosted hover blurs what is under it for as long as its tint shows, and the blur
         // thins out with the tint instead of dropping away under it.
-        match frosting && hover_fill.is_some() && glow > 0. {
+        let button = match frosting && hover_fill.is_some() && glow > 0. {
             true => button.backdrop_blur(GLASS_BLUR * glow),
             false => button,
-        }
+        };
+        let (Some((group, hidden)), Some((name, description, expanded, toggled))) =
+            (hidden_until_hover, spoken)
+        else {
+            return button;
+        };
+        // The wrapper has no mouse listener, so the pointer still lands on the button inside it,
+        // and it stays painted while the button is hidden, so its node and click stay registered.
+        div()
+            .id(ElementId::NamedChild(Arc::new(id), "announced".into()))
+            .flex_none()
+            .role(role)
+            .when_some(name, |this, name| this.aria_label(name))
+            .when_some(description, |this, description| {
+                this.aria_description(description)
+            })
+            .when(selected || tab, |this| this.aria_selected(selected))
+            .when_some(expanded, |this, expanded| this.aria_expanded(expanded))
+            .when_some(toggled, |this, toggled| {
+                this.aria_toggled(gpui::accesskit::Toggled::from(toggled))
+            })
+            .when_some(spoken_click, |this, handler| {
+                this.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                    handler(&ClickEvent::default(), window, cx)
+                })
+            })
+            .child(button.when(hidden, |this| {
+                this.invisible().group_hover(group, |style| style.visible())
+            }))
     }
 }
 

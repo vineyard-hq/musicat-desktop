@@ -104,6 +104,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Adding or removing several thousand songs in a local playlist is now instant instead of taking half a minute.
 - Favoriting or un-favoriting thousands of songs at once no longer freezes Sonora for a few seconds.
 - The Play button on a search result now responds to accessibility actions directly, without needing a mouse hover first.
+- Song favorite buttons can be toggled with accessibility controls without hovering over the row first.
+- The heart on an album no longer shows its old tooltip after you favorite or un-favorite the album.
 
 ## [0.52.0] - 2026-12-05
 
