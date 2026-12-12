@@ -8,6 +8,7 @@
 //! threads, the queue, the preload, the gapless join and the loudness gain are the engine's.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -78,21 +79,82 @@ pub struct Loaded {
     encoding: Option<Encoding>,
 }
 
-/// Starts the playback engine for a session, signed in, a guest or offline.
+/// How a YouTube playback engine scopes its vault shelf and handles offline playback.
+pub(crate) struct Scope {
+    /// The vault provider name the shelf files entries under (`"youtube"` or `MUSICAT_ACCOUNT`).
+    pub provider: &'static str,
+    /// Optional account id within `provider`, empty for an unscoped shelf.
+    pub account: Option<String>,
+    /// Whether whole cached copies play offline and removed downloads move to the cache.
+    pub cached_offline: bool,
+    /// Flips true on explicit sign-out before the account's vault is purged, fencing any write
+    /// still in flight.
+    pub left: Option<Arc<AtomicBool>>,
+}
+
+/// Starts the playback engine for a YouTube session, signed in or guest.
 pub fn factory(api: Arc<YtMusic>) -> Arc<dyn PlaybackFactory> {
+    scoped_factory(
+        Some(api),
+        Scope {
+            provider: "youtube",
+            account: None,
+            cached_offline: false,
+            left: None,
+        },
+    )
+}
+
+/// Starts an offline playback engine for YouTube's own downloads, with no network client.
+pub fn offline_factory() -> Arc<dyn PlaybackFactory> {
+    scoped_factory(
+        None,
+        Scope {
+            provider: "youtube",
+            account: None,
+            cached_offline: false,
+            left: None,
+        },
+    )
+}
+
+/// Starts a YouTube-backed playback engine under `scope`. With `api` set to `None`, no network
+/// client is created and only tracks kept on disk play.
+pub(crate) fn scoped_factory(api: Option<Arc<YtMusic>>, scope: Scope) -> Arc<dyn PlaybackFactory> {
+    let Scope {
+        provider,
+        account,
+        cached_offline,
+        left,
+    } = scope;
     engine::factory(move |config| YouTube {
         api: api.clone(),
-        media: ranged::media("youtube", reqwest::Client::new),
-        shelf: config.vault.as_ref().map(|vault| vault.shelf("youtube")),
+        media: api
+            .as_ref()
+            .map(|_| ranged::media(provider, reqwest::Client::new)),
+        shelf: config.vault.as_ref().map(|vault| {
+            let shelf = vault.shelf(provider);
+            match &account {
+                Some(account) => shelf.within(account.clone()),
+                None => shelf,
+            }
+        }),
+        cached_offline,
+        left: left.clone(),
     })
 }
 
 struct YouTube {
-    api: Arc<YtMusic>,
-    /// The client a seek's own download asks the stream host with.
-    media: reqwest::Client,
+    /// `None` for an offline engine, which never touches the network.
+    api: Option<Arc<YtMusic>>,
+    /// The client a seek's own download asks the stream host with. `None` when offline.
+    media: Option<reqwest::Client>,
     /// Where played tracks are kept, so playing one again asks YouTube for nothing.
     shelf: Option<Shelf>,
+    /// Whether whole cached copies play offline alongside downloads.
+    cached_offline: bool,
+    /// Flips true once the owning account signs out, fencing any late keep.
+    left: Option<Arc<AtomicBool>>,
 }
 
 /// What the stream host said about a track, kept beside it in the vault so a kept track plays
@@ -103,6 +165,10 @@ struct Facts {
     duration_ms: Option<u64>,
     codec: String,
     kbps: u32,
+    /// The bitrate-ceiling variant this copy was fetched under, so a removed download moves back
+    /// into the cache under the same variant it would be recalled at.
+    #[serde(default)]
+    variant: Option<String>,
 }
 
 /// YouTube's response for a track, read as the stream's source.
@@ -139,18 +205,53 @@ impl Fetch for YouTube {
         self.shelf.as_ref()
     }
 
+    fn variant(&self, ask: Ask) -> Option<String> {
+        self.cached_offline.then(|| variant(ceiling(ask.quality)))
+    }
+
+    fn variants(&self) -> Vec<String> {
+        match self.cached_offline {
+            true => all_variants(),
+            false => Vec::new(),
+        }
+    }
+
+    fn kept_variant(&self, facts: &[u8]) -> Option<String> {
+        if !self.cached_offline {
+            return None;
+        }
+        serde_json::from_slice::<Facts>(facts).ok()?.variant
+    }
+
     /// Opens the stream and waits for the preroll, giving a stalled attempt one more go before
     /// failing. Only a timeout is retried, since a refusal from the stream host is as final the
-    /// second time.
+    /// second time. An offline engine never touches the network and fails when the track is not
+    /// kept on disk.
     async fn load(&self, track: &TrackId, ask: Ask) -> Result<Loaded> {
         let id = track.require_provider()?;
+        if self.left() {
+            anyhow::bail!("the account has signed out");
+        }
         let ceiling = ceiling(ask.quality);
         if let Some(loaded) = self.recall(id, ceiling).await {
             return Ok(loaded);
         }
+        let (Some(api), Some(media)) = (&self.api, &self.media) else {
+            anyhow::bail!("cannot play {id} while offline");
+        };
         let mut attempt = 1;
         loop {
-            let opened = attempt_open(&self.api, &self.media, id, ceiling, self.shelf.as_ref());
+            if self.left() {
+                anyhow::bail!("the account has signed out");
+            }
+            let opened = attempt_open(
+                api,
+                media,
+                id,
+                ceiling,
+                self.shelf.as_ref(),
+                self.left.as_ref(),
+            );
             match opened.await {
                 Err(error) if attempt < ATTEMPTS && error.is::<tokio::time::error::Elapsed>() => {
                     log::warn!("playback: {id} stalled, trying again: {error:#}");
@@ -237,9 +338,16 @@ impl Fetch for YouTube {
 }
 
 impl YouTube {
+    fn left(&self) -> bool {
+        is_left(self.left.as_ref())
+    }
+
     /// The track from the vault, when it was kept under `ceiling`. Nothing here reaches
     /// YouTube, so a kept track needs no player request and no token.
     async fn recall(&self, id: &str, ceiling: Option<u32>) -> Option<Loaded> {
+        if self.left() {
+            return None;
+        }
         let kept = self.shelf.as_ref()?.find(id, &variant(ceiling)).await?;
         let facts = serde_json::from_slice::<Facts>(&kept.facts)
             .inspect_err(|error| {
@@ -274,6 +382,7 @@ async fn attempt_open(
     id: &str,
     ceiling: Option<u32>,
     shelf: Option<&Shelf>,
+    left: Option<&Arc<AtomicBool>>,
 ) -> Result<Loaded> {
     let started = Instant::now();
     let (format, audio) = tokio::time::timeout(PATIENCE, api.open_audio_within(id, ceiling))
@@ -282,18 +391,24 @@ async fn attempt_open(
     let total = audio.total();
     let locator = Arc::new(Renewal(audio.locator()));
     let audio = Download(audio);
-    let audio = match shelf {
+    let audio = match shelf.filter(|_| !is_left(left)) {
         Some(shelf) => {
+            let kept_variant = variant(ceiling);
             let facts = Facts {
                 loudness_db: format.loudness_db,
                 duration_ms: format.duration.map(|duration| duration.as_millis() as u64),
                 codec: format.codec.clone(),
                 kbps: format.bitrate / 1000,
+                variant: Some(kept_variant.clone()),
             };
+            let left = left.cloned();
             shelf.keep(
                 id,
-                &variant(ceiling),
-                move || serde_json::to_vec(&facts).ok(),
+                &kept_variant,
+                move || match is_left(left.as_ref()) {
+                    true => None,
+                    false => serde_json::to_vec(&facts).ok(),
+                },
                 audio,
             )
         }
@@ -362,6 +477,23 @@ fn request(locator: &Locator) -> (String, HeaderMap) {
         Some((name, HeaderValue::from_str(value).ok()?))
     });
     (url, headers.collect())
+}
+
+/// Whether the owning account has explicitly signed out.
+fn is_left(left: Option<&Arc<AtomicBool>>) -> bool {
+    left.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+/// Every bitrate-ceiling variant YouTube caches tracks under.
+fn all_variants() -> Vec<String> {
+    let mut variants = Vec::new();
+    for offer in QUALITIES {
+        let name = variant(ceiling(offer.quality));
+        if !variants.contains(&name) {
+            variants.push(name);
+        }
+    }
+    variants
 }
 
 /// What tells two kept copies of one track apart: the bitrate ceiling it was fetched under.
