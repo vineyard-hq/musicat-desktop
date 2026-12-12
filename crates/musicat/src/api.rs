@@ -19,12 +19,15 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
-use music::features::{OutsideInPlaylists, PlaylistOrder, SongFavorites};
+use music::features::{
+    DownloadGap, Downloads, Keeps, OutsideInPlaylists, PlaylistOrder, SongFavorites,
+};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     CoverSize, Credit, Feed, Found, Genre, GenreDetail, GenreSection, HomeFeed, ItemId, MediaKind,
-    MusicApi, Playlist, PlaylistDetail, PlaylistPreview, ProviderSession, SavedArtist, SearchPart,
-    Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
+    MusicApi, PlaybackFactory, Playlist, PlaylistDetail, PlaylistPreview, ProviderSession,
+    SavedArtist, SearchPart, Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId,
+    UserProfile,
 };
 use reqwest::header::ACCEPT;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -55,14 +58,18 @@ const SONGS: usize = 5000;
 const REMOVED: usize = SONGS;
 /// How many songs added by id the catalogue is asked about at once.
 const LOOKUPS: usize = 8;
+/// Initial interval between guest-backed downloads, keeping them one at a time and paced.
+const DOWNLOAD_GAP: Duration = Duration::from_secs(2);
 
 /// A signed-in session of the Musicat account over `catalog`, a guest session of the public
-/// catalogue. The account keeps its profile and its playlists, and everything the catalogue
-/// shows, plays and offers beyond them comes from `catalog`, which never sees the account.
+/// catalogue, playing through `playback`, which scopes kept audio to this account. The account
+/// keeps its profile and its playlists, and everything the catalogue shows, plays and offers
+/// beyond them comes from `catalog`, which never sees the account.
 pub(crate) fn session(
     account: identity::Account,
     config: identity::Config,
     catalog: ProviderSession,
+    playback: Arc<dyn PlaybackFactory>,
 ) -> ProviderSession {
     let profile = UserProfile {
         id: account.id.clone(),
@@ -82,9 +89,12 @@ pub(crate) fn session(
             .features
             .with::<dyn OutsideInPlaylists>(Arc::new(api.clone()))
             .with::<dyn PlaylistOrder>(Arc::new(api.clone()))
-            .with::<dyn SongFavorites>(Arc::new(api.clone())),
+            .with::<dyn SongFavorites>(Arc::new(api.clone()))
+            .fact(Keeps)
+            .fact(Downloads)
+            .fact(DownloadGap(DOWNLOAD_GAP)),
         api: Arc::new(api),
-        playback: catalog.playback,
+        playback,
         shape: Shape::Saved,
         authenticated: true,
     }
