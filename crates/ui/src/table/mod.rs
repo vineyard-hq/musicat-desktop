@@ -225,6 +225,14 @@ pub trait TableSource: 'static {
         self.pin(row, cx)
     }
 
+    /// Builds the pins carried by a multi-row drag in `rows` order. A selection only copies,
+    /// so sources may skip per-row move-origin work that only a single-row drag uses.
+    fn drag_pins(&self, rows: &[usize], cx: &App) -> Vec<Pin> {
+        rows.iter()
+            .filter_map(|&row| self.drag_pin(row, cx))
+            .collect()
+    }
+
     /// Whether the rows can be dragged into a new order. A row only drags when it has a pin.
     fn row_moves(&self, _cx: &App) -> RowMoves {
         RowMoves::Off
@@ -1252,12 +1260,14 @@ impl<S: TableSource> TableState<S> {
             && self.delegate.marked.len() > 1
             && self.delegate.holds(row);
         let pins = match group {
-            true => self
-                .delegate
-                .picked()
-                .into_iter()
-                .filter_map(|row| self.delegate.source.drag_pin(row, cx))
-                .collect(),
+            true => {
+                let picked = self.delegate.picked();
+                let pins = self.delegate.source.drag_pins(&picked, cx);
+                match pins.len() {
+                    0 | 1 => current.into_iter().collect(),
+                    _ => pins,
+                }
+            }
             false => current.into_iter().collect(),
         };
         dragged.carry(pins);
@@ -3119,7 +3129,7 @@ impl<S: TableSource> Listing for Entity<TableState<S>> {
 mod tests {
     use gpui::{ScrollHandle, TestAppContext, VisualTestContext};
 
-    use crate::pin::PinKind;
+    use crate::pin::{DragOrigin, PinKind};
 
     use super::*;
     use crate::theme::Theme;
@@ -3554,6 +3564,122 @@ mod tests {
             assert!(!stale.is_group());
             let ids: Vec<_> = stale.pins().iter().map(|pin| pin.id.clone()).collect();
             assert_eq!(ids, vec!["stale".to_string()]);
+        });
+    }
+
+    /// A table source that records per-row `drag_pin` vs batch `drag_pins` calls, omits row 3
+    /// from pins, and attaches a move origin only on `drag_pin`.
+    struct CountedDragRows {
+        single_calls: Rc<StdCell<usize>>,
+        group_calls: Rc<RefCell<Vec<Vec<usize>>>>,
+    }
+
+    impl TableSource for CountedDragRows {
+        type Field = Name;
+
+        fn columns(&self) -> &'static [ColumnSpec<Self::Field>] {
+            COLUMNS
+        }
+
+        fn rows(&self, _cx: &App) -> usize {
+            5
+        }
+
+        fn cell(&self, _cell: Cell<Self::Field>, _cx: &mut App) -> AnyElement {
+            div().into_any_element()
+        }
+
+        fn picking(&self) -> bool {
+            true
+        }
+
+        fn pin(&self, row: usize, _cx: &App) -> Option<Pin> {
+            (row != 3).then(|| {
+                Pin::new(PinKind::Song, row.to_string(), row.to_string())
+                    .origin(Some(DragOrigin::new("playlist")))
+            })
+        }
+
+        fn drag_pin(&self, row: usize, cx: &App) -> Option<Pin> {
+            self.single_calls.set(self.single_calls.get() + 1);
+            self.pin(row, cx)
+        }
+
+        fn drag_pins(&self, rows: &[usize], _cx: &App) -> Vec<Pin> {
+            self.group_calls.borrow_mut().push(rows.to_vec());
+            rows.iter()
+                .filter(|&&row| row != 3)
+                .map(|&row| Pin::new(PinKind::Song, row.to_string(), row.to_string()))
+                .collect()
+        }
+    }
+
+    #[gpui::test]
+    async fn a_group_drag_uses_drag_pins_and_preserves_singleton_origin(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            let single_calls = Rc::new(StdCell::new(0));
+            let group_calls = Rc::new(RefCell::new(Vec::new()));
+            let source = CountedDragRows {
+                single_calls: single_calls.clone(),
+                group_calls: group_calls.clone(),
+            };
+            let table = cx.new(|cx| TableState::new(TableDelegate::new(source, px(800.), cx), cx));
+
+            // Multi-row group drag calls drag_pin once (pressed row) and drag_pins once with all picked rows.
+            table.update(cx, |table, cx| {
+                table.delegate.pick(4, false, false);
+                table.delegate.pick(1, false, true);
+                table.delegate.pick(0, false, true);
+                table.held_pick = Some(1);
+                let pin = table.delegate.source.pin(1, cx).unwrap();
+                let dragged = DraggedPin::new(pin, Some(Spot::new(ROWS, 1)));
+                table.begin_drag(1, &dragged, cx);
+
+                assert!(dragged.is_group());
+                let ids: Vec<_> = dragged.pins().iter().map(|pin| pin.id.clone()).collect();
+                assert_eq!(ids, vec!["0".to_string(), "1".to_string(), "4".to_string()]);
+                assert_eq!(single_calls.get(), 1);
+                assert_eq!(*group_calls.borrow(), vec![vec![0, 1, 4]]);
+            });
+
+            // Singleton drag skips drag_pins and keeps move origin for Shift-drops.
+            single_calls.set(0);
+            group_calls.borrow_mut().clear();
+            table.update(cx, |table, cx| {
+                table.delegate.pick(2, false, false);
+                let pin = table.delegate.source.pin(2, cx).unwrap();
+                let dragged = DraggedPin::new(pin, Some(Spot::new(ROWS, 2)));
+                table.begin_drag(2, &dragged, cx);
+
+                assert!(!dragged.is_group());
+                let pins = dragged.pins();
+                assert_eq!(pins.len(), 1);
+                assert_eq!(pins[0].id, "2");
+                assert!(pins[0].origin.is_some());
+                assert_eq!(single_calls.get(), 1);
+                assert!(group_calls.borrow().is_empty());
+            });
+
+            // A multi-row selection with only one pinnable row falls back to the pressed row's pin with origin.
+            single_calls.set(0);
+            group_calls.borrow_mut().clear();
+            table.update(cx, |table, cx| {
+                table.delegate.pick(2, false, false);
+                table.delegate.pick(3, false, true);
+                table.held_pick = Some(2);
+                let pin = table.delegate.source.pin(2, cx).unwrap();
+                let dragged = DraggedPin::new(pin, Some(Spot::new(ROWS, 2)));
+                table.begin_drag(2, &dragged, cx);
+
+                assert!(!dragged.is_group());
+                let pins = dragged.pins();
+                assert_eq!(pins.len(), 1);
+                assert_eq!(pins[0].id, "2");
+                assert!(pins[0].origin.is_some());
+                assert_eq!(single_calls.get(), 1);
+                assert_eq!(*group_calls.borrow(), vec![vec![2, 3]]);
+            });
         });
     }
 

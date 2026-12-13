@@ -501,9 +501,7 @@ impl TrackSource {
     /// Undo would bring back one.
     fn origin_tag(&self, track: &Track, tracks: Joined<'_, Track>, cx: &App) -> Option<DragOrigin> {
         let origin = self.whence(cx)?;
-        let once = origin.whence != state::Whence::Playlist
-            || tracks.iter().filter(|other| other.id == track.id).count() == 1;
-        once.then(|| origin_tag(&origin)).flatten()
+        track_origin_tag(track, tracks, Some(&origin))
     }
 
     pub(crate) fn table(mut self, table: WeakEntity<TableState<TrackSource>>) -> Self {
@@ -1254,6 +1252,12 @@ impl TableSource for TrackSource {
         Some(track.pin()?.origin(self.origin_tag(track, tracks, cx)))
     }
 
+    fn drag_pins(&self, rows: &[usize], cx: &App) -> Vec<Pin> {
+        let tracks = self.tracks(cx);
+        let origin = self.whence(cx);
+        group_drag_pins(tracks, rows, origin.as_ref())
+    }
+
     fn cell(&self, cell: Cell<TrackField>, cx: &mut App) -> AnyElement {
         let muted = cx.theme().muted_foreground;
 
@@ -1508,6 +1512,46 @@ fn lowered(artists: &[ArtistRef]) -> BTreeSet<String> {
         .collect()
 }
 
+/// The origin tag a song dragged from `tracks` carries, for a move. A song its playlist holds
+/// more than once stays a copy, since the provider would take out every copy and the Undo would
+/// bring back one.
+fn track_origin_tag(
+    track: &Track,
+    tracks: Joined<'_, Track>,
+    origin: Option<&Origin>,
+) -> Option<DragOrigin> {
+    let origin = origin?;
+    let once = origin.whence != state::Whence::Playlist
+        || tracks.iter().filter(|other| other.id == track.id).count() == 1;
+    once.then(|| origin_tag(origin)).flatten()
+}
+
+/// Builds the pins carried by a drag of `rows` from `tracks` in row order, preserving full track
+/// metadata. A multi-row selection only copies, so it skips per-song move-origin scans; a
+/// singleton drag keeps its move origin for Shift-drops.
+fn group_drag_pins(tracks: Joined<'_, Track>, rows: &[usize], origin: Option<&Origin>) -> Vec<Pin> {
+    let mut pins = Vec::with_capacity(rows.len());
+    let mut sole = None;
+    for &row in rows {
+        let Some(track) = tracks.get(row) else {
+            continue;
+        };
+        let Some(pin) = track.pin() else {
+            continue;
+        };
+        if pins.is_empty() {
+            sole = Some(track);
+        }
+        pins.push(pin);
+    }
+    if pins.len() == 1
+        && let Some(track) = sole
+    {
+        pins[0].origin = track_origin_tag(track, tracks, origin);
+    }
+    pins
+}
+
 #[cfg(test)]
 mod fixture {
     use std::time::Duration;
@@ -1522,5 +1566,86 @@ mod fixture {
             explicit,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use music::{ItemId, Track, TrackId};
+    use state::{Leaving, Origin};
+
+    use crate::shared::blend::Joined;
+    use crate::shared::pins::{carried_track, leaving};
+
+    use super::group_drag_pins;
+
+    fn song(id: Option<&str>, name: &str) -> Track {
+        Track {
+            id: id.map(|id| TrackId::Provider(id.into())),
+            name: name.into(),
+            album: format!("Album {name}").into(),
+            playable: true,
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn group_drag_pins_keeps_order_and_metadata_without_per_song_origin() {
+        let tracks = [
+            song(Some("t-0"), "First"),
+            song(Some("t-1"), "Second"),
+            song(Some("t-2"), "Third"),
+        ];
+        let origin = Origin::playlist(ItemId::provider("pl-1"));
+
+        let pins = group_drag_pins(Joined::from(tracks.as_slice()), &[2, 0], Some(&origin));
+
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].title, "Third");
+        assert_eq!(pins[1].title, "First");
+        assert!(pins.iter().all(|pin| pin.origin.is_none()));
+        assert_eq!(
+            carried_track(&pins[0]).map(|track| track.album.as_ref()),
+            Some("Album Third")
+        );
+        assert_eq!(
+            carried_track(&pins[1]).map(|track| track.album.as_ref()),
+            Some("Album First")
+        );
+    }
+
+    #[test]
+    fn singleton_drag_pins_preserve_playlist_move_origin_unless_duplicated() {
+        let playlist_id = ItemId::provider("pl-1");
+        let origin = Origin::playlist(playlist_id.clone());
+        let tracks = [
+            song(Some("unique"), "Unique"),
+            song(Some("dup"), "Dup A"),
+            song(Some("dup"), "Dup B"),
+            song(None, "No Id"),
+        ];
+        let joined = Joined::from(tracks.as_slice());
+
+        let unique = group_drag_pins(joined, &[0], Some(&origin));
+        assert_eq!(unique.len(), 1);
+        assert!(matches!(
+            unique[0].origin.as_ref().and_then(leaving),
+            Some(Leaving::Playlist(id)) if id == playlist_id
+        ));
+        assert_eq!(
+            carried_track(&unique[0]).map(|track| track.name.as_str()),
+            Some("Unique")
+        );
+
+        let duplicated = group_drag_pins(joined, &[1], Some(&origin));
+        assert_eq!(duplicated.len(), 1);
+        assert!(duplicated[0].origin.is_none());
+
+        let collapsed = group_drag_pins(joined, &[3, 0], Some(&origin));
+        assert_eq!(collapsed.len(), 1);
+        assert!(matches!(
+            collapsed[0].origin.as_ref().and_then(leaving),
+            Some(Leaving::Playlist(id)) if id == playlist_id
+        ));
     }
 }
