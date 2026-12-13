@@ -48,6 +48,9 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 /// A recovery scan must not see a new marker before its stamp has advanced. No SQLite work or
 /// foreground account lookup takes this lock.
 static PUBLICATION: Mutex<()> = Mutex::new(());
+/// Startup and the list worker must never hand off the same marker concurrently.
+/// Publishers do not take this lock, even during recursive folder removal.
+static RECOVERY: Mutex<()> = Mutex::new(());
 /// Only blocking workers acquire this lock. A write already in progress always finishes before
 /// the purge that supersedes it, even when sign-out advances the stamp during the write.
 static DOWNLOAD_IO: Mutex<()> = Mutex::new(());
@@ -56,6 +59,8 @@ static FENCES: LazyLock<Mutex<HashMap<PathBuf, Fences>>> = LazyLock::new(Mutex::
 
 #[derive(Default)]
 struct Fences {
+    /// Detect publication while a worker is processing a snapshot outside PUBLICATION.
+    publications: u64,
     global_epoch: u64,
     provider_epochs: HashMap<String, u64>,
     /// Every marker has a known scope. Individual audio handoffs may still need a retry.
@@ -1889,6 +1894,7 @@ impl Downloads {
             self.drop_tracks(provider, &ids, Removal::Unpinned, cx);
             return Vec::new();
         };
+        removed.awaiting_commit |= !ids.is_empty();
         removed.uncertain.extend(ids.iter().cloned());
         self.queue.retain(|id| !removed.uncertain.contains(id));
         for id in &ids {
@@ -2009,7 +2015,29 @@ impl Downloads {
                 let reader = store.clone();
                 let request = io.spawn_blocking(move || reader.restore(&read));
                 match join(request).await {
-                    Ok(restored) => break restored,
+                    Ok(restored) => {
+                        // A removal queued during the read may still be waiting for SQLite.
+                        // Wait behind it in the same FIFO, then read the committed releases.
+                        let Ok(wait) = this.update(cx, |this, _| {
+                            let removed = this.removed_during_restore.as_mut()?;
+                            if !std::mem::take(&mut removed.awaiting_commit) {
+                                return None;
+                            }
+                            let (sent, done) = tokio::sync::oneshot::channel();
+                            this.write_for(provider.clone(), move |_| {
+                                let _ = sent.send(());
+                                Ok(())
+                            });
+                            Some(done)
+                        }) else {
+                            return;
+                        };
+                        let Some(wait) = wait else { break restored };
+                        if wait.await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     Err(error) => log::warn!("downloads: cannot read the list: {error:#}"),
                 }
                 cx.background_executor().timer(delay).await;
@@ -2034,10 +2062,12 @@ impl Downloads {
                     releases,
                 } = restored;
                 // A request made while the read was in flight supersedes an older release.
+                let confirmed: HashSet<_> = releases.into_iter().collect();
                 removed.uncertain.extend(
-                    releases
-                        .into_iter()
-                        .filter(|id| !this.tracks.contains_key(id)),
+                    confirmed
+                        .iter()
+                        .filter(|id| !this.tracks.contains_key(*id))
+                        .cloned(),
                 );
                 let keep_meta = this.keeps_track_metadata(cx);
                 for (kind, id, set) in sets {
@@ -2090,7 +2120,7 @@ impl Downloads {
                 this.next_order = this.next_order.max(shift);
                 if !removed.uncertain.is_empty() {
                     let held = this.held_by_sets();
-                    let gone = removed.unowned(&this.tracks, &held);
+                    let gone = removed.unowned(&this.tracks, &held, &confirmed);
                     for id in removed.uncertain {
                         if this.tracks.get(&id).is_some_and(|entry| !entry.done)
                             && !this.queue.contains(&id)
@@ -2125,9 +2155,17 @@ impl Downloads {
                 if !this
                     .update(cx, |this, cx| {
                         if this.provider.as_ref() != Some(&provider)
-                            || this.session.read(cx).downloads_list().as_ref() != Some(&provider)
                             || stamp_of(&store.database, &provider) != stamp
                         {
+                            return false;
+                        }
+                        // Authorizing a replacement temporarily hides the current owner.
+                        // A cancellation restores it without triggering another adoption.
+                        let session = this.session.read(cx);
+                        let Some(owner) = session.downloads_list() else {
+                            return matches!(session.state(), SessionState::Authorizing(_));
+                        };
+                        if owner != provider {
                             return false;
                         }
                         let held = this.held_by_sets();
@@ -2396,6 +2434,7 @@ fn publish_with_sync(
     }
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
+    state.publications += 1;
     if matches!(scope, PurgeScope::All) {
         state.global_epoch += 1;
     }
@@ -2497,29 +2536,44 @@ async fn retry_storage(work: impl Fn() -> bool + Send + Sync + 'static) {
     }
 }
 
-/// Before publishing the key, replay only outstanding audio requests. An unreadable list-only
-/// marker must not keep unrelated audio locked. Serialize with publication and other scans.
-pub(crate) fn recover_audio(database: &Database, vault: &Arc<Vault>) -> Result<()> {
+/// Take a consistent snapshot of names and their publication generation. Only the
+/// recovery worker moves audio markers, so it can read and process them after unlocking.
+fn journal_snapshot(dir: &Path) -> Result<(u64, Vec<PathBuf>)> {
     let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
-    let entries = match fs::read_dir(database.download_purges()) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let paths = match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    for entry in entries {
-        let path = entry?.path();
-        if matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("audio" | "pinned")
-        ) {
-            let scope = serde_json::from_reader(fs::File::open(&path)?)?;
-            let source = hand_off_marker(&path, &scope, Some(vault))?;
-            if let Err(error) = advance_list(source) {
-                log::warn!("downloads: list transition still pending: {error:#}");
+    let generation = fences().entry(dir.to_owned()).or_default().publications;
+    Ok((generation, paths))
+}
+
+/// Before publishing the key, replay outstanding audio requests, including those
+/// published during an earlier pass. List-only failures do not block unrelated audio.
+pub(crate) fn recover_audio(database: &Database, vault: &Arc<Vault>) -> Result<()> {
+    let _claim = RECOVERY.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = database.download_purges();
+    loop {
+        let (generation, paths) = journal_snapshot(&dir)?;
+        for path in paths {
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("audio" | "pinned")
+            ) {
+                let scope = serde_json::from_reader(fs::File::open(&path)?)?;
+                let source = hand_off_marker(&path, &scope, Some(vault))?;
+                if let Err(error) = advance_list(source) {
+                    log::warn!("downloads: list transition still pending: {error:#}");
+                }
             }
         }
+        if fences()[&dir].publications == generation {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 /// Merge requests left by an earlier process with any already armed in this run. A failed
@@ -2532,41 +2586,29 @@ fn recover(database: &Database, vault: Option<&Arc<Vault>>, provider: Option<&st
     {
         return Ok(());
     }
-    let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
-    if fences()
-        .get(&dir)
-        .is_some_and(|state| state.audio_ready(provider))
-    {
-        return Ok(());
-    }
+    let _claim = RECOVERY.lock().unwrap_or_else(PoisonError::into_inner);
+    let (generation, paths) = journal_snapshot(&dir)?;
     let mut found = HashMap::new();
     let mut blocked = Vec::new();
-    match fs::read_dir(&dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry?.path();
-                let audio = match path.extension().and_then(|ext| ext.to_str()) {
-                    Some("audio" | "pinned") => true,
-                    Some("json") => false,
-                    _ => continue,
-                };
-                let scope = serde_json::from_reader(fs::File::open(&path)?)?;
-                let path = match audio {
-                    true => match hand_off_marker(&path, &scope, vault).and_then(advance_list) {
-                        Ok(list) => list,
-                        Err(error) => {
-                            log::warn!("downloads: audio cleanup still pending: {error:#}");
-                            blocked.push(scope);
-                            continue;
-                        }
-                    },
-                    false => path,
-                };
-                found.insert(path, scope);
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    for path in paths {
+        let audio = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("audio" | "pinned") => true,
+            Some("json") => false,
+            _ => continue,
+        };
+        let scope = serde_json::from_reader(fs::File::open(&path)?)?;
+        let path = match audio {
+            true => match hand_off_marker(&path, &scope, vault).and_then(advance_list) {
+                Ok(list) => list,
+                Err(error) => {
+                    log::warn!("downloads: audio cleanup still pending: {error:#}");
+                    blocked.push(scope);
+                    continue;
+                }
+            },
+            false => path,
+        };
+        found.insert(path, scope);
     }
     #[cfg(unix)]
     if dir.try_exists()? {
@@ -2576,7 +2618,7 @@ fn recover(database: &Database, vault: Option<&Arc<Vault>>, provider: Option<&st
     let state = guard.entry(dir).or_default();
     state.pending.extend(found);
     state.blocked_audio = blocked;
-    state.recovered = true;
+    state.recovered = state.publications == generation;
     Ok(())
 }
 
@@ -2661,13 +2703,21 @@ struct RemovedDuringRestore {
     sets: HashSet<(Collection, ItemId)>,
     /// Tracks whose last visible set went away before stored ownership was known.
     uncertain: HashSet<String>,
+    /// The current read may predate a queued ownership decision.
+    awaiting_commit: bool,
 }
 
 impl RemovedDuringRestore {
-    /// Called only after the saved tracks and sets have been merged with local changes.
-    fn unowned(&self, tracks: &HashMap<String, Entry>, held: &HashSet<String>) -> Vec<String> {
+    /// Only SQLite can confirm the last stored owner went away. An unreadable set
+    /// may still own a song even if it is missing from the visible playlists.
+    fn unowned(
+        &self,
+        tracks: &HashMap<String, Entry>,
+        held: &HashSet<String>,
+        confirmed: &HashSet<String>,
+    ) -> Vec<String> {
         self.uncertain
-            .iter()
+            .intersection(confirmed)
             .filter(|id| !held.contains(*id) && !tracks.get(*id).is_some_and(|entry| entry.single))
             .cloned()
             .collect()
@@ -3207,6 +3257,19 @@ mod tests {
         assert!(!fences()[&db.download_purges()].recovered);
         assert!(store.restore("owner").unwrap().tracks.is_empty());
         assert_eq!(fs::read_dir(db.download_purges()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn publishing_during_a_claimed_snapshot_requires_another_pass() {
+        let (_dir, db, _) = test_store();
+        let dir = db.download_purges();
+        let _claim = RECOVERY.lock().unwrap_or_else(PoisonError::into_inner);
+        let (generation, snapshot) = journal_snapshot(&dir).unwrap();
+        assert!(snapshot.is_empty());
+        publish_purge(&db, PurgeScope::Provider("later".into())).unwrap();
+        let guard = fences();
+        assert_ne!(guard[&dir].publications, generation);
+        assert!(!guard[&dir].audio_ready(Some("later")));
     }
 
     #[test]
@@ -3887,6 +3950,52 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_playlist_prevents_both_row_and_audio_release() {
+        let (_dir, _, store) = test_store();
+        store
+            .enlist("owner", &[("t1".into(), false, None)])
+            .unwrap();
+        store
+            .keep_set(
+                "owner",
+                Collection::Playlist,
+                "other",
+                &sample_playlist_set("other"),
+            )
+            .unwrap();
+        store
+            .open()
+            .unwrap()
+            .execute(
+                "UPDATE downloaded_sets SET value = 'broken' WHERE provider = 'owner'",
+                [],
+            )
+            .unwrap();
+        store
+            .change_set(
+                "owner",
+                Collection::Playlist,
+                "removed",
+                None,
+                &["t1".into()],
+            )
+            .unwrap();
+        let restored = store.restore("owner").unwrap();
+        assert_eq!(restored.tracks.len(), 1);
+        assert!(restored.sets.is_empty());
+        let removed = RemovedDuringRestore {
+            uncertain: HashSet::from(["t1".into()]),
+            ..Default::default()
+        };
+        let confirmed = restored.releases.into_iter().collect();
+        assert!(
+            removed
+                .unowned(&HashMap::new(), &HashSet::new(), &confirmed)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn cancelled_playlist_only_releases_tracks_without_another_owner_after_restore() {
         let removed = RemovedDuringRestore {
             uncertain: HashSet::from(["pin".into(), "shared".into(), "alone".into()]),
@@ -3903,7 +4012,11 @@ mod tests {
         entry.merge_restored(true, true, None);
         let tracks = HashMap::from([("pin".into(), entry)]);
         assert_eq!(
-            removed.unowned(&tracks, &HashSet::from(["shared".into()])),
+            removed.unowned(
+                &tracks,
+                &HashSet::from(["shared".into()]),
+                &removed.uncertain
+            ),
             ["alone"]
         );
     }

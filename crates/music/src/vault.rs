@@ -306,7 +306,8 @@ impl Vault {
     ) -> Result<Option<&hkdf::Prk>> {
         let mut generation = self.owed.lock().unwrap_or_else(|held| held.into_inner());
         let key = self.keys.get();
-        if key.is_none() && !scope.is_empty() {
+        if key.is_none() {
+            anyhow::ensure!(!scope.is_empty(), "cannot defer an unscoped vault clear");
             *generation += 1;
             self.owe_clear(place, provider, scope)?;
         }
@@ -1032,11 +1033,15 @@ impl Shelf {
                 !same
             });
         }
-        let Some(prk) = self.vault.key_for_clear(
-            Place::Pinned,
-            self.provider,
-            if self.plain { "" } else { &self.scope },
-        )?
+        // Plain downloads share a provider folder. Recording a scoped, sealed folder
+        // would acknowledge a clear that cannot reach the requested files.
+        anyhow::ensure!(
+            !self.plain || self.vault.unlocked(),
+            "cannot defer a plain download clear"
+        );
+        let Some(prk) = self
+            .vault
+            .key_for_clear(Place::Pinned, self.provider, &self.scope)?
         else {
             return Ok(());
         };
@@ -2735,6 +2740,33 @@ mod tests {
         assert!(locked.unlock(&KEY));
         assert!(!locked.shelf(PROVIDER).within(scope).holds("trk1"));
         assert!(locked.shelf(PROVIDER).within("b").holds("trk1"));
+    }
+
+    #[test]
+    fn a_locked_clear_must_identify_the_folder_it_will_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault::new(
+            dir.path().join("cache"),
+            dir.path().join("pinned"),
+            0,
+        ));
+        let shelf = vault.shelf(PROVIDER);
+        assert!(shelf.try_forget_cache().is_err());
+        assert!(shelf.try_forget_downloads().is_err());
+        assert!(
+            shelf
+                .clone()
+                .within("owner")
+                .plain()
+                .try_forget_downloads()
+                .is_err()
+        );
+        let scoped = shelf.within("owner");
+        scoped.try_forget_cache().unwrap();
+        scoped.try_forget_downloads().unwrap();
+        for place in [Place::Cache, Place::Pinned] {
+            assert!(vault.base(place).join(OWED).is_file());
+        }
     }
 
     #[tokio::test]
