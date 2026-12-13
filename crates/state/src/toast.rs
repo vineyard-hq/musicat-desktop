@@ -98,8 +98,8 @@ pub struct Toast {
     expired: Option<Run>,
     /// How long the toast stays while nobody holds it, or `None` to stay until dismissed.
     linger: Option<Duration>,
-    /// Whether another toast with the same message can take this one's place.
-    coalesce: bool,
+    /// A separate local cleanup action that stays available across account switches.
+    device_retry: bool,
     /// When the clock last started running.
     rest: Instant,
     /// Time the clock already ran before it was last paused.
@@ -123,7 +123,7 @@ impl Toast {
             dismissed: None,
             expired: None,
             single_line: false,
-            coalesce: true,
+            device_retry: false,
             linger: match outcome {
                 Outcome::Loading => None,
                 _ => Some(LINGER),
@@ -250,9 +250,10 @@ impl Toast {
         self
     }
 
-    /// Keeps a separate toast when its action belongs to a specific batch.
-    pub fn separate(mut self) -> Self {
-        self.coalesce = false;
+    /// Keeps a device-local cleanup retry across sign-out and separate from other batches.
+    /// The callback must capture its original owner and never act on a different account.
+    pub fn device_retry(mut self) -> Self {
+        self.device_retry = true;
         self
     }
 
@@ -265,15 +266,15 @@ impl Toast {
     /// Whether the toast can act on or lead into the account it was shown for. A loading toast
     /// counts because whatever settles it may add an Undo.
     fn bound(&self) -> bool {
-        self.action.is_some()
+        (self.action.is_some() && !self.device_retry)
             || self.cancel.is_some()
             || self.target.is_some()
             || self.outcome == Outcome::Loading
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.coalesce
-            && other.coalesce
+        !self.device_retry
+            && !other.device_retry
             && self.outcome == other.outcome
             && self.key == other.key
             && self.name == other.name
@@ -542,10 +543,16 @@ mod tests {
             Toast::new(Outcome::Failed, "toast-local-delete-cleanup-failed")
                 .count(1)
                 .action("trouble-retry", |_| {})
-                .separate()
+                .device_retry()
                 .lasting()
         };
         assert!(!retry().same(&retry()));
+        assert!(!retry().bound());
+        assert!(
+            Toast::new(Outcome::Failed, "failure")
+                .action("trouble-retry", |_| {})
+                .bound()
+        );
     }
 
     #[test]

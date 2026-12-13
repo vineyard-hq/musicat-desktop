@@ -4440,6 +4440,10 @@ impl Library {
         cx.notify();
     }
 
+    pub(crate) fn has_hidden_local_tracks(&self) -> bool {
+        !self.hidden_local_tracks.is_empty()
+    }
+
     pub fn local_track_hidden(&self, id: &TrackId) -> bool {
         self.hidden_local_tracks.contains(id)
     }
@@ -6521,7 +6525,7 @@ impl Library {
     }
 
     /// Monotonic counter incremented whenever a new local scan or root set is installed.
-    pub(crate) fn local_scan(&self) -> u64 {
+    pub fn local_scan(&self) -> u64 {
         self.local_scan
     }
 

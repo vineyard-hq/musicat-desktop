@@ -19,8 +19,8 @@ use tokio::task::AbortHandle;
 use unicode_normalization::char::decompose_canonical;
 
 use crate::{
-    Io, Library, Network, Outside, Peek, RadioStations, Session, SessionEvent, Shelf, Sonora,
-    YOUTUBE_SOURCE, join,
+    Io, Library, LibraryPart, Network, Outside, Peek, RadioStations, Session, SessionEvent, Shelf,
+    Sonora, YOUTUBE_SOURCE, join,
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
@@ -45,9 +45,8 @@ const TOP: u32 = 95;
 const TAIL: u32 = 35;
 const DERIVED: u32 = 80;
 const MINE: u32 = 60;
-/// Monotonic counter stamped whenever a provider answer succeeds in at least one category,
-/// so an older quick result never overwrites a fresher full-page answer (complete or partial)
-/// for the same query.
+/// Monotonic counter stamped when a provider search request starts, so a late older quick result
+/// never overwrites a fresher full-page answer (complete or partial) for the same query.
 static ANSWER_REVISION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,19 +274,7 @@ impl Catalog {
         }
     }
 
-    /// Offer Retry when failed categories leave no usable catalog rows.
-    fn failure(&self, mut trouble: Vec<String>) -> Option<String> {
-        trouble.dedup();
-        (!trouble.is_empty() && self.is_empty()).then(|| trouble.join(" · "))
-    }
-
-    fn clear(&mut self) {
-        self.tracks.clear();
-        self.albums.clear();
-        self.playlists.clear();
-        self.artists.clear();
-    }
-
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.tracks.is_empty()
             && self.albums.is_empty()
@@ -529,7 +516,7 @@ struct RankJob {
     albums: Vec<Arc<Vec<Album>>>,
     playlists: Vec<Arc<Vec<Playlist>>>,
     stations: Vec<RadioStation>,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     asked: String,
 }
 
@@ -619,7 +606,7 @@ pub struct Search {
     matching: String,
     /// The resolved item kept ahead of ordinary matches for the same name.
     linked: Option<Hit>,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     portraits: Portraits,
     hits: Vec<Hit>,
     /// Keys of hits in `hits` that came from the listener's library during the last rank.
@@ -635,6 +622,7 @@ pub struct Search {
     io: Io,
     task: Option<Task<()>>,
     ranking: Option<Task<()>>,
+    page_refresh: Option<Task<()>>,
     /// Monotonic counter bumped whenever ranking starts or cancels so stale jobs (including
     /// A-B-A queries) never overwrite newer hits.
     rank_generation: u64,
@@ -648,7 +636,7 @@ pub struct Search {
     sections: Vec<Section>,
     /// One request per outside service, keyed by service kind, each answering on its own.
     outside_tasks: HashMap<&'static str, Task<()>>,
-    /// Whether the setting let the outside catalogs be asked when it was last read.
+    /// Whether settings permitted asking outside catalogs when they were last read.
     outside_allowed: bool,
 }
 
@@ -678,7 +666,11 @@ impl Search {
             SessionEvent::WentOffline => {
                 this.clear_outside(cx);
             }
-            SessionEvent::Reconnected | SessionEvent::LocalChanged => {}
+            SessionEvent::Reconnected => {
+                let query = this.query.clone();
+                this.ask_outside_with_debounce(&query, false, !this.sections.is_empty(), cx);
+            }
+            SessionEvent::LocalChanged => {}
         })
         .detach();
 
@@ -688,32 +680,57 @@ impl Search {
             if let Some(preview) = &mut this.preview_hits {
                 drop_hidden_songs(&mut preview.hits, |id| library.local_track_hidden(id));
             }
-            this.catalog
-                .drop_hidden_tracks(|id| library.local_track_hidden(id));
-            this.rank(cx);
-            if this.loading {
-                this.preview_refresh.notify_one();
+            Self::filter_hidden(&mut this.catalog, library);
+            // Avoid pinning every intermediate Vec while a burst of pages is appended.
+            // The last page refreshes immediately, as do explicit searches.
+            if !this.matching.is_empty()
+                && [
+                    LibraryPart::Tracks,
+                    LibraryPart::Albums,
+                    LibraryPart::Playlists,
+                ]
+                .into_iter()
+                .any(|part| library.loading(Shelf::Streaming, part))
+            {
+                if this.page_refresh.is_none() {
+                    this.cancel_ranking();
+                    this.page_refresh = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(DEBOUNCE).await;
+                        this.update(cx, |this, cx| this.refresh_shelves(cx)).ok();
+                    }));
+                } else {
+                    // A provider part may have started a preview between pages.
+                    this.rank_generation = this.rank_generation.wrapping_add(1);
+                }
+                cx.notify();
+            } else {
+                this.refresh_shelves(cx);
             }
         })
         .detach();
-        // turning the outside catalogs off takes their sections down at once, and turning them
-        // back on asks them for what is typed
+        // turning the outside catalogs off or enabling Offline Mode takes their sections down at
+        // once, and turning them back on asks them for what is typed
         let settings = Sonora::global(cx).settings.clone();
-        let outside_allowed = settings.read(cx).outside_search();
+        let outside_allowed = {
+            let settings = settings.read(cx);
+            outside_permitted(settings.outside_search(), settings.offline_mode())
+        };
         cx.observe(&settings, |this, settings, cx| {
             let settings = settings.read(cx);
-            let allowed = settings.outside_search();
-            if settings.offline_mode() {
-                this.outside_allowed = allowed;
-                this.clear_outside(cx);
-                return;
-            }
-            if allowed == this.outside_allowed {
-                return;
-            }
+            let (allowed, action) = outside_setting_action(
+                this.outside_allowed,
+                settings.outside_search(),
+                settings.offline_mode(),
+            );
             this.outside_allowed = allowed;
-            let query = this.query.clone();
-            this.ask_outside(&query, cx);
+            match action {
+                OutsideAction::Keep => {}
+                OutsideAction::Clear => this.clear_outside(cx),
+                OutsideAction::Ask => {
+                    let query = this.query.clone();
+                    this.ask_outside(&query, cx);
+                }
+            }
         })
         .detach();
         cx.observe(&stations, |this, stations, cx| {
@@ -727,10 +744,7 @@ impl Search {
             if let Some(preview) = &mut this.preview_hits {
                 drop_removed_stations(&mut preview.hits, kept);
             }
-            this.rank(cx);
-            if this.loading {
-                this.preview_refresh.notify_one();
-            }
+            this.refresh_shelves(cx);
         })
         .detach();
 
@@ -740,7 +754,7 @@ impl Search {
             answer_revision: None,
             matching: String::new(),
             linked: None,
-            catalog: Catalog::default(),
+            catalog: Arc::default(),
             portraits: Portraits::default(),
             hits: Vec::new(),
             library_keys: HashSet::new(),
@@ -755,6 +769,7 @@ impl Search {
             io,
             task: None,
             ranking: None,
+            page_refresh: None,
             rank_generation: 0,
             preview_refresh: Arc::new(Notify::new()),
             faces: None,
@@ -833,14 +848,17 @@ impl Search {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loading || self.ranking.is_some()
+        self.loading || self.ranking.is_some() || self.page_refresh.is_some()
     }
 
     /// A provider failure replaces the results page only if no source has usable matches.
     pub fn error(&self) -> Option<&str> {
-        self.error
-            .as_deref()
-            .filter(|_| self.ranking.is_none() && !has_matches(&self.hits, &self.sections))
+        visible_error(
+            self.error.as_deref(),
+            self.ranking.is_some() || self.page_refresh.is_some(),
+            &self.hits,
+            &self.sections,
+        )
     }
 
     fn forget_results(&mut self) {
@@ -852,7 +870,7 @@ impl Search {
         self.answer_revision = None;
         self.matching.clear();
         self.linked = None;
-        self.catalog.clear();
+        self.catalog = Arc::default();
         self.portraits.clear();
         self.hits.clear();
         self.library_keys.clear();
@@ -869,7 +887,7 @@ impl Search {
     fn begin_query(
         current: &mut String,
         served: &mut Option<String>,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         hits: &mut Vec<Hit>,
         loading: bool,
         raw: &str,
@@ -881,7 +899,7 @@ impl Search {
         }
         if query != *current {
             *served = None;
-            catalog.clear();
+            *catalog = Arc::default();
             hits.clear();
             *current = query.clone();
         }
@@ -1002,14 +1020,14 @@ impl Search {
         );
         if linked.is_some() {
             self.matching.clear();
-            self.catalog.clear();
+            self.catalog = Arc::default();
             self.faces = None;
             self.portraits.clear();
         }
 
         if query.is_empty() {
             self.task = None;
-            self.catalog.clear();
+            self.catalog = Arc::default();
             self.served = Some(String::new());
             self.loading = false;
             self.rank(cx);
@@ -1040,6 +1058,8 @@ impl Search {
         let preview_columns = self.preview_columns;
         let preview_refresh = Arc::new(Notify::new());
         self.preview_refresh = Arc::clone(&preview_refresh);
+        // A queued quick search is older than an immediate submission during its debounce.
+        let revision = next_answer_revision();
         self.task = Some(cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor().timer(DEBOUNCE).await;
@@ -1132,10 +1152,10 @@ impl Search {
                             }
                             let pending = pending.get_or_insert_with(|| this.catalog.clone());
                             for part in parts {
-                                pending.apply_part(part);
+                                Arc::make_mut(pending).apply_part(part);
                             }
                             let library = this.library.read(cx);
-                            pending.drop_hidden_tracks(|id| library.local_track_hidden(id));
+                            Self::filter_hidden(pending, library);
                             Some((this.rank_generation, this.rank_job(pending, cx)))
                         });
                         let Ok(Some((generation, job))) = job else {
@@ -1204,10 +1224,16 @@ impl Search {
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
                 // answered, so asking it again fetches the rest
-                record_answer(&query, &found, &mut this.served, &mut this.answer_revision);
+                record_answer(
+                    &query,
+                    revision,
+                    &found,
+                    &mut this.served,
+                    &mut this.answer_revision,
+                );
                 let library = this.library.read(cx);
                 let trouble = Self::accept_catalog(
-                    &mut this.catalog,
+                    Arc::make_mut(&mut this.catalog),
                     &mut this.hits,
                     &this.library_keys,
                     &mut this.preview_hits,
@@ -1221,7 +1247,7 @@ impl Search {
                     None if !local => Network::reached(cx),
                     None => {}
                 }
-                this.error = this.catalog.failure(trouble);
+                this.error = catalog_error(trouble);
                 this.rank(cx);
             })
             .ok();
@@ -1230,10 +1256,10 @@ impl Search {
     }
 
     /// Asks each outside service's catalog for `query` on its own, after the same pause the
-    /// account's search waits. What answered for an earlier query is dropped at once, and an
-    /// answer that lands after the query changed is thrown away.
+    /// account's search waits. When sections already exist for the current query, only failed
+    /// ones are retried.
     fn ask_outside(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.ask_outside_with_debounce(query, true, false, cx);
+        self.ask_outside_with_debounce(query, true, !self.sections.is_empty(), cx);
     }
 
     /// Cancels queued and in-flight outside requests and drops their sections.
@@ -1439,6 +1465,7 @@ impl Search {
     /// Cancels any in-flight background ranking job and invalidates its generation so a
     /// queued completion cannot overwrite newer results.
     fn cancel_ranking(&mut self) {
+        self.page_refresh = None;
         self.rank_generation = self.rank_generation.wrapping_add(1);
         self.ranking = None;
     }
@@ -1542,6 +1569,27 @@ impl Search {
         trouble
     }
 
+    /// Copy a shared provider answer only when a deletion actually changes it.
+    fn filter_hidden(catalog: &mut Arc<Catalog>, library: &Library) {
+        let hidden = |id: &TrackId| library.local_track_hidden(id);
+        if library.has_hidden_local_tracks()
+            && catalog
+                .tracks
+                .iter()
+                .any(|track| is_hidden_track(track, &hidden))
+        {
+            Arc::make_mut(catalog).drop_hidden_tracks(hidden);
+        }
+    }
+
+    /// Refresh both the base results and any provider preview from the same shelves.
+    fn refresh_shelves(&mut self, cx: &mut Context<Self>) {
+        self.rank(cx);
+        if self.loading {
+            self.preview_refresh.notify_one();
+        }
+    }
+
     fn rank(&mut self, cx: &mut Context<Self>) {
         self.cancel_ranking();
         let Some(job) = self.rank_job(&self.catalog, cx) else {
@@ -1601,7 +1649,7 @@ impl Search {
     /// stations and catalog so ranking runs off the UI thread without cloning or indexing the
     /// library. A streaming run reaches the local files too, so a local song turns up beside the
     /// provider's.
-    fn rank_job(&self, catalog: &Catalog, cx: &Context<Self>) -> Option<RankJob> {
+    fn rank_job(&self, catalog: &Arc<Catalog>, cx: &Context<Self>) -> Option<RankJob> {
         let asked = self.matching.trim();
         if asked.is_empty() {
             return None;
@@ -1734,14 +1782,32 @@ fn has_matches(hits: &[Hit], sections: &[Section]) -> bool {
             .any(|section| matches!(&section.answer, Answer::Found(tracks) if !tracks.is_empty()))
 }
 
+/// Joins failed category errors for Retry, leaving [`Search::error`] to hide them while matches
+/// remain visible.
+fn catalog_error(mut trouble: Vec<String>) -> Option<String> {
+    trouble.dedup();
+    (!trouble.is_empty()).then(|| trouble.join(" · "))
+}
+
+/// Exposes a stored category failure only once ranking has settled and no matches remain.
+fn visible_error<'a>(
+    error: Option<&'a str>,
+    ranking: bool,
+    hits: &[Hit],
+    sections: &[Section],
+) -> Option<&'a str> {
+    error.filter(|_| !ranking && !has_matches(hits, sections))
+}
+
 fn next_answer_revision() -> u64 {
     ANSWER_REVISION.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Stamps a fresh revision whenever at least one category in `found` succeeded (even empty),
-/// and marks `served` only when every category succeeded.
+/// Records the request's start `revision` whenever at least one category in `found` succeeded
+/// (even empty), and marks `served` only when every category succeeded.
 fn record_answer(
     query: &str,
+    revision: u64,
     found: &Found,
     served: &mut Option<String>,
     answer_revision: &mut Option<u64>,
@@ -1755,7 +1821,7 @@ fn record_answer(
         && found.playlists.is_ok()
         && found.artists.is_ok();
     if any_ok {
-        *answer_revision = Some(next_answer_revision());
+        *answer_revision = Some(answer_revision.map_or(revision, |current| current.max(revision)));
     }
     if all_ok {
         *served = Some(query.to_owned());
@@ -1765,6 +1831,35 @@ fn record_answer(
 /// Whether a completed answer at `incoming` should replace `current`.
 fn can_adopt_answer(current: Option<u64>, incoming: Option<u64>) -> bool {
     incoming.is_some_and(|incoming| current.is_none_or(|current| incoming > current))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutsideAction {
+    Keep,
+    Clear,
+    Ask,
+}
+
+/// Whether settings permit asking outside catalogs (opted in and not in explicit Offline Mode).
+fn outside_permitted(outside_search: bool, offline_mode: bool) -> bool {
+    outside_search && !offline_mode
+}
+
+/// Decides how a settings change affects outside catalog searches: disabling outside search or
+/// turning on Offline Mode clears them, re-enabling both re-requests them, and unrelated changes
+/// avoid duplicate work.
+fn outside_setting_action(
+    was_allowed: bool,
+    outside_search: bool,
+    offline_mode: bool,
+) -> (bool, OutsideAction) {
+    let allowed = outside_permitted(outside_search, offline_mode);
+    let action = match (was_allowed, allowed) {
+        (_, false) => OutsideAction::Clear,
+        (false, true) => OutsideAction::Ask,
+        (true, true) => OutsideAction::Keep,
+    };
+    (allowed, action)
 }
 
 /// Sign-in can restore a client while Offline Mode is still enabled.
@@ -3897,11 +3992,11 @@ mod tests {
     fn changed_query_resets_catalog_and_served_across_a_b_a() {
         let mut current = "queen".to_owned();
         let mut served = Some("queen".to_owned());
-        let mut catalog = Catalog {
+        let mut catalog = Arc::new(Catalog {
             tracks: vec![rhapsody()],
             albums: vec![local_album("a", "A Night at the Opera", "Queen")],
             ..Catalog::default()
-        };
+        });
         let mut hits = vec![Hit::Song(Box::new(rhapsody()))];
 
         let same = Search::begin_query(
@@ -3986,23 +4081,18 @@ mod tests {
             artists: Ok(Vec::new()),
         };
 
-        let mut quick_served = None;
-        let mut quick_rev = None;
-        record_answer("queen", &all_ok(), &mut quick_served, &mut quick_rev);
-        assert_eq!(quick_served.as_deref(), Some("queen"));
-        assert!(can_adopt_answer(None, quick_rev));
-        assert!(!can_adopt_answer(quick_rev, quick_rev));
-        assert!(!can_adopt_answer(None, None));
-
-        // A newer partial full-page answer (even with an empty succeeding category) stamps a
-        // fresher revision while staying unserved so the page can still retry.
+        // An older quick request that finishes late must not overwrite a newer full-page
+        // answer (partial or complete) that started after it.
+        let older_quick_start = next_answer_revision();
+        let page_start = next_answer_revision();
         let mut page_query = "queen".to_owned();
         let mut page_served = None;
         let mut page_rev = None;
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::<Catalog>::default();
         let mut hits = Vec::new();
         record_answer(
             "queen",
+            page_start,
             &Found {
                 tracks: Ok(Vec::new()),
                 ..Found::failed(anyhow::anyhow!("failed"))
@@ -4011,6 +4101,20 @@ mod tests {
             &mut page_rev,
         );
         assert!(page_served.is_none());
+
+        let mut quick_served = None;
+        let mut quick_rev = None;
+        record_answer(
+            "queen",
+            older_quick_start,
+            &all_ok(),
+            &mut quick_served,
+            &mut quick_rev,
+        );
+        assert_eq!(quick_served.as_deref(), Some("queen"));
+        assert!(can_adopt_answer(None, quick_rev));
+        assert!(!can_adopt_answer(quick_rev, quick_rev));
+        assert!(!can_adopt_answer(None, None));
         assert!(page_rev > quick_rev);
         assert!(!can_adopt_answer(page_rev, quick_rev));
 
@@ -4029,8 +4133,10 @@ mod tests {
             Some("queen")
         );
         let preserved = page_rev;
+        let failed_retry_start = next_answer_revision();
         record_answer(
             "queen",
+            failed_retry_start,
             &Found::failed(anyhow::anyhow!("offline")),
             &mut page_served,
             &mut page_rev,
@@ -4039,10 +4145,32 @@ mod tests {
         assert_eq!(page_rev, preserved);
         assert!(!can_adopt_answer(page_rev, quick_rev));
 
-        // A strictly newer completed quick answer can still be adopted over the partial page.
-        record_answer("queen", &all_ok(), &mut quick_served, &mut quick_rev);
+        // A full page answer also blocks a late older quick answer.
+        let full_page_start = next_answer_revision();
+        let mut full_served = None;
+        let mut full_rev = None;
+        record_answer(
+            "queen",
+            full_page_start,
+            &all_ok(),
+            &mut full_served,
+            &mut full_rev,
+        );
+        assert_eq!(full_served.as_deref(), Some("queen"));
+        assert!(!can_adopt_answer(full_rev, quick_rev));
+
+        // A strictly newer completed quick request started later can still be adopted.
+        let newer_quick_start = next_answer_revision();
+        record_answer(
+            "queen",
+            newer_quick_start,
+            &all_ok(),
+            &mut quick_served,
+            &mut quick_rev,
+        );
         assert!(quick_rev > page_rev);
         assert!(can_adopt_answer(page_rev, quick_rev));
+        assert!(can_adopt_answer(full_rev, quick_rev));
     }
 
     #[test]
@@ -4095,15 +4223,44 @@ mod tests {
         assert!(!outside_online(false, false, false));
         assert!(!outside_online(false, true, true));
     }
+
+    #[test]
+    fn outside_setting_action_re_requests_when_offline_mode_turns_off() {
+        // Offline Mode turning on clears sections, and turning it off re-requests when opted in.
+        let (allowed, action) = outside_setting_action(true, true, true);
+        assert_eq!((allowed, action), (false, OutsideAction::Clear));
+        let (allowed, action) = outside_setting_action(allowed, true, false);
+        assert_eq!((allowed, action), (true, OutsideAction::Ask));
+        // Unrelated setting changes avoid duplicate outside requests.
+        assert_eq!(
+            outside_setting_action(allowed, true, false),
+            (true, OutsideAction::Keep)
+        );
+        // Privacy is respected when Offline Mode turns off while outside search is disabled.
+        assert_eq!(
+            outside_setting_action(false, false, false),
+            (false, OutsideAction::Clear)
+        );
+        // Opting in while still in Offline Mode waits until Offline Mode turns off.
+        assert_eq!(
+            outside_setting_action(false, true, true),
+            (false, OutsideAction::Clear)
+        );
+        // Turning outside search off while online clears immediately.
+        assert_eq!(
+            outside_setting_action(true, false, false),
+            (false, OutsideAction::Clear)
+        );
+    }
     #[test]
     fn changed_query_isolates_previews_and_failed_categories() {
         let mut current = "queen".to_owned();
         let mut served = Some("queen".to_owned());
-        let mut catalog = Catalog {
+        let mut catalog = Arc::new(Catalog {
             tracks: vec![rhapsody()],
             albums: vec![local_album("a", "A Night at the Opera", "Queen")],
             ..Catalog::default()
-        };
+        });
         let mut hits = Vec::new();
 
         Search::begin_query(
@@ -4114,13 +4271,13 @@ mod tests {
             false,
             "дора",
         );
-        let mut pending = catalog.clone();
+        let mut pending = (*catalog).clone();
         pending.apply_part(SearchPart::Tracks(vec![dora()]));
         let preview = super::rank(&[], &[], &[], &[], &pending, &HashMap::new(), &current);
         assert!(pending.albums.is_empty());
         assert_eq!(titles(&preview), ["Дорога"]);
 
-        let trouble = catalog.merge(Found {
+        let trouble = Arc::make_mut(&mut catalog).merge(Found {
             tracks: Ok(vec![dora()]),
             ..Found::failed(anyhow::anyhow!("failed"))
         });
@@ -4135,7 +4292,7 @@ mod tests {
             false,
             "radiohead",
         );
-        let failed = catalog.merge(Found::failed(anyhow::anyhow!("offline")));
+        let failed = Arc::make_mut(&mut catalog).merge(Found::failed(anyhow::anyhow!("offline")));
         assert!(!failed.is_empty() && catalog.is_empty());
     }
 
@@ -4143,7 +4300,7 @@ mod tests {
     fn retrying_same_query_preserves_and_salvages_current_query_catalog() {
         let mut current = "дора".to_owned();
         let mut served = None;
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::<Catalog>::default();
         let mut hits = vec![Hit::Song(Box::new(rhapsody()))];
         let mut preview = Some(Ranked {
             hits: vec![Hit::Song(Box::new(dora()))],
@@ -4153,7 +4310,7 @@ mod tests {
 
         let empty = HashSet::new();
         let trouble = Search::accept_catalog(
-            &mut catalog,
+            Arc::make_mut(&mut catalog),
             &mut hits,
             &empty,
             &mut preview,
@@ -4187,7 +4344,7 @@ mod tests {
         );
         assert_eq!(retry.as_deref(), Some("дора"));
 
-        let mut pending = catalog.clone();
+        let mut pending = (*catalog).clone();
         pending.apply_part(SearchPart::Albums(vec![local_album(
             "a",
             "Дорадура",
@@ -4201,7 +4358,7 @@ mod tests {
             library_keys: HashSet::new(),
         });
         let trouble = Search::accept_catalog(
-            &mut catalog,
+            Arc::make_mut(&mut catalog),
             &mut hits,
             &empty,
             &mut preview,
@@ -4240,7 +4397,7 @@ mod tests {
             homepage: None,
             cover: None,
         };
-        catalog.tracks.push(shared_song.clone());
+        Arc::make_mut(&mut catalog).tracks.push(shared_song.clone());
         let Ranked {
             mut hits,
             library_keys,
@@ -4267,7 +4424,7 @@ mod tests {
             library_keys: library_keys.clone(),
         });
         let trouble = Search::accept_catalog(
-            &mut catalog,
+            Arc::make_mut(&mut catalog),
             &mut hits,
             &library_keys,
             &mut preview,
@@ -4532,7 +4689,7 @@ mod tests {
             albums: vec![Arc::new(albums.clone())],
             playlists: Vec::new(),
             stations: Vec::new(),
-            catalog: catalog.clone(),
+            catalog: Arc::new(catalog.clone()),
             asked: "queen".to_owned(),
         };
         let expected = super::rank(
@@ -4577,7 +4734,7 @@ mod tests {
             albums: Vec::new(),
             playlists: Vec::new(),
             stations: Vec::new(),
-            catalog: catalog.clone(),
+            catalog: Arc::new(catalog.clone()),
             asked: "дора".to_owned(),
         };
         let baseline = job.run(None).unwrap();
@@ -4616,16 +4773,16 @@ mod tests {
             albums: Vec::new(),
             playlists: Vec::new(),
             stations: Vec::new(),
-            catalog: Catalog {
+            catalog: Arc::new(Catalog {
                 tracks: vec![dora()],
                 ..Catalog::default()
-            },
+            }),
             asked: "queen".to_owned(),
         };
         assert!(job.run(Some(&stop)).is_none());
 
         let library_only = RankJob {
-            catalog: Catalog::default(),
+            catalog: Arc::default(),
             ..job
         };
         assert!(library_only.run(Some(&stop)).is_none());
@@ -4800,12 +4957,62 @@ mod tests {
                 playlists: Err(anyhow::anyhow!("playlists failed")),
             },
         );
-        let error = catalog.failure(trouble);
+        let error = catalog_error(trouble);
 
         assert!(catalog.is_empty());
         assert!(hits.is_empty());
         assert!(preview.is_none());
         assert_eq!(error.as_deref(), Some("playlists failed"));
+    }
+
+    #[test]
+    fn stored_category_error_surfaces_retry_after_last_match_is_deleted() {
+        let kept_id = TrackId::Local(std::path::PathBuf::from("/music/only.flac"));
+        let mut only = track("Only", "Artist", "Album");
+        only.id = Some(kept_id.clone());
+
+        let mut catalog = Catalog::default();
+        let mut hits = vec![Hit::Song(Box::new(only.clone()))];
+        let mut preview = None;
+        let trouble = Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &HashSet::new(),
+            &mut preview,
+            None,
+            |_| false,
+            Found {
+                tracks: Ok(vec![only]),
+                albums: Ok(Vec::new()),
+                artists: Ok(Vec::new()),
+                playlists: Err(anyhow::anyhow!("playlists failed")),
+            },
+        );
+        let error = catalog_error(trouble);
+        assert!(!catalog.is_empty());
+        assert_eq!(error.as_deref(), Some("playlists failed"));
+        assert_eq!(visible_error(error.as_deref(), false, &hits, &[]), None);
+
+        drop_hidden_songs(&mut hits, |id| id == &kept_id);
+        catalog.drop_hidden_tracks(|id| id == &kept_id);
+        assert!(hits.is_empty() && catalog.is_empty());
+        assert_eq!(visible_error(error.as_deref(), true, &hits, &[]), None);
+        assert_eq!(
+            visible_error(error.as_deref(), false, &hits, &[]),
+            Some("playlists failed")
+        );
+
+        let outside = [Section {
+            outside: Outside {
+                kind: "guest",
+                name: "Guest",
+            },
+            answer: Answer::Found(vec![rhapsody()]),
+        }];
+        assert_eq!(
+            visible_error(error.as_deref(), false, &hits, &outside),
+            None
+        );
     }
 
     #[test]

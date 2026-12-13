@@ -716,12 +716,19 @@ impl<O: Clone + PartialEq> Order<O> {
                     entry.kind = QueueKind::Context;
                 }
             }
-            false => restore(
-                &mut self.upcoming,
-                &self.source,
-                self.current.as_ref(),
-                self.rebuild,
-            ),
+            false => {
+                // A manual song has no collection position. Resume the collection after the
+                // last context song instead of replaying history when shuffle is turned off.
+                let anchor = match &self.current {
+                    Some(entry) if entry.manual && !known.contains(entry.source_uid()) => self
+                        .past
+                        .iter()
+                        .rev()
+                        .find(|row| known.contains(row.source_uid())),
+                    current => current.as_ref(),
+                };
+                restore(&mut self.upcoming, &self.source, anchor, self.rebuild);
+            }
         }
         manual.append(&mut self.upcoming);
         self.upcoming = manual;

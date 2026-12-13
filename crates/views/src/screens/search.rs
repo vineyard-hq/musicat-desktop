@@ -177,7 +177,12 @@ impl AllGroups {
         let (mut total_songs, mut total_artists, mut total_albums, mut total_playlists) =
             (0usize, 0usize, 0usize, 0usize);
 
+        // The preview can place the page's best match anywhere in its own ranking.
+        let best_key = best.map(Hit::key);
         for hit in rest {
+            if best_key.as_ref().is_some_and(|key| hit.key() == *key) {
+                continue;
+            }
             let (bucket, total, cap) = match hit.kind() {
                 Kind::Song | Kind::Station => (&mut songs, &mut total_songs, ALL_SONGS),
                 Kind::Artist => (&mut artists, &mut total_artists, columns),
@@ -190,11 +195,8 @@ impl AllGroups {
             }
         }
 
-        let extra = |filter: Filter| -> usize {
-            usize::from(best.is_some_and(|hit| {
-                filter.matches(hit.kind()) && !rest.iter().any(|other| other.key() == hit.key())
-            }))
-        };
+        let extra =
+            |filter: Filter| usize::from(best.is_some_and(|hit| filter.matches(hit.kind())));
 
         Self {
             best: best.cloned(),
@@ -237,14 +239,21 @@ impl AllGroups {
         self.albums_start() + self.albums.len()
     }
 
-    fn hit(&self, index: usize) -> Option<&Hit> {
+    fn hits(&self) -> impl Iterator<Item = &Hit> {
         self.best
             .iter()
             .chain(&self.songs)
             .chain(&self.artists)
             .chain(&self.albums)
             .chain(&self.playlists)
-            .nth(index)
+    }
+
+    fn hit(&self, index: usize) -> Option<&Hit> {
+        self.hits().nth(index)
+    }
+
+    fn position(&self, key: &str) -> Option<usize> {
+        self.hits().position(|hit| hit.key() == key)
     }
 
     /// One range per visible tile shelf, in display order. A missing category takes no slot.
@@ -332,7 +341,8 @@ pub(crate) struct SearchView {
     track_menu: ItemMenu,
     context_menu: Option<(HitMenu, Point<Pixels>)>,
     focus: FocusHandle,
-    cursor: Option<usize>,
+    cursor: Option<String>,
+    columns: usize,
 }
 
 impl SearchView {
@@ -346,7 +356,7 @@ impl SearchView {
         cx.observe(&search, |this, _, cx| {
             this.track_menu.reset(cx);
             this.context_menu = None;
-            this.cursor = None;
+            this.reconcile_cursor(this.columns, cx);
             cx.notify();
         })
         .detach();
@@ -377,6 +387,7 @@ impl SearchView {
             context_menu: None,
             focus: cx.focus_handle(),
             cursor: None,
+            columns: 1,
         }
     }
 
@@ -446,14 +457,24 @@ impl SearchView {
     /// up early preview results as they arrive.
     fn filtered_hits(&self, filter: Filter, cx: &App) -> Vec<Hit> {
         let search = self.search.read(cx);
-        let rest = search.column_hits();
-        let best = search.best().filter(|best| {
-            filter.matches(best.kind()) && !rest.iter().any(|hit| hit.key() == best.key())
-        });
-        best.into_iter()
-            .chain(rest.iter().filter(|hit| filter.matches(hit.kind())))
-            .cloned()
-            .collect()
+        filtered_hits(filter, search.best(), search.column_hits())
+    }
+
+    /// Resolves the keyboard cursor against the currently visible results, clearing it if the
+    /// query is empty, failed, or the selected hit is no longer visible.
+    fn reconcile_cursor(&mut self, columns: usize, cx: &App) -> Option<usize> {
+        if self.query(cx).trim().is_empty() || self.failed(true, cx) {
+            self.cursor = None;
+            return None;
+        }
+        let search = self.search.read(cx);
+        reconcile_cursor(
+            &mut self.cursor,
+            self.filter,
+            search.best(),
+            search.column_hits(),
+            columns,
+        )
     }
 
     /// Whether the search or browse failure screen is currently replacing the results.
@@ -470,45 +491,75 @@ impl SearchView {
 
     fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
         if self.query(cx).trim().is_empty() || self.failed(true, cx) {
+            self.cursor = None;
             return;
         }
         let columns = self.grid_layout(window, cx).columns.max(1);
+        self.columns = columns;
+        let current = self.reconcile_cursor(columns, cx);
         let next = match self.filter {
             Filter::All => {
-                AllGroups::from_search(self.search.read(cx), columns).move_down(self.cursor)
+                let groups = AllGroups::from_search(self.search.read(cx), columns);
+                groups
+                    .move_down(current)
+                    .and_then(|index| groups.hit(index).map(|hit| (index, hit.key())))
             }
             Filter::Songs => {
-                let len = self.filtered_hits(Filter::Songs, cx).len();
-                grid_down(self.cursor, len, 1)
+                let hits = self.filtered_hits(Filter::Songs, cx);
+                grid_down(current, hits.len(), 1)
+                    .and_then(|index| hits.get(index).map(|hit| (index, hit.key())))
             }
             filter => {
-                let len = self.filtered_hits(filter, cx).len();
-                grid_down(self.cursor, len, columns)
+                let hits = self.filtered_hits(filter, cx);
+                grid_down(current, hits.len(), columns)
+                    .and_then(|index| hits.get(index).map(|hit| (index, hit.key())))
             }
         };
-        if next.is_none() {
+        let Some((index, key)) = next else {
             return;
-        }
-        self.cursor = next;
+        };
+        self.cursor = Some(key);
         window.focus(&self.focus, cx);
-        self.reveal(window, cx);
+        self.reveal(index, window, cx);
         cx.notify();
     }
 
     fn select_previous(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
-        if self.query(cx).trim().is_empty() || self.failed(true, cx) || self.cursor.is_none() {
+        if self.query(cx).trim().is_empty() || self.failed(true, cx) {
+            self.cursor = None;
             return;
         }
         let columns = self.grid_layout(window, cx).columns.max(1);
-        self.cursor = match self.filter {
+        self.columns = columns;
+        let Some(current) = self.reconcile_cursor(columns, cx) else {
+            return;
+        };
+        let next = match self.filter {
             Filter::All => {
-                AllGroups::from_search(self.search.read(cx), columns).move_up(self.cursor)
+                let groups = AllGroups::from_search(self.search.read(cx), columns);
+                groups
+                    .move_up(Some(current))
+                    .and_then(|index| groups.hit(index).map(|hit| (index, hit.key())))
             }
-            Filter::Songs => grid_up(self.cursor, 1),
-            _ => grid_up(self.cursor, columns),
+            Filter::Songs => {
+                let hits = self.filtered_hits(Filter::Songs, cx);
+                grid_up(Some(current), 1)
+                    .and_then(|index| hits.get(index).map(|hit| (index, hit.key())))
+            }
+            filter => {
+                let hits = self.filtered_hits(filter, cx);
+                grid_up(Some(current), columns)
+                    .and_then(|index| hits.get(index).map(|hit| (index, hit.key())))
+            }
         };
         window.focus(&self.focus, cx);
-        self.reveal(window, cx);
+        match next {
+            Some((index, key)) => {
+                self.cursor = Some(key);
+                self.reveal(index, window, cx);
+            }
+            None => self.cursor = None,
+        }
         cx.notify();
     }
 
@@ -524,9 +575,13 @@ impl SearchView {
     /// and the wide best-match/songs top band otherwise.
     fn step_horizontal(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.query(cx).trim().is_empty() || self.failed(true, cx) {
+            self.cursor = None;
             return;
         }
-        let Some(current) = self.cursor.filter(|_| self.filter != Filter::Songs) else {
+        let columns = self.grid_layout(window, cx).columns.max(1);
+        self.columns = columns;
+        let current = self.reconcile_cursor(columns, cx);
+        let Some(current) = current.filter(|_| self.filter != Filter::Songs) else {
             let delta = match forward {
                 true => 1,
                 false => -1,
@@ -536,28 +591,44 @@ impl SearchView {
             }
             return;
         };
-        let columns = self.grid_layout(window, cx).columns.max(1);
         let next = match (self.filter, forward) {
-            (Filter::All, true) => AllGroups::from_search(self.search.read(cx), columns)
-                .move_right(current, is_wide(window, cx)),
-            (Filter::All, false) => AllGroups::from_search(self.search.read(cx), columns)
-                .move_left(current, is_wide(window, cx)),
+            (Filter::All, true) => {
+                let groups = AllGroups::from_search(self.search.read(cx), columns);
+                groups
+                    .move_right(current, is_wide(window, cx))
+                    .and_then(|index| groups.hit(index).map(|hit| (index, hit.key())))
+            }
+            (Filter::All, false) => {
+                let groups = AllGroups::from_search(self.search.read(cx), columns);
+                groups
+                    .move_left(current, is_wide(window, cx))
+                    .and_then(|index| groups.hit(index).map(|hit| (index, hit.key())))
+            }
             (Filter::Songs, _) => None,
-            (filter, true) => grid_right(current, self.filtered_hits(filter, cx).len(), columns),
-            (_, false) => grid_left(current, columns),
+            (filter, true) => {
+                let hits = self.filtered_hits(filter, cx);
+                grid_right(current, hits.len(), columns)
+                    .and_then(|index| hits.get(index).map(|hit| (index, hit.key())))
+            }
+            (filter, false) => {
+                let hits = self.filtered_hits(filter, cx);
+                grid_left(current, columns)
+                    .and_then(|index| hits.get(index).map(|hit| (index, hit.key())))
+            }
         };
-        if let Some(next) = next {
-            self.cursor = Some(next);
+        if let Some((index, key)) = next {
+            self.cursor = Some(key);
             window.focus(&self.focus, cx);
-            self.reveal(window, cx);
+            self.reveal(index, window, cx);
             cx.notify();
         }
     }
 
     /// The hit currently under the keyboard cursor, if any.
-    fn selected_hit(&self, window: &Window, cx: &App) -> Option<Hit> {
-        let index = self.cursor?;
+    fn selected_hit(&mut self, window: &Window, cx: &App) -> Option<Hit> {
         let columns = self.grid_layout(window, cx).columns.max(1);
+        self.columns = columns;
+        let index = self.reconcile_cursor(columns, cx)?;
         match self.filter {
             Filter::All => AllGroups::from_search(self.search.read(cx), columns)
                 .hit(index)
@@ -605,7 +676,10 @@ impl SearchView {
         }
     }
 
-    fn deselect_hit(&mut self, _: &Deselect, _: &mut Window, cx: &mut Context<Self>) {
+    fn deselect_hit(&mut self, _: &Deselect, window: &mut Window, cx: &mut Context<Self>) {
+        let columns = self.grid_layout(window, cx).columns.max(1);
+        self.columns = columns;
+        self.reconcile_cursor(columns, cx);
         if self.cursor.take().is_none() {
             cx.propagate();
             return;
@@ -614,10 +688,7 @@ impl SearchView {
     }
 
     /// Scrolls the active results list so the row or group under the keyboard cursor is visible.
-    fn reveal(&self, window: &Window, cx: &mut App) {
-        let Some(index) = self.cursor else {
-            return;
-        };
+    fn reveal(&self, index: usize, window: &Window, cx: &mut App) {
         let grid = self.grid_layout(window, cx);
         let columns = grid.columns.max(1);
         let theme = *cx.theme();
@@ -881,6 +952,7 @@ impl SearchView {
         songs: &[Hit],
         start: usize,
         more: bool,
+        cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let title = songs_title(songs);
@@ -894,7 +966,7 @@ impl SearchView {
             .flex_col()
             .gap(cx.theme().font_size * ROW_GAP)
             .children(songs.iter().enumerate().map(|(index, hit)| {
-                let chosen = self.cursor == Some(start + index);
+                let chosen = cursor == Some(start + index);
                 self.hit_card(hit, None, ListSeat::new(index, total, chosen), &me, cx)
             }));
 
@@ -919,6 +991,7 @@ impl SearchView {
         filter: Filter,
         groups: &AllGroups,
         layout: CardLayout,
+        cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (hits, start, more, heading_id, list_id) = match filter {
@@ -955,7 +1028,7 @@ impl SearchView {
             .iter()
             .enumerate()
             .map(|(index, hit)| {
-                let chosen = self.cursor == Some(start + index);
+                let chosen = cursor == Some(start + index);
                 self.hit_card(
                     hit,
                     Some(layout.card),
@@ -997,8 +1070,9 @@ impl SearchView {
             return self.empty_results("search-all", gutter, outside, cx);
         }
 
+        let cursor = self.cursor.as_deref().and_then(|key| groups.position(key));
         let mut children: Vec<AnyElement> = Vec::new();
-        let best_chosen = self.cursor == Some(0);
+        let best_chosen = cursor == Some(0);
         match (&groups.best, groups.songs.is_empty(), wide) {
             (Some(best), false, true) => {
                 children.push(
@@ -1020,6 +1094,7 @@ impl SearchView {
                                 &groups.songs,
                                 groups.songs_start(),
                                 groups.more_songs,
+                                cursor,
                                 cx,
                             ),
                         ))
@@ -1043,6 +1118,7 @@ impl SearchView {
                                 &groups.songs,
                                 groups.songs_start(),
                                 groups.more_songs,
+                                cursor,
                                 cx,
                             ))
                             .into_any_element(),
@@ -1054,7 +1130,7 @@ impl SearchView {
         children.extend(
             [Filter::Artists, Filter::Albums, Filter::Playlists]
                 .into_iter()
-                .filter_map(|filter| self.tile_group(filter, &groups, layout, cx)),
+                .filter_map(|filter| self.tile_group(filter, &groups, layout, cursor, cx)),
         );
         if let Some(outside) = outside {
             children.push(div().flex_none().child(outside).into_any_element());
@@ -1092,6 +1168,10 @@ impl SearchView {
         let theme = *cx.theme();
         let row = snapped(theme.metrics.list_row, window);
         let total = hits.len();
+        let cursor = self
+            .cursor
+            .as_deref()
+            .and_then(|key| hits.iter().position(|hit| hit.key() == key));
         let me = cx.entity().downgrade();
         let deck = Deck::new("search-songs-deck")
             .rows((0..total).map(|_| row))
@@ -1107,7 +1187,7 @@ impl SearchView {
                 this.hit_card(
                     hit,
                     None,
-                    ListSeat::new(index, total, this.cursor == Some(index)),
+                    ListSeat::new(index, total, cursor == Some(index)),
                     &view.downgrade(),
                     cx,
                 )
@@ -1156,6 +1236,10 @@ impl SearchView {
         let rows = total.div_ceil(columns);
         let height = Card::tile_height(layout.card, window, cx);
         let gap = cx.theme().metrics.pad * 2.;
+        let cursor = self
+            .cursor
+            .as_deref()
+            .and_then(|key| hits.iter().position(|hit| hit.key() == key));
         let me = cx.entity().downgrade();
         let deck = Deck::new(format!("{id}-deck"))
             .rows(std::iter::repeat_n(height, rows))
@@ -1174,7 +1258,7 @@ impl SearchView {
                         this.hit_card(
                             hit,
                             Some(layout.card),
-                            ListSeat::new(seat, total, this.cursor == Some(seat)),
+                            ListSeat::new(seat, total, cursor == Some(seat)),
                             &holder,
                             cx,
                         )
@@ -1494,6 +1578,13 @@ impl Render for SearchView {
 
         let failure = self.failure(asked, gutter, cx);
         let show_filters = asked && failure.is_none();
+        if show_filters {
+            let columns = self.grid_layout(window, cx).columns.max(1);
+            self.columns = columns;
+            self.reconcile_cursor(columns, cx);
+        } else {
+            self.cursor = None;
+        }
         let body = match failure {
             Some(failure) => failure,
             None if !asked => self.browse(gutter, window, cx),
@@ -1553,6 +1644,40 @@ fn songs_title(hits: &[Hit]) -> SharedString {
         true => t!("search-songs-stations"),
         false => t!("nav-songs"),
     }
+}
+
+/// Every hit matching `filter`, keeping `best` in its category without duplicating `rest`.
+fn filtered_hits(filter: Filter, best: Option<&Hit>, rest: &[Hit]) -> Vec<Hit> {
+    let best = best.filter(|best| {
+        filter.matches(best.kind()) && !rest.iter().any(|hit| hit.key() == best.key())
+    });
+    best.into_iter()
+        .chain(rest.iter().filter(|hit| filter.matches(hit.kind())))
+        .cloned()
+        .collect()
+}
+
+/// Resolves the selected hit key to its visible index under `filter`, clearing `cursor` if
+/// that hit is no longer visible.
+fn reconcile_cursor(
+    cursor: &mut Option<String>,
+    filter: Filter,
+    best: Option<&Hit>,
+    rest: &[Hit],
+    columns: usize,
+) -> Option<usize> {
+    let key = cursor.as_deref()?;
+    let columns = columns.max(1);
+    let index = match filter {
+        Filter::All => AllGroups::from_parts(best, rest, columns).position(key),
+        filter => filtered_hits(filter, best, rest)
+            .iter()
+            .position(|hit| hit.key() == key),
+    };
+    if index.is_none() {
+        *cursor = None;
+    }
+    index
 }
 
 fn grid_down(cursor: Option<usize>, len: usize, columns: usize) -> Option<usize> {
@@ -1759,6 +1884,7 @@ mod tests {
             song("s3"),
             song("s4"),
             artist("a1"),
+            best.clone(),
             artist("a2"),
             artist("a3"),
             album("al1"),
@@ -1771,6 +1897,7 @@ mod tests {
 
         assert_eq!(groups.songs.len(), ALL_SONGS);
         assert_eq!(groups.artists.len(), 2);
+        assert_eq!(groups.artists[1].key(), artist("a2").key());
         assert_eq!(groups.albums.len(), 2);
         assert_eq!(groups.playlists.len(), 2);
         assert!(groups.more_songs);
@@ -1845,5 +1972,58 @@ mod tests {
         assert_eq!(grid_right(1, 5, 3), Some(2));
         assert_eq!(grid_left(3, 3), None);
         assert_eq!(grid_left(4, 3), Some(3));
+    }
+
+    #[test]
+    fn cursor_tracks_hit_identity_across_reranks_and_clears_when_gone() {
+        let s1 = song("s1");
+        let s2 = song("s2");
+        let s3 = song("s3");
+        let a0 = artist("a0");
+        let a1 = artist("a1");
+        let a2 = artist("a2");
+
+        // All tab: selected song moves into best match across an asynchronous rerank.
+        let mut cursor = Some(s2.key());
+        let initial = [s1.clone(), s2.clone(), a1.clone()];
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::All, Some(&a0), &initial, 2),
+            Some(2)
+        );
+        let reranked = [s3.clone(), s1.clone(), a1.clone(), a2.clone()];
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::All, Some(&s2), &reranked, 2),
+            Some(0)
+        );
+        assert_eq!(cursor.as_deref(), Some(s2.key().as_str()));
+
+        // Filtered tab: selected song follows its new rank while visible.
+        let filtered = [s3, s1, s2.clone()];
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::Songs, Some(&a0), &filtered, 2),
+            Some(2)
+        );
+        assert_eq!(cursor.as_deref(), Some(s2.key().as_str()));
+
+        // Pushed out of visible All-tab cap: selection clears and stays cleared if it returns.
+        cursor = Some(a2.key());
+        let cap_pushed = [a0, a1, a2];
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::All, None, &cap_pushed, 2),
+            None
+        );
+        assert_eq!(cursor, None);
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::All, None, &cap_pushed, 3),
+            None
+        );
+        assert_eq!(cursor, None);
+
+        // Explicit reset (`None`) stays `None` across reranks.
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::Songs, Some(&s2), &filtered, 2),
+            None
+        );
+        assert_eq!(cursor, None);
     }
 }

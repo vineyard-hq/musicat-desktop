@@ -41,7 +41,7 @@ use self::equalizer::Profile;
 use crate::equalizer::DeviceRule;
 use crate::panels::{Item, Panels, StoredPanels};
 use crate::pins::PinSort;
-use crate::queue::{Resume, gap_target};
+use crate::queue::{QueueKind, Resume, gap_target};
 use crate::updates::{Channel, updates_itself};
 use crate::{Hit, Outcome, Repeat, Sonora, Toasts};
 
@@ -4020,7 +4020,17 @@ fn remove_deleted_from_resumes(
             return false;
         }
         changed = true;
+        let lost_current = resume.current.as_ref().is_some_and(|row| deleted(&row.id));
+        // Legacy resumes store a count which is skipped on save. Migrate before filtering.
+        for row in resume.upcoming.iter_mut().take(resume.manual) {
+            row.kind = QueueKind::Queued;
+            row.manual = true;
+        }
+        resume.manual = 0;
         resume.keep(|id| !deleted(id));
+        if lost_current && !resume.upcoming.is_empty() {
+            resume.current = Some(resume.upcoming.remove(0));
+        }
         resume.ids().next().is_none()
     };
     if active.as_mut().is_some_and(&mut prune) {
@@ -4611,6 +4621,11 @@ mod tests {
         let restored = unshelve(&mut shelved, "musicat", "first").unwrap();
         assert_eq!(shelved, [other]);
         assert_eq!(restored.position, 0.);
+        assert_eq!(
+            restored.current.as_ref().map(|stub| &stub.id),
+            Some(&remote)
+        );
+        assert!(restored.upcoming.is_empty());
         assert_eq!(restored.ids().collect::<Vec<_>>(), [&remote]);
 
         active = Some(queue("musicat", None));
@@ -4618,6 +4633,88 @@ mod tests {
         active = Some(queue("musicat", Some("first")));
         assert!(prune(&mut active, &mut shelved));
         assert!(active.is_none());
+    }
+
+    #[test]
+    fn pruning_saved_current_promotes_first_surviving_upcoming_and_preserves_order() {
+        let gone_current = TrackId::Local("/music/gone-current.mp3".into());
+        let gone_next = TrackId::Local("/music/gone-next.mp3".into());
+        let past = TrackId::Provider("past".into());
+        let first_upcoming = TrackId::Provider("first-upcoming".into());
+        let second_upcoming = TrackId::Provider("second-upcoming".into());
+        let stub = |id: &TrackId, occurrence: Option<usize>| Stub {
+            id: id.clone(),
+            occurrence,
+            ..Stub::default()
+        };
+
+        let mut active = Some(Resume {
+            provider: "musicat".to_owned(),
+            account: Some("first".to_owned()),
+            position: 42.,
+            past: vec![stub(&past, Some(0)), stub(&gone_current, None)],
+            current: Some(stub(&gone_current, None)),
+            upcoming: vec![
+                stub(&gone_next, None),
+                stub(&first_upcoming, Some(1)),
+                stub(&second_upcoming, Some(2)),
+            ],
+            manual: 2,
+            ..Resume::default()
+        });
+        let prune = |resume: &mut Option<Resume>, deleted: &[TrackId]| {
+            assert!(remove_deleted_from_resumes(
+                resume,
+                &mut Vec::new(),
+                "musicat",
+                "first",
+                deleted
+            ));
+        };
+        let mut idle = active.clone();
+        idle.as_mut().unwrap().current = None;
+        prune(&mut idle, std::slice::from_ref(&gone_next));
+        let idle = idle.unwrap();
+        assert!(idle.current.is_none());
+        assert!(idle.upcoming[0].manual);
+        assert!(!idle.upcoming[1].manual);
+
+        let mut surviving = active.clone();
+        prune(&mut surviving, std::slice::from_ref(&gone_next));
+        assert_eq!(surviving.unwrap().position, 42.);
+
+        prune(&mut active, &[gone_current, gone_next]);
+        let restored = active.unwrap();
+        assert_eq!(restored.position, 0.);
+        assert_eq!(restored.manual, 0);
+        let current = restored.current.as_ref().unwrap();
+        assert_eq!(
+            (current.kind, current.manual, current.occurrence),
+            (QueueKind::Queued, true, Some(1))
+        );
+        for shuffle in [false, true] {
+            let mut order = logic::queue::Order::<crate::Origin>::new(shuffle);
+            order.revive(restored.clone());
+            order.set_shuffle(false);
+            assert_eq!(
+                order.current().and_then(|track| track.id.as_ref()),
+                Some(&first_upcoming)
+            );
+            assert_eq!(
+                order
+                    .past()
+                    .filter_map(|track| track.id.as_ref())
+                    .collect::<Vec<_>>(),
+                [&past]
+            );
+            assert_eq!(
+                order
+                    .upcoming()
+                    .filter_map(|track| track.id.as_ref())
+                    .collect::<Vec<_>>(),
+                [&second_upcoming]
+            );
+        }
     }
 
     fn spotify_scopes() -> [PinScope; 2] {

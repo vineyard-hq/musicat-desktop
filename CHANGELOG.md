@@ -105,7 +105,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Search stops asking outside music services for results in Offline Mode.
+- Search pauses outside music services in Offline Mode and resumes them when you go back online.
+- Keyboard selection follows the same search result when its position changes.
+- Deleting the current song from a saved queue leaves the next song ready to play.
 - If Musicat cannot verify a deleted file after a rescan, you can retry updating the library and queue.
 - Switching accounts during file cleanup leaves the new account’s queue untouched.
 - Musicat keeps a window available if pending playlist changes prevent it from quitting.
