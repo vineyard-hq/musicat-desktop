@@ -475,9 +475,13 @@ impl Detail {
                 if let Some(raw) = this.provider_track_count.as_mut() {
                     *raw = raw.saturating_sub(removed);
                 }
-                this.playlist_revision = None;
-                if let Some(page) = this.playlist.as_mut() {
-                    page.revision = None;
+                // A complete fresh page can already exclude a remotely removed row.
+                // Its revision still describes the rows we are about to cache.
+                if removed > 0 || this.continuation.is_some() {
+                    this.playlist_revision = None;
+                    if let Some(page) = this.playlist.as_mut() {
+                        page.revision = None;
+                    }
                 }
                 this.sync_unlisted_count(playlist, cx);
                 if this.withheld.is_empty() && this.playlist_tracks_complete() {
@@ -1352,6 +1356,7 @@ impl Detail {
                         if matches!(&detail, Loaded::Playlist(page) if page.continuation.is_some())
                             && this.library.read(cx).defer_partial_count(&id)
                         {
+                            this.restored = restored;
                             this.reload_after_removal = true;
                             this.loading = true;
                             cx.notify();
@@ -1443,6 +1448,11 @@ impl Detail {
         if self.continuation.is_some() || self.library.read(cx).playlist(id).is_some() {
             return;
         }
+        self.sync_complete_count();
+    }
+
+    /// Cache the complete page's count before any delayed library observation.
+    fn sync_complete_count(&mut self) {
         if let Some(playlist) = self.playlist.as_mut() {
             playlist.track_count = unlisted_track_count(
                 self.provider_track_count,
@@ -1469,7 +1479,7 @@ impl Detail {
         self.library.update(cx, |library, cx| {
             library.sync_playlist_tracks_for_scan(&fresh, Some(&complete), local_scan, cx);
         });
-        self.sync_unlisted_count(&fresh.id, cx);
+        self.sync_complete_count();
     }
 
     /// Reuses a library cover or disk mosaic when the provider's playlist has no usable cover.

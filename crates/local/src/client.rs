@@ -1304,7 +1304,10 @@ impl music::features::PlaylistInsert for LocalClient {
             .get(playlist_id)
             .and_then(|playlist| playlist.get(&id))
         {
-            aliases.push(target.clone());
+            if !state.reused.contains(&id) && &id != target {
+                aliases.push(id);
+            }
+            return self.store.insert_if_absent(playlist_id, target, &aliases);
         }
         self.store.insert_if_absent(playlist_id, &id, &aliases)
     }
@@ -1326,7 +1329,8 @@ impl PlaylistMigrations for LocalClient {
         let id = track.to_string();
         let published = self.published.lock().unwrap_or_else(|e| e.into_inner());
         let target = published.playlists.get(playlist_id)?.get(&id)?;
-        (target.as_str() != id.as_str()).then(|| TrackId::from(target.as_str()))
+        // A confirmed round trip supersedes the intermediate path still shown by a hold.
+        Some(TrackId::from(target.as_str()))
     }
 
     fn durable_playlist_tracks(
@@ -2033,6 +2037,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(
+            round_base.migrated_playlist_track(&round_trip, &TrackId::from("local:r1")),
+            Some(TrackId::from("local:r1"))
+        );
+        assert_eq!(
             round_base.durable_playlist_track(&round_trip, &TrackId::from("local:r1")),
             Some(TrackId::from("local:r1"))
         );
@@ -2718,6 +2726,29 @@ mod tests {
             .await
             .unwrap();
         assert!(playlist_track_ids(&third, &mix).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn old_client_repairs_a_missing_playlist_row_at_its_migrated_path() {
+        use music::features::PlaylistInsert as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::at(dir.path().join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.path().join("cache.sqlite")));
+        let first = scan_tracks(&db, &index, &["local:a"], vec![]);
+        let mix = first.create_playlist("Mix").await.unwrap();
+        let a = TrackId::from("local:a");
+        assert!(first.insert_track(&mix, &a).await.unwrap());
+        let second = scan_tracks(
+            &db,
+            &index,
+            &["local:b"],
+            vec![("local:a".into(), "local:b".into())],
+        );
+        second.reconcile(std::slice::from_ref(&first)).unwrap();
+        assert!(!first.insert_track(&mix, &a).await.unwrap());
+        second.store.remove(&mix, &["local:b".into()]).unwrap();
+        assert!(first.insert_track(&mix, &a).await.unwrap());
+        assert_eq!(second.store.tracks(&mix).unwrap(), ["local:b"]);
     }
 
     #[tokio::test]

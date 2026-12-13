@@ -1268,6 +1268,12 @@ struct HeldTargets {
     local: HashMap<TrackId, Vec<u64>>,
 }
 
+/// A detail read refreshes the whole row. An add already applied the new metadata.
+enum ReconcileSnapshot {
+    Detail(Box<Playlist>, bool),
+    Addition(u32),
+}
+
 /// Rows taken out of a playlist that the provider has not dropped yet. Pages leave them out
 /// already, and an Undo shows them again without asking the provider anything.
 struct HeldRows {
@@ -5704,7 +5710,12 @@ impl Library {
             },
             move |client| async move {
                 let track_text = track.to_string();
-                let ensure = || {
+                let ensure = || async {
+                    // Use the same atomic, migration-aware check both before removing the
+                    // source and when verifying that the destination still owns the song.
+                    if restore && let Some(insert) = insert.as_ref() {
+                        return Ok(!insert.insert_track(target.as_str(), &track).await?);
+                    }
                     ensure_destination(
                         restore,
                         async {
@@ -5717,44 +5728,33 @@ impl Library {
                             std::slice::from_ref(&track_text),
                         ),
                     )
+                    .await
                 };
-                let mut present = transfer_song(
-                    &target,
-                    &track,
-                    async {
-                        // For unique playlists the insert itself reports whether the row
-                        // already existed, even if another device changed the playlist.
-                        if restore && let Some(insert) = insert.as_ref() {
-                            return Ok(!insert.insert_track(target.as_str(), &track).await?);
-                        }
-                        ensure().await
-                    },
-                    async {
-                        if let Some(from) = &from {
-                            let removed = client
-                                .remove_track_from_playlist(from.as_str(), &track_text)
-                                .await;
-                            check_source_removal(removed, restore, async {
-                                Ok(destination_membership(client.as_ref(), from)
-                                    .await?
-                                    .contains(&track))
-                            })
-                            .await?;
-                        }
-                        if unlike {
-                            let removed = client.set_track_saved(&track_text, false).await;
-                            check_source_removal(removed, restore, async {
-                                Ok(client
-                                    .saved_tracks()
-                                    .await?
-                                    .iter()
-                                    .any(|song| song.id.as_ref() == Some(&track)))
-                            })
-                            .await?;
-                        }
-                        Ok(())
-                    },
-                )
+                let mut present = transfer_song(&target, &track, ensure(), async {
+                    if let Some(from) = &from {
+                        let removed = client
+                            .remove_track_from_playlist(from.as_str(), &track_text)
+                            .await;
+                        check_source_removal(removed, restore, async {
+                            Ok(destination_membership(client.as_ref(), from)
+                                .await?
+                                .contains(&track))
+                        })
+                        .await?;
+                    }
+                    if unlike {
+                        let removed = client.set_track_saved(&track_text, false).await;
+                        check_source_removal(removed, restore, async {
+                            Ok(client
+                                .saved_tracks()
+                                .await?
+                                .iter()
+                                .any(|song| song.id.as_ref() == Some(&track)))
+                        })
+                        .await?;
+                    }
+                    Ok(())
+                })
                 .await?;
                 if present && (from.is_some() || unlike) {
                     present = verify_move(ensure(), async {
@@ -6013,7 +6013,13 @@ impl Library {
                 mut membership,
                 tracks,
             } if self.local_scan == scan => {
-                self.reconcile_holds(playlist_id, &tracks, cx);
+                self.reconcile_holds_for_scan(
+                    playlist_id,
+                    &tracks,
+                    self.local_scan_id(cx),
+                    ReconcileSnapshot::Addition(track_count),
+                    cx,
+                );
                 let withheld = self.withheld(playlist_id);
                 let track_count = adjusted_track_count(
                     track_count,
@@ -6537,6 +6543,11 @@ impl Library {
                     cx.emit(LibraryEvent::TracksDropped { playlist, tracks });
                 }
                 for (playlist, tracks) in sync.held {
+                    if let Some(membership) = this.contents.get_mut(&playlist) {
+                        for track in &tracks {
+                            membership.tracks.remove(track);
+                        }
+                    }
                     cx.emit(LibraryEvent::TracksHeld { playlist, tracks });
                 }
                 this.write_held_rows(cx);
@@ -6570,20 +6581,12 @@ impl Library {
     }
 
     /// Forget songs already absent from a complete provider page, including on Undo.
-    fn reconcile_holds(&mut self, playlist: &ItemId, tracks: &[Track], cx: &mut Context<Self>) {
-        let local_scan = playlist
-            .is_local()
-            .then(|| self.local_scan_id(cx))
-            .flatten();
-        self.reconcile_holds_for_scan(playlist, tracks, local_scan, None, cx);
-    }
-
     fn reconcile_holds_for_scan(
         &mut self,
         playlist: &ItemId,
         tracks: &[Track],
         local_scan: Option<u64>,
-        after: Option<(Playlist, bool)>,
+        after: ReconcileSnapshot,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.held_rows.has_pending(playlist) {
@@ -6600,6 +6603,7 @@ impl Library {
                     return true;
                 };
                 let started_scan = self.local_scan;
+                let generation = self.removal_generation(playlist);
                 let playlist_id = playlist.clone();
                 let io = self.io.clone();
                 let task = cx.spawn(async move |this, cx| {
@@ -6613,6 +6617,8 @@ impl Library {
                         this.local_reconcile_tasks.remove(&playlist_id);
                         if this.local_scan != started_scan
                             || this.epochs[Shelf::Local.slot()] != epoch
+                            || this.removal_generation(&playlist_id) != generation
+                            || this.held_rows.writing_playlist(&playlist_id)
                         {
                             return;
                         }
@@ -6624,14 +6630,24 @@ impl Library {
                             &answers,
                         );
                         let retry = this.apply_reconcile_changes(&playlist_id, changes, cx);
-                        if !retry && let Some((mut adjusted, replace_cover)) = after {
-                            let withheld = this.withheld(&playlist_id);
-                            adjusted.track_count = adjusted_track_count_ids(
-                                adjusted.track_count,
-                                &withheld,
-                                &track_ids,
-                            );
-                            this.sync_playlist_adjusted(&adjusted, replace_cover, cx);
+                        if retry || this.held_rows.writing_playlist(&playlist_id) {
+                            return;
+                        }
+                        let withheld = this.withheld(&playlist_id);
+                        let count = |raw| adjusted_track_count_ids(raw, &withheld, &track_ids);
+                        match after {
+                            ReconcileSnapshot::Detail(mut adjusted, replace_cover) => {
+                                adjusted.track_count = count(adjusted.track_count);
+                                this.sync_playlist_adjusted(&adjusted, replace_cover, cx);
+                            }
+                            ReconcileSnapshot::Addition(raw) => {
+                                let adjusted = count(raw);
+                                if this.amend_playlist_quietly(&playlist_id, |row| {
+                                    row.track_count = adjusted
+                                }) {
+                                    cx.notify();
+                                }
+                            }
                         }
                     })
                     .ok();
@@ -6668,6 +6684,11 @@ impl Library {
             });
         }
         if !changes.held.is_empty() {
+            if let Some(membership) = self.contents.get_mut(playlist) {
+                for track in &changes.held {
+                    membership.tracks.remove(track);
+                }
+            }
             cx.emit(LibraryEvent::TracksHeld {
                 playlist: playlist.clone(),
                 tracks: changes.held,
@@ -7716,6 +7737,9 @@ impl Library {
                 this.playlist_task = None;
                 match result {
                     Ok(outcome) => {
+                        for id in &invalidated {
+                            this.local_reconcile_tasks.remove(id);
+                        }
                         on_result(this, Ok(outcome), cx);
                         match (done, name) {
                             (Some(done), Some(name)) => {
@@ -7929,6 +7953,7 @@ impl Library {
 
     /// Forgets a playlist on the shelf and in the pin snapshot, notifying listeners of its removal.
     fn forget_playlist(&mut self, id: &ItemId, cx: &mut Context<Self>) {
+        self.local_reconcile_tasks.remove(id);
         // rows held back from a playlist that has gone have nowhere to be written
         for toast in self.held_rows.forget_playlist(id) {
             Toasts::close(toast, cx);
@@ -8006,7 +8031,7 @@ impl Library {
                 &fresh.id,
                 tracks,
                 local_scan,
-                Some((fresh.clone(), replace_cover)),
+                ReconcileSnapshot::Detail(Box::new(fresh.clone()), replace_cover),
                 cx,
             )
         {
