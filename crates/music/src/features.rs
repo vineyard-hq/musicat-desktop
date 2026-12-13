@@ -509,6 +509,10 @@ pub trait AiMarks: Send + Sync {
     async fn made_by_ai(&self, tracks: &[Track]) -> Result<Vec<TrackId>>;
 }
 
+/// Artists can carry a biography, so artist and song pages show an About the artist card. A
+/// provider without it, such as a folder of local files, has nothing to put on that card.
+pub struct ArtistBios;
+
 /// Tracks carry a play count worth a column of its own.
 pub struct Playcounts;
 
@@ -766,3 +770,4 @@ impl Feature for SongArrival {}
 impl Feature for PlaylistArrival {}
 impl Feature for PublicService {}
 impl Feature for ReadsAhead {}
+impl Feature for ArtistBios {}

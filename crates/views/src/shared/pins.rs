@@ -1,6 +1,6 @@
 use music::{Album, Playlist, SavedArtist, Track};
 use state::{Hit, Leaving, Origin, Whence};
-use ui::{DragOrigin, Pin, PinKind};
+use ui::{DragOrigin, DragPayload, Pin, PinKind};
 
 pub(crate) trait Pinned {
     fn pin(&self) -> Option<Pin>;
@@ -9,16 +9,24 @@ pub(crate) trait Pinned {
 impl Pinned for Track {
     /// A song's pin, or a station's for a radio station.
     fn pin(&self) -> Option<Pin> {
-        let id = self.id.as_ref()?;
-        if id.is_station() {
-            return state::station_pin(self);
-        }
-
-        Some(
-            Pin::new(PinKind::Song, id.to_string(), self.name.clone())
-                .cover(self.cover.as_deref().map(str::to_owned)),
-        )
+        let pin = track_pin(self)?;
+        Some(match pin.kind {
+            PinKind::Song => pin.payload(Some(DragPayload::new(self.clone()))),
+            _ => pin,
+        })
     }
+}
+
+/// Lightweight row identity for painting the table before a drag starts.
+pub(crate) fn track_pin(track: &Track) -> Option<Pin> {
+    let id = track.id.as_ref()?;
+    if id.is_station() {
+        return state::station_pin(track);
+    }
+    Some(
+        Pin::new(PinKind::Song, id.to_string(), track.name.clone())
+            .cover(track.cover.as_deref().map(str::to_owned)),
+    )
 }
 
 impl Pinned for Album {
@@ -90,4 +98,9 @@ pub(crate) fn origin_tag(origin: &Origin) -> Option<DragOrigin> {
 /// What a song dragged with `tag` leaves when it moves, as `origin_tag` put it.
 pub(crate) fn leaving(tag: &DragOrigin) -> Option<Leaving> {
     tag.get::<Leaving>().cloned()
+}
+
+/// The full track carried by a dragged song pin, as [`Pinned::pin`] attached it.
+pub(crate) fn carried_track(pin: &Pin) -> Option<&Track> {
+    pin.payload.as_ref()?.get::<Track>()
 }

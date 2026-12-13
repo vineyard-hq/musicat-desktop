@@ -20,8 +20,8 @@ use state::{
 };
 use ui::{
     ActiveTheme as _, Avatar, Button, Card, ClippedText, DraggedPin, Edge, Glowing as _, Initials,
-    Label, PREFETCH_REACH, Perch, Pinnable as _, Popup, Scrollbar, Scroller, Spot, Tails as _,
-    Text, drop_gap, drop_marker, prefetch, snapped,
+    Label, PREFETCH_REACH, Perch, PinKind, Pinnable as _, Popup, Scrollbar, Scroller, Spot,
+    Tails as _, Text, drop_gap, drop_marker, prefetch, snapped,
 };
 
 use crate::chrome::{Chrome, PlayerBar, section_label};
@@ -302,6 +302,18 @@ impl QueuePanel {
         }
     }
 
+    /// Whether the queue can take `dragged`: one or more songs, or a single playable collection.
+    /// Stations, folders, and mixed selections are refused.
+    fn accepts(dragged: &DraggedPin) -> bool {
+        let pins = dragged.pins();
+        match pins.as_ref() {
+            [] => false,
+            pins if pins.iter().all(|pin| pin.kind == PinKind::Song) => true,
+            [pin] => !matches!(pin.kind, PinKind::Station | PinKind::Folder),
+            _ => false,
+        }
+    }
+
     /// Applies a drop anywhere on the queue at the gap the marker shows, since the marker reaches
     /// past a row into the header and spacing around it. A track moved within the queue stays put
     /// when no gap is marked, and a track dragged in from elsewhere then goes to the end. Files
@@ -317,7 +329,7 @@ impl QueuePanel {
                 }),
                 (Some(_), None) => {}
                 (None, gap) => self.playback.update(cx, |playback, cx| {
-                    playback.enqueue_pin(&dragged.pin, gap, cx)
+                    playback.enqueue_pins(&dragged.pins(), gap, cx)
                 }),
             },
             Dragged::Paths(paths) => self.playback.update(cx, |playback, cx| {
@@ -495,11 +507,15 @@ impl QueuePanel {
         .when_some(queue_index, |this, target| {
             this.on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<DraggedPin>, _, cx| {
+                    let dragged = event.drag(cx);
+                    if !Self::accepts(dragged) {
+                        return;
+                    }
                     this.set_gap(
                         event.bounds,
                         event.event.position,
                         target,
-                        event.drag(cx).spot(QUEUE),
+                        dragged.spot(QUEUE),
                         cx,
                     );
                 }),

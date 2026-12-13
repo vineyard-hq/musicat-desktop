@@ -25,10 +25,10 @@ use music::features::{
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
-    Conflict, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail, GenreSection, Gone,
-    HomeFeed, ItemId, MediaKind, MusicApi, PlaybackFactory, Playlist, PlaylistDetail,
-    PlaylistPreview, ProviderSession, SavedArtist, SearchPart, Shape, SignInFailure, SignInProblem,
-    Throttled, Track, TrackId, UserProfile,
+    Conflict, CoverOrigin, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail,
+    GenreSection, Gone, HomeFeed, ItemId, MediaKind, MusicApi, PlaybackFactory, Playlist,
+    PlaylistDetail, PlaylistPreview, ProviderSession, SavedArtist, SearchPart, Shape,
+    SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
 };
 use reqwest::header::ACCEPT;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -222,7 +222,7 @@ struct Summary {
     track_count: u32,
     updated_at: String,
     #[serde(default)]
-    has_cover: bool,
+    has_cover: Option<bool>,
 }
 
 /// A playlist with its songs, as the API answers for one.
@@ -235,7 +235,7 @@ struct Sheet {
     revision: u32,
     updated_at: String,
     #[serde(default)]
-    has_cover: bool,
+    has_cover: Option<bool>,
     tracks: Vec<Row>,
 }
 
@@ -549,6 +549,7 @@ impl AccountApi {
     }
 
     fn listed(&self, summary: Summary, cover: Option<String>) -> Playlist {
+        let cover_origin = cover_origin_of(&summary.id, summary.has_cover);
         Playlist {
             id: ItemId::provider(summary.id),
             name: summary.name,
@@ -557,6 +558,7 @@ impl AccountApi {
             owner_id: self.0.client.account_id().to_owned(),
             owned: true,
             cover,
+            cover_origin,
             track_count: summary.track_count,
             modified_at: music::iso_8601_to_epoch(Some(&summary.updated_at)),
             revision: Some(summary.revision.to_be_bytes().to_vec()),
@@ -1381,9 +1383,23 @@ fn supports_playlist_covers(playlist_management: bool, playlist_covers: bool) ->
 }
 
 /// Whether a playlist from the API should fetch a private cached cover: only for an account-owned
-/// playlist UUID with `has_cover`.
-fn wants_cover(id: &str, has_cover: bool) -> bool {
-    has_cover && matches!(Held::read(id), Held::Account(_))
+/// playlist UUID with `has_cover == Some(true)`.
+fn wants_cover(id: &str, has_cover: Option<bool>) -> bool {
+    has_cover == Some(true) && matches!(Held::read(id), Held::Account(_))
+}
+
+/// Maps a Musicat playlist id and its optional `has_cover` flag to a [`CoverOrigin`]. An absent
+/// flag stays [`CoverOrigin::Unknown`] for older API responses, `false` marks no custom cover,
+/// and `true` marks an uploaded cover even when its download fails.
+fn cover_origin_of(id: &str, has_cover: Option<bool>) -> CoverOrigin {
+    if !matches!(Held::read(id), Held::Account(_)) {
+        return CoverOrigin::Unknown;
+    }
+    match has_cover {
+        Some(true) => CoverOrigin::Own { fallback: None },
+        Some(false) => CoverOrigin::Provider,
+        None => CoverOrigin::Unknown,
+    }
 }
 
 /// Resolves private covers for `summaries` in order with at most `limit` concurrent downloads.
@@ -2402,17 +2418,32 @@ mod tests {
         assert!(supports_playlist_covers(true, true));
 
         let musicat = "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11";
-        assert!(wants_cover(musicat, true));
-        assert!(wants_cover(&musicat.to_ascii_uppercase(), true));
-        assert!(!wants_cover(musicat, false));
-        assert!(!wants_cover("VLPL4fGSI1pDJn6O1LS0XSdF3RyO0Rq_LDeI", true));
-        assert!(!wants_cover("", true));
+        assert!(wants_cover(musicat, Some(true)));
+        assert!(wants_cover(&musicat.to_ascii_uppercase(), Some(true)));
+        assert!(!wants_cover(musicat, Some(false)));
+        assert!(!wants_cover(musicat, None));
+        assert!(!wants_cover(
+            "VLPL4fGSI1pDJn6O1LS0XSdF3RyO0Rq_LDeI",
+            Some(true)
+        ));
+        assert!(!wants_cover("", Some(true)));
+
+        assert_eq!(
+            cover_origin_of(musicat, Some(true)),
+            CoverOrigin::Own { fallback: None }
+        );
+        assert_eq!(cover_origin_of(musicat, Some(false)), CoverOrigin::Provider);
+        assert_eq!(cover_origin_of(musicat, None), CoverOrigin::Unknown);
+        assert_eq!(
+            cover_origin_of("VLPL4fGSI1pDJn6O1LS0XSdF3RyO0Rq_LDeI", Some(false)),
+            CoverOrigin::Unknown
+        );
     }
 
-    /// `Summary` and `Sheet` default `has_cover` to `false` for older APIs and ignore any extra
-    /// storage metadata fields.
+    /// `Summary` and `Sheet` distinguish omitted `has_cover` (older APIs) from explicit `false`
+    /// and `true`, and ignore any extra storage metadata fields.
     #[test]
-    fn summary_and_sheet_default_has_cover_false_and_parse_true() {
+    fn summary_and_sheet_distinguish_absent_false_and_true_has_cover() {
         let id = "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11";
         let old_summary: Summary = serde_json::from_value(serde_json::json!({
             "id": id,
@@ -2422,7 +2453,26 @@ mod tests {
             "updated_at": "2026-12-12T00:00:00Z",
         }))
         .unwrap();
-        assert!(!old_summary.has_cover);
+        assert_eq!(old_summary.has_cover, None);
+        assert_eq!(
+            cover_origin_of(&old_summary.id, old_summary.has_cover),
+            CoverOrigin::Unknown
+        );
+
+        let bare_summary: Summary = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": "Mix",
+            "revision": 1,
+            "track_count": 0,
+            "updated_at": "2026-12-12T00:00:00Z",
+            "has_cover": false,
+        }))
+        .unwrap();
+        assert_eq!(bare_summary.has_cover, Some(false));
+        assert_eq!(
+            cover_origin_of(&bare_summary.id, bare_summary.has_cover),
+            CoverOrigin::Provider
+        );
 
         let new_summary: Summary = serde_json::from_value(serde_json::json!({
             "id": id,
@@ -2434,7 +2484,11 @@ mod tests {
             "cover_key": "private/should-not-leak",
         }))
         .unwrap();
-        assert!(new_summary.has_cover);
+        assert_eq!(new_summary.has_cover, Some(true));
+        assert_eq!(
+            cover_origin_of(&new_summary.id, new_summary.has_cover),
+            CoverOrigin::Own { fallback: None }
+        );
 
         let old_sheet: Sheet = serde_json::from_value(serde_json::json!({
             "id": id,
@@ -2444,7 +2498,18 @@ mod tests {
             "tracks": [],
         }))
         .unwrap();
-        assert!(!old_sheet.has_cover);
+        assert_eq!(old_sheet.has_cover, None);
+
+        let bare_sheet: Sheet = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": "Mix",
+            "revision": 1,
+            "updated_at": "2026-12-12T00:00:00Z",
+            "has_cover": false,
+            "tracks": [],
+        }))
+        .unwrap();
+        assert_eq!(bare_sheet.has_cover, Some(false));
 
         let new_sheet: Sheet = serde_json::from_value(serde_json::json!({
             "id": id,
@@ -2455,7 +2520,7 @@ mod tests {
             "tracks": [],
         }))
         .unwrap();
-        assert!(new_sheet.has_cover);
+        assert_eq!(new_sheet.has_cover, Some(true));
     }
 
     /// Playlist list cover downloads stay bounded, skip playlists without `has_cover` or outside
@@ -2464,7 +2529,7 @@ mod tests {
     async fn list_cover_downloads_are_bounded_skip_unowned_or_bare_and_fallback_to_none() {
         use std::sync::atomic::AtomicUsize;
 
-        let make = |id: &str, revision: u32, has_cover: bool| Summary {
+        let make = |id: &str, revision: u32, has_cover: Option<bool>| Summary {
             id: id.to_owned(),
             name: "Mix".to_owned(),
             description: None,
@@ -2479,12 +2544,12 @@ mod tests {
         let d = Uuid::from_u128(4).to_string();
         let bare = Uuid::from_u128(5).to_string();
         let summaries = vec![
-            make(&a, 1, true),
-            make(&bare, 2, false),
-            make(&b, 3, true),
-            make("VLPL_public", 4, true),
-            make(&c, 5, true),
-            make(&d, 6, true),
+            make(&a, 1, Some(true)),
+            make(&bare, 2, Some(false)),
+            make(&b, 3, Some(true)),
+            make("VLPL_public", 4, Some(true)),
+            make(&c, 5, Some(true)),
+            make(&d, 6, Some(true)),
         ];
 
         let in_flight = Arc::new(AtomicUsize::new(0));

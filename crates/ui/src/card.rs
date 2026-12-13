@@ -33,6 +33,8 @@ const PLAY_INSET: Pixels = px(8.);
 const PLAY_FILL: f32 = 0.55;
 const SCRIM_RATIO: f32 = 0.45;
 const SCRIM_MIN: Pixels = px(14.);
+/// The mark a glance card lays over its cover while what it names is playing.
+const PLAYING_GLYPH: &str = "icons/audio-lines.svg";
 /// The room between a card's title and its caption in rems, the `gap_1p5` of a track row.
 const TEXT_GAP: f32 = 0.375;
 
@@ -379,7 +381,8 @@ impl Card {
         self
     }
 
-    /// Draws only the cover, with the title in a tooltip beside it.
+    /// Draws only the cover, with the title in a tooltip beside it. The cover takes no play
+    /// press, so a click anywhere on the card runs its press, and a playing card marks its cover.
     pub fn glance(mut self) -> Self {
         self.glance = true;
         self
@@ -522,7 +525,33 @@ impl RenderOnce for Card {
             None => leading,
             Some(glyph) => crate::artwork::marked(leading, art, corner, glyph, cx),
         };
-        let leading = match play {
+        let leading = match glance && playing {
+            false => leading,
+            true => div()
+                .relative()
+                .flex_none()
+                .size(art)
+                .child(leading)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(corner)
+                        .bg(theme.overlay)
+                        .child(
+                            svg()
+                                .path(icons::path(PLAYING_GLYPH))
+                                .size((art * SCRIM_RATIO).round().max(SCRIM_MIN))
+                                .flex_none()
+                                .text_color(theme.overlay_foreground),
+                        ),
+                )
+                .into_any_element(),
+        };
+        let leading = match play.filter(|_| !glance) {
             None => leading,
             Some(play) => {
                 // The pointer and a screen reader's click both run the one handler.
@@ -607,14 +636,7 @@ impl RenderOnce for Card {
                                             .rounded(corner)
                                             .cursor_pointer()
                                             .bg(theme.overlay)
-                                            // A glance card is little more than its cover, so the
-                                            // scrim over it shows the title the card would.
-                                            .map(|this| match glance {
-                                                true => {
-                                                    this.tip_label(title.clone(), Perch::Trailing)
-                                                }
-                                                false => this.tip(hint, Perch::Below),
-                                            })
+                                            .tip(hint, Perch::Below)
                                             .child(
                                                 svg()
                                                     .path(icons::path(glyph))

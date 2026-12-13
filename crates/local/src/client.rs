@@ -10,10 +10,10 @@ use music::cover::{self, CoverLimits};
 use music::features::{FileDeletion, PlaylistCovers, PlaylistFiles, PlaylistOrder, TagEditing};
 use music::order;
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Genre, GenreDetail,
-    GenreItem, GenreSection, HomeFeed, ImportedPlaylist, ItemId, LOCAL_GENRE_PREFIX, MediaKind,
-    MusicApi, Playlist, PlaylistDetail, SavedArtist, ScanReport, Track, TrackId, TrackTags,
-    UserProfile, distinct_covers,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverOrigin, Genre,
+    GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, ItemId, LOCAL_GENRE_PREFIX,
+    MediaKind, MusicApi, Playlist, PlaylistDetail, SavedArtist, ScanReport, Track, TrackId,
+    TrackTags, UserProfile, distinct_covers,
 };
 use storage::Database;
 use tokio::sync::watch;
@@ -398,10 +398,19 @@ impl LocalClient {
     }
 }
 
+/// A stored playlist as the app shows it. Its cover is the picture the listener gave it, or
+/// else the cover of its first song that has one.
 fn playlist_from(stored: Stored, tracks: &[impl Borrow<Track>]) -> Playlist {
-    let own = stored
-        .cover
-        .map(|path| format!("file://{}", path.display()));
+    let fallback = tracks
+        .iter()
+        .find_map(|track| track.borrow().cover.as_deref().map(str::to_owned));
+    let (cover, cover_origin) = match stored.cover {
+        Some(path) => (
+            Some(format!("file://{}", path.display())),
+            CoverOrigin::Own { fallback },
+        ),
+        None => (fallback, CoverOrigin::Provider),
+    };
     Playlist {
         revision: None,
         id: ItemId::local(stored.id),
@@ -413,11 +422,8 @@ fn playlist_from(stored: Stored, tracks: &[impl Borrow<Track>]) -> Playlist {
         collaborative: false,
         blend: false,
         public: false,
-        cover: own.or_else(|| {
-            tracks
-                .iter()
-                .find_map(|track| track.borrow().cover.as_deref().map(str::to_owned))
-        }),
+        cover,
+        cover_origin,
         track_count: tracks.len() as u32,
         modified_at: Some(stored.modified_at / 1_000),
         read_only: false,
@@ -630,6 +636,10 @@ impl MusicApi for LocalClient {
 
     async fn add_track_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
         self.store.add(playlist_id, &self.current_id(track_id))
+    }
+
+    fn playlist_repeats(&self) -> bool {
+        false
     }
 
     async fn add_tracks_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
@@ -1288,6 +1298,35 @@ mod tests {
         }
     }
 
+    /// The editor offers to take a cover off only when it is the listener's own, and shows the
+    /// first song's cover as what the playlist goes back to.
+    #[test]
+    fn playlist_cover_is_own_only_with_a_stored_picture() {
+        let bare = test_track("/music/a.mp3", "A", "X", "Album");
+        let mut covered = test_track("/music/b.mp3", "B", "X", "Album");
+        covered.cover = Some("file:///art/b.jpg".into());
+        let tracks = [bare, covered];
+        let stored = |cover: Option<&str>| Stored {
+            id: "lab".to_owned(),
+            name: "Lab".to_owned(),
+            modified_at: 0,
+            cover: cover.map(PathBuf::from),
+        };
+
+        let plain = playlist_from(stored(None), &tracks);
+        assert_eq!(plain.cover.as_deref(), Some("file:///art/b.jpg"));
+        assert_eq!(plain.cover_origin, CoverOrigin::Provider);
+
+        let own = playlist_from(stored(Some("/covers/lab.jpg")), &tracks);
+        assert_eq!(own.cover.as_deref(), Some("file:///covers/lab.jpg"));
+        assert_eq!(
+            own.cover_origin,
+            CoverOrigin::Own {
+                fallback: Some("file:///art/b.jpg".to_owned())
+            }
+        );
+    }
+
     #[tokio::test]
     async fn home_feed_quick_picks_mixes_starred_played_and_random() {
         let root = tempfile::tempdir().unwrap();
@@ -1511,6 +1550,65 @@ mod tests {
         assert_eq!(
             names(&more_by.also_like),
             ["Beta", "Epsilon", "Alpha", "Gamma"]
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_duplicate_and_mixed_tracks_preserves_order_and_count() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let db = Database::at(dir.join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.join("cache.sqlite")));
+        let tracks = (0..3)
+            .map(|i| {
+                test_track(
+                    &format!("local:{i}"),
+                    &format!("Track {i}"),
+                    "Artist",
+                    "Album",
+                )
+            })
+            .collect();
+        let scanned = Scanned {
+            tracks,
+            albums: vec![],
+            portraits: HashMap::new(),
+            banners: HashMap::new(),
+            artists: vec![],
+            report: ScanReport::default(),
+        };
+        let client = LocalClient::new(scanned, db, index);
+        assert!(!client.playlist_repeats());
+
+        let id = client.create_playlist("Mix").await.unwrap();
+        client
+            .add_tracks_to_playlist(&id, &["local:0".to_owned()])
+            .await
+            .unwrap();
+        // Adding the same song again leaves count and order unchanged.
+        client
+            .add_tracks_to_playlist(&id, &["local:0".to_owned()])
+            .await
+            .unwrap();
+        let detail = client.playlist(&id).await.unwrap();
+        assert_eq!(detail.playlist.track_count, 1);
+        assert_eq!(client.playlists().await.unwrap()[0].track_count, 1);
+
+        // A batch with existing and new songs (plus a repeat) appends only new songs in order.
+        let batch = ["local:1", "local:0", "local:2", "local:1"]
+            .map(str::to_owned)
+            .to_vec();
+        client.add_tracks_to_playlist(&id, &batch).await.unwrap();
+        let detail = client.playlist(&id).await.unwrap();
+        assert_eq!(detail.playlist.track_count, 3);
+        assert_eq!(client.playlists().await.unwrap()[0].track_count, 3);
+        assert_eq!(
+            detail
+                .tracks
+                .iter()
+                .filter_map(|track| track.id.as_ref().map(TrackId::to_string))
+                .collect::<Vec<_>>(),
+            ["local:0", "local:1", "local:2"]
         );
     }
 }

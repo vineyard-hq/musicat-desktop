@@ -22,6 +22,10 @@ toast-track-added = Added to { $name }
 toast-track-removed = Removed from { $name }
 toast-track-moved = Moved to { $name }
 toast-track-removed-unnamed = Removed from the playlist
+toast-playlist-drop-partly = { $count ->
+    [one] 1 song could not be added to this playlist
+   *[other] { $count } songs could not be added to this playlist
+}
 toast-playlist-failed = That change could not be saved
 toast-playlist-conflict = This playlist changed somewhere else, so your change was not saved
 toast-playlist-changed-elsewhere = This playlist changed somewhere else
@@ -52,6 +56,10 @@ toast-queued-artist = Artist added to the queue
 toast-next-artist = Artist plays next
 toast-last-artist = Artist plays last
 toast-queue-failed = That could not be added to the queue
+toast-queue-drop-partly = { $count ->
+    [one] 1 song could not be added to the queue
+   *[other] { $count } songs could not be added to the queue
+}
 toast-transfer-failed = Could not play on that device
 toast-queue-local-elsewhere = Local files cannot be queued on another device
 toast-queued-tracks = { $count ->
@@ -96,6 +104,8 @@ toast-sign-out-failed = { $name } could not be forgotten on this computer, so it
 toast-session-invalidated = Your { $name } session was invalidated
 toast-sign-in = Sign in
 toast-track-unplayable = { $name } could not be played
+toast-track-unavailable = { $name } is not available to stream
+toast-nothing-available = None of these songs are available to stream
 toast-track-outside-off = { $name } was skipped because YouTube Music is turned off in Settings
 toast-find-version = Find another version
 toast-playback-stopped = Playback stopped after several tracks in a row could not be played

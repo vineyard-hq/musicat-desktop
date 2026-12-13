@@ -390,6 +390,7 @@ fn sync_stub(track: Track) -> Option<Stub> {
         from: None,
         kind: QueueKind::Context,
         recommended: false,
+        occurrence: None,
         released: track.release_date,
         ai: track.meta.ai,
     })

@@ -10,6 +10,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Use keyboard shortcuts to open Home, Recents, library pages and Radio.
+- Show a local song in its folder from the song page.
+- Drag selected songs together into a playlist or the queue.
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Search from the title bar and press Enter to browse results by song, artist, album or playlist.
 - Sign in to Musicat in your browser and stay signed in between launches.
@@ -58,6 +61,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Settings previews show the current song or the last song you played.
+- Open pages from compact sidebar covers and start playback from their menus.
+- The playlist editor gives the name and description more room beside the cover.
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.
 - Search and quick search leave the album name out of song results and recent picks.
@@ -88,6 +94,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Undoing a playlist removal keeps the songs in their original positions.
+- Hide Remove Cover for generated Musicat playlist artwork.
+- Artist and song pages hide empty biography sections.
+- Window corners stay rounded on GNOME when the desktop leaves the frame to Musicat.
+- Restarting Musicat after reshuffling no longer adds extra copies of songs to the queue.
+- Musicat explains when a song or an entire selection is unavailable to stream.
+- Adding songs already in a local playlist no longer inflates its song count.
 - Search puts an exact artist name ahead of an equally ranked song with the same title.
 - Escape closes Settings on the first press, and the keyboard works in Settings as soon as it opens.
 - Escape closes a dialog on the first press after picking from a menu or clicking away from one.

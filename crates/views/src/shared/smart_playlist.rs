@@ -28,7 +28,7 @@ use ui::{
 #[derive(Clone)]
 pub(crate) enum SmartEdit {
     Create { shelf: Shelf },
-    Rules { playlist: Playlist },
+    Rules { playlist: Box<Playlist> },
 }
 
 /// Which picker the open row is asking for. One picker at a time keeps the keys static.

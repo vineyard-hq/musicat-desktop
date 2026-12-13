@@ -1053,6 +1053,7 @@ impl TidalClient {
                 blend: false,
                 public: true,
                 cover: None,
+                cover_origin: music::CoverOrigin::Unknown,
                 track_count: 0,
                 modified_at: None,
                 read_only: false,
