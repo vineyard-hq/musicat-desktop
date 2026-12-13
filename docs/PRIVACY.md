@@ -43,6 +43,38 @@ like, save and follow controls stay hidden. Playlists still work.
 Musicat does not send your private playlists, their IDs or your Musicat credentials to
 YouTube Music. Likes, saves and follows apply only to your Musicat account.
 
+## Playback and history sync
+
+When your Musicat account supports playback sync, **Sync playback and history** in
+**Settings → Account** is on by default. Turning it off applies to this device only: the
+app stops reading and sending synced history and playback state, keeps listening history
+local to this computer without deleting remote data, and leaves other devices, playlists
+and library sync unchanged.
+
+| Event | What the app sends to Musicat |
+| --- | --- |
+| Play a YouTube Music song | A play ID generated on your device, UTC timestamp and song details (batched up to 100 plays; up to 5,000 recent plays kept). |
+| Remove a play or clear synced history | The play ID to remove, or a clear request for synced history. Undo re-adds a removed play if needed. |
+| Start playing, switch tracks or edit the queue while playing | A random device ID stored on this computer, revision, current song, up to 20 past and 200 chosen upcoming songs, and playback position. |
+| Play continuously, seek or pause after active playback | The device ID, revision and updated playback position (about every 25 seconds while playing, and on seek or pause). |
+| Sign in, reconnect or turn sync on | Requests your synced history and latest playback checkpoint. |
+
+Song details carry the catalog track ID, title, artists (with artist IDs when available),
+album, duration and public HTTPS cover address only. Failed history uploads, removals and
+clears wait in a per-account local queue on this computer and retry on backoff, reconnect
+or restart.
+
+If another device saved a checkpoint within the last 24 hours while this device is idle,
+Musicat offers **Continue on this device** instead of changing your queue automatically.
+Accepting loads that queue and position paused without overwriting the checkpoint until
+you start playing here.
+
+The app never sends local files, internet radio stations, live streams, songs from other
+services (such as SoundCloud), radio or autoplay suggestions, playlist origins, pre-sync
+local plays, private or credentialed cover URLs, or your computer’s hostname to Musicat
+sync. Playback controlled by another device is not reported, and none of this data is sent
+to YouTube Music.
+
 ## Browsing and search
 
 YouTube Music receives requests from your device, including its network address.

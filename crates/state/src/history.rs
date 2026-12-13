@@ -1,28 +1,32 @@
+mod store;
+mod sync;
+
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui::{App, Context, Entity, Task};
-use music::{ArtistRef, ItemId, Track, TrackId};
-use rusqlite::types::Value;
-use rusqlite::{Connection, params, params_from_iter};
+use music::features::HistorySync;
+use music::sync::{HISTORY_LIMIT, HistoryEntry, new_uuid};
+use music::{Track, TrackId};
 use storage::Database;
 
+use self::store::{Applied, Edit, Entry, EntryKind, InFlight, LoadMode, RemovedSynced, Row, Store};
 use crate::playback::PlaybackEvent;
 use crate::{
-    Io, Outcome, Playback, Session, SessionEvent, SessionState, Toast, Toasts, Whence, join,
+    AppSettings, Io, Network, Outcome, Playback, Reconnected, Session, SessionEvent, SessionState,
+    Shelf, Toast, Toasts, Whence, join,
 };
 
-/// How many plays of one account the history keeps, on disk and in the list.
-const LOCAL_LIMIT: usize = 5000;
-/// Every column of `plays`, in the order a [`Row`] holds them.
-const COLUMNS: &str = "scope, provider, track_id, played_at, name, playable, artists, \
-                       artist_refs, album, album_id, cover, duration_ms, explicit";
-const COLUMN_COUNT: usize = 13;
-
-/// One `plays` row as stored, column by column, so a removed play goes back exactly as it was.
-type Row = Vec<Value>;
+/// Delay schedule between failed history sync attempts before waiting for reconnect.
+const RETRY_BACKOFF: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryState {
@@ -31,230 +35,46 @@ pub enum HistoryState {
     Failed,
 }
 
-#[derive(Clone)]
-struct Store {
-    database: Database,
-}
-
-impl Store {
-    fn new(database: Database) -> Self {
-        Self { database }
-    }
-
-    fn open(&self) -> Result<Connection> {
-        self.database
-            .open()
-            .context("cannot open listening history")
-    }
-
-    fn save(&self, scope: &str, provider: &str, track: &Track, played_at: i64) -> Result<()> {
-        let Some(track_id) = track.id.as_ref().map(TrackId::to_string) else {
-            return Ok(());
-        };
-        let artist_refs = serde_json::to_string(&track.artist_refs)
-            .context("cannot encode listening history artists")?;
-        self.open()?
-            .execute(
-                "INSERT OR IGNORE INTO plays (
-                    scope, provider, track_id, played_at, name, playable, artists,
-                    artist_refs, album, album_id, cover, duration_ms, explicit
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    scope,
-                    provider,
-                    track_id,
-                    played_at,
-                    track.name,
-                    track.playable,
-                    track.artists,
-                    artist_refs,
-                    track.album,
-                    track.album_id.as_ref().map(ItemId::as_str),
-                    track.cover,
-                    track.duration.as_millis().min(i64::MAX as u128) as i64,
-                    track.explicit,
-                ],
-            )
-            .context("cannot save listening history")?;
-        self.prune(scope)
-    }
-
-    fn prune(&self, scope: &str) -> Result<()> {
-        self.open()?
-            .execute(
-                "DELETE FROM plays
-                 WHERE scope = ?1
-                   AND rowid NOT IN (
-                       SELECT rowid FROM plays
-                       WHERE scope = ?1
-                       ORDER BY played_at DESC
-                       LIMIT ?2
-                   )",
-                params![scope, LOCAL_LIMIT as i64],
-            )
-            .context("cannot trim listening history")?;
-        Ok(())
-    }
-
-    /// Runs one edit and says how it went.
-    fn apply(&self, edit: Edit) -> Applied {
-        match edit {
-            Edit::Remove { scope, track } => {
-                let rows = self.take(&scope, &track);
-                Applied::Removed { scope, track, rows }
-            }
-            Edit::Restore(rows) => Applied::Restored(self.put(&rows)),
-            Edit::Wipe(scope) => Applied::Wiped(self.wipe(&scope)),
-        }
-    }
-
-    /// Deletes the plays of `track` in the second the list shows for it, and returns the rows
-    /// it deleted.
-    fn take(&self, scope: &str, track: &Track) -> Result<Vec<Row>> {
-        let (Some(track_id), Some(played_at)) =
-            (track.id.as_ref().map(TrackId::to_string), track.added_at)
-        else {
-            return Ok(Vec::new());
-        };
-        let played_at = played_at.saturating_mul(1_000);
-        let window = params![scope, track_id, played_at, played_at.saturating_add(1_000)];
-        let mut connection = self.open()?;
-        let transaction = connection
-            .transaction()
-            .context("cannot start removing a play")?;
-        let rows = {
-            let mut query = transaction
-                .prepare(&format!(
-                    "SELECT {COLUMNS} FROM plays
-                     WHERE scope = ? AND track_id = ? AND played_at >= ? AND played_at < ?"
-                ))
-                .context("cannot prepare a play read")?;
-            query
-                .query_map(window, |row| {
-                    (0..COLUMN_COUNT)
-                        .map(|column| row.get::<_, Value>(column))
-                        .collect::<rusqlite::Result<Row>>()
-                })
-                .context("cannot read a play")?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .context("cannot decode a play")?
-        };
-        transaction
-            .execute(
-                "DELETE FROM plays
-                 WHERE scope = ? AND track_id = ? AND played_at >= ? AND played_at < ?",
-                window,
-            )
-            .context("cannot remove a play")?;
-        transaction.commit().context("cannot remove a play")?;
-        Ok(rows)
-    }
-
-    /// Writes back rows that [`Self::take`] returned. A row already there is kept as it is.
-    fn put(&self, rows: &[Row]) -> Result<()> {
-        let mut connection = self.open()?;
-        let transaction = connection
-            .transaction()
-            .context("cannot start restoring plays")?;
-        let insert = format!(
-            "INSERT OR IGNORE INTO plays ({COLUMNS}) VALUES ({})",
-            vec!["?"; COLUMN_COUNT].join(", ")
-        );
-        for row in rows {
-            transaction
-                .execute(&insert, params_from_iter(row))
-                .context("cannot restore a play")?;
-        }
-        transaction.commit().context("cannot restore plays")?;
-        Ok(())
-    }
-
-    fn wipe(&self, scope: &str) -> Result<()> {
-        self.open()?
-            .execute("DELETE FROM plays WHERE scope = ?", params![scope])
-            .context("cannot clear listening history")?;
-        Ok(())
-    }
-
-    fn load(&self, scope: &str) -> Result<Vec<Track>> {
-        let connection = self.open()?;
-        let mut query = connection
-            .prepare(
-                "SELECT track_id, played_at, name, playable, artists, artist_refs, album,
-                        album_id, cover, duration_ms, explicit
-                 FROM plays
-                 WHERE scope = ?
-                 ORDER BY played_at DESC
-                 LIMIT ?",
-            )
-            .context("cannot prepare listening history read")?;
-        let rows = query
-            .query_map(params![scope, LOCAL_LIMIT as i64], |row| {
-                let refs = row.get_ref(5)?.as_str()?;
-                let artist_refs: Arc<[ArtistRef]> = serde_json::from_str(refs).unwrap_or_default();
-                let played_at: i64 = row.get(1)?;
-                let duration: i64 = row.get(9)?;
-                Ok(Track {
-                    id: Some(TrackId::from(row.get::<_, String>(0)?)),
-                    name: row.get(2)?,
-                    playable: row.get(3)?,
-                    artists: row.get(4)?,
-                    artist_refs,
-                    album: row.get(6)?,
-                    album_id: row.get::<_, Option<String>>(7)?.map(|id| ItemId::read(&id)),
-                    cover: row.get(8)?,
-                    duration: std::time::Duration::from_millis(duration.max(0) as u64),
-                    added_at: Some(played_at / 1_000),
-                    explicit: row.get(10)?,
-                    ..Default::default()
-                })
-            })
-            .context("cannot read listening history")?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("cannot decode listening history")
-    }
-}
-
-/// A write to the play log. Edits run in batches, one batch at a time and in the order they
-/// were made, so an undo never lands before the removal it reverses.
-enum Edit {
-    /// Deletes one play and keeps its rows so it can be put back.
-    Remove {
-        scope: String,
-        track: Box<Track>,
-    },
-    Restore(Vec<Row>),
-    Wipe(String),
-}
-
-/// How an [`Edit`] went.
-enum Applied {
-    Removed {
-        scope: String,
-        track: Box<Track>,
-        rows: Result<Vec<Row>>,
-    },
-    Restored(Result<()>),
-    Wiped(Result<()>),
-}
-
 /// A play removed while the Removed toast is up, kept so its Undo can put the play back.
-struct Removal {
-    scope: String,
-    track: Box<Track>,
-    rows: Vec<Row>,
+enum Removal {
+    Local {
+        scope: String,
+        track: Box<Track>,
+        played_at_ms: i64,
+        rows: Vec<Row>,
+    },
+    Synced {
+        scope: String,
+        entry: Box<HistoryEntry>,
+        cancelled_pending_push: bool,
+    },
 }
 
+/// Listening history for the active account, combining the local play log with cross-device
+/// [`HistorySync`] when the provider supports it and [`AppSettings::playback_sync`] is enabled.
 pub struct History {
     session: Entity<Session>,
     playback: Entity<Playback>,
+    settings: Entity<AppSettings>,
     store: Store,
-    io: Io,
     state: HistoryState,
+    entries: Vec<Entry>,
     tracks: Vec<Track>,
-    pending: Vec<Track>,
+    pending: Vec<Entry>,
     active: Option<(String, TrackId)>,
+    loaded_scope: Option<String>,
+    loaded_live: bool,
+    sync_enabled: bool,
+    sync_supported: bool,
     task: Option<Task<()>>,
+    sync_task: Option<Task<()>>,
+    sync_cancel: Option<Arc<AtomicBool>>,
+    sync_again: bool,
+    pull_again: bool,
+    reload_after_write: bool,
+    retry_task: Option<Task<()>>,
+    retry_attempt: usize,
+    in_flight: InFlight,
     /// Edits waiting for the batch under way to finish.
     edits: Vec<Edit>,
     writing: Option<Task<()>>,
@@ -262,24 +82,36 @@ pub struct History {
     removals: Vec<Removal>,
     /// The Removed toast, while it may still be up.
     removal_toast: Option<usize>,
-    /// Bumped whenever the list is reset, so a removal that lands afterwards offers no undo
-    /// and is not put back into a list that was cleared.
+    /// Bumped whenever the list is reset, cleared, or switches sync mode, so late async
+    /// completions never mutate a newer account or mode.
     era: u64,
+    /// Bumped on every user-driven mutation so an in-flight sync pass never flashes stale state
+    /// over a newer local play, removal, undo, or clear.
+    mutation_seq: u64,
 }
 
 impl History {
     pub fn new(
         session: Entity<Session>,
         playback: Entity<Playback>,
+        settings: Entity<AppSettings>,
+        network: &Entity<Network>,
         database: Database,
-        io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.subscribe(&session, |this, _, event, cx| match event {
-            SessionEvent::SignedIn | SessionEvent::Reconnected => this.refresh(cx),
+            SessionEvent::SignedIn | SessionEvent::Reconnected => this.on_session_ready(cx),
             SessionEvent::SignedOut => this.reset(cx),
+            SessionEvent::WentOffline => this.on_went_offline(cx),
             SessionEvent::LocalChanged => this.refresh(cx),
-            SessionEvent::WentOffline => {}
+        })
+        .detach();
+        cx.observe(&session, |this, _, cx| this.on_session_changed(cx))
+            .detach();
+        cx.observe(&settings, |this, _, cx| this.on_settings_changed(cx))
+            .detach();
+        cx.subscribe(network, |this, _, _: &Reconnected, cx| {
+            this.on_network_reconnected(cx)
         })
         .detach();
         cx.subscribe(&playback, |this, _, event, cx| match event {
@@ -289,21 +121,36 @@ impl History {
         })
         .detach();
 
+        let sync_enabled = settings.read(cx).playback_sync();
         let mut history = Self {
             session,
             playback,
+            settings,
             store: Store::new(database),
-            io,
             state: HistoryState::Ready,
+            entries: Vec::new(),
             tracks: Vec::new(),
             pending: Vec::new(),
             active: None,
+            loaded_scope: None,
+            loaded_live: false,
+            sync_enabled,
+            sync_supported: false,
             task: None,
+            sync_task: None,
+            sync_cancel: None,
+            sync_again: false,
+            pull_again: false,
+            reload_after_write: false,
+            retry_task: None,
+            retry_attempt: 0,
+            in_flight: InFlight::default(),
             edits: Vec::new(),
             writing: None,
             removals: Vec::new(),
             removal_toast: None,
             era: 0,
+            mutation_seq: 0,
         };
         history.refresh(cx);
         history
@@ -326,28 +173,373 @@ impl History {
         let Some(scope) = self.scope(cx) else {
             return;
         };
-        let same = |held: &Track| held.id == track.id && held.added_at == track.added_at;
-        let Some(at) = self.tracks.iter().position(same) else {
+        let same =
+            |held: &Entry| held.track.id == track.id && held.track.added_at == track.added_at;
+        let Some(at) = self.entries.iter().position(same) else {
             return;
         };
-        let track = self.tracks.remove(at);
-        self.pending.retain(|held| !same(held));
+        let entry = self.entries.remove(at);
+        self.tracks.remove(at);
+        self.pending.retain(|held| match (&held.kind, &entry.kind) {
+            (EntryKind::Synced { id: a }, EntryKind::Synced { id: b }) => a != b,
+            (EntryKind::Local, EntryKind::Local) => {
+                !(held.track.id == entry.track.id && held.played_at_ms == entry.played_at_ms)
+            }
+            _ => true,
+        });
+        self.mutation_seq += 1;
         cx.notify();
-        self.write(
-            Edit::Remove {
+
+        let edit = match entry.to_history_entry() {
+            Some(history_entry) => Edit::RemoveSynced {
                 scope,
-                track: Box::new(track),
+                entry: Box::new(history_entry),
             },
-            cx,
-        );
+            None => Edit::RemoveLocal {
+                scope,
+                track: Box::new(entry.track),
+                played_at_ms: entry.played_at_ms,
+            },
+        };
+        self.write(edit, cx);
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         let Some(scope) = self.scope(cx) else {
             return;
         };
+        let sync_clear = self.sync_active(cx);
+        self.clear_list(cx);
+        let edit = match sync_clear {
+            true => Edit::WipeSynced(scope),
+            false => Edit::WipeLocal(scope),
+        };
+        self.write(edit, cx);
+    }
+
+    /// Drops the list and loads it again, so the page shows its skeleton until the plays land.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.entries.clear();
+        self.tracks.clear();
+        self.state = HistoryState::Loading;
+        cx.notify();
+        self.refresh(cx);
+    }
+
+    /// Loads the plays again and keeps the list on screen until they land, which is how the
+    /// history picks up plays from other devices in the background.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope(cx) else {
+            return self.reset(cx);
+        };
+        if self.loaded_scope.as_deref() != Some(scope.as_str()) {
+            self.reset(cx);
+        }
+        self.loaded_scope = Some(scope.clone());
+
+        if self.enabled_sync(cx).is_some() {
+            if self.tracks.is_empty() && self.task.is_none() {
+                self.state = HistoryState::Loading;
+                cx.notify();
+                self.load_local_store(scope, LoadMode::Synced, None, cx);
+            }
+            self.kick_sync(true, cx);
+            return;
+        }
+
+        let client = self.session.read(cx).client();
+        let is_live = client.is_some();
+        if self.task.is_some() && self.loaded_live == is_live {
+            return;
+        }
+        if self.tracks.is_empty() {
+            self.state = HistoryState::Loading;
+            cx.notify();
+        }
+        let mode = match self.sync_enabled
+            && !self.session.read(cx).local_only()
+            && matches!(
+                self.session.read(cx).state(),
+                SessionState::Offline(_) | SessionState::Restoring
+            ) {
+            true => LoadMode::OfflineIfSupported,
+            false => LoadMode::LocalOnly,
+        };
+        let recent_client = match mode {
+            LoadMode::LocalOnly => client,
+            LoadMode::Synced | LoadMode::OfflineIfSupported => None,
+        };
+        self.load_local_store(scope, mode, recent_client, cx);
+    }
+
+    fn on_session_changed(&mut self, cx: &mut Context<Self>) {
+        let current = self.scope(cx);
+        if current == self.loaded_scope {
+            return;
+        }
         self.reset(cx);
-        self.write(Edit::Wipe(scope), cx);
+        if current.is_some() {
+            self.refresh(cx);
+        }
+    }
+
+    fn on_session_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope(cx) else {
+            return self.reset(cx);
+        };
+        if self.loaded_scope.as_deref() != Some(scope.as_str()) {
+            self.reset(cx);
+        }
+        let has_sync = self.live_sync(cx).is_some();
+        if !self.session.read(cx).local_only() {
+            self.sync_supported = has_sync;
+            self.write(
+                Edit::MarkSupported {
+                    scope,
+                    supported: has_sync,
+                },
+                cx,
+            );
+        }
+        self.retry_attempt = 0;
+        self.retry_task = None;
+        self.refresh(cx);
+    }
+
+    fn on_went_offline(&mut self, cx: &mut Context<Self>) {
+        self.cancel_sync();
+        let current = self.scope(cx);
+        if current != self.loaded_scope {
+            self.reset(cx);
+            if current.is_some() {
+                self.refresh(cx);
+            }
+        }
+    }
+
+    fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.settings.read(cx).playback_sync();
+        if enabled == self.sync_enabled {
+            return;
+        }
+        self.sync_enabled = enabled;
+        self.cancel_sync();
+        self.era += 1;
+        self.task = None;
+        self.pending.clear();
+        self.retry_attempt = 0;
+        self.reload_after_write = false;
+        if !enabled
+            && self
+                .removals
+                .iter()
+                .any(|removal| matches!(removal, Removal::Synced { .. }))
+        {
+            self.removals.clear();
+            if let Some(id) = self.removal_toast.take() {
+                Toasts::close(id, cx);
+            }
+        }
+        let Some(scope) = self.scope(cx) else {
+            return;
+        };
+        self.loaded_scope = Some(scope.clone());
+        match enabled {
+            true => {
+                let mode = match self.live_sync(cx).is_some() {
+                    true => LoadMode::Synced,
+                    false => LoadMode::OfflineIfSupported,
+                };
+                self.load_local_store(scope, mode, None, cx);
+                self.kick_sync(true, cx);
+            }
+            false => {
+                let client = self.session.read(cx).client();
+                self.load_local_store(scope, LoadMode::LocalOnly, client, cx);
+            }
+        }
+    }
+
+    fn on_network_reconnected(&mut self, cx: &mut Context<Self>) {
+        self.retry_attempt = 0;
+        self.retry_task = None;
+        if self.enabled_sync(cx).is_some() {
+            self.kick_sync(true, cx);
+        }
+    }
+
+    /// Loads this account's SQLite history (and optionally `client.recently_played()` in legacy
+    /// local mode) on tokio, applying the result only if the account and era still match.
+    fn load_local_store(
+        &mut self,
+        scope: String,
+        mode: LoadMode,
+        recent_client: Option<Arc<dyn music::MusicApi>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loaded_live = recent_client.is_some();
+        let store = self.store.clone();
+        let era = self.era;
+        let load_scope = scope.clone();
+        let io = Io::global(cx);
+        let load_handle = io.spawn(async move {
+            tokio::task::spawn_blocking(move || store.load(&load_scope, mode)).await?
+        });
+        let recent_handle =
+            recent_client.map(|client| io.spawn(async move { client.recently_played().await }));
+
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let loaded = join(load_handle).await;
+            let recent = match recent_handle {
+                Some(handle) => join(handle).await,
+                None => Ok(Vec::new()),
+            };
+            this.update(cx, |this, cx| {
+                this.task = None;
+                if this.era != era || this.scope(cx).as_deref() != Some(scope.as_str()) {
+                    return;
+                }
+                match loaded {
+                    Ok(loaded) => {
+                        if this.live_sync(cx).is_none() {
+                            this.sync_supported = loaded.sync_supported;
+                        }
+                        let mut plays = std::mem::take(&mut this.pending);
+                        if plays.is_empty() {
+                            plays = loaded.entries;
+                        } else {
+                            plays.extend(loaded.entries);
+                            plays.sort_by(|a, b| b.played_at_ms.cmp(&a.played_at_ms));
+                        }
+                        dedupe_entries(&mut plays);
+                        let entries = match mode {
+                            LoadMode::LocalOnly => merge_recent(recent, plays, HISTORY_LIMIT),
+                            LoadMode::Synced | LoadMode::OfflineIfSupported => {
+                                plays.truncate(HISTORY_LIMIT);
+                                plays
+                            }
+                        };
+                        let still_syncing_empty = entries.is_empty() && this.sync_task.is_some();
+                        this.set_entries(entries);
+                        if !still_syncing_empty {
+                            this.state = HistoryState::Ready;
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("history: cannot load plays: {error:#}");
+                        this.state = HistoryState::Failed;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Starts or queues one cross-device history sync pass on `Io::global(cx)`.
+    fn kick_sync(&mut self, pull_remote: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.enabled_sync(cx) else {
+            return;
+        };
+        let Some(scope) = self.scope(cx) else {
+            return;
+        };
+        if self.sync_task.is_some() {
+            self.sync_again = true;
+            self.pull_again |= pull_remote;
+            return;
+        }
+        self.retry_task = None;
+        self.sync_again = false;
+        self.pull_again = false;
+
+        let store = self.store.clone();
+        let in_flight = self.in_flight.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.sync_cancel = Some(cancelled.clone());
+        let era = self.era;
+        let started_mutation = self.mutation_seq;
+        let run_scope = scope.clone();
+        let handle = Io::global(cx).spawn(async move {
+            sync::sync_scope(store, run_scope, api, pull_remote, in_flight, cancelled).await
+        });
+
+        self.sync_task = Some(cx.spawn(async move |this, cx| {
+            let result = join(handle).await;
+            this.update(cx, |this, cx| {
+                this.sync_task = None;
+                this.sync_cancel = None;
+                if this.era != era
+                    || !this.sync_enabled
+                    || this.scope(cx).as_deref() != Some(scope.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(outcome) => {
+                        Network::reached(cx);
+                        this.retry_attempt = 0;
+                        if this.mutation_seq == started_mutation {
+                            this.set_entries(outcome.entries);
+                            this.state = HistoryState::Ready;
+                            cx.notify();
+                        } else {
+                            this.sync_again = true;
+                            if this.writing.is_some() {
+                                this.reload_after_write = true;
+                            }
+                        }
+                        if outcome.has_pending || this.sync_again {
+                            let pull = std::mem::take(&mut this.pull_again);
+                            this.sync_again = false;
+                            this.kick_sync(pull, cx);
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("history: cannot sync listening history: {error:#}");
+                        crate::noted(&error, cx);
+                        if this.state == HistoryState::Loading {
+                            this.state = HistoryState::Ready;
+                            cx.notify();
+                        }
+                        this.schedule_retry(cx);
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn schedule_retry(&mut self, cx: &mut Context<Self>) {
+        if self.retry_task.is_some() || self.enabled_sync(cx).is_none() {
+            return;
+        }
+        let delay = RETRY_BACKOFF[self.retry_attempt.min(RETRY_BACKOFF.len() - 1)];
+        self.retry_attempt = self.retry_attempt.saturating_add(1);
+        let era = self.era;
+        self.retry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                this.retry_task = None;
+                if this.era != era || Network::lost(cx) {
+                    return;
+                }
+                let pull = std::mem::take(&mut this.pull_again);
+                this.sync_again = false;
+                this.kick_sync(pull, cx);
+            })
+            .ok();
+        }));
+    }
+
+    fn cancel_sync(&mut self) {
+        if let Some(cancel) = self.sync_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.sync_task = None;
+        self.retry_task = None;
+        self.sync_again = false;
+        self.pull_again = false;
     }
 
     /// Queues an edit, and starts a batch unless one is under way.
@@ -363,19 +555,21 @@ impl History {
         let edits = std::mem::take(&mut self.edits);
         if edits.is_empty() {
             self.writing = None;
+            if std::mem::take(&mut self.reload_after_write)
+                && let Some(scope) = self.scope(cx)
+                && self.sync_active(cx)
+            {
+                self.load_local_store(scope, LoadMode::Synced, None, cx);
+            }
             return;
         }
         let store = self.store.clone();
-        let io = self.io.clone();
+        let in_flight = self.in_flight.clone();
+        let io = Io::global(cx);
         let era = self.era;
         self.writing = Some(cx.spawn(async move |this, cx| {
             let applied = io
-                .spawn_blocking(move || {
-                    edits
-                        .into_iter()
-                        .map(|edit| store.apply(edit))
-                        .collect::<Vec<_>>()
-                })
+                .spawn_blocking(move || store.apply_batch(edits, &in_flight))
                 .await;
             this.update(cx, |this, cx| {
                 match applied {
@@ -392,45 +586,148 @@ impl History {
     /// play back, unless the list was reset since the batch started.
     fn applied(&mut self, applied: Vec<Applied>, era: u64, cx: &mut Context<Self>) {
         let current = era == self.era;
+        let active_scope = self.scope(cx);
         let mut removed = Vec::new();
+        let mut needs_sync = false;
+
         for done in applied {
             match done {
-                Applied::Removed {
+                Applied::RecordedLocal(Ok(()))
+                | Applied::RestoredLocal(Ok(()))
+                | Applied::WipedLocal(Ok(()))
+                | Applied::MarkedSupported(Ok(())) => {}
+                Applied::RecordedLocal(Err(error)) => {
+                    log::warn!("history: cannot save a play: {error:#}");
+                }
+                Applied::RecordedSynced {
+                    scope,
+                    result: Ok(()),
+                } => {
+                    if active_scope.as_deref() == Some(scope.as_str()) {
+                        needs_sync = true;
+                    }
+                }
+                Applied::RecordedSynced {
+                    result: Err(error), ..
+                } => {
+                    log::warn!("history: cannot save a synced play: {error:#}");
+                }
+                Applied::RemovedLocal {
                     scope,
                     track,
+                    played_at_ms,
                     rows: Ok(rows),
                 } => {
                     if current {
-                        removed.push(Removal { scope, track, rows });
+                        removed.push(Removal::Local {
+                            scope,
+                            track,
+                            played_at_ms,
+                            rows,
+                        });
                     }
                 }
-                Applied::Removed {
+                Applied::RemovedLocal {
                     scope,
                     track,
+                    played_at_ms,
                     rows: Err(error),
                 } => {
                     log::warn!("history: cannot remove a play: {error:#}");
-                    if current && self.scope(cx).as_deref() == Some(scope.as_str()) {
-                        self.put_back(*track);
+                    if current && active_scope.as_deref() == Some(scope.as_str()) {
+                        self.put_back(Entry::from_local(played_at_ms, *track));
                         cx.notify();
                     }
                     failed("toast-history-remove-failed", &error, cx);
                 }
-                Applied::Restored(Err(error)) => {
+                Applied::RemovedSynced {
+                    scope,
+                    entry,
+                    outcome: Ok(outcome),
+                } => {
+                    if outcome == RemovedSynced::QueuedRemoteDelete
+                        && active_scope.as_deref() == Some(scope.as_str())
+                    {
+                        needs_sync = true;
+                    }
+                    if current {
+                        removed.push(Removal::Synced {
+                            scope,
+                            entry,
+                            cancelled_pending_push: outcome == RemovedSynced::CancelledPendingPush,
+                        });
+                    }
+                }
+                Applied::RemovedSynced {
+                    scope,
+                    entry,
+                    outcome: Err(error),
+                } => {
+                    log::warn!("history: cannot remove a synced play: {error:#}");
+                    if current && active_scope.as_deref() == Some(scope.as_str()) {
+                        self.put_back(Entry::from_synced(*entry));
+                        cx.notify();
+                    }
+                    failed("toast-history-remove-failed", &error, cx);
+                }
+                Applied::RestoredLocal(Err(error)) => {
                     log::warn!("history: cannot restore plays: {error:#}");
                     failed("toast-history-restore-failed", &error, cx);
                     self.refresh(cx);
                 }
-                Applied::Wiped(Err(error)) => {
+                Applied::RestoredSynced {
+                    scope,
+                    old_id,
+                    outcome: Ok(restored),
+                } => {
+                    if active_scope.as_deref() == Some(scope.as_str()) {
+                        if restored.entry.id != old_id {
+                            self.remap_entry_id(&old_id, &restored.entry.id);
+                        }
+                        if restored.needs_sync {
+                            needs_sync = true;
+                        }
+                    }
+                }
+                Applied::RestoredSynced {
+                    outcome: Err(error),
+                    ..
+                } => {
+                    log::warn!("history: cannot restore synced play: {error:#}");
+                    failed("toast-history-restore-failed", &error, cx);
+                    self.refresh(cx);
+                }
+                Applied::WipedLocal(Err(error)) => {
                     log::warn!("history: cannot clear plays: {error:#}");
                     failed("toast-history-clear-failed", &error, cx);
                     self.refresh(cx);
                 }
-                Applied::Restored(Ok(())) | Applied::Wiped(Ok(())) => {}
+                Applied::WipedSynced {
+                    scope,
+                    result: Ok(()),
+                } => {
+                    if active_scope.as_deref() == Some(scope.as_str()) {
+                        needs_sync = true;
+                    }
+                }
+                Applied::WipedSynced {
+                    result: Err(error), ..
+                } => {
+                    log::warn!("history: cannot clear synced plays: {error:#}");
+                    failed("toast-history-clear-failed", &error, cx);
+                    self.refresh(cx);
+                }
+                Applied::MarkedSupported(Err(error)) => {
+                    log::warn!("history: cannot update sync capability: {error:#}");
+                }
             }
         }
         if !removed.is_empty() {
             self.offer_undo(removed, cx);
+        }
+        if needs_sync && self.enabled_sync(cx).is_some() {
+            self.retry_attempt = 0;
+            self.kick_sync(false, cx);
         }
     }
 
@@ -463,100 +760,88 @@ impl History {
     fn undo(&mut self, cx: &mut Context<Self>) {
         self.removal_toast = None;
         let scope = self.scope(cx);
-        let mut rows = Vec::new();
+        let mut local_rows = Vec::new();
+        let mut synced_edits = Vec::new();
         for removal in std::mem::take(&mut self.removals) {
-            if scope.as_deref() == Some(removal.scope.as_str()) {
-                self.put_back(*removal.track);
+            match removal {
+                Removal::Local {
+                    scope: row_scope,
+                    track,
+                    played_at_ms,
+                    rows,
+                } => {
+                    if scope.as_deref() == Some(row_scope.as_str()) {
+                        self.put_back(Entry::from_local(played_at_ms, *track));
+                    }
+                    local_rows.extend(rows);
+                }
+                Removal::Synced {
+                    scope: row_scope,
+                    entry,
+                    cancelled_pending_push,
+                } => {
+                    if scope.as_deref() == Some(row_scope.as_str()) {
+                        self.put_back(Entry::from_synced(entry.as_ref().clone()));
+                    }
+                    synced_edits.push(Edit::RestoreSynced {
+                        scope: row_scope,
+                        entry,
+                        cancelled_pending_push,
+                    });
+                }
             }
-            rows.extend(removal.rows);
         }
+        self.mutation_seq += 1;
         cx.notify();
-        if !rows.is_empty() {
-            self.write(Edit::Restore(rows), cx);
+        if !local_rows.is_empty() {
+            self.write(Edit::RestoreLocal(local_rows), cx);
+        }
+        for edit in synced_edits {
+            self.write(edit, cx);
         }
     }
 
-    /// Puts a play back into the list where its time places it. A play the list already holds
-    /// is left alone, and one put back during a refresh survives it.
-    fn put_back(&mut self, track: Track) {
-        if self
-            .tracks
-            .iter()
-            .any(|held| held.id == track.id && held.added_at == track.added_at)
-        {
+    /// Puts a play back into the list where its timestamp places it. A play the list already
+    /// holds is left alone, and one put back during a load survives it.
+    fn put_back(&mut self, entry: Entry) {
+        let duplicate = match &entry.kind {
+            EntryKind::Synced { id } => self
+                .entries
+                .iter()
+                .any(|held| held.sync_id() == Some(id.as_str())),
+            EntryKind::Local => self.entries.iter().any(|held| {
+                !held.is_synced()
+                    && held.track.id == entry.track.id
+                    && held.played_at_ms == entry.played_at_ms
+            }),
+        };
+        if duplicate {
             return;
         }
         let at = self
-            .tracks
+            .entries
             .iter()
-            .position(|held| held.added_at < track.added_at)
-            .unwrap_or(self.tracks.len());
+            .position(|held| held.played_at_ms < entry.played_at_ms)
+            .unwrap_or(self.entries.len());
         if self.task.is_some() {
-            self.pending.push(track.clone());
+            self.pending.push(entry.clone());
         }
-        self.tracks.insert(at, track);
+        self.tracks.insert(at, entry.track.clone());
+        self.entries.insert(at, entry);
+        self.entries.truncate(HISTORY_LIMIT);
+        self.tracks.truncate(HISTORY_LIMIT);
         self.state = HistoryState::Ready;
     }
 
-    /// Drops the list and loads it again, so the page shows its skeleton until the plays land.
-    /// A load already under way is left to finish and fills the list in its place.
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.tracks.clear();
-        self.state = HistoryState::Loading;
-        cx.notify();
-        self.refresh(cx);
-    }
-
-    /// Loads the plays again and keeps the list on screen until they land, which is how the
-    /// history picks up plays from other devices in the background.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.task.is_some() {
-            return;
+    /// Replaces the in-memory UUID of a restored synced entry when Undo minted a new one.
+    fn remap_entry_id(&mut self, old_id: &str, new_id: &str) {
+        for entry in self.entries.iter_mut().chain(self.pending.iter_mut()) {
+            if let EntryKind::Synced { id } = &mut entry.kind
+                && id == old_id
+            {
+                *id = new_id.to_owned();
+            }
         }
-        let Some(scope) = self.scope(cx) else {
-            return self.reset(cx);
-        };
-        let store = self.store.clone();
-        let io = self.io.clone();
-        // The provider's own cross-device recently played folds in here.
-        let client = self.session.read(cx).client();
-        // A refresh with something to show must not blank the list back to a skeleton.
-        if self.tracks.is_empty() {
-            self.state = HistoryState::Loading;
-            cx.notify();
-        }
-
-        self.task = Some(cx.spawn(async move |this, cx| {
-            let loaded = join(io.spawn(async move {
-                tokio::task::spawn_blocking(move || store.load(&scope)).await?
-            }))
-            .await;
-            let recent = match client {
-                Some(client) => join(io.spawn(async move { client.recently_played().await })).await,
-                None => Ok(Vec::new()),
-            };
-            this.update(cx, |this, cx| {
-                this.task = None;
-                match loaded {
-                    Ok(tracks) => {
-                        let mut plays = std::mem::take(&mut this.pending);
-                        match plays.is_empty() {
-                            true => plays = tracks,
-                            false => plays.extend(tracks),
-                        }
-                        dedupe(&mut plays);
-                        this.tracks = merge_recent(recent, plays, LOCAL_LIMIT);
-                        this.state = HistoryState::Ready;
-                    }
-                    Err(error) => {
-                        log::warn!("history: cannot load plays: {error:#}");
-                        this.state = HistoryState::Failed;
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
     }
 
     /// Adds the track now playing to the history and tells its provider. A radio station is no
@@ -582,32 +867,66 @@ impl History {
         }
         self.active = Some(key);
 
-        let played_at = now();
-        track.added_at = Some(played_at / 1_000);
-        // the oldest play goes first, so a full list never grows its buffer to take the newest
-        self.tracks.truncate(LOCAL_LIMIT.saturating_sub(1));
-        self.tracks.insert(0, track.clone());
-        if self.task.is_some() {
-            self.pending.push(track.clone());
+        if self.loaded_scope.as_deref() != Some(scope.as_str()) {
+            self.reset(cx);
+            self.loaded_scope = Some(scope.clone());
         }
+
+        let played_at_ms = now();
+        track.added_at = Some(played_at_ms.div_euclid(1_000));
+        let sync_this = self.should_sync_track(&track, &track_id, cx);
+
+        let synced_id = match sync_this {
+            true => match new_uuid() {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    log::warn!("history: cannot mint synced play uuid, keeping locally: {error:#}");
+                    None
+                }
+            },
+            false => None,
+        };
+
+        let (entry, edit) = match synced_id {
+            Some(id) => {
+                let history_entry = HistoryEntry {
+                    id,
+                    played_at_ms,
+                    track,
+                };
+                let entry = Entry::from_synced(history_entry.clone());
+                let edit = Edit::RecordSynced {
+                    scope,
+                    entry: Box::new(history_entry),
+                };
+                (entry, edit)
+            }
+            None => {
+                let entry = Entry::from_local(played_at_ms, track.clone());
+                let edit = Edit::RecordLocal {
+                    scope,
+                    provider: provider.to_owned(),
+                    track: Box::new(track),
+                    played_at_ms,
+                };
+                (entry, edit)
+            }
+        };
+
+        self.mutation_seq += 1;
+        // the oldest play goes first, so a full list never grows its buffer to take the newest
+        self.entries.truncate(HISTORY_LIMIT.saturating_sub(1));
+        self.tracks.truncate(HISTORY_LIMIT.saturating_sub(1));
+        self.tracks.insert(0, entry.track.clone());
+        if self.task.is_some() {
+            self.pending.push(entry.clone());
+        }
+        self.entries.insert(0, entry);
         self.state = HistoryState::Ready;
         cx.notify();
 
         self.report(&track_id, cx);
-
-        let store = self.store.clone();
-        let provider = provider.to_owned();
-        self.io.spawn(async move {
-            let saved = tokio::task::spawn_blocking(move || {
-                store.save(&scope, &provider, &track, played_at)
-            })
-            .await;
-            match saved {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => log::warn!("history: cannot save a play: {error:#}"),
-                Err(error) => log::warn!("history: save task failed: {error}"),
-            }
-        });
+        self.write(edit, cx);
     }
 
     /// Reports the play to the provider that owns the track, fire-and-forget. A failure is
@@ -625,32 +944,113 @@ impl History {
             .origin(cx)
             .filter(|origin| origin.whence == Whence::Playlist)
             .map(|origin| origin.id.to_string());
-        self.io.spawn(async move {
+        Io::global(cx).spawn(async move {
             if let Err(error) = client.report_play(&track_id, playlist_id.as_deref()).await {
                 log::warn!("history: cannot report the play to the provider: {error:#}");
             }
         });
     }
 
-    fn scope(&self, cx: &Context<Self>) -> Option<String> {
+    /// Whether `track` should be recorded as a cross-device synced event rather than a local-only
+    /// play. Only catalog tracks of the signed-in provider qualify; files, stations, outside
+    /// songs and disabled or unsupported sessions stay local.
+    fn should_sync_track(&self, track: &Track, track_id: &TrackId, cx: &App) -> bool {
+        if !self.sync_enabled || self.session.read(cx).local_only() {
+            return false;
+        }
+        if !matches!(track_id, TrackId::Provider(_)) {
+            return false;
+        }
+        if let Some(sync) = self.live_sync(cx) {
+            return sync.syncs_track(track);
+        }
+        matches!(
+            self.session.read(cx).state(),
+            SessionState::Offline(_) | SessionState::Restoring
+        ) && self.sync_supported
+            && !track.name.trim().is_empty()
+    }
+
+    /// Returns the active provider's [`HistorySync`] feature when signed in online.
+    fn live_sync(&self, cx: &App) -> Option<Arc<dyn HistorySync>> {
         let session = self.session.read(cx);
-        let SessionState::SignedIn(profile) = session.state() else {
+        if session.local_only() {
             return None;
-        };
+        }
+        session
+            .features_of(Shelf::Streaming)
+            .get::<dyn HistorySync>()
+    }
+
+    /// Returns the active [`HistorySync`] feature when [`AppSettings::playback_sync`] is enabled.
+    fn enabled_sync(&self, cx: &App) -> Option<Arc<dyn HistorySync>> {
+        self.sync_enabled.then(|| self.live_sync(cx)).flatten()
+    }
+
+    /// Whether this scope currently operates in synced mode (enabled in settings, and either
+    /// live [`HistorySync`] is registered or this offline account previously supported it).
+    fn sync_active(&self, cx: &App) -> bool {
+        if !self.sync_enabled || self.session.read(cx).local_only() {
+            return false;
+        }
+        self.live_sync(cx).is_some()
+            || (matches!(
+                self.session.read(cx).state(),
+                SessionState::Offline(_) | SessionState::Restoring
+            ) && self.sync_supported)
+    }
+
+    /// Account-isolated history key (`{provider}:{account}`), including during offline restore
+    /// for providers that expose a stored account id.
+    fn scope(&self, cx: &App) -> Option<String> {
+        let session = self.session.read(cx);
+        let account = session.saved_account()?;
         let provider = match session.local_only() {
             true => session.local_slug(),
             false => session.provider_slug()?,
         };
-        Some(format!("{provider}:{}", profile.id))
+        Some(format!("{provider}:{account}"))
+    }
+
+    fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.tracks = entries.iter().map(|entry| entry.track.clone()).collect();
+        self.entries = entries;
+    }
+
+    /// Clears the displayed list for an explicit clear while keeping account identity intact.
+    fn clear_list(&mut self, cx: &mut Context<Self>) {
+        self.cancel_sync();
+        self.task = None;
+        self.active = None;
+        self.entries.clear();
+        self.tracks.clear();
+        self.pending.clear();
+        self.removals.clear();
+        self.reload_after_write = false;
+        self.era += 1;
+        self.mutation_seq += 1;
+        if let Some(id) = self.removal_toast.take() {
+            Toasts::close(id, cx);
+        }
+        self.state = HistoryState::Ready;
+        cx.notify();
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
+        self.cancel_sync();
         self.task = None;
         self.active = None;
+        self.loaded_scope = None;
+        self.loaded_live = false;
+        self.sync_supported = false;
+        self.retry_attempt = 0;
+        self.reload_after_write = false;
+        self.entries.clear();
         self.tracks.clear();
         self.pending.clear();
         self.removals.clear();
         self.era += 1;
+        self.mutation_seq += 1;
         if let Some(id) = self.removal_toast.take() {
             Toasts::close(id, cx);
         }
@@ -676,15 +1076,17 @@ fn now() -> i64 {
 /// local log leads, so whatever just played here stays on top. Played-elsewhere tracks fold in
 /// after, deduped, in the provider's newest-first order. A failed fetch folds in nothing, and
 /// no more than `limit` plays come back.
-fn merge_recent(recent: Result<Vec<Track>>, mut local: Vec<Track>, limit: usize) -> Vec<Track> {
+fn merge_recent(recent: Result<Vec<Track>>, mut local: Vec<Entry>, limit: usize) -> Vec<Entry> {
     let mut recent = recent.unwrap_or_else(|error| {
         log::warn!("history: cannot load the provider's recently played: {error:#}");
         Vec::new()
     });
     local.truncate(limit);
     let fresh: Vec<bool> = {
-        let mut seen: HashSet<&TrackId> =
-            local.iter().filter_map(|track| track.id.as_ref()).collect();
+        let mut seen: HashSet<&TrackId> = local
+            .iter()
+            .filter_map(|entry| entry.track.id.as_ref())
+            .collect();
         recent
             .iter()
             .map(|track| track.id.as_ref().is_some_and(|id| seen.insert(id)))
@@ -694,19 +1096,24 @@ fn merge_recent(recent: Result<Vec<Track>>, mut local: Vec<Track>, limit: usize)
     recent.retain(|_| fresh.next().unwrap_or(false));
     recent.truncate(limit - local.len());
     local.reserve_exact(recent.len());
-    local.extend(recent);
+    local.extend(recent.into_iter().map(|track| {
+        let played_at_ms = track.added_at.unwrap_or(0).saturating_mul(1_000);
+        Entry {
+            kind: EntryKind::Local,
+            played_at_ms,
+            track,
+        }
+    }));
     local
 }
 
-/// Drops every play after the first of the same track at the same time, keeping the order.
-fn dedupe(plays: &mut Vec<Track>) {
-    let first: Vec<bool> = {
-        let mut seen = HashSet::new();
-        plays
-            .iter()
-            .map(|track| seen.insert((track.id.as_ref(), track.added_at)))
-            .collect()
-    };
-    let mut first = first.into_iter();
-    plays.retain(|_| first.next().unwrap_or(true));
+/// Drops duplicate plays while keeping order: synced entries deduplicate by UUID and local plays
+/// by `(track_id, played_at_ms)`.
+fn dedupe_entries(plays: &mut Vec<Entry>) {
+    let mut seen_synced: HashSet<String> = HashSet::new();
+    let mut seen_local: HashSet<(Option<TrackId>, i64)> = HashSet::new();
+    plays.retain(|entry| match &entry.kind {
+        EntryKind::Synced { id } => seen_synced.insert(id.clone()),
+        EntryKind::Local => seen_local.insert((entry.track.id.clone(), entry.played_at_ms)),
+    });
 }

@@ -8,11 +8,11 @@
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use jiff::Timestamp;
 use jiff::fmt::temporal::DateTimeParser;
-use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::Track;
 
@@ -137,44 +137,25 @@ pub struct PlaybackPosition {
 
 /// Generates a random RFC 4122 version 4 UUID string, for stable device and history entry ids.
 pub fn new_uuid() -> Result<String> {
-    let mut bytes = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| anyhow!("cannot draw a random uuid"))?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
-    ))
+    Ok(Uuid::new_v4().to_string())
 }
 
-/// Parses an RFC 3339 / ISO 8601 UTC (or offset) timestamp into Unix epoch milliseconds.
+/// Parses an RFC 3339 / ISO 8601 UTC (or offset) timestamp into non-negative Unix epoch
+/// milliseconds.
 pub fn parse_utc_millis(iso: &str) -> Option<i64> {
     DateTimeParser::new()
         .parse_timestamp(iso)
         .ok()
         .map(Timestamp::as_millisecond)
+        .filter(|&ms| ms >= 0)
 }
 
-/// Formats Unix epoch milliseconds as an ISO 8601 UTC timestamp with millisecond precision
-/// (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+/// Formats non-negative Unix epoch milliseconds as an ISO 8601 UTC timestamp with millisecond
+/// precision (`YYYY-MM-DDTHH:MM:SS.sssZ`).
 pub fn format_utc_millis(ms: i64) -> Option<String> {
+    if ms < 0 {
+        return None;
+    }
     Timestamp::from_millisecond(ms)
         .ok()
         .map(|ts| ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
@@ -182,6 +163,8 @@ pub fn format_utc_millis(ms: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::anyhow;
+
     use super::*;
 
     /// Stale conflict errors are found even when wrapped in outer string context, and never
@@ -205,9 +188,10 @@ mod tests {
         assert!(!StalePlayback::of(&other));
     }
 
-    /// Millisecond UTC timestamps round-trip cleanly and reject date-only or offsetless strings.
+    /// Millisecond UTC timestamps round-trip cleanly and reject partial, negative or out-of-range
+    /// values.
     #[test]
-    fn utc_millis_round_trips_and_rejects_partial_dates() {
+    fn utc_millis_round_trips_and_rejects_invalid_timestamps() {
         assert_eq!(format_utc_millis(0).as_deref(), Some("1970-01-01T00:00:00.000Z"));
         assert_eq!(parse_utc_millis("1970-01-01T00:00:00.000Z"), Some(0));
 
@@ -217,32 +201,17 @@ mod tests {
         assert_eq!(parse_utc_millis(&iso), Some(sample));
         assert_eq!(parse_utc_millis("2026-12-12T20:45:01.045-03:00"), Some(sample));
 
-        for bad in ["", "2026-12-12", "2026-12-12T23:45:01", "not-a-timestamp"] {
+        for bad in [
+            "",
+            "2026-12-12",
+            "2026-12-12T23:45:01",
+            "1969-12-31T23:59:59.999Z",
+            "-0001-01-01T00:00:00Z",
+            "not-a-timestamp",
+        ] {
             assert_eq!(parse_utc_millis(bad), None, "{bad}");
         }
+        assert_eq!(format_utc_millis(-1), None);
         assert_eq!(format_utc_millis(i64::MAX), None);
-    }
-
-    /// Generated ids are lowercase canonical RFC 4122 v4 UUIDs.
-    #[test]
-    fn new_uuid_is_rfc_4122_v4() {
-        let a = new_uuid().unwrap();
-        let b = new_uuid().unwrap();
-        assert_ne!(a, b);
-        assert_eq!(a.len(), 36);
-        let bytes = a.as_bytes();
-        for pos in [8, 13, 18, 23] {
-            assert_eq!(bytes[pos], b'-');
-        }
-        assert_eq!(bytes[14], b'4');
-        assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'));
-        for (index, byte) in bytes.iter().enumerate() {
-            if ![8, 13, 18, 23].contains(&index) {
-                assert!(
-                    matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
-                    "unexpected byte at {index}: {byte}"
-                );
-            }
-        }
     }
 }

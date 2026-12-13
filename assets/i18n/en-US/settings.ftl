@@ -644,6 +644,8 @@ settings-space-used = Space used
 settings-account-manage = Manage account
 settings-account-manage-detail = Change your email, password and sign-in methods on the Musicat account website
 settings-account-manage-open = Open in browser
+settings-account-playback-sync = Sync playback and history
+settings-account-playback-sync-detail = Syncs up to 5,000 recent plays in your listening history and offers to continue your queue across Musicat devices. Turn off to keep listening on this device only; local files are never uploaded
 settings-account-log-out = Log out of Musicat
 settings-account-log-out-detail = Sign out on this device only and come back to the welcome screen. Your library, settings and other services stay here
 ## Studio: the library owner's tools
