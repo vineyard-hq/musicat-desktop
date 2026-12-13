@@ -18,7 +18,7 @@ use crate::shared::hits::{HitActions as _, HitCard as _};
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 
-/// How many results the powerbar lists, taken from the top of the ranked search.
+/// How many suggestions or recent picks the powerbar lists.
 const MAX_HITS: usize = 7;
 /// Maximum width of the title bar field and its dropdown, in covers.
 const WIDTH: f32 = 3.2;
@@ -117,8 +117,8 @@ impl Powerbar {
             })
             .detach();
 
-            // An artist or album link in a result navigates on its own, so the panel goes
-            // away with any move to another page. Focus stays with the new page.
+            // An artist link in a result navigates on its own, so the panel goes away with
+            // any move to another page. Focus stays with the new page.
             cx.observe(&router::trail(cx), |this: &mut Powerbar, _, cx| {
                 this.open = false;
                 this.restore = None;
@@ -240,15 +240,9 @@ impl Powerbar {
         if !self.open {
             return;
         }
-        let search = self.search.read(cx);
         let hits = match self.recalling(cx) {
             true => recent(cx),
-            false => {
-                let mut hits: Vec<_> = search.hits().iter().take(MAX_HITS).cloned().collect();
-                // Keep the ranked shortlist, with playlists after the music.
-                hits.sort_by_key(|hit| matches!(hit, Hit::Playlist(_)));
-                hits
-            }
+            false => self.search.read(cx).quick_hits(MAX_HITS, cx),
         };
 
         // Never activate a different result when an answer replaces the selected suggestion.

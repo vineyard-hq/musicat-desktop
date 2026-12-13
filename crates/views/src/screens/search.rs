@@ -27,7 +27,7 @@ use crate::shared::ahead::CardAhead as _;
 use crate::shared::album_grid::{CardGrid, CardLayout};
 use crate::shared::artist_links::ArtistLinks as _;
 use crate::shared::cards;
-use crate::shared::hits::{HitActions as _, HitCard as _, KindName as _, subtitle, version_names};
+use crate::shared::hits::{HitActions as _, HitCard as _, KindName as _, version_names};
 use crate::shared::menus::{Item, ItemMenu};
 use crate::shared::page::Page;
 use crate::shared::pins::Pinned as _;
@@ -656,14 +656,10 @@ impl SearchView {
             chosen,
         } = seat;
         let current = self.current(hit);
-        let twin = tile.is_none() && self.has_twin(hit, cx);
 
         hit.card(index, false, current, cx)
             .when_some(tile, |card, width| {
                 card.tile(width).flat().weight(FontWeight::SEMIBOLD).hint()
-            })
-            .when(twin, |card| {
-                card.meta(subtitle(hit, index, false, true, cx.theme()))
             })
             .when(opens(hit), |card| card.press(pressed(hit, me)))
             .when_some(self.transport(hit, me, cx), |card, (playing, play)| {
@@ -676,26 +672,6 @@ impl SearchView {
             .aria_position_in_set(index + 1)
             .aria_size_of_set(total)
             .when(chosen, |card| card.aria_active_descendant())
-    }
-
-    /// Whether another song among the results has the same name as `hit`.
-    fn has_twin(&self, hit: &Hit, cx: &App) -> bool {
-        let Hit::Song(track) = hit else {
-            return false;
-        };
-        let search = self.search.read(cx);
-        let rest = search.column_hits();
-        let best = search
-            .best()
-            .filter(|best| !rest.iter().any(|other| other.key() == best.key()));
-        let named = best
-            .into_iter()
-            .chain(rest.iter())
-            .filter(|other| {
-                matches!(other, Hit::Song(other) if other.name.eq_ignore_ascii_case(&track.name))
-            })
-            .count();
-        named > 1
     }
 
     /// Whether `hit` is the song or station loaded in the player now, playing or paused.

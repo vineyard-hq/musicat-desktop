@@ -6,14 +6,13 @@ use gpui::{AnyElement, App, Entity, SharedString, div};
 use i18n::t;
 use music::{Track, TrackId, Version};
 use router::{Destination, navigate};
-use state::{Hit, Kind, Origin, Peek, Playback, Sonora, Spot};
-use ui::{ActiveTheme as _, Card, InlineLink, InlineLinks, Pinnable, Text, Theme, clock, tabular};
+use state::{Hit, Kind, Origin, Playback, Sonora};
+use ui::{ActiveTheme as _, Card, InlineLinks, Pinnable, Text, Theme, clock, tabular};
 
-use crate::shared::ahead::{CardAhead as _, rest};
+use crate::shared::ahead::CardAhead as _;
 use crate::shared::artist_links::ArtistLinks as _;
 use crate::shared::cards;
 use crate::shared::pins::Pinned as _;
-use crate::shared::shelved::routed;
 use crate::shared::station_menu::tune_all;
 use crate::shared::tracks::playback_status;
 
@@ -21,9 +20,9 @@ const BULLET: SharedString = SharedString::new_static("·");
 
 /// How a search hit is drawn.
 pub(crate) trait HitCard {
-    /// The card for the hit. `compact` is the mixed list, where the subtitle leads with the kind
-    /// and a song names its album. A local hit carries the library's local file badge unless
-    /// every hit is local. The caller decides what a press and the play button do.
+    /// The card for the hit. `compact` is the mixed list, where the subtitle leads with the kind.
+    /// A local hit carries the library's local file badge unless every hit is local. The caller
+    /// decides what a press and the play button do.
     fn card(&self, place: usize, compact: bool, current: bool, cx: &App) -> Card;
 
     /// The line under the hit's name as plain text.
@@ -71,7 +70,7 @@ impl HitCard for Hit {
     fn card(&self, place: usize, compact: bool, current: bool, cx: &App) -> Card {
         let theme = cx.theme();
         let local = self.marks_local(cx);
-        let meta = subtitle(self, place, compact, compact, theme);
+        let meta = subtitle(self, place, compact, theme);
         let card = match self {
             Hit::Song(track) => Card::new(SharedString::from(self.key()), track.name.clone())
                 .cover(track.cover.as_deref().map(str::to_owned))
@@ -234,15 +233,9 @@ impl KindName for Kind {
     }
 }
 
-/// The line under a hit's name, where every artist, owner and album links to its page. A song
-/// leads with the versions its title names, and names its album when `album` is set.
-pub(crate) fn subtitle(
-    hit: &Hit,
-    place: usize,
-    compact: bool,
-    album: bool,
-    theme: &Theme,
-) -> AnyElement {
+/// The line under a hit's name, where every artist links to its page. A song leads with the
+/// versions its title names.
+fn subtitle(hit: &Hit, place: usize, compact: bool, theme: &Theme) -> AnyElement {
     if let (Hit::Album(album), false) = (hit, compact) {
         return cards::released(
             format!("album-artist-{place}"),
@@ -255,7 +248,6 @@ pub(crate) fn subtitle(
         .into_any_element();
     }
 
-    let muted = theme.muted_foreground;
     let (kind, id, artists, fallback) = match hit {
         Hit::Song(track) => (
             Kind::Song,
@@ -280,32 +272,14 @@ pub(crate) fn subtitle(
         }
     };
 
-    let links = InlineLinks::artists(id, artists, fallback, muted).truncate();
+    let links = InlineLinks::artists(id, artists, fallback, theme.muted_foreground).truncate();
     let versions = match hit {
         Hit::Song(track) => version_names(track),
         Hit::Album(_) | Hit::Artist(_) | Hit::Playlist(_) | Hit::Station(_) => None,
     };
-    if !compact && !album && versions.is_none() {
+    if !compact && versions.is_none() {
         return links.into_any_element();
     }
-
-    let album = match hit {
-        Hit::Song(track) if album && !track.album.is_empty() => Some(
-            InlineLinks::new(
-                format!("song-album-{place}"),
-                [InlineLink::new(
-                    track.album.clone(),
-                    track.album_id.clone().map(|id| id.text().into()),
-                )],
-                track.album.clone(),
-                muted,
-            )
-            .truncate()
-            .on_click(|id, cx| navigate(Destination::Album(id), cx))
-            .on_rest(|id, resting, cx| rest(Peek::Album(routed(&id)), Spot::Link, resting, cx)),
-        ),
-        _ => None,
-    };
 
     div()
         .flex()
@@ -319,9 +293,6 @@ pub(crate) fn subtitle(
                 .child(div().flex_none().child(BULLET))
         })
         .child(links)
-        .when_some(album, |this, album| {
-            this.child(div().flex_none().child(BULLET)).child(album)
-        })
         .into_any_element()
 }
 
