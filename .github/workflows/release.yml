@@ -31,7 +31,15 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # Both tagged and nightly packages must pass validation at the caller's commit.
+  assets:
+    if: vars.MUSICAT_RELEASES == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/assets.yml
+
   build:
+    needs: assets
     if: vars.MUSICAT_RELEASES == 'true'
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -764,6 +772,7 @@ jobs:
   # Build flatpak, see: https://github.com/flatpak/flatpak-github-actions
   # A nightly skips the Flatpak, since the one repository it publishes to is the stable channel.
   flatpak:
+    needs: assets
     name: "Flatpak (${{ matrix.variant.arch }})"
     if: vars.MUSICAT_RELEASES == 'true' && (!inputs.nightly)
     strategy:

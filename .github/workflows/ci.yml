@@ -302,12 +302,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
 
   assets:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: python3 .github/ci/check-assets.py
+    uses: ./.github/workflows/assets.yml
 
   audit:
     needs: changes
