@@ -1814,6 +1814,7 @@ impl Render for Root {
             .relative()
             .flex()
             .font(self.font(cx))
+            .line_height(gpui::relative(ui::LEADING))
             .flex_col()
             // Under a fractional scale a whole number of logical pixels can end between two
             // device pixels. Laying the root out on the device grid keeps everything hung from

@@ -1072,14 +1072,9 @@ impl LyricsSheet {
                     let primary = match (primary_karaoke, line.words.as_ref(), wrapped) {
                         (true, Some(words), Some(plan)) => karaoke_lane(
                             plan, line.start, words, position, verse, line.voice, &sung,
-                        )
-                        .into_any_element(),
-                        (_, _, Some(plan)) => {
-                            fixed_lyrics_lane(&plan.text, line.voice, &sung).into_any_element()
-                        }
-                        _ => div()
-                            .child(SharedString::from(line.text.clone()))
-                            .into_any_element(),
+                        ),
+                        (_, _, Some(plan)) => fixed_lyrics_lane(&plan.text, line.voice, &sung),
+                        _ => div().child(SharedString::from(line.text.clone())),
                     };
                     let fade = match (line.secondary.is_empty(), active, departing) {
                         (true, _, _) => None,
@@ -1171,7 +1166,8 @@ impl LyricsSheet {
                         .when(hugs_end(line.voice, sung.mirrored), |this| {
                             this.items_end().text_right()
                         })
-                        .child(primary)
+                        // Preserve the optical design used to wrap the line as it grows.
+                        .child(primary.optical_size(wrap_size))
                         .when_some(romanized, |this, text| {
                             this.child(romanized_lyrics_lane(text, lane_size, &theme))
                         })

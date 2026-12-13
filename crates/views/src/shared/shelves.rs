@@ -433,12 +433,7 @@ fn spread(cards: Vec<AnyElement>, lanes: usize) -> Div {
 /// heading's text, so paging arrows beside the heading can centre on it.
 fn heading_line(window: &Window, cx: &App) -> Pixels {
     let size = cx.theme().text(Text::Title);
-    window.pixel_snap(
-        window
-            .text_style()
-            .line_height
-            .to_pixels(size.into(), window.rem_size()),
-    )
+    window.pixel_snap(size * ui::TITLE_LEADING)
 }
 
 /// How far below the middle of a title's capitals the middle of its lowercase letters sits. A

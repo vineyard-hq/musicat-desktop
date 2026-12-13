@@ -243,6 +243,7 @@ impl Render for GenreView {
                                     Label::new(title)
                                         .heading("genre-title", 1)
                                         .text_size(theme.text(Text::Display))
+                                        .line_height(gpui::relative(ui::TITLE_LEADING))
                                         .font_weight(FontWeight::BOLD),
                                 )
                             })

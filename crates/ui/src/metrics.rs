@@ -7,6 +7,7 @@ const DESIGN: f32 = 14.;
 
 pub const DEFAULT_FONT_SIZE: f32 = 15.;
 pub const LEADING: f32 = 1.25;
+pub const TITLE_LEADING: f32 = 1.15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rounding {

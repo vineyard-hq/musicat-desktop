@@ -575,14 +575,14 @@ impl RenderOnce for PageHero {
                 .child(
                     column
                         .child(
-                            skeleton_line(theme.text(Text::Display)).child(
+                            skeleton_line(theme.text(Text::Display), ui::TITLE_LEADING).child(
                                 Skeleton::new()
                                     .w(TITLE_SKELETON)
                                     .h(theme.text(Text::Display)),
                             ),
                         )
                         .child(
-                            skeleton_line(theme.text(Text::Small))
+                            skeleton_line(theme.text(Text::Small), LEADING)
                                 .child(Skeleton::new().w(META_SKELETON).h(theme.metrics.pad)),
                         )
                         .child(
@@ -676,6 +676,7 @@ impl RenderOnce for PageHero {
                             .gap_3()
                             .min_w_0()
                             .text_size(theme.text(Text::Display))
+                            .line_height(gpui::relative(ui::TITLE_LEADING))
                             .font_weight(FontWeight::BOLD)
                             .child(
                                 div()
@@ -738,6 +739,6 @@ impl RenderOnce for PageHero {
 
 /// A row as tall as one line of text at `size`, so the skeleton bar inside it takes the room of
 /// the text it stands in for and the hero keeps its layout once the page loads.
-fn skeleton_line(size: Pixels) -> Div {
-    div().flex().items_center().h(size * LEADING)
+fn skeleton_line(size: Pixels, leading: f32) -> Div {
+    div().flex().items_center().h(size * leading)
 }
