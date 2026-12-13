@@ -1582,11 +1582,15 @@ impl Session {
             let stored = join(tokio::task::spawn_blocking(move || reader.cleanup_owner()))
                 .await
                 .map_err(|error| error.context(UnverifiedOwner))?;
-            let accounts = cleanup_owners(live, stored);
+            let accounts = cleanup_owners(live, stored.clone());
             if !accounts.is_empty() {
-                crate::downloads::arm_accounts(database, accounts.clone(), move || {
-                    provider.fence_playback(until)
-                })
+                let guard = (provider.clone(), stored);
+                crate::downloads::arm_accounts(
+                    database,
+                    accounts.clone(),
+                    Some(guard),
+                    move || provider.fence_playback(until),
+                )
                 .await?;
             }
             Ok(accounts)

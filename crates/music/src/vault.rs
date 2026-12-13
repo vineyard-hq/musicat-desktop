@@ -846,6 +846,10 @@ impl Shelf {
     /// paused or inaccessible shelf. Plain shelves can still contain older sealed files.
     pub fn download_present(&self, id: &str) -> Result<bool> {
         anyhow::ensure!(!self.paused(Place::Pinned), "download clear pending");
+        anyhow::ensure!(
+            !self.vault.wanted().contains_key(&self.track_key(id)),
+            "download still running"
+        );
         let prk = self.vault.keys.get().context("vault locked")?;
         if self.try_plain_file(id)?.is_some() {
             return Ok(true);
@@ -2653,6 +2657,9 @@ mod tests {
         let (_dir, vault) = unlocked_vault();
         let shelf = vault.shelf(PROVIDER).within("owner");
         assert!(!shelf.download_present("track").unwrap());
+        shelf.want("track", None);
+        assert!(shelf.download_present("track").is_err());
+        shelf.unwant("track");
         keep_download(&shelf, "track", "best", b"facts", b"audio").await;
         let request = Path::new("clear");
         vault.pause_audio(request, PROVIDER, &["owner".into()], false);

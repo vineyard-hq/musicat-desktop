@@ -29,6 +29,10 @@ pub(crate) struct Record {
     /// The account's subject at the issuer.
     pub(crate) subject: String,
     pub(crate) refresh_token: String,
+    /// Set before publishing a clear. A crash before keychain deletion must not
+    /// make the old credential eligible for automatic or offline restore.
+    #[serde(default)]
+    pub(crate) signing_out: bool,
 }
 
 /// Prints no field, so a record never carries its token or account into a log.
@@ -125,7 +129,10 @@ impl Store {
                 .inspect_err(|_| log::warn!("identity: the kept sign-in cannot be read"))
                 .ok()
         });
-        Ok((held.epoch, record))
+        Ok((
+            held.epoch,
+            record.filter(|record: &Record| !record.signing_out),
+        ))
     }
 
     /// Sign-out must distinguish a missing credential from a failed read or malformed record.
@@ -133,6 +140,38 @@ impl Store {
         self.load(&self.held())?
             .map(|bytes| serde_json::from_slice(&bytes).context("cannot read the kept sign-in"))
             .transpose()
+    }
+
+    /// Serialize the last owner check and journal rename with refresh and replacement.
+    /// Keep the original bytes in the keychain until the normal sign-out removes them.
+    pub(crate) fn publish_sign_out(
+        &self,
+        config: &Config,
+        owner: Option<&str>,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut held = self.held();
+        let Some(original) = self.load(&held)? else {
+            anyhow::ensure!(owner.is_none(), "saved sign-in changed during sign-out");
+            publish()?;
+            held.epoch += 1;
+            return Ok(());
+        };
+        let mut record: Record =
+            serde_json::from_slice(&original).context("cannot verify the saved sign-in")?;
+        anyhow::ensure!(
+            record.binds(config) && Some(record.id.as_str()) == owner,
+            "saved sign-in changed during sign-out"
+        );
+        record.signing_out = true;
+        self.save(&mut held, &serde_json::to_vec(&record)?)?;
+        if let Err(error) = publish() {
+            self.save(&mut held, &original)
+                .context("cannot restore the saved sign-in after a rejected clear")?;
+            return Err(error);
+        }
+        held.epoch += 1;
+        Ok(())
     }
 
     /// Keeps a new sign-in only if no sign-out or replacement has overtaken it.
@@ -240,7 +279,51 @@ mod tests {
             id: "account-1".to_owned(),
             subject: "subject-1".to_owned(),
             refresh_token: token.to_owned(),
+            signing_out: false,
         }
+    }
+
+    #[test]
+    fn a_committed_sign_out_cannot_restore_even_before_keychain_deletion() {
+        let store = Store::memory();
+        let entry = record("old");
+        let config = super::Config {
+            issuer: entry.issuer.clone(),
+            client_id: entry.client_id.clone(),
+            api: entry.api.clone(),
+            wait: std::time::Duration::ZERO,
+            store: store.clone(),
+        };
+        let epoch = store.replace(&entry, 0).unwrap().unwrap();
+        assert!(
+            store
+                .publish_sign_out(&config, Some("other"), || panic!("wrong owner"))
+                .is_err()
+        );
+        assert!(
+            store
+                .publish_sign_out(&config, Some(&entry.id), || anyhow::bail!("rename failed"))
+                .is_err()
+        );
+        assert_eq!(store.read().unwrap().1.unwrap().refresh_token, "old");
+        assert_eq!(store.epoch(), epoch);
+
+        store
+            .publish_sign_out(&config, Some(&entry.id), || Ok(()))
+            .unwrap();
+        assert!(store.read().unwrap().1.is_none());
+        assert!(store.read_for_cleanup().unwrap().unwrap().signing_out);
+        assert!(
+            store
+                .write(&record("late refresh"), epoch)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .replace(&record("new"), store.epoch())
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.read().unwrap().1.unwrap().refresh_token, "new");
     }
 
     #[test]

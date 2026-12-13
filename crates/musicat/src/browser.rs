@@ -218,6 +218,14 @@ impl MusicProvider for BrowserProvider {
         Account::cleanup_owner(&self.config)
     }
 
+    fn publish_sign_out(
+        &self,
+        owner: Option<&str>,
+        publish: Box<dyn FnOnce() -> Result<()> + '_>,
+    ) -> Result<()> {
+        Account::publish_sign_out(&self.config, owner, publish)
+    }
+
     fn fence_playback(&self, until: Weak<()>) {
         self.active().fence_until(until);
     }

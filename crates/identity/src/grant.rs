@@ -240,6 +240,15 @@ impl Account {
         Ok(Some(record.id))
     }
 
+    /// Prevent restoration of the verified credential across an interrupted sign-out.
+    pub fn publish_sign_out(
+        config: &Config,
+        owner: Option<&str>,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        config.store.publish_sign_out(config, owner, publish)
+    }
+
     /// Signs out: removes the kept sign-in and ends every account of this run, so none hands
     /// out a token again and no refresh still under way keeps its rotated token. The account
     /// is ended even when the keychain fails to remove the entry, which the error reports.
@@ -352,6 +361,7 @@ impl Account {
             id: self.id.clone(),
             subject: self.subject.clone(),
             refresh_token,
+            signing_out: false,
         }
     }
 }
