@@ -506,11 +506,13 @@ impl ApiClient {
                 .await
                 .context("cannot read the musicat api's answer");
         }
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        let refusal = response.json().await.unwrap_or_default();
+        let error = on_refusal(status, refusal);
+        // A feature may be forbidden while the account is still valid.
+        if error.is::<SignInFailure>() {
             self.mark_rejected();
         }
-        let refusal = response.json().await.unwrap_or_default();
-        Err(on_refusal(status, refusal))
+        Err(error)
     }
 }
 

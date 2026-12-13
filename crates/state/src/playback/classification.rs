@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use music::features::TrackClassification;
@@ -69,6 +70,45 @@ impl Policy {
     };
 }
 
+/// Monotonic microsecond clock that never moves backward when the system wall clock steps back.
+struct MonotonicClock {
+    last: AtomicI64,
+}
+
+impl MonotonicClock {
+    const fn new() -> Self {
+        Self {
+            last: AtomicI64::new(0),
+        }
+    }
+
+    fn now(&self) -> i64 {
+        self.advance(wall_micros())
+    }
+
+    fn advance(&self, wall: i64) -> i64 {
+        let mut current = self.last.load(Ordering::Relaxed);
+        loop {
+            let next = wall.max(current.saturating_add(1));
+            match self.last.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+static CLOCK: MonotonicClock = MonotonicClock::new();
+
+// Acquire in observation order before assigning a timestamp. The blocking write
+// owns the guard through commit even if the calling playback task is cancelled.
+static EXPLICIT_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Resolves pending recommendation candidates into confirmed songs, preserving their original
 /// order. Reads the persistent cache first and, when `service` is present, queries at most the
 /// closest [`MAX_CANDIDATES`] unique uncached track ids with brief bounded polling for pending
@@ -92,6 +132,30 @@ async fn resolve_in(
     candidates: Vec<Track>,
     policy: Policy,
 ) -> Vec<Track> {
+    resolve_with(
+        cache,
+        service,
+        candidates,
+        policy,
+        || CLOCK.now(),
+        load_verdicts,
+    )
+    .await
+}
+
+async fn resolve_with<C, R, Fut>(
+    cache: Cache,
+    service: Option<Arc<dyn TrackClassification>>,
+    candidates: Vec<Track>,
+    policy: Policy,
+    now: C,
+    reconcile: R,
+) -> Vec<Track>
+where
+    C: FnOnce() -> i64,
+    R: FnOnce(Cache, Vec<TrackId>) -> Fut,
+    Fut: Future<Output = anyhow::Result<HashMap<TrackId, Verdict>>>,
+{
     let mut seen = HashSet::new();
     let mut unique = Vec::with_capacity(candidates.len().min(policy.max_candidates));
     for track in candidates {
@@ -109,7 +173,7 @@ async fn resolve_in(
         return Vec::new();
     }
 
-    let started = now_micros();
+    let started = now();
     let mut verdicts = HashMap::new();
     let mut lookup_ids = Vec::new();
     for (id, track) in &unique {
@@ -130,8 +194,9 @@ async fn resolve_in(
         }
     }
 
-    if !lookup_ids.is_empty() {
-        let cached = load_verdicts(cache.clone(), lookup_ids.clone()).await;
+    if !lookup_ids.is_empty()
+        && let Ok(cached) = load_verdicts(cache.clone(), lookup_ids.clone()).await
+    {
         verdicts.extend(cached);
     }
 
@@ -164,13 +229,12 @@ async fn resolve_in(
                     continue;
                 };
                 if pending_set.remove(&id) {
-                    verdicts.insert(id.clone(), verdict);
                     confirmed.push((id, verdict));
                 }
             }
 
             if !confirmed.is_empty() {
-                store_verdicts(cache.clone(), confirmed, policy, started).await;
+                store_verdicts(cache.clone(), confirmed, policy, started, None).await;
                 pending.retain(|id| pending_set.contains(id));
             }
 
@@ -186,11 +250,14 @@ async fn resolve_in(
             tokio::time::sleep(delay).await;
         }
 
-        // Reconcile looked-up verdicts with the persistent cache so a late reply rejected by
-        // `write_all_newer` cannot override a newer cached verdict in memory. Tracks with explicit
-        // input metadata are excluded from `lookup_ids`, preserving metadata priority.
-        let refreshed = load_verdicts(cache, lookup_ids).await;
-        verdicts.extend(refreshed);
+        // Only the final persisted values can confirm a lookup. A newer explicit
+        // verdict may have won a conditional write or arrived during polling.
+        for id in &lookup_ids {
+            verdicts.remove(id);
+        }
+        if let Ok(refreshed) = reconcile(cache, lookup_ids).await {
+            verdicts.extend(refreshed);
+        }
     }
 
     unique
@@ -205,6 +272,12 @@ async fn resolve_in(
 }
 
 async fn remember_in(cache: Cache, tracks: &[Track], policy: Policy) {
+    remember_at(cache, tracks, policy, || CLOCK.now()).await;
+}
+
+async fn remember_at(cache: Cache, tracks: &[Track], policy: Policy, now: impl FnOnce() -> i64) {
+    let guard = EXPLICIT_WRITES.lock().await;
+    let saved_at = now();
     let mut updates = HashMap::new();
     for track in tracks {
         let (Some(id), Some(verdict)) = (&track.id, Verdict::from_content_kind(track.content_kind))
@@ -220,39 +293,45 @@ async fn remember_in(cache: Cache, tracks: &[Track], policy: Policy) {
         return;
     }
     let entries: Vec<(TrackId, Verdict)> = updates.into_iter().collect();
-    store_verdicts(cache, entries, policy, now_micros()).await;
+    store_verdicts(cache, entries, policy, saved_at, Some(guard)).await;
 }
 
-async fn load_verdicts(cache: Cache, ids: Vec<TrackId>) -> HashMap<TrackId, Verdict> {
+async fn load_verdicts(
+    cache: Cache,
+    ids: Vec<TrackId>,
+) -> anyhow::Result<HashMap<TrackId, Verdict>> {
     tokio::task::spawn_blocking(move || {
         let keys: Vec<String> = ids.iter().map(cache_key).collect();
-        let Ok(rows) = cache.read_all(&keys, |text| serde_json::from_str::<Verdict>(text).ok())
-        else {
-            return HashMap::new();
-        };
-        ids.into_iter()
+        let rows = cache.read_all(&keys, |text| serde_json::from_str::<Verdict>(text).ok())?;
+        Ok(ids
+            .into_iter()
             .zip(rows)
             .filter_map(|(id, row)| Some((id, row??)))
-            .collect()
+            .collect())
     })
     .await
-    .unwrap_or_default()
+    .map_err(anyhow::Error::from)?
 }
 
-/// Write a page in one transaction. A reply to an earlier request must not
-/// displace explicit metadata that arrived while it was in flight.
+/// Explicit provider metadata always wins. A delayed lookup may write only if
+/// the cache has not been updated since the request started.
 async fn store_verdicts(
     cache: Cache,
     entries: Vec<(TrackId, Verdict)>,
     policy: Policy,
-    started: i64,
+    saved_at: i64,
+    explicit: Option<tokio::sync::MutexGuard<'static, ()>>,
 ) {
     let _ = tokio::task::spawn_blocking(move || {
         let rows = entries
             .into_iter()
             .filter_map(|(id, kind)| Some((cache_key(&id), serde_json::to_string(&kind).ok()?)))
             .collect::<Vec<_>>();
-        if cache.write_all_newer(&rows, started).is_ok() {
+        let written = match explicit {
+            Some(_guard) => cache.write_all_override(&rows, saved_at),
+            None => cache.write_all_newer(&rows, saved_at),
+        };
+        if written.is_ok() {
             let _ = cache.trim(
                 CACHE_PREFIX,
                 0,
@@ -272,17 +351,19 @@ fn cache_key(id: &TrackId) -> String {
     format!("{CACHE_PREFIX}{id}")
 }
 
-fn now_micros() -> i64 {
+fn wall_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_micros() as i64)
+        .map_or(0, |elapsed| {
+            elapsed.as_micros().min(i64::MAX as u128) as i64
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     use async_trait::async_trait;
     use tokio::sync::Notify;
@@ -663,5 +744,172 @@ mod tests {
             track_ids(&resolved),
             vec!["explicit_song", "unknown_provider"]
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_does_not_admit_stale_song_when_reconciliation_read_fails() {
+        let (_dir, cache) = temp_cache();
+        let policy = Policy {
+            request_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(5),
+            ..fast_policy()
+        };
+
+        // Pre-seed a cached song that will be invalidated while the network request is in flight.
+        remember_in(
+            cache.clone(),
+            &[track("cached_song", ContentKind::Song)],
+            policy,
+        )
+        .await;
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let service: Arc<dyn TrackClassification> = Arc::new(GatedClassifier {
+            started: started.clone(),
+            release: release.clone(),
+            reply: Mutex::new(Some(Ok(vec![(
+                TrackId::Provider("raced".to_owned()),
+                ContentKind::Song,
+            )]))),
+        });
+
+        let candidates = vec![
+            track("explicit_song", ContentKind::Song),
+            track("cached_song", ContentKind::Unknown),
+            track("raced", ContentKind::Unknown),
+        ];
+        let handle = tokio::spawn(resolve_with(
+            cache.clone(),
+            Some(service),
+            candidates,
+            policy,
+            || CLOCK.now(),
+            |_, _| async { Err(anyhow::anyhow!("transient cache read failure")) },
+        ));
+
+        started.notified().await;
+        remember_in(
+            cache.clone(),
+            &[
+                track("cached_song", ContentKind::Video),
+                track("raced", ContentKind::Video),
+            ],
+            policy,
+        )
+        .await;
+        release.notify_one();
+
+        let resolved = handle.await.expect("resolve task");
+        assert_eq!(track_ids(&resolved), vec!["explicit_song"]);
+
+        let from_cache = resolve_in(
+            cache,
+            None,
+            vec![
+                track("cached_song", ContentKind::Unknown),
+                track("raced", ContentKind::Unknown),
+            ],
+            policy,
+        )
+        .await;
+        assert!(from_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_writes_commit_in_observation_order() {
+        let (_dir, cache) = temp_cache();
+        let policy = fast_policy();
+        let older = [track("same", ContentKind::Song)];
+        let newer = [track("same", ContentKind::Video)];
+        // Poll both writers in a known order before the first blocking write finishes.
+        tokio::join!(
+            biased;
+            remember_in(cache.clone(), &older, policy),
+            remember_in(cache.clone(), &newer, policy),
+        );
+        let id = TrackId::Provider("same".to_owned());
+        let saved = load_verdicts(cache, vec![id.clone()]).await.unwrap();
+        assert!(matches!(saved.get(&id), Some(Verdict::Video)));
+    }
+
+    #[tokio::test]
+    async fn remember_overrides_stale_song_after_backward_wall_clock_and_blocks_stale_resolve() {
+        let (_dir, cache) = temp_cache();
+        let policy = Policy {
+            request_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(5),
+            ..fast_policy()
+        };
+
+        // Simulate a stale Song written before a backward wall-clock jump (future timestamp).
+        let future_track = TrackId::Provider("future_song".to_owned());
+        cache
+            .write(&cache_key(&future_track), "\"song\"", 9_000_000_000_000_000)
+            .expect("seed future song");
+
+        // Explicit Video arriving after the wall clock stepped backward must still replace it.
+        remember_at(
+            cache.clone(),
+            &[track("future_song", ContentKind::Video)],
+            policy,
+            || 1_000_000,
+        )
+        .await;
+
+        let after_override = resolve_in(
+            cache.clone(),
+            None,
+            vec![track("future_song", ContentKind::Unknown)],
+            policy,
+        )
+        .await;
+        assert!(after_override.is_empty());
+
+        // Simulate a backward wall-clock jump while a resolve is in flight.
+        let clock = Arc::new(MonotonicClock::new());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let service: Arc<dyn TrackClassification> = Arc::new(GatedClassifier {
+            started: started.clone(),
+            release: release.clone(),
+            reply: Mutex::new(Some(Ok(vec![(
+                TrackId::Provider("raced".to_owned()),
+                ContentKind::Song,
+            )]))),
+        });
+
+        let resolve_clock = clock.clone();
+        let handle = tokio::spawn(resolve_with(
+            cache.clone(),
+            Some(service),
+            vec![track("raced", ContentKind::Unknown)],
+            policy,
+            move || resolve_clock.advance(2_000_000),
+            load_verdicts,
+        ));
+
+        started.notified().await;
+        // Wall clock steps backward to 1_000_000, yet monotonic advance stays above 2_000_000.
+        remember_at(
+            cache.clone(),
+            &[track("raced", ContentKind::Video)],
+            policy,
+            || clock.advance(1_000_000),
+        )
+        .await;
+        release.notify_one();
+
+        let resolved = handle.await.expect("resolve task");
+        assert!(resolved.is_empty());
+
+        let from_cache = resolve_in(
+            cache,
+            None,
+            vec![track("raced", ContentKind::Unknown)],
+            policy,
+        )
+        .await;
+        assert!(from_cache.is_empty());
     }
 }

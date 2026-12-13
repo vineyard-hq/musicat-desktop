@@ -132,9 +132,7 @@ fn collect_video_ids(ids: &[TrackId]) -> Vec<&str> {
 fn classification_refused(status: StatusCode, _refusal: Refusal) -> anyhow::Error {
     let said = anyhow!("the musicat api answered {status}");
     match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            said.context(SignInFailure(SignInProblem::Credentials))
-        }
+        StatusCode::UNAUTHORIZED => said.context(SignInFailure(SignInProblem::Credentials)),
         StatusCode::TOO_MANY_REQUESTS => said.context(Throttled),
         _ => said,
     }
@@ -429,6 +427,7 @@ mod tests {
                 "429 Too Many Requests",
                 json!({ "error": "rate_limited", "message": "slow down" }),
             ),
+            ("403 Forbidden", json!({ "error": "feature_disabled" })),
             (
                 "401 Unauthorized",
                 json!({ "error": "invalid_token", "message": "expired bearer" }),
@@ -449,6 +448,10 @@ mod tests {
         let throttled = api.classify(&id).await.unwrap_err();
         assert!(throttled.downcast_ref::<Throttled>().is_some());
         assert!(!format!("{throttled:#}").contains("slow down"));
+        assert!(client.alive());
+
+        let forbidden = api.classify(&id).await.unwrap_err();
+        assert!(!forbidden.is::<SignInFailure>());
         assert!(client.alive());
 
         let rejected = api.classify(&id).await.unwrap_err();
