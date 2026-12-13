@@ -46,10 +46,10 @@ pub use features::{Feature, Features};
 pub use models::SearchPart;
 pub use models::{
     Album, AlbumCatalogue, AlbumDetail, Arrival, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
-    ContentKind, Contributor, CoverSize, Credit, CreditSection, Featured, Filed, Found, Genre,
-    GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, Lyrics, LyricsHit,
-    LyricsLane, LyricsLine, LyricsQuery, LyricsWord, Meta, OutlineEntry, PinOutcome, PinTarget,
-    PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, RadioStation, ReleaseType,
+    ContentKind, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Featured, Filed,
+    Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, Lyrics,
+    LyricsHit, LyricsLane, LyricsLine, LyricsQuery, LyricsWord, Meta, OutlineEntry, PinOutcome,
+    PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, RadioStation, ReleaseType,
     RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink, SkipSegment, StationDraft,
     Track, TrackKey, TrackMeta, TrackTags, UpcomingRelease, UserDetail, UserProfile, Voice,
     WritingSystem, share_text,
@@ -354,12 +354,13 @@ pub trait MusicApi: Send + Sync {
 
     /// Adds tracks to the end of a playlist in order, and a track named twice goes in twice. A
     /// provider that takes many at once does it in one write. The default adds them one by one
-    /// and stops at the first that fails, leaving the ones before it in.
+    /// and stops at the first that fails, leaving the ones before it in and attaching them as
+    /// [`PartialAddition`].
     async fn add_tracks_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
-        for track_id in track_ids {
-            self.add_track_to_playlist(playlist_id, track_id).await?;
-        }
-        Ok(())
+        PartialAddition::write_chunks(track_ids, 1, |chunk| {
+            self.add_track_to_playlist(playlist_id, &chunk[0])
+        })
+        .await
     }
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()>;
 
@@ -371,9 +372,13 @@ pub trait MusicApi: Send + Sync {
         playlist_id: &str,
         track_ids: &[String],
     ) -> Result<()> {
-        for track_id in track_ids {
-            self.remove_track_from_playlist(playlist_id, track_id)
-                .await?;
+        for (removed, track_id) in track_ids.iter().enumerate() {
+            if let Err(error) = self.remove_track_from_playlist(playlist_id, track_id).await {
+                return Err(match removed {
+                    0 => error,
+                    _ => error.context(PartialRemoval(removed)),
+                });
+            }
         }
         Ok(())
     }
@@ -1186,6 +1191,96 @@ impl std::fmt::Display for Gone {
 
 impl std::error::Error for Gone {}
 
+/// Songs a provider confirmed before refusing the rest of a playlist addition.
+#[derive(Debug)]
+pub struct PartialAddition(pub Vec<TrackId>);
+
+impl PartialAddition {
+    /// Write ordered, nonempty batches of up to `size` songs. A failure leaves
+    /// earlier batches in place and reports their IDs without retrying them.
+    pub async fn write_chunks<'a, F: Future<Output = Result<()>>>(
+        ids: &'a [String],
+        size: usize,
+        mut write: impl FnMut(&'a [String]) -> F,
+    ) -> Result<()> {
+        let mut added = 0;
+        for chunk in ids.chunks(size) {
+            if let Err(error) = write(chunk).await {
+                if added == 0 {
+                    return Err(error);
+                }
+                return Err(error.context(Self(ids[..added].iter().map(TrackId::from).collect())));
+            }
+            added += chunk.len();
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for PartialAddition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "added {} songs before the playlist write failed",
+            self.0.len()
+        )
+    }
+}
+
+/// A write was sent but its result could not be confirmed. Check the playlist before retrying.
+#[derive(Debug)]
+pub struct UnconfirmedPlaylistWrite;
+
+/// IDs sent in a single append whose response was lost. A sequential writer may
+/// still have an unsent suffix, which must not supersede an earlier removal.
+#[derive(Debug)]
+pub struct UnconfirmedAddition(pub Vec<TrackId>);
+
+impl UnconfirmedAddition {
+    /// Distinguish an interrupted reply from connection setup and explicit HTTP failures.
+    pub fn classify<'a>(
+        error: anyhow::Error,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> anyhow::Error {
+        if let Some(cause) = error.downcast_ref::<reqwest::Error>()
+            && !cause.is_connect()
+            && !cause.is_builder()
+            && !cause.is_status()
+        {
+            return error
+                .context(UnconfirmedPlaylistWrite)
+                .context(Self(ids.into_iter().map(TrackId::from).collect()));
+        }
+        error
+    }
+}
+
+impl std::fmt::Display for UnconfirmedAddition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot confirm the playlist addition")
+    }
+}
+
+impl std::fmt::Display for UnconfirmedPlaylistWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot confirm the playlist write")
+    }
+}
+
+/// How many leading track IDs a sequential playlist removal committed before failing.
+#[derive(Clone, Copy, Debug)]
+pub struct PartialRemoval(pub usize);
+
+impl std::fmt::Display for PartialRemoval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "removed {} tracks before the playlist write failed",
+            self.0
+        )
+    }
+}
+
 /// A provider refusing a write because what it acts on changed somewhere else since the listener
 /// read it. Whoever finds this in the error's chain refreshes what is shown and tells the
 /// listener rather than silently overwriting the newer version.
@@ -1743,5 +1838,37 @@ mod tests {
             iso_8601_to_epoch(Some("2021-03-20T10:45:07-03:00")),
             Some(afternoon)
         );
+    }
+
+    #[tokio::test]
+    async fn failed_playlist_add_reports_only_earlier_batches() {
+        let ids: Vec<_> = (0..101).map(|i| i.to_string()).collect();
+        for (size, fail_at) in [(1, 0), (1, 2), (100, 0), (100, 100)] {
+            let mut written = Vec::new();
+            let mut attempts = 0;
+            let error = PartialAddition::write_chunks(&ids, size, |chunk| {
+                attempts += 1;
+                std::future::ready(if written.len() == fail_at {
+                    Err(anyhow::Error::new(Gone))
+                } else {
+                    written.extend_from_slice(chunk);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap_err();
+            assert!(Gone::of(&error));
+            assert_eq!(attempts, fail_at / size + 1);
+            assert_eq!(written, ids[..fail_at]);
+            let partial = error.downcast_ref::<PartialAddition>();
+            if fail_at == 0 {
+                assert!(partial.is_none());
+            } else {
+                assert_eq!(
+                    partial.unwrap().0,
+                    written.iter().map(TrackId::from).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

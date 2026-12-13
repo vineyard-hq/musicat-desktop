@@ -144,6 +144,7 @@ pub use wake::Wake;
 pub use window_shape::{apply_window_rounding, install_rounded_window_hook};
 
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -300,6 +301,263 @@ pub(crate) fn settled<T>(result: Result<T>, cx: &mut gpui::App) -> std::result::
     }
 }
 
+/// How long shutdown waits for an external quit caller (such as the CLI socket thread) to flush
+/// its reply before exiting the process.
+pub(crate) const QUIT_REPLY_FLUSH: Duration = Duration::from_millis(500);
+
+/// The outcome of a quit request once any deferred playlist removals have settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitOutcome {
+    /// Shutdown is proceeding.
+    Proceed,
+    /// Shutdown was cancelled so pending playlist changes stay visible.
+    Cancelled,
+}
+
+type QuitNotify = Box<dyn FnOnce(QuitOutcome)>;
+
+/// An external caller waiting for a quit request to either proceed or be cancelled.
+pub(crate) struct QuitWaiter {
+    notify: QuitNotify,
+    flushed: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// Collects external quit callers until shutdown either commits or cancels.
+#[derive(Default)]
+pub(crate) struct QuitWaiters {
+    pending: Vec<QuitWaiter>,
+    flushes: Vec<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl QuitWaiters {
+    pub(crate) fn push(&mut self, waiter: QuitWaiter) {
+        self.pending.push(waiter);
+    }
+
+    /// Answers every waiting caller with `outcome`, retaining any flush acknowledgments only when
+    /// shutdown is proceeding.
+    pub(crate) fn resolve(&mut self, outcome: QuitOutcome) {
+        for waiter in self.pending.drain(..) {
+            (waiter.notify)(outcome);
+            if outcome == QuitOutcome::Proceed
+                && let Some(flushed) = waiter.flushed
+            {
+                self.flushes.push(flushed);
+            }
+        }
+    }
+
+    /// Takes every flush acknowledgment queued by callers that were answered with `Proceed`.
+    pub(crate) fn take_flushes(&mut self) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        std::mem::take(&mut self.flushes)
+    }
+
+    pub(crate) fn has_flushes(&self) -> bool {
+        !self.flushes.is_empty()
+    }
+}
+
+/// The next action [`Library`] takes after a [`QuitGate`] transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuitStep {
+    /// No timer change or exit is needed yet.
+    Wait,
+    /// Arm the drain timeout timer and release pending playlist removals.
+    Drain,
+    /// Disarm any drain timeout timer without notifying quit-cancelled hooks.
+    Disarm,
+    /// Shutdown is committed: flush any CLI quit replies and exit.
+    Commit,
+}
+
+/// Which stage of shutdown or pre-install update handoff the app is in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QuitPhase {
+    /// Normal operation; new playlist removals are admitted.
+    #[default]
+    Idle,
+    /// Draining pending playlist removals before quitting or swapping an update.
+    Draining,
+    /// Pending removals drained; an update swap is running and new removals are refused.
+    Swapping,
+    /// Shutdown is committed; new removals are refused while replies flush or the app exits.
+    Committed,
+}
+
+/// Coordinates normal quits, CLI quit replies, and pre-install update drains so an update never
+/// swaps ahead of pending removals and a late removal never lands after quit commits.
+#[derive(Default)]
+pub(crate) struct QuitGate {
+    phase: QuitPhase,
+    quit_requested: bool,
+    waiters: QuitWaiters,
+    update: Option<tokio::sync::oneshot::Sender<QuitOutcome>>,
+}
+
+impl QuitGate {
+    /// Whether new playlist removals may be admitted. Admission closes once an update swap starts
+    /// or shutdown commits, and reopens if a drain cancels or a swap fails without a normal quit.
+    pub(crate) fn accepts_removals(&self) -> bool {
+        matches!(self.phase, QuitPhase::Idle | QuitPhase::Draining)
+    }
+
+    /// Whether the gate is actively draining deferred playlist removals.
+    pub(crate) fn is_draining(&self) -> bool {
+        self.phase == QuitPhase::Draining
+    }
+
+    /// Whether closing the last window must wait on a drain, update swap, or committed quit.
+    pub(crate) fn is_pending(&self, has_held_rows: bool) -> bool {
+        self.phase != QuitPhase::Idle || has_held_rows
+    }
+
+    /// Whether any committed CLI quit reply is still waiting to flush on its socket thread.
+    pub(crate) fn has_flushes(&self) -> bool {
+        self.waiters.has_flushes()
+    }
+
+    /// Takes every flush acknowledgment queued for committed CLI quit callers.
+    pub(crate) fn take_flushes(&mut self) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        self.waiters.take_flushes()
+    }
+
+    /// Records a normal or CLI quit request and returns what the caller should do next.
+    pub(crate) fn request_quit(
+        &mut self,
+        waiter: Option<QuitWaiter>,
+        has_held_rows: bool,
+    ) -> QuitStep {
+        if let Some(waiter) = waiter {
+            self.waiters.push(waiter);
+        }
+        self.quit_requested = true;
+        match self.phase {
+            QuitPhase::Committed => {
+                self.waiters.resolve(QuitOutcome::Proceed);
+                QuitStep::Commit
+            }
+            QuitPhase::Swapping | QuitPhase::Draining => QuitStep::Wait,
+            QuitPhase::Idle if !has_held_rows => {
+                self.phase = QuitPhase::Committed;
+                self.waiters.resolve(QuitOutcome::Proceed);
+                QuitStep::Commit
+            }
+            QuitPhase::Idle => {
+                self.phase = QuitPhase::Draining;
+                QuitStep::Drain
+            }
+        }
+    }
+
+    /// Requests draining deferred playlist removals ahead of an update swap, answering `ready`
+    /// with `Proceed` once the queue is empty and admission is closed, or `Cancelled` if another
+    /// shutdown or swap owns the gate.
+    pub(crate) fn request_update(
+        &mut self,
+        ready: tokio::sync::oneshot::Sender<QuitOutcome>,
+        has_held_rows: bool,
+    ) -> QuitStep {
+        match self.phase {
+            QuitPhase::Committed | QuitPhase::Swapping => {
+                let _ = ready.send(QuitOutcome::Cancelled);
+                QuitStep::Wait
+            }
+            QuitPhase::Draining => {
+                if self.update.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                    let _ = ready.send(QuitOutcome::Cancelled);
+                    return QuitStep::Wait;
+                }
+                self.update = Some(ready);
+                QuitStep::Wait
+            }
+            QuitPhase::Idle if !has_held_rows => {
+                if ready.send(QuitOutcome::Proceed).is_ok() {
+                    self.phase = QuitPhase::Swapping;
+                }
+                QuitStep::Wait
+            }
+            QuitPhase::Idle => {
+                self.update = Some(ready);
+                self.phase = QuitPhase::Draining;
+                QuitStep::Drain
+            }
+        }
+    }
+
+    /// Advances the gate once every pending removal has drained.
+    pub(crate) fn on_drained(&mut self) -> QuitStep {
+        if self.phase != QuitPhase::Draining {
+            return QuitStep::Wait;
+        }
+        if let Some(ready) = self.update.take()
+            && ready.send(QuitOutcome::Proceed).is_ok()
+        {
+            self.phase = QuitPhase::Swapping;
+            return QuitStep::Disarm;
+        }
+        if self.quit_requested {
+            self.phase = QuitPhase::Committed;
+            self.waiters.resolve(QuitOutcome::Proceed);
+            return QuitStep::Commit;
+        }
+        self.phase = QuitPhase::Idle;
+        QuitStep::Disarm
+    }
+
+    /// Cancels an active drain on timeout or write failure, notifying waiting update and quit
+    /// callers. Returns whether a normal quit was active so the window hook can run.
+    pub(crate) fn cancel_drain(&mut self) -> bool {
+        if self.phase != QuitPhase::Draining {
+            return false;
+        }
+        self.phase = QuitPhase::Idle;
+        if let Some(ready) = self.update.take() {
+            let _ = ready.send(QuitOutcome::Cancelled);
+        }
+        let had_quit = std::mem::take(&mut self.quit_requested);
+        self.waiters.resolve(QuitOutcome::Cancelled);
+        had_quit
+    }
+
+    /// Commits shutdown immediately after an update swap succeeds.
+    pub(crate) fn finish_update(&mut self) -> QuitStep {
+        self.phase = QuitPhase::Committed;
+        self.quit_requested = true;
+        self.waiters.resolve(QuitOutcome::Proceed);
+        QuitStep::Commit
+    }
+
+    /// Releases an update drain or failed swap, committing instead if a normal quit is waiting.
+    pub(crate) fn abort_update(&mut self) -> QuitStep {
+        if let Some(ready) = self.update.take() {
+            let _ = ready.send(QuitOutcome::Cancelled);
+        }
+        match self.phase {
+            QuitPhase::Draining if !self.quit_requested => {
+                self.phase = QuitPhase::Idle;
+                QuitStep::Disarm
+            }
+            QuitPhase::Swapping if self.quit_requested => {
+                self.phase = QuitPhase::Committed;
+                self.waiters.resolve(QuitOutcome::Proceed);
+                QuitStep::Commit
+            }
+            QuitPhase::Swapping => {
+                self.phase = QuitPhase::Idle;
+                QuitStep::Disarm
+            }
+            _ => QuitStep::Wait,
+        }
+    }
+}
+
+type QuitCancelled = Rc<dyn Fn(&mut App)>;
+
+/// Callback installed by the binary to keep or restore a window if shutdown is cancelled.
+struct QuitCancelledHook(QuitCancelled);
+
+impl Global for QuitCancelledHook {}
+
 pub struct Sonora {
     pub session: Entity<Session>,
     /// Reads the page of the link the pointer rests on before it is pressed.
@@ -349,9 +607,61 @@ pub struct Sonora {
 impl Global for Sonora {}
 
 impl Sonora {
+    /// Finish deferred playlist removals before the platform shuts down.
+    pub fn quit(cx: &mut App) {
+        Self::global(cx)
+            .library
+            .clone()
+            .update(cx, |library, cx| library.quit(cx));
+    }
+
+    /// Finishes deferred playlist removals before quitting, reporting the final outcome to
+    /// `notify` and waiting briefly on `flushed` before exiting when shutdown proceeds.
+    pub fn quit_with(
+        notify: impl FnOnce(QuitOutcome) + 'static,
+        flushed: tokio::sync::oneshot::Receiver<()>,
+        cx: &mut App,
+    ) {
+        let waiter = QuitWaiter {
+            notify: Box::new(notify),
+            flushed: Some(flushed),
+        };
+        Self::global(cx)
+            .library
+            .clone()
+            .update(cx, |library, cx| library.quit_with(Some(waiter), cx));
+    }
+
+    /// Whether shutting down will wait to drain deferred playlist removals before exiting.
+    pub fn has_pending_quit(cx: &App) -> bool {
+        Self::global(cx).library.read(cx).has_pending_quit()
+    }
+
+    /// Registers the callback that restores or activates a window when a quit request is cancelled.
+    pub fn on_quit_cancelled(show: impl Fn(&mut App) + 'static, cx: &mut App) {
+        cx.set_global(QuitCancelledHook(Rc::new(show)));
+    }
+
     pub fn global(cx: &App) -> &Self {
         cx.global()
     }
+}
+
+/// Runs the quit-cancelled hook after the current entity update finishes, so reopening a window
+/// never reads an entity that is still leased.
+pub(crate) fn quit_cancelled(cx: &mut App) {
+    if !cx.has_global::<QuitCancelledHook>() {
+        return;
+    }
+    cx.defer(|cx| {
+        let Some(hook) = cx
+            .try_global::<QuitCancelledHook>()
+            .map(|hook| Rc::clone(&hook.0))
+        else {
+            return;
+        };
+        hook(cx);
+    });
 }
 
 pub fn init(
@@ -592,4 +902,170 @@ pub fn init(
         wake,
         autostart,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[test]
+    fn quit_waiters_proceed_notifies_all_and_keeps_flush_signals() {
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut waiters = QuitWaiters::default();
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        for (id, flushed) in [(1usize, rx1), (2usize, rx2)] {
+            let outcomes = Rc::clone(&outcomes);
+            waiters.push(QuitWaiter {
+                notify: Box::new(move |outcome| outcomes.borrow_mut().push((id, outcome))),
+                flushed: Some(flushed),
+            });
+        }
+
+        waiters.resolve(QuitOutcome::Proceed);
+        assert_eq!(
+            *outcomes.borrow(),
+            vec![(1, QuitOutcome::Proceed), (2, QuitOutcome::Proceed)]
+        );
+        assert!(waiters.has_flushes());
+        let flushes = waiters.take_flushes();
+        assert_eq!(flushes.len(), 2);
+        assert!(!waiters.has_flushes());
+        assert!(tx1.send(()).is_ok());
+        assert!(tx2.send(()).is_ok());
+    }
+
+    #[test]
+    fn quit_waiters_cancelled_notifies_all_and_drops_flush_signals() {
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut waiters = QuitWaiters::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let outcomes = Rc::clone(&outcomes);
+            waiters.push(QuitWaiter {
+                notify: Box::new(move |outcome| outcomes.borrow_mut().push(outcome)),
+                flushed: Some(rx),
+            });
+        }
+
+        waiters.resolve(QuitOutcome::Cancelled);
+        assert_eq!(*outcomes.borrow(), vec![QuitOutcome::Cancelled]);
+        assert!(!waiters.has_flushes());
+        assert!(tx.send(()).is_err());
+    }
+
+    #[test]
+    fn quit_gate_rejects_removals_after_commit_and_reopens_on_cancel() {
+        let mut gate = QuitGate::default();
+        assert!(gate.accepts_removals());
+
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let (_, rx) = tokio::sync::oneshot::channel();
+        let waiter = QuitWaiter {
+            notify: {
+                let outcomes = Rc::clone(&outcomes);
+                Box::new(move |outcome| outcomes.borrow_mut().push(outcome))
+            },
+            flushed: Some(rx),
+        };
+        assert_eq!(gate.request_quit(Some(waiter), true), QuitStep::Drain);
+        assert!(gate.accepts_removals());
+        assert!(gate.is_draining());
+
+        assert!(gate.cancel_drain());
+        assert_eq!(*outcomes.borrow(), vec![QuitOutcome::Cancelled]);
+        assert!(gate.accepts_removals());
+        assert!(!gate.is_pending(false));
+
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let waiter = QuitWaiter {
+            notify: {
+                let outcomes = Rc::clone(&outcomes);
+                Box::new(move |outcome| outcomes.borrow_mut().push(outcome))
+            },
+            flushed: Some(rx),
+        };
+        assert_eq!(gate.request_quit(Some(waiter), false), QuitStep::Commit);
+        assert!(!gate.accepts_removals());
+        assert!(gate.has_flushes());
+        assert_eq!(
+            *outcomes.borrow(),
+            vec![QuitOutcome::Cancelled, QuitOutcome::Proceed]
+        );
+    }
+
+    #[test]
+    fn quit_gate_drains_ahead_of_update_and_commits_promptly_after_swap() {
+        let mut gate = QuitGate::default();
+        let (tx, mut ready) = tokio::sync::oneshot::channel();
+        assert_eq!(gate.request_update(tx, true), QuitStep::Drain);
+        assert!(ready.try_recv().is_err());
+        assert!(gate.is_pending(false));
+
+        assert_eq!(gate.on_drained(), QuitStep::Disarm);
+        assert_eq!(ready.try_recv().unwrap(), QuitOutcome::Proceed);
+        assert!(!gate.accepts_removals());
+        assert!(gate.is_pending(false));
+
+        let cli_outcome = Rc::new(RefCell::new(None));
+        let (_flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+        let waiter = QuitWaiter {
+            notify: {
+                let cli_outcome = Rc::clone(&cli_outcome);
+                Box::new(move |outcome| *cli_outcome.borrow_mut() = Some(outcome))
+            },
+            flushed: Some(flush_rx),
+        };
+        assert_eq!(gate.request_quit(Some(waiter), false), QuitStep::Wait);
+        assert_eq!(*cli_outcome.borrow(), None);
+
+        assert_eq!(gate.finish_update(), QuitStep::Commit);
+        assert_eq!(*cli_outcome.borrow(), Some(QuitOutcome::Proceed));
+        assert!(!gate.accepts_removals());
+        assert!(gate.has_flushes());
+    }
+
+    #[test]
+    fn quit_gate_cancels_update_drain_and_reopens_on_swap_failure() {
+        let mut gate = QuitGate::default();
+        let (tx, mut ready) = tokio::sync::oneshot::channel();
+        assert_eq!(gate.request_update(tx, true), QuitStep::Drain);
+        assert!(!gate.cancel_drain());
+        assert_eq!(ready.try_recv().unwrap(), QuitOutcome::Cancelled);
+        assert!(gate.accepts_removals());
+        assert!(!gate.is_pending(false));
+
+        let (tx, mut ready) = tokio::sync::oneshot::channel();
+        assert_eq!(gate.request_update(tx, false), QuitStep::Wait);
+        assert_eq!(ready.try_recv().unwrap(), QuitOutcome::Proceed);
+        assert!(!gate.accepts_removals());
+
+        assert_eq!(gate.abort_update(), QuitStep::Disarm);
+        assert!(gate.accepts_removals());
+        assert!(!gate.is_pending(false));
+    }
+
+    #[test]
+    fn quit_gate_aborted_update_still_honors_concurrent_normal_quit() {
+        let mut gate = QuitGate::default();
+        let (tx, mut ready) = tokio::sync::oneshot::channel();
+        assert_eq!(gate.request_update(tx, true), QuitStep::Drain);
+        assert_eq!(gate.request_quit(None, true), QuitStep::Wait);
+
+        assert_eq!(gate.abort_update(), QuitStep::Wait);
+        assert_eq!(ready.try_recv().unwrap(), QuitOutcome::Cancelled);
+        assert!(gate.is_draining());
+        assert_eq!(gate.on_drained(), QuitStep::Commit);
+        assert!(!gate.accepts_removals());
+
+        let mut swap_gate = QuitGate::default();
+        let (tx, mut ready) = tokio::sync::oneshot::channel();
+        assert_eq!(swap_gate.request_update(tx, false), QuitStep::Wait);
+        assert_eq!(ready.try_recv().unwrap(), QuitOutcome::Proceed);
+        assert_eq!(swap_gate.request_quit(None, false), QuitStep::Wait);
+        assert_eq!(swap_gate.abort_update(), QuitStep::Commit);
+        assert!(!swap_gate.accepts_removals());
+    }
 }

@@ -426,7 +426,7 @@ impl Pins {
         let Some(scope) = self.scope_of(&pin, cx) else {
             return;
         };
-        let pin = listed_station(pin, cx);
+        let pin = listed_station(pin, cx).origin(None).payload(None);
         let known = self.holds(&pin, cx);
         match gap {
             Some(_) => self.settle(cx),

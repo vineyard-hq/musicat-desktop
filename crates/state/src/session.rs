@@ -551,6 +551,11 @@ impl Session {
         self.local_provider.clone()
     }
 
+    /// The configured local library, independent of scan order or path encoding.
+    pub(crate) fn local_roots(&self) -> std::collections::HashSet<PathBuf> {
+        self.local_folders.iter().cloned().collect()
+    }
+
     pub fn local_paths(&self) -> Vec<String> {
         self.local_folders
             .iter()

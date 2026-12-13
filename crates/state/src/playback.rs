@@ -6,8 +6,10 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context as _, Result};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
+use futures::stream::{self, StreamExt as _};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, WeakEntity};
 use logic::live::ListenMode;
+use logic::queue::Order;
 use logic::station::{self, unheard};
 use music::connect::{self, Command, Repeat};
 use music::features::{AiMarks, CollectionRadio, Radio};
@@ -21,7 +23,7 @@ use ui::{Pin, PinKind};
 
 /// Why the provider will play nothing more this session. Every later load fails the same way
 /// without asking the engine again.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal {
     /// Spotify denied an audio key for the account.
     Keys,
@@ -99,8 +101,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::devices::{collection_of, lined_up};
 use crate::{
-    AppSettings, Devices, Elsewhere, Equalizer, Io, Network, Outcome, QueueKind, QueuePosition,
-    Session, SessionEvent, SessionState, Shelf, Sonora, Target, Toast, Toasts,
+    AppSettings, Devices, Elsewhere, Equalizer, Io, Library, LibraryEvent, Network, Outcome,
+    QueueKind, QueuePosition, Session, SessionEvent, SessionState, Shelf, Sonora, Target, Toast,
+    Toasts,
 };
 
 mod classification;
@@ -119,6 +122,8 @@ enum RecommendationTarget {
     Similar(usize),
 }
 
+/// How many dropped songs are read at once.
+const SONG_READS: usize = 8;
 const POSITION_INTERVAL: Duration = Duration::from_millis(500);
 const CLOCK_SETTLE: Duration = Duration::from_secs(1);
 /// How far a position report may be from the clock and still be eased in. A report further off
@@ -190,17 +195,18 @@ const WARM_TTL: Duration = Duration::from_secs(120);
 const KEYS_FAQ: &str = "https://sonorahq.org/faq#spotify-playback-keys";
 
 /// A collection fetched for a play button, so a press on it need not wait for its tracks.
-struct Warm {
+struct Warm<T = Task<()>> {
     origin: Origin,
     /// The tracks, the radio continuation and when they arrived.
     loaded: Option<(Vec<Track>, Option<station::Next>, Instant)>,
-    /// The fetch while it runs unclaimed. A press moves it to the playback's `fetch`.
-    fetch: Option<Task<()>>,
+    /// The fetch while it runs unclaimed, tagged with its read token. A press moves it to the
+    /// playback's `fetch`.
+    fetch: Option<(u64, T)>,
     /// Drops `loaded` once `WARM_TTL` is up, so tracks no press can use any more are not held.
-    expiry: Option<Task<()>>,
+    expiry: Option<T>,
 }
 
-impl Warm {
+impl<T> Warm<T> {
     /// Whether a press on `origin` can use this, which takes a fetch still running or tracks
     /// that arrived recently.
     fn serves(&self, origin: &Origin) -> bool {
@@ -210,6 +216,54 @@ impl Warm {
             .is_some_and(|(_, _, at)| at.elapsed() < WARM_TTL);
         self.origin == *origin && (self.fetch.is_some() || recent)
     }
+
+    /// Whether this warm slot is still waiting on the in-flight read identified by `origin` and
+    /// `token`.
+    fn awaits(&self, origin: &Origin, token: u64) -> bool {
+        self.origin == *origin && self.fetch.as_ref().is_some_and(|(id, _)| *id == token)
+    }
+
+    /// Stores `tracks` and `next` for the matching in-flight read `token`, replacing the fetch
+    /// with `expiry`. Returns `false` if this slot no longer awaits that read.
+    fn finish(
+        &mut self,
+        origin: &Origin,
+        token: u64,
+        tracks: Vec<Track>,
+        next: Option<station::Next>,
+        expiry: Option<T>,
+    ) -> bool {
+        if !self.awaits(origin, token) {
+            return false;
+        }
+        self.loaded = Some((tracks, next, Instant::now()));
+        self.fetch = None;
+        self.expiry = expiry;
+        true
+    }
+}
+
+/// The collection a press is waiting on, whether it asked for shuffle, and the token of the
+/// in-flight read serving it.
+struct Sought {
+    origin: Origin,
+    shuffled: bool,
+    token: u64,
+}
+
+/// What a confirmed playlist event requires of any warmed slot or in-flight pressed playlist read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaylistInvalidation {
+    /// Nothing warmed or in flight is affected.
+    None,
+    /// Only the warmed snapshot or unclaimed warm fetch was dropped.
+    DroppedWarm,
+    /// The pressed fetch for the playlist was invalidated and should be restarted with a fresh
+    /// read.
+    RefetchSought,
+    /// The playlist was deleted while a pressed fetch was waiting on it, so the fetch is dropped
+    /// without retrying.
+    CancelSought,
 }
 
 /// A track the engine was asked to fetch ahead, and whether it was also lined up to follow the
@@ -558,6 +612,21 @@ impl Origin {
         !matches!(self.whence, Whence::Local)
     }
 
+    /// Whether this origin is the playlist with `id`.
+    fn is_playlist(&self, id: &ItemId) -> bool {
+        self.whence == Whence::Playlist && self.id == *id
+    }
+
+    /// Whether this origin is the listener's Liked Songs collection.
+    fn is_saved(&self) -> bool {
+        self.whence == Whence::Saved
+    }
+
+    /// Whether this origin can have tracks withheld while a removal waits on an Undo toast.
+    fn has_withheld(&self) -> bool {
+        matches!(self.whence, Whence::Playlist | Whence::Saved)
+    }
+
     /// Loads the collection once for playback or queue placement, retaining radio continuation.
     /// `features` are those of the provider holding it. Without [`Radio`] a song collection is
     /// just the track itself, and a collection's radio cannot be had at all.
@@ -687,10 +756,31 @@ impl Origin {
     }
 }
 
-/// What a queue fetch reads: a whole collection, or one song by its id.
+/// One song pin queued for insertion: already carrying its full metadata, or to be read from
+/// its shelf's client.
+enum WantedSong {
+    Ready(Track),
+    Fetch(Arc<dyn MusicApi>, String),
+}
+
+/// What a queue fetch reads: a whole collection, or songs in the order they go in.
 enum Wanted {
     Collection(Origin),
-    Song(TrackId),
+    Songs {
+        items: Vec<WantedSong>,
+        dropped: usize,
+        reason: Option<Unreachable>,
+    },
+}
+
+/// What an async queue fetch brought back.
+enum Loaded {
+    Collection(Vec<Track>),
+    Songs {
+        tracks: Vec<Track>,
+        dropped: usize,
+        reason: Option<Unreachable>,
+    },
 }
 
 /// A station the queue was started from: the collection its tracks are tagged with, and the
@@ -847,12 +937,17 @@ pub struct Playback {
     load: Option<Task<()>>,
     /// The collection being fetched to start or extend the queue.
     fetch: Option<Task<()>>,
-    /// The collection a press is waiting on and whether it asked for shuffle. It means
-    /// something only while `fetch` holds the load.
-    sought: Option<(Origin, bool)>,
+    /// The collection a press is waiting on, whether it asked for shuffle, and its read token.
+    /// It means something only while `fetch` holds the load.
+    sought: Option<Sought>,
+    /// Monotonic token handed to each collection fetch so invalidated or superseded reads are
+    /// ignored if they finish late.
+    collect_token: u64,
+    /// Reject Liked Songs enqueue reads that overlap a confirmed removal.
+    saved_generation: u64,
     /// The collection last fetched for a play button, before or after its press.
     warm: Option<Warm>,
-    enqueue: Option<Task<()>>,
+    enqueue: Option<(Option<Origin>, Task<()>)>,
     suggest: Option<Task<()>>,
     /// The track the engine was asked to fetch ahead, so it is asked once.
     preloaded: Option<Preloaded>,
@@ -1101,9 +1196,9 @@ impl Playback {
         .detach();
         let playback_entity = cx.weak_entity();
         cx.defer(move |cx| {
-            let Some(network) = cx
+            let Some((network, library)) = cx
                 .try_global::<Sonora>()
-                .map(|sonora| sonora.network.clone())
+                .map(|sonora| (sonora.network.clone(), sonora.library.clone()))
             else {
                 return;
             };
@@ -1116,6 +1211,7 @@ impl Playback {
                         }
                     })
                     .detach();
+                    this.watch_library(&library, cx);
                 })
                 .ok();
         });
@@ -1173,6 +1269,8 @@ impl Playback {
             load: None,
             fetch: None,
             sought: None,
+            collect_token: 0,
+            saved_generation: 0,
             warm: None,
             enqueue: None,
             suggest: None,
@@ -1729,12 +1827,123 @@ impl Playback {
         self.load_from(track, Duration::ZERO, start, cx);
     }
 
+    /// Validates every synchronous load gate for `track` without starting an engine or mutating
+    /// playback state.
+    fn check_load(&self, track: &Track, cx: &App) -> std::result::Result<TrackId, LoadRejection> {
+        check_load_gate(
+            track,
+            self.refused,
+            self.outside_allowed,
+            |id| self.reason(id, cx),
+            |id| self.has_engine_for(id, cx),
+        )
+    }
+
+    /// Whether an engine is running or can be started synchronously for `id`.
+    fn has_engine_for(&self, id: &TrackId, cx: &App) -> bool {
+        match Lane::of(id) {
+            Lane::Account => self.engine.is_some(),
+            Lane::Local => self.local_engine.is_some(),
+            Lane::Outside => id.service().is_some_and(|service| {
+                self.outside_engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.service == service)
+                    || self.session.read(cx).outside_playback(service).is_some()
+            }),
+        }
+    }
+
+    /// Handles a synchronous load gate failure after the queue has already moved to `track`.
+    fn handle_load_rejection(
+        &mut self,
+        track: &Track,
+        rejection: LoadRejection,
+        start: Start,
+        cx: &mut Context<Self>,
+    ) {
+        match rejection {
+            LoadRejection::NoId => self.failed(format!("{} has no track id", track.name), cx),
+            LoadRejection::Refused(refusal) => self.apply_refusal(refusal, cx),
+            LoadRejection::Unavailable => self.unavailable(Some(track), cx),
+            LoadRejection::Unreachable(reason) => Self::unreachable(reason, start, cx),
+            LoadRejection::OutsideDisabled => {
+                self.halt();
+                self.pass_over(track, "toast-track-outside-off", start, cx);
+            }
+            LoadRejection::OutsideUnavailable => {
+                self.halt();
+                self.pass_over(track, "toast-track-unplayable", start, cx);
+            }
+            LoadRejection::NoEngine => {}
+        }
+    }
+
+    /// Validates `track` against every synchronous load gate before changing shuffle, queue or
+    /// current playback.
+    fn accepts_transfer(&mut self, track: &Track, cx: &mut Context<Self>) -> bool {
+        if let Err(reason) = self.check_load(track, cx) {
+            self.reject_start_load(track, reason, cx);
+            return false;
+        }
+        true
+    }
+
+    /// Reports a synchronous load gate rejection before mutating the queue or interrupting
+    /// active playback.
+    fn reject_start_load(
+        &mut self,
+        track: &Track,
+        rejection: LoadRejection,
+        cx: &mut Context<Self>,
+    ) {
+        match rejection {
+            LoadRejection::NoId => {
+                let problem = format!("{} has no track id", track.name);
+                match self.has_active_playback() {
+                    true => log::error!("playback: {problem}"),
+                    false => self.failed(problem, cx),
+                }
+            }
+            LoadRejection::Refused(refusal) => match self.has_active_playback() {
+                true => self.toast_refusal(refusal, cx),
+                false => self.apply_refusal(refusal, cx),
+            },
+            LoadRejection::Unavailable => self.unavailable(Some(track), cx),
+            LoadRejection::Unreachable(reason) => Self::unreachable(reason, Start::Pick, cx),
+            LoadRejection::OutsideDisabled => {
+                Self::toast_outside_rejected(track, "toast-track-outside-off", cx);
+            }
+            LoadRejection::OutsideUnavailable => {
+                Self::toast_outside_rejected(track, "toast-track-unplayable", cx);
+            }
+            LoadRejection::NoEngine => {}
+        }
+    }
+
+    fn toast_outside_rejected(track: &Track, key: &'static str, cx: &mut App) {
+        log::warn!("playback: passing over {} ({key})", track.name);
+        let toast = Toast::new(Outcome::Failed, key)
+            .name(track.name.clone())
+            .target(song_target(track));
+        Toasts::post(toast, cx);
+    }
+
     /// Loads a track to play from `at`, after the debounce `start` asks for. The state reads
     /// Loading from here until the engine reports audio; a refusal or an unplayable track fails
-    /// without reaching the engine.
-    fn load_from(&mut self, track: &Track, at: Duration, start: Start, cx: &mut Context<Self>) {
-        let Some(id) = track.id.clone() else {
-            return self.failed(format!("{} has no track id", track.name), cx);
+    /// without reaching the engine. Returns whether a load was scheduled.
+    fn load_from(
+        &mut self,
+        track: &Track,
+        at: Duration,
+        start: Start,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = match self.check_load(track, cx) {
+            Ok(id) => id,
+            Err(rejection) => {
+                self.handle_load_rejection(track, rejection, start, cx);
+                return false;
+            }
         };
         // a station is heard where its broadcast is now, wherever a resume or a session says
         let at = match ListenMode::of(Some(track)).holds_place() {
@@ -1742,35 +1951,13 @@ impl Playback {
             false => Duration::ZERO,
         };
         let lane = Lane::of(&id);
-        // a refusal is the account's, and stops only the account's songs
-        if lane == Lane::Account {
-            match self.refused {
-                Some(Refusal::Keys) => return self.refuse(cx),
-                Some(Refusal::SignIn) => return self.gate(cx),
-                Some(Refusal::Plan(upgrade)) => return self.unsubscribed(upgrade, cx),
-                None => {}
-            }
-        }
-        if !track.playable {
-            return self.failed(format!("{} is not available to stream", track.name), cx);
-        }
-        if let Some(reason) = self.reason(&id, cx) {
-            return Self::unreachable(reason, start, cx);
-        }
-        if lane == Lane::Outside {
-            // the song is skipped as it is, never swapped for another recording, and what it
-            // was meant to replace stops with it rather than sounding on under no name
-            if !may_request(&id, self.outside_allowed) {
-                self.halt();
-                return self.pass_over(track, "toast-track-outside-off", start, cx);
-            }
-            if !self.ensure_outside(&id, cx) {
-                self.halt();
-                return self.pass_over(track, "toast-track-unplayable", start, cx);
-            }
+        if lane == Lane::Outside && !self.ensure_outside(&id, cx) {
+            self.halt();
+            self.pass_over(track, "toast-track-unplayable", start, cx);
+            return false;
         }
         if self.engine_for(&id).is_none() {
-            return;
+            return false;
         }
         self.silence_other(&id);
         if !matches!(start, Start::Segue | Start::Retry) {
@@ -1823,6 +2010,7 @@ impl Playback {
             })
             .ok();
         }));
+        true
     }
 
     /// Replaces the queue with `tracks` and plays the one at `index` if it is playable.
@@ -1833,32 +2021,45 @@ impl Playback {
         origin: Option<Origin>,
         cx: &mut Context<Self>,
     ) {
-        if tracks.get(index).is_some_and(|track| !track.playable) {
-            return;
+        if let Some(track) = tracks.get(index).filter(|track| !track.playable) {
+            return self.unavailable(Some(track), cx);
         }
-        self.fetch = None;
-        self.begin(tracks, index, origin, cx);
+        self.begin(tracks, index, origin, false, cx);
     }
 
     /// Replaces the queue with `tracks` and plays the one at `index` here from `at`, as another
-    /// device handed it over. A seek after `start` would be lost while the track loads.
+    /// device handed it over. A seek after `start` would be lost while the track loads. A start
+    /// refused by any synchronous load gate is rejected before changing shuffle or replacing the
+    /// local queue, returning whether a load was scheduled.
     pub(crate) fn start_at(
         &mut self,
         tracks: Vec<Track>,
         index: usize,
         origin: Option<Origin>,
         at: Duration,
+        shuffle: Option<bool>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if !tracks
+            .get(index)
+            .is_some_and(|track| self.accepts_transfer(track, cx))
+        {
+            return false;
+        }
+        if let Some(shuffle) = shuffle {
+            self.queue
+                .update(cx, |queue, cx| queue.set_shuffle(shuffle, cx));
+        }
         self.fetch = None;
+        self.sought = None;
         let Some(track) = self
             .queue
             .update(cx, |queue, cx| queue.start(tracks, index, origin, cx))
         else {
-            return;
+            return false;
         };
         self.leave_station();
-        self.load_from(&track, at, Start::Pick, cx);
+        self.load_from(&track, at, Start::Pick, cx)
     }
 
     /// Replaces the queue with `tracks` and plays the first playable one, or a random one when
@@ -1869,8 +2070,9 @@ impl Playback {
         origin: Option<Origin>,
         cx: &mut Context<Self>,
     ) {
-        let index = self.opener(&tracks, cx).unwrap_or_default();
-        self.start(tracks, index, origin, cx);
+        if let Some(index) = self.pick_opener(&tracks, false, cx) {
+            self.start(tracks, index, origin, cx);
+        }
     }
 
     /// Turn shuffle on and start the tracks from a random playable one.
@@ -1880,33 +2082,41 @@ impl Playback {
         origin: Option<Origin>,
         cx: &mut Context<Self>,
     ) {
-        self.queue
-            .update(cx, |queue, cx| queue.set_shuffle(true, cx));
-        self.start_any(tracks, origin, cx);
+        if let Some(index) = self.pick_opener(&tracks, true, cx) {
+            self.begin(tracks, index, origin, true, cx);
+        }
     }
 
-    /// Which of `tracks` a collection opens with.
-    fn opener(&self, tracks: &[Track], cx: &Context<Self>) -> Option<usize> {
-        let playable = tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, track)| track.playable && self.unreachable_reason(track, cx).is_none())
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        match self.queue.read(cx).shuffle() {
-            true => fastrand::choice(&playable).copied(),
-            false => playable.first().copied(),
+    /// Unlike preloading, an explicit play request explains why nothing can start.
+    /// Prefer the offline reason for a song that would normally play.
+    fn pick_opener(
+        &mut self,
+        tracks: &[Track],
+        force_shuffle: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let shuffle = force_shuffle || self.queue.read(cx).shuffle();
+        if let Some(index) =
+            collection_opener(tracks, shuffle, |track| self.unreachable_reason(track, cx))
+        {
+            return Some(index);
         }
+        let track = match tracks {
+            [only] => Some(only),
+            _ => None,
+        };
+        self.unavailable(track, cx);
+        None
     }
 
     /// Plays `seed` now and fills the queue behind it with its radio once that arrives.
     pub fn play_radio(&mut self, seed: &Track, cx: &mut Context<Self>) {
+        if !seed.playable {
+            return self.unavailable(Some(seed), cx);
+        }
         let Some(id) = seed.id.clone() else {
             return self.failed(format!("{} has no track id", seed.name), cx);
         };
-        if !seed.playable {
-            return self.failed(format!("{} is not available to stream", seed.name), cx);
-        }
         // a station has no radio of songs like it, so it plays on its own
         if ListenMode::of(Some(seed)).live() {
             return self.start(vec![seed.clone()], 0, None, cx);
@@ -1924,7 +2134,7 @@ impl Playback {
         let radio = self.features(shelf, cx).get::<dyn Radio>();
 
         self.fetch = None;
-        if !self.begin(vec![seed.clone()], 0, Some(origin.clone()), cx) {
+        if !self.begin(vec![seed.clone()], 0, Some(origin.clone()), false, cx) {
             return;
         }
 
@@ -1984,6 +2194,15 @@ impl Playback {
     /// Queues a track after everything already lined up, or starts playing it when nothing is.
     pub fn play_last(&mut self, track: Track, cx: &mut Context<Self>) {
         self.enqueue_tracks(vec![track], None, QueuePlacement::Last, cx);
+    }
+
+    /// A remote batch represents independent requests. Only the opener must
+    /// be playable now, and an unavailable opener must not discard later requests.
+    pub(crate) fn enqueue_remote(&mut self, mut tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if self.queue.read(cx).current().is_none() {
+            skip_rejected_openers(&mut tracks, |track| self.accepts_transfer(track, cx));
+        }
+        self.enqueue_tracks(tracks, None, QueuePlacement::End, cx);
     }
 
     /// Places tracks the user picked and says where they went, naming one track and counting
@@ -2103,7 +2322,12 @@ impl Playback {
             return None;
         }
         if !playing {
-            self.begin(tracks, 0, origin, cx);
+            match origin {
+                Some(origin) => self.start_any(tracks, Some(origin), cx),
+                None => {
+                    self.begin_ordered(tracks, cx);
+                }
+            }
             return None;
         }
         // In a Jam a song the listener queues names them, as it does for everyone else. A song
@@ -2133,19 +2357,9 @@ impl Playback {
     /// place there, so they stay behind with a toast saying so.
     fn queue_elsewhere(&self, tracks: &[Track], cx: &mut Context<Self>) -> Option<bool> {
         let (devices, steered) = self.steering(cx)?;
-        let mut kept = false;
-        for track in tracks {
-            match &track.id {
-                Some(TrackId::Provider(id)) => devices.read(cx).control(
-                    &steered.device.id,
-                    Command::Enqueue {
-                        id: id.clone(),
-                        added_by: None,
-                    },
-                ),
-                Some(TrackId::Local(_) | TrackId::Station(_) | TrackId::Outside(_)) => kept = true,
-                None => {}
-            }
+        let (command, kept) = crate::devices::remote_enqueue(tracks);
+        if let Some(command) = command {
+            devices.read(cx).control(&steered.device.id, command);
         }
         if kept {
             Toasts::show(Outcome::Info, "toast-queue-local-elsewhere", cx);
@@ -2279,18 +2493,120 @@ impl Playback {
         self.place(tracks, origin, QueuePlacement::Gap(gap), cx);
     }
 
-    /// Fetches a pinned collection and inserts it `gap` tracks ahead, or at the end. A pinned
-    /// song goes in on its own, without an origin, and a station or a folder never joins songs.
-    pub fn enqueue_pin(&mut self, pin: &Pin, gap: Option<usize>, cx: &mut Context<Self>) {
-        let wanted = match pin.kind {
-            PinKind::Station => return,
-            PinKind::Song => Wanted::Song(crate::pinned_track(pin)),
-            _ => match Origin::of_pin(pin) {
-                Some(origin) => Wanted::Collection(origin),
-                None => return,
+    /// Fetches dropped pins and inserts them `gap` tracks ahead, or at the end. Songs go in
+    /// without an origin, in the order given, preserving any full track metadata they carry so
+    /// outside songs and offline downloads never need a network round-trip. A pinned collection
+    /// goes in alone, while a station, a folder, or a mixed selection is refused.
+    pub fn enqueue_pins(&mut self, pins: &[Pin], gap: Option<usize>, cx: &mut Context<Self>) {
+        if pins.is_empty() {
+            return;
+        }
+        let placement = QueuePlacement::Gap(gap.unwrap_or(usize::MAX));
+        if !pins.iter().all(|pin| pin.kind == PinKind::Song) {
+            if let [pin] = pins
+                && pin.kind != PinKind::Station
+                && let Some(origin) = Origin::of_pin(pin)
+            {
+                self.enqueue_from(Wanted::Collection(origin), placement, cx);
+            }
+            return;
+        }
+
+        let completed = cx
+            .try_global::<Sonora>()
+            .map(|sonora| sonora.downloads.read(cx).completed_tracks())
+            .unwrap_or_default();
+        let mut items = Vec::with_capacity(pins.len());
+        let mut needs_fetch = false;
+        let mut dropped = 0usize;
+        let mut reason = None;
+        for pin in pins {
+            if let Some(track) = pin.payload.as_ref().and_then(|p| p.get::<Track>()) {
+                items.push(WantedSong::Ready(track.clone()));
+                continue;
+            }
+            let id = crate::pinned_track(pin);
+            if let Some(track) = completed
+                .iter()
+                .find(|track| track.id.as_ref() == Some(&id))
+            {
+                items.push(WantedSong::Ready(track.clone()));
+                continue;
+            }
+            // A signed-in session can still have a client after connectivity is lost.
+            if let Some(unreachable) = self.reason(&id, cx) {
+                dropped += 1;
+                reason = reason.or(Some(unreachable));
+                continue;
+            }
+            match Shelf::of_track(&id).and_then(|shelf| self.client_for(shelf, cx)) {
+                Some(client) => {
+                    needs_fetch = true;
+                    items.push(WantedSong::Fetch(client, id.to_string()));
+                }
+                None => dropped += 1,
+            }
+        }
+        if items.is_empty() {
+            if let Some(reason) = reason {
+                Self::unreachable(reason, Start::Pick, cx);
+            }
+            return;
+        }
+        if !needs_fetch {
+            let tracks = items
+                .into_iter()
+                .filter_map(|item| match item {
+                    WantedSong::Ready(track) => Some(track),
+                    WantedSong::Fetch(..) => None,
+                })
+                .collect();
+            self.enqueue_dropped_songs(tracks, dropped, reason, placement, cx);
+            return;
+        }
+        self.enqueue_from(
+            Wanted::Songs {
+                items,
+                dropped,
+                reason,
             },
-        };
-        self.enqueue_from(wanted, QueuePlacement::Gap(gap.unwrap_or(usize::MAX)), cx);
+            placement,
+            cx,
+        );
+    }
+
+    /// Places dropped songs into the queue in order via [`Self::enqueue_tracks`], explaining when
+    /// offline mode or unavailable songs reject some or all of the selection.
+    fn enqueue_dropped_songs(
+        &mut self,
+        tracks: Vec<Track>,
+        unresolved: usize,
+        unresolved_reason: Option<Unreachable>,
+        placement: QueuePlacement,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = partition_dropped_songs(tracks, |track| self.unreachable_reason(track, cx));
+        if outcome.ready.is_empty() {
+            if let Some(reason) = outcome.first_unreachable.or(unresolved_reason) {
+                Self::unreachable(reason, Start::Pick, cx);
+            } else if outcome.rejected_unavailable == 1 {
+                self.unavailable(outcome.first_unavailable.as_ref(), cx);
+            } else if outcome.rejected_unavailable > 1 {
+                self.unavailable(None, cx);
+            }
+            return;
+        }
+        if self.steering(cx).is_none() && self.mixes(&outcome.ready, cx) {
+            return;
+        }
+        let skipped = outcome.rejected_offline + outcome.rejected_unavailable + unresolved;
+        if skipped > 0 {
+            Toasts::post(
+                Toast::new(Outcome::Info, "toast-queue-drop-partly").count(skipped),
+                cx,
+            );
+        }
+        self.enqueue_tracks(outcome.ready, None, placement, cx);
     }
 
     /// Fetches any collection through the same queue placement path.
@@ -2311,6 +2627,26 @@ impl Playback {
         }
     }
 
+    /// Chooses whether `origin` fetches from a live client or starts from tracks already kept on
+    /// disk while offline.
+    fn collection_source(
+        &self,
+        origin: &Origin,
+        cx: &Context<Self>,
+    ) -> CollectionSource<Arc<dyn MusicApi>> {
+        let local = origin.shelf().local();
+        let client = self.client_for(origin.shelf(), cx);
+        let offline_session = matches!(self.session.read(cx).state(), SessionState::Offline(_));
+        resolve_collection_source(
+            local,
+            client,
+            Network::lost(cx),
+            Network::offline(cx),
+            offline_session,
+            || offline_collection_tracks(origin, cx),
+        )
+    }
+
     /// Whether the provider that owns `id` can seed a station. Without one there is nothing to
     /// keep a queue going, so the radio paths leave it alone rather than asking and getting
     /// nothing back.
@@ -2323,6 +2659,15 @@ impl Playback {
         self.session.read(cx).features_of(shelf).clone()
     }
 
+    /// Identifies the last removal that could invalidate this collection read.
+    fn removal_generation(&self, origin: &Origin, cx: &App) -> Option<u64> {
+        match origin.whence {
+            Whence::Saved => Some(self.saved_generation),
+            Whence::Playlist => Some(playlist_removal_generation(&origin.id, cx)),
+            _ => None,
+        }
+    }
+
     /// Fetches tracks for the queue on the tokio runtime and places them on arrival, with a
     /// toast once they land or the fetch fails. One fetch runs at a time, and a second request
     /// while one runs is dropped before it shows anything. The tracks keep `origin` as the
@@ -2331,49 +2676,97 @@ impl Playback {
         if self.enqueue.is_some() {
             return;
         }
-        let shelf = match &wanted {
-            Wanted::Collection(origin) => Some(origin.shelf()),
-            Wanted::Song(id) => Shelf::of_track(id),
-        };
-        let Some(shelf) = shelf else {
-            return;
-        };
-        let Some(client) = self.client_for(shelf, cx) else {
-            return;
-        };
         let origin = match &wanted {
             Wanted::Collection(origin) => Some(origin.clone()),
-            Wanted::Song(_) => None,
+            Wanted::Songs { .. } => None,
         };
+        let started_generation = origin
+            .as_ref()
+            .and_then(|origin| self.removal_generation(origin, cx));
         let source = match origin.as_ref().map(|origin| origin.whence) {
             Some(Whence::Album) => "album",
             Some(Whence::Playlist) => "playlist",
             Some(Whence::Artist) => "artist",
             _ => "tracks",
         };
-        let features = self.features(shelf, cx);
-        let skip_ai = self.skips_ai(cx);
-        self.enqueue = Some(Io::global(cx).load(
-            async move {
-                match wanted {
-                    Wanted::Collection(origin) => origin
-                        .load(&*client, &features, skip_ai, true)
-                        .await
-                        .map(|(tracks, _)| tracks),
-                    Wanted::Song(id) => {
-                        client.track(&id.to_string()).await.map(|track| vec![track])
-                    }
+        let load: BoxFuture<'static, Result<Loaded>> = match wanted {
+            Wanted::Collection(origin) => match self.collection_source(&origin, cx) {
+                CollectionSource::Client(client) => {
+                    let shelf = origin.shelf();
+                    let features = self.features(shelf, cx);
+                    let skip_ai = self.skips_ai(cx);
+                    Box::pin(async move {
+                        origin
+                            .load(&*client, &features, skip_ai, true)
+                            .await
+                            .map(|(tracks, _)| Loaded::Collection(tracks))
+                    })
                 }
+                CollectionSource::Offline(mut tracks) => {
+                    exclude_withheld(&origin, &mut tracks, cx);
+                    let count = tracks.len();
+                    if count == 0 {
+                        return;
+                    }
+                    let placed = self.place(tracks, Some(origin), placement, cx);
+                    if let Some(key) = placed.and_then(|placed| placed.toast(source)) {
+                        Toasts::post(Toast::new(Outcome::Done, key).count(count), cx);
+                    }
+                    return;
+                }
+                CollectionSource::Unreachable(reason) => {
+                    Self::unreachable(reason, Start::Pick, cx);
+                    return;
+                }
+                CollectionSource::None => return,
             },
+            Wanted::Songs {
+                items,
+                dropped,
+                reason,
+            } => Box::pin(async move {
+                let (tracks, failed) = read_songs(items).await?;
+                Ok(Loaded::Songs {
+                    tracks,
+                    dropped: dropped + failed,
+                    reason,
+                })
+            }),
+        };
+        let queued_origin = origin.clone();
+        let task = Io::global(cx).load(
+            load,
             move |this, loaded, cx| {
                 this.enqueue = None;
                 match loaded {
-                    Ok(tracks) => {
+                    Ok(Loaded::Collection(mut tracks)) => {
+                        if let Some(origin) = origin.as_ref() {
+                            let current_generation = this.removal_generation(origin, cx);
+                            if playlist_enqueue_stale(started_generation, current_generation) {
+                                this.enqueue_from(
+                                    Wanted::Collection(origin.clone()),
+                                    placement,
+                                    cx,
+                                );
+                                return;
+                            }
+                            exclude_withheld(origin, &mut tracks, cx);
+                        }
                         let count = tracks.len();
+                        if count == 0 {
+                            return;
+                        }
                         let placed = this.place(tracks, origin, placement, cx);
                         if let Some(key) = placed.and_then(|placed| placed.toast(source)) {
                             Toasts::post(Toast::new(Outcome::Done, key).count(count), cx);
                         }
+                    }
+                    Ok(Loaded::Songs {
+                        tracks,
+                        dropped,
+                        reason,
+                    }) => {
+                        this.enqueue_dropped_songs(tracks, dropped, reason, placement, cx);
                     }
                     Err(error) => {
                         log::error!("playback: cannot enqueue {source}: {error:#}");
@@ -2382,7 +2775,8 @@ impl Playback {
                 }
             },
             cx,
-        ));
+        );
+        self.enqueue = Some((queued_origin, task));
     }
 
     /// The collection the current track was queued from. `None` when the user added it on its
@@ -2418,13 +2812,78 @@ impl Playback {
         self.playing_from(origin, cx) == Some(true) || self.awaits(origin)
     }
 
+    /// Subscribes to [`LibraryEvent`] once `Sonora` is installed, so confirmed playlist edits
+    /// invalidate warmed snapshots and in-flight reads for that playlist.
+    fn watch_library(&mut self, library: &Entity<Library>, cx: &mut Context<Self>) {
+        cx.subscribe(library, |this, _, event: &LibraryEvent, cx| {
+            this.on_library_event(event, cx);
+        })
+        .detach();
+    }
+
+    /// Drops any warmed playlist snapshot or in-flight read invalidated by a confirmed playlist
+    /// edit, restarting a pressed fetch so the listener still starts the updated playlist.
+    fn on_library_event(&mut self, event: &LibraryEvent, cx: &mut Context<Self>) {
+        if let LibraryEvent::PlaylistGone(id) = event
+            && let Some((Some(origin), _)) = &self.enqueue
+            && origin.is_playlist(id)
+        {
+            self.enqueue = None;
+        }
+        if matches!(event, LibraryEvent::TrackUnsaved) {
+            self.saved_generation = self.saved_generation.wrapping_add(1);
+        }
+        match invalidate_playlist_reads(
+            event,
+            self.fetch.is_some(),
+            &mut self.warm,
+            &mut self.sought,
+        ) {
+            PlaylistInvalidation::None | PlaylistInvalidation::DroppedWarm => {}
+            PlaylistInvalidation::CancelSought => {
+                self.fetch = None;
+                if self.is_loading() && self.track.is_none() {
+                    self.state = PlaybackState::Idle;
+                    cx.notify();
+                }
+            }
+            PlaylistInvalidation::RefetchSought => {
+                let Some(origin) = self.sought.as_ref().map(|sought| sought.origin.clone()) else {
+                    return;
+                };
+                let Some(client) = self.client_for(origin.shelf(), cx) else {
+                    self.fetch = None;
+                    self.sought = None;
+                    if self.is_loading() && self.track.is_none() {
+                        self.state = PlaybackState::Idle;
+                        cx.notify();
+                    }
+                    return;
+                };
+                let token = self.next_collect_token();
+                let fetch = self.collect(origin, client, Duration::ZERO, token, cx);
+                if let Some(sought) = self.sought.as_mut() {
+                    sought.token = token;
+                }
+                self.fetch = Some(fetch);
+            }
+        }
+    }
+
+    /// Allocates a fresh token for a collection fetch so a superseded or invalidated read can be
+    /// ignored if its result arrives late.
+    fn next_collect_token(&mut self) -> u64 {
+        self.collect_token = self.collect_token.wrapping_add(1);
+        self.collect_token
+    }
+
     /// Whether a press on `origin` is waiting for its tracks.
     fn awaits(&self, origin: &Origin) -> bool {
         self.fetch.is_some()
             && self
                 .sought
                 .as_ref()
-                .is_some_and(|(sought, _)| sought == origin)
+                .is_some_and(|sought| sought.origin == *origin)
     }
 
     /// Fetches `origin` ahead of a press, as when the pointer rests on its play button, so the
@@ -2443,10 +2902,12 @@ impl Playback {
         let Some(client) = self.client_for(origin.shelf(), cx) else {
             return;
         };
+        let token = self.next_collect_token();
+        let fetch = self.collect(origin.clone(), client, WARM_DWELL, token, cx);
         self.warm = Some(Warm {
             origin: origin.clone(),
             loaded: None,
-            fetch: Some(self.collect(origin.clone(), client, WARM_DWELL, cx)),
+            fetch: Some((token, fetch)),
             expiry: None,
         });
     }
@@ -2468,12 +2929,13 @@ impl Playback {
         })
     }
 
-    /// Fetches the tracks of `origin` after `dwell` and hands them to `collected`.
+    /// Fetches the tracks of `origin` after `dwell` and hands them to `collected` with `token`.
     fn collect(
         &self,
         origin: Origin,
         client: Arc<dyn MusicApi>,
         dwell: Duration,
+        token: u64,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let io = Io::global(cx);
@@ -2490,28 +2952,41 @@ impl Playback {
                     .await
             }))
             .await;
-            this.update(cx, |this, cx| this.collected(origin, loaded, cx))
+            this.update(cx, |this, cx| this.collected(origin, token, loaded, cx))
                 .ok();
         })
     }
 
     /// Takes the tracks of `origin` once they arrive. A press that was waiting on them starts
     /// the queue. With no press they are kept for one, and the track a press would open is
-    /// fetched ahead too.
+    /// fetched ahead too. A read whose token is no longer awaited — because it was superseded or
+    /// its playlist changed while it ran — is discarded.
     fn collected(
         &mut self,
         origin: Origin,
+        token: u64,
         loaded: Result<(Vec<Track>, Option<station::Next>)>,
         cx: &mut Context<Self>,
     ) {
-        let pressed = match self.awaits(&origin) {
-            true => self.sought.take().map(|(_, shuffled)| shuffled),
+        let pressed = match self.fetch.is_some()
+            && self
+                .sought
+                .as_ref()
+                .is_some_and(|sought| sought.origin == origin && sought.token == token)
+        {
+            true => {
+                self.fetch = None;
+                self.sought.take().map(|sought| sought.shuffled)
+            }
             false => None,
         };
-        if pressed.is_some() {
-            self.fetch = None;
+        let held = self
+            .warm
+            .as_ref()
+            .is_some_and(|warm| warm.awaits(&origin, token));
+        if pressed.is_none() && !held {
+            return;
         }
-        let held = self.warm.as_ref().is_some_and(|warm| warm.origin == origin);
         match (loaded, pressed) {
             // the press takes the tracks, and the queue holds them from here
             (Ok((tracks, next)), Some(shuffled)) => {
@@ -2521,34 +2996,19 @@ impl Playback {
                 self.arrive(origin, tracks, next, shuffled, 0, cx);
             }
             (Ok((tracks, next)), None) => {
-                if !self.queue.read(cx).shuffle()
-                    && let Some(index) = self.opener(&tracks, cx)
-                    && tracks[index]
-                        .id
-                        .as_ref()
-                        .is_none_or(|id| self.reason(id, cx).is_none())
-                {
-                    self.preload(&tracks[index]);
+                if !self.queue.read(cx).shuffle() {
+                    let withheld = withheld_for(&origin, cx);
+                    if let Some(index) = tracks.iter().position(|track| {
+                        !is_withheld(&origin, track, &withheld)
+                            && track.playable
+                            && self.unreachable_reason(track, cx).is_none()
+                    }) {
+                        self.preload(&tracks[index]);
+                    }
                 }
-                let kept = Some((tracks, next, Instant::now()));
                 let expiry = Some(Self::expire_warm(origin.clone(), cx));
-                match &mut self.warm {
-                    Some(warm) if held => {
-                        warm.loaded = kept;
-                        warm.fetch = None;
-                        warm.expiry = expiry;
-                    }
-                    // another collection is being fetched for the pointer, so this one is
-                    // not kept
-                    Some(warm) if warm.fetch.is_some() => {}
-                    _ => {
-                        self.warm = Some(Warm {
-                            origin,
-                            loaded: kept,
-                            fetch: None,
-                            expiry,
-                        })
-                    }
+                if let Some(warm) = &mut self.warm {
+                    warm.finish(&origin, token, tracks, next, expiry);
                 }
             }
             (Err(error), pressed) => {
@@ -2579,12 +3039,13 @@ impl Playback {
     fn arrive(
         &mut self,
         origin: Origin,
-        tracks: Vec<Track>,
+        mut tracks: Vec<Track>,
         next: Option<station::Next>,
         shuffled: bool,
         dry: u8,
         cx: &mut Context<Self>,
     ) {
+        exclude_withheld(&origin, &mut tracks, cx);
         // The collection fetch is done. A track will set Loading again if it can start.
         if self.is_loading() && self.track.is_none() {
             self.state = PlaybackState::Idle;
@@ -2607,13 +3068,11 @@ impl Playback {
         if tracks.is_empty() && origin.is_radio() {
             return self.continue_start(origin, next, shuffled, dry, cx);
         }
-        if shuffled && !tracks.is_empty() {
-            self.queue
-                .update(cx, |queue, cx| queue.set_shuffle(true, cx));
-        }
-        let index = self.opener(&tracks, cx).unwrap_or_default();
+        let Some(index) = self.pick_opener(&tracks, shuffled, cx) else {
+            return;
+        };
         let station = next.map(|next| Station::of(origin.clone(), next));
-        if self.begin(tracks, index, Some(origin.clone()), cx) {
+        if self.begin(tracks, index, Some(origin.clone()), shuffled, cx) {
             self.station = station;
             self.resolve_pending(pending, &origin, RecommendationTarget::Context, cx);
         }
@@ -2699,40 +3158,105 @@ impl Playback {
         self.dry = 0;
     }
 
-    /// Starts a collection at `index` and returns whether the local queue took it. A remote start
-    /// or an unavailable track leaves the local queue alone.
+    /// Reports why a start target was rejected before handing over or mutating the queue.
+    fn reject_start(&mut self, rejection: StartRejection, cx: &mut Context<Self>) {
+        match rejection {
+            StartRejection::Missing => self.unavailable(None, cx),
+            StartRejection::Unavailable(track) => self.unavailable(Some(&track), cx),
+            StartRejection::Unreachable(reason) => Self::unreachable(reason, Start::Pick, cx),
+        }
+    }
+
+    /// Validates the opener of an ordered start against every synchronous load gate before
+    /// replacing the queue, reporting any refusal or missing track.
+    fn accept_ordered_start(&mut self, tracks: &[Track], cx: &mut Context<Self>) -> bool {
+        match check_ordered_start(
+            tracks,
+            self.refused,
+            self.outside_allowed,
+            |id| self.reason(id, cx),
+            |id| self.has_engine_for(id, cx),
+        ) {
+            Ok(_) => true,
+            Err(None) => {
+                self.unavailable(None, cx);
+                false
+            }
+            Err(Some(rejection)) => {
+                if let Some(track) = tracks.first() {
+                    self.reject_start_load(track, rejection, cx);
+                }
+                false
+            }
+        }
+    }
+
+    /// Starts a collection at `index` and returns whether the local queue took it. An unavailable
+    /// or offline-unreachable track is rejected before handing over to another device or mutating
+    /// the local queue.
     fn begin(
         &mut self,
         tracks: Vec<Track>,
         index: usize,
         origin: Option<Origin>,
+        force_shuffle: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let steered = self.steering(cx).is_some();
+        let hand_over = match begin_action(&tracks, index, steered, |track| {
+            self.unreachable_reason(track, cx)
+        }) {
+            BeginAction::Reject(rejection) => {
+                self.reject_start(rejection, cx);
+                return false;
+            }
+            BeginAction::HandOver => true,
+            BeginAction::Local => false,
+        };
+        // Persist shuffle only after accepting the new opener. Otherwise a failed
+        // request would also scramble the queue that is still playing.
+        if force_shuffle {
+            if !hand_over && !self.accepts_transfer(&tracks[index], cx) {
+                return false;
+            }
+            self.queue
+                .update(cx, |queue, cx| queue.set_shuffle(true, cx));
+        }
         self.start_classification = None;
         self.starts += 1;
-        if self.hand_over(&tracks, index, origin.as_ref(), cx) {
+        self.fetch = None;
+        self.sought = None;
+        if hand_over && self.hand_over(&tracks, index, origin.as_ref(), cx) {
             return false;
         }
-        let selected = tracks.get(index);
-        // A track that cannot play here leaves the queue and whatever plays as they were.
-        if let Some(reason) = selected.and_then(|track| self.unreachable_reason(track, cx)) {
-            Self::unreachable(reason, Start::Pick, cx);
-            return false;
-        }
-        let name = selected
-            .map(|track| track.name.clone())
-            .or_else(|| origin.as_ref()?.name.as_ref().map(ToString::to_string));
         let Some(track) = self
             .queue
             .update(cx, |queue, cx| queue.start(tracks, index, origin, cx))
         else {
-            if !self.has_active_playback() {
-                let problem = match name {
-                    Some(name) => format!("{name} is not available to stream"),
-                    None => "no tracks are available to stream".to_owned(),
-                };
-                self.failed(problem, cx);
-            }
+            self.unavailable(None, cx);
+            return false;
+        };
+        self.leave_station();
+        self.play(&track, cx);
+        true
+    }
+
+    /// Starts `tracks` from the first song in their exact order without reshuffling or changing
+    /// the shuffle setting. Used when hand-queued or dropped songs start playback from an idle
+    /// queue. Validates the opener against every synchronous load gate before replacing the queue.
+    fn begin_ordered(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) -> bool {
+        if !self.accept_ordered_start(&tracks, cx) {
+            return false;
+        }
+        self.start_classification = None;
+        self.starts += 1;
+        self.fetch = None;
+        self.sought = None;
+        let Some(track) = self
+            .queue
+            .update(cx, |queue, cx| queue.start_ordered(tracks, None, cx))
+        else {
+            self.unavailable(None, cx);
             return false;
         };
         self.leave_station();
@@ -2742,11 +3266,24 @@ impl Playback {
 
     /// Starts the queue from a collection, keeping the continuation if it is a station. Tracks
     /// fetched ahead by `warm_origin` start it at once, and a fetch still running is waited on
-    /// rather than repeated. Shows Loading only when nothing plays yet, so a failure
-    /// mid-playback is logged rather than shown.
+    /// rather than repeated. Offline, downloaded collections start from their kept tracks. Shows
+    /// Loading only when nothing plays yet, so a failure mid-playback is logged rather than shown.
     fn gather(&mut self, origin: Origin, shuffled: bool, cx: &mut Context<Self>) {
-        let Some(client) = self.client_for(origin.shelf(), cx) else {
-            return;
+        let client = match self.collection_source(&origin, cx) {
+            CollectionSource::Client(client) => client,
+            CollectionSource::Offline(tracks) => {
+                self.start_classification = None;
+                self.cancel_classification();
+                self.starts += 1;
+                self.fetch = None;
+                self.sought = None;
+                return self.arrive(origin, tracks, None, shuffled, 0, cx);
+            }
+            CollectionSource::Unreachable(reason) => {
+                Self::unreachable(reason, Start::Pick, cx);
+                return;
+            }
+            CollectionSource::None => return,
         };
         if self.awaits(&origin) {
             return;
@@ -2764,7 +3301,7 @@ impl Playback {
             return self.arrive(origin, tracks, next, shuffled, 0, cx);
         }
         let running = match serves {
-            true => self.warm.as_mut().and_then(|warm| warm.fetch.take()),
+            true => self.warm.take().and_then(|warm| warm.fetch),
             false => None,
         };
         if !self.has_active_playback() && self.steering(cx).is_none() {
@@ -2772,11 +3309,20 @@ impl Playback {
             self.track = None;
             self.state = PlaybackState::Loading;
         }
-        self.fetch = Some(match running {
+        let (token, fetch) = match running {
             Some(running) => running,
-            None => self.collect(origin.clone(), client, Duration::ZERO, cx),
+            None => {
+                let token = self.next_collect_token();
+                let fetch = self.collect(origin.clone(), client, Duration::ZERO, token, cx);
+                (token, fetch)
+            }
+        };
+        self.fetch = Some(fetch);
+        self.sought = Some(Sought {
+            origin,
+            shuffled,
+            token,
         });
-        self.sought = Some((origin, shuffled));
         cx.notify();
     }
 
@@ -3785,15 +4331,27 @@ impl Playback {
         }
     }
 
-    /// Selects a stable local occurrence; selecting current toggles playback.
+    /// Selects a stable local occurrence; selecting current toggles playback. Unavailable or
+    /// unreachable rows are rejected before moving the queue cursor so the current row and player
+    /// stay intact.
     pub fn play_queue(&mut self, uid: &str, cx: &mut Context<Self>) {
-        use crate::QueuePosition;
-        let Some(position) = self.queue.read(cx).position(uid) else {
+        let pick = {
+            let app: &App = cx;
+            queue_pick(self.queue.read(app), uid, |track| {
+                self.unreachable_reason(track, app)
+            })
+        };
+        let Some(pick) = pick else {
             return;
         };
-        if position == QueuePosition::Current {
-            return self.toggle_play(cx);
-        }
+        let position = match pick {
+            QueuePick::ToggleCurrent => return self.toggle_play(cx),
+            QueuePick::Unavailable(track) => return self.unavailable(Some(&track), cx),
+            QueuePick::Unreachable(reason) => {
+                return Self::unreachable(reason, Start::Pick, cx);
+            }
+            QueuePick::Select(position) => position,
+        };
         self.fetch = None;
         self.start_classification = None;
         self.starts += 1;
@@ -3809,8 +4367,23 @@ impl Playback {
     }
 
     /// Moves the queue on to the upcoming track at `index` and plays it from `at`, as a Sonora
-    /// Session does when it moves to a track this queue already has, so the rest of it stays.
-    pub(crate) fn play_upcoming_at(&mut self, index: usize, at: Duration, cx: &mut Context<Self>) {
+    /// Session does when it moves to a track this queue already has, so the rest of it stays. A
+    /// track refused by any synchronous load gate is rejected before changing shuffle or moving
+    /// the queue cursor, returning whether a load was scheduled.
+    pub(crate) fn play_upcoming_at(
+        &mut self,
+        index: usize,
+        at: Duration,
+        shuffle: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let candidate = self.queue.read(cx).upcoming().nth(index).cloned();
+        if !candidate
+            .as_ref()
+            .is_some_and(|track| self.accepts_transfer(track, cx))
+        {
+            return false;
+        }
         use crate::QueuePosition;
         let position = QueuePosition::Upcoming(index);
         self.fetch = None;
@@ -3820,11 +4393,17 @@ impl Playback {
         let track = self
             .queue
             .update(cx, |queue, cx| queue.select(position, cx));
-        let Some(track) = track else { return };
+        let Some(track) = track else {
+            return false;
+        };
+        if let Some(shuffle) = shuffle {
+            self.queue
+                .update(cx, |queue, cx| queue.set_shuffle(shuffle, cx));
+        }
         if suggested {
             self.leave_station();
         }
-        self.load_from(&track, at, Start::Pick, cx);
+        self.load_from(&track, at, Start::Pick, cx)
     }
 
     /// Plays on. A restored track the engine does not hold yet, or one paused for longer than
@@ -5634,6 +6213,18 @@ impl Playback {
         cx.notify();
     }
 
+    /// Explain a rejected pick without interrupting a song already playing.
+    fn unavailable(&mut self, track: Option<&Track>, cx: &mut Context<Self>) {
+        if !self.has_active_playback() {
+            let problem = match track {
+                Some(track) => format!("{} is not available to stream", track.name),
+                None => "no tracks are available to stream".to_owned(),
+            };
+            self.failed(problem, cx);
+        }
+        Toasts::post(unavailable_toast(track), cx);
+    }
+
     /// Stops with a reason the UI can show.
     fn failed(&mut self, problem: String, cx: &mut Context<Self>) {
         log::error!("playback: {problem}");
@@ -5817,6 +6408,12 @@ impl Playback {
                  this session"
             );
         }
+        self.post_keys_refusal(cx);
+        cx.notify();
+    }
+
+    /// Posts the Spotify audio-key refusal toast and tells Soloist about the refusal.
+    fn post_keys_refusal(&self, cx: &mut App) {
         let note = match self
             .session
             .read(cx)
@@ -5841,7 +6438,53 @@ impl Playback {
         {
             soloist.update(cx, |soloist, cx| soloist.refused(cx));
         }
-        cx.notify();
+    }
+
+    fn apply_refusal(&mut self, refusal: Refusal, cx: &mut Context<Self>) {
+        match refusal {
+            Refusal::Keys => self.refuse(cx),
+            Refusal::SignIn => self.gate(cx),
+            Refusal::Plan(upgrade) => self.unsubscribed(upgrade, cx),
+        }
+    }
+
+    /// Shows the toast for a refusal already recorded on the account, without disturbing an
+    /// active track on another lane.
+    fn toast_refusal(&self, refusal: Refusal, cx: &mut App) {
+        match refusal {
+            Refusal::Keys => self.post_keys_refusal(cx),
+            Refusal::SignIn => {
+                let provider = self
+                    .session
+                    .read(cx)
+                    .provider_name()
+                    .unwrap_or("this provider")
+                    .to_owned();
+                Toasts::about(Outcome::Failed, "toast-sign-in-to-play", provider, cx);
+            }
+            Refusal::Plan(upgrade) => {
+                let provider = self
+                    .session
+                    .read(cx)
+                    .provider_name()
+                    .unwrap_or("this provider")
+                    .to_owned();
+                let toast = Toast::new(Outcome::Failed, "toast-plan-refused")
+                    .name(provider)
+                    .visit("toast-plan-upgrade", upgrade);
+                Toasts::post(toast, cx);
+            }
+        }
+    }
+}
+
+/// Only a specific song with a page in this library can offer a link.
+fn unavailable_toast(track: Option<&Track>) -> Toast {
+    match track {
+        Some(track) => Toast::new(Outcome::Failed, "toast-track-unavailable")
+            .name(track.name.clone())
+            .target(song_target(track)),
+        None => Toast::new(Outcome::Failed, "toast-nothing-available"),
     }
 }
 
@@ -6008,6 +6651,84 @@ fn reloads_without(lane: Option<Lane>, up: bool) -> bool {
     up || lane == Some(Lane::Outside)
 }
 
+/// Outcome of checking dropped songs against playability and offline reachability.
+struct DroppedSongs {
+    ready: Vec<Track>,
+    rejected_offline: usize,
+    rejected_unavailable: usize,
+    first_unreachable: Option<Unreachable>,
+    first_unavailable: Option<Track>,
+}
+
+/// Keeps dropped songs that can be queued in their original order, separating out stations,
+/// offline-unreachable tracks, and unplayable tracks so the caller can explain any rejection.
+fn partition_dropped_songs(
+    tracks: Vec<Track>,
+    mut unreachable_reason: impl FnMut(&Track) -> Option<Unreachable>,
+) -> DroppedSongs {
+    let mut out = DroppedSongs {
+        ready: Vec::with_capacity(tracks.len()),
+        rejected_offline: 0,
+        rejected_unavailable: 0,
+        first_unreachable: None,
+        first_unavailable: None,
+    };
+    for track in tracks {
+        if track.id.as_ref().is_some_and(TrackId::is_station) {
+            continue;
+        }
+        if let Some(reason) = unreachable_reason(&track) {
+            out.rejected_offline += 1;
+            if out.first_unreachable.is_none() {
+                out.first_unreachable = Some(reason);
+            }
+            continue;
+        }
+        if !track.playable {
+            out.rejected_unavailable += 1;
+            if out.first_unavailable.is_none() {
+                out.first_unavailable = Some(track);
+            }
+            continue;
+        }
+        out.ready.push(track);
+    }
+    out
+}
+
+/// Reads dropped songs, each through the client of its own shelf, a few at a time and in their
+/// order. Songs that already carried their metadata go straight through. A song that cannot be
+/// read is left out and counted, and the read fails only when none could be read.
+async fn read_songs(items: Vec<WantedSong>) -> Result<(Vec<Track>, usize)> {
+    let reads: Vec<BoxFuture<'static, Result<Track>>> = items
+        .into_iter()
+        .map(|item| -> BoxFuture<'static, Result<Track>> {
+            match item {
+                WantedSong::Ready(track) => Box::pin(async move { Ok(track) }),
+                WantedSong::Fetch(client, id) => Box::pin(async move { client.track(&id).await }),
+            }
+        })
+        .collect();
+    let read: Vec<Result<Track>> = stream::iter(reads).buffered(SONG_READS).collect().await;
+    let mut tracks = Vec::new();
+    let mut failed = 0usize;
+    let mut failure = None;
+    for song in read {
+        match song {
+            Ok(track) => tracks.push(track),
+            Err(error) => {
+                log::warn!("playback: cannot read a dropped song: {error:#}");
+                failed += 1;
+                failure = Some(error);
+            }
+        }
+    }
+    match (tracks.is_empty(), failure) {
+        (true, Some(error)) => Err(error),
+        _ => Ok((tracks, failed)),
+    }
+}
+
 /// Whether a request for `id` may reach its service while the outside switch reads
 /// `outside_allowed`. Every load, preload and paused hold asks this right before it reaches an
 /// engine, since the switch can turn off while a load waits out its debounce.
@@ -6071,16 +6792,395 @@ async fn track_pages(
     Ok((tracks, token))
 }
 
+/// What selecting a local queue occurrence should do before mutating the queue cursor.
+#[derive(Debug, PartialEq)]
+enum QueuePick {
+    /// The occurrence is already the current row; toggle playback instead of jumping.
+    ToggleCurrent,
+    /// The occurrence is unavailable; reject it without moving the queue cursor.
+    Unavailable(Box<Track>),
+    /// The occurrence cannot be reached offline; reject it without moving the queue cursor.
+    Unreachable(Unreachable),
+    /// The occurrence is playable at `position` and may become current.
+    Select(QueuePosition),
+}
+
+/// Decides how `play_queue` handles `uid` without moving `order`'s cursor.
+fn queue_pick(
+    order: &Order<Origin>,
+    uid: &str,
+    unreachable_reason: impl FnOnce(&Track) -> Option<Unreachable>,
+) -> Option<QueuePick> {
+    let position = order.position(uid)?;
+    if position == QueuePosition::Current {
+        return Some(QueuePick::ToggleCurrent);
+    }
+    let track = match position {
+        QueuePosition::Past(at) => order.past().nth(at),
+        QueuePosition::Current => order.current(),
+        QueuePosition::Upcoming(at) => order.upcoming().nth(at),
+    }?;
+    if !track.playable {
+        return Some(QueuePick::Unavailable(Box::new(track.clone())));
+    }
+    if let Some(reason) = unreachable_reason(track) {
+        return Some(QueuePick::Unreachable(reason));
+    }
+    Some(QueuePick::Select(position))
+}
+
+/// Why a track cannot be scheduled on a local engine right now.
+#[derive(Debug, PartialEq, Eq)]
+enum LoadRejection {
+    /// The track is marked unavailable by its provider.
+    Unavailable,
+    /// The track carries no id for any engine to open.
+    NoId,
+    /// The signed-in account already refused playback for the rest of this session.
+    Refused(Refusal),
+    /// The track has to be streamed while the network is unavailable.
+    Unreachable(Unreachable),
+    /// The outside-services setting is turned off.
+    OutsideDisabled,
+    /// No guest playback factory is available for the outside track's service.
+    OutsideUnavailable,
+    /// The engine for this track's lane is not running.
+    NoEngine,
+}
+
+/// Validates every synchronous gate that `load_from` checks before scheduling an engine load.
+fn check_load_gate(
+    track: &Track,
+    refused: Option<Refusal>,
+    outside_allowed: bool,
+    unreachable_reason: impl FnOnce(&TrackId) -> Option<Unreachable>,
+    has_engine: impl FnOnce(&TrackId) -> bool,
+) -> std::result::Result<TrackId, LoadRejection> {
+    if !track.playable {
+        return Err(LoadRejection::Unavailable);
+    }
+    let Some(id) = track.id.clone() else {
+        return Err(LoadRejection::NoId);
+    };
+    let lane = Lane::of(&id);
+    // a refusal is the account's, and stops only the account's songs
+    if lane == Lane::Account
+        && let Some(refusal) = refused
+    {
+        return Err(LoadRejection::Refused(refusal));
+    }
+    if let Some(reason) = unreachable_reason(&id) {
+        return Err(LoadRejection::Unreachable(reason));
+    }
+    if lane == Lane::Outside {
+        if !may_request(&id, outside_allowed) {
+            return Err(LoadRejection::OutsideDisabled);
+        }
+        if !has_engine(&id) {
+            return Err(LoadRejection::OutsideUnavailable);
+        }
+        return Ok(id);
+    }
+    if !has_engine(&id) {
+        return Err(LoadRejection::NoEngine);
+    }
+    Ok(id)
+}
+
+/// Why starting `tracks` at `index` must be rejected before mutating the local queue.
+#[derive(Debug, PartialEq)]
+enum StartRejection {
+    /// `index` is out of range for `tracks`.
+    Missing,
+    /// The selected track is not playable.
+    Unavailable(Box<Track>),
+    /// The selected track cannot be reached offline.
+    Unreachable(Unreachable),
+}
+
+/// Validates the track selected for a local queue start before the queue is replaced.
+fn check_start(
+    tracks: &[Track],
+    index: usize,
+    unreachable_reason: impl FnOnce(&Track) -> Option<Unreachable>,
+) -> Result<(), StartRejection> {
+    let Some(track) = tracks.get(index) else {
+        return Err(StartRejection::Missing);
+    };
+    if !track.playable {
+        return Err(StartRejection::Unavailable(Box::new(track.clone())));
+    }
+    if let Some(reason) = unreachable_reason(track) {
+        return Err(StartRejection::Unreachable(reason));
+    }
+    Ok(())
+}
+
+/// Validates the opening track of an ordered start against every synchronous load gate before
+/// replacing the queue. Returns `Err(None)` when `tracks` is empty and `Err(Some(rejection))`
+/// when the opener fails a load gate.
+fn check_ordered_start(
+    tracks: &[Track],
+    refused: Option<Refusal>,
+    outside_allowed: bool,
+    unreachable_reason: impl FnOnce(&TrackId) -> Option<Unreachable>,
+    has_engine: impl FnOnce(&TrackId) -> bool,
+) -> std::result::Result<TrackId, Option<LoadRejection>> {
+    let Some(track) = tracks.first() else {
+        return Err(None);
+    };
+    check_load_gate(
+        track,
+        refused,
+        outside_allowed,
+        unreachable_reason,
+        has_engine,
+    )
+    .map_err(Some)
+}
+
+/// What `Playback::begin` does with a selected track before mutating the queue or steering
+/// another device.
+#[derive(Debug, PartialEq)]
+enum BeginAction {
+    /// Reject the start with its reason before handing over or mutating the queue.
+    Reject(StartRejection),
+    /// Send the start to the steered device.
+    HandOver,
+    /// Start the collection on this device's queue.
+    Local,
+}
+
+/// Decides whether starting `tracks` at `index` is rejected, handed over to a steered device, or
+/// started locally. Playability and offline reachability always run before remote handover so
+/// unreachable streaming tracks are never sent to another device.
+fn begin_action(
+    tracks: &[Track],
+    index: usize,
+    steered: bool,
+    unreachable_reason: impl FnOnce(&Track) -> Option<Unreachable>,
+) -> BeginAction {
+    if let Err(rejection) = check_start(tracks, index, unreachable_reason) {
+        return BeginAction::Reject(rejection);
+    }
+    match steered && tracks.get(index).and_then(Track::provider_id).is_some() {
+        true => BeginAction::HandOver,
+        false => BeginAction::Local,
+    }
+}
+
+/// Where a collection's tracks come from when playing or queueing an origin.
+#[derive(Debug, PartialEq)]
+enum CollectionSource<C> {
+    /// Fetch through the provider's live client (online streaming or local library).
+    Client(C),
+    /// Use tracks already kept on disk for offline playback.
+    Offline(Vec<Track>),
+    /// The streaming collection is not kept on disk while offline.
+    Unreachable(Unreachable),
+    /// No client is available for this shelf and nothing is kept on disk.
+    None,
+}
+
+/// Chooses whether a collection loads from its live client or from tracks already kept on disk.
+/// Local collections always use the local client. Streaming collections use the live client while
+/// online and fall back to kept offline tracks when the network is gone or no online client is
+/// present.
+fn resolve_collection_source<C>(
+    local: bool,
+    client: Option<C>,
+    network_lost: bool,
+    offline_mode: bool,
+    offline_session: bool,
+    kept: impl FnOnce() -> Option<Vec<Track>>,
+) -> CollectionSource<C> {
+    if local {
+        return match client {
+            Some(client) => CollectionSource::Client(client),
+            None => CollectionSource::None,
+        };
+    }
+    let offline = network_lost || offline_session;
+    if !offline {
+        if let Some(client) = client {
+            return CollectionSource::Client(client);
+        }
+        return match kept() {
+            Some(tracks) => CollectionSource::Offline(tracks),
+            None => CollectionSource::None,
+        };
+    }
+    if let Some(tracks) = kept() {
+        return CollectionSource::Offline(tracks);
+    }
+    match offline_session || client.is_some() {
+        true => CollectionSource::Unreachable(match offline_mode {
+            true => Unreachable::OfflineMode,
+            false => Unreachable::Offline,
+        }),
+        false => CollectionSource::None,
+    }
+}
+
+/// Tracks of a streaming collection already kept on disk for offline playback, matching what
+/// `Detail` opens when the provider cannot be reached.
+fn offline_collection_tracks(origin: &Origin, cx: &App) -> Option<Vec<Track>> {
+    let sonora = cx.try_global::<Sonora>()?;
+    match origin.whence {
+        Whence::Album => sonora
+            .downloads
+            .read(cx)
+            .album_detail(&origin.id)
+            .map(|detail| detail.tracks),
+        Whence::Playlist => sonora
+            .downloads
+            .read(cx)
+            .playlist_detail(&origin.id)
+            .map(|detail| detail.tracks),
+        Whence::Saved => {
+            let tracks = sonora.library.read(cx).state(Shelf::Streaming).tracks();
+            (!tracks.is_empty()).then(|| tracks.to_vec())
+        }
+        Whence::Artist | Whence::Radio | Whence::CollectionRadio(_) | Whence::Local => None,
+    }
+}
+
+/// Test requests only up to the first accepted start, preserving the rest of the queue verbatim.
+fn skip_rejected_openers(tracks: &mut Vec<Track>, accept: impl FnMut(&Track) -> bool) {
+    let skipped = tracks.iter().position(accept).unwrap_or(tracks.len());
+    tracks.drain(..skipped);
+}
+
+/// Picks the index a collection opens on: a playable, reachable track (random when `shuffle` is
+/// on, first otherwise), falling back to the first playable track so the caller can report why it
+/// cannot be reached offline, or `None` when nothing in `tracks` is playable.
+fn collection_opener(
+    tracks: &[Track],
+    shuffle: bool,
+    mut unreachable_reason: impl FnMut(&Track) -> Option<Unreachable>,
+) -> Option<usize> {
+    let chosen = match shuffle {
+        true => {
+            let playable: Vec<usize> = tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| track.playable && unreachable_reason(track).is_none())
+                .map(|(index, _)| index)
+                .collect();
+            fastrand::choice(&playable).copied()
+        }
+        false => tracks
+            .iter()
+            .position(|track| track.playable && unreachable_reason(track).is_none()),
+    };
+    chosen.or_else(|| tracks.iter().position(|track| track.playable))
+}
+
+/// The playlist's committed-removal generation from `Library`, or `0` when no `Sonora` global is
+/// installed.
+fn playlist_removal_generation(playlist: &ItemId, cx: &App) -> u64 {
+    cx.try_global::<Sonora>()
+        .map(|sonora| sonora.library.read(cx).removal_generation(playlist))
+        .unwrap_or_default()
+}
+
+/// Whether an in-flight playlist enqueue read overlapped a committed removal and must be rejected
+/// instead of placing potentially stale rows into the queue.
+fn playlist_enqueue_stale(
+    started_generation: Option<u64>,
+    current_generation: Option<u64>,
+) -> bool {
+    started_generation.is_some() && started_generation != current_generation
+}
+
+/// Tracks currently withheld from `origin` while their removal waits on an Undo toast.
+/// Empty for origins other than playlists and Liked Songs, or when no `Sonora` global is
+/// installed.
+fn withheld_for(origin: &Origin, cx: &App) -> HashSet<TrackId> {
+    let Some(sonora) = cx.try_global::<Sonora>() else {
+        return HashSet::new();
+    };
+    let library = sonora.library.read(cx);
+    match origin.whence {
+        Whence::Playlist => library.withheld(&origin.id),
+        Whence::Saved => library.withheld_saved(),
+        _ => HashSet::new(),
+    }
+}
+
+/// Removes tracks currently withheld from `origin` before they are played or queued.
+fn exclude_withheld(origin: &Origin, tracks: &mut Vec<Track>, cx: &App) {
+    let withheld = withheld_for(origin, cx);
+    drop_withheld(origin, tracks, &withheld);
+}
+
+/// Whether `track` is currently withheld from a playlist or Liked Songs while its removal waits
+/// on its Undo toast. Always `false` for other origins.
+fn is_withheld(origin: &Origin, track: &Track, withheld: &HashSet<TrackId>) -> bool {
+    origin.has_withheld() && track.id.as_ref().is_some_and(|id| withheld.contains(id))
+}
+
+/// Drops tracks currently withheld from a playlist or Liked Songs while their removal waits on
+/// its Undo toast. Other origins are left untouched.
+fn drop_withheld(origin: &Origin, tracks: &mut Vec<Track>, withheld: &HashSet<TrackId>) {
+    if !origin.has_withheld() || withheld.is_empty() {
+        return;
+    }
+    tracks.retain(|track| !is_withheld(origin, track, withheld));
+}
+
+/// Drops any warmed snapshot or in-flight read belonging to a playlist or Liked Songs collection
+/// that `event` confirmed changed, leaving pending Undo holds intact so Undo can still restore the
+/// tracks.
+fn invalidate_playlist_reads<T>(
+    event: &LibraryEvent,
+    fetching: bool,
+    warm: &mut Option<Warm<T>>,
+    sought: &mut Option<Sought>,
+) -> PlaylistInvalidation {
+    let matches = |origin: &Origin| match event {
+        LibraryEvent::TrackSaved | LibraryEvent::TrackUnsaved => origin.is_saved(),
+        _ => crate::detail::edited(event).is_some_and(|playlist| origin.is_playlist(playlist)),
+    };
+    let dropped_warm = warm.as_ref().is_some_and(|warm| matches(&warm.origin));
+    if dropped_warm {
+        *warm = None;
+    }
+    let matches_sought = fetching
+        && sought
+            .as_ref()
+            .is_some_and(|sought| matches(&sought.origin));
+    if !matches_sought {
+        return match dropped_warm {
+            true => PlaylistInvalidation::DroppedWarm,
+            false => PlaylistInvalidation::None,
+        };
+    }
+    match event {
+        LibraryEvent::PlaylistGone(_) => {
+            *sought = None;
+            PlaylistInvalidation::CancelSought
+        }
+        _ => PlaylistInvalidation::RefetchSought,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
-    use music::TrackId;
+    use logic::queue::Order;
+    use music::{ItemId, Track, TrackId};
 
     use super::{
-        DEFAULT_UNMUTE_VOLUME, Lane, LiveClock, MuteMemory, SwitchedOff, VOLUME_STEP, gain,
-        may_request, reloads_after_retune, reloads_without, seek_target, switched_off,
-        volume_after,
+        BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME, Lane, LibraryEvent, LiveClock,
+        LoadRejection, MuteMemory, Origin, PlaylistInvalidation, QueuePick, QueuePosition, Refusal,
+        Sought, StartRejection, SwitchedOff, Unreachable, VOLUME_STEP, Warm, begin_action,
+        check_load_gate, check_ordered_start, check_start, collection_opener, drop_withheld, gain,
+        invalidate_playlist_reads, is_withheld, may_request, partition_dropped_songs,
+        playlist_enqueue_stale, queue_pick, reloads_after_retune, reloads_without,
+        resolve_collection_source, seek_target, switched_off, unavailable_toast, volume_after,
     };
 
     #[test]
@@ -6154,6 +7254,703 @@ mod tests {
         let mut tracks = vec![video("seed"), video("recommended")];
         assert!(origin.filter_station(&mut tracks, false).is_empty());
         assert_eq!(tracks, [video("seed")]);
+    }
+
+    #[test]
+    fn idle_collection_placement_picks_playable_reachable_opener() {
+        let playlist = ["unavailable", "online", "downloaded"].map(|name| Track {
+            id: Some(TrackId::Provider(name.into())),
+            name: name.into(),
+            playable: name != "unavailable",
+            ..Default::default()
+        });
+        let offline = |song: &Track| (song.name == "online").then_some(Unreachable::Offline);
+        assert_eq!(collection_opener(&playlist, false, |_| None), Some(1));
+        for shuffle in [false, true] {
+            assert_eq!(collection_opener(&playlist, shuffle, offline), Some(2));
+        }
+        assert_eq!(collection_opener(&playlist[..1], false, |_| None), None);
+        // When everything is offline, preserve the reason for the first playable song.
+        let at = collection_opener(&playlist[..2], false, offline).unwrap();
+        assert_eq!(
+            check_start(&playlist, at, offline),
+            Err(StartRejection::Unreachable(Unreachable::Offline))
+        );
+    }
+
+    #[test]
+    fn start_check_rejects_unplayable_unreachable_and_missing_before_queue_mutation() {
+        let track = |id: &str, name: &str, playable: bool| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let mut order = Order::<Origin>::new(false);
+        order.start(
+            vec![track("cur", "Current", true), track("up", "Upcoming", true)],
+            0,
+            None,
+        );
+        let rev = order.revision();
+
+        let handover = vec![
+            track("dead", "Unavailable Handover", false),
+            track("net", "Online Only", true),
+            track("ok", "Ready", true),
+        ];
+
+        assert_eq!(
+            check_start(&handover, 99, |_| None),
+            Err(StartRejection::Missing)
+        );
+        assert!(matches!(
+            check_start(&handover, 0, |_| Some(Unreachable::Offline)),
+            Err(StartRejection::Unavailable(rejected)) if rejected.name == "Unavailable Handover"
+        ));
+        assert_eq!(
+            check_start(&handover, 1, |_| Some(Unreachable::OfflineMode)),
+            Err(StartRejection::Unreachable(Unreachable::OfflineMode))
+        );
+        // Existing queue stays intact when handover is rejected.
+        assert_eq!(order.revision(), rev);
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("Current"));
+
+        assert_eq!(check_start(&handover, 2, |_| None), Ok(()));
+        order.start(handover, 2, None);
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("Ready"));
+    }
+
+    #[test]
+    fn transfer_gates_reject_refused_accounts_but_allow_other_lanes() {
+        let song = |id| Track {
+            id: Some(id),
+            playable: true,
+            ..Track::default()
+        };
+        let account = song(TrackId::Provider("account".into()));
+        let local = song(TrackId::Local("file.flac".into()));
+        let outside = song(TrackId::outside("youtube", "video"));
+        let gate = |track: &Track, refused, allowed, engine| {
+            check_load_gate(track, refused, allowed, |_| None, |_| engine)
+        };
+        for reason in [
+            Refusal::Keys,
+            Refusal::SignIn,
+            Refusal::Plan("https://example.org"),
+        ] {
+            assert_eq!(
+                gate(&account, Some(reason), true, true),
+                Err(LoadRejection::Refused(reason))
+            );
+            assert!(gate(&local, Some(reason), true, true).is_ok());
+            assert!(gate(&outside, Some(reason), true, true).is_ok());
+        }
+        assert_eq!(
+            gate(&account, None, true, false),
+            Err(LoadRejection::NoEngine)
+        );
+        assert_eq!(
+            gate(&outside, None, false, true),
+            Err(LoadRejection::OutsideDisabled)
+        );
+        assert_eq!(
+            gate(&outside, None, true, false),
+            Err(LoadRejection::OutsideUnavailable)
+        );
+    }
+
+    #[test]
+    fn ordered_start_validates_load_gates_before_replacing_finished_queue() {
+        let track = |id: TrackId, name: &str, playable: bool| Track {
+            id: Some(id),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let mut order = Order::<Origin>::new(false);
+        order.start(
+            vec![track(TrackId::Provider("done".into()), "Finished", true)],
+            0,
+            None,
+        );
+        order.finish();
+        assert!(order.current().is_none());
+        let rev = order.revision();
+
+        let refusal = Refusal::Plan("https://example.org");
+        let dropped = vec![track(
+            TrackId::Provider("stream".into()),
+            "Refused Song",
+            true,
+        )];
+        assert_eq!(
+            check_ordered_start(&dropped, Some(refusal), true, |_| None, |_| true),
+            Err(Some(LoadRejection::Refused(refusal)))
+        );
+        assert_eq!(order.revision(), rev);
+        assert!(order.current().is_none());
+        assert_eq!(
+            order
+                .past()
+                .map(|song| song.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Finished"]
+        );
+
+        let unavailable = vec![track(TrackId::Provider("dead".into()), "Dead", false)];
+        assert_eq!(
+            check_ordered_start(
+                &unavailable,
+                Some(refusal),
+                true,
+                |_| Some(Unreachable::Offline),
+                |_| true
+            ),
+            Err(Some(LoadRejection::Unavailable))
+        );
+        assert_eq!(
+            check_ordered_start(&[], Some(refusal), true, |_| None, |_| true),
+            Err(None)
+        );
+
+        let local = vec![track(TrackId::Local("file.flac".into()), "Local", true)];
+        assert_eq!(
+            check_ordered_start(&local, Some(refusal), true, |_| None, |_| true),
+            Ok(TrackId::Local("file.flac".into()))
+        );
+    }
+
+    #[test]
+    fn begin_action_rejects_offline_and_unavailable_before_remote_handover() {
+        let track = |id: TrackId, name: &str, playable: bool| Track {
+            id: Some(id),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let tracks = vec![
+            track(TrackId::Provider("dead".into()), "Unavailable", false),
+            track(TrackId::Provider("stream".into()), "Streaming", true),
+            track(TrackId::Local("local.flac".into()), "Local", true),
+        ];
+
+        assert_eq!(
+            begin_action(&tracks, 1, true, |_| Some(Unreachable::Offline)),
+            BeginAction::Reject(StartRejection::Unreachable(Unreachable::Offline))
+        );
+        assert!(matches!(
+            begin_action(&tracks, 0, true, |_| Some(Unreachable::Offline)),
+            BeginAction::Reject(StartRejection::Unavailable(rejected))
+                if rejected.name == "Unavailable"
+        ));
+        assert_eq!(
+            begin_action(&tracks, 1, true, |_| None),
+            BeginAction::HandOver
+        );
+        assert_eq!(begin_action(&tracks, 2, true, |_| None), BeginAction::Local);
+        assert_eq!(
+            begin_action(&tracks, 1, false, |_| None),
+            BeginAction::Local
+        );
+        assert_eq!(
+            begin_action(&tracks, 99, true, |_| None),
+            BeginAction::Reject(StartRejection::Missing)
+        );
+    }
+
+    #[test]
+    fn collection_source_uses_kept_tracks_offline_and_live_client_online() {
+        let downloaded = Track {
+            id: Some(TrackId::Provider("dl-1".into())),
+            name: "Downloaded".into(),
+            playable: true,
+            ..Track::default()
+        };
+
+        // Online streaming keeps the provider-loading path even when a downloaded copy exists.
+        assert_eq!(
+            resolve_collection_source(false, Some("live"), false, false, false, || {
+                Some(vec![downloaded.clone()])
+            }),
+            CollectionSource::Client("live")
+        );
+
+        // Offline mode and lost connections fall back to kept downloaded tracks.
+        assert_eq!(
+            resolve_collection_source(false, None::<&str>, true, true, true, || {
+                Some(vec![downloaded.clone()])
+            }),
+            CollectionSource::Offline(vec![downloaded.clone()])
+        );
+        assert_eq!(
+            resolve_collection_source(false, Some("live"), true, false, false, || {
+                Some(vec![downloaded.clone()])
+            }),
+            CollectionSource::Offline(vec![downloaded])
+        );
+
+        // Without kept tracks, offline streaming reports why it cannot be reached.
+        assert_eq!(
+            resolve_collection_source(false, None::<&str>, true, true, true, || None),
+            CollectionSource::Unreachable(Unreachable::OfflineMode)
+        );
+        assert_eq!(
+            resolve_collection_source(false, Some("live"), true, false, false, || None),
+            CollectionSource::Unreachable(Unreachable::Offline)
+        );
+
+        // Local collections always use the local client, and signed-out streaming does nothing.
+        assert_eq!(
+            resolve_collection_source(true, Some("local"), true, true, true, || None),
+            CollectionSource::Client("local")
+        );
+        assert_eq!(
+            resolve_collection_source(false, None::<&str>, true, true, false, || None),
+            CollectionSource::None
+        );
+    }
+
+    #[test]
+    fn stale_playlist_enqueue_is_detected_on_generation_change() {
+        assert!(!playlist_enqueue_stale(None, None));
+        assert!(!playlist_enqueue_stale(Some(0), Some(0)));
+        assert!(!playlist_enqueue_stale(Some(3), Some(3)));
+        assert!(playlist_enqueue_stale(Some(0), Some(1)));
+        assert!(playlist_enqueue_stale(Some(2), Some(3)));
+        assert!(playlist_enqueue_stale(Some(2), Some(0)));
+    }
+
+    #[test]
+    fn liked_songs_excludes_held_favorite_removals_while_preserving_warmed_undo() {
+        let track = |id: &str, name: &str| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let saved = Origin::saved();
+        let held_id = TrackId::Provider("a".into());
+        let withheld: HashSet<TrackId> = [held_id.clone()].into_iter().collect();
+        let warmed_tracks = vec![
+            track("a", "Unhearted"),
+            track("b", "Still Liked"),
+            track("c", "Also Liked"),
+        ];
+        let mut warm = Some(Warm::<()> {
+            origin: saved.clone(),
+            loaded: Some((warmed_tracks.clone(), None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+
+        // Preload skips the held favorite removal while the warm slot keeps the full snapshot.
+        let preload_target = warmed_tracks
+            .iter()
+            .find(|t| !is_withheld(&saved, t, &withheld));
+        assert_eq!(preload_target.map(|t| t.name.as_str()), Some("Still Liked"));
+
+        // Playing or enqueueing while held excludes the removed favorite.
+        let mut during_hold = warmed_tracks.clone();
+        drop_withheld(&saved, &mut during_hold, &withheld);
+        let names: Vec<_> = during_hold.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Still Liked", "Also Liked"]);
+
+        // Playlist events leave a warmed Liked Songs snapshot intact for Undo.
+        let mut sought = None;
+        let playlist_id = ItemId::provider("pl-1");
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::TracksDropped {
+                    playlist: playlist_id,
+                    tracks: vec![held_id],
+                },
+                false,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::None
+        );
+        assert!(warm.as_ref().is_some_and(|slot| slot.serves(&saved)));
+
+        // After Undo clears the held set, warmed playback and enqueue include the track again.
+        let mut after_undo = warm
+            .as_ref()
+            .and_then(|slot| slot.loaded.as_ref())
+            .map(|(tracks, _, _)| tracks.clone())
+            .unwrap();
+        drop_withheld(&saved, &mut after_undo, &HashSet::new());
+        let names: Vec<_> = after_undo.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Unhearted", "Still Liked", "Also Liked"]);
+
+        // Confirming a newly saved track invalidates a warmed Liked Songs snapshot.
+        assert_eq!(
+            invalidate_playlist_reads(&LibraryEvent::TrackSaved, false, &mut warm, &mut sought),
+            PlaylistInvalidation::DroppedWarm
+        );
+        assert!(warm.is_none());
+    }
+
+    #[test]
+    fn idle_remote_batch_keeps_every_request_after_the_first_playable_song() {
+        let song = |name: &str, playable| Track {
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let mut tracks = vec![
+            song("B", false),
+            song("C", true),
+            song("D", false),
+            song("C", true),
+        ];
+        let mut checked = Vec::new();
+        super::skip_rejected_openers(&mut tracks, |track| {
+            checked.push(track.name.clone());
+            super::check_start(std::slice::from_ref(track), 0, |_| None).is_ok()
+        });
+        assert_eq!(checked, ["B", "C"]);
+        assert_eq!(
+            tracks
+                .iter()
+                .map(|track| track.name.as_str())
+                .collect::<Vec<_>>(),
+            ["C", "D", "C"]
+        );
+        super::skip_rejected_openers(&mut tracks, |_| false);
+        assert!(tracks.is_empty());
+    }
+
+    #[test]
+    fn unavailable_queue_selection_is_rejected_without_moving_cursor() {
+        let track = |id: &str, name: &str, playable: bool| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let mut order = Order::<Origin>::new(false);
+        order.start(
+            vec![
+                track("past-dead", "Past Dead", false),
+                track("now-ok", "Current", true),
+                track("next-dead", "Next Dead", false),
+                track("next-ok", "Next Ok", true),
+            ],
+            1,
+            None,
+        );
+        let past_dead = order.uid(QueuePosition::Past(0)).unwrap().to_owned();
+        let current = order.uid(QueuePosition::Current).unwrap().to_owned();
+        let next_dead = order.uid(QueuePosition::Upcoming(0)).unwrap().to_owned();
+        let next_ok = order.uid(QueuePosition::Upcoming(1)).unwrap().to_owned();
+
+        assert_eq!(
+            queue_pick(&order, &current, |_| None),
+            Some(QueuePick::ToggleCurrent)
+        );
+        match queue_pick(&order, &next_dead, |_| None) {
+            Some(QueuePick::Unavailable(rejected)) => {
+                let toast = unavailable_toast(Some(&rejected));
+                assert_eq!(toast.key.as_ref(), "toast-track-unavailable");
+                assert_eq!(toast.name.as_deref(), Some("Next Dead"));
+            }
+            other => panic!("expected unavailable rejection, got {other:?}"),
+        }
+        assert!(matches!(
+            queue_pick(&order, &past_dead, |_| None),
+            Some(QueuePick::Unavailable(rejected)) if rejected.name == "Past Dead"
+        ));
+        assert_eq!(
+            queue_pick(&order, &next_ok, |_| Some(Unreachable::OfflineMode)),
+            Some(QueuePick::Unreachable(Unreachable::OfflineMode))
+        );
+        assert_eq!(
+            queue_pick(&order, &next_ok, |_| None),
+            Some(QueuePick::Select(QueuePosition::Upcoming(1)))
+        );
+        assert_eq!(queue_pick(&order, "missing-uid", |_| None), None);
+        assert_eq!(order.current_uid(), Some(current.as_str()));
+        assert_eq!(
+            order.current().map(|song| song.name.as_ref()),
+            Some("Current")
+        );
+    }
+
+    #[test]
+    fn playlist_fetch_excludes_withheld_tracks_and_keeps_other_origins() {
+        let track = |id: Option<&str>, name: &str| Track {
+            id: id.map(|id| TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let withheld: HashSet<TrackId> = [TrackId::Provider("b".into())].into_iter().collect();
+        let original = vec![
+            track(Some("a"), "First"),
+            track(Some("b"), "Withheld"),
+            track(Some("c"), "Third"),
+            track(Some("b"), "Withheld Duplicate"),
+            track(None, "Nameless"),
+        ];
+
+        let playlist = Origin::playlist(ItemId::provider("pl-1"));
+        assert!(is_withheld(&playlist, &original[1], &withheld));
+        assert!(!is_withheld(&playlist, &original[0], &withheld));
+        assert!(!is_withheld(&playlist, &original[4], &withheld));
+
+        let mut playlist_tracks = original.clone();
+        drop_withheld(&playlist, &mut playlist_tracks, &withheld);
+        let names: Vec<_> = playlist_tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["First", "Third", "Nameless"]);
+
+        let album = Origin::album(ItemId::provider("al-1"));
+        assert!(!is_withheld(&album, &original[1], &withheld));
+        let mut album_tracks = original;
+        drop_withheld(&album, &mut album_tracks, &withheld);
+        assert_eq!(album_tracks.len(), 5);
+    }
+
+    #[test]
+    fn confirmed_playlist_removal_invalidates_warmed_snapshot_while_preserving_undo() {
+        let track = |id: &str, name: &str| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let playlist_id = ItemId::provider("pl-1");
+        let playlist = Origin::playlist(playlist_id.clone());
+        let removed = TrackId::Provider("b".into());
+        let tracks = vec![
+            track("a", "First"),
+            track("b", "Removed"),
+            track("c", "Third"),
+        ];
+        let mut warm = Some(Warm::<()> {
+            origin: playlist.clone(),
+            loaded: Some((tracks.clone(), None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+        let mut sought = None;
+
+        // Holding tracks for Undo leaves the warmed snapshot intact so Undo can still restore them.
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::TracksHeld {
+                    playlist: playlist_id.clone(),
+                    tracks: vec![removed.clone()],
+                },
+                false,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::None
+        );
+        assert!(warm.as_ref().is_some_and(|slot| slot.serves(&playlist)));
+
+        // Undoing the removal keeps the warmed snapshot with the restored track.
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::TracksRestored {
+                    playlist: playlist_id.clone(),
+                    tracks: vec![removed.clone()],
+                },
+                false,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::None
+        );
+        assert_eq!(
+            warm.as_ref()
+                .and_then(|slot| slot.loaded.as_ref())
+                .map(|(loaded, _, _)| loaded.len()),
+            Some(3)
+        );
+
+        // Confirming the removal drops the stale warmed snapshot.
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::TracksDropped {
+                    playlist: playlist_id.clone(),
+                    tracks: vec![removed.clone()],
+                },
+                false,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::DroppedWarm
+        );
+        assert!(warm.is_none());
+
+        // Confirmed removals for another playlist never drop an unrelated playlist or an album.
+        let mut other_playlist = Some(Warm::<()> {
+            origin: Origin::playlist(ItemId::provider("pl-2")),
+            loaded: Some((tracks.clone(), None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+        let mut same_id_album = Some(Warm::<()> {
+            origin: Origin::album(playlist_id.clone()),
+            loaded: Some((tracks, None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+        let dropped = LibraryEvent::TracksDropped {
+            playlist: playlist_id,
+            tracks: vec![removed],
+        };
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, false, &mut other_playlist, &mut sought),
+            PlaylistInvalidation::None
+        );
+        assert!(other_playlist.is_some());
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, false, &mut same_id_album, &mut sought),
+            PlaylistInvalidation::None
+        );
+        assert!(same_id_album.is_some());
+    }
+
+    #[test]
+    fn confirmed_playlist_removal_invalidates_in_flight_warm_and_sought_reads() {
+        let track = |id: &str, name: &str| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let playlist_id = ItemId::provider("pl-1");
+        let playlist = Origin::playlist(playlist_id.clone());
+        let dropped = LibraryEvent::TracksDropped {
+            playlist: playlist_id.clone(),
+            tracks: vec![TrackId::Provider("b".into())],
+        };
+
+        // An in-flight warm fetch is dropped on confirmed removal, and a late stale token cannot
+        // populate a replacement warm read.
+        let mut warm = Some(Warm::<()> {
+            origin: playlist.clone(),
+            loaded: None,
+            fetch: Some((1, ())),
+            expiry: None,
+        });
+        let mut sought = None;
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, false, &mut warm, &mut sought),
+            PlaylistInvalidation::DroppedWarm
+        );
+        assert!(warm.is_none());
+
+        let mut replacement = Warm::<()> {
+            origin: playlist.clone(),
+            loaded: None,
+            fetch: Some((2, ())),
+            expiry: None,
+        };
+        assert!(!replacement.finish(&playlist, 1, vec![track("b", "Stale")], None, None));
+        assert!(replacement.loaded.is_none());
+        assert!(replacement.finish(&playlist, 2, vec![track("a", "Fresh")], None, None));
+        assert_eq!(
+            replacement
+                .loaded
+                .as_ref()
+                .map(|(loaded, _, _)| loaded[0].name.as_ref()),
+            Some("Fresh")
+        );
+
+        // An in-flight pressed read restarts on confirmed removal, cancels on deletion, and is
+        // ignored once no fetch task is running.
+        sought = Some(Sought {
+            origin: playlist.clone(),
+            shuffled: true,
+            token: 3,
+        });
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, true, &mut warm, &mut sought),
+            PlaylistInvalidation::RefetchSought
+        );
+        assert!(sought.is_some());
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, false, &mut warm, &mut sought),
+            PlaylistInvalidation::None
+        );
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::PlaylistGone(playlist_id),
+                true,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::CancelSought
+        );
+        assert!(sought.is_none());
+    }
+
+    #[test]
+    fn dropped_songs_keep_order_outside_and_offline_downloads() {
+        let track = |id: TrackId, name: &str, playable: bool| Track {
+            id: Some(id),
+            name: name.into(),
+            album: format!("Album {name}").into(),
+            playable,
+            ..Track::default()
+        };
+        let outside = track(TrackId::outside("youtube", "yt-1"), "Outside", true);
+        let downloaded = track(TrackId::Provider("dl-1".into()), "Downloaded", true);
+        let online_only = track(TrackId::Provider("net-1".into()), "Streaming", true);
+        let unavailable = track(TrackId::Provider("dead-1".into()), "Unavailable", false);
+        let station = track(TrackId::Station("radio-1".into()), "Radio", true);
+
+        let outcome = partition_dropped_songs(
+            vec![outside, online_only, downloaded, unavailable, station],
+            |song| match song.id.as_ref() {
+                Some(TrackId::Provider(id)) if id == "net-1" => Some(Unreachable::OfflineMode),
+                _ => None,
+            },
+        );
+        let names: Vec<_> = outcome.ready.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Outside", "Downloaded"]);
+        assert_eq!(outcome.ready[0].album.as_ref(), "Album Outside");
+        assert_eq!(outcome.rejected_offline, 1);
+        assert_eq!(outcome.rejected_unavailable, 1);
+        assert!(matches!(
+            outcome.first_unreachable,
+            Some(Unreachable::OfflineMode)
+        ));
+        assert_eq!(
+            outcome.first_unavailable.as_ref().map(|t| t.name.as_str()),
+            Some("Unavailable")
+        );
+    }
+
+    #[test]
+    fn unavailable_picks_only_link_to_existing_song_pages() {
+        let toast = |id| {
+            unavailable_toast(Some(&Track {
+                id,
+                name: "Song".into(),
+                ..Default::default()
+            }))
+        };
+        assert!(
+            toast(Some(TrackId::Provider("upload".into())))
+                .target
+                .is_some()
+        );
+        for id in [
+            None,
+            Some(TrackId::outside("youtube", "video")),
+            Some(TrackId::Station("radio".into())),
+        ] {
+            let message = toast(id);
+            assert!(message.target.is_none());
+            assert_eq!(message.name.as_deref(), Some("Song"));
+        }
+        let collection = unavailable_toast(None);
+        assert!(collection.name.is_none() && collection.target.is_none());
     }
 
     /// A quality change reloads a YouTube Music song through the guest engine, whose pending

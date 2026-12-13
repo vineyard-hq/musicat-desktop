@@ -4,6 +4,7 @@ mod staged;
 
 use std::io::Write as _;
 use std::mem::DropGuard;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -176,6 +177,9 @@ pub struct Updates {
     staging: Option<String>,
     /// How far the running download has got, in [`PROGRESS_STEPS`], written on tokio.
     progress: Arc<AtomicU32>,
+    /// Tracks pre-install playlist drain and the brief swap onto disk so neither can race with
+    /// dismissals or settings changes.
+    handoff: Handoff,
     _settings: Subscription,
     _poll: Task<()>,
 }
@@ -184,10 +188,14 @@ impl Updates {
     pub fn new(settings: Entity<AppSettings>, io: Io, cx: &mut Context<Self>) -> Self {
         let (channel, automatic) = wishes(&settings, cx);
         let watch = cx.observe(&settings, |this: &mut Self, settings, cx| {
+            if this.handoff == Handoff::Swapping {
+                return;
+            }
             let (channel, automatic) = wishes(&settings, cx);
             if channel == this.channel && automatic == this.automatic {
                 return;
             }
+            this.cancel_handoff_drain(cx);
             let moved = channel != this.channel;
             this.channel = channel;
             this.automatic = automatic;
@@ -236,6 +244,7 @@ impl Updates {
             found: None,
             staging: None,
             progress: Arc::default(),
+            handoff: Handoff::Idle,
             _settings: watch,
             _poll: poll,
         };
@@ -330,6 +339,10 @@ impl Updates {
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.handoff == Handoff::Swapping {
+            return;
+        }
+        self.cancel_handoff_drain(cx);
         if let UpdateState::Offered(release) | UpdateState::Ready(release) = &self.state {
             self.dismissed = Some(release.version.clone());
         }
@@ -390,10 +403,14 @@ impl Updates {
         }
     }
 
-    /// Downloads the offered build, checks it against the release's checksums and puts it in
-    /// place, then quits so the new build can start. A failure leaves the running build as it
-    /// was and shows the failure instead of the offer.
+    /// Downloads the offered build, checks it against the release's checksums, drains pending
+    /// playlist removals, and puts the build in place before quitting so the new build can start.
+    /// A pending removal that fails or times out postpones the install instead of swapping early
+    /// or abandoning edits.
     pub fn install(&mut self, cx: &mut Context<Self>) {
+        if self.handoff != Handoff::Idle {
+            return;
+        }
         let Some(release) = self.offered().cloned() else {
             return;
         };
@@ -403,60 +420,189 @@ impl Updates {
         let version = release.version.clone();
         // The install takes over the task, so a look the listener asked for ends here.
         self.report(Heard::Abandoned, cx);
-        self.state = UpdateState::Fetching(release);
+        self.state = UpdateState::Fetching(release.clone());
         cx.notify();
 
         let http = self.http.clone();
         let io = self.io.clone();
+        let cleanup_io = io.clone();
         // A fresh counter, so an abandoned download that has not stopped yet writes where
         // nothing reads.
         let progress = Arc::new(AtomicU32::new(0));
         self.progress = progress.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let install = io.spawn(async move {
+            let prepare = io.spawn(async move {
                 let _staging = STAGING.lock().await;
                 let path = download(&http, &package, &sums, &version, &progress).await?;
-                tokio::task::spawn_blocking(move || Install::current().apply(path)).await?
+                tokio::task::spawn_blocking(move || Install::current().prepare(path)).await?
             });
-            // Dropping this task abandons the install, so the tokio side stops with it rather
-            // than putting in a release the listener walked away from.
-            let _abandon =
-                DropGuard::new(install.abort_handle(), |handle: AbortHandle| handle.abort());
-            let applied = join(install).await;
-            this.update(cx, |this, cx| this.finish(applied, cx)).ok();
+            // Dropping this task abandons the download/prepare, so the tokio side stops with it
+            // rather than putting in a release the listener walked away from.
+            let abandon =
+                DropGuard::new(prepare.abort_handle(), |handle: AbortHandle| handle.abort());
+            let mut prepared = match join(prepare).await {
+                Ok(path) => PreparedUpdate::new(path, cleanup_io),
+                Err(error) => {
+                    this.update(cx, |this, cx| this.finish(Err(error), cx)).ok();
+                    return;
+                }
+            };
+            let _ = DropGuard::dismiss(abandon);
+
+            let Ok(drained) = this.update(cx, |this, cx| this.begin_handoff_drain(cx)) else {
+                return;
+            };
+            let outcome = drained.await.unwrap_or(crate::QuitOutcome::Cancelled);
+            if outcome != crate::QuitOutcome::Proceed {
+                drop(prepared);
+                this.update(cx, |this, cx| {
+                    this.handoff = Handoff::Idle;
+                    this.task = None;
+                    if this.dismissed.as_deref() != Some(release.version.as_str()) {
+                        this.state = UpdateState::Offered(release);
+                    }
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+
+            if this
+                .update(cx, |this, _| this.handoff = Handoff::Swapping)
+                .is_err()
+            {
+                return;
+            }
+            let Some(path) = prepared.take() else {
+                return;
+            };
+            let swapped = join(io.spawn(async move {
+                let _staging = STAGING.lock().await;
+                tokio::task::spawn_blocking(move || {
+                    let result = Install::current().swap(&path);
+                    if result.is_err() {
+                        install::discard(&path);
+                    }
+                    result
+                })
+                .await?
+            }))
+            .await;
+            this.update(cx, |this, cx| this.finish(swapped, cx)).ok();
         }));
     }
 
-    /// Puts the update that is ready in place now instead of on the next start, then quits so
-    /// the new build can start.
+    /// Drains pending playlist removals, puts the update that is ready in place now instead of on
+    /// the next start, then quits so the new build can start.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         let UpdateState::Ready(release) = &self.state else {
             return;
         };
-        if self.task.is_some() {
+        if self.task.is_some() || self.handoff != Handoff::Idle {
             return;
         }
         let version = release.version.clone();
         let channel = self.channel;
         let io = self.io.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let begun = join(io.spawn_blocking(move || {
-                let staged = Staged::read()
-                    .filter(|staged| staged.holds(&version, channel))
-                    .context("the update is no longer staged")?;
-                staged.begin()
+            let still_staged = {
+                let version = version.clone();
+                join(io.spawn(async move {
+                    let _staging = STAGING.lock().await;
+                    tokio::task::spawn_blocking(move || {
+                        Staged::read()
+                            .filter(|staged| staged.holds(&version, channel))
+                            .context("the update is no longer staged")
+                            .map(|_| ())
+                    })
+                    .await?
+                }))
+                .await
+            };
+            if let Err(error) = still_staged {
+                this.update(cx, |this, cx| this.finish(Err(error), cx)).ok();
+                return;
+            }
+
+            let Ok(drained) = this.update(cx, |this, cx| this.begin_handoff_drain(cx)) else {
+                return;
+            };
+            let outcome = drained.await.unwrap_or(crate::QuitOutcome::Cancelled);
+            if outcome != crate::QuitOutcome::Proceed {
+                this.update(cx, |this, cx| {
+                    this.handoff = Handoff::Idle;
+                    this.task = None;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+
+            if this
+                .update(cx, |this, _| this.handoff = Handoff::Swapping)
+                .is_err()
+            {
+                return;
+            }
+            let begun = join(io.spawn(async move {
+                let _staging = STAGING.lock().await;
+                tokio::task::spawn_blocking(move || {
+                    let staged = Staged::read()
+                        .filter(|staged| staged.holds(&version, channel))
+                        .context("the update is no longer staged")?;
+                    staged.begin()
+                })
+                .await?
             }))
             .await;
             this.update(cx, |this, cx| this.finish(begun, cx)).ok();
         }));
     }
 
+    /// Asks [`crate::Library`] to drain pending playlist removals ahead of swapping an update.
+    fn begin_handoff_drain(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> tokio::sync::oneshot::Receiver<crate::QuitOutcome> {
+        self.handoff = Handoff::Draining;
+        let (ready, drained) = tokio::sync::oneshot::channel();
+        if let Some(library) = library(cx) {
+            library.update(cx, |library, cx| library.drain_for_update(ready, cx));
+        } else {
+            let _ = ready.send(crate::QuitOutcome::Proceed);
+        }
+        drained
+    }
+
+    /// Releases an in-progress pre-install drain when the listener dismisses or reconfigures
+    /// updates before the swap begins.
+    fn cancel_handoff_drain(&mut self, cx: &mut Context<Self>) {
+        if self.handoff != Handoff::Draining {
+            return;
+        }
+        self.handoff = Handoff::Idle;
+        if let Some(library) = library(cx) {
+            library.update(cx, |library, cx| library.abort_update_quit(cx));
+        }
+    }
+
     /// Quits once an update is in place, or shows the failure and keeps the running build.
     fn finish(&mut self, applied: Result<()>, cx: &mut Context<Self>) {
+        let was_swapping = self.handoff == Handoff::Swapping;
+        self.handoff = Handoff::Idle;
         self.task = None;
         match applied {
-            Ok(()) => cx.quit(),
+            Ok(()) => {
+                if let Some(library) = library(cx) {
+                    library.update(cx, |library, cx| library.finish_update_quit(cx));
+                } else {
+                    cx.quit();
+                }
+            }
             Err(error) => {
+                if was_swapping && let Some(library) = library(cx) {
+                    library.update(cx, |library, cx| library.abort_update_quit(cx));
+                }
                 log::warn!("updates: cannot install the new version: {error:#}");
                 self.state = UpdateState::Failed;
                 cx.notify();
@@ -570,6 +716,41 @@ impl Updates {
     }
 }
 
+/// How far an update handoff has progressed before exiting into the new build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handoff {
+    Idle,
+    Draining,
+    Swapping,
+}
+
+/// Cleans up a one-shot prepared update if the install is cancelled or abandoned before swapping.
+struct PreparedUpdate {
+    path: Option<PathBuf>,
+    io: Io,
+}
+
+impl PreparedUpdate {
+    fn new(path: PathBuf, io: Io) -> Self {
+        Self {
+            path: Some(path),
+            io,
+        }
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for PreparedUpdate {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            discard_later(&self.io, path);
+        }
+    }
+}
+
 /// What a look heard back, which [`Updates::report`] records and tells the listener about.
 enum Heard {
     /// The running build is the newest on its channel.
@@ -660,6 +841,21 @@ fn forget(io: &Io) {
         let _staging = STAGING.lock().await;
         tokio::task::spawn_blocking(Staged::clear).await.ok();
     });
+}
+
+/// Deletes an unused prepared update path on tokio once no staging work is running.
+fn discard_later(io: &Io, path: PathBuf) {
+    io.spawn(async move {
+        let _staging = STAGING.lock().await;
+        tokio::task::spawn_blocking(move || install::discard(&path))
+            .await
+            .ok();
+    });
+}
+
+fn library(cx: &gpui::App) -> Option<Entity<crate::Library>> {
+    cx.try_global::<crate::Sonora>()
+        .map(|sonora| sonora.library.clone())
 }
 
 /// Downloads `release` and prepares it beside the running copy, unless an earlier run already

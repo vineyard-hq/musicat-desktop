@@ -178,6 +178,51 @@ pub async fn current_cover<A: MusicApi + ?Sized>(api: &A, playlist_id: &str) -> 
         .and_then(|detail| detail.playlist.cover)
 }
 
+/// Surviving durable playlist rows read from the provider's store, paired with the scan that
+/// last reconciled that store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DurablePlaylistTracks {
+    /// The scan that last reconciled the store when these rows were read.
+    pub scan: u64,
+    /// Maps each queried original track id to its surviving displayed track id.
+    pub tracks: HashMap<TrackId, TrackId>,
+}
+
+/// The provider rewrites stored playlist rows when tracks move, and records which playlists
+/// actually migrated each old track id instead of dropping it on collision with an existing row.
+pub trait PlaylistMigrations: Send + Sync {
+    /// Monotonic identifier of the scan this client serves.
+    fn scan_id(&self) -> u64;
+
+    /// The scan that last reconciled the store as seen through this client. Matches
+    /// [`Self::scan_id`] while no newer scan has reconciled over this one.
+    fn reconciled_scan_id(&self) -> u64;
+
+    /// The track id `track` actually migrated to in `playlist_id`, or `None` when `playlist_id`
+    /// kept a pre-existing target row or did not migrate `track`.
+    fn migrated_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId>;
+
+    /// Maps original ids to surviving stored rows, including files omitted from this scan,
+    /// tagged with the scan that last reconciled the store. A rename collision never transfers
+    /// ownership to the pre-existing row, and a store read failure is returned rather than
+    /// treated as row presence.
+    fn durable_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        tracks: &mut dyn Iterator<Item = &TrackId>,
+    ) -> Result<DurablePlaylistTracks>;
+
+    /// Whether this scan currently indexes `track` as a visible track.
+    fn indexes_track(&self, track: &TrackId) -> bool;
+}
+
+/// A playlist with unique songs can distinguish inserting a row from keeping an existing one.
+#[async_trait]
+pub trait PlaylistInsert: Send + Sync {
+    /// Returns true only when this operation inserted the song.
+    async fn insert_track(&self, playlist_id: &str, track: &TrackId) -> Result<bool>;
+}
+
 /// The listener can move tracks within an owned playlist, and the provider keeps the order.
 #[async_trait]
 pub trait PlaylistOrder: Send + Sync {
@@ -518,6 +563,10 @@ pub trait TrackClassification: Send + Sync {
     async fn classify(&self, ids: &[TrackId]) -> Result<Vec<(TrackId, ContentKind)>>;
 }
 
+/// Artists can carry a biography, so artist and song pages show an About the artist card. A
+/// provider without it, such as a folder of local files, has nothing to put on that card.
+pub struct ArtistBios;
+
 /// Tracks carry a play count worth a column of its own.
 pub struct Playcounts;
 
@@ -740,6 +789,8 @@ impl Feature for dyn EditorsPicks {}
 impl Feature for dyn ShelfPages {}
 impl Feature for dyn Pins {}
 impl Feature for dyn PlaylistCovers {}
+impl Feature for dyn PlaylistMigrations {}
+impl Feature for dyn PlaylistInsert {}
 impl Feature for dyn PlaylistOrder {}
 impl Feature for dyn OutsideInPlaylists {}
 impl Feature for dyn SongFavorites {}
@@ -776,3 +827,4 @@ impl Feature for SongArrival {}
 impl Feature for PlaylistArrival {}
 impl Feature for PublicService {}
 impl Feature for ReadsAhead {}
+impl Feature for ArtistBios {}

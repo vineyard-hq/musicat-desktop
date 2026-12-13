@@ -175,6 +175,12 @@ pub enum Command {
         id: String,
         added_by: Option<String>,
     },
+    /// Adds tracks to the end of the hand-made queue in arrival order, preserving repeated ids.
+    /// Providers whose remote protocol accepts one track at a time send them sequentially.
+    EnqueueBatch {
+        ids: Vec<String>,
+        added_by: Option<String>,
+    },
     /// Plays a collection or a track list, from this app's side only.
     Start(Start),
     /// Replaces what plays after the current track without restarting playback. History is not

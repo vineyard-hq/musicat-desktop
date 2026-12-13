@@ -12,8 +12,8 @@ use crate::chrome::Chrome;
 use crate::shared::blend::Joined;
 use crate::shared::format;
 use i18n::t;
-use music::features::{ArtistDossier, Attributed, Playcounts};
-use music::{ItemId, MediaKind, SavedArtist, Track};
+use music::features::{ArtistBios, ArtistDossier, Attributed, Playcounts};
+use music::{Artist, ItemId, MediaKind, SavedArtist, Track};
 use state::{AppSettings, ArtistDetail, Network, Origin, Playback, ProfileCheck, Shelf, Sonora};
 use ui::ActiveTheme as _;
 use ui::Listing as _;
@@ -1072,16 +1072,39 @@ impl ArtistView {
         )
     }
 
+    /// The About the artist card, left out when the artist's provider keeps no biographies and
+    /// neither native nor enriched information or actions are available.
     fn about(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let detail = self.detail.read(cx);
+        let shelf = Shelf::of(detail.id()?);
+        let has_bios = Sonora::global(cx)
+            .session
+            .read(cx)
+            .features_of(shelf)
+            .has::<ArtistBios>();
         let artist = detail.artist()?;
         let profiled = detail.biography();
+        // The profile's portrait is of the artist, where the songs only lend a cover.
+        let portrait = detail.portrait();
+        let dossier = detail.dossier();
+        let check = detail.profile_check(cx);
+        let can_link = detail.can_link(cx);
+        let presence = AboutPresence {
+            has_bios,
+            artist,
+            profiled,
+            portrait,
+            dossier,
+            check,
+            can_link,
+        };
+        if !presence.is_visible() {
+            return None;
+        }
         let biography = artist
             .biography
             .clone()
             .or_else(|| profiled.map(|biography| biography.value.clone()));
-        // The profile's portrait is of the artist, where the songs only lend a cover.
-        let portrait = detail.portrait();
         let cover = detail.cover().map(str::to_owned);
         // Say so when what the card shows from the profile came through a best-guess match.
         let guessed = portrait.is_some_and(|portrait| portrait.tentative)
@@ -1090,8 +1113,8 @@ impl ArtistView {
         // failed, or the artist is linked to no public profile. Asking again only means
         // something while there is a network to ask over, and linking is the owner's.
         let lost = Network::lost(cx);
-        let owner = detail.can_link(cx) && !detail.is_linking();
-        let (status, again) = match detail.profile_check(cx) {
+        let owner = can_link && !detail.is_linking();
+        let (status, again) = match check {
             ProfileCheck::Asking => (Some(t!("artist-about-looking")), None),
             ProfileCheck::Failed => (
                 Some(t!("artist-about-failed")),
@@ -1658,5 +1681,189 @@ fn link_label(kind: &str, url: &str) -> SharedString {
             .map(|host| host.trim_start_matches("www.").to_owned())
             .unwrap_or_default()
             .into(),
+    }
+}
+
+/// What determines whether the artist page's About the artist card has anything to show.
+struct AboutPresence<'a> {
+    has_bios: bool,
+    artist: &'a Artist,
+    profiled: Option<&'a Attributed>,
+    portrait: Option<&'a Attributed>,
+    dossier: Option<&'a ArtistDossier>,
+    check: ProfileCheck,
+    can_link: bool,
+}
+
+impl AboutPresence<'_> {
+    /// Whether the card should show: the provider keeps biographies, or native or enriched
+    /// information, attribution, lookup status or an owner linking action is available.
+    fn is_visible(&self) -> bool {
+        if self.has_bios {
+            return true;
+        }
+        let has_native_bio = self
+            .artist
+            .biography
+            .as_deref()
+            .is_some_and(|biography| !biography.trim().is_empty());
+        let has_profiled_bio = self
+            .profiled
+            .is_some_and(|bio| !bio.value.trim().is_empty());
+        let has_portrait = self
+            .portrait
+            .is_some_and(|portrait| !portrait.value.trim().is_empty());
+        let has_credit = self
+            .artist
+            .biography_credit
+            .as_ref()
+            .is_some_and(|credit| credit.license.is_some());
+        let has_dossier_info = self.dossier.is_some_and(|dossier| {
+            dossier.kind.is_some()
+                || dossier.area.is_some()
+                || dossier.active.is_some()
+                || !dossier.links.is_empty()
+                || dossier
+                    .portrait
+                    .as_ref()
+                    .is_some_and(|portrait| portrait.license.is_some())
+                || dossier
+                    .biography
+                    .as_ref()
+                    .is_some_and(|bio| !bio.value.trim().is_empty() || bio.license.is_some())
+        });
+        has_native_bio
+            || has_profiled_bio
+            || has_portrait
+            || has_credit
+            || has_dossier_info
+            || self.check != ProfileCheck::Settled
+            || self.can_link
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use music::features::ArtistLink;
+
+    use super::*;
+
+    fn empty_artist() -> Artist {
+        Artist {
+            name: "Local Artist".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hides_about_for_local_artist_without_enrichment_or_actions() {
+        let artist = empty_artist();
+        let presence = AboutPresence {
+            has_bios: false,
+            artist: &artist,
+            profiled: None,
+            portrait: None,
+            dossier: None,
+            check: ProfileCheck::Settled,
+            can_link: false,
+        };
+        assert!(!presence.is_visible());
+    }
+
+    #[test]
+    fn shows_about_when_provider_has_artist_bios() {
+        let artist = empty_artist();
+        let presence = AboutPresence {
+            has_bios: true,
+            artist: &artist,
+            profiled: None,
+            portrait: None,
+            dossier: None,
+            check: ProfileCheck::Settled,
+            can_link: false,
+        };
+        assert!(presence.is_visible());
+    }
+
+    #[test]
+    fn preserves_about_for_linked_profile_without_native_biography() {
+        let artist = empty_artist();
+        let portrait = Attributed {
+            value: "https://example.test/portrait.jpg".to_owned(),
+            source: "Wikimedia Commons".to_owned(),
+            license: Some("CC BY-SA 4.0".to_owned()),
+            ..Default::default()
+        };
+        let dossier = ArtistDossier {
+            id: "artist-1".to_owned(),
+            name: "Linked Artist".to_owned(),
+            area: Some("Reykjavik".to_owned()),
+            links: vec![ArtistLink {
+                kind: "official".to_owned(),
+                url: "https://example.test".to_owned(),
+            }],
+            portrait: Some(portrait.clone()),
+            ..Default::default()
+        };
+        let presence = AboutPresence {
+            has_bios: false,
+            artist: &artist,
+            profiled: None,
+            portrait: Some(&portrait),
+            dossier: Some(&dossier),
+            check: ProfileCheck::Settled,
+            can_link: false,
+        };
+        assert!(presence.is_visible());
+    }
+
+    #[test]
+    fn preserves_about_for_failed_lookup() {
+        let artist = empty_artist();
+        let presence = AboutPresence {
+            has_bios: false,
+            artist: &artist,
+            profiled: None,
+            portrait: None,
+            dossier: None,
+            check: ProfileCheck::Failed,
+            can_link: false,
+        };
+        assert!(presence.is_visible());
+    }
+
+    #[test]
+    fn preserves_about_for_unlinked_owner() {
+        let artist = empty_artist();
+        let presence = AboutPresence {
+            has_bios: false,
+            artist: &artist,
+            profiled: None,
+            portrait: None,
+            dossier: None,
+            check: ProfileCheck::Unlinked,
+            can_link: true,
+        };
+        assert!(presence.is_visible());
+    }
+
+    #[test]
+    fn hides_about_for_empty_settled_dossier_without_actions() {
+        let artist = empty_artist();
+        let dossier = ArtistDossier {
+            id: "artist-empty".to_owned(),
+            name: "Empty Dossier".to_owned(),
+            ..Default::default()
+        };
+        let presence = AboutPresence {
+            has_bios: false,
+            artist: &artist,
+            profiled: None,
+            portrait: None,
+            dossier: Some(&dossier),
+            check: ProfileCheck::Settled,
+            can_link: false,
+        };
+        assert!(!presence.is_visible());
     }
 }
