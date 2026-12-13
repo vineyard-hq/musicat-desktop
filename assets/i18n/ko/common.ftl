@@ -131,7 +131,7 @@ downloads-cancel-all = 모든 다운로드 취소
 app-sign-out = 로그아웃
 app-quit = 종료
 app-settings = 설정…
-app-hide = Sonora 숨기기
+app-hide = Musicat 숨기기
 app-hide-others = 다른 앱 숨기기
 app-show-all = 모두 보여주기
 app-edit = 편집
@@ -144,7 +144,7 @@ window-maximize = 최대화
 window-restore = 이전 크기로 복원
 
 # tray menu
-tray-show = Sonora 표시
+tray-show = Musicat 표시
 tray-play = 재생
 tray-pause = 일시정지
 
@@ -293,4 +293,4 @@ nav-return-top = 맨 위로 돌아가기
 
 # power
 wake-reason = 음악 재생 중
-autostart-reason = 로그인할 때 Sonora 열기
+autostart-reason = 로그인할 때 Musicat 열기

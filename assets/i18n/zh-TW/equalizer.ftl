@@ -62,7 +62,7 @@ equalizer-skipped-more = 以及另外 { $count ->
        *[other] { $count } 行
     }
 equalizer-skip-unknown-type = 未知的濾波器型別 { $name }
-equalizer-skip-unreadable = 不是 Sonora 能讀取的濾波器
+equalizer-skip-unreadable = 不是 Musicat 能讀取的濾波器
 equalizer-skip-no-frequency = 缺少頻率
 equalizer-skip-no-gain = 缺少增益
 equalizer-skip-no-width = 缺少 Q 值或頻寬
@@ -101,14 +101,14 @@ equalizer-overload-slight = 削波不足 0.1 dB
 equalizer-lower-preamp = 降低前級放大
 equalizer-level = 電平
 equalizer-status-bit-perfect = 位元完美
-equalizer-status-bit-perfect-detail = Sonora 輸出位元完美
+equalizer-status-bit-perfect-detail = Musicat 輸出位元完美
 equalizer-status-server = 隨後聲音伺服器會將其轉換為 { $khz } kHz
 equalizer-status-altered = 非位元完美，原因：
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = 音量
 equalizer-status-normalized = 響度標準化
-equalizer-status-direct = 由 Soloist 播放，不經過 Sonora
+equalizer-status-direct = 由 Soloist 播放，不經過 Musicat
 equalizer-status-rate = { $from } → { $to } kHz
 equalizer-status-bits = { $from } → { $to } 位元
 equalizer-status-float = 浮點 → { $to } 位元

@@ -116,7 +116,7 @@ playlist-create-shelf = 儲存到
 playlist-edit-title = 編輯播放清單
 playlist-cover-choose = 選擇圖片
 playlist-cover-remove = 移除封面
-playlist-cover-unopenable = Sonora 無法開啟此檔案
+playlist-cover-unopenable = Musicat 無法開啟此檔案
 playlist-cover-too-large = 這張圖片超過 40 MB
 playlist-cover-not-a-picture = 此檔案不是 JPEG、PNG 或 WebP 圖片
 
@@ -147,9 +147,9 @@ confirm-delete-track-files = { $count ->
    *[other] 這 { $count } 個檔案將從磁碟上永久刪除。此操作無法復原。
     }
 confirm-uninstall-widevine-title = 解除安裝 Widevine 模組？
-confirm-uninstall-widevine = Sonora 將刪除從 Google 下載的副本。在重新下載之前，Apple Music 的歌曲將無法播放。
+confirm-uninstall-widevine = Musicat 將刪除從 Google 下載的副本。在重新下載之前，Apple Music 的歌曲將無法播放。
 confirm-remove-soloist-title = 移除 Soloist？
-confirm-remove-soloist = Sonora 將刪除 Soloist 程式、你的 API 金鑰及其登入資訊。Spotify 將改回使用內建播放器。
+confirm-remove-soloist = Musicat 將刪除 Soloist 程式、你的 API 金鑰及其登入資訊。Spotify 將改回使用內建播放器。
 confirm-remove-downloads-title = 移除所有下載？
 confirm-remove-downloads = 你從所有服務下載的歌曲都將從此電腦上刪除。在重新下載之前，它們將改為線上串流。
 confirm-delete-named = 刪除「{ $name }」？此操作無法復原。
