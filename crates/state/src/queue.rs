@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
 use gpui::{App, Context, Entity};
-use logic::queue::{Order, Removed};
+use logic::queue::{Order, QueueEntry, Removed};
 use music::connect::QueuedTrack;
 use music::{ItemId, Track, TrackId};
 
@@ -347,9 +347,11 @@ impl Queue {
     }
 
     /// Restores removals newest first, clamping positions to today's queue. Occurrences already
-    /// played and recommendations from a replaced batch are not restored.
+    /// played, recommendations from a replaced batch, and upcoming automatic radio videos when
+    /// music videos are disabled are not restored.
     fn put_back(&mut self, removed: Vec<Taken>, cx: &mut Context<Self>) {
-        self.edit(cx, |order| order.put_back(removed));
+        let include_videos = self.settings.read(cx).include_music_videos();
+        self.edit(cx, |order| put_back_order(order, removed, include_videos));
     }
 
     pub fn next(&mut self, cx: &mut Context<Self>) -> Option<Track> {
@@ -384,17 +386,29 @@ fn filter_radio_order(order: &mut Order<Origin>) {
     order.filter_matching(is_filtered_radio_entry);
 }
 
+/// Restores removed entries into `order`, omitting upcoming automatic radio videos and marking
+/// restored automatic radio history entries as filtered when `include_videos` is `false`.
+fn put_back_order(order: &mut Order<Origin>, removed: Vec<Taken>, include_videos: bool) {
+    match include_videos {
+        true => order.put_back(removed),
+        false => order.put_back_excluding(removed, is_filtered_radio_entry),
+    }
+}
+
 /// Whether a queue entry is an automatic radio video or unclassified recommendation candidate
 /// that `filter_radio` excludes from future playback.
-fn is_filtered_radio_entry(track: &Track, kind: QueueKind, origin: Option<&Origin>) -> bool {
-    let automatic = match kind {
+fn is_filtered_radio_entry(entry: QueueEntry<'_, Origin>) -> bool {
+    if entry.manual {
+        return false;
+    }
+    let automatic = match entry.kind {
         QueueKind::Queued => false,
         QueueKind::Suggested => true,
-        QueueKind::Context => {
-            origin.is_some_and(|origin| origin.is_radio() && !is_radio_seed(track, origin))
-        }
+        QueueKind::Context => entry
+            .origin
+            .is_some_and(|origin| origin.is_radio() && !is_radio_seed(entry.track, origin)),
     };
-    automatic && !logic::station::automatic(track, false)
+    automatic && !logic::station::automatic(entry.track, false)
 }
 
 /// Whether `track` is the explicit seed of a track radio `origin`.
@@ -420,6 +434,7 @@ fn sync_stub(track: Track) -> Option<Stub> {
         explicit: track.explicit,
         from: None,
         kind: QueueKind::Context,
+        manual: false,
         recommended: false,
         released: track.release_date,
         ai: track.meta.ai,
@@ -430,7 +445,7 @@ fn sync_stub(track: Track) -> Option<Stub> {
 mod tests {
     use music::{ContentKind, ItemId, RadioSeed, Track, TrackId};
 
-    use super::{Order, Origin, QueuePlacement, filter_radio_order};
+    use super::{Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, put_back_order};
 
     fn track(id: &str, content_kind: ContentKind) -> Track {
         Track {
@@ -567,5 +582,115 @@ mod tests {
         filter_radio_order(&mut collection_radio);
         let names: Vec<_> = collection_radio.tracks().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["audio"]);
+    }
+
+    #[test]
+    fn filter_radio_preserves_manual_videos_after_shuffle_and_record_revive() {
+        let seed_id = TrackId::from("seed-video");
+        let origin = Origin::radio(&seed_id);
+
+        let mut order = Order::new(false);
+        order.start(
+            vec![
+                track("seed-video", ContentKind::Video),
+                track("auto-video", ContentKind::Video),
+                track("radio-audio", ContentKind::Song),
+            ],
+            0,
+            Some(origin.clone()),
+        );
+        order.insert(
+            [track("manual-next", ContentKind::Video)],
+            Some(origin.clone()),
+            QueuePlacement::Next,
+        );
+        order.insert(
+            [track("manual-last", ContentKind::Video)],
+            Some(origin),
+            QueuePlacement::Last,
+        );
+
+        // Shuffle demotes hand-queued entries to Context, but manual intent must survive.
+        order.set_shuffle(true);
+        let mut revived = Order::new(true);
+        revived.revive(order.record("test").unwrap());
+
+        filter_radio_order(&mut order);
+        let mut names: Vec<_> = order.upcoming().map(|t| t.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["manual-last", "manual-next", "radio-audio"]);
+
+        // Saving and reviving while shuffled also preserves manual videos across filtering.
+        filter_radio_order(&mut revived);
+        let mut revived_names: Vec<_> = revived.upcoming().map(|t| t.name.as_str()).collect();
+        revived_names.sort();
+        assert_eq!(revived_names, ["manual-last", "manual-next", "radio-audio"]);
+    }
+
+    #[test]
+    fn undo_omits_automatic_radio_videos_when_videos_are_disabled() {
+        let seed_id = TrackId::from("seed-video");
+        let origin = Origin::radio(&seed_id);
+
+        // Removing an upcoming automatic video then disabling videos blocks Undo from restoring it.
+        let mut order = Order::new(false);
+        order.start(
+            vec![
+                track("seed-video", ContentKind::Video),
+                track("auto-video", ContentKind::Video),
+                track("radio-audio", ContentKind::Song),
+            ],
+            0,
+            Some(origin.clone()),
+        );
+        order.insert(
+            [track("manual-video", ContentKind::Video)],
+            Some(origin.clone()),
+            QueuePlacement::Next,
+        );
+        order.set_shuffle(true);
+
+        let cleared = order.clear_upcoming();
+        filter_radio_order(&mut order);
+        put_back_order(&mut order, cleared, false);
+
+        let mut restored: Vec<_> = order.upcoming().map(|t| t.name.as_str()).collect();
+        restored.sort();
+        assert_eq!(restored, ["manual-video", "radio-audio"]);
+
+        // Re-enabling videos allows Undo to restore removed automatic videos.
+        let mut enabled = Order::new(false);
+        enabled.start(
+            vec![
+                track("seed-video", ContentKind::Video),
+                track("auto-video", ContentKind::Video),
+            ],
+            0,
+            Some(origin.clone()),
+        );
+        let removed = enabled.remove(QueuePosition::Upcoming(0)).unwrap();
+        put_back_order(&mut enabled, vec![removed], true);
+        let upcoming: Vec<_> = enabled.upcoming().map(|t| t.name.as_str()).collect();
+        assert_eq!(upcoming, ["auto-video"]);
+
+        // Undo of a removed history automatic video keeps history intact without replaying it.
+        let mut history = Order::new(false);
+        history.start(
+            vec![
+                track("seed-video", ContentKind::Video),
+                track("heard-auto-video", ContentKind::Video),
+                track("radio-audio", ContentKind::Song),
+            ],
+            2,
+            Some(origin),
+        );
+        let removed_past = history.remove(QueuePosition::Past(1)).unwrap();
+        filter_radio_order(&mut history);
+        put_back_order(&mut history, vec![removed_past], false);
+        let past: Vec<_> = history.past().map(|t| t.name.as_str()).collect();
+        assert_eq!(past, ["seed-video", "heard-auto-video"]);
+        assert_eq!(history.rewind().unwrap().name, "seed-video");
+        let looped: Vec<_> = history.tracks().map(|t| t.name.as_str()).collect();
+        assert_eq!(looped, ["seed-video", "radio-audio"]);
     }
 }

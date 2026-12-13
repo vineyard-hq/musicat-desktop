@@ -78,6 +78,9 @@ pub struct Stub {
     /// Provenance survives saving and replaying history.
     #[serde(skip_serializing_if = "QueueKind::is_context")]
     pub kind: QueueKind,
+    /// Whether the listener added or promoted this entry by hand, even when saved in context.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
     /// Whether the provider mixed the song in as a recommendation, as smart shuffle does.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub recommended: bool,
@@ -139,10 +142,23 @@ struct Entry<O> {
     track: Arc<Track>,
     origin: Option<O>,
     kind: QueueKind,
+    /// Whether the listener added or promoted this entry by hand, independent of its current
+    /// section.
+    manual: bool,
     /// Whether the provider mixed the song in as a recommendation, as smart shuffle does.
     recommended: bool,
     /// Whether this entry was filtered out of future playback while staying in history or current.
     filtered: bool,
+}
+
+/// Borrowed view of a queue entry's track and provenance for filtering predicates.
+pub struct QueueEntry<'a, O> {
+    pub track: &'a Track,
+    pub kind: QueueKind,
+    pub origin: Option<&'a O>,
+    /// Whether the listener added or promoted this entry by hand, even if its section later
+    /// changed (for example after shuffle mixes hand-queued entries into context).
+    pub manual: bool,
 }
 
 /// Where fetched tracks go in the queue.
@@ -226,8 +242,18 @@ impl<O> Entry<O> {
             track: Arc::new(track),
             origin,
             kind,
+            manual: kind == QueueKind::Queued,
             recommended: false,
             filtered: false,
+        }
+    }
+
+    fn view(&self) -> QueueEntry<'_, O> {
+        QueueEntry {
+            track: self.track.as_ref(),
+            kind: self.kind,
+            origin: self.origin.as_ref(),
+            manual: self.manual || self.kind == QueueKind::Queued,
         }
     }
 
@@ -273,6 +299,7 @@ fn stub(track: &Track) -> Option<Stub> {
         explicit: track.explicit,
         from: None,
         kind: QueueKind::Context,
+        manual: false,
         recommended: false,
         released: track.release_date,
         ai: track.meta.ai,
@@ -314,6 +341,7 @@ fn record<'a, O: Clone + PartialEq + 'a>(
     let mut save = |entry: &Entry<O>| {
         let mut stub = stub(&entry.track)?;
         stub.kind = entry.kind;
+        stub.manual = entry.manual || entry.kind == QueueKind::Queued;
         stub.recommended = entry.recommended;
         stub.from = entry.origin.as_ref().map(|origin| {
             match origins.iter().position(|known| known == origin) {
@@ -637,9 +665,11 @@ impl<O: Clone + PartialEq> Order<O> {
         let origins = resume.origins;
         let entry = |stub: Stub| {
             let kind = stub.kind;
+            let manual = stub.manual || kind == QueueKind::Queued;
             let recommended = stub.recommended;
             let origin = stub.from.and_then(|index| origins.get(index).cloned());
             Entry {
+                manual,
                 recommended,
                 ..Entry::new(hydrate(stub), origin, kind)
             }
@@ -649,6 +679,7 @@ impl<O: Clone + PartialEq> Order<O> {
         self.upcoming = resume.upcoming.into_iter().map(entry).collect();
         for entry in self.upcoming.iter_mut().take(resume.manual) {
             entry.kind = QueueKind::Queued;
+            entry.manual = true;
         }
         self.suggested += 1;
         if let Some(origin) = resume.origin {
@@ -935,19 +966,19 @@ impl<O: Clone + PartialEq> Order<O> {
         if ids.is_empty() {
             return;
         }
-        self.remove_matching(|track, _, _| track.id.as_ref().is_some_and(|id| ids.contains(id)));
+        self.remove_matching(|entry| entry.track.id.as_ref().is_some_and(|id| ids.contains(id)));
     }
 
     /// Removes matching occurrences from the remaining play order and its shuffle source.
     /// The same track can be queued by hand and recommended independently.
-    pub fn remove_matching(&mut self, remove: impl Fn(&Track, QueueKind, Option<&O>) -> bool) {
+    pub fn remove_matching(&mut self, remove: impl Fn(QueueEntry<'_, O>) -> bool) {
         let heard: HashSet<String> = self
             .past
             .iter()
             .chain(self.current.as_ref())
             .map(|entry| entry.uid.clone())
             .collect();
-        let marked = |entry: &Entry<O>| remove(&entry.track, entry.kind, entry.origin.as_ref());
+        let marked = |entry: &Entry<O>| remove(entry.view());
         let before = self.upcoming.len() + self.source.len();
         // shuffle lines up played songs again under their own uid, so upcoming is sifted alone
         self.upcoming.retain(|entry| !marked(entry));
@@ -962,8 +993,8 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Removes matching occurrences from what is still to come and from the shuffle and reset
     /// source, and marks matching occurrences already in history or currently playing so repeat
     /// will not replay them. History and the current track stay intact.
-    pub fn filter_matching(&mut self, remove: impl Fn(&Track, QueueKind, Option<&O>) -> bool) {
-        let marked = |entry: &Entry<O>| remove(&entry.track, entry.kind, entry.origin.as_ref());
+    pub fn filter_matching(&mut self, remove: impl Fn(QueueEntry<'_, O>) -> bool) {
+        let marked = |entry: &Entry<O>| remove(entry.view());
         let before = self.upcoming.len() + self.source.len();
         self.upcoming.retain(|entry| !marked(entry));
         self.source.retain(|entry| !marked(entry));
@@ -1205,8 +1236,11 @@ impl<O: Clone + PartialEq> Order<O> {
                         .and_then(|before| before.origin.clone())
                         .or_else(|| origin.clone()),
                 };
+                let manual = kind == QueueKind::Queued
+                    || before.as_ref().is_some_and(|before| before.manual);
                 let uid = before.map_or_else(queue_uid, |before| before.uid);
                 Entry {
+                    manual,
                     recommended: listed.recommended,
                     ..Entry::with_uid(uid, track, from, kind)
                 }
@@ -1225,6 +1259,7 @@ impl<O: Clone + PartialEq> Order<O> {
             .collect();
         if let Some(entry) = self.current.as_mut() {
             entry.kind = current.as_ref().map_or(QueueKind::Context, QueueKind::of);
+            entry.manual |= entry.kind == QueueKind::Queued;
             entry.recommended = current.is_some_and(|listed| listed.recommended);
         }
         // only the collection's own songs belong in its order, or a shuffle would deal a queued,
@@ -1338,7 +1373,11 @@ impl<O: Clone + PartialEq> Order<O> {
                 (at, kind)
             }
         };
-        self.insert_entries(at, tagged(tracks, origin, kind));
+        let entries = tagged(tracks, origin, kind).map(|mut entry| {
+            entry.manual = true;
+            entry
+        });
+        self.insert_entries(at, entries);
         self.changed();
     }
 
@@ -1402,12 +1441,14 @@ impl<O: Clone + PartialEq> Order<O> {
             .skip(to + 1)
             .any(|entry| entry.kind != QueueKind::Suggested);
         if let Some(entry) = self.upcoming.get_mut(to) {
+            let promoted = joins || (entry.kind == QueueKind::Suggested && in_body);
             entry.kind = match (joins, entry.kind) {
                 (true, _) => QueueKind::Queued,
                 (false, QueueKind::Queued) => QueueKind::Context,
                 (false, QueueKind::Suggested) if in_body => QueueKind::Context,
                 (false, kind) => kind,
             };
+            entry.manual |= promoted;
             // a hand-queued song is no longer the collection's, or a reshuffle would bring it
             // back from the collection a second time
             if entry.kind == QueueKind::Queued {
@@ -1442,37 +1483,58 @@ impl<O: Clone + PartialEq> Order<O> {
     /// played and recommendations from a replaced batch are not restored. A song taken from the
     /// history goes back there unless the queue holds that occurrence again by then.
     pub fn put_back(&mut self, removed: Vec<Removed<O>>) {
+        self.put_back_excluding(removed, |_| false);
+    }
+
+    /// Restores removals newest first while excluding upcoming entries that match `exclude`, and
+    /// marking matching history entries as filtered so they cannot reappear in future playback.
+    pub fn put_back_excluding(
+        &mut self,
+        removed: Vec<Removed<O>>,
+        exclude: impl Fn(QueueEntry<'_, O>) -> bool,
+    ) {
         // A reset or shuffle may have restored the same occurrence already. Identities
         // distinguish those from separate additions of the same song.
-        let restoring: HashSet<_> = removed
+        let restoring: HashSet<&str> = removed
             .iter()
-            .filter(|taken| !taken.played)
-            .map(|taken| &taken.entry.uid)
+            .filter(|taken| !taken.played && !exclude(taken.entry.view()))
+            .map(|taken| taken.entry.uid.as_str())
             .collect();
+        let before_upcoming = self.upcoming.len();
         self.upcoming
-            .retain(|entry| !restoring.contains(&entry.uid));
+            .retain(|entry| !restoring.contains(entry.uid.as_str()));
+        let mut changed = self.upcoming.len() != before_upcoming;
         for Removed {
-            entry,
+            mut entry,
             index,
             batch,
             played,
         } in removed.into_iter().rev()
         {
+            let excluded = exclude(entry.view());
             if played {
+                if excluded {
+                    entry.filtered = true;
+                }
                 if self.position(&entry.uid).is_none() {
                     self.past.insert(index.min(self.past.len()), entry);
+                    changed = true;
                 }
                 continue;
             }
-            if (entry.kind == QueueKind::Suggested && batch != self.suggested)
+            if excluded
+                || (entry.kind == QueueKind::Suggested && batch != self.suggested)
                 || self.current_uid() == Some(&entry.uid)
                 || self.past.iter().any(|played| played.uid == entry.uid)
             {
                 continue;
             }
             self.upcoming.insert(index.min(self.upcoming.len()), entry);
+            changed = true;
         }
-        self.changed();
+        if changed {
+            self.changed();
+        }
     }
 
     /// Moves on to the next song and answers it, or nothing when the queue has run out.
@@ -1681,8 +1743,8 @@ mod tests {
         order.insert([video], None, super::QueuePlacement::Next);
         let mut restored = super::Order::new(false);
         restored.revive(order.record("test").unwrap());
-        restored.remove_matching(|track, kind, _| {
-            kind != super::QueueKind::Queued && !crate::station::automatic(track, false)
+        restored.remove_matching(|entry| {
+            !entry.manual && !crate::station::automatic(entry.track, false)
         });
         restored.set_shuffle(true);
         restored.set_shuffle(false);
@@ -1700,6 +1762,7 @@ mod tests {
             track: Arc::new(track(id)),
             origin: None,
             kind: super::QueueKind::Context,
+            manual: false,
             recommended: false,
             filtered: false,
         }
@@ -2204,7 +2267,7 @@ mod tests {
             2,
             Some("radio"),
         );
-        order.filter_matching(|t, _, _| t.content_kind == music::ContentKind::Video);
+        order.filter_matching(|entry| entry.track.content_kind == music::ContentKind::Video);
         assert_eq!(
             order.select(super::QueuePosition::Past(0)).unwrap().name,
             "video"
@@ -2220,7 +2283,7 @@ mod tests {
         // When only a filtered current track exists, rewind returns None without dropping it.
         let mut only_video = super::Order::new(false);
         only_video.start(vec![video.clone()], 0, Some("radio"));
-        only_video.filter_matching(|track, _, _| track.content_kind == music::ContentKind::Video);
+        only_video.filter_matching(|entry| entry.track.content_kind == music::ContentKind::Video);
         assert_eq!(only_video.current().unwrap().name, "auto-video");
         assert!(only_video.rewind().is_none());
         assert_eq!(only_video.current().unwrap().name, "auto-video");
@@ -2232,5 +2295,58 @@ mod tests {
         order.remove_upcoming(&[TrackId::from("auto-video")]);
         order.set_shuffle(true);
         assert!(order.upcoming().any(|t| t.name == "auto-video"));
+    }
+
+    #[test]
+    fn manual_intent_survives_shuffle_move_rewind_and_revive() {
+        let mut manual_video = track("manual-video");
+        manual_video.content_kind = music::ContentKind::Video;
+        let mut auto_video = track("auto-video");
+        auto_video.content_kind = music::ContentKind::Video;
+
+        let mut order = super::Order::new(false);
+        order.start(vec![track("seed"), auto_video], 0, Some("radio"));
+        order.insert([manual_video], Some("radio"), super::QueuePlacement::Next);
+
+        // Dragging out of the hand-queued run changes QueueKind to Context, not manual intent.
+        order.move_upcoming_to_gap(0, 2);
+        assert_eq!(
+            order.kind(super::QueuePosition::Upcoming(1)),
+            Some(super::QueueKind::Context)
+        );
+        order.set_shuffle(true);
+
+        let mut revived = super::Order::new(true);
+        revived.revive(order.record("test").unwrap());
+        revived.filter_matching(|entry| {
+            !entry.manual && entry.track.content_kind == music::ContentKind::Video
+        });
+        let upcoming: Vec<_> = revived.upcoming().map(|t| t.name.as_str()).collect();
+        assert_eq!(upcoming, ["manual-video"]);
+
+        // Repeat (rewind) moves manual entries into Context too, without dropping manual intent.
+        revived.rewind();
+        revived.filter_matching(|entry| {
+            !entry.manual && entry.track.content_kind == music::ContentKind::Video
+        });
+        assert!(revived.tracks().any(|t| t.name == "manual-video"));
+    }
+
+    #[test]
+    fn put_back_excluding_skips_excluded_upcoming_without_bumping_revision() {
+        let mut video = track("auto-video");
+        video.content_kind = music::ContentKind::Video;
+
+        let mut order = super::Order::new(false);
+        order.start(vec![track("seed"), video], 0, Some("radio"));
+        let removed = order.remove(super::QueuePosition::Upcoming(0)).unwrap();
+        let revision = order.revision();
+
+        order.put_back_excluding(vec![removed], |entry| {
+            !entry.manual && entry.track.content_kind == music::ContentKind::Video
+        });
+
+        assert_eq!(order.revision(), revision);
+        assert_eq!(order.upcoming().count(), 0);
     }
 }
