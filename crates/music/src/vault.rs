@@ -286,10 +286,7 @@ impl Vault {
             Ok(())
         });
         if let Err(error) = written {
-            log::warn!(
-                "vault: cannot note a {provider} {} to clear later: {error:#}",
-                place.label()
-            );
+            log::warn!("vault: cannot record a deferred clear: {error:#}");
         }
     }
 
@@ -684,7 +681,7 @@ impl Shelf {
         let pending = match self.begin(place, id, variant, Box::new(facts)) {
             Ok(pending) => pending,
             Err(error) => {
-                log::debug!("vault: not keeping a {} track: {error:#}", self.provider);
+                log::debug!("vault: not keeping a track: {error:#}");
                 None
             }
         };
@@ -751,10 +748,7 @@ impl Shelf {
         }
         copy(kept, pending)?;
         fs::remove_file(old).ok();
-        log::debug!(
-            "vault: rewrote a sealed {} download as a file",
-            self.provider
-        );
+        log::debug!("vault: rewrote a sealed download as a file");
         Ok(())
     }
 
@@ -779,9 +773,9 @@ impl Shelf {
             return;
         };
         match fs::remove_file(path) {
-            Ok(()) => log::debug!("vault: removed a {} download", self.provider),
+            Ok(()) => log::debug!("vault: removed a download"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => log::warn!("vault: cannot remove a {} download: {error}", self.provider),
+            Err(error) => log::warn!("vault: cannot remove a download: {error}"),
         }
     }
 
@@ -972,10 +966,7 @@ impl Shelf {
     pub fn demote(&self, demotion: Demotion, variant: impl FnOnce(&[u8]) -> Option<String>) {
         let demoted = self.move_to_cache(&demotion, variant);
         if let Err(error) = &demoted {
-            log::warn!(
-                "vault: cannot move a {} download to the cache: {error:#}",
-                self.provider
-            );
+            log::warn!("vault: cannot move a download to the cache: {error:#}");
         }
         let id = demotion.id.as_str();
         let key = self.track_key(id);
@@ -1030,7 +1021,7 @@ impl Shelf {
             born.generation = demotion.generation;
         }
         copy(kept, pending)?;
-        log::debug!("vault: moved a {} download to the cache", self.provider);
+        log::debug!("vault: moved a download to the cache");
         Ok(Some(moved))
     }
 
@@ -1057,7 +1048,7 @@ impl Shelf {
         };
         match fs::remove_file(path) {
             Ok(()) => {
-                log::debug!("vault: forgot a cached {} track", self.provider);
+                log::debug!("vault: forgot a cached track");
                 *self
                     .vault
                     .used
@@ -1065,10 +1056,7 @@ impl Shelf {
                     .unwrap_or_else(|held| held.into_inner()) = None;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => log::warn!(
-                "vault: cannot forget a cached {} track: {error}",
-                self.provider
-            ),
+            Err(error) => log::warn!("vault: cannot forget a cached track: {error}"),
         }
     }
 
@@ -1099,10 +1087,7 @@ impl Shelf {
                 Some(kept)
             }
             Err(error) => {
-                log::warn!(
-                    "vault: dropping a damaged {} track: {error:#}",
-                    self.provider
-                );
+                log::warn!("vault: dropping a damaged track: {error:#}");
                 fs::remove_file(&path).ok();
                 None
             }
@@ -1119,10 +1104,7 @@ impl Shelf {
             .context("the vault is locked")?;
         copy(kept, pending)?;
         fs::remove_file(cached).ok();
-        log::debug!(
-            "vault: moved a cached {} track to the downloads",
-            self.provider
-        );
+        log::debug!("vault: moved a cached track to the downloads");
         self.find_download(id).context("the download does not open")
     }
 
@@ -1158,7 +1140,7 @@ impl Shelf {
         let at = read.iter().position(|byte| *byte == b'\n')?;
         let name = std::str::from_utf8(&read[..at]).ok()?;
         if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
-            log::warn!("vault: a {} index names no usable file", self.provider);
+            log::warn!("vault: a download index names no usable file");
             return None;
         }
         let path = self.downloads().join(name);
@@ -1197,13 +1179,10 @@ impl Shelf {
             return;
         };
         match fs::remove_file(&path) {
-            Ok(()) => log::debug!("vault: removed a plain {} download", self.provider),
+            Ok(()) => log::debug!("vault: removed a plain download"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                log::warn!(
-                    "vault: cannot remove a plain {} download: {error}",
-                    self.provider
-                );
+                log::warn!("vault: cannot remove a plain download: {error}");
                 return;
             }
         }
