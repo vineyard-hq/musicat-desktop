@@ -1,3 +1,6 @@
+use std::io;
+use std::path::Path;
+
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Global, Render, SharedString, Window, div};
 use i18n::t;
@@ -179,15 +182,45 @@ impl Confirm {
                     if let Ok((_, ref deleted)) = result
                         && !deleted.is_empty()
                     {
-                        cx.update(|cx| {
-                            if library.read(cx).shelf_epoch(Shelf::Local) != epoch {
-                                return;
+                        let try_apply = |expected, ids: &[TrackId], cx: &mut App| {
+                            let current = library.read(cx).shelf_epoch(Shelf::Local);
+                            if current != expected {
+                                return Some(current);
                             }
-                            library
-                                .update(cx, |library, cx| library.hide_local_tracks(deleted, cx));
-                            playback
-                                .update(cx, |playback, cx| playback.remove_from_queue(deleted, cx));
-                        });
+                            library.update(cx, |library, cx| library.hide_local_tracks(ids, cx));
+                            playback.update(cx, |playback, cx| playback.remove_from_queue(ids, cx));
+                            None
+                        };
+                        if let Some(mut current) = cx.update(|cx| try_apply(epoch, deleted, cx)) {
+                            // A new scan may have seen a replacement at the same path. Apply each
+                            // check before inspecting the next file in the batch.
+                            for id in deleted {
+                                loop {
+                                    let candidate = id.clone();
+                                    match io
+                                        .spawn_blocking(move || {
+                                            confirmed_missing(&candidate, Path::try_exists)
+                                        })
+                                        .await
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => break,
+                                        Err(error) => {
+                                            log::warn!(
+                                                "local: deletion reconciliation failed: {error}"
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    let Some(next) = cx.update(|cx| {
+                                        try_apply(current, std::slice::from_ref(id), cx)
+                                    }) else {
+                                        break;
+                                    };
+                                    current = next;
+                                }
+                            }
+                        }
                     }
                     match result {
                         Ok((failed, _)) if failed > 0 => {
@@ -259,5 +292,30 @@ impl Render for Confirm {
             .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .on_submit(cx.listener(|this, _, window, cx| this.apply(window, cx)))
             .into_any_element()
+    }
+}
+
+/// Treats a replacement or an inaccessible path as unsafe to remove from the new scan.
+fn confirmed_missing(id: &TrackId, exists: impl FnOnce(&Path) -> io::Result<bool>) -> bool {
+    id.local()
+        .is_some_and(|path| matches!(exists(path), Ok(false)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_missing_keeps_only_absent_local_paths() {
+        let id = TrackId::Local("/music/song.flac".into());
+        assert!(confirmed_missing(&id, |_| Ok(false)));
+        assert!(!confirmed_missing(&id, |_| Ok(true)));
+        assert!(!confirmed_missing(&id, |_| Err(
+            io::ErrorKind::PermissionDenied.into()
+        )));
+        assert!(!confirmed_missing(
+            &TrackId::Provider("song".into()),
+            |_| Ok(false)
+        ));
     }
 }

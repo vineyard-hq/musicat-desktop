@@ -1376,7 +1376,7 @@ impl SearchView {
                 let search = self.search.clone();
                 let query = search.read(cx).query().to_owned();
                 let retry: Box<dyn Fn(&mut App)> = Box::new(move |cx| {
-                    search.update(cx, |search, cx| search.ask(&query, cx));
+                    search.update(cx, |search, cx| search.submit(&query, None, cx));
                 });
                 ("search-lost", reason, retry)
             }

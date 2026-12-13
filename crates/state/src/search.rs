@@ -222,6 +222,27 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
+    /// A credit without an ID joins the first streaming artist with that name, as in Tallies.
+    fn credits_artist(&self, artist: &ArtistHit) -> bool {
+        let named = self
+            .artists
+            .iter()
+            .find(|row| row.name == artist.name && !row.id.is_local());
+        self.tracks
+            .iter()
+            .flat_map(|track| track.artist_refs.iter())
+            .any(|credit| {
+                !credit.channel
+                    && match &credit.id {
+                        Some(id) => artist.id.as_ref() == Some(id),
+                        None => {
+                            credit.name == artist.name
+                                && named.map(|row| &row.id) == artist.id.as_ref()
+                        }
+                    }
+            })
+    }
+
     fn clear(&mut self) {
         self.tracks.clear();
         self.albums.clear();
@@ -983,8 +1004,16 @@ impl Search {
             let found = {
                 let preview_loop = async {
                     let mut pending = None;
-                    while let Some(part) = updates.recv().await {
-                        let mut parts = vec![part];
+                    let mut rerank = false;
+                    loop {
+                        let mut parts = Vec::new();
+                        if !rerank {
+                            let Some(part) = updates.recv().await else {
+                                break;
+                            };
+                            parts.push(part);
+                        }
+                        rerank = false;
                         while let Ok(more) = updates.try_recv() {
                             parts.push(more);
                         }
@@ -1025,6 +1054,8 @@ impl Search {
                                 return false;
                             }
                             if this.rank_generation != generation {
+                                // The shelf changed, but these provider parts still belong to the query.
+                                rerank = true;
                                 return true;
                             }
                             pin_linked(&mut hits, this.linked.as_ref());
@@ -1273,9 +1304,9 @@ impl Search {
         self.ranking = None;
     }
 
-    /// Merges `found` into `catalog`, drops any streamed `preview_hits`, and drops stale provider
-    /// `hits` (keeping library hits, local rows, stations and `linked`) when a retry replaces a
-    /// previously populated category.
+    /// Merges `found` into `catalog`, drops any streamed `preview_hits`, and withdraws stale
+    /// provider `hits` from replaced categories while preserving library hits, local rows,
+    /// stations, `linked` and rows still backed by unchanged failed categories.
     fn accept_catalog(
         catalog: &mut Catalog,
         hits: &mut Vec<Hit>,
@@ -1285,6 +1316,10 @@ impl Search {
         found: Found,
     ) -> Vec<String> {
         let replaced_populated = catalog.replaces_populated(&found);
+        let salvaged_tracks = !catalog.tracks.is_empty() && found.tracks.is_err();
+        let salvaged_albums = !catalog.albums.is_empty() && found.albums.is_err();
+        let salvaged_playlists = !catalog.playlists.is_empty() && found.playlists.is_err();
+        let salvaged_artists = !catalog.artists.is_empty() && found.artists.is_err();
         let trouble = catalog.merge(found);
         *preview_hits = None;
         if replaced_populated {
@@ -1292,6 +1327,26 @@ impl Search {
                 hit.is_local()
                     || matches!(hit, Hit::Station(_))
                     || library_keys.contains(&hit.key())
+                    || match hit {
+                        Hit::Song(_) => salvaged_tracks,
+                        Hit::Playlist(_) => salvaged_playlists,
+                        Hit::Album(album) => {
+                            (salvaged_albums && catalog.albums.iter().any(|row| row.id == album.id))
+                                || (salvaged_tracks
+                                    && catalog
+                                        .tracks
+                                        .iter()
+                                        .any(|track| track.album_id.as_ref() == Some(&album.id)))
+                        }
+                        Hit::Artist(artist) => {
+                            (salvaged_artists
+                                && artist.id.as_ref().is_some_and(|id| {
+                                    catalog.artists.iter().any(|row| &row.id == id)
+                                }))
+                                || (salvaged_tracks && catalog.credits_artist(artist))
+                        }
+                        Hit::Station(_) => true,
+                    }
             });
             pin_linked(hits, linked);
         }
@@ -3970,6 +4025,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mixed_partial_retry_preserves_salvaged_categories_and_withdraws_replaced_rows() {
+        let artist = SavedArtist {
+            id: ItemId::provider("dora"),
+            name: "Дора".into(),
+            ..Default::default()
+        };
+        let mut catalog = Catalog {
+            artists: vec![artist.clone()],
+            tracks: vec![dora()],
+            albums: vec![Album {
+                id: ItemId::provider("studio"),
+                name: "Дора Studio".into(),
+                ..Default::default()
+            }],
+            ..Catalog::default()
+        };
+        let mut hits = super::rank(&[], &[], &[], &[], &catalog, &HashMap::new(), "дора");
+        assert_eq!(titles(&hits), ["Дорога"]);
+        assert_eq!(count(&hits, Kind::Album), 2);
+
+        // The album response drops the studio album. Tracks failed, so the song and
+        // the album and artist credited on that song still belong to the answer.
+        Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &HashSet::new(),
+            &mut None,
+            None,
+            Found {
+                albums: Ok(Vec::new()),
+                artists: Ok(vec![artist]),
+                ..Found::failed(anyhow::anyhow!("offline"))
+            },
+        );
+        assert_eq!(titles(&hits), ["Дорога"]);
+        assert_eq!(count(&hits, Kind::Album), 1);
+        assert!(
+            hits.iter()
+                .any(|hit| matches!(hit, Hit::Album(album) if album.name == "Дорадура"))
+        );
+        assert_eq!(count(&hits, Kind::Artist), 1);
+    }
     #[test]
     fn hidden_local_tracks_drop_from_hits_and_catalog() {
         let deleted_id = TrackId::Local(std::path::PathBuf::from("/music/deleted.flac"));
