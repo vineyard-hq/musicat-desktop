@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -10,8 +11,8 @@ use ui::{
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, DragMoveEvent, Entity, FontWeight, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, ScrollHandle, SharedString, svg,
+    AnyElement, App, Bounds, Context, DragMoveEvent, Entity, FontWeight, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, svg,
 };
 use gpui::{Window, div, px};
 use music::features::OutsideInPlaylists;
@@ -531,18 +532,22 @@ impl SidebarLeft {
             // out of reach above the first entry.
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<DraggedPin>, _, cx| {
-                    // A selection only goes into playlists, so it never takes a place in the list.
-                    if !event.bounds.contains(&event.event.position)
-                        || event.drag(cx).is_group()
-                        || this.drop_gap == Some(0)
-                    {
+                    if !event.bounds.contains(&event.event.position) {
                         return;
                     }
-                    this.drop_gap = Some(0);
-                    this.drop_into = None;
-                    cx.notify();
+                    // A selection only goes into playlists, so it never takes a place in the list.
+                    let gap = (!event.drag(cx).is_group()).then_some(0);
+                    if this.drop_gap != gap || this.drop_into.is_some() {
+                        this.drop_gap = gap;
+                        this.drop_into = None;
+                        cx.notify();
+                    }
                 }),
             )
+            .on_drop(cx.listener(|this, dragged: &DraggedPin, window, cx| {
+                let gap = (!dragged.is_group()).then_some(0);
+                this.finish_drop(dragged, None, gap, window, cx);
+            }))
             .into_any_element()
     }
 
@@ -653,6 +658,9 @@ impl SidebarLeft {
         let active = station.is_none() && destination == self.trail.read(cx).current();
         let opened = pin.clone();
         let target = pin.clone();
+        let drop_target = pin.clone();
+        let row_bounds = Rc::new(Cell::new(Bounds::default()));
+        let drop_bounds = row_bounds.clone();
         let aimed = self.drop_into.as_ref() == Some(&pin);
         let held = index < count;
         // Only worth marking when the library sits alongside, since otherwise every row is a pin.
@@ -739,32 +747,58 @@ impl SidebarLeft {
             )
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<DraggedPin>, _, cx| {
-                    let Some(gap) = drop_gap(event.bounds, event.event.position, index) else {
+                    if drop_gap(event.bounds, event.event.position, index).is_none() {
                         // A fast move can skip the edges, so the row lets go of its aim itself.
                         if this.drop_into.as_ref() == Some(&target) {
                             this.drop_into = None;
                             cx.notify();
                         }
                         return;
-                    };
+                    }
                     let dragged = event.drag(cx);
-                    let into = (drop_into(event.bounds, event.event.position)
-                        && this.accepts(dragged, &target, cx))
-                    .then(|| target.clone());
-                    let gap = match (&into, dragged.is_group(), held) {
-                        (Some(_), _, _) | (None, true, _) => None,
-                        (None, false, true) => Some(gap),
-                        (None, false, false) => Some(count),
+                    let slot = RowSlot {
+                        bounds: event.bounds,
+                        index,
+                        held,
+                        count,
                     };
+                    let (into, gap) = row_drop_target(
+                        slot,
+                        event.event.position,
+                        &target,
+                        dragged.is_group(),
+                        || this.accepts(dragged, &target, cx),
+                    );
                     if this.drop_gap != gap || this.drop_into != into {
                         this.drop_gap = gap;
                         this.drop_into = into;
                         cx.notify();
                     }
                 }),
-            );
+            )
+            .on_drop(cx.listener(move |this, dragged: &DraggedPin, window, cx| {
+                let slot = RowSlot {
+                    bounds: drop_bounds.get(),
+                    index,
+                    held,
+                    count,
+                };
+                let (into, gap) = row_drop_target(
+                    slot,
+                    window.mouse_position(),
+                    &drop_target,
+                    dragged.is_group(),
+                    || this.accepts(dragged, &drop_target, cx),
+                );
+                this.finish_drop(dragged, into, gap, window, cx);
+            }));
 
         div()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(first) = bounds.first() {
+                    row_bounds.set(*first);
+                }
+            })
             .id(SharedString::from(format!("pinned-slot-{key}")))
             .role(Role::ListItem)
             .aria_position_in_set(index + 1)
@@ -885,6 +919,31 @@ impl SidebarLeft {
         }
     }
 
+    /// Completes a pin drop onto the sidebar: into `into` when the pointer landed in an editable
+    /// playlist row's centre, else as a pin at `gap` (ignored for a song selection).
+    fn finish_drop(
+        &mut self,
+        dragged: &DraggedPin,
+        into: Option<Pin>,
+        gap: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dropping = false;
+        self.drop_gap = None;
+        self.drop_into = None;
+        match (into, dragged.is_group()) {
+            (Some(playlist), true) => self.add_all_into(&playlist, &dragged.pins(), cx),
+            (Some(playlist), false) => self.add_into(&playlist, &dragged.pins()[0], window, cx),
+            (None, true) => {}
+            (None, false) => {
+                let pin = dragged.pin.clone().origin(None).payload(None);
+                self.pins.update(cx, |pins, cx| pins.place(pin, gap, cx));
+            }
+        }
+        cx.notify();
+    }
+
     fn persist(&self, cx: &mut Context<Self>) {
         let width = self.width / px(1.);
         let open = self.open;
@@ -965,19 +1024,7 @@ impl Render for SidebarLeft {
             )
             .on_drop(cx.listener(|this, dragged: &DraggedPin, window, cx| {
                 let gap = this.drop_gap.take();
-                this.dropping = false;
-                match (this.drop_into.take(), dragged.is_group()) {
-                    (Some(playlist), true) => this.add_all_into(&playlist, &dragged.pins(), cx),
-                    (Some(playlist), false) => {
-                        this.add_into(&playlist, &dragged.pins()[0], window, cx)
-                    }
-                    (None, true) => {}
-                    (None, false) => {
-                        let pin = dragged.pin.clone().origin(None).payload(None);
-                        this.pins.update(cx, |pins, cx| pins.place(pin, gap, cx));
-                    }
-                }
-                cx.notify();
+                this.finish_drop(dragged, None, gap, window, cx);
             }))
             .when(!self.is_open() && !self.lingering, |this| this.hidden())
             .bg(sidebar_bg)
@@ -1218,15 +1265,43 @@ fn prepare_playlist_drop(
     PlaylistDrop { addition, rejected }
 }
 
+/// The row-local geometry of a pinned or library entry during a drag.
+#[derive(Clone, Copy)]
+struct RowSlot {
+    bounds: Bounds<Pixels>,
+    index: usize,
+    held: bool,
+    count: usize,
+}
+
+/// Resolves whether a pointer at `position` over `slot` lands inside `target` (when `accepts`)
+/// or at a pin-list gap (never for a song selection).
+fn row_drop_target(
+    slot: RowSlot,
+    position: Point<Pixels>,
+    target: &Pin,
+    is_group: bool,
+    accepts: impl FnOnce() -> bool,
+) -> (Option<Pin>, Option<usize>) {
+    let into = (drop_into(slot.bounds, position) && accepts()).then(|| target.clone());
+    let gap = match (&into, is_group, slot.held) {
+        (Some(_), _, _) | (None, true, _) => None,
+        (None, false, true) => drop_gap(slot.bounds, position, slot.index),
+        (None, false, false) => Some(slot.count),
+    };
+    (into, gap)
+}
+
 #[cfg(test)]
 mod tests {
+    use gpui::{Bounds, point, px, size};
     use music::{Track, TrackId};
     use state::{Addition, Shelf};
     use ui::{Pin, PinKind};
 
     use crate::shared::pins::Pinned as _;
 
-    use super::{prepare_playlist_drop, song_accepted};
+    use super::{RowSlot, prepare_playlist_drop, row_drop_target, song_accepted};
 
     fn song(id: TrackId, name: &str) -> Pin {
         Track {
@@ -1286,6 +1361,59 @@ mod tests {
         assert!(
             !song_accepted(&bare_outside, Shelf::Streaming, |s| s == "youtube"),
             "an outside song without full metadata cannot be added to a playlist"
+        );
+    }
+
+    #[test]
+    fn playlist_row_drop_validates_release_position() {
+        let slot = RowSlot {
+            bounds: Bounds::new(point(px(0.), px(100.)), size(px(200.), px(40.))),
+            index: 2,
+            held: true,
+            count: 4,
+        };
+        let playlist = Pin::new(PinKind::Playlist, "pl-a", "Playlist A");
+        let center = point(px(100.), px(120.));
+        let top_edge = point(px(100.), px(105.));
+        let bottom_edge = point(px(100.), px(135.));
+        let header = point(px(100.), px(50.));
+
+        assert_eq!(
+            row_drop_target(slot, center, &playlist, true, || true),
+            (Some(playlist.clone()), None)
+        );
+        assert_eq!(
+            row_drop_target(slot, header, &playlist, true, || true),
+            (None, None)
+        );
+        assert_eq!(
+            row_drop_target(slot, top_edge, &playlist, true, || true),
+            (None, None)
+        );
+        assert_eq!(
+            row_drop_target(slot, center, &playlist, true, || false),
+            (None, None)
+        );
+
+        assert_eq!(
+            row_drop_target(slot, center, &playlist, false, || true),
+            (Some(playlist.clone()), None)
+        );
+        assert_eq!(
+            row_drop_target(slot, top_edge, &playlist, false, || true),
+            (None, Some(2))
+        );
+        assert_eq!(
+            row_drop_target(slot, bottom_edge, &playlist, false, || true),
+            (None, Some(3))
+        );
+        let unheld = RowSlot {
+            held: false,
+            ..slot
+        };
+        assert_eq!(
+            row_drop_target(unheld, top_edge, &playlist, false, || true),
+            (None, Some(4))
         );
     }
 }

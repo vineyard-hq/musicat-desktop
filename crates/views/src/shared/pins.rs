@@ -11,7 +11,14 @@ impl Pinned for Track {
     fn pin(&self) -> Option<Pin> {
         let pin = track_pin(self)?;
         Some(match pin.kind {
-            PinKind::Song => pin.payload(Some(DragPayload::new(self.clone()))),
+            PinKind::Song => {
+                // Drop prior queue or playlist attribution so a dragged song is credited fresh.
+                let mut track = self.clone();
+                if track.meta.added_by.is_some() {
+                    track.meta.edit(|meta| meta.added_by = None);
+                }
+                pin.payload(Some(DragPayload::new(track)))
+            }
             _ => pin,
         })
     }
@@ -103,4 +110,36 @@ pub(crate) fn leaving(tag: &DragOrigin) -> Option<Leaving> {
 /// The full track carried by a dragged song pin, as [`Pinned::pin`] attached it.
 pub(crate) fn carried_track(pin: &Pin) -> Option<&Track> {
     pin.payload.as_ref()?.get::<Track>()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use music::{Contributor, Track, TrackId};
+
+    use super::{Pinned as _, carried_track};
+
+    #[test]
+    fn dragged_song_pin_clears_contributor_but_keeps_other_metadata() {
+        let mut track = Track {
+            id: Some(TrackId::Provider("p-1".into())),
+            name: "Song".into(),
+            playable: true,
+            ..Track::default()
+        };
+        track.meta.edit(|meta| {
+            meta.added_by = Some(Arc::new(Contributor {
+                id: "u-1".into(),
+                name: "Alice".into(),
+                avatar: None,
+            }));
+            meta.isrc = Some("USRC17607839".into());
+        });
+
+        let pin = track.pin().expect("a song with an id produces a pin");
+        let carried = carried_track(&pin).expect("a song pin carries its track");
+        assert!(carried.meta.added_by.is_none());
+        assert_eq!(carried.meta.isrc.as_deref(), Some("USRC17607839"));
+    }
 }

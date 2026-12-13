@@ -302,16 +302,10 @@ impl QueuePanel {
         }
     }
 
-    /// Whether the queue can take `dragged`: one or more songs, or a single playable collection.
-    /// Stations, folders, and mixed selections are refused.
+    /// Whether the queue can take `dragged`: a song selection (every group carries only songs) or
+    /// a single song or playable collection. Stations and folders are refused.
     fn accepts(dragged: &DraggedPin) -> bool {
-        let pins = dragged.pins();
-        match pins.as_ref() {
-            [] => false,
-            pins if pins.iter().all(|pin| pin.kind == PinKind::Song) => true,
-            [pin] => !matches!(pin.kind, PinKind::Station | PinKind::Folder),
-            _ => false,
-        }
+        dragged.is_group() || !matches!(dragged.pin.kind, PinKind::Station | PinKind::Folder)
     }
 
     /// Applies a drop anywhere on the queue at the gap the marker shows, since the marker reaches

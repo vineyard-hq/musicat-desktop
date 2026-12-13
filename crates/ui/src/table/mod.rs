@@ -25,7 +25,7 @@ use crate::layout::Steady;
 use crate::menu::{Menu, MenuItem};
 use crate::metrics::{Metrics, Text, snapped, text_width};
 use crate::motion::Glowing as _;
-use crate::pin::{DraggedPin, Pin, Spot};
+use crate::pin::{DraggedPin, Pin, PinKind, Spot};
 use crate::popup::Popup;
 use crate::scrollbar::Scrollbar;
 use crate::scroller::MiddleScrolling as _;
@@ -2309,7 +2309,8 @@ impl<S: TableSource> TableState<S> {
         let stacked = self.delegate.stacked();
         let tip = self.delegate.source.tip(row, cx);
         let pin = self.delegate.source.pin(row, cx);
-        let draggable = pin.is_some();
+        // Only songs travel as a dragged selection, so anything else picks on press as usual.
+        let groupable = pin.as_ref().is_some_and(|pin| pin.kind == PinKind::Song);
         let cells: Vec<AnyElement> = (0..self.delegate.columns.len())
             .map(|ix| {
                 let column = &self.delegate.columns[ix];
@@ -2385,13 +2386,13 @@ impl<S: TableSource> TableState<S> {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus.clone(), cx);
                     let wider = this.delegate.marked.len() > 1 && this.delegate.holds(row);
-                    this.held_pick = (draggable && wider).then_some(row);
+                    this.held_pick = (groupable && wider).then_some(row);
                     if this.held_pick.is_none() {
                         this.press(row, display, event.modifiers, event.click_count, cx);
                     }
                 }),
             )
-            .when(draggable, |this| {
+            .when(groupable, |this| {
                 this.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     if let ClickEvent::Mouse(event) = event
                         && this.held_pick.take() == Some(row)
@@ -3129,7 +3130,7 @@ impl<S: TableSource> Listing for Entity<TableState<S>> {
 mod tests {
     use gpui::{ScrollHandle, TestAppContext, VisualTestContext};
 
-    use crate::pin::{DragOrigin, PinKind};
+    use crate::pin::DragOrigin;
 
     use super::*;
     use crate::theme::Theme;
@@ -3323,13 +3324,13 @@ mod tests {
         );
     }
 
-    /// A table of `Rows` with a drop target over its right side that keeps what lands on it.
-    struct DropProbe {
-        table: Entity<TableState<Rows>>,
+    /// A table with a drop target over its right side that keeps what lands on it.
+    struct DropProbe<S: TableSource> {
+        table: Entity<TableState<S>>,
         dropped: Rc<RefCell<Option<DraggedPin>>>,
     }
 
-    impl Render for DropProbe {
+    impl<S: TableSource> Render for DropProbe<S> {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let dropped = self.dropped.clone();
             div()
@@ -3430,6 +3431,84 @@ mod tests {
 
         assert_eq!(drag(second, cx), (vec!["1".into()], true));
         assert_eq!(picked(cx), [1]);
+    }
+
+    /// A list of album rows, which drag alone rather than as a group.
+    struct AlbumRows;
+
+    impl TableSource for AlbumRows {
+        type Field = Name;
+
+        fn columns(&self) -> &'static [ColumnSpec<Self::Field>] {
+            COLUMNS
+        }
+
+        fn rows(&self, _cx: &App) -> usize {
+            5
+        }
+
+        fn cell(&self, _cell: Cell<Self::Field>, _cx: &mut App) -> AnyElement {
+            div().into_any_element()
+        }
+
+        fn picking(&self) -> bool {
+            true
+        }
+
+        fn pin(&self, row: usize, _cx: &App) -> Option<Pin> {
+            Some(Pin::new(PinKind::Album, row.to_string(), row.to_string()))
+        }
+    }
+
+    #[gpui::test]
+    async fn dragging_an_album_narrows_a_multi_selection_to_that_album(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let dropped = Rc::new(RefCell::new(None));
+        let kept = dropped.clone();
+        let (probe, cx) = cx.add_window_view(move |_, cx| DropProbe {
+            table: cx.new(|cx| {
+                let mut table = TableState::new(TableDelegate::new(AlbumRows, px(800.), cx), cx);
+                table.set_viewport(seen_from(px(0.)));
+                table
+            }),
+            dropped: kept,
+        });
+        let view = probe.read_with(cx, |probe, _| probe.table.clone());
+        let (row, head) = view.update_in(cx, |table, window, cx| {
+            let metrics = cx.theme().metrics;
+            (
+                snapped(table.delegate.row_height(metrics), window),
+                snapped(metrics.header, window),
+            )
+        });
+        let first = point(px(20.), head + row / 2.);
+        let target = point(px(125.), px(20.));
+        let (plain, left) = (Modifiers::default(), MouseButton::Left);
+
+        view.update(cx, |table, cx| {
+            table.delegate.pick(0, false, false);
+            table.delegate.pick(2, false, true);
+            cx.notify();
+        });
+
+        cx.simulate_mouse_move(first, None, plain);
+        cx.simulate_mouse_down(first, left, plain);
+        cx.simulate_mouse_move(target, left, plain);
+        cx.simulate_mouse_up(target, left, plain);
+
+        let pin = dropped
+            .borrow_mut()
+            .take()
+            .expect("the probe takes the drop");
+        assert!(!pin.is_group());
+        let ids: Vec<_> = pin.pins().iter().map(|pin| pin.id.clone()).collect();
+        assert_eq!(ids, vec!["0".to_string()]);
+        let picked = view.read_with(cx, |table, _| table.delegate.picked());
+        assert_eq!(
+            picked,
+            [0],
+            "dragging one album from a selection leaves only that album selected"
+        );
     }
 
     #[gpui::test]
