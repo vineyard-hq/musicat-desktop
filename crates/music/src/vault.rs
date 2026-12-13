@@ -85,6 +85,8 @@ const FORGET_RETRY: Duration = Duration::from_millis(50);
 /// The file in the cache or downloads folder listing the scoped clears a locked vault still
 /// owes, one provider and scope per line, carried out once the vault has its key.
 const OWED: &str = ".owed-clears";
+/// A separate list keeps older readers from consuming encoded scopes as literal owners.
+const OWED_V2: &str = ".owed-clears-v2";
 /// What a removal ticket reads for a track the provider no longer serves, whose download and
 /// cached copies go rather than move. Tickets count up from zero and never reach it.
 const REVOKED: u64 = u64::MAX;
@@ -294,19 +296,27 @@ impl Vault {
     fn owe_clear(&self, place: Place, provider: &str, scope: &str) -> Result<()> {
         let base = self.base(place);
         create_private(base)?;
-        Self::append_clear(base, |file| {
-            if scope.contains(['\t', '\r', '\n']) {
-                writeln!(file, "{provider}\t\t{}", serde_json::to_string(scope)?)?;
-            } else {
+        if scope.contains(['\r', '\n']) {
+            Self::append_clear(base, OWED_V2, |file| {
+                serde_json::to_writer(&mut *file, &(provider, scope))?;
+                writeln!(file)?;
+                Ok(())
+            })
+        } else {
+            Self::append_clear(base, OWED, |file| {
                 writeln!(file, "{provider}\t{scope}")?;
-            }
-            Ok(())
-        })
+                Ok(())
+            })
+        }
     }
 
     /// Replace the whole list only after the new record has been written and synced.
-    fn append_clear(base: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-        let list = base.join(OWED);
+    fn append_clear(
+        base: &Path,
+        name: &str,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        let list = base.join(name);
         let mut file = NamedTempFile::new_in(base)?;
         match File::open(&list) {
             Ok(mut previous) => {
@@ -328,44 +338,47 @@ impl Vault {
     fn settle_owed(&self, prk: &hkdf::Prk, generation: u64) -> Result<()> {
         for place in [Place::Cache, Place::Pinned] {
             let base = self.base(place);
-            let list = base.join(OWED);
-            let current = self.owed.lock().unwrap_or_else(|held| held.into_inner());
-            if *current != generation {
-                return Ok(());
-            }
-            let owed = match fs::read_to_string(&list) {
-                Ok(owed) => owed,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            drop(current);
-            for line in owed.lines() {
-                let Some((provider, scope)) = line.split_once('\t') else {
-                    continue;
-                };
-                let decoded;
-                let scope = if let Some(encoded) = scope.strip_prefix('\t') {
-                    decoded = serde_json::from_str::<String>(encoded)?;
-                    decoded.as_str()
-                } else {
-                    scope
-                };
-                if scope.is_empty() || Path::new(provider).file_name() != Some(provider.as_ref()) {
-                    continue;
+            for name in [OWED, OWED_V2] {
+                let list = base.join(name);
+                let current = self.owed.lock().unwrap_or_else(|held| held.into_inner());
+                if *current != generation {
+                    return Ok(());
                 }
-                let folder = scoped_folder_in(base, prk, provider, scope)
-                    .context("cannot locate a pending vault clear")?;
-                forget_folder(&folder)?;
+                let owed = match fs::read_to_string(&list) {
+                    Ok(owed) => owed,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                drop(current);
+                for line in owed.lines() {
+                    let decoded;
+                    let (provider, scope) = if name == OWED_V2 {
+                        decoded = serde_json::from_str::<(String, String)>(line)?;
+                        (decoded.0.as_str(), decoded.1.as_str())
+                    } else if let Some(pair) = line.split_once('\t') {
+                        pair
+                    } else {
+                        continue;
+                    };
+                    if scope.is_empty()
+                        || Path::new(provider).file_name() != Some(provider.as_ref())
+                    {
+                        continue;
+                    }
+                    let folder = scoped_folder_in(base, prk, provider, scope)
+                        .context("cannot locate a pending vault clear")?;
+                    forget_folder(&folder)?;
+                }
+                // A foreground clear may have appended to this list during recursive deletion.
+                // Leave the full list for another pass before publishing the key.
+                let current = self.owed.lock().unwrap_or_else(|held| held.into_inner());
+                if *current != generation {
+                    return Ok(());
+                }
+                fs::remove_file(list)?;
+                #[cfg(unix)]
+                File::open(base)?.sync_all()?;
             }
-            // A foreground clear may have appended to this list during recursive deletion.
-            // Leave the full list for another pass before publishing the key.
-            let current = self.owed.lock().unwrap_or_else(|held| held.into_inner());
-            if *current != generation {
-                return Ok(());
-            }
-            fs::remove_file(list)?;
-            #[cfg(unix)]
-            File::open(base)?.sync_all()?;
         }
         Ok(())
     }
@@ -869,6 +882,16 @@ impl Shelf {
         (cache, pinned)
     }
 
+    /// A pending sign-out can still remove the folder used by this shelf.
+    pub fn cache_paused(&self) -> bool {
+        self.vault
+            .cache_pauses
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .values()
+            .any(|pause| pause.provider == self.provider && pause.accounts.contains(&self.scope))
+    }
+
     /// Removes what this shelf cached, for its own scope alone, and at once refuses what its
     /// recordings still in flight would add. The folder is moved aside before it is removed, so
     /// a later shelf of the same scope starts empty and the removal never reaches what that one
@@ -1348,17 +1371,7 @@ impl Shelf {
         let Some(prk) = self.vault.keys.get() else {
             return Ok(None);
         };
-        if place == Place::Cache
-            && self
-                .vault
-                .cache_pauses
-                .lock()
-                .unwrap_or_else(|held| held.into_inner())
-                .values()
-                .any(|pause| {
-                    pause.provider == self.provider && pause.accounts.contains(&self.scope)
-                })
-        {
+        if place == Place::Cache && self.cache_paused() {
             return Ok(None);
         }
         let (name, path) = self
@@ -2137,7 +2150,7 @@ fn forget_folder(folder: &Path) -> io::Result<()> {
 
 /// Whether an entry directly under a vault root is internal bookkeeping rather than a shelf.
 fn bookkeeping(name: &str) -> bool {
-    name == OWED || name.starts_with(".forgotten-")
+    matches!(name, OWED | OWED_V2) || name.starts_with(".forgotten-")
 }
 
 /// Removes a file or a whole folder.
@@ -2497,7 +2510,7 @@ mod tests {
         let base = vault.base(Place::Cache);
         let before = fs::read(base.join(OWED)).unwrap();
         assert!(
-            Vault::append_clear(base, |file| {
+            Vault::append_clear(base, OWED, |file| {
                 file.write_all(b"musicat\t\t\"partial")?;
                 bail!("simulated short write")
             })
@@ -2532,6 +2545,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_legacy_leading_tab_is_part_of_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = open_vault(&dir);
+        vault.unlock(&KEY);
+        for owner in ["\towner", "owner"] {
+            keep_download(
+                &vault.shelf(PROVIDER).within(owner),
+                "id",
+                "best",
+                b"a",
+                b"bytes",
+            )
+            .await;
+        }
+        let base = dir.path().join("pinned");
+        fs::write(base.join(OWED), format!("{PROVIDER}\t\towner\n")).unwrap();
+        let reopened = open_vault(&dir);
+        assert!(reopened.unlock(&KEY));
+        assert!(!reopened.shelf(PROVIDER).within("\towner").holds("id"));
+        assert!(reopened.shelf(PROVIDER).within("owner").holds("id"));
+    }
+
+    #[tokio::test]
     async fn deferred_clear_round_trips_scope_delimiters_without_injecting_an_owner() {
         let dir = tempfile::tempdir().unwrap();
         let scope = format!("a\r\n{PROVIDER}\tb");
@@ -2553,6 +2589,8 @@ mod tests {
             .within(&scope)
             .try_forget_downloads()
             .unwrap();
+        assert!(dir.path().join("pinned").join(OWED_V2).exists());
+        assert!(!dir.path().join("pinned").join(OWED).exists());
         assert!(locked.unlock(&KEY));
         assert!(!locked.shelf(PROVIDER).within(scope).holds("trk1"));
         assert!(locked.shelf(PROVIDER).within("b").holds("trk1"));

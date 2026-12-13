@@ -894,7 +894,7 @@ impl Downloads {
             [] => None,
             tracks => Some(About::Songs(tracks.len())),
         };
-        self.persist(provider, None, tracks, keep_meta);
+        self.persist(provider, None, tracks, keep_meta, Vec::new());
         self.pump(cx);
         if let Some(about) = about {
             Toasts::post(about.started(), cx);
@@ -1125,10 +1125,12 @@ impl Downloads {
             .filter(|id| !held.contains(id))
             .filter(|id| !self.tracks.get(id).is_some_and(|entry| entry.single))
             .collect();
-        self.release_set_tracks(provider.clone(), &gone, cx);
+        let gone = self.release_set_tracks(provider.clone(), gone, cx);
         let id = id.to_string();
         let target = provider.clone();
-        self.write_for(provider, move |store| store.forget_set(&target, kind, &id));
+        self.write_for(provider, move |store| {
+            store.change_set(&target, kind, &id, None, &gone)
+        });
         cx.emit(DownloadsChanged);
         cx.notify();
     }
@@ -1436,12 +1438,13 @@ impl Downloads {
                 gone.len()
             );
         }
-        self.release_set_tracks(provider.clone(), &gone, cx);
+        let gone = self.release_set_tracks(provider.clone(), gone, cx);
         self.persist(
             provider,
             Some((Collection::Playlist, id, fresh)),
             added,
             keep_meta,
+            gone,
         );
         self.pump(cx);
         cx.emit(DownloadsChanged);
@@ -1465,7 +1468,13 @@ impl Downloads {
         }
         self.rebuild_completed();
         self.sets.insert((kind, id.clone()), set.clone());
-        self.persist(provider, Some((kind, id, set)), tracks, keep_meta);
+        self.persist(
+            provider,
+            Some((kind, id, set)),
+            tracks,
+            keep_meta,
+            Vec::new(),
+        );
         self.pump(cx);
         cx.emit(DownloadsChanged);
         cx.notify();
@@ -1499,6 +1508,7 @@ impl Downloads {
             Some((kind, id.to_owned(), set)),
             tracks,
             keep_meta,
+            Vec::new(),
         );
         self.pump(cx);
         cx.emit(DownloadsChanged);
@@ -1552,6 +1562,7 @@ impl Downloads {
         set: Option<(Collection, ItemId, Set)>,
         tracks: Vec<Track>,
         keep_meta: bool,
+        released: Vec<String>,
     ) {
         let rows: Vec<(String, bool, Option<Track>)> = tracks
             .into_iter()
@@ -1564,7 +1575,7 @@ impl Downloads {
         let target = provider.clone();
         self.write_for(provider, move |store| {
             if let Some((kind, id, set)) = &set {
-                store.keep_set(&target, *kind, id.as_str(), set)?;
+                store.change_set(&target, *kind, id.as_str(), Some(set), &released)?;
             }
             store.enlist(&target, &rows)
         });
@@ -1846,20 +1857,27 @@ impl Downloads {
         }
     }
 
-    /// Stop fetching immediately but keep the row and file until the initial snapshot
-    /// reveals standalone pins and memberships in sets that have not loaded yet.
-    fn release_set_tracks(&mut self, provider: Arc<str>, ids: &[String], cx: &mut Context<Self>) {
+    /// Stop fetching now. Return only tracks that still need a stored ownership check
+    /// in the same transaction as the set edit, before the initial snapshot arrives.
+    fn release_set_tracks(
+        &mut self,
+        provider: Arc<str>,
+        ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
         let Some(removed) = &mut self.removed_during_restore else {
-            return self.drop_tracks(provider, ids, Removal::Unpinned, cx);
+            self.drop_tracks(provider, &ids, Removal::Unpinned, cx);
+            return Vec::new();
         };
         removed.uncertain.extend(ids.iter().cloned());
         self.queue.retain(|id| !removed.uncertain.contains(id));
-        for id in ids {
+        for id in &ids {
             if let Some(run) = self.running.remove(id) {
                 self.abandoned.insert(run.serial, run.task);
             }
         }
         self.pump(cx);
+        ids
     }
 
     /// Takes tracks off the list and removes their audio. A download of one still under way is
@@ -2240,7 +2258,13 @@ async fn arm_purge(
 ) -> Result<()> {
     let dir = database.download_purges();
     let durable = join(tokio::task::spawn_blocking(move || {
-        publish_with_sync(&database, scope, fence, sync_journal)
+        publish_with_sync(
+            &database,
+            scope,
+            Vault::shared().as_ref(),
+            fence,
+            sync_journal,
+        )
     }))
     .await?;
     if !durable {
@@ -2253,13 +2277,14 @@ async fn arm_purge(
 /// Only errors before publication reject the request. A false result requires a sync retry.
 #[cfg(test)]
 fn publish_purge(database: &Database, scope: PurgeScope) -> Result<bool> {
-    publish_with_sync(database, scope, || {}, sync_journal)
+    publish_with_sync(database, scope, None, || {}, sync_journal)
 }
 
 /// Keep post-rename sync failure distinct from a rejected request.
 fn publish_with_sync(
     database: &Database,
     scope: PurgeScope,
+    vault: Option<&Arc<Vault>>,
     fence: impl FnOnce(),
     sync: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<bool> {
@@ -2290,6 +2315,16 @@ fn publish_with_sync(
     rename_marker(&staged, &path)?;
     // No recovery worker can reach this marker until the old engine stops recording.
     fence();
+    // A post-rename sync failure still leaves a replayable cache clear. Block successor
+    // writes before any retry can release the sign-out, without waiting for folder removal.
+    if let PurgeScope::Musicat {
+        accounts,
+        sign_out: true,
+    } = &scope
+        && let Some(vault) = vault
+    {
+        vault.pause_caches(&path, music::MUSICAT_ACCOUNT, accounts);
+    }
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
     if matches!(scope, PurgeScope::All) {
@@ -2303,9 +2338,6 @@ fn publish_with_sync(
     if let Err(error) = sync(&database.download_purges()) {
         log::warn!("downloads: waiting for the published clear to sync: {error:#}");
         return Ok(false);
-    }
-    if audio && let Err(error) = advance_audio(&path, &scope, Vault::shared().as_ref()) {
-        log::warn!("downloads: audio clear scheduled for retry: {error:#}");
     }
     Ok(true)
 }
@@ -2810,20 +2842,70 @@ impl Store {
     }
 
     fn keep_set(&self, provider: &str, kind: Collection, id: &str, set: &Set) -> Result<()> {
-        let value = serde_json::to_string(set)?;
-        self.open()?.execute(
-            "INSERT OR REPLACE INTO downloaded_sets (provider, kind, set_id, value, added_at)
-             VALUES (?, ?, ?, ?, ?)",
-            params![provider, kind_name(kind), id, value, now()],
-        )?;
-        Ok(())
+        self.change_set(provider, kind, id, Some(set), &[])
     }
 
     fn forget_set(&self, provider: &str, kind: Collection, id: &str) -> Result<()> {
-        self.open()?.execute(
-            "DELETE FROM downloaded_sets WHERE provider = ? AND kind = ? AND set_id = ?",
-            params![provider, kind_name(kind), id],
-        )?;
+        self.change_set(provider, kind, id, None, &[])
+    }
+
+    /// Commit membership and ownership together. A restart before the UI finishes restoring
+    /// must not requeue tracks that lost their last owner when this set changed.
+    fn change_set(
+        &self,
+        provider: &str,
+        kind: Collection,
+        id: &str,
+        set: Option<&Set>,
+        released: &[String],
+    ) -> Result<()> {
+        let mut connection = self.open()?;
+        let tx = connection.transaction()?;
+        if let Some(set) = set {
+            tx.execute(
+                "INSERT OR REPLACE INTO downloaded_sets (provider, kind, set_id, value, added_at)
+                 VALUES (?, ?, ?, ?, ?)",
+                params![
+                    provider,
+                    kind_name(kind),
+                    id,
+                    serde_json::to_string(set)?,
+                    now()
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM downloaded_sets WHERE provider = ? AND kind = ? AND set_id = ?",
+                params![provider, kind_name(kind), id],
+            )?;
+        }
+        if !released.is_empty() {
+            let mut candidates: HashSet<&str> = released.iter().map(String::as_str).collect();
+            let mut sets = tx.prepare("SELECT value FROM downloaded_sets WHERE provider = ?")?;
+            let mut rows = sets.query([provider])?;
+            while !candidates.is_empty()
+                && let Some(row) = rows.next()?
+            {
+                let value: String = row.get(0)?;
+                let Ok(other) = serde_json::from_str::<Set>(&value) else {
+                    // Membership is unknown. Keep the tracks rather than deleting another owner's files.
+                    candidates.clear();
+                    break;
+                };
+                for track in other.tracks {
+                    if let Some(id) = track.provider_id() {
+                        candidates.remove(id);
+                    }
+                }
+            }
+            let mut remove = tx.prepare(
+                "DELETE FROM downloads WHERE provider = ? AND track_id = ? AND single = 0",
+            )?;
+            for track in candidates {
+                remove.execute(params![provider, track])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 }
@@ -2984,6 +3066,7 @@ mod tests {
         let durable = publish_with_sync(
             &db,
             PurgeScope::Provider("owner".into()),
+            None,
             || {},
             |_| anyhow::bail!("injected directory sync failure"),
         )
@@ -2995,16 +3078,53 @@ mod tests {
         assert_eq!(fs::read_dir(db.download_purges()).unwrap().count(), 0);
     }
 
+    #[test]
+    fn publication_pauses_caching_even_when_sync_needs_a_retry_and_leaves_io_to_recovery() {
+        for fail in [true, false] {
+            let (dir, db, _) = test_store();
+            let cache = dir.path().join("cache");
+            let vault = Arc::new(Vault::new(cache.clone(), dir.path().join("pinned"), 0));
+            let shelf = vault.shelf(music::MUSICAT_ACCOUNT).within("owner");
+            let durable = publish_with_sync(
+                &db,
+                PurgeScope::Musicat {
+                    accounts: vec!["owner".into()],
+                    sign_out: true,
+                },
+                Some(&vault),
+                || {},
+                |_| {
+                    assert!(shelf.cache_paused());
+                    anyhow::ensure!(!fail, "injected directory sync failure");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(durable, !fail);
+            assert!(shelf.cache_paused());
+            assert!(!cache.exists());
+            recover_audio(&db, &vault).unwrap();
+            assert!(!shelf.cache_paused());
+            assert!(cache.exists());
+        }
+    }
+
+    async fn assert_rejected_without_fencing(db: &Database, owners: Vec<String>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fenced = Arc::new(AtomicBool::new(false));
+        let flag = fenced.clone();
+        let result = arm_accounts(db.clone(), owners, move || {
+            flag.store(true, Ordering::Release)
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!fenced.load(Ordering::Acquire));
+    }
+
     #[tokio::test]
     async fn invalid_account_cannot_publish_a_partial_sign_out() {
         let (_dir, db, _) = test_store();
-        assert!(
-            arm_accounts(db.clone(), vec!["owner".into(), String::new()], || panic!(
-                "early fence"
-            ))
-            .await
-            .is_err()
-        );
+        assert_rejected_without_fencing(&db, vec!["owner".into(), String::new()]).await;
         assert!(!db.download_purges().exists());
     }
 
@@ -3012,11 +3132,7 @@ mod tests {
     async fn journal_failure_leaves_the_current_account_writable() {
         let (_dir, db, store) = test_store();
         fs::write(db.download_purges(), b"blocked").unwrap();
-        assert!(
-            arm_accounts(db.clone(), vec!["owner".into()], || panic!("early fence"))
-                .await
-                .is_err()
-        );
+        assert_rejected_without_fencing(&db, vec!["owner".into()]).await;
         assert_eq!(stamp_of(&db, "owner"), Stamp::default());
         assert!(fences().get(&db.download_purges()).is_none());
         fs::remove_file(db.download_purges()).unwrap();
@@ -3441,6 +3557,65 @@ mod tests {
                 revision: None,
             }),
             tracks: vec![sample_track("t1", "Track One")],
+        }
+    }
+
+    #[test]
+    fn cancellation_and_refresh_preserve_only_owned_tracks_across_restart() {
+        for cancel in [true, false] {
+            let (dir, _, store) = test_store();
+            let mut old = sample_playlist_set("old");
+            old.tracks = vec![
+                sample_track("single", "Pin"),
+                sample_track("t1", "Shared"),
+                sample_track("gone", "Gone"),
+            ];
+            store
+                .keep_set("owner", Collection::Playlist, "old", &old)
+                .unwrap();
+            store
+                .keep_set(
+                    "owner",
+                    Collection::Playlist,
+                    "other",
+                    &sample_playlist_set("other"),
+                )
+                .unwrap();
+            store
+                .enlist(
+                    "owner",
+                    &[
+                        ("single".into(), true, None),
+                        ("t1".into(), false, None),
+                        ("gone".into(), false, None),
+                    ],
+                )
+                .unwrap();
+            old.tracks.clear();
+            store
+                .change_set(
+                    "owner",
+                    Collection::Playlist,
+                    "old",
+                    (!cancel).then_some(&old),
+                    &["single".into(), "t1".into(), "gone".into()],
+                )
+                .unwrap();
+            drop(store);
+            let reopened = Store {
+                database: Database::at(dir.path().join("state.sqlite")),
+                writes: Arc::default(),
+            };
+            let snapshot = reopened.restore("owner").unwrap();
+            assert_eq!(snapshot.sets.len(), if cancel { 1 } else { 2 });
+            assert_eq!(
+                snapshot
+                    .tracks
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["single", "t1"]
+            );
         }
     }
 

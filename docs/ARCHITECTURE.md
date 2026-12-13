@@ -72,6 +72,17 @@ pending download or sign-out cleanup. Older builds can ignore these requests and
 audio that the account asked to remove. Returning to a newer build can then replay a
 pending clear against downloads added during the downgrade.
 
+To verify cleanup, quit the current build and check the same instance’s folders, including
+hidden files. The directory `state.sqlite.download-purges` beside `state.sqlite` should have
+no `.audio`, `.pinned` or `.json` requests. Check both the `downloads` folder beside the
+database and the `vault` folder in the instance’s cache directory for `.owed-clears` and
+`.owed-clears-v2`. If either file or a pending request remains, reopen the current build
+and let it retry. Leave those files intact. An unreadable directory cannot confirm cleanup.
+
+If Musicat cannot read or verify a saved credential, it keeps the session and credential
+in place. Restoring keychain access can resolve a temporary read failure. A malformed
+credential or one belonging to another service requires separate recovery before sign-out.
+
 ## Playlists and library
 
 A playlist stores each song once, identified by its service and track ID. Saving the queue
