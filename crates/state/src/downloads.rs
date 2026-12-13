@@ -282,6 +282,17 @@ struct Entry {
 }
 
 impl Entry {
+    /// A released track may already be complete even if removing its last set deleted the row.
+    fn row(&self, id: String, track: Option<Track>) -> DownloadRow {
+        DownloadRow {
+            id,
+            single: self.single,
+            done: self.done,
+            added_at: self.added_at,
+            track,
+        }
+    }
+
     /// A playlist may have enlisted the track while the stored list was unavailable.
     fn merge_restored(&mut self, single: bool, done: bool, track: Option<Track>) {
         self.done |= done;
@@ -1420,9 +1431,13 @@ impl Downloads {
             .iter()
             .filter(|track| downloadable(track))
             .filter(|track| {
-                track
-                    .provider_id()
-                    .is_some_and(|id| !self.tracks.contains_key(id))
+                track.provider_id().is_some_and(|id| {
+                    !self.tracks.contains_key(id)
+                        || self
+                            .removed_during_restore
+                            .as_ref()
+                            .is_some_and(|removed| removed.uncertain.contains(id))
+                })
             })
             .cloned()
             .collect();
@@ -1564,12 +1579,12 @@ impl Downloads {
         keep_meta: bool,
         released: Vec<String>,
     ) {
-        let rows: Vec<(String, bool, Option<Track>)> = tracks
+        let rows: Vec<_> = tracks
             .into_iter()
             .filter_map(|track| {
                 let id = track.provider_id()?.to_owned();
                 let entry = self.tracks.get(&id)?;
-                Some((id, entry.single, keep_meta.then_some(track)))
+                Some(entry.row(id, keep_meta.then_some(track)))
             })
             .collect();
         let target = provider.clone();
@@ -1577,7 +1592,7 @@ impl Downloads {
             if let Some((kind, id, set)) = &set {
                 store.change_set(&target, *kind, id.as_str(), Some(set), &released)?;
             }
-            store.enlist(&target, &rows)
+            store.save_tracks(&target, &rows)
         });
     }
 
@@ -2021,7 +2036,7 @@ impl Downloads {
                 }
                 for (
                     index,
-                    RestoredTrack {
+                    DownloadRow {
                         id,
                         single,
                         done,
@@ -2562,8 +2577,8 @@ fn downloadable(track: &Track) -> bool {
     track.playable && track.provider_id().is_some()
 }
 
-/// One restored row from the `downloads` table.
-struct RestoredTrack {
+/// One track as written to or restored from the `downloads` table.
+struct DownloadRow {
     id: String,
     single: bool,
     done: bool,
@@ -2573,7 +2588,7 @@ struct RestoredTrack {
 
 /// What was downloaded from one provider, as read back from disk.
 struct Restored {
-    tracks: Vec<RestoredTrack>,
+    tracks: Vec<DownloadRow>,
     sets: Vec<(Collection, ItemId, Set)>,
 }
 
@@ -2741,7 +2756,7 @@ impl Store {
                         .ok()
                         .filter(|track| track.provider_id() == Some(id.as_str()))
                 });
-                Some(RestoredTrack {
+                Some(DownloadRow {
                     id,
                     single,
                     done,
@@ -2781,11 +2796,36 @@ impl Store {
         Ok(Restored { tracks, sets })
     }
 
+    /// Seed pending entries in storage tests.
+    #[cfg(test)]
     fn enlist(&self, provider: &str, rows: &[(String, bool, Option<Track>)]) -> Result<()> {
+        let added_at = now();
+        let rows: Vec<_> = rows
+            .iter()
+            .cloned()
+            .map(|(id, single, track)| DownloadRow {
+                id,
+                single,
+                track,
+                added_at,
+                done: false,
+            })
+            .collect();
+        self.save_tracks(provider, &rows)
+    }
+
+    /// Preserve completion whether the retained entry or the database observed it first.
+    fn save_tracks(&self, provider: &str, rows: &[DownloadRow]) -> Result<()> {
         let mut connection = self.open()?;
         let transaction = connection.transaction()?;
-        let now = now();
-        for (id, single, track) in rows {
+        for DownloadRow {
+            id,
+            single,
+            done,
+            added_at,
+            track,
+        } in rows
+        {
             let track = track
                 .as_ref()
                 .map(serde_json::to_string)
@@ -2793,12 +2833,13 @@ impl Store {
                 .context("cannot encode downloaded track metadata")?;
             transaction.execute(
                 "INSERT INTO downloads (provider, track_id, single, done, added_at, track)
-                 VALUES (?1, ?2, ?3, 0, ?4, ?5)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (provider, track_id)
                  DO UPDATE SET
                      single = single OR excluded.single,
+                     done = done OR excluded.done,
                      track = COALESCE(excluded.track, downloads.track)",
-                params![provider, id, single, now, track],
+                params![provider, id, single, done, added_at, track],
             )?;
         }
         transaction.commit()?;
@@ -3449,6 +3490,27 @@ mod tests {
         assert!(store.restore(owner).unwrap().tracks.is_empty());
     }
 
+    #[test]
+    fn only_an_unknown_audio_scope_blocks_key_publication() {
+        let (dir, db, _) = test_store();
+        let vault = Arc::new(Vault::new(
+            dir.path().join("cache"),
+            dir.path().join("pinned"),
+            0,
+        ));
+        fs::create_dir_all(db.download_purges()).unwrap();
+        fs::write(db.download_purges().join("list.json"), b"null").unwrap();
+        for phase in ["audio", "pinned"] {
+            let path = db.download_purges().join("clear").with_extension(phase);
+            fs::write(&path, b"null").unwrap();
+            assert!(recover_audio(&db, &vault).is_err());
+            assert!(path.exists());
+            fs::remove_file(path).unwrap();
+        }
+        recover_audio(&db, &vault).unwrap();
+        assert!(vault.unlock(&Vault::new_master().unwrap()));
+    }
+
     /// A damaged record must never turn into a global delete or let potentially stale rows out.
     #[test]
     fn malformed_purge_blocks_restore_without_deleting_rows() {
@@ -3558,6 +3620,57 @@ mod tests {
             }),
             tracks: vec![sample_track("t1", "Track One")],
         }
+    }
+
+    #[test]
+    fn requesting_a_released_track_before_restore_keeps_it_complete_after_restart() {
+        let (dir, _, store) = test_store();
+        let track = sample_track("t1", "Track One");
+        let mut entry = Entry {
+            single: false,
+            unpinned: false,
+            done: true,
+            added_at: 123,
+            order: 0,
+            track: Some(track.clone()),
+        };
+        store
+            .keep_set(
+                "owner",
+                Collection::Playlist,
+                "old",
+                &sample_playlist_set("old"),
+            )
+            .unwrap();
+        store
+            .save_tracks("owner", &[entry.row("t1".into(), Some(track.clone()))])
+            .unwrap();
+        store
+            .change_set("owner", Collection::Playlist, "old", None, &["t1".into()])
+            .unwrap();
+        assert!(store.restore("owner").unwrap().tracks.is_empty());
+
+        // The live entry is retained until the outstanding restore resolves ownership.
+        entry.single = true;
+        store
+            .save_tracks("owner", &[entry.row("t1".into(), Some(track))])
+            .unwrap();
+        // A later pending playlist request cannot undo the completed standalone download.
+        store
+            .enlist("owner", &[("t1".into(), false, None)])
+            .unwrap();
+        drop(store);
+        let reopened = Store {
+            database: Database::at(dir.path().join("state.sqlite")),
+            writes: Arc::default(),
+        };
+        let restored = reopened.restore("owner").unwrap();
+        let [row] = restored.tracks.as_slice() else {
+            panic!("expected the renewed track")
+        };
+        assert!(row.done && row.single);
+        assert_eq!(row.added_at, 123);
+        assert_eq!(row.track.as_ref().unwrap().provider_id(), Some("t1"));
     }
 
     #[test]

@@ -109,6 +109,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat warns you if it cannot save a download cleanup request before signing out.
 - Musicat lets you know when to retry a download requested during Remove All.
 - Removing a downloaded playlist keeps songs you downloaded separately while the list was loading.
+- Songs downloaded again while the list reloads stay available offline after restarting Musicat.
 - Empty downloaded playlists and completed songs stay visible after the download list reloads.
 - Removing a play again after Undo keeps it out of synced history.
 - Download list cleanup resumes after a restart, and switching accounts no longer waits for it.
