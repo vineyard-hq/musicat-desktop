@@ -1591,6 +1591,11 @@ pub trait MusicProvider: Send + Sync {
     fn stored_account(&self) -> Option<String> {
         None
     }
+    /// The owner of playback opened in this run, for scoped sign-out cleanup when the
+    /// keychain cannot answer. This does not establish that a credential is stored.
+    fn playback_account(&self) -> Option<String> {
+        None
+    }
     /// A short name that tells this account apart from the provider's other accounts without
     /// giving away where its server is: the server's own name, or the username where the server
     /// has none. `None` while nothing is stored.

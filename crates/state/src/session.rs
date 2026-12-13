@@ -1597,19 +1597,14 @@ impl Session {
     /// Include both the live account and a different stored credential, if present.
     fn purge_accounts(&self, index: usize) -> Vec<String> {
         let provider = &self.providers[index];
-        let mut accounts = Vec::new();
-        if self.active == Some(index)
-            && !self.local_only
-            && let Some(account) = self.saved_account()
-        {
-            accounts.push(account);
-        }
-        if let Some(stored) = provider.stored_account()
-            && !accounts.contains(&stored)
-        {
-            accounts.push(stored);
-        }
-        accounts
+        let live = if self.active == Some(index) && !self.local_only {
+            self.account_id()
+                .map(str::to_owned)
+                .or_else(|| provider.playback_account())
+        } else {
+            None
+        };
+        cleanup_owners(live, provider.stored_account())
     }
 
     fn finish_sign_out(
@@ -2295,6 +2290,17 @@ fn launch_on(
     }
 }
 
+/// Keep the live playback owner even if its credential is unreadable or has changed.
+fn cleanup_owners(live: Option<String>, stored: Option<String>) -> Vec<String> {
+    let mut owners: Vec<_> = live.into_iter().collect();
+    if let Some(stored) = stored
+        && !owners.contains(&stored)
+    {
+        owners.push(stored);
+    }
+    owners
+}
+
 /// The downloads list key for the active provider: Musicat scopes to the session's trustworthy
 /// saved account and never falls back to an ownerless key, while other providers keep
 /// [`MusicProvider::stored_account`] semantics.
@@ -2360,6 +2366,18 @@ mod tests {
         ("musicat", true),
         ("musicat", false),
     ];
+
+    #[test]
+    fn offline_cleanup_retains_the_playback_owner_when_the_keychain_fails_or_changes() {
+        let live = Some("live".to_owned());
+        assert_eq!(cleanup_owners(live.clone(), None), ["live"]);
+        assert_eq!(cleanup_owners(live.clone(), live.clone()), ["live"]);
+        assert_eq!(
+            cleanup_owners(live, Some("stored".into())),
+            ["live", "stored"]
+        );
+        assert!(cleanup_owners(None, None).is_empty());
+    }
 
     #[test]
     fn a_launch_with_nothing_remembered_opens_on_musicat() {

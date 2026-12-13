@@ -198,6 +198,10 @@ impl MusicProvider for BrowserProvider {
         Account::stored_id(&self.config)
     }
 
+    fn playback_account(&self) -> Option<String> {
+        self.active().account.clone()
+    }
+
     /// The Musicat API's host.
     fn reach(&self) -> Option<String> {
         let url = reqwest::Url::parse(&self.config.api).ok()?;
@@ -207,7 +211,7 @@ impl MusicProvider for BrowserProvider {
     /// Plays the kept songs and downloads of the stored Musicat account while offline, with no
     /// network access.
     fn offline_playback(&self) -> Option<Arc<dyn PlaybackFactory>> {
-        let account = Account::stored_id(&self.config).or_else(|| self.active().account.clone())?;
+        let account = Account::stored_id(&self.config).or_else(|| self.playback_account())?;
         Some(self.open_playback(&account, false))
     }
 

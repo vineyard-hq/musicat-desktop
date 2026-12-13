@@ -58,7 +58,9 @@ static FENCES: LazyLock<Mutex<HashMap<PathBuf, Fences>>> = LazyLock::new(Mutex::
 struct Fences {
     global_epoch: u64,
     provider_epochs: HashMap<String, u64>,
+    /// Every marker has a known scope. Individual audio handoffs may still need a retry.
     recovered: bool,
+    blocked_audio: Vec<PurgeScope>,
     retrying: bool,
     pending: HashMap<PathBuf, PurgeScope>,
 }
@@ -72,6 +74,15 @@ struct Stamp {
 }
 
 impl Fences {
+    /// A worker without a provider must keep retrying until every handoff succeeds.
+    fn audio_ready(&self, provider: Option<&str>) -> bool {
+        self.recovered
+            && self
+                .blocked_audio
+                .iter()
+                .all(|scope| provider.is_some_and(|owner| !scope.covers(owner)))
+    }
+
     fn stamp(&self, provider: &str) -> Stamp {
         Stamp {
             global: self.global_epoch,
@@ -1159,7 +1170,7 @@ impl Downloads {
                         this.stamp = stamp_of(&this.store.database, provider);
                     }
                 }
-                this.measure_after_recovery(cx);
+                this.measure_after_recovery(target, cx);
                 cx.emit(DownloadsChanged);
                 cx.notify();
             })
@@ -1168,11 +1179,18 @@ impl Downloads {
     }
 
     /// The first handoff may fail. Measure once recovery has actually detached the audio.
-    fn measure_after_recovery(&mut self, cx: &mut Context<Self>) {
+    fn measure_after_recovery(&mut self, target: PurgeScope, cx: &mut Context<Self>) {
+        let owners = target.providers();
         let dir = self.store.database.download_purges();
         self.measure_after_clear = Some(cx.spawn(async move |this, cx| {
             let mut delay = FIRST_RETRY;
-            while !fences().get(&dir).is_some_and(|state| state.recovered) {
+            while !fences().get(&dir).is_some_and(|state| {
+                if owners.is_empty() {
+                    state.audio_ready(None)
+                } else {
+                    owners.iter().all(|owner| state.audio_ready(Some(owner)))
+                }
+            }) {
                 cx.background_executor().timer(delay).await;
                 delay = (delay * 2).min(MAX_RETRY);
             }
@@ -1561,7 +1579,7 @@ impl Downloads {
         if !self.queue.is_empty()
             && !fences()
                 .get(&self.store.database.download_purges())
-                .is_some_and(|state| state.recovered)
+                .is_some_and(|state| state.audio_ready(self.provider.as_deref()))
         {
             return self.wake_at(Instant::now() + Duration::from_secs(1), cx);
         }
@@ -2243,7 +2261,7 @@ pub(crate) fn schedule_purges(io: &Io, database: Database) {
             let mut guard = fences();
             let state = guard.entry(dir.clone()).or_default();
             // A new marker may have been published since run_pending scanned the directory.
-            if !state.recovered || !state.pending.is_empty() {
+            if !state.audio_ready(None) || !state.pending.is_empty() {
                 return false;
             }
             state.retrying = false;
@@ -2290,16 +2308,23 @@ pub(crate) fn recover_audio(database: &Database, vault: &Arc<Vault>) -> Result<(
 
 /// Merge requests left by an earlier process with any already armed in this run. A failed
 /// scan blocks access and is retried, since the unread scope might cover the requested list.
-fn recover(database: &Database, vault: Option<&Arc<Vault>>) -> Result<()> {
+fn recover(database: &Database, vault: Option<&Arc<Vault>>, provider: Option<&str>) -> Result<()> {
     let dir = database.download_purges();
-    if fences().get(&dir).is_some_and(|state| state.recovered) {
+    if fences()
+        .get(&dir)
+        .is_some_and(|state| state.audio_ready(provider))
+    {
         return Ok(());
     }
     let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
-    if fences().get(&dir).is_some_and(|state| state.recovered) {
+    if fences()
+        .get(&dir)
+        .is_some_and(|state| state.audio_ready(provider))
+    {
         return Ok(());
     }
     let mut found = HashMap::new();
+    let mut blocked = Vec::new();
     match fs::read_dir(&dir) {
         Ok(entries) => {
             for entry in entries {
@@ -2311,7 +2336,14 @@ fn recover(database: &Database, vault: Option<&Arc<Vault>>) -> Result<()> {
                 };
                 let scope = serde_json::from_reader(fs::File::open(&path)?)?;
                 let path = match audio {
-                    true => advance_audio(&path, &scope, vault)?,
+                    true => match advance_audio(&path, &scope, vault) {
+                        Ok(list) => list,
+                        Err(error) => {
+                            log::warn!("downloads: audio cleanup still pending: {error:#}");
+                            blocked.push(scope);
+                            continue;
+                        }
+                    },
                     false => path,
                 };
                 found.insert(path, scope);
@@ -2327,6 +2359,7 @@ fn recover(database: &Database, vault: Option<&Arc<Vault>>) -> Result<()> {
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
     state.pending.extend(found);
+    state.blocked_audio = blocked;
     state.recovered = true;
     Ok(())
 }
@@ -2334,13 +2367,17 @@ fn recover(database: &Database, vault: Option<&Arc<Vault>>) -> Result<()> {
 /// Called under the worker lock. Only acknowledge the exact requests that committed. Until the
 /// marker is gone, replay is safe because no newer write to its scope can pass this gate.
 fn run_pending(database: &Database, provider: Option<&str>) -> bool {
-    if let Err(error) = recover(database, Vault::shared().as_ref()) {
+    let dir = database.download_purges();
+    if let Err(error) = recover(database, Vault::shared().as_ref(), provider) {
+        fences().entry(dir).or_default().recovered = false;
         log::warn!("downloads: cannot recover pending clears: {error:#}");
         return false;
     }
-    let dir = database.download_purges();
-    let pending = fences()[&dir].pending.clone();
-    let mut ready = true;
+    let (pending, mut ready) = {
+        let guard = fences();
+        let state = &guard[&dir];
+        (state.pending.clone(), state.audio_ready(provider))
+    };
     for (path, scope) in pending {
         if provider.is_some_and(|provider| !scope.covers(provider)) {
             continue;
@@ -2859,6 +2896,23 @@ mod tests {
         fs::write(&pinned, b"unavailable").unwrap();
         assert!(recover_audio(&db, &vault).is_err());
         assert!(intent.exists());
+        {
+            let _worker = download_io();
+            recover(&db, Some(&vault), None).unwrap();
+            let guard = fences();
+            let state = &guard[&db.download_purges()];
+            assert!(!state.audio_ready(None));
+            assert!(!state.audio_ready(Some(&owner)));
+            assert!(state.audio_ready(Some("youtube")));
+        }
+        assert_eq!(store.restore("youtube").unwrap().tracks.len(), 1);
+        assert!(store.enqueue_write(
+            "youtube".into(),
+            Stamp::default(),
+            Box::new(|store| { store.enlist("youtube", &[("new".into(), true, None)]) })
+        ));
+        assert!(!store.drain_once());
+        assert_eq!(store.restore("youtube").unwrap().tracks.len(), 2);
         fs::remove_file(&pinned).unwrap();
         recover_audio(&db, &vault).unwrap();
         assert!(!intent.exists());
@@ -2871,7 +2925,7 @@ mod tests {
         recover_audio(&db, &relocked).unwrap();
         assert_eq!(fs::read_dir(&pinned).unwrap().count(), 0);
         assert!(store.restore(&owner).unwrap().tracks.is_empty());
-        assert_eq!(store.restore("youtube").unwrap().tracks.len(), 1);
+        assert_eq!(store.restore("youtube").unwrap().tracks.len(), 2);
         assert!(!intent.with_extension("json").exists());
     }
 
