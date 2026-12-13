@@ -163,6 +163,16 @@ pub struct TidalClient {
     inner: Arc<Inner>,
 }
 
+/// Distinguishes a failed API request from a failure to refresh its token.
+#[derive(Debug)]
+struct RequestFailed(String);
+
+impl std::fmt::Display for RequestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot reach tidal for {}", self.0)
+    }
+}
+
 struct Inner {
     http: reqwest::Client,
     credentials: RwLock<Credentials>,
@@ -387,7 +397,7 @@ impl TidalClient {
             let response = request
                 .send()
                 .await
-                .with_context(|| format!("cannot reach tidal for {}", path_of(url)))?;
+                .with_context(|| RequestFailed(path_of(url).to_string()))?;
             let status = response.status();
             if status.is_success() {
                 return Ok(response);
@@ -1518,6 +1528,9 @@ impl MusicApi for TidalClient {
                     )
                     .await
                     .map_err(|error| {
+                        if !error.is::<RequestFailed>() {
+                            return error;
+                        }
                         music::UnconfirmedAddition::classify(
                             error,
                             chunk.iter().map(String::as_str),

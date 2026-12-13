@@ -183,6 +183,16 @@ pub(super) fn register_track_classification(features: Features, client: &ApiClie
 #[derive(Clone)]
 pub(super) struct ApiClient(Arc<ClientInner>);
 
+/// Marks transport failures after obtaining credentials for the actual API request.
+#[derive(Debug)]
+struct RequestFailed(&'static str);
+
+impl std::fmt::Display for RequestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 struct ClientInner {
     credentials: Credentials,
     /// The API's base address with no trailing slash.
@@ -534,13 +544,13 @@ impl ApiClient {
             .bearer_auth(token)
             .send()
             .await
-            .context("cannot reach the musicat api")?;
+            .context(RequestFailed("cannot reach the musicat api"))?;
         let status = response.status();
         if status.is_success() {
             return response
                 .json()
                 .await
-                .context("cannot read the musicat api's answer");
+                .context(RequestFailed("cannot read the musicat api's answer"));
         }
         if forbidden.rejects_credentials(status) {
             self.mark_rejected();
@@ -632,7 +642,12 @@ impl AccountApi {
             )
             .await
             .map_err(|error| match error.downcast_ref::<reqwest::Error>() {
-                Some(cause) if !cause.is_connect() && !cause.is_builder() => {
+                Some(cause)
+                    if error.is::<RequestFailed>()
+                        && !cause.is_connect()
+                        && !cause.is_builder()
+                        && !cause.is_status() =>
+                {
                     error.context(music::UnconfirmedPlaylistWrite)
                 }
                 _ => error.context("musicat did not save the playlist"),

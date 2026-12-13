@@ -582,7 +582,11 @@ impl DestinationWrite {
         track: &TrackId,
         acknowledged: bool,
     ) -> anyhow::Error {
-        if acknowledged || error.is::<music::UnconfirmedPlaylistWrite>() {
+        // Failed verification after removing the source can leave this as the only copy.
+        let unrecovered = error
+            .downcast_ref::<MoveRecovery>()
+            .is_some_and(|recovery| !recovery.restored);
+        if acknowledged || unrecovered || error.is::<music::UnconfirmedPlaylistWrite>() {
             return error.context(Self {
                 playlist: playlist.clone(),
                 track: track.clone(),
@@ -1783,6 +1787,7 @@ impl HeldQueue {
 
     /// Cancels `tracks` in any pending removal for `playlist_id` not yet sent to the provider,
     /// returning the restored rows and which toasts to close or settle.
+    #[cfg(test)]
     fn take_back_tracks(
         &mut self,
         playlist_id: &ItemId,
@@ -1791,7 +1796,15 @@ impl HeldQueue {
         before: usize,
         is_showing: impl FnMut(usize) -> bool,
     ) -> TakenBack {
-        self.take_back_inner(playlist_id, Some(epoch), tracks, None, before, is_showing)
+        let targets = self.targets(playlist_id, epoch);
+        self.take_back_targets(
+            playlist_id,
+            Some(epoch),
+            tracks,
+            &targets,
+            before,
+            is_showing,
+        )
     }
 
     /// Cancels `tracks` in unwritten holds for `playlist_id` using the stable row tokens captured
@@ -1804,38 +1817,15 @@ impl HeldQueue {
         tracks: &[TrackId],
         targets: &HeldTargets,
         before: usize,
-        is_showing: impl FnMut(usize) -> bool,
-    ) -> TakenBack {
-        self.take_back_inner(
-            playlist_id,
-            epoch,
-            tracks,
-            Some(targets),
-            before,
-            is_showing,
-        )
-    }
-
-    fn take_back_inner(
-        &mut self,
-        playlist_id: &ItemId,
-        epoch: Option<u64>,
-        tracks: &[TrackId],
-        targets: Option<&HeldTargets>,
-        before: usize,
         mut is_showing: impl FnMut(usize) -> bool,
     ) -> TakenBack {
         let wanted: HashSet<&TrackId> = tracks.iter().collect();
-        let wanted_tokens: HashSet<u64> = targets
-            .map(|targets| {
-                tracks
-                    .iter()
-                    .filter_map(|track| targets.local.get(track))
-                    .flatten()
-                    .copied()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let wanted_tokens: HashSet<u64> = tracks
+            .iter()
+            .filter_map(|track| targets.local.get(track))
+            .flatten()
+            .copied()
+            .collect();
         let mut taken = TakenBack::default();
         let mut index = 0;
         while index < self.items.len() {
@@ -1853,14 +1843,7 @@ impl HeldQueue {
                     let mut back = Vec::new();
                     let mut changed = false;
                     local.entries.retain(|entry| {
-                        let hit = match targets {
-                            Some(_) => wanted_tokens.contains(&entry.token),
-                            None => entry
-                                .shown
-                                .as_ref()
-                                .is_some_and(|shown| wanted.contains(shown)),
-                        };
-                        if hit {
+                        if wanted_tokens.contains(&entry.token) {
                             changed = true;
                             if let Some(shown) = &entry.shown {
                                 back.push(shown.clone());
@@ -5707,6 +5690,7 @@ impl Library {
             liked.is_some(),
         );
         let shelf = Shelf::of(&playlist_id);
+        let epoch = self.epochs[shelf.slot()];
         let scan = self.local_scan;
         let insert = self.feature::<dyn music::features::PlaylistInsert>(shelf, cx);
         self.mutate_playlist(
@@ -5801,6 +5785,18 @@ impl Library {
                 })
             },
             move |this, addition, cx| {
+                if shelf.local() && this.epochs[shelf.slot()] != epoch {
+                    this.cancel_stale_targets(
+                        &playlist_id,
+                        std::slice::from_ref(&track_id),
+                        &targets,
+                        before,
+                        cx,
+                    );
+                    this.refresh(shelf, cx);
+                    this.write_held_rows(cx);
+                    return;
+                }
                 let already_present = match addition {
                     None => {
                         this.take_back_targets(
@@ -6463,58 +6459,6 @@ impl Library {
                     showing(toast, cx)
                 });
         self.update_hold_toasts(&taken, cx);
-    }
-
-    /// Takes `tracks` out of pending removals from a playlist not yet sent to the provider,
-    /// since adding them again undoes the removal, and answers the ones it took back. Their rows
-    /// show where they were, and any toast counts the rows left or closes once none are.
-    fn take_back_tracks(
-        &mut self,
-        playlist_id: &ItemId,
-        tracks: &[TrackId],
-        before: usize,
-        cx: &mut Context<Self>,
-    ) -> HashSet<TrackId> {
-        let rows = self.cancel_removal(playlist_id, tracks, before, cx);
-        if !rows.is_empty() {
-            self.restore_rows(playlist_id.clone(), &rows, cx);
-        }
-        rows.into_iter().collect()
-    }
-
-    /// Newly appended copies no longer occupy the positions stored for Undo.
-    fn forget_replaced_rows(
-        &mut self,
-        id: &ItemId,
-        tracks: &[TrackId],
-        before: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let rows = self.cancel_removal(id, tracks, before, cx);
-        if !rows.is_empty() {
-            cx.emit(LibraryEvent::TracksDropped {
-                playlist: id.clone(),
-                tracks: distinct(&rows),
-            });
-        }
-    }
-
-    /// Cancel unwritten removals without assuming the provider still has these rows.
-    fn cancel_removal(
-        &mut self,
-        playlist_id: &ItemId,
-        tracks: &[TrackId],
-        before: usize,
-        cx: &mut Context<Self>,
-    ) -> Vec<TrackId> {
-        let epoch = self.epochs[Shelf::of(playlist_id).slot()];
-        let taken = self
-            .held_rows
-            .take_back_tracks(playlist_id, epoch, tracks, before, |toast| {
-                showing(toast, cx)
-            });
-        self.update_hold_toasts(&taken, cx);
-        taken.rows
     }
 
     fn update_hold_toasts(&self, taken: &TakenBack, cx: &mut Context<Self>) {
@@ -7746,6 +7690,14 @@ impl Library {
             invalidated.iter().for_each(|id| catalog.forget_ahead(id));
         }
         let stale = invalidated.clone();
+        // Add and Move list the destination first. Error recovery must target the same
+        // local rows even if a rescan renames them or a newer removal joins the toast.
+        let epoch = self.epochs[shelf.slot()];
+        let targets = invalidated
+            .first()
+            .filter(|_| shelf.local())
+            .map(|id| self.held_targets(id))
+            .unwrap_or_default();
         let before = self.held_rows.next;
         let io = self.io.clone();
         self.playlist_task = Some(cx.spawn(async move |this, cx| {
@@ -7809,14 +7761,31 @@ impl Library {
                                 key
                             };
                             Toasts::show(Outcome::Failed, key, cx);
+                            let stale_local = shelf.local() && this.epochs[shelf.slot()] != epoch;
+                            let recover =
+                                |this: &mut Self,
+                                 id: &ItemId,
+                                 tracks: &[TrackId],
+                                 restore: bool,
+                                 cx: &mut Context<Self>| {
+                                    if stale_local {
+                                        this.cancel_stale_targets(id, tracks, &targets, before, cx);
+                                    } else if restore {
+                                        this.take_back_targets(id, tracks, &targets, before, cx);
+                                    } else {
+                                        this.forget_replaced_targets(
+                                            id, tracks, &targets, before, cx,
+                                        );
+                                    }
+                                };
                             if let Some(back) = error.downcast_ref::<Readds>()
                                 && let [id] = invalidated.as_slice()
                             {
                                 if !back.restore.is_empty() {
-                                    this.take_back_tracks(id, &back.restore, before, cx);
+                                    recover(this, id, &back.restore, true, cx);
                                 }
                                 if !back.append.is_empty() {
-                                    this.forget_replaced_rows(id, &back.append, before, cx);
+                                    recover(this, id, &back.append, false, cx);
                                 }
                             }
                             // Protect the destination independently of the source outcome.
@@ -7831,7 +7800,7 @@ impl Library {
                                 None
                             };
                             if let Some((id, tracks)) = protected {
-                                this.forget_replaced_rows(id, tracks, before, cx);
+                                recover(this, id, tracks, false, cx);
                                 this.contents.remove(id);
                                 this.reading.remove(id);
                             }
@@ -7844,7 +7813,10 @@ impl Library {
                                     this.reading.remove(id);
                                 }
                             }
-                            if uncertain || protected.is_some() {
+                            if uncertain
+                                || protected.is_some()
+                                || (stale_local && error.is::<Readds>())
+                            {
                                 this.retry_playlists(shelf, cx);
                             }
                             let partial = error.downcast_ref::<music::PartialRemoval>();
@@ -9703,7 +9675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verification_failure_keeps_destination_protected_even_if_rollback_fails() {
+    async fn verification_failure_protects_existing_destination_when_rollback_fails() {
         let id = ItemId::provider("target");
         let a = TrackId::from("a");
         for restored in [true, false] {
@@ -9713,20 +9685,15 @@ mod tests {
             })
             .await
             .unwrap_err();
-            let error = super::DestinationWrite::reconcile(error, &id, &a, true);
+            // A destination that was present before the move needed no acknowledged add.
+            let error = super::DestinationWrite::reconcile(error, &id, &a, false);
+            assert_eq!(error.is::<super::DestinationWrite>(), !restored);
             assert_eq!(
                 error
                     .downcast_ref::<super::MoveRecovery>()
                     .unwrap()
                     .restored,
                 restored
-            );
-            assert_eq!(
-                error
-                    .downcast_ref::<super::DestinationWrite>()
-                    .unwrap()
-                    .track,
-                a
             );
         }
     }
@@ -10080,6 +10047,43 @@ mod tests {
             migrations: Some(migrations),
             entries: Vec::new(),
         })
+    }
+
+    #[test]
+    fn move_recovery_across_root_change_only_cancels_rows_held_at_start() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::local("mix");
+        let a = TrackId::Local("a.flac".into());
+        let b = TrackId::Local("b.flac".into());
+        let origin = FakeLocalMigrations::new([], [a.clone(), b.clone()]);
+        let at = queue.hold_with(
+            id.clone(),
+            None,
+            1,
+            vec![a.clone()],
+            local_hold(1, origin.clone()),
+            |_| false,
+        );
+        queue.items[at].stage = Stage::Shown(10);
+        let before = queue.next;
+        let targets = queue.targets(&id, 1);
+        let joined = queue.hold_with(
+            id.clone(),
+            None,
+            1,
+            vec![b.clone()],
+            local_hold(1, origin),
+            |_| true,
+        );
+        assert_eq!(at, joined);
+        queue.release_stale_local(2);
+        let taken =
+            queue.take_back_targets(&id, None, &[a.clone(), b.clone()], &targets, before, |_| {
+                false
+            });
+        assert_eq!(taken.rows, [a]);
+        assert_eq!(queue.items[at].rows, [b]);
+        assert_eq!(queue.items[at].stage, Stage::Waiting);
     }
 
     #[test]
