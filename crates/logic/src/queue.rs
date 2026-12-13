@@ -1292,8 +1292,12 @@ impl<O: Clone + PartialEq> Order<O> {
                 };
                 let manual = kind == QueueKind::Queued
                     || before.as_ref().is_some_and(|before| before.manual);
-                let uid = before.map_or_else(queue_uid, |before| before.uid);
+                let (uid, replay_of) = match before {
+                    Some(before) => (before.uid, before.replay_of),
+                    None => (queue_uid(), None),
+                };
                 Entry {
+                    replay_of,
                     manual,
                     recommended: listed.recommended,
                     ..Entry::with_uid(uid, track, from, kind)
@@ -1551,11 +1555,11 @@ impl<O: Clone + PartialEq> Order<O> {
         let restoring: HashSet<&str> = removed
             .iter()
             .filter(|taken| !taken.played && !exclude(taken.entry.view()))
-            .map(|taken| taken.entry.uid.as_str())
+            .map(|taken| taken.entry.source_uid())
             .collect();
         let before_upcoming = self.upcoming.len();
         self.upcoming
-            .retain(|entry| !restoring.contains(entry.uid.as_str()));
+            .retain(|entry| !restoring.contains(entry.source_uid()));
         let mut changed = self.upcoming.len() != before_upcoming;
         for Removed {
             mut entry,
@@ -1575,10 +1579,19 @@ impl<O: Clone + PartialEq> Order<O> {
                 }
                 continue;
             }
-            if excluded
-                || (entry.kind == QueueKind::Suggested && batch != self.suggested)
-                || self.current_uid() == Some(&entry.uid)
-                || self.past.iter().any(|played| played.uid == entry.uid)
+            if excluded || (entry.kind == QueueKind::Suggested && batch != self.suggested)
+                || self
+                    .current
+                    .as_ref()
+                    .is_some_and(|playing| playing.source_uid() == entry.source_uid())
+                || self.past.iter().any(|played| {
+                    played.uid == entry.uid
+                        || (entry.replay_of.is_some() && played.replay_of == entry.replay_of)
+                })
+                || self
+                    .upcoming
+                    .iter()
+                    .any(|queued| queued.source_uid() == entry.source_uid())
             {
                 continue;
             }
@@ -2522,5 +2535,96 @@ mod tests {
         order.revive(serde_json::from_str(saved).unwrap());
         order.rewind();
         assert_eq!(order.upcoming().len(), 2);
+    }
+
+    #[test]
+    fn undo_reconciles_regenerated_replays_while_keeping_intentional_repeats() {
+        let mut order = super::Order::new(false);
+        order.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        order.set_shuffle(true);
+
+        let replay = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.replay_of.is_some())
+            .unwrap();
+        let removed = order
+            .remove(super::QueuePosition::Upcoming(replay))
+            .unwrap();
+
+        order.set_shuffle(false);
+        order.set_shuffle(true);
+        order.put_back(vec![removed]);
+
+        let mut names = ids(&order.upcoming);
+        names.sort();
+        assert_eq!(names, ["a", "c"]);
+
+        order.set_shuffle(false);
+        assert_eq!(ids(&order.upcoming), ["c"]);
+
+        // Intentional repeats in the collection and hand-queued copies stay distinct.
+        let mut repeated = super::Order::new(false);
+        repeated.start(["a", "b", "a", "c"].map(track).to_vec(), 1, Some(()));
+        repeated.set_shuffle(true);
+        repeated.insert([track("a")], None, super::QueuePlacement::Next);
+
+        let replay = repeated
+            .upcoming
+            .iter()
+            .position(|entry| entry.replay_of.is_some())
+            .unwrap();
+        let removed = repeated
+            .remove(super::QueuePosition::Upcoming(replay))
+            .unwrap();
+
+        repeated.set_shuffle(false);
+        repeated.set_shuffle(true);
+        repeated.put_back(vec![removed]);
+
+        let mut names = ids(&repeated.upcoming);
+        names.sort();
+        assert_eq!(names, ["a", "a", "a", "c"]);
+
+        repeated.set_shuffle(false);
+        assert_eq!(ids(&repeated.upcoming), ["a", "a", "c"]);
+    }
+
+    #[test]
+    fn remote_queue_reconciliation_preserves_replay_links() {
+        let mut order = super::Order::new(false);
+        order.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        order.set_shuffle(true);
+
+        let listed = |id: &str, queued: bool| {
+            (
+                track(id),
+                music::connect::QueuedTrack::new(id.to_owned(), queued),
+            )
+        };
+        order.replace_remote(
+            vec![listed("a", false)],
+            Some(music::connect::QueuedTrack::new("b".to_owned(), false)),
+            vec![listed("c", false), listed("a", false), listed("d", true)],
+            super::Reach::Reported {
+                past: 1,
+                upcoming: 2,
+            },
+        );
+
+        assert_eq!(
+            order.upcoming[1].replay_of.as_deref(),
+            Some(order.past[0].uid.as_str())
+        );
+        assert_ne!(order.upcoming[1].uid, order.past[0].uid);
+        assert!(order.upcoming[2].replay_of.is_none());
+
+        order.set_shuffle(false);
+        assert_eq!(ids(&order.upcoming), ["d", "c"]);
+
+        order.set_shuffle(true);
+        let mut names = ids(&order.upcoming);
+        names.sort();
+        assert_eq!(names, ["a", "c", "d"]);
     }
 }

@@ -9,6 +9,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::stream::{self, StreamExt as _};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, WeakEntity};
 use logic::live::ListenMode;
+use logic::queue::Order;
 use logic::station::{self, unheard};
 use music::connect::{self, Command, Repeat};
 use music::features::{AiMarks, CollectionRadio, Radio};
@@ -2515,7 +2516,10 @@ impl Playback {
             move |this, loaded, cx| {
                 this.enqueue = None;
                 match loaded {
-                    Ok(Loaded::Collection(tracks)) => {
+                    Ok(Loaded::Collection(mut tracks)) => {
+                        if let Some(origin) = origin.as_ref() {
+                            exclude_withheld(origin, &mut tracks, cx);
+                        }
                         let count = tracks.len();
                         let placed = this.place(tracks, origin, placement, cx);
                         if let Some(key) = placed.and_then(|placed| placed.toast(source)) {
@@ -2675,14 +2679,15 @@ impl Playback {
                 self.arrive(origin, tracks, next, shuffled, 0, cx);
             }
             (Ok((tracks, next)), None) => {
-                if !self.queue.read(cx).shuffle()
-                    && let Some(index) = self.opener(&tracks, cx)
-                    && tracks[index]
-                        .id
-                        .as_ref()
-                        .is_none_or(|id| self.reason(id, cx).is_none())
-                {
-                    self.preload(&tracks[index]);
+                if !self.queue.read(cx).shuffle() {
+                    let withheld = withheld_for(&origin, cx);
+                    if let Some(index) = tracks.iter().position(|track| {
+                        !is_withheld(&origin, track, &withheld)
+                            && track.playable
+                            && self.unreachable_reason(track, cx).is_none()
+                    }) {
+                        self.preload(&tracks[index]);
+                    }
                 }
                 let kept = Some((tracks, next, Instant::now()));
                 let expiry = Some(Self::expire_warm(origin.clone(), cx));
@@ -2733,12 +2738,13 @@ impl Playback {
     fn arrive(
         &mut self,
         origin: Origin,
-        tracks: Vec<Track>,
+        mut tracks: Vec<Track>,
         next: Option<station::Next>,
         shuffled: bool,
         dry: u8,
         cx: &mut Context<Self>,
     ) {
+        exclude_withheld(&origin, &mut tracks, cx);
         // The collection fetch is done. A track will set Loading again if it can start.
         if self.is_loading() && self.track.is_none() {
             self.state = PlaybackState::Idle;
@@ -3936,15 +3942,27 @@ impl Playback {
         }
     }
 
-    /// Selects a stable local occurrence; selecting current toggles playback.
+    /// Selects a stable local occurrence; selecting current toggles playback. Unavailable or
+    /// unreachable rows are rejected before moving the queue cursor so the current row and player
+    /// stay intact.
     pub fn play_queue(&mut self, uid: &str, cx: &mut Context<Self>) {
-        use crate::QueuePosition;
-        let Some(position) = self.queue.read(cx).position(uid) else {
+        let pick = {
+            let app: &App = cx;
+            queue_pick(self.queue.read(app), uid, |track| {
+                self.unreachable_reason(track, app)
+            })
+        };
+        let Some(pick) = pick else {
             return;
         };
-        if position == QueuePosition::Current {
-            return self.toggle_play(cx);
-        }
+        let position = match pick {
+            QueuePick::ToggleCurrent => return self.toggle_play(cx),
+            QueuePick::Unavailable(track) => return self.unavailable(Some(&track), cx),
+            QueuePick::Unreachable(reason) => {
+                return Self::unreachable(reason, Start::Pick, cx);
+            }
+            QueuePick::Select(position) => position,
+        };
         self.fetch = None;
         self.start_classification = None;
         self.starts += 1;
@@ -6322,16 +6340,88 @@ async fn track_pages(
     Ok((tracks, token))
 }
 
+/// What selecting a local queue occurrence should do before mutating the queue cursor.
+#[derive(Debug, PartialEq)]
+enum QueuePick {
+    /// The occurrence is already the current row; toggle playback instead of jumping.
+    ToggleCurrent,
+    /// The occurrence is unavailable; reject it without moving the queue cursor.
+    Unavailable(Box<Track>),
+    /// The occurrence cannot be reached offline; reject it without moving the queue cursor.
+    Unreachable(Unreachable),
+    /// The occurrence is playable at `position` and may become current.
+    Select(QueuePosition),
+}
+
+/// Decides how `play_queue` handles `uid` without moving `order`'s cursor.
+fn queue_pick(
+    order: &Order<Origin>,
+    uid: &str,
+    unreachable_reason: impl FnOnce(&Track) -> Option<Unreachable>,
+) -> Option<QueuePick> {
+    let position = order.position(uid)?;
+    if position == QueuePosition::Current {
+        return Some(QueuePick::ToggleCurrent);
+    }
+    let track = match position {
+        QueuePosition::Past(at) => order.past().nth(at),
+        QueuePosition::Current => order.current(),
+        QueuePosition::Upcoming(at) => order.upcoming().nth(at),
+    }?;
+    if !track.playable {
+        return Some(QueuePick::Unavailable(Box::new(track.clone())));
+    }
+    if let Some(reason) = unreachable_reason(track) {
+        return Some(QueuePick::Unreachable(reason));
+    }
+    Some(QueuePick::Select(position))
+}
+
+/// Tracks currently withheld from `origin` while their playlist removal waits on an Undo toast.
+/// Empty for non-playlist origins or when no `Sonora` global is installed.
+fn withheld_for(origin: &Origin, cx: &App) -> HashSet<TrackId> {
+    if origin.whence != Whence::Playlist {
+        return HashSet::new();
+    }
+    cx.try_global::<Sonora>()
+        .map(|sonora| sonora.library.read(cx).withheld(&origin.id))
+        .unwrap_or_default()
+}
+
+/// Removes tracks currently withheld from `origin` before they are played or queued.
+fn exclude_withheld(origin: &Origin, tracks: &mut Vec<Track>, cx: &App) {
+    let withheld = withheld_for(origin, cx);
+    drop_withheld(origin, tracks, &withheld);
+}
+
+/// Whether `track` is currently withheld from a playlist while its removal waits on its Undo
+/// toast. Always `false` for non-playlist origins.
+fn is_withheld(origin: &Origin, track: &Track, withheld: &HashSet<TrackId>) -> bool {
+    origin.whence == Whence::Playlist && track.id.as_ref().is_some_and(|id| withheld.contains(id))
+}
+
+/// Drops tracks currently withheld from a playlist while their removal waits on its Undo toast.
+/// Non-playlist origins are left untouched.
+fn drop_withheld(origin: &Origin, tracks: &mut Vec<Track>, withheld: &HashSet<TrackId>) {
+    if origin.whence != Whence::Playlist || withheld.is_empty() {
+        return;
+    }
+    tracks.retain(|track| !is_withheld(origin, track, withheld));
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
-    use music::{Track, TrackId};
+    use logic::queue::Order;
+    use music::{ItemId, Track, TrackId};
 
     use super::{
-        DEFAULT_UNMUTE_VOLUME, Lane, LiveClock, MuteMemory, SwitchedOff, Unreachable, VOLUME_STEP,
-        gain, may_request, partition_dropped_songs, reloads_after_retune, reloads_without,
-        seek_target, switched_off, unavailable_toast, volume_after,
+        DEFAULT_UNMUTE_VOLUME, Lane, LiveClock, MuteMemory, Origin, QueuePick, QueuePosition,
+        SwitchedOff, Unreachable, VOLUME_STEP, drop_withheld, gain, is_withheld, may_request,
+        partition_dropped_songs, queue_pick, reloads_after_retune, reloads_without, seek_target,
+        switched_off, unavailable_toast, volume_after,
     };
 
     #[test]
@@ -6405,6 +6495,96 @@ mod tests {
         let mut tracks = vec![video("seed"), video("recommended")];
         assert!(origin.filter_station(&mut tracks, false).is_empty());
         assert_eq!(tracks, [video("seed")]);
+    }
+
+    #[test]
+    fn unavailable_queue_selection_is_rejected_without_moving_cursor() {
+        let track = |id: &str, name: &str, playable: bool| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let mut order = Order::<Origin>::new(false);
+        order.start(
+            vec![
+                track("past-dead", "Past Dead", false),
+                track("now-ok", "Current", true),
+                track("next-dead", "Next Dead", false),
+                track("next-ok", "Next Ok", true),
+            ],
+            1,
+            None,
+        );
+        let past_dead = order.uid(QueuePosition::Past(0)).unwrap().to_owned();
+        let current = order.uid(QueuePosition::Current).unwrap().to_owned();
+        let next_dead = order.uid(QueuePosition::Upcoming(0)).unwrap().to_owned();
+        let next_ok = order.uid(QueuePosition::Upcoming(1)).unwrap().to_owned();
+
+        assert_eq!(
+            queue_pick(&order, &current, |_| None),
+            Some(QueuePick::ToggleCurrent)
+        );
+        match queue_pick(&order, &next_dead, |_| None) {
+            Some(QueuePick::Unavailable(rejected)) => {
+                let toast = unavailable_toast(Some(&rejected));
+                assert_eq!(toast.key.as_ref(), "toast-track-unavailable");
+                assert_eq!(toast.name.as_deref(), Some("Next Dead"));
+            }
+            other => panic!("expected unavailable rejection, got {other:?}"),
+        }
+        assert!(matches!(
+            queue_pick(&order, &past_dead, |_| None),
+            Some(QueuePick::Unavailable(rejected)) if rejected.name == "Past Dead"
+        ));
+        assert_eq!(
+            queue_pick(&order, &next_ok, |_| Some(Unreachable::OfflineMode)),
+            Some(QueuePick::Unreachable(Unreachable::OfflineMode))
+        );
+        assert_eq!(
+            queue_pick(&order, &next_ok, |_| None),
+            Some(QueuePick::Select(QueuePosition::Upcoming(1)))
+        );
+        assert_eq!(queue_pick(&order, "missing-uid", |_| None), None);
+        assert_eq!(order.current_uid(), Some(current.as_str()));
+        assert_eq!(
+            order.current().map(|song| song.name.as_ref()),
+            Some("Current")
+        );
+    }
+
+    #[test]
+    fn playlist_fetch_excludes_withheld_tracks_and_keeps_other_origins() {
+        let track = |id: Option<&str>, name: &str| Track {
+            id: id.map(|id| TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let withheld: HashSet<TrackId> = [TrackId::Provider("b".into())].into_iter().collect();
+        let original = vec![
+            track(Some("a"), "First"),
+            track(Some("b"), "Withheld"),
+            track(Some("c"), "Third"),
+            track(Some("b"), "Withheld Duplicate"),
+            track(None, "Nameless"),
+        ];
+
+        let playlist = Origin::playlist(ItemId::provider("pl-1"));
+        assert!(is_withheld(&playlist, &original[1], &withheld));
+        assert!(!is_withheld(&playlist, &original[0], &withheld));
+        assert!(!is_withheld(&playlist, &original[4], &withheld));
+
+        let mut playlist_tracks = original.clone();
+        drop_withheld(&playlist, &mut playlist_tracks, &withheld);
+        let names: Vec<_> = playlist_tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["First", "Third", "Nameless"]);
+
+        let album = Origin::album(ItemId::provider("al-1"));
+        assert!(!is_withheld(&album, &original[1], &withheld));
+        let mut album_tracks = original;
+        drop_withheld(&album, &mut album_tracks, &withheld);
+        assert_eq!(album_tracks.len(), 5);
     }
 
     #[test]
