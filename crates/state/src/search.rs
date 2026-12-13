@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::mem::DropGuard;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -44,6 +44,10 @@ const TOP: u32 = 95;
 const TAIL: u32 = 35;
 const DERIVED: u32 = 80;
 const MINE: u32 = 60;
+/// Monotonic counter stamped whenever a provider answer succeeds in at least one category,
+/// so an older quick result never overwrites a fresher full-page answer (complete or partial)
+/// for the same query.
+static ANSWER_REVISION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -356,6 +360,7 @@ impl Query {
 struct Scored<T = Hit> {
     score: u32,
     popularity: u32,
+    from_library: bool,
     hit: T,
 }
 
@@ -364,6 +369,7 @@ impl<T> Scored<T> {
         Scored {
             score: self.score,
             popularity: self.popularity,
+            from_library: self.from_library,
             hit: into(self.hit),
         }
     }
@@ -435,10 +441,20 @@ struct SearchRows<'a> {
     playlists: &'a [&'a [Playlist]],
 }
 
-/// Shared snapshots of the ready library shelves, stations and catalog for one background
-/// ranking pass.
+/// The ordered hits from one ranking pass alongside the keys of hits backed by the listener's
+/// library, so catalog retries can drop superseded provider-only rows without scanning the
+/// library on the UI thread.
+#[derive(Default)]
+struct Ranked {
+    hits: Vec<Hit>,
+    library_keys: HashSet<String>,
+}
+
+/// Shared snapshots of the ready library shelves, any separate streaming favorite tracks,
+/// stations and catalog for one background ranking pass.
 struct RankJob {
     tracks: Vec<Arc<Vec<Track>>>,
+    favorite_tracks: Option<Arc<Vec<Track>>>,
     albums: Vec<Arc<Vec<Album>>>,
     playlists: Vec<Arc<Vec<Playlist>>>,
     stations: Vec<RadioStation>,
@@ -449,14 +465,14 @@ struct RankJob {
 impl RankJob {
     /// Ranks the snapshotted library, stations and catalog off the UI thread, returning
     /// `None` if `stop` is raised before completion.
-    fn run(&self, stop: Option<&AtomicBool>) -> Option<Vec<Hit>> {
+    fn run(&self, stop: Option<&AtomicBool>) -> Option<Ranked> {
         let tracks: Vec<&[Track]> = self.tracks.iter().map(|rows| rows.as_slice()).collect();
         let albums: Vec<&[Album]> = self.albums.iter().map(|rows| rows.as_slice()).collect();
         let playlists: Vec<&[Playlist]> =
             self.playlists.iter().map(|rows| rows.as_slice()).collect();
         let stations: Vec<&RadioStation> = self.stations.iter().collect();
         let kept = kept_catalog_ids(&tracks, &self.catalog.tracks, stop)?;
-        rank_kept(
+        let mut ranked = rank_kept(
             SearchRows {
                 tracks: &tracks,
                 albums: &albums,
@@ -467,7 +483,23 @@ impl RankJob {
             &self.catalog,
             &self.asked,
             stop,
-        )
+        )?;
+        if let Some(favorites) = self.favorite_tracks.as_deref()
+            && !ranked.hits.is_empty()
+            && !self.catalog.tracks.is_empty()
+        {
+            let favorited = kept_catalog_ids(&[favorites.as_slice()], &self.catalog.tracks, stop)?;
+            if !favorited.is_empty() {
+                for hit in &ranked.hits {
+                    if let Hit::Song(track) = hit
+                        && track.id.as_ref().is_some_and(|id| favorited.contains(id))
+                    {
+                        ranked.library_keys.insert(hit.key());
+                    }
+                }
+            }
+        }
+        Some(ranked)
     }
 }
 
@@ -496,6 +528,8 @@ pub struct Section {
 pub struct Search {
     query: String,
     served: Option<String>,
+    /// Monotonic revision of the latest provider answer (complete or partial) held for `query`.
+    answer_revision: Option<u64>,
     /// The typed query or the linked item's name used to rank matching results.
     matching: String,
     /// The resolved item kept ahead of ordinary matches for the same name.
@@ -503,6 +537,8 @@ pub struct Search {
     catalog: Catalog,
     portraits: Portraits,
     hits: Vec<Hit>,
+    /// Keys of hits in `hits` that came from the listener's library during the last rank.
+    library_keys: HashSet<String>,
     preview_hits: Option<Vec<Hit>>,
     preview_columns: bool,
     loading: bool,
@@ -522,8 +558,8 @@ pub struct Search {
     /// The outside services' catalogs, read from the session the first time they are asked.
     catalogs: Option<Vec<(Outside, Arc<dyn MusicApi>)>>,
     sections: Vec<Section>,
-    /// One request per outside service, each answering on its own.
-    outside_tasks: Vec<Task<()>>,
+    /// One request per outside service, keyed by service kind, each answering on its own.
+    outside_tasks: HashMap<&'static str, Task<()>>,
     /// Whether the setting let the outside catalogs be asked when it was last read.
     outside_allowed: bool,
 }
@@ -587,11 +623,13 @@ impl Search {
         Self {
             query: String::new(),
             served: None,
+            answer_revision: None,
             matching: String::new(),
             linked: None,
             catalog: Catalog::default(),
             portraits: Portraits::default(),
             hits: Vec::new(),
+            library_keys: HashSet::new(),
             preview_hits: None,
             preview_columns: false,
             loading: false,
@@ -607,7 +645,7 @@ impl Search {
             asks_outside: false,
             catalogs: None,
             sections: Vec::new(),
-            outside_tasks: Vec::new(),
+            outside_tasks: HashMap::new(),
             outside_allowed,
         }
     }
@@ -692,11 +730,13 @@ impl Search {
         self.faces = None;
         self.query.clear();
         self.served = None;
+        self.answer_revision = None;
         self.matching.clear();
         self.linked = None;
         self.catalog.clear();
         self.portraits.clear();
         self.hits.clear();
+        self.library_keys.clear();
         self.preview_hits = None;
         self.loading = false;
         self.error = None;
@@ -737,9 +777,12 @@ impl Search {
 
     /// Submits `query` immediately without typing debounce. When `quick` already holds a
     /// completed, ranked plain-text answer for the same query in the same session, adopts it
-    /// directly instead of re-fetching from the provider.
+    /// directly instead of re-fetching from the provider, unless this search already holds a
+    /// same-query answer that is at least as fresh. On an explicit same-query submission, any
+    /// failed outside sections are retried while successful and in-flight ones are preserved.
     pub fn submit(&mut self, query: &str, quick: Option<&Entity<Self>>, cx: &mut Context<Self>) {
         let trimmed = query.trim();
+        let same_query = self.query == trimmed;
         let is_link = self.session.read(cx).read_link(trimmed).is_some();
         if let Some(source) = quick
             && source.entity_id() != cx.entity_id()
@@ -750,47 +793,65 @@ impl Search {
                 let same_session = self.session == from.session
                     && self.library == from.library
                     && self.stations == from.stations;
-                if same_session && from.is_ready_for(trimmed) {
-                    let same_query = self.query == trimmed;
+                if same_session
+                    && from.is_ready_for(trimmed)
+                    && can_adopt_answer(self.answer_revision_for(trimmed), from.answer_revision)
+                {
                     self.task = None;
                     self.faces = None;
                     self.cancel_ranking();
                     self.query = trimmed.to_owned();
                     self.served = Some(trimmed.to_owned());
+                    self.answer_revision = from.answer_revision;
                     self.matching = trimmed.to_owned();
                     self.linked = None;
                     self.catalog = from.catalog.clone();
                     self.hits = from.hits.clone();
+                    self.library_keys = from.library_keys.clone();
                     self.preview_hits = None;
                     self.loading = false;
                     self.error = None;
                     adopt_portraits(&mut self.portraits, &from.portraits, &mut self.hits);
-                    Some(same_query)
+                    true
                 } else {
-                    None
+                    false
                 }
             };
-            if let Some(same_query) = adopted {
+            if adopted {
                 self.fetch_portraits(cx);
-                if !same_query {
-                    self.ask_outside_with_debounce(trimmed, false, cx);
-                }
+                self.ask_outside_with_debounce(
+                    trimmed,
+                    false,
+                    same_query && !self.sections.is_empty(),
+                    cx,
+                );
                 cx.notify();
                 return;
             }
         }
-        self.ask_with_debounce(trimmed, false, cx);
+        if !self.ask_with_debounce(trimmed, false, cx) && same_query {
+            self.ask_outside_with_debounce(trimmed, false, true, cx);
+        }
     }
 
-    /// Whether this search holds a completed, ranked plain-text answer for `trimmed`.
+    /// The revision of this search's latest plain-text provider answer (complete or partial) for
+    /// `trimmed`, if any, including while a retry or background rank is still running.
+    fn answer_revision_for(&self, trimmed: &str) -> Option<u64> {
+        (self.query == trimmed && self.linked.is_none())
+            .then_some(self.answer_revision)
+            .flatten()
+    }
+
+    /// Whether this search holds a fully served, ranked plain-text answer for `trimmed`.
     fn is_ready_for(&self, trimmed: &str) -> bool {
         !trimmed.is_empty()
             && self.served.as_deref() == Some(trimmed)
-            && self.linked.is_none()
+            && self.answer_revision_for(trimmed).is_some()
             && !self.is_loading()
     }
 
-    fn ask_with_debounce(&mut self, query: &str, debounce: bool, cx: &mut Context<Self>) {
+    fn ask_with_debounce(&mut self, query: &str, debounce: bool, cx: &mut Context<Self>) -> bool {
+        let same_query = self.query == query.trim();
         let Some(query) = Self::begin_query(
             &mut self.query,
             &mut self.served,
@@ -799,8 +860,14 @@ impl Search {
             self.loading,
             query,
         ) else {
-            return;
+            return false;
         };
+        if !same_query {
+            self.answer_revision = None;
+        }
+        if self.hits.is_empty() {
+            self.library_keys.clear();
+        }
         self.preview_hits = None;
         self.matching = query.clone();
         self.linked = None;
@@ -809,11 +876,9 @@ impl Search {
         let linked = self.session.read(cx).read_link(&query);
         // a pasted link names one of the account's own items, which no other service holds
         self.ask_outside_with_debounce(
-            match linked {
-                Some(_) => "",
-                None => &query,
-            },
+            &query,
             debounce,
+            same_query && !self.sections.is_empty(),
             cx,
         );
         if linked.is_some() {
@@ -829,7 +894,7 @@ impl Search {
             self.served = Some(String::new());
             self.loading = false;
             self.rank(cx);
-            return;
+            return true;
         }
 
         self.rank(cx);
@@ -837,7 +902,7 @@ impl Search {
         let Some(client) = self.session.read(cx).browsing_client() else {
             self.loading = false;
             cx.notify();
-            return;
+            return true;
         };
         // an offline run searches the local files, which say nothing about the network
         let local = self.session.read(cx).local_only();
@@ -847,7 +912,7 @@ impl Search {
         {
             self.loading = false;
             cx.notify();
-            return;
+            return true;
         }
         self.loading = true;
         cx.notify();
@@ -946,10 +1011,12 @@ impl Search {
                         let _cancel = DropGuard::new(stop, |flag: Arc<AtomicBool>| {
                             flag.store(true, Ordering::Relaxed);
                         });
-                        let Some(mut hits) = cx
-                            .background_executor()
-                            .spawn(async move { job.run(Some(&worker_stop)) })
-                            .await
+                        let Some(mut hits) =
+                            cx.background_executor()
+                                .spawn(async move {
+                                    job.run(Some(&worker_stop)).map(|ranked| ranked.hits)
+                                })
+                                .await
                         else {
                             return false;
                         };
@@ -996,9 +1063,11 @@ impl Search {
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
                 // answered, so asking it again fetches the rest
+                record_answer(&query, &found, &mut this.served, &mut this.answer_revision);
                 let mut trouble = Self::accept_catalog(
                     &mut this.catalog,
                     &mut this.hits,
+                    &this.library_keys,
                     &mut this.preview_hits,
                     this.linked.as_ref(),
                     found,
@@ -1006,12 +1075,8 @@ impl Search {
                 match trouble.first() {
                     Some(reason) if !local => Network::failed(reason, cx),
                     Some(_) => {}
-                    None => {
-                        if !local {
-                            Network::reached(cx);
-                        }
-                        this.served = Some(query);
-                    }
+                    None if !local => Network::reached(cx),
+                    None => {}
                 }
                 trouble.dedup();
                 this.error =
@@ -1023,51 +1088,77 @@ impl Search {
             })
             .ok();
         }));
+        true
     }
 
     /// Asks each outside service's catalog for `query` on its own, after the same pause the
     /// account's search waits. What answered for an earlier query is dropped at once, and an
     /// answer that lands after the query changed is thrown away.
     fn ask_outside(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.ask_outside_with_debounce(query, true, cx);
+        self.ask_outside_with_debounce(query, true, false, cx);
     }
 
-    fn ask_outside_with_debounce(&mut self, query: &str, debounce: bool, cx: &mut Context<Self>) {
-        self.outside_tasks.clear();
-        self.sections.clear();
+    /// Queries eligible outside services for `query`. When `retry_failed` is set, only failed
+    /// eligible sections are reset and restarted while successful and in-flight ones stand.
+    fn ask_outside_with_debounce(
+        &mut self,
+        query: &str,
+        debounce: bool,
+        retry_failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let had_sections = !self.sections.is_empty();
         // the outside catalogs receive the query, so the listener can keep search to their own
         let allowed = Sonora::global(cx).settings.read(cx).outside_search();
         let session = self.session.read(cx);
-        if !self.asks_outside || !allowed || query.is_empty() || session.local_only() {
+        if !self.asks_outside
+            || !allowed
+            || query.is_empty()
+            || session.local_only()
+            || session.read_link(query).is_some()
+        {
+            self.outside_tasks.clear();
+            self.sections.clear();
+            if had_sections {
+                cx.notify();
+            }
             return;
         }
         let active = session.provider_kind();
         // a Musicat account searches YouTube Music natively, as its own catalog, so a section
         // of the same service beside it would only repeat those songs
         let native = session.on_musicat();
-        let catalogs = match &self.catalogs {
-            Some(catalogs) => catalogs.clone(),
-            None => {
-                let catalogs = session.catalogs();
-                self.catalogs = Some(catalogs.clone());
-                catalogs
-            }
-        };
+        let catalogs = self
+            .catalogs
+            .get_or_insert_with(|| session.catalogs())
+            .clone();
         let profiles = session
             .features_of(Shelf::Streaming)
             .get::<dyn ArtistProfiles>();
+        if !retry_failed {
+            self.outside_tasks.clear();
+            self.sections.clear();
+        }
+        let mut changed = !retry_failed && had_sections;
         for (outside, api) in catalogs {
             if Some(outside.kind) == active || (native && outside.kind == YOUTUBE_SOURCE) {
                 continue;
             }
+            if retry_failed {
+                if !retry_outside_section(&mut self.sections, outside) {
+                    continue;
+                }
+            } else {
+                self.sections.push(Section {
+                    outside,
+                    answer: Answer::Waiting,
+                });
+            }
+            changed = true;
             let profiles = profiles.clone();
-            self.sections.push(Section {
-                outside,
-                answer: Answer::Waiting,
-            });
             let io = self.io.clone();
             let query = query.to_owned();
-            self.outside_tasks.push(cx.spawn(async move |this, cx| {
+            let task = cx.spawn(async move |this, cx| {
                 if debounce {
                     cx.background_executor().timer(DEBOUNCE).await;
                 }
@@ -1107,9 +1198,12 @@ impl Search {
                     cx.notify();
                 })
                 .ok();
-            }));
+            });
+            self.outside_tasks.insert(outside.kind, task);
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Fetches the portraits of the artist hits that have none, each from the client of the
@@ -1180,11 +1274,12 @@ impl Search {
     }
 
     /// Merges `found` into `catalog`, drops any streamed `preview_hits`, and drops stale provider
-    /// `hits` (keeping local rows, stations and `linked`) when a retry replaces a previously
-    /// populated category.
+    /// `hits` (keeping library hits, local rows, stations and `linked`) when a retry replaces a
+    /// previously populated category.
     fn accept_catalog(
         catalog: &mut Catalog,
         hits: &mut Vec<Hit>,
+        library_keys: &HashSet<String>,
         preview_hits: &mut Option<Vec<Hit>>,
         linked: Option<&Hit>,
         found: Found,
@@ -1193,7 +1288,11 @@ impl Search {
         let trouble = catalog.merge(found);
         *preview_hits = None;
         if replaced_populated {
-            hits.retain(|hit| hit.is_local() || matches!(hit, Hit::Station(_)));
+            hits.retain(|hit| {
+                hit.is_local()
+                    || matches!(hit, Hit::Station(_))
+                    || library_keys.contains(&hit.key())
+            });
             pin_linked(hits, linked);
         }
         trouble
@@ -1203,6 +1302,7 @@ impl Search {
         self.cancel_ranking();
         let Some(job) = self.rank_job(&self.catalog, cx) else {
             self.hits.clear();
+            self.library_keys.clear();
             self.preview_hits = None;
             cx.notify();
             return;
@@ -1215,7 +1315,7 @@ impl Search {
             let _cancel = DropGuard::new(stop, |flag: Arc<AtomicBool>| {
                 flag.store(true, Ordering::Relaxed);
             });
-            let Some(mut hits) = cx
+            let Some(mut ranked) = cx
                 .background_executor()
                 .spawn(async move { job.run(Some(&worker_stop)) })
                 .await
@@ -1227,11 +1327,12 @@ impl Search {
                     return;
                 }
                 this.ranking = None;
-                pin_linked(&mut hits, this.linked.as_ref());
+                pin_linked(&mut ranked.hits, this.linked.as_ref());
                 let library = this.library.read(cx);
-                drop_hidden_songs(&mut hits, |id| library.local_track_hidden(id));
-                this.portraits.fill(&mut hits);
-                this.hits = hits;
+                drop_hidden_songs(&mut ranked.hits, |id| library.local_track_hidden(id));
+                this.portraits.fill(&mut ranked.hits);
+                this.hits = ranked.hits;
+                this.library_keys = ranked.library_keys;
                 if !this.loading {
                     this.preview_hits = None;
                 }
@@ -1243,9 +1344,10 @@ impl Search {
         cx.notify();
     }
 
-    /// Snapshots the ready library shelves, radio stations and catalog so ranking runs off the
-    /// UI thread without cloning or indexing the library. A streaming run reaches the local
-    /// files too, so a local song turns up beside the provider's.
+    /// Snapshots the ready library shelves, any separate streaming favorite tracks, radio
+    /// stations and catalog so ranking runs off the UI thread without cloning or indexing the
+    /// library. A streaming run reaches the local files too, so a local song turns up beside the
+    /// provider's.
     fn rank_job(&self, catalog: &Catalog, cx: &Context<Self>) -> Option<RankJob> {
         let asked = self.matching.trim();
         if asked.is_empty() {
@@ -1267,6 +1369,10 @@ impl Search {
                 playlists.push(ready.playlists.share());
             }
         }
+        let favorite_tracks = match local_only {
+            true => None,
+            false => held.starred_tracks(Shelf::Streaming),
+        };
         let stations = self
             .stations
             .read(cx)
@@ -1276,6 +1382,7 @@ impl Search {
             .collect();
         Some(RankJob {
             tracks,
+            favorite_tracks,
             albums,
             playlists,
             stations,
@@ -1359,6 +1466,55 @@ fn has_matches(hits: &[Hit], sections: &[Section]) -> bool {
         || sections
             .iter()
             .any(|section| matches!(&section.answer, Answer::Found(tracks) if !tracks.is_empty()))
+}
+
+fn next_answer_revision() -> u64 {
+    ANSWER_REVISION.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Stamps a fresh revision whenever at least one category in `found` succeeded (even empty),
+/// and marks `served` only when every category succeeded.
+fn record_answer(
+    query: &str,
+    found: &Found,
+    served: &mut Option<String>,
+    answer_revision: &mut Option<u64>,
+) {
+    let any_ok = found.tracks.is_ok()
+        || found.albums.is_ok()
+        || found.playlists.is_ok()
+        || found.artists.is_ok();
+    let all_ok = found.tracks.is_ok()
+        && found.albums.is_ok()
+        && found.playlists.is_ok()
+        && found.artists.is_ok();
+    if any_ok {
+        *answer_revision = Some(next_answer_revision());
+    }
+    if all_ok {
+        *served = Some(query.to_owned());
+    }
+}
+
+/// Whether a completed answer at `incoming` should replace `current`.
+fn can_adopt_answer(current: Option<u64>, incoming: Option<u64>) -> bool {
+    incoming.is_some_and(|incoming| current.is_none_or(|current| incoming > current))
+}
+
+/// Resets `outside`'s section back to `Waiting` if it failed, leaving successful and
+/// in-flight sections untouched.
+fn retry_outside_section(sections: &mut [Section], outside: Outside) -> bool {
+    let Some(section) = sections
+        .iter_mut()
+        .find(|section| section.outside == outside)
+    else {
+        return false;
+    };
+    if !matches!(section.answer, Answer::Failed) {
+        return false;
+    }
+    section.answer = Answer::Waiting;
+    true
 }
 
 /// Whether `hit` belongs to the listener's own library, favorites or saved radio stations.
@@ -1765,6 +1921,7 @@ pub(crate) fn rank(
         asked,
         None,
     )
+    .map(|ranked| ranked.hits)
     .unwrap_or_default();
     fill_portraits(&mut hits, portraits);
     hits
@@ -1779,10 +1936,10 @@ fn rank_kept(
     catalog: &Catalog,
     asked: &str,
     stop: Option<&AtomicBool>,
-) -> Option<Vec<Hit>> {
+) -> Option<Ranked> {
     let query = Query::new(asked);
     if query.terms.is_empty() {
-        return Some(Vec::new());
+        return Some(Ranked::default());
     }
 
     let mut folded = Folded::default();
@@ -1823,7 +1980,17 @@ fn rank_kept(
     }
     order(&mut all, &query);
 
-    Some(all.into_iter().map(|scored| scored.hit).collect())
+    let mut library_keys = HashSet::new();
+    let hits = all
+        .into_iter()
+        .map(|scored| {
+            if scored.from_library {
+                library_keys.insert(scored.hit.key());
+            }
+            scored.hit
+        })
+        .collect();
+    Some(Ranked { hits, library_keys })
 }
 
 /// The hits of `kind` for `asked` in the local library alone, best first and at most `take` of
@@ -1898,6 +2065,7 @@ fn songs(
         scored.push(Scored {
             score,
             popularity: track.popularity,
+            from_library: rank.is_none(),
             hit: track,
         });
     }
@@ -2034,6 +2202,7 @@ fn albums_of(
         scored.push(Scored {
             score,
             popularity: row.popularity,
+            from_library: row.rank.is_none(),
             hit: row,
         });
     }
@@ -2085,6 +2254,7 @@ fn playlists_of(
         scored.push(Scored {
             score,
             popularity: 0,
+            from_library: rank.is_none(),
             hit: playlist,
         });
     }
@@ -2129,6 +2299,7 @@ fn stations_of(
         scored.push(Scored {
             score,
             popularity: 0,
+            from_library: true,
             hit: station,
         });
     }
@@ -2139,6 +2310,15 @@ fn stations_of(
             .map(|scored| scored.map(|station| Hit::Station(Box::new(station.clone()))))
             .collect(),
     )
+}
+
+/// Where an artist credit came from during ranking, separating library provenance from the
+/// saved-track count shown on artist hits.
+#[derive(Clone, Copy)]
+enum ArtistSource {
+    Catalog,
+    LibraryTrack,
+    LibraryAlbum,
 }
 
 /// One artist `artists` has gathered so far, borrowed from the rows that credit it until it
@@ -2199,8 +2379,10 @@ impl<'a> Tallies<'a> {
         cover: Option<&'a str>,
         score: u32,
         popularity: u32,
-        mine: usize,
+        source: ArtistSource,
     ) {
+        let mine = usize::from(matches!(source, ArtistSource::LibraryTrack));
+        let from_library = !matches!(source, ArtistSource::Catalog);
         let Some(at) = self.find(name, id) else {
             let at = self.rows.len();
             match id {
@@ -2212,6 +2394,7 @@ impl<'a> Tallies<'a> {
             self.rows.push(Scored {
                 score,
                 popularity,
+                from_library,
                 hit: Tally {
                     name,
                     id,
@@ -2225,6 +2408,7 @@ impl<'a> Tallies<'a> {
         let row = &mut self.rows[at];
         row.score = row.score.max(score);
         row.popularity = row.popularity.max(popularity);
+        row.from_library |= from_library;
         row.hit.saved += mine;
         row.hit.cover = row.hit.cover.or(cover);
         if let Some(id) = id
@@ -2279,7 +2463,7 @@ fn artists(
         };
         let id = Some(&found.id);
         let cover = found.cover.as_deref().filter(|url| !url.is_empty());
-        tallies.record(&found.name, id, cover, score, 0, 0);
+        tallies.record(&found.name, id, cover, score, 0, ArtistSource::Catalog);
     }
     for (step, (track, rank)) in sources(library, &catalog.tracks).enumerate() {
         if cancelled(stop, step) {
@@ -2291,8 +2475,11 @@ fn artists(
                 continue;
             };
             let id = artist.id.as_ref();
-            let mine = usize::from(rank.is_none());
-            tallies.record(&artist.name, id, None, score, track.popularity, mine);
+            let source = match rank {
+                Some(_) => ArtistSource::Catalog,
+                None => ArtistSource::LibraryTrack,
+            };
+            tallies.record(&artist.name, id, None, score, track.popularity, source);
         }
     }
     for (step, album) in albums.iter().copied().flatten().enumerate() {
@@ -2304,7 +2491,7 @@ fn artists(
                 continue;
             };
             let id = artist.id.as_ref();
-            tallies.record(&artist.name, id, None, score, 0, 0);
+            tallies.record(&artist.name, id, None, score, 0, ArtistSource::LibraryAlbum);
         }
     }
 
@@ -3505,6 +3692,117 @@ mod tests {
     }
 
     #[test]
+    fn same_query_adoption_prefers_strictly_newer_revision() {
+        let all_ok = || Found {
+            tracks: Ok(Vec::new()),
+            albums: Ok(Vec::new()),
+            playlists: Ok(Vec::new()),
+            artists: Ok(Vec::new()),
+        };
+
+        let mut quick_served = None;
+        let mut quick_rev = None;
+        record_answer("queen", &all_ok(), &mut quick_served, &mut quick_rev);
+        assert_eq!(quick_served.as_deref(), Some("queen"));
+        assert!(can_adopt_answer(None, quick_rev));
+        assert!(!can_adopt_answer(quick_rev, quick_rev));
+        assert!(!can_adopt_answer(None, None));
+
+        // A newer partial full-page answer (even with an empty succeeding category) stamps a
+        // fresher revision while staying unserved so the page can still retry.
+        let mut page_query = "queen".to_owned();
+        let mut page_served = None;
+        let mut page_rev = None;
+        let mut catalog = Catalog::default();
+        let mut hits = Vec::new();
+        record_answer(
+            "queen",
+            &Found {
+                tracks: Ok(Vec::new()),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+            &mut page_served,
+            &mut page_rev,
+        );
+        assert!(page_served.is_none());
+        assert!(page_rev > quick_rev);
+        assert!(!can_adopt_answer(page_rev, quick_rev));
+
+        // Retrying the same unfinished query stays allowed and a complete failure preserves the
+        // partial answer's revision.
+        assert_eq!(
+            Search::begin_query(
+                &mut page_query,
+                &mut page_served,
+                &mut catalog,
+                &mut hits,
+                false,
+                "queen",
+            )
+            .as_deref(),
+            Some("queen")
+        );
+        let preserved = page_rev;
+        record_answer(
+            "queen",
+            &Found::failed(anyhow::anyhow!("offline")),
+            &mut page_served,
+            &mut page_rev,
+        );
+        assert!(page_served.is_none());
+        assert_eq!(page_rev, preserved);
+        assert!(!can_adopt_answer(page_rev, quick_rev));
+
+        // A strictly newer completed quick answer can still be adopted over the partial page.
+        record_answer("queen", &all_ok(), &mut quick_served, &mut quick_rev);
+        assert!(quick_rev > page_rev);
+        assert!(can_adopt_answer(page_rev, quick_rev));
+    }
+
+    #[test]
+    fn outside_retry_resets_only_failed_sections() {
+        let outside = |kind, name| Outside { kind, name };
+        let mut sections = vec![
+            Section {
+                outside: outside("found", "Found"),
+                answer: Answer::Found(vec![rhapsody()]),
+            },
+            Section {
+                outside: outside("waiting", "Waiting"),
+                answer: Answer::Waiting,
+            },
+            Section {
+                outside: outside("failed", "Failed"),
+                answer: Answer::Failed,
+            },
+        ];
+
+        assert!(!retry_outside_section(
+            &mut sections,
+            outside("found", "Found")
+        ));
+        assert!(!retry_outside_section(
+            &mut sections,
+            outside("waiting", "Waiting")
+        ));
+        assert!(!retry_outside_section(
+            &mut sections,
+            outside("missing", "Missing")
+        ));
+        assert!(retry_outside_section(
+            &mut sections,
+            outside("failed", "Failed")
+        ));
+        assert!(!retry_outside_section(
+            &mut sections,
+            outside("failed", "Failed")
+        ));
+        assert!(matches!(&sections[0].answer, Answer::Found(tracks) if tracks.len() == 1));
+        assert!(matches!(&sections[1].answer, Answer::Waiting));
+        assert!(matches!(&sections[2].answer, Answer::Waiting));
+    }
+
+    #[test]
     fn changed_query_isolates_previews_and_failed_categories() {
         let mut current = "queen".to_owned();
         let mut served = Some("queen".to_owned());
@@ -3557,9 +3855,11 @@ mod tests {
         let mut preview = Some(vec![Hit::Song(Box::new(dora()))]);
         let linked = artist_hit("Дора", Some(ItemId::provider("dora")));
 
+        let empty = HashSet::new();
         let trouble = Search::accept_catalog(
             &mut catalog,
             &mut hits,
+            &empty,
             &mut preview,
             Some(&linked),
             Found {
@@ -3594,6 +3894,7 @@ mod tests {
         let trouble = Search::accept_catalog(
             &mut catalog,
             &mut hits,
+            &empty,
             &mut preview,
             Some(&linked),
             Found {
@@ -3606,22 +3907,46 @@ mod tests {
         assert!(preview.is_none());
         assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Дорога"]);
 
+        // Retrying a populated category keeps library hits (including saved streaming songs both
+        // shared with the catalog and absent from it), local rows, stations and the linked pin,
+        // while dropping superseded provider-only hits.
+        let shared_song = track("Дорадура", "Дора", "Дорадура");
+        let saved_only = track("Дора Saved", "Дора", "Saved");
         let mut local_song = track("Local Dora", "Дора", "Local");
         local_song.id = Some(TrackId::Local(std::path::PathBuf::from("/music/dora.flac")));
-        let local_hit = Hit::Song(Box::new(local_song));
-        let station_hit = Hit::Station(Box::new(RadioStation {
+        let station = RadioStation {
             id: "station-1".into(),
-            name: "Dora FM".into(),
+            name: "Дора FM".into(),
             address: "https://radio.example/dora".into(),
             homepage: None,
             cover: None,
-        }));
-        hits.push(local_hit.clone());
-        hits.push(station_hit.clone());
+        };
+        catalog.tracks.push(shared_song.clone());
+        let Ranked {
+            mut hits,
+            library_keys,
+        } = RankJob {
+            tracks: vec![Arc::new(vec![
+                shared_song.clone(),
+                saved_only.clone(),
+                local_song.clone(),
+            ])],
+            favorite_tracks: None,
+            albums: Vec::new(),
+            playlists: Vec::new(),
+            stations: vec![station.clone()],
+            catalog: catalog.clone(),
+            asked: "дора".to_owned(),
+        }
+        .run(None)
+        .expect("uncancelled job should finish");
+        assert!(titles(&hits).contains(&"Дорога"));
+
         preview = Some(vec![Hit::Song(Box::new(dora()))]);
         let trouble = Search::accept_catalog(
             &mut catalog,
             &mut hits,
+            &library_keys,
             &mut preview,
             Some(&linked),
             Found {
@@ -3633,9 +3958,15 @@ mod tests {
         assert!(catalog.tracks.is_empty());
         assert_eq!(catalog.albums.len(), 1);
         assert!(preview.is_none());
-        assert_eq!(
-            hit_keys(&hits),
-            [linked.key(), local_hit.key(), station_hit.key()]
+        assert!(hits.first().is_some_and(|hit| same_hit(hit, &linked)));
+        let remaining_songs = titles(&hits);
+        assert!(remaining_songs.contains(&shared_song.name.as_str()));
+        assert!(remaining_songs.contains(&saved_only.name.as_str()));
+        assert!(remaining_songs.contains(&local_song.name.as_str()));
+        assert!(!remaining_songs.contains(&"Дорога"));
+        assert!(
+            hits.iter()
+                .any(|hit| matches!(hit, Hit::Station(found) if found.address == station.address))
         );
     }
 
@@ -3828,6 +4159,7 @@ mod tests {
 
         let job = RankJob {
             tracks: vec![Arc::new(library.clone())],
+            favorite_tracks: None,
             albums: vec![Arc::new(albums.clone())],
             playlists: Vec::new(),
             stations: Vec::new(),
@@ -3844,11 +4176,58 @@ mod tests {
             "queen",
         );
         let actual = job.run(None).expect("uncancelled job should finish");
-        assert_eq!(hit_keys(&actual), hit_keys(&expected));
+        assert_eq!(hit_keys(&actual.hits), hit_keys(&expected));
         assert_eq!(
-            titles(&actual),
+            titles(&actual.hits),
             ["Bohemian Rhapsody", "Another One Bites the Dust"]
         );
+        assert!(
+            actual
+                .library_keys
+                .contains(&Hit::Song(Box::new(rhapsody())).key())
+        );
+        assert!(
+            !actual
+                .library_keys
+                .contains(&Hit::Song(Box::new(catalog.tracks[1].clone())).key())
+        );
+    }
+
+    #[test]
+    fn rank_job_marks_catalog_favorite_tracks_for_retry_without_changing_ranking() {
+        let favorite = track("Дорадура", "Дора", "Дорадура");
+
+        let mut catalog = Catalog {
+            tracks: vec![favorite.clone(), dora()],
+            ..Catalog::default()
+        };
+        let mut job = RankJob {
+            tracks: Vec::new(),
+            favorite_tracks: None,
+            albums: Vec::new(),
+            playlists: Vec::new(),
+            stations: Vec::new(),
+            catalog: catalog.clone(),
+            asked: "дора".to_owned(),
+        };
+        let baseline = job.run(None).unwrap();
+        job.favorite_tracks = Some(Arc::new(vec![favorite.clone()]));
+        let mut ranked = job.run(None).unwrap();
+        assert_eq!(hit_keys(&ranked.hits), hit_keys(&baseline.hits));
+        assert_eq!(titles(&ranked.hits).len(), 2);
+        let mut preview = None;
+        Search::accept_catalog(
+            &mut catalog,
+            &mut ranked.hits,
+            &ranked.library_keys,
+            &mut preview,
+            None,
+            Found {
+                tracks: Ok(Vec::new()),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert_eq!(titles(&ranked.hits), [favorite.name.as_str()]);
     }
 
     #[test]
@@ -3856,6 +4235,7 @@ mod tests {
         let stop = AtomicBool::new(true);
         let job = RankJob {
             tracks: vec![Arc::new(vec![rhapsody()])],
+            favorite_tracks: None,
             albums: Vec::new(),
             playlists: Vec::new(),
             stations: Vec::new(),

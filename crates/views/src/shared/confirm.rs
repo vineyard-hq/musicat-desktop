@@ -153,6 +153,7 @@ impl Confirm {
                     return;
                 };
                 let library = sonora.library.clone();
+                let epoch = library.read(cx).shelf_epoch(Shelf::Local);
                 let playback = sonora.playback.clone();
                 let io = Io::global(cx);
                 cx.spawn(async move |cx| {
@@ -175,9 +176,18 @@ impl Confirm {
                         })
                         .await;
 
-                    if let Ok((_, ref deleted)) = result {
-                        library.update(cx, |library, cx| library.hide_local_tracks(deleted, cx));
-                        playback.update(cx, |playback, cx| playback.remove_from_queue(deleted, cx));
+                    if let Ok((_, ref deleted)) = result
+                        && !deleted.is_empty()
+                    {
+                        cx.update(|cx| {
+                            if library.read(cx).shelf_epoch(Shelf::Local) != epoch {
+                                return;
+                            }
+                            library
+                                .update(cx, |library, cx| library.hide_local_tracks(deleted, cx));
+                            playback
+                                .update(cx, |playback, cx| playback.remove_from_queue(deleted, cx));
+                        });
                     }
                     match result {
                         Ok((failed, _)) if failed > 0 => {
