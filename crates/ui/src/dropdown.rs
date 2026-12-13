@@ -29,6 +29,7 @@ pub struct Dropdown {
     base: Stateful<Div>,
     anchor: AnyElement,
     open: bool,
+    panel_min_width: Option<Pixels>,
     children: Vec<AnyElement>,
     close: Option<Close>,
 }
@@ -40,6 +41,7 @@ impl Dropdown {
             base: div().id(id),
             anchor: anchor.into_any_element(),
             open: false,
+            panel_min_width: None,
             children: Vec::new(),
             close: None,
         }
@@ -47,6 +49,12 @@ impl Dropdown {
 
     pub fn open(mut self, open: bool) -> Self {
         self.open = open;
+        self
+    }
+
+    /// Lets the panel extend to the right of a narrow anchor. The caller reserves that space.
+    pub fn panel_min_width(mut self, width: Pixels) -> Self {
+        self.panel_min_width = Some(width);
         self
     }
 
@@ -75,6 +83,7 @@ impl RenderOnce for Dropdown {
             base,
             anchor,
             open,
+            panel_min_width,
             children,
             close,
         } = self;
@@ -120,6 +129,7 @@ impl RenderOnce for Dropdown {
                             .top_full()
                             .left_0()
                             .right_0()
+                            .when_some(panel_min_width, |this, width| this.min_w(width))
                             .mt(GAP)
                             .on_children_prepainted(move |bounds, _, _| {
                                 measured.set(bounds.first().copied());

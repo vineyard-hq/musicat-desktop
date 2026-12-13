@@ -1,13 +1,14 @@
 //! Where settings put things inside their dialog. The dialog stands centred over the window,
-//! with the categories and the search in a column of their own beside the pages, or a rail of
-//! category icons under the search where the dialog is narrow. Each page has a fixed title row
-//! with the close button, and one content column centred under it scrolls on its own. The
-//! dialog, the pages and the equalizer all work the places out here from the same numbers.
+//! with the search and the categories in a sidebar flush beside the pages, or the search across
+//! the top and a rail of category icons where that sidebar would crowd the pages. The search,
+//! each page's title and the close button share one line along the top. One content column
+//! centred under the title scrolls on its own. The dialog, the pages and the equalizer all work
+//! the places out here from the same numbers.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Entity, Pixels, SharedString, Size, Window, div, px, size};
 use router::{Destination, SettingsPage};
-use ui::{ActiveTheme as _, Button, Label, Room, Scrollbar, Scroller, effects};
+use ui::{ActiveTheme as _, Button, Label, Metrics, Room, Scrollbar, Scroller};
 
 use crate::chrome::Chrome;
 
@@ -17,21 +18,23 @@ const COLUMN: Pixels = px(760.);
 /// a revealed setting stops.
 const FADE_TAIL: Pixels = px(16.);
 /// How wide the dialog grows at most, in covers.
-const DIALOG_WIDTH: f32 = 7.;
+const DIALOG_WIDTH: f32 = 7.5;
 /// How tall the dialog grows at most, in covers.
 const DIALOG_HEIGHT: f32 = 5.4;
-/// How wide the edge of the surface the page stands on is, its one-pixel border.
-const PANE_EDGE: Pixels = px(1.);
-/// How wide the column of categories beside the pages stands, in list rows.
-const NAV_COLUMN: f32 = 4.2;
+/// How wide the dialog's own border is, which its inside stands within.
+const FRAME_EDGE: Pixels = px(1.);
+/// How wide the line is that parts the categories from the pages, the pane's one-pixel border.
+const EDGE: Pixels = px(1.);
+/// How wide the sidebar of categories stands beside the pages, in list rows.
+const NAV_COLUMN: f32 = 3.75;
 
 /// How the dialog shows its categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Nav {
-    /// A column beside the pages, with the search above the categories' names.
+    /// A sidebar beside the pages, with the search above the categories' names.
     Column,
     /// The search across the top and a rail of category icons, named by tooltips, for a dialog
-    /// too narrow to give the names a column.
+    /// whose sidebar would leave the pages less than a roomy column.
     Rail,
 }
 
@@ -42,43 +45,64 @@ pub(crate) struct Layout {
     pub(crate) dialog: Size<Pixels>,
     /// How the dialog shows its categories.
     pub(crate) nav: Nav,
-    /// How wide the categories stand beside the pages.
+    /// How wide the categories stand beside the pages, up to the line that parts them.
     pub(crate) side: Pixels,
-    /// How far the content column and the title row keep from the pane's sides.
+    /// How far the search, the categories, the title line and the close button keep from the
+    /// dialog's edges.
+    pub(crate) gutter: Pixels,
+    /// How far the content column and the title keep from the pane's sides.
     pub(crate) margin: Pixels,
     /// How wide the content column is.
     pub(crate) width: Pixels,
 }
 
 impl Layout {
-    /// The places for the dialog over the window as it is now. The dialog keeps the window's
-    /// inset all round and the title bar clear above it, as every dialog does, and grows no
-    /// larger than `DIALOG_WIDTH` by `DIALOG_HEIGHT` covers. The content column is as wide as
-    /// the pane beside the categories leaves after the margins, up to `COLUMN`.
+    /// The places for the dialog over the window as it is now.
     pub(crate) fn of(window: &Window, cx: &App) -> Self {
-        let metrics = cx.theme().metrics;
+        let viewport = size(Chrome::window_width(window), window.viewport_size().height);
+        Self::fit(viewport, &cx.theme().metrics)
+    }
+
+    /// The places for the dialog over a window of `viewport`. The dialog keeps the window's
+    /// inset all round and the title bar clear above it, as every dialog does, and grows no
+    /// larger than `DIALOG_WIDTH` by `DIALOG_HEIGHT` covers. The categories take a sidebar while
+    /// the pages beside it keep a roomy column, and a rail of icons otherwise. The content
+    /// column is as wide as the pane leaves after its margins, up to `COLUMN`.
+    pub(crate) fn fit(viewport: Size<Pixels>, metrics: &Metrics) -> Self {
         let room = metrics.inset * 2.;
-        let width = (Chrome::window_width(window) - room)
+        let width = (viewport.width - room)
             .min(metrics.cover * DIALOG_WIDTH)
             .max(Pixels::ZERO);
-        let height = (window.viewport_size().height - metrics.title_bar - room)
+        let height = (viewport.height - metrics.title_bar - room)
             .min(metrics.cover * DIALOG_HEIGHT)
             .max(Pixels::ZERO);
-        let (nav, side) = match Room::of(width).fits(Room::Wide) {
-            true => (Nav::Column, metrics.list_row * NAV_COLUMN),
-            false => (Nav::Rail, metrics.control + metrics.pad * 2.),
-        };
-        // the page stands on a surface inset by the pad all round, inside its own edge
-        let pane = (width - side - metrics.pad * 2. - PANE_EDGE * 2.).max(Pixels::ZERO);
+        let dialog = size(width, height);
+        let column = Self::with(dialog, Nav::Column, metrics.list_row * NAV_COLUMN, metrics);
+        match column.room().fits(Room::Roomy) {
+            true => column,
+            false => Self::with(
+                dialog,
+                Nav::Rail,
+                metrics.control + metrics.pad * 2.,
+                metrics,
+            ),
+        }
+    }
+
+    /// The places once the categories take `side` of the dialog's inside.
+    fn with(dialog: Size<Pixels>, nav: Nav, side: Pixels, metrics: &Metrics) -> Self {
+        let inside = (dialog.width - FRAME_EDGE * 2.).max(Pixels::ZERO);
+        let pane = (inside - side - EDGE).max(Pixels::ZERO);
         let margin = match Room::of(pane) {
             Room::Tight | Room::Snug => metrics.pad * 2.,
             Room::Roomy | Room::Wide | Room::Vast | Room::Grand => metrics.inset,
         };
 
         Self {
-            dialog: size(width, height),
+            dialog,
             nav,
             side,
+            gutter: metrics.pad * super::GUTTER,
             margin,
             width: (pane - margin * 2.).clamp(Pixels::ZERO, COLUMN),
         }
@@ -94,59 +118,54 @@ impl Layout {
     pub(crate) fn clear(&self) -> Pixels {
         FADE_TAIL
     }
-
-    /// Dissolves the rows as they scroll up under the title row.
-    pub(crate) fn fade<E: Styled>(&self, element: E) -> E {
-        match effects() {
-            true => element.fade_edges(self.clear(), Pixels::ZERO),
-            false => element,
-        }
-    }
 }
 
-/// The top of a page: the back link to the tab a drill-in opened from, and the title, which is
-/// `named` when given and otherwise the name of the tab's first page or the drill-in's own,
-/// with `trailing` at its end, as the switch that turns the page's feature on.
-fn title(
-    destination: &Destination,
-    named: Option<SharedString>,
-    trailing: Option<AnyElement>,
-    cx: &App,
-) -> Div {
+/// The top of a page on the line it shares with the search and the close button: the way back
+/// to the tab a drill-in opened from, as an icon named by that tab, and the title, which is
+/// `named` when given and otherwise the tab's name or the drill-in's own.
+fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Div {
     let theme = cx.theme();
-    let (parent, page) = match destination {
+    let (parent, key) = match destination {
         Destination::Equalizer => (Some(SettingsPage::Sound), "settings-equalizer"),
         Destination::Settings(page) => match page.parent() {
             Some(parent) => (Some(parent), page.key()),
-            None => (None, page.tab().lead().key()),
+            None => (None, page.tab().key()),
         },
         _ => (None, "nav-settings"),
     };
+    let label = named.unwrap_or_else(|| i18n::lookup(key, None));
 
     div()
+        .w_full()
+        .min_w_0()
         .flex()
-        .flex_col()
-        .items_start()
+        .items_center()
+        .gap_1()
+        .h(theme.metrics.field)
         .children(parent.map(|parent| {
             Button::new("settings-back")
                 .ghost()
                 .small()
                 .icon("icons/chevron-left.svg")
-                .label(i18n::lookup(parent.tab().key(), None))
+                .tooltip(parent.tab().key())
                 .tint(theme.muted_foreground)
-                .ml(-theme.metrics.pad)
+                .ml(-theme.metrics.pad * 0.75)
                 .on_click(move |_, _, cx| router::up(Destination::Settings(parent), cx))
         }))
-        .child(headline(
-            named.unwrap_or_else(|| i18n::lookup(page, None)),
-            trailing,
-            cx,
-        ))
+        .child(
+            Label::new(label)
+                .title()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .heading("settings-title", 1),
+        )
 }
 
-/// The title a later page of a tab opens on, a step smaller than the tab's own so the fixed
-/// title row stays the page's heading, with `trailing` at its end.
+/// The title of one section of a tab, a step under the page's title and over the section's
+/// group names, with `trailing` at its end, as the switch that turns the section's feature on.
 pub(crate) fn section_title(page: SettingsPage, trailing: Option<AnyElement>, cx: &App) -> Div {
+    let theme = cx.theme();
     let label = i18n::lookup(page.key(), None);
     div()
         .w_full()
@@ -154,45 +173,31 @@ pub(crate) fn section_title(page: SettingsPage, trailing: Option<AnyElement>, cx
         .items_center()
         .justify_between()
         .gap_4()
-        .min_h(cx.theme().metrics.control)
+        .min_h(theme.metrics.control)
         .child(
-            Label::new(label.clone())
-                .text_size(cx.theme().text(ui::Text::Large))
+            Label::new(label)
+                .text_size(theme.text(ui::Text::Large))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .heading(SharedString::from(format!("settings-title-{label}")), 1),
+                .flex_1()
+                .min_w_0()
+                .heading(
+                    SharedString::from(format!("settings-section-{}", page.id())),
+                    2,
+                ),
         )
-        .children(trailing)
+        .children(trailing.map(|trailing| div().flex_none().child(trailing)))
 }
 
-/// A page's large title, standing as tall as a field, and the top heading screen readers find on
-/// the page, with `trailing` at the far end of its line.
-fn headline(label: SharedString, trailing: Option<AnyElement>, cx: &App) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .h(cx.theme().metrics.field)
-        .child(
-            Label::new(label.clone())
-                .title()
-                .heading(SharedString::from(format!("settings-title-{label}")), 1),
-        )
-        .children(trailing)
-}
-
-/// A settings page laid out in its pane of the dialog: the title row with the close button fixed
-/// at the top, and the children in a column centred under it, scrolling on their own and
-/// dissolving as they pass under the title row. The title is the page's own name unless `named`
-/// gives another.
+/// A settings page laid out in its pane of the dialog: the title on the line the search and the
+/// close button share, and the children in a column centred under it, scrolling on their own
+/// and dissolving as they pass under the title. The title is the tab's name unless `named` gives
+/// another.
 #[derive(IntoElement)]
 pub(crate) struct SettingsFrame {
     id: &'static str,
     scrollbar: Entity<Scrollbar>,
     destination: Destination,
     named: Option<SharedString>,
-    trailing: Option<AnyElement>,
     children: Vec<AnyElement>,
 }
 
@@ -207,7 +212,6 @@ impl SettingsFrame {
             scrollbar: scrollbar.clone(),
             destination,
             named: None,
-            trailing: None,
             children: Vec::new(),
         }
     }
@@ -215,12 +219,6 @@ impl SettingsFrame {
     /// Titles the page `named` in place of its own name, as while a search shows its results.
     pub(crate) fn named(mut self, named: SharedString) -> Self {
         self.named = Some(named);
-        self
-    }
-
-    /// Stands `trailing` at the title's end, as the switch that turns the page's feature on.
-    pub(crate) fn trailing(mut self, trailing: impl IntoElement) -> Self {
-        self.trailing = Some(trailing.into_any_element());
         self
     }
 }
@@ -235,19 +233,19 @@ impl RenderOnce for SettingsFrame {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let layout = Layout::of(window, cx);
         let theme = *cx.theme();
-        // the title keeps clear of the dialog's close button in the pane's corner
+        // the title keeps clear of the dialog's close button at the far end of its line
         let header = div()
             .flex_none()
             .flex()
             .justify_center()
             .px(layout.margin)
-            .pt(layout.margin)
+            .pt(layout.gutter)
             .pb(theme.metrics.pad)
             .child(
                 div()
                     .w(layout.width)
                     .pr(theme.metrics.control_small)
-                    .child(title(&self.destination, self.named, self.trailing, cx)),
+                    .child(title(&self.destination, self.named, cx)),
             );
 
         div()
@@ -258,8 +256,9 @@ impl RenderOnce for SettingsFrame {
             .child(header)
             .child(
                 div().relative().flex_1().min_h_0().child(
-                    layout
-                        .fade(Scroller::new(self.id, &self.scrollbar))
+                    Scroller::new(self.id, &self.scrollbar)
+                        .fade_scrolled(layout.clear())
+                        .fade_remaining(layout.clear())
                         .flex()
                         .flex_col()
                         .items_center()
@@ -275,5 +274,69 @@ impl RenderOnce for SettingsFrame {
                         ),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Pixels, Size, px, size};
+    use ui::{Metrics, Room, RowSize};
+
+    use super::{COLUMN, EDGE, FRAME_EDGE, Layout, Nav};
+
+    // Match the first and minimum window sizes in the desktop shell.
+    const FIRST: Size<Pixels> = size(px(920.), px(640.));
+    const MINIMUM: Size<Pixels> = size(px(480.), px(400.));
+    const LARGE_TEXT: Pixels = px(20.);
+    const TOLERANCE: Pixels = px(0.01);
+
+    /// Whether the categories, the line beside them, the margins and the column fit inside the
+    /// dialog's border.
+    fn fits(layout: &Layout) -> bool {
+        let used = FRAME_EDGE * 2. + layout.side + EDGE + layout.margin * 2. + layout.width;
+        used <= layout.dialog.width + TOLERANCE
+    }
+
+    #[test]
+    fn the_first_window_keeps_named_categories_beside_a_roomy_column() {
+        let layout = Layout::fit(FIRST, &Metrics::default());
+        assert_eq!(layout.nav, Nav::Column);
+        assert!(layout.room().fits(Room::Roomy), "{layout:?}");
+        assert!(fits(&layout), "{layout:?}");
+    }
+
+    #[test]
+    fn the_smallest_window_falls_back_to_the_rail() {
+        let layout = Layout::fit(MINIMUM, &Metrics::default());
+        assert_eq!(layout.nav, Nav::Rail);
+        assert!(layout.width > Pixels::ZERO && layout.dialog.height > Pixels::ZERO);
+        assert!(fits(&layout), "{layout:?}");
+    }
+
+    #[test]
+    fn larger_text_takes_the_rail_rather_than_crowd_the_column() {
+        let metrics = Metrics::new(LARGE_TEXT, RowSize::default());
+        let layout = Layout::fit(FIRST, &metrics);
+        assert_eq!(layout.nav, Nav::Rail);
+        assert!(layout.room().fits(Room::Roomy), "{layout:?}");
+        assert!(fits(&layout), "{layout:?}");
+    }
+
+    #[test]
+    fn a_sidebar_never_leaves_less_than_a_roomy_column() {
+        for text in [12., 15., 18., 22.] {
+            let metrics = Metrics::new(px(text), RowSize::default());
+            for width in (480..=2560).step_by(8) {
+                let layout = Layout::fit(size(px(width as f32), FIRST.height), &metrics);
+                assert!(fits(&layout), "{text} {width}: {layout:?}");
+                assert!(layout.width <= COLUMN);
+                if layout.nav == Nav::Column {
+                    assert!(
+                        layout.room().fits(Room::Roomy),
+                        "{text} {width}: {layout:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 use gpui::prelude::*;
-use gpui::{App, SharedString};
-use ui::{ActiveTheme as _, Button};
+use gpui::{App, SharedString, div};
+use ui::{ActiveTheme as _, Button, Label, Text};
 
 /// How strongly a chip that is on fills with the accent, under the pointer and at rest, and
 /// how strongly its border takes it.
@@ -14,6 +14,9 @@ pub(crate) trait RowButton: Sized {
     /// Makes the button a row that opens a page of its own, ending in a chevron. The whole row
     /// is the button, and a `detail` stands in muted text before the chevron.
     fn drill(self, cx: &App) -> Self;
+
+    /// Opens a page with a count or short status that drops below the label when both won't fit.
+    fn drill_with_status(self, label: SharedString, status: SharedString, cx: &App) -> Self;
 
     /// Makes the button a row that opens something outside Sonora, a page in the browser or a
     /// file, marked so.
@@ -30,6 +33,33 @@ pub(crate) trait RowButton: Sized {
 impl RowButton for Button {
     fn drill(self, cx: &App) -> Self {
         whole(self, "icons/chevron-right.svg", cx)
+    }
+
+    fn drill_with_status(self, label: SharedString, status: SharedString, cx: &App) -> Self {
+        let theme = cx.theme();
+        self.drill(cx)
+            .name(label.clone())
+            .aria_description(status.clone())
+            .h_auto()
+            .min_h(theme.metrics.list_row)
+            .py_1()
+            .leading(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x_3()
+                    .child(Label::new(label).max_w_full())
+                    .child(
+                        Label::new(status)
+                            .max_w_full()
+                            .text_size(theme.text(Text::Label))
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
     }
 
     fn outward(self, cx: &App) -> Self {

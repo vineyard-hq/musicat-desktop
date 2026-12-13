@@ -37,6 +37,8 @@ actions!(
         OpenFilter,
         OpenSearch,
         OpenSettings,
+        NextSettingsTab,
+        PreviousSettingsTab,
         ToggleFullscreen,
         ToggleQueue,
         ToggleLyrics,
@@ -67,6 +69,8 @@ pub const WORKSPACE_CONTEXT: &str = "Workspace";
 /// The context of the cover viewer, open above an album, playlist or artist page.
 pub const COVER_VIEWER_CONTEXT: &str = "CoverViewer";
 pub const SEARCH_CONTEXT: &str = "Search";
+/// The settings dialog, including its search field and the equalizer.
+pub const SETTINGS_CONTEXT: &str = "Settings";
 pub const POWERBAR_CONTEXT: &str = "Powerbar";
 /// The context of an open list of checkboxes, where Space ticks the row under the cursor and
 /// Enter keeps what is ticked.
@@ -113,6 +117,7 @@ fn shared() -> Vec<KeyBinding> {
     let browsing = browsing();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let typing = format!("{SEARCH_CONTEXT} > {INPUT_CONTEXT}");
+    let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
 
     vec![
         KeyBinding::new("down", SelectNext, table),
@@ -169,6 +174,8 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("escape", Deselect, Some(&results)),
         KeyBinding::new("enter", Submit, Some(&typing)),
         KeyBinding::new("shift-enter", SearchQueue, Some(&typing)),
+        KeyBinding::new("ctrl-tab", NextSettingsTab, Some(&settings)),
+        KeyBinding::new("ctrl-shift-tab", PreviousSettingsTab, Some(&settings)),
         KeyBinding::new("down", SelectNext, menu),
         KeyBinding::new("up", SelectPrevious, menu),
         KeyBinding::new("tab", SelectNext, menu),

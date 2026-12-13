@@ -58,8 +58,15 @@ pub(crate) use rows::Row;
 
 /// How much of the secondary colour fills the surface a group's rows stand on.
 const SURFACE: f32 = 0.45;
-/// The space between the parts of a page: its preview, its groups and the next section.
+/// The space between the parts of a page: its preview, its groups and what stands under them.
 pub(super) const GROUPS: Pixels = px(28.);
+/// The space between two sections of a tab, wider than between groups so a section's title
+/// reads as the start of something new.
+const SECTIONS: Pixels = px(36.);
+/// Space inside the dialog and its groups, in units of the theme's padding.
+const GUTTER: f32 = 1.5;
+/// Minimum width of the suggestions panel in covers, bounded by the dialog.
+const SUGGESTION_WIDTH: f32 = 2.5;
 /// How much a query found in a setting's title counts over one found in its detail.
 const TITLE_WEIGHT: u32 = 2;
 /// How many settings the panel under the search field suggests.
@@ -279,6 +286,8 @@ pub struct SettingsView {
     dismissed: bool,
     /// The panel row the arrow keys are on.
     pick: Option<usize>,
+    /// Keeps the keyboard choice visible when a short dialog cannot fit all the suggestions.
+    suggestions: ScrollHandle,
     /// The panel's rows surfacing one after another as the query changes.
     cascade: Cascade,
     /// The panel's box, stretching to fit as rows come and go.
@@ -476,6 +485,7 @@ impl SettingsView {
             this.typed = typed;
             this.dismissed = false;
             this.pick = None;
+            this.suggestions.scroll_to_item(0);
             // An emptied field goes back to the page rather than keeping the last results.
             if this.typed.is_empty() {
                 this.list(String::new(), cx);
@@ -528,6 +538,7 @@ impl SettingsView {
             query: String::new(),
             dismissed: false,
             pick: None,
+            suggestions: ScrollHandle::new(),
             cascade: Cascade::default(),
             unfold: Unfold::default(),
             reveal: None,
@@ -735,6 +746,8 @@ impl SettingsView {
             self.unfold.reset();
         }
         let panel = open.then(|| self.panel(window, cx));
+        let metrics = cx.theme().metrics;
+        let available = Layout::of(window, cx).dialog.width - metrics.inset * 2.;
         let field = div()
             // A click in the field asks for the panel. It listens in the capture phase because the
             // field stops the press.
@@ -756,6 +769,7 @@ impl SettingsView {
             .child(
                 Dropdown::new("settings-search-field", field)
                     .w_full()
+                    .panel_min_width((metrics.cover * SUGGESTION_WIDTH).min(available))
                     .open(open)
                     .on_close(move |_, cx| {
                         me.update(cx, |this, cx| this.close_panel(cx)).ok();
@@ -823,7 +837,9 @@ impl SettingsView {
         let Some(last) = self.offers(cx).len().checked_sub(1) else {
             return;
         };
-        self.pick = Some(self.pick.map_or(0, |at| (at + 1).min(last)));
+        let next = self.pick.map_or(0, |at| (at + 1).min(last));
+        self.pick = Some(next);
+        self.suggestions.scroll_to_item(next);
         cx.notify();
     }
 
@@ -839,6 +855,7 @@ impl SettingsView {
         }
         if let Some(at) = self.pick {
             self.pick = at.checked_sub(1);
+            self.suggestions.scroll_to_item(at.saturating_sub(1));
             cx.notify();
         }
     }
@@ -957,8 +974,9 @@ impl SettingsView {
         }
     }
 
-    /// The switch at the end of a page's title that turns the page's feature on, for a page
-    /// whose every other setting shapes that feature.
+    /// The switch at the end of a section's title that turns the section's feature on, for a
+    /// section whose every other setting shapes that feature. It stands on the section's own
+    /// title, never the tab's, so it never reads as switching the whole tab.
     fn title_control(&self, page: SettingsPage, cx: &mut Context<Self>) -> Option<AnyElement> {
         match page {
             SettingsPage::Discord => Some(self.discord_switch(cx)),
@@ -1433,7 +1451,7 @@ impl SettingsView {
             Slot::NowPlayingOnFileOpen => self.now_playing_on_file_open_row(cx),
             Slot::TaskbarProgress => self.taskbar_progress_row(cx),
             Slot::Accounts => div().into_any_element(),
-            Slot::AccountsLink => self.accounts_link_row(cx),
+            Slot::AccountsLink => self.accounts_link_row(window, cx),
             Slot::LocalFolder => self.local_folder_row(cx),
             Slot::SubsonicLibrary => self.subsonic_library_row(cx),
             Slot::ManageAccount => self.manage_account_row(),
@@ -1464,7 +1482,7 @@ impl SettingsView {
             Slot::FullscreenLyricsSize => self.fullscreen_lyrics_size_row(cx),
             Slot::BlurLyrics => self.blur_lyrics_row(cx),
             Slot::ScrollPlainLyrics => self.scroll_plain_lyrics_row(cx),
-            Slot::Font => self.font_row(cx),
+            Slot::Font => self.font_row(window, cx),
             Slot::Motion => self.motion_row(cx),
             Slot::Pace => self.pace_row(cx),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1480,7 +1498,7 @@ impl SettingsView {
             Slot::SponsorBlock => self.sponsorblock_row(cx),
             Slot::SkipAiMusic => self.skip_ai_music_row(cx),
             Slot::KeepTracks => self.keep_tracks_row(cx),
-            Slot::CacheSize => self.cache_size_row(cx),
+            Slot::CacheSize => self.cache_size_row(window, cx),
             Slot::CacheUsage => self.cache_usage_row(cx),
             Slot::DownloadsUsage => self.downloads_usage_row(cx),
             Slot::OfflineMode => self.offline_mode_row(cx),
@@ -1488,7 +1506,7 @@ impl SettingsView {
             Slot::StreamQuality => self.stream_quality_row(cx),
             Slot::StreamFormat => self.stream_format_row(cx),
             Slot::StreamBitrate => self.stream_bitrate_row(cx),
-            Slot::Sleep => self.sleep_row(cx),
+            Slot::Sleep => self.sleep_row(window, cx),
             Slot::StayAwake => self.stay_awake_row(cx),
             Slot::OutputDevice => self.output_device_row(cx),
             Slot::OutputFailure => self.output_failure_row(cx),
@@ -1540,20 +1558,27 @@ impl SettingsView {
         }
     }
 
-    /// One group: its name over it, its option cards, then its rows together on a surface with a
-    /// hairline between each two, the way Liner groups a section's rows.
-    fn group(&self, group: Group, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// One group: its name over it, heard as a heading at `level`, its option cards, then its
+    /// rows together on a surface with a hairline between each two, the way Liner groups a
+    /// section's rows.
+    fn group(
+        &self,
+        group: Group,
+        level: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = *cx.theme();
         let Group { title, cards, rows } = group;
-        // a name wider than the column wraps onto more lines, since translations often run longer
+        let carded = cards.is_some();
+        // Let longer translations wrap above both cards and rows.
         let heading = title.map(|key| {
             Label::new(i18n::lookup(key, None))
                 .eyebrow()
                 .flex_1()
                 .min_w_0()
-                .heading(SharedString::from(format!("settings-group-{key}")), 2)
+                .heading(SharedString::from(format!("settings-group-{key}")), level)
         });
-        let carded = cards.is_some();
         let cards = cards.map(|slot| {
             let cards = self.cards(slot, window, cx);
             let cards = self.marking(slot, cards, window, cx);
@@ -1567,13 +1592,15 @@ impl SettingsView {
                 self.revealing(Reveal::Slot(slot), row, cx)
             })
             .collect::<Vec<_>>();
-        // the rows stand together on a surface of their own, a hairline between each two
+        // the rows stand together on a surface of their own, a hairline between each two, padded
+        // as far in as a drill row's hover and a search's light reach, so both fill it edge to
+        // edge
         let rows = (!rows.is_empty()).then(|| {
             div()
                 .flex()
                 .flex_col()
                 .when(carded, |rows| rows.mt_3())
-                .px(theme.metrics.pad * 2.)
+                .px(theme.metrics.pad * GUTTER)
                 .rounded(theme.radius)
                 .border_1()
                 .border_color(theme.border)
@@ -1679,8 +1706,8 @@ impl SettingsView {
     }
 
     /// The tab on show, or the drill-in on its own: each of its pages in turn. The frame draws
-    /// the first page's title, and every later page opens on its own title, set well apart from
-    /// the page above it.
+    /// the tab's name, and each section of a tab opens on its own title, set well apart from the
+    /// section above it, with the switch of the section's feature at its end.
     fn tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let pages = match self.page.parent() {
             Some(_) => vec![self.page],
@@ -1690,21 +1717,16 @@ impl SettingsView {
             .iter()
             .map(|page| self.part(*page, cx))
             .collect::<Vec<_>>();
-        // a section's title stands as close over its groups as the page's own title does, and
-        // only as far below the section above as the title's own size sets it apart
+        // a section's title stands close over its groups and well below the section above
         let inset = cx.theme().metrics.inset;
-        let near = cx.theme().metrics.pad * 1.5;
+        let near = cx.theme().metrics.pad * GUTTER;
         let pages = pages
             .into_iter()
             .zip(parts)
-            .enumerate()
-            .map(|(index, (page, part))| {
-                let title = (index > 0).then(|| {
+            .map(|(page, part)| {
+                let title = titled(page).then(|| {
                     let control = self.title_control(page, cx);
-                    let title = section_title(page, control, cx).into_any_element();
-                    div()
-                        .mb(near)
-                        .child(self.revealing(Reveal::Section(page), title, cx))
+                    section_title(page, control, cx).mb(near)
                 });
 
                 // the Now playing preview stands beside its settings where the column has room,
@@ -1728,7 +1750,7 @@ impl SettingsView {
                     (preview, _) => (preview, groups.into_any_element()),
                 };
 
-                div().flex().flex_col().children(title).child(
+                let section = div().flex().flex_col().children(title).child(
                     div()
                         .flex()
                         .flex_col()
@@ -1736,11 +1758,12 @@ impl SettingsView {
                         .children(self.header(page, cx))
                         .children(above)
                         .child(body),
-                )
+                );
+                self.revealing(Reveal::Section(page), section.into_any_element(), cx)
             })
             .collect::<Vec<_>>();
 
-        div().flex().flex_col().gap(GROUPS).children(pages)
+        div().flex().flex_col().gap(SECTIONS).children(pages)
     }
 
     /// The view that draws `page`'s groups, made the first time the page shows.
@@ -1760,10 +1783,15 @@ impl SettingsView {
         part
     }
 
-    /// The groups of `page` and what it shows under them, each set apart from the one above by
-    /// the inset, as the page's part draws them.
+    /// The groups of `page` and what it shows under them, each set apart from the one above as
+    /// far as the parts of a page are, as the page's part draws them. The groups' names are
+    /// headings a level under the section's title, or under the page's where the section has
+    /// none.
     fn sections(&self, page: SettingsPage, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
+        let level = match titled(page) {
+            true => 3,
+            false => 2,
+        };
         let groups = self.groups(page, cx);
         let mut blocks = groups
             .into_iter()
@@ -1775,10 +1803,10 @@ impl SettingsView {
                     .reveal
                     .is_some_and(|reveal| group.slots().any(|slot| reveal == Reveal::Slot(slot)))
                 {
-                    true => self.group(group, window, cx),
+                    true => self.group(group, level, window, cx),
                     false => self
                         .lazy((page.id(), index + 3), cx, move |this, window, cx| {
-                            this.group(group, window, cx)
+                            this.group(group, level, window, cx)
                         })
                         .into_any_element(),
                 }
@@ -1788,11 +1816,7 @@ impl SettingsView {
         let blocks = blocks
             .into_iter()
             .enumerate()
-            .map(|(index, shown)| {
-                div()
-                    .when(index > 0, |this| this.mt(theme.metrics.inset))
-                    .child(shown)
-            })
+            .map(|(index, shown)| div().when(index > 0, |this| this.mt(GROUPS)).child(shown))
             .collect::<Vec<_>>();
 
         div().flex().flex_col().children(blocks).into_any_element()
@@ -1866,6 +1890,9 @@ impl SettingsView {
                 Cascade::surface(row, level)
             })
             .collect::<Vec<_>>();
+        // Leave room for the search field, its insets and the dropdown's own padding.
+        let metrics = cx.theme().metrics;
+        let height = Layout::of(window, cx).dialog.height - metrics.field - metrics.inset * 2.;
         let list = div()
             .id("settings-search-offers")
             .role(Role::ListBox)
@@ -1873,6 +1900,9 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_px()
+            .max_h(height.max(metrics.list_row))
+            .overflow_y_scroll()
+            .track_scroll(&self.suggestions)
             .children(none)
             .children(rows);
         self.unfold.wrap(list, false, window, cx).into_any_element()
@@ -2058,15 +2088,10 @@ impl Render for SettingsView {
         };
         let destination = Destination::Settings(self.page);
         let searching = self.searching();
-        let trailing = match (searching, self.page.parent()) {
-            (false, None) => self.title_control(self.page.tab().lead(), cx),
-            _ => None,
-        };
         let frame = SettingsFrame::new("settings", &self.scrollbar, destination)
             .when(searching, |frame| {
                 frame.named(t!("settings-search-results"))
             })
-            .when_some(trailing, SettingsFrame::trailing)
             .child(body);
 
         div()
@@ -2123,6 +2148,22 @@ impl Render for SettingsView {
 /// Two settings of a page may share a title, so the key names the setting itself.
 fn result_key(page: SettingsPage, slot: Slot) -> String {
     format!("settings-result-{}-{slot:?}", page.id())
+}
+
+/// A section needs a heading when the tab doesn't already name it. The library group
+/// introduces General's providers, and a drill-in has the frame's own title.
+fn titled(page: SettingsPage) -> bool {
+    matches!(
+        page,
+        SettingsPage::About
+            | SettingsPage::PlayerBar
+            | SettingsPage::NowPlaying
+            | SettingsPage::Sound
+            | SettingsPage::Storage
+            | SettingsPage::Discord
+            | SettingsPage::Scrobbling
+            | SettingsPage::ManageLibrary
+    )
 }
 
 /// A group's body under its heading, as Liner sets a section's name over its rows, so the body

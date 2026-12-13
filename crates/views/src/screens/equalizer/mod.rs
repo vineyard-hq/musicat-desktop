@@ -281,6 +281,11 @@ impl EqualizerView {
         }
     }
 
+    /// A profile dialog or menu keeps the keyboard until it closes.
+    pub(crate) fn holds_keyboard(&self) -> bool {
+        self.naming.is_some() || self.popovers.any()
+    }
+
     /// Closes an open menu on escape. Returns false when none was open.
     pub(crate) fn escape(&mut self) -> bool {
         let open = self.popovers.any();
@@ -460,13 +465,10 @@ impl EqualizerView {
             .large()
             .left()
             .width(width)
-            .map(|picker| match room {
-                Room::Wide | Room::Vast | Room::Grand => picker.w(width),
-                Room::Roomy => picker.flex_1().min_w_0(),
-                Room::Tight | Room::Snug => match advanced {
-                    true => picker.w_full(),
-                    false => picker.flex_1().min_w_0(),
-                },
+            .map(|picker| match (advanced, room) {
+                (true, Room::Wide | Room::Vast | Room::Grand) => picker.w(width),
+                (true, Room::Tight | Room::Snug) => picker.w_full(),
+                _ => picker.flex_1().min_w_0(),
             });
         let action = |id: &'static str, icon: &'static str, tooltip: &'static str| {
             Button::new(id).ghost().icon(icon).tooltip(tooltip)
