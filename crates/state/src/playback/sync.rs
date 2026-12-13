@@ -1009,6 +1009,7 @@ impl Playback {
                 );
             }
             Err(error) => {
+                self.sync.pending_write = None;
                 log::warn!("playback sync: cannot save playback state: {error:#}");
                 crate::noted(&error, cx);
             }

@@ -111,8 +111,20 @@ pub(super) enum PendingOp {
 pub(super) enum RemovedSynced {
     /// The play had never left the device, so its pending push was cancelled locally.
     CancelledPendingPush,
-    /// A durable remote delete was queued to remove the entry from the server.
+    /// A durable remote delete was queued for an entry already acknowledged by the server.
     QueuedRemoteDelete,
+    /// A durable remote delete was queued while an unacknowledged push was in flight.
+    QueuedRemoteDeleteDuringPush,
+}
+
+impl RemovedSynced {
+    /// Whether removing this play queued a remote delete that needs a sync pass.
+    pub(super) fn queued_delete(self) -> bool {
+        matches!(
+            self,
+            Self::QueuedRemoteDelete | Self::QueuedRemoteDeleteDuringPush
+        )
+    }
 }
 
 /// How undoing a removed synced play updated local storage and the pending sync outbox.
@@ -149,7 +161,7 @@ pub(super) enum Edit {
     RestoreSynced {
         scope: String,
         entry: Box<HistoryEntry>,
-        cancelled_pending_push: bool,
+        removed: RemovedSynced,
     },
     WipeLocal(String),
     WipeSynced(String),
@@ -342,10 +354,10 @@ impl Store {
             Edit::RestoreSynced {
                 scope,
                 entry,
-                cancelled_pending_push,
+                removed,
             } => {
                 let old_id = entry.id.clone();
-                let outcome = self.restore_synced(&scope, entry, cancelled_pending_push, in_flight);
+                let outcome = self.restore_synced(&scope, entry, removed, in_flight);
                 if let Ok(restored) = &outcome
                     && restored.entry.id != old_id
                 {
@@ -551,7 +563,10 @@ impl Store {
                     )
                     .context("cannot queue synced play delete")?;
             }
-            RemovedSynced::QueuedRemoteDelete
+            match had_pending_push {
+                true => RemovedSynced::QueuedRemoteDeleteDuringPush,
+                false => RemovedSynced::QueuedRemoteDelete,
+            }
         };
         transaction
             .commit()
@@ -586,13 +601,14 @@ impl Store {
     }
 
     /// Restores a previously removed synced entry on Undo. Cancels a queued remote delete if it
-    /// has not left the device yet; otherwise re-queues a push (with a fresh UUID if the server
-    /// already received or is receiving the delete).
+    /// has not left the device yet, re-queuing an idempotent push with the same UUID when an
+    /// unacknowledged push was in flight at removal; otherwise re-queues a push (with a fresh
+    /// UUID if the server already received or is receiving the delete).
     pub(super) fn restore_synced(
         &self,
         scope: &str,
         mut entry: Box<HistoryEntry>,
-        cancelled_pending_push: bool,
+        removed: RemovedSynced,
         in_flight: &InFlight,
     ) -> Result<RestoredSynced> {
         let mut connection = self.open()?;
@@ -621,9 +637,21 @@ impl Store {
                     params![scope, entry.id],
                 )
                 .context("cannot cancel pending synced delete")?;
-            false
+            if removed == RemovedSynced::QueuedRemoteDeleteDuringPush {
+                transaction
+                    .execute(
+                        "INSERT INTO history_sync_pending (scope, kind, entry_id, played_at, track)
+                         VALUES (?, 'push', ?, ?, ?)",
+                        params![scope, entry.id, entry.played_at_ms, track_json],
+                    )
+                    .context("cannot re-queue restored synced play")?;
+                prune_pending_pushes(&transaction, scope)?;
+                true
+            } else {
+                false
+            }
         } else {
-            if !cancelled_pending_push {
+            if removed != RemovedSynced::CancelledPendingPush {
                 entry.id = new_uuid().context("cannot generate uuid for restored play")?;
             }
             transaction
