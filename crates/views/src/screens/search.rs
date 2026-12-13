@@ -39,12 +39,12 @@ use crate::shared::trouble;
 /// How tall the band is where results fade out as they scroll up under what sits above them.
 const FADE: Pixels = px(12.);
 /// How many songs and stations the All tab lists beside or under the best match.
-const ALL_SONGS: usize = 4;
+const ALL_SONGS: usize = 3;
 /// How much of the top band the best match takes beside the songs on a wide page.
 const BEST_SHARE: f32 = 0.4;
 /// The cover size of the best match card on wide and narrow pages, as a share of `metrics.cover`.
-const BEST_ART_WIDE: f32 = 0.6;
-const BEST_ART: f32 = 0.45;
+const BEST_ART_WIDE: f32 = 0.85;
+const BEST_ART: f32 = 0.5;
 const ROW_GAP: f32 = 0.25;
 
 type Play = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -804,27 +804,30 @@ impl SearchView {
                 Card::explicit,
             )
             .when(self.current(hit), |card| card.tint(theme.primary))
-            .eyebrow(noun.clone())
             .size(Text::Title)
             .weight(FontWeight::BOLD)
-            .when(meta != noun, |card| {
-                card.bare_meta(
-                    InlineLinks::artists("best-artist-link", artists, meta, theme.muted_foreground)
-                        .text_size(theme.text(Text::Small))
+            .meta(div().flex().min_w_0().gap_1().map(|line| {
+                match meta == noun || meta.is_empty() {
+                    true => line.child(noun.clone()),
+                    false => line.child(div().flex_none().child(kind.tag())).child(
+                        InlineLinks::artists(
+                            "best-artist-link",
+                            artists,
+                            meta,
+                            theme.muted_foreground,
+                        )
                         .truncate(),
-                )
-            })
+                    ),
+                }
+            }))
             .gap_4()
             .p_4()
-            .border_1()
-            .border_color(theme.border)
             .bg(match chosen {
                 true => theme.table_active,
                 false => theme.secondary,
             })
             .chosen(chosen)
             .when(chosen, |card| card.aria_active_descendant())
-            .when(wide, |card| card.flex_1())
             .when_some(self.transport(hit, &me, cx), |card, (playing, play)| {
                 card.play(playing, play)
             })
@@ -834,12 +837,11 @@ impl SearchView {
             .when_some(HitMenu::of(hit, cx), |card, target| {
                 card.menu(menu(target, &me))
             })
-            .aria_description(noun);
+            .description(noun);
 
         div()
             .flex()
             .flex_col()
-            .when(wide, |this| this.flex_1())
             .gap_3()
             .min_w_0()
             .child(
@@ -1019,7 +1021,7 @@ impl SearchView {
                     div()
                         .flex_none()
                         .flex()
-                        .items_stretch()
+                        .items_start()
                         .gap_6()
                         .child(
                             div()
@@ -1790,8 +1792,14 @@ mod tests {
         assert!(groups.more_playlists);
         assert!(matches!(groups.hit(0), Some(Hit::Artist(_))));
         assert!(matches!(groups.hit(1), Some(Hit::Song(_))));
-        assert!(matches!(groups.hit(7), Some(Hit::Album(_))));
-        assert!(matches!(groups.hit(9), Some(Hit::Playlist(_))));
+        assert!(matches!(
+            groups.hit(groups.albums_start()),
+            Some(Hit::Album(_))
+        ));
+        assert!(matches!(
+            groups.hit(groups.playlists_start()),
+            Some(Hit::Playlist(_))
+        ));
     }
 
     #[test]
