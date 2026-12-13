@@ -7,7 +7,8 @@ use i18n::t;
 use music::TrackId;
 use music::features::FileDeletion;
 use state::{
-    Io, Library, Outcome, Playback, Shelf, Sonora, Toast, Toasts, equalizer_profile_label,
+    DeletionOwner, Io, Library, Outcome, Playback, Shelf, Sonora, Toast, Toasts,
+    equalizer_profile_label,
 };
 use ui::{Button, Modal, ModalFocus};
 
@@ -160,6 +161,7 @@ impl Confirm {
                 let library = sonora.library.clone();
                 let epoch = library.read(cx).shelf_epoch(Shelf::Local);
                 let playback = sonora.playback.clone();
+                let owner = playback.read(cx).deletion_owner(cx);
                 let io = Io::global(cx);
                 cx.spawn(async move |cx| {
                     let result = io
@@ -185,13 +187,20 @@ impl Confirm {
                                             library.hide_local_tracks(&deleted, cx);
                                         });
                                         playback.update(cx, |playback, cx| {
-                                            playback.remove_from_queue(&deleted, cx);
+                                            playback.finish_deletion_check(
+                                                &owner,
+                                                &[],
+                                                &deleted,
+                                                cx,
+                                            );
                                         });
                                     })
                                 })
                             {
-                                reconcile_deleted(deleted, current, library, playback, io, cx)
-                                    .await;
+                                reconcile_deleted(
+                                    deleted, current, owner, library, playback, io, cx,
+                                )
+                                .await;
                             }
                             if failed > 0 {
                                 log::warn!("local: some track files could not be deleted");
@@ -320,11 +329,17 @@ fn record_path_state(
 async fn reconcile_deleted(
     ids: Vec<TrackId>,
     mut current: u64,
+    owner: DeletionOwner,
     library: Entity<Library>,
     playback: Entity<Playback>,
     io: Io,
     cx: &mut AsyncApp,
 ) {
+    cx.update(|cx| {
+        playback.update(cx, |playback, cx| {
+            playback.begin_deletion_check(&owner, &ids, cx);
+        });
+    });
     // A new scan may have seen a replacement at the same path. Hide confirmed-missing tracks in
     // the library promptly, then remove them from the queue in one batch so playback never
     // advances into another pending deleted track. Restart the pass if the epoch changes so
@@ -354,11 +369,9 @@ async fn reconcile_deleted(
         }
         if let Some(next) = cx.update(|cx| {
             with_local_epoch(&library, current, cx, |cx| {
-                if !missing.is_empty() {
-                    playback.update(cx, |playback, cx| {
-                        playback.remove_from_queue(&missing, cx);
-                    });
-                }
+                playback.update(cx, |playback, cx| {
+                    playback.finish_deletion_check(&owner, &ids, &missing, cx);
+                });
             })
         }) {
             current = next;
@@ -368,7 +381,7 @@ async fn reconcile_deleted(
     };
     if !unresolved.is_empty() {
         log::warn!("local: could not verify some deleted track files");
-        cx.update(|cx| show_reconcile_failed(unresolved, library, playback, io, cx));
+        cx.update(|cx| show_reconcile_failed(unresolved, owner, library, playback, io, cx));
     }
 }
 
@@ -376,6 +389,7 @@ async fn reconcile_deleted(
 /// the current local epoch without deleting any files.
 fn show_reconcile_failed(
     unresolved: Vec<TrackId>,
+    owner: DeletionOwner,
     library: Entity<Library>,
     playback: Entity<Playback>,
     io: Io,
@@ -388,11 +402,12 @@ fn show_reconcile_failed(
             .action("trouble-retry", move |cx| {
                 let current = library.read(cx).shelf_epoch(Shelf::Local);
                 let ids = unresolved.clone();
+                let owner = owner.clone();
                 let library = library.clone();
                 let playback = playback.clone();
                 let io = io.clone();
                 cx.spawn(async move |cx| {
-                    reconcile_deleted(ids, current, library, playback, io, cx).await;
+                    reconcile_deleted(ids, current, owner, library, playback, io, cx).await;
                 })
                 .detach();
             })

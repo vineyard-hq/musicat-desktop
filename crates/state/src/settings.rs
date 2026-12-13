@@ -27,7 +27,7 @@ use gpui::{
     WindowBounds, point, px, size,
 };
 use lyrics::LOCAL;
-use music::{Codec, Quality, Transcode, WritingSystem};
+use music::{Codec, Quality, TrackId, Transcode, WritingSystem};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -2732,6 +2732,26 @@ impl AppSettings {
         owned
     }
 
+    /// Drops deleted local files from saved queues owned by `account` on `provider`, without
+    /// touching another account's or an unowned queue. Saves quietly only when anything changed.
+    pub(crate) fn remove_deleted_from_resume(
+        &mut self,
+        provider: &str,
+        account: &str,
+        ids: &[TrackId],
+        cx: &mut Context<Self>,
+    ) {
+        if remove_deleted_from_resumes(
+            &mut self.state.resume,
+            &mut self.state.shelved,
+            provider,
+            account,
+            ids,
+        ) {
+            self.save_state_quietly(cx);
+        }
+    }
+
     /// Saves quietly, since playback calls this every few seconds while it plays. Only the
     /// position is written, not the whole state with the queue it carries.
     pub fn set_resume_position(&mut self, position: f32, cx: &mut Context<Self>) {
@@ -3979,6 +3999,37 @@ fn carry(previous: Option<&Resume>, next: &mut Resume) {
         .map_or(0., |old| old.position);
 }
 
+/// Removes deleted files only from the originating account, including a queue put aside at sign-out.
+fn remove_deleted_from_resumes(
+    active: &mut Option<Resume>,
+    shelved: &mut Vec<Resume>,
+    provider: &str,
+    account: &str,
+    ids: &[TrackId],
+) -> bool {
+    if provider.is_empty() || account.is_empty() || ids.is_empty() {
+        return false;
+    }
+    let deleted = |id: &TrackId| id.is_local() && ids.contains(id);
+    let mut changed = false;
+    let mut prune = |resume: &mut Resume| {
+        if resume.provider != provider
+            || resume.account.as_deref() != Some(account)
+            || !resume.ids().any(deleted)
+        {
+            return false;
+        }
+        changed = true;
+        resume.keep(|id| !deleted(id));
+        resume.ids().next().is_none()
+    };
+    if active.as_mut().is_some_and(&mut prune) {
+        *active = None;
+    }
+    shelved.retain_mut(|resume| !prune(resume));
+    changed
+}
+
 /// Inserts or moves `pin` in `scope` into the `gap`th slot among the pins of `scopes`. `None` or
 /// a gap past the end means the end. Returns false when nothing moved.
 fn place(
@@ -4527,6 +4578,46 @@ mod tests {
         carry(None, &mut next);
 
         assert_eq!(next.position, 0.);
+    }
+
+    #[test]
+    fn deleted_local_files_are_removed_only_from_the_matching_accounts_resume() {
+        let gone = TrackId::Local("/music/gone.mp3".into());
+        let remote = TrackId::Provider("remote".into());
+        let stub = |id| Stub {
+            id,
+            ..Stub::default()
+        };
+        let queue = |provider: &str, account: Option<&str>| Resume {
+            provider: provider.to_owned(),
+            account: account.map(str::to_owned),
+            position: 42.,
+            current: Some(stub(gone.clone())),
+            ..Resume::default()
+        };
+        let mut owner = queue("musicat", Some("first"));
+        owner.past.push(stub(gone.clone()));
+        owner.upcoming.push(stub(remote.clone()));
+        let other = queue("spotify", Some("first"));
+        let mut shelved = vec![owner, other.clone()];
+        let mut active = Some(queue("musicat", Some("second")));
+        let ids = [gone.clone(), remote.clone()];
+        let prune = |active: &mut Option<Resume>, shelved: &mut Vec<Resume>| {
+            remove_deleted_from_resumes(active, shelved, "musicat", "first", &ids)
+        };
+        assert!(prune(&mut active, &mut shelved));
+        assert!(!prune(&mut active, &mut shelved));
+        assert_eq!(active, Some(queue("musicat", Some("second"))));
+        let restored = unshelve(&mut shelved, "musicat", "first").unwrap();
+        assert_eq!(shelved, [other]);
+        assert_eq!(restored.position, 0.);
+        assert_eq!(restored.ids().collect::<Vec<_>>(), [&remote]);
+
+        active = Some(queue("musicat", None));
+        assert!(!prune(&mut active, &mut shelved));
+        active = Some(queue("musicat", Some("first")));
+        assert!(prune(&mut active, &mut shelved));
+        assert!(active.is_none());
     }
 
     fn spotify_scopes() -> [PinScope; 2] {

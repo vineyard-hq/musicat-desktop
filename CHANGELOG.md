@@ -101,6 +101,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Search stops asking outside music services for results in Offline Mode.
 - If Musicat cannot verify a deleted file after a rescan, you can retry updating the library and queue.
+- Switching accounts during file cleanup leaves the new account’s queue untouched.
 - Search puts an exact artist name ahead of an equally ranked song with the same title.
 - Changing a search clears the previous results while the new ones load.
 - Escape closes Settings on the first press, and the keyboard works in Settings as soon as it opens.
