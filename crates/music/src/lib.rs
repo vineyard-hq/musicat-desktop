@@ -1604,7 +1604,7 @@ pub trait MusicProvider: Send + Sync {
     fn publish_sign_out(
         &self,
         _owner: Option<&str>,
-        _staged: &std::path::Path,
+        _staged: &mut tempfile::TempPath,
         publish: Box<dyn FnOnce() -> Result<()> + '_>,
     ) -> Result<()> {
         publish()

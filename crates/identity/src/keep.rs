@@ -8,7 +8,7 @@
 //! sign-in back.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{Context as _, Result, anyhow};
@@ -92,6 +92,8 @@ struct Held {
     epoch: u64,
     #[cfg(test)]
     memory: Option<Vec<u8>>,
+    #[cfg(test)]
+    reject_rollback: bool,
 }
 
 impl fmt::Debug for Store {
@@ -149,6 +151,9 @@ impl Store {
         };
         let record = match saved {
             Saved::SignIn(record) => record,
+            // An interrupted retry from an earlier build may contain an already
+            // signed-out record. Never flatten it into a legacy-readable login.
+            Saved::Guarded(guard) if guard.original.signing_out => return Ok((held.epoch, None)),
             Saved::Guarded(guard) => {
                 // The journal publishes by renaming this file. No later cleanup phase
                 // recreates it. A replacement login replaces the entire keychain entry.
@@ -191,7 +196,7 @@ impl Store {
         &self,
         config: &Config,
         owner: Option<&str>,
-        staged: &Path,
+        staged: &mut tempfile::TempPath,
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut held = self.held();
@@ -201,19 +206,39 @@ impl Store {
             held.epoch += 1;
             return Ok(());
         };
-        let record = Self::cleanup_record(&original)?;
+        let saved: Saved =
+            serde_json::from_slice(&original).context("cannot read the kept sign-in")?;
+        let (record, committed) = match saved {
+            Saved::SignIn(record) => (record, false),
+            Saved::Guarded(guard) => {
+                let committed = guard.original.signing_out || !guard.staged.try_exists()?;
+                (guard.original, committed)
+            }
+        };
         anyhow::ensure!(
             record.binds(config) && Some(record.id.as_str()) == owner,
             "saved sign-in changed during sign-out"
         );
+        // Retrying keychain deletion must not replace evidence of the first
+        // publication with the temporary path of a later attempt.
+        if committed {
+            publish()?;
+            held.epoch += 1;
+            return Ok(());
+        }
         let guard = Guarded {
-            staged: staged.to_owned(),
+            staged: staged.to_path_buf(),
             original: record,
         };
         self.save(&mut held, &serde_json::to_vec(&guard)?)?;
         if let Err(error) = publish() {
-            self.save(&mut held, &original)
-                .context("cannot restore the saved sign-in after a rejected clear")?;
+            if let Err(rollback) = self.save(&mut held, &original) {
+                // The surviving guard relies on this exact file to prove that
+                // publication failed. Dropping it would look like a committed clear.
+                staged.disable_cleanup(true);
+                return Err(rollback)
+                    .context("cannot restore the saved sign-in after a rejected clear");
+            }
             return Err(error);
         }
         held.epoch += 1;
@@ -284,6 +309,9 @@ impl Store {
                 .context("cannot write to the keychain"),
             #[cfg(test)]
             Backend::Memory => {
+                if _held.reject_rollback && serde_json::from_slice::<Record>(bytes).is_ok() {
+                    anyhow::bail!("injected keychain rollback failure");
+                }
                 _held.memory = Some(bytes.to_vec());
                 Ok(())
             }
@@ -341,17 +369,20 @@ mod tests {
             store: store.clone(),
         };
         let epoch = store.replace(&entry, 0).unwrap().unwrap();
-        let staged = std::env::current_exe()
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = tempfile::NamedTempFile::new_in(dir.path())
             .unwrap()
-            .with_extension("missing-signout-stage");
+            .into_temp_path();
         assert!(
             store
-                .publish_sign_out(&config, Some("other"), &staged, || panic!("wrong owner"))
+                .publish_sign_out(&config, Some("other"), &mut staged, || panic!(
+                    "wrong owner"
+                ))
                 .is_err()
         );
         assert!(
             store
-                .publish_sign_out(&config, Some(&entry.id), &staged, || anyhow::bail!(
+                .publish_sign_out(&config, Some(&entry.id), &mut staged, || anyhow::bail!(
                     "rename failed"
                 ))
                 .is_err()
@@ -359,13 +390,26 @@ mod tests {
         assert_eq!(store.read().unwrap().1.unwrap().refresh_token, "old");
         assert_eq!(store.epoch(), epoch);
 
+        let source = staged.to_path_buf();
         store
-            .publish_sign_out(&config, Some(&entry.id), &staged, || Ok(()))
+            .publish_sign_out(&config, Some(&entry.id), &mut staged, || {
+                std::fs::rename(source, dir.path().join("request.audio"))?;
+                Ok(())
+            })
             .unwrap();
         let guarded = store.held().memory.clone().unwrap();
         assert!(serde_json::from_slice::<Record>(&guarded).is_err());
         assert!(store.read().unwrap().1.is_none());
         assert!(store.read_for_cleanup().unwrap().unwrap().signing_out);
+        // Simulate interruption during a retry by leaving its stage in place.
+        let mut retry = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        store
+            .publish_sign_out(&config, Some(&entry.id), &mut retry, || Ok(()))
+            .unwrap();
+        assert!(store.read().unwrap().1.is_none());
+        assert_eq!(store.held().memory.as_ref(), Some(&guarded));
         assert!(
             store
                 .write(&record("late refresh"), epoch)
@@ -377,6 +421,53 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(store.read().unwrap().1.unwrap().refresh_token, "new");
+    }
+
+    #[test]
+    fn failed_rename_and_keychain_rollback_preserve_the_unpublished_stage() {
+        let store = Store::memory();
+        let entry = record("original");
+        let config = super::Config {
+            issuer: entry.issuer.clone(),
+            client_id: entry.client_id.clone(),
+            api: entry.api.clone(),
+            wait: std::time::Duration::ZERO,
+            store: store.clone(),
+        };
+        store.replace(&entry, 0).unwrap().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut stage = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let path = stage.to_path_buf();
+        store.held().reject_rollback = true;
+        assert!(
+            store
+                .publish_sign_out(&config, Some(&entry.id), &mut stage, || anyhow::bail!(
+                    "rename failed"
+                ))
+                .is_err()
+        );
+        drop(stage);
+        assert!(path.is_file());
+        assert!(store.read().is_err());
+        store.held().reject_rollback = false;
+        assert_eq!(store.read().unwrap().1.unwrap().refresh_token, "original");
+    }
+
+    #[test]
+    fn interrupted_retry_never_exposes_a_legacy_readable_token() {
+        let store = Store::memory();
+        let mut original = record("already signed out");
+        original.signing_out = true;
+        let guard = super::Guarded {
+            staged: std::env::current_exe().unwrap(),
+            original,
+        };
+        let bytes = serde_json::to_vec(&guard).unwrap();
+        store.held().memory = Some(bytes.clone());
+        assert!(store.read().unwrap().1.is_none());
+        assert_eq!(store.held().memory.as_ref(), Some(&bytes));
     }
 
     #[test]

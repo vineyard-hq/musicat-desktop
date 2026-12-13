@@ -221,7 +221,7 @@ impl MusicProvider for BrowserProvider {
     fn publish_sign_out(
         &self,
         owner: Option<&str>,
-        staged: &std::path::Path,
+        staged: &mut tempfile::TempPath,
         publish: Box<dyn FnOnce() -> Result<()> + '_>,
     ) -> Result<()> {
         Account::publish_sign_out(&self.config, owner, staged, publish)

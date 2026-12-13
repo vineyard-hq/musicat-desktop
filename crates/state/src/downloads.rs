@@ -2585,14 +2585,18 @@ fn publish_with_sync(
     let file = tempfile::Builder::new().rand_bytes(32).tempfile_in(&dir)?;
     serde_json::to_writer(file.as_file(), &scope)?;
     file.as_file().sync_all()?;
-    let staged = file.into_temp_path();
+    let mut staged = file.into_temp_path();
     let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
     sync_journal(&dir)?;
-    let publish = || rename_marker(&staged, &path);
     if let Some((provider, owner)) = credential {
-        provider.publish_sign_out(owner.as_deref(), &staged, Box::new(publish))?;
+        let source = staged.to_path_buf();
+        provider.publish_sign_out(
+            owner.as_deref(),
+            &mut staged,
+            Box::new(|| rename_marker(&source, &path)),
+        )?;
     } else {
-        publish()?;
+        rename_marker(&staged, &path)?;
     }
     // No recovery worker can reach this marker until the old engine stops recording.
     fence();

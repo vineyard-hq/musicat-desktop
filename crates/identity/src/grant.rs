@@ -244,7 +244,7 @@ impl Account {
     pub fn publish_sign_out(
         config: &Config,
         owner: Option<&str>,
-        staged: &std::path::Path,
+        staged: &mut tempfile::TempPath,
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         config
