@@ -682,9 +682,7 @@ impl ManagedEdit {
         };
         let image = match &self.cover {
             CoverEdit::Keep | CoverEdit::Remove => None,
-            CoverEdit::Replace(path) => {
-                Some(read_cover_bounded(path, self.max_cover_bytes).await?)
-            }
+            CoverEdit::Replace(path) => Some(read_cover_bounded(path, self.max_cover_bytes).await?),
         };
 
         let saved_metadata = match management {
@@ -701,8 +699,7 @@ impl ManagedEdit {
         };
 
         let Some(covers) = covers else {
-            let saved =
-                saved_metadata.context("a managed playlist edit must change something")?;
+            let saved = saved_metadata.context("a managed playlist edit must change something")?;
             return Ok(ManagedPlaylistOutcome::Saved(saved));
         };
 
@@ -6060,9 +6057,11 @@ mod tests {
         whole, with_saved,
     };
 
+    type CoverCall = (Option<Vec<u8>>, Option<Vec<u8>>);
+
     struct FakeManagedProvider {
         metadata_calls: Mutex<Vec<(Option<Vec<u8>>, PlaylistPatch)>>,
-        cover_calls: Mutex<Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>>,
+        cover_calls: Mutex<Vec<CoverCall>>,
         metadata_result: Mutex<Option<anyhow::Result<PlaylistDetail>>>,
         cover_result: Mutex<Option<anyhow::Result<PlaylistDetail>>>,
     }
@@ -6336,7 +6335,10 @@ mod tests {
             detail.playlist.cover.as_deref(),
             Some("https://cdn.example/cover.webp")
         );
-        assert_eq!(*provider.metadata_calls.lock().unwrap(), vec![(Some(rev1), patch)]);
+        assert_eq!(
+            *provider.metadata_calls.lock().unwrap(),
+            vec![(Some(rev1), patch)]
+        );
         assert_eq!(
             *provider.cover_calls.lock().unwrap(),
             vec![(Some(rev2), Some(b"image-bytes".to_vec()))]
@@ -6451,7 +6453,11 @@ mod tests {
         let rev1 = 1u32.to_be_bytes().to_vec();
         let rev2 = 2u32.to_be_bytes().to_vec();
         let provider = FakeManagedProvider::new(
-            Some(Ok(managed_detail("Updated", 2, Some("https://cdn.example/old.webp")))),
+            Some(Ok(managed_detail(
+                "Updated",
+                2,
+                Some("https://cdn.example/old.webp"),
+            ))),
             Some(Err(anyhow::Error::new(Conflict))),
         );
         let edit = ManagedEdit {
@@ -6478,7 +6484,10 @@ mod tests {
         assert!(removing_cover);
         assert_eq!(saved.playlist.revision, Some(rev2.clone()));
         assert!(Conflict::of(&error));
-        assert_eq!(*provider.cover_calls.lock().unwrap(), vec![(Some(rev2), None)]);
+        assert_eq!(
+            *provider.cover_calls.lock().unwrap(),
+            vec![(Some(rev2), None)]
+        );
 
         let remove_toast = partial_cover_toast(true, &error);
         assert!(remove_toast.outcome == Outcome::Warning);

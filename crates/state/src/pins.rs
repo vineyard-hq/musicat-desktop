@@ -832,9 +832,7 @@ mod tests {
     };
     use ui::{Pin, PinKind};
 
-    use super::{
-        STATIONS, active_scopes, pin_of, pin_scope, streaming_scope, uses_cached_account,
-    };
+    use super::{STATIONS, active_scopes, pin_of, pin_scope, streaming_scope, uses_cached_account};
     use crate::session::{Failure, SessionState};
     use crate::settings::PinScope;
 
@@ -936,7 +934,10 @@ mod tests {
         assert_eq!(pin_scope(&streaming_playlist, None, "local"), None);
         assert_eq!(pin_scope(&streaming_song, None, "local"), None);
         assert_eq!(pin_scope(&liked, None, "local"), None);
-        assert_eq!(pin_scope(&local_playlist, None, "local"), Some(local.clone()));
+        assert_eq!(
+            pin_scope(&local_playlist, None, "local"),
+            Some(local.clone())
+        );
         assert_eq!(pin_scope(&local_song, None, "local"), Some(local.clone()));
         assert_eq!(pin_scope(&station, None, "local"), Some(radio.clone()));
         assert_eq!(active_scopes(None, Some("local")), vec![local, radio]);

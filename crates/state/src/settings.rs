@@ -4574,10 +4574,34 @@ mod tests {
         let radio_pin = Pin::new(PinKind::Station, "station:https://radio.example", "FM");
 
         let mut pinned = vec![legacy];
-        assert!(place(&mut pinned, &acct_a, secret_a.clone(), None, &scopes_a));
-        assert!(place(&mut pinned, &local, local_pin.clone(), None, &scopes_a));
-        assert!(place(&mut pinned, &radio, radio_pin.clone(), None, &scopes_a));
-        assert!(place(&mut pinned, &acct_b, secret_b.clone(), None, &scopes_b));
+        assert!(place(
+            &mut pinned,
+            &acct_a,
+            secret_a.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &local,
+            local_pin.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &radio,
+            radio_pin.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            secret_b.clone(),
+            None,
+            &scopes_b
+        ));
 
         assert_eq!(
             gather(&pinned, &scopes_a),
@@ -4612,16 +4636,52 @@ mod tests {
         let local_pin = Pin::new(PinKind::Album, "local-album:1", "Local");
 
         let mut pinned = vec![legacy_shared];
-        assert!(place(&mut pinned, &acct_a, a_shared.clone(), None, &scopes_a));
-        assert!(place(&mut pinned, &local, local_pin.clone(), None, &scopes_a));
-        assert!(place(&mut pinned, &acct_a, a_liked.clone(), None, &scopes_a));
+        assert!(place(
+            &mut pinned,
+            &acct_a,
+            a_shared.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &local,
+            local_pin.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &acct_a,
+            a_liked.clone(),
+            None,
+            &scopes_a
+        ));
 
         // Account B pins items with the same kind/id without touching legacy or Account A.
-        assert!(place(&mut pinned, &acct_b, b_shared.clone(), None, &scopes_b));
-        assert!(place(&mut pinned, &acct_b, b_liked.clone(), None, &scopes_b));
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            b_shared.clone(),
+            None,
+            &scopes_b
+        ));
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            b_liked.clone(),
+            None,
+            &scopes_b
+        ));
 
         // Drag Account B's pin ahead of the local pin.
-        assert!(place(&mut pinned, &acct_b, b_shared.clone(), Some(0), &scopes_b));
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            b_shared.clone(),
+            Some(0),
+            &scopes_b
+        ));
         assert_eq!(
             gather(&pinned, &scopes_b),
             vec![b_shared.clone(), local_pin.clone(), b_liked.clone()]
@@ -4643,7 +4703,13 @@ mod tests {
             gather(&pinned, &scopes_a),
             vec![a_shared.clone(), local_pin.clone(), a_liked.clone()]
         );
-        assert!(place(&mut pinned, &acct_b, b_shared.clone(), Some(1), &scopes_b));
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            b_shared.clone(),
+            Some(1),
+            &scopes_b
+        ));
         assert_eq!(
             gather(&pinned, &scopes_b),
             vec![b_liked, b_shared, local_pin.clone()]
@@ -4662,12 +4728,15 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.account, None);
 
-        let spotify_legacy: Held = serde_json::from_str(
-            r#"{"slug":"spotify","kind":"album","id":"a1","title":"Album"}"#,
-        )
-        .unwrap();
+        let spotify_legacy: Held =
+            serde_json::from_str(r#"{"slug":"spotify","kind":"album","id":"a1","title":"Album"}"#)
+                .unwrap();
         assert_eq!(spotify_legacy.account, None);
-        assert!(!serde_json::to_string(&spotify_legacy).unwrap().contains("\"account\""));
+        assert!(
+            !serde_json::to_string(&spotify_legacy)
+                .unwrap()
+                .contains("\"account\"")
+        );
 
         let root = tempfile::tempdir().unwrap();
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
@@ -4685,12 +4754,18 @@ mod tests {
         let loaded = store.load().expect("state loads").expect("state exists");
 
         assert_eq!(
-            gather(&loaded.pinned, &[PinScope::account(music::MUSICAT_ACCOUNT, "acct-a")]),
+            gather(
+                &loaded.pinned,
+                &[PinScope::account(music::MUSICAT_ACCOUNT, "acct-a")]
+            ),
             vec![owned.pin]
         );
         assert!(
-            gather(&loaded.pinned, &[PinScope::account(music::MUSICAT_ACCOUNT, "acct-b")])
-                .is_empty()
+            gather(
+                &loaded.pinned,
+                &[PinScope::account(music::MUSICAT_ACCOUNT, "acct-b")]
+            )
+            .is_empty()
         );
         assert_eq!(
             gather(&loaded.pinned, &[PinScope::provider("spotify")]).len(),

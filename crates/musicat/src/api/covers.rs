@@ -747,15 +747,9 @@ mod tests {
             assert!(!error.contains(secret), "secret leaked: {error}");
         }
 
-        assert!(
-            validate_upload_url("http://127.0.0.1:9000/k", "http://127.0.0.1:3000").is_ok()
-        );
-        assert!(
-            validate_upload_url("http://[::1]:9000/k", "http://localhost:3000").is_ok()
-        );
-        assert!(
-            validate_upload_url("http://192.168.1.5:9000/k", "http://127.0.0.1:3000").is_err()
-        );
+        assert!(validate_upload_url("http://127.0.0.1:9000/k", "http://127.0.0.1:3000").is_ok());
+        assert!(validate_upload_url("http://[::1]:9000/k", "http://localhost:3000").is_ok());
+        assert!(validate_upload_url("http://192.168.1.5:9000/k", "http://127.0.0.1:3000").is_err());
 
         let id = Uuid::from_u128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00);
         let upload = parse_upload(
@@ -929,10 +923,9 @@ mod tests {
             CacheRoot::Temp { prefix, .. } => assert!(prefix.starts_with(folder)),
         }
 
-        let (base, hits) = spawn_server(|_| {
-            http_reply("200 OK", "Content-Type: image/webp\r\n", SAMPLE_WEBP)
-        })
-        .await;
+        let (base, hits) =
+            spawn_server(|_| http_reply("200 OK", "Content-Type: image/webp\r\n", SAMPLE_WEBP))
+                .await;
         let uuid = Uuid::from_u128(0x2f1c_2a4e_8b0a_4d3e_9a43_0f6f_1f0a_9b11);
         let root = tempfile::tempdir().unwrap();
         let cache = CoverCache::with_root(CacheRoot::Private(root.path().to_path_buf()));
@@ -975,7 +968,10 @@ mod tests {
         }
 
         // Same revision hits cache without a second HTTP request; newer revision fetches again.
-        assert_eq!(cache.get_or_fetch(uuid, 1, fetch).await.as_deref(), Some(rev1.as_str()));
+        assert_eq!(
+            cache.get_or_fetch(uuid, 1, fetch).await.as_deref(),
+            Some(rev1.as_str())
+        );
         assert_eq!(hits.lock().unwrap().len(), 1);
         let rev2 = cache.get_or_fetch(uuid, 2, fetch).await.unwrap();
         assert!(rev2.ends_with(&format!("{uuid}-2.webp")));
@@ -991,8 +987,7 @@ mod tests {
 
         // An in-flight fetch finishing after purge never writes to disk.
         let late_root = tempfile::tempdir().unwrap();
-        let late_cache =
-            CoverCache::with_root(CacheRoot::Private(late_root.path().to_path_buf()));
+        let late_cache = CoverCache::with_root(CacheRoot::Private(late_root.path().to_path_buf()));
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let worker = late_cache.clone();
