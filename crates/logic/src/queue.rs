@@ -586,7 +586,7 @@ impl<O: Clone + PartialEq> Order<O> {
         if self.current.is_some() || self.past.is_empty() {
             self.reorder();
         }
-        self.bump_generation();
+        self.bump_entries();
         self.changed();
     }
 
@@ -801,8 +801,8 @@ impl<O: Clone + PartialEq> Order<O> {
         self.generation
     }
 
-    /// A station page contains only unheard tracks. Removing a single existing
-    /// occurrence leaves that page valid, while clearing or rebuilding does not.
+    /// Reordering or filtering existing entries keeps the station's unheard page
+    /// valid. Clearing the queue or replacing its source invalidates the page.
     pub fn station_generation(&self) -> u64 {
         self.station_generation
     }
@@ -999,7 +999,7 @@ impl<O: Clone + PartialEq> Order<O> {
         self.source
             .retain(|entry| heard.contains(&entry.uid) || !marked(entry));
         if before != self.upcoming.len() + self.source.len() {
-            self.bump_generation();
+            self.bump_entries();
             self.changed();
         }
     }
@@ -2251,6 +2251,29 @@ mod tests {
 
         assert!(order.is_empty());
         assert_eq!(order.tracks().count(), 0);
+    }
+
+    #[test]
+    fn station_page_survives_shuffle_and_filtering_but_not_replacement() {
+        let mut order = super::Order::new(false);
+        order.start(
+            vec![track("seed"), track("marked"), track("other")],
+            0,
+            Some("radio"),
+        );
+        let page = order.station_generation();
+        for on in [true, false] {
+            let before = order.generation();
+            order.set_shuffle(on);
+            assert_ne!(order.generation(), before);
+            assert_eq!(order.station_generation(), page);
+        }
+        let before = order.generation();
+        order.remove_upcoming(&[TrackId::from("marked")]);
+        assert_ne!(order.generation(), before);
+        assert_eq!(order.station_generation(), page);
+        order.start(vec![track("new")], 0, Some("other radio"));
+        assert_ne!(order.station_generation(), page);
     }
 
     #[test]
