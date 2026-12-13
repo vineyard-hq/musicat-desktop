@@ -459,7 +459,7 @@ impl SearchView {
     /// Whether the search or browse failure screen is currently replacing the results.
     fn failed(&self, asked: bool, cx: &App) -> bool {
         if Sonora::global(cx).session.read(cx).local_only() {
-            return false;
+            return asked && self.search.read(cx).error().is_some();
         }
         Network::lost(cx)
             || match asked {
@@ -1358,15 +1358,14 @@ impl SearchView {
             .aria_description(t!("search-outside-plays", source = outside.name))
     }
 
-    /// The page search shows in place of its results. Nothing here works without the network,
-    /// so the No connection state covers the whole screen the moment it is gone, and a failed
-    /// search or a failed browse shows its own reason otherwise. Asking again is the retry,
-    /// since neither loader counts a failure as served.
+    /// Local queries can be retried regardless of connectivity. Only streaming needs the
+    /// network failure screen or the genre browser.
     fn failure(&self, asked: bool, gutter: Sides, cx: &Context<Self>) -> Option<AnyElement> {
-        if Sonora::global(cx).session.read(cx).local_only() {
+        let local = Sonora::global(cx).session.read(cx).local_only();
+        if local && !asked {
             return None;
         }
-        let offline = Network::lost(cx);
+        let offline = !local && Network::lost(cx);
         let (id, reason, retry) = match asked {
             true => {
                 let reason = match offline {
@@ -1393,18 +1392,22 @@ impl SearchView {
             }
         };
 
-        Some(
-            trouble::lost(
+        let vacancy = match local {
+            true => trouble::local_failure(id, move |_, _, cx| retry(cx)),
+            false => trouble::lost(
                 id,
                 t!("trouble-not-loaded"),
                 reason.as_deref(),
                 move |_, _, cx| retry(cx),
                 cx,
-            )
-            .flex_1()
-            .min_h_0()
-            .map(|this| gutter.pad(this))
-            .into_any_element(),
+            ),
+        };
+        Some(
+            vacancy
+                .flex_1()
+                .min_h_0()
+                .map(|this| gutter.pad(this))
+                .into_any_element(),
         )
     }
 

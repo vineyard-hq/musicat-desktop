@@ -86,7 +86,6 @@ pub(crate) fn lost(
     if Network::offline(cx) {
         return offline();
     }
-    let id: ElementId = id.into();
     let vacancy = match reason.filter(|reason| !music::trouble::offline(reason)) {
         None => Vacancy::new(t!("trouble-offline"))
             .detail(t!("trouble-offline-detail"))
@@ -102,6 +101,24 @@ pub(crate) fn lost(
             .icon("icons/circle-alert.svg"),
     };
 
+    retryable(id, vacancy, retry)
+}
+
+/// Local failures can be retried even in Offline Mode.
+pub(crate) fn local_failure(
+    id: impl Into<ElementId>,
+    retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Vacancy {
+    let vacancy = Vacancy::new(t!("trouble-not-loaded")).icon("icons/circle-alert.svg");
+    retryable(id, vacancy, retry)
+}
+
+fn retryable(
+    id: impl Into<ElementId>,
+    vacancy: Vacancy,
+    retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Vacancy {
+    let id: ElementId = id.into();
     vacancy.spoken((id.clone(), "caption")).action(
         Button::new(id)
             .label(t!("trouble-retry"))
