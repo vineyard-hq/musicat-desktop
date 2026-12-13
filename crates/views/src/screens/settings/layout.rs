@@ -102,7 +102,7 @@ impl Layout {
             dialog,
             nav,
             side,
-            gutter: metrics.pad * 1.5,
+            gutter: metrics.pad * super::GUTTER,
             margin,
             width: (pane - margin * 2.).clamp(Pixels::ZERO, COLUMN),
         }
@@ -153,12 +153,12 @@ fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Di
                 .on_click(move |_, _, cx| router::up(Destination::Settings(parent), cx))
         }))
         .child(
-            Label::new(label.clone())
+            Label::new(label)
                 .title()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .heading(SharedString::from(format!("settings-title-{label}")), 1),
+                .heading("settings-title", 1),
         )
 }
 
@@ -175,12 +175,15 @@ pub(crate) fn section_title(page: SettingsPage, trailing: Option<AnyElement>, cx
         .gap_4()
         .min_h(theme.metrics.control)
         .child(
-            Label::new(label.clone())
+            Label::new(label)
                 .text_size(theme.text(ui::Text::Large))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .flex_1()
                 .min_w_0()
-                .heading(SharedString::from(format!("settings-section-{label}")), 2),
+                .heading(
+                    SharedString::from(format!("settings-section-{}", page.id())),
+                    2,
+                ),
         )
         .children(trailing.map(|trailing| div().flex_none().child(trailing)))
 }
@@ -276,21 +279,27 @@ impl RenderOnce for SettingsFrame {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{px, size};
+    use gpui::{Pixels, Size, px, size};
     use ui::{Metrics, Room, RowSize};
 
     use super::{COLUMN, EDGE, FRAME_EDGE, Layout, Nav};
+
+    // Match the first and minimum window sizes in the desktop shell.
+    const FIRST: Size<Pixels> = size(px(920.), px(640.));
+    const MINIMUM: Size<Pixels> = size(px(480.), px(400.));
+    const LARGE_TEXT: Pixels = px(20.);
+    const TOLERANCE: Pixels = px(0.01);
 
     /// Whether the categories, the line beside them, the margins and the column fit inside the
     /// dialog's border.
     fn fits(layout: &Layout) -> bool {
         let used = FRAME_EDGE * 2. + layout.side + EDGE + layout.margin * 2. + layout.width;
-        used <= layout.dialog.width + px(0.01)
+        used <= layout.dialog.width + TOLERANCE
     }
 
     #[test]
     fn the_first_window_keeps_named_categories_beside_a_roomy_column() {
-        let layout = Layout::fit(size(px(920.), px(640.)), &Metrics::default());
+        let layout = Layout::fit(FIRST, &Metrics::default());
         assert_eq!(layout.nav, Nav::Column);
         assert!(layout.room().fits(Room::Roomy), "{layout:?}");
         assert!(fits(&layout), "{layout:?}");
@@ -298,16 +307,16 @@ mod tests {
 
     #[test]
     fn the_smallest_window_falls_back_to_the_rail() {
-        let layout = Layout::fit(size(px(480.), px(400.)), &Metrics::default());
+        let layout = Layout::fit(MINIMUM, &Metrics::default());
         assert_eq!(layout.nav, Nav::Rail);
-        assert!(layout.width > px(0.) && layout.dialog.height > px(0.));
+        assert!(layout.width > Pixels::ZERO && layout.dialog.height > Pixels::ZERO);
         assert!(fits(&layout), "{layout:?}");
     }
 
     #[test]
     fn larger_text_takes_the_rail_rather_than_crowd_the_column() {
-        let metrics = Metrics::new(px(20.), RowSize::default());
-        let layout = Layout::fit(size(px(920.), px(640.)), &metrics);
+        let metrics = Metrics::new(LARGE_TEXT, RowSize::default());
+        let layout = Layout::fit(FIRST, &metrics);
         assert_eq!(layout.nav, Nav::Rail);
         assert!(layout.room().fits(Room::Roomy), "{layout:?}");
         assert!(fits(&layout), "{layout:?}");
@@ -318,7 +327,7 @@ mod tests {
         for text in [12., 15., 18., 22.] {
             let metrics = Metrics::new(px(text), RowSize::default());
             for width in (480..=2560).step_by(8) {
-                let layout = Layout::fit(size(px(width as f32), px(900.)), &metrics);
+                let layout = Layout::fit(size(px(width as f32), FIRST.height), &metrics);
                 assert!(fits(&layout), "{text} {width}: {layout:?}");
                 assert!(layout.width <= COLUMN);
                 if layout.nav == Nav::Column {

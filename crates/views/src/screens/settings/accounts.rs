@@ -325,7 +325,7 @@ impl SettingsView {
     }
 
     /// The row that opens the music folders page, saying how many folders it watches.
-    pub(super) fn local_folder_row(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn local_folder_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let paths = self.session.read(cx).local_paths().len();
         let value = match paths {
             0 => t!("settings-local-folder-empty"),
@@ -333,17 +333,15 @@ impl SettingsView {
         };
 
         let label = t!("settings-music-folders");
-        // Reserve the chevron and both gaps before giving the rest to the folder count.
-        let needed = Button::width([label.clone()], window, cx)
-            + cx.theme().metrics.pad * 2.
-            + ui::text_width(value.clone(), window);
+        // Let a long translation wrap in the space left by the count and chevron.
         Button::new("music-folders")
-            .label(label)
-            .map(|row| match needed <= super::Layout::of(window, cx).width {
-                true => row.detail(value),
-                false => row.aria_description(value),
-            })
+            .name(label.clone())
+            .leading(Label::new(label).flex_1().min_w_0())
+            .detail(value)
             .drill(cx)
+            .h_auto()
+            .min_h(cx.theme().metrics.list_row)
+            .py_1()
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::MusicFolders), cx))
             .into_any_element()
     }

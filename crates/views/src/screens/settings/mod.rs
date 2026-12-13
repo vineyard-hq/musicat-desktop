@@ -63,6 +63,10 @@ pub(super) const GROUPS: Pixels = px(28.);
 /// The space between two sections of a tab, wider than between groups so a section's title
 /// reads as the start of something new.
 const SECTIONS: Pixels = px(36.);
+/// Space inside the dialog and its groups, in units of the theme's padding.
+const GUTTER: f32 = 1.5;
+/// Minimum width of the suggestions panel in covers, bounded by the dialog.
+const SUGGESTION_WIDTH: f32 = 2.5;
 /// How much a query found in a setting's title counts over one found in its detail.
 const TITLE_WEIGHT: u32 = 2;
 /// How many settings the panel under the search field suggests.
@@ -765,7 +769,7 @@ impl SettingsView {
             .child(
                 Dropdown::new("settings-search-field", field)
                     .w_full()
-                    .panel_min_width((metrics.cover * 2.5).min(available))
+                    .panel_min_width((metrics.cover * SUGGESTION_WIDTH).min(available))
                     .open(open)
                     .on_close(move |_, cx| {
                         me.update(cx, |this, cx| this.close_panel(cx)).ok();
@@ -1448,7 +1452,7 @@ impl SettingsView {
             Slot::TaskbarProgress => self.taskbar_progress_row(cx),
             Slot::Accounts => div().into_any_element(),
             Slot::AccountsLink => self.accounts_link_row(window, cx),
-            Slot::LocalFolder => self.local_folder_row(window, cx),
+            Slot::LocalFolder => self.local_folder_row(cx),
             Slot::SubsonicLibrary => self.subsonic_library_row(cx),
             Slot::ManageAccount => self.manage_account_row(),
             Slot::PlaybackSync => self.playback_sync_row(cx),
@@ -1596,7 +1600,7 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .when(carded, |rows| rows.mt_3())
-                .px(theme.metrics.pad * 1.5)
+                .px(theme.metrics.pad * GUTTER)
                 .rounded(theme.radius)
                 .border_1()
                 .border_color(theme.border)
@@ -1715,7 +1719,7 @@ impl SettingsView {
             .collect::<Vec<_>>();
         // a section's title stands close over its groups and well below the section above
         let inset = cx.theme().metrics.inset;
-        let near = cx.theme().metrics.pad * 1.5;
+        let near = cx.theme().metrics.pad * GUTTER;
         let pages = pages
             .into_iter()
             .zip(parts)
@@ -2149,7 +2153,17 @@ fn result_key(page: SettingsPage, slot: Slot) -> String {
 /// A section needs a heading when the tab doesn't already name it. The library group
 /// introduces General's providers, and a drill-in has the frame's own title.
 fn titled(page: SettingsPage) -> bool {
-    page.parent().is_none() && page != SettingsPage::Providers && page.key() != page.tab().key()
+    matches!(
+        page,
+        SettingsPage::About
+            | SettingsPage::PlayerBar
+            | SettingsPage::NowPlaying
+            | SettingsPage::Sound
+            | SettingsPage::Storage
+            | SettingsPage::Discord
+            | SettingsPage::Scrobbling
+            | SettingsPage::ManageLibrary
+    )
 }
 
 /// A group's body under its heading, as Liner sets a section's name over its rows, so the body

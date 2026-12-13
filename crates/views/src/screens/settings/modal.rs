@@ -76,8 +76,7 @@ impl SettingsModal {
         if view.grabbed || view.recording.is_some() || view.popovers.any() {
             return;
         }
-        let trail = router::trail(cx);
-        let current = trail.read(cx).current();
+        let current = router::trail(cx).read(cx).current();
         if matches!(current, Destination::Equalizer) && self.equalizer.read(cx).holds_keyboard() {
             return;
         }
@@ -240,7 +239,7 @@ impl Render for SettingsModal {
                         .h_full()
                         .flex()
                         .flex_col()
-                        .gap(metrics.pad * 1.5)
+                        .gap(gutter)
                         .child(div().flex_none().px(gutter).pt(gutter).child(search))
                         .child(list),
                 )

@@ -213,7 +213,7 @@ impl SettingsView {
             .gap_2()
             .children(shown.into_iter().chain(quiet))
             .flex_wrap()
-            .py(cx.theme().metrics.pad * 1.5)
+            .py(cx.theme().metrics.pad * super::GUTTER)
             .into_any_element()
     }
 }
