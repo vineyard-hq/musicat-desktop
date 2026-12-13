@@ -159,7 +159,7 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
         let request = player.load(id, Duration::ZERO, false)?;
         tokio::time::timeout(Duration::from_secs(40), async {
             let mut target = Duration::ZERO;
-            let mut paused = false;
+            let mut awaiting_resume = false;
             while let Some(event) = events.next().await {
                 match event {
                     Event::Position {
@@ -168,7 +168,7 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
                         at,
                     } if &heard == id
                         && reported == request
-                        && !paused
+                        && !awaiting_resume
                         && at >= target + Duration::from_millis(300) =>
                     {
                         eprintln!("playing {id} at {at:?} after {:?}", started.elapsed());
@@ -178,15 +178,21 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
                         player.seek(Duration::from_secs(20));
                         player.pause();
                         target = Duration::from_secs(55);
-                        paused = true;
+                        awaiting_resume = true;
+                    }
+                    Event::Paused {
+                        id: Some(heard),
+                        request: reported,
+                        ..
+                    } if &heard == id && reported == request && awaiting_resume => {
                         player.seek(target);
                     }
                     Event::Seeked {
                         id: Some(heard),
                         request: reported,
                         at,
-                    } if &heard == id && reported == request && paused && at == target => {
-                        paused = false;
+                    } if &heard == id && reported == request && awaiting_resume && at == target => {
+                        awaiting_resume = false;
                         player.play();
                     }
                     Event::Blocked

@@ -958,7 +958,14 @@ async fn fetch_track_batch(
         let id = validated_track_id(&track)?;
         anyhow::ensure!(ids.contains(&id), "unexpected hydrated SoundCloud track");
         if !track.needs_hydration() {
-            hydrated.entry(id).or_insert(track);
+            if let Some(previous) = hydrated.get(&id) {
+                anyhow::ensure!(
+                    previous.is_playable_public() == track.is_playable_public(),
+                    "conflicting SoundCloud track availability"
+                );
+            } else {
+                hydrated.insert(id, track);
+            }
         }
     }
     Ok(ids
@@ -1603,6 +1610,29 @@ mod tests {
         assert_eq!(
             detail.tracks.last().unwrap().id,
             Some(TrackId::outside(music::SOUNDCLOUD, "1050"))
+        );
+    }
+
+    #[tokio::test]
+    async fn imports_refuse_ambiguous_availability_and_missing_like_payloads() {
+        let transport = StubTransport::new(|_, _| {
+            Ok(json!([
+                {"id":10, "sharing":"private"}, clear_track(10, "Ten", 183, "Forss")
+            ]))
+        });
+        assert!(
+            fetch_track_batch(&transport, &[10], &mut HashMap::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<WireLikeEntry>(json!({"created_at":"2024-01-02"})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<WireLikeEntry>(json!({"track":null}))
+                .unwrap()
+                .track
+                .is_none()
         );
     }
 

@@ -26,6 +26,8 @@ pub(super) struct WireCollection {
 #[derive(Debug, Deserialize)]
 pub(super) struct WireLikeEntry {
     pub created_at: Option<String>,
+    // Explicit null is a removed track. An absent field is a malformed page.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub track: Option<WireTrack>,
 }
 
