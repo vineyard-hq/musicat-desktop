@@ -608,7 +608,10 @@ impl Search {
                 this.forget_results();
                 this.ask(&pending, cx);
             }
-            SessionEvent::Reconnected | SessionEvent::WentOffline | SessionEvent::LocalChanged => {}
+            SessionEvent::WentOffline => {
+                this.clear_outside(cx);
+            }
+            SessionEvent::Reconnected | SessionEvent::LocalChanged => {}
         })
         .detach();
 
@@ -626,7 +629,13 @@ impl Search {
         let settings = Sonora::global(cx).settings.clone();
         let outside_allowed = settings.read(cx).outside_search();
         cx.observe(&settings, |this, settings, cx| {
-            let allowed = settings.read(cx).outside_search();
+            let settings = settings.read(cx);
+            let allowed = settings.outside_search();
+            if settings.offline_mode() {
+                this.outside_allowed = allowed;
+                this.clear_outside(cx);
+                return;
+            }
             if allowed == this.outside_allowed {
                 return;
             }
@@ -851,7 +860,7 @@ impl Search {
             }
         }
         if !self.ask_with_debounce(trimmed, false, cx) && same_query {
-            self.ask_outside_with_debounce(trimmed, false, true, cx);
+            self.ask_outside_with_debounce(trimmed, false, !self.sections.is_empty(), cx);
         }
     }
 
@@ -1129,6 +1138,32 @@ impl Search {
         self.ask_outside_with_debounce(query, true, false, cx);
     }
 
+    /// Cancels queued and in-flight outside requests and drops their sections.
+    fn clear_outside(&mut self, cx: &mut Context<Self>) {
+        let had_sections = !self.sections.is_empty();
+        self.outside_tasks.clear();
+        self.sections.clear();
+        if had_sections {
+            cx.notify();
+        }
+    }
+
+    /// Whether outside catalogs may be queried for `query` in the current session and settings.
+    fn can_ask_outside(&self, query: &str, cx: &App) -> bool {
+        // the outside catalogs receive the query, so the listener can keep search to their own
+        let settings = Sonora::global(cx).settings.read(cx);
+        let session = self.session.read(cx);
+        self.asks_outside
+            && !query.trim().is_empty()
+            && settings.outside_search()
+            && outside_online(
+                settings.offline_mode(),
+                session.local_only(),
+                session.client().is_some(),
+            )
+            && session.read_link(query).is_none()
+    }
+
     /// Queries eligible outside services for `query`. When `retry_failed` is set, only failed
     /// eligible sections are reset and restarted while successful and in-flight ones stand.
     fn ask_outside_with_debounce(
@@ -1138,23 +1173,12 @@ impl Search {
         retry_failed: bool,
         cx: &mut Context<Self>,
     ) {
-        let had_sections = !self.sections.is_empty();
-        // the outside catalogs receive the query, so the listener can keep search to their own
-        let allowed = Sonora::global(cx).settings.read(cx).outside_search();
-        let session = self.session.read(cx);
-        if !self.asks_outside
-            || !allowed
-            || query.is_empty()
-            || session.local_only()
-            || session.read_link(query).is_some()
-        {
-            self.outside_tasks.clear();
-            self.sections.clear();
-            if had_sections {
-                cx.notify();
-            }
+        if !self.can_ask_outside(query, cx) {
+            self.clear_outside(cx);
             return;
         }
+        let had_sections = !self.sections.is_empty();
+        let session = self.session.read(cx);
         let active = session.provider_kind();
         // a Musicat account searches YouTube Music natively, as its own catalog, so a section
         // of the same service beside it would only repeat those songs
@@ -1193,15 +1217,30 @@ impl Search {
                 if debounce {
                     cx.background_executor().timer(DEBOUNCE).await;
                 }
+                let ready = this
+                    .update(cx, |this, cx| {
+                        this.query == query
+                            && this.can_ask_outside(&query, cx)
+                            && this
+                                .sections
+                                .iter()
+                                .any(|section| section.outside == outside)
+                    })
+                    .unwrap_or(false);
+                if !ready {
+                    return;
+                }
                 let asked = query.clone();
-                let found = join(io.spawn(async move {
+                let request = io.spawn(async move {
                     tokio::time::timeout(OUTSIDE_WAIT, api.search(&asked))
                         .await
                         .context("the service took too long")?
-                }))
-                .await;
+                });
+                let _abort =
+                    DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
+                let found = join(request).await;
                 this.update(cx, |this, cx| {
-                    if this.query != query {
+                    if this.query != query || !this.can_ask_outside(&query, cx) {
                         return;
                     }
                     let Some(section) = this
@@ -1556,6 +1595,10 @@ fn can_adopt_answer(current: Option<u64>, incoming: Option<u64>) -> bool {
     incoming.is_some_and(|incoming| current.is_none_or(|current| incoming > current))
 }
 
+/// Sign-in can restore a client while Offline Mode is still enabled.
+fn outside_online(offline_mode: bool, local_only: bool, has_client: bool) -> bool {
+    !offline_mode && !local_only && has_client
+}
 /// Resets `outside`'s section back to `Waiting` if it failed, leaving successful and
 /// in-flight sections untouched.
 fn retry_outside_section(sections: &mut [Section], outside: Outside) -> bool {
@@ -3857,6 +3900,13 @@ mod tests {
         assert!(matches!(&sections[2].answer, Answer::Waiting));
     }
 
+    #[test]
+    fn outside_search_requires_online_client_even_after_authorization() {
+        assert!(outside_online(false, false, true));
+        assert!(!outside_online(true, false, true));
+        assert!(!outside_online(false, false, false));
+        assert!(!outside_online(false, true, true));
+    }
     #[test]
     fn changed_query_isolates_previews_and_failed_categories() {
         let mut current = "queen".to_owned();

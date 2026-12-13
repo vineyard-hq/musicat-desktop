@@ -11,6 +11,10 @@ toast-playlist-reorder-ruled = This playlist is sorted by its rules. Change the 
 toast-playlist-ruled = This playlist picks its own songs from its rules
 toast-playlist-deleted = Playlist deleted
 toast-local-delete-failed = Some track files could not be deleted
+toast-local-delete-cleanup-failed = { $count ->
+    [one] One deleted track could not be removed from your library and queue
+   *[other] { $count } deleted tracks could not be removed from your library and queue
+}
 toast-playlist-added = Playlist added to your library
 toast-playlist-removed = Playlist removed from your library
 toast-playlist-visibility = Playlist visibility changed

@@ -263,6 +263,14 @@ impl Toast {
     }
 
     fn same(&self, other: &Self) -> bool {
+        // Lasting actions may own different batches even when their messages match.
+        if self.linger.is_none() || other.linger.is_none() {
+            match (&self.action, &other.action) {
+                (Some(a), Some(b)) if Rc::ptr_eq(&a.run, &b.run) => {}
+                (None, None) => {}
+                _ => return false,
+            }
+        }
         self.outcome == other.outcome
             && self.key == other.key
             && self.name == other.name
@@ -518,5 +526,23 @@ impl Toasts {
             .ok();
         });
         self.clocks.insert(id, clock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lasting_retries_for_distinct_batches_do_not_coalesce() {
+        let retry = || {
+            Toast::new(Outcome::Failed, "toast-local-delete-cleanup-failed")
+                .count(1)
+                .action("trouble-retry", |_| {})
+                .lasting()
+        };
+        let first = retry();
+        assert!(first.same(&first.clone()));
+        assert!(!first.same(&retry()));
     }
 }

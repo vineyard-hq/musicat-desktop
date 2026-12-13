@@ -2,11 +2,13 @@ use std::io;
 use std::path::Path;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, Global, Render, SharedString, Window, div};
+use gpui::{App, AsyncApp, Context, Entity, Global, Render, SharedString, Window, div};
 use i18n::t;
 use music::TrackId;
 use music::features::FileDeletion;
-use state::{Io, Outcome, Shelf, Sonora, Toasts, equalizer_profile_label};
+use state::{
+    Io, Library, Outcome, Playback, Shelf, Sonora, Toast, Toasts, equalizer_profile_label,
+};
 use ui::{Button, Modal, ModalFocus};
 
 /// An action that asks first, either because it cannot be taken back or because it leaves the
@@ -179,54 +181,21 @@ impl Confirm {
                         })
                         .await;
 
-                    if let Ok((_, ref deleted)) = result
-                        && !deleted.is_empty()
-                    {
-                        let try_apply = |expected, ids: &[TrackId], cx: &mut App| {
-                            let current = library.read(cx).shelf_epoch(Shelf::Local);
-                            if current != expected {
-                                return Some(current);
-                            }
-                            library.update(cx, |library, cx| library.hide_local_tracks(ids, cx));
-                            playback.update(cx, |playback, cx| playback.remove_from_queue(ids, cx));
-                            None
-                        };
-                        if let Some(mut current) = cx.update(|cx| try_apply(epoch, deleted, cx)) {
-                            // A new scan may have seen a replacement at the same path. Apply each
-                            // check before inspecting the next file in the batch.
-                            for id in deleted {
-                                loop {
-                                    let candidate = id.clone();
-                                    match io
-                                        .spawn_blocking(move || {
-                                            confirmed_missing(&candidate, Path::try_exists)
-                                        })
-                                        .await
-                                    {
-                                        Ok(true) => {}
-                                        Ok(false) => break,
-                                        Err(error) => {
-                                            log::warn!(
-                                                "local: deletion reconciliation failed: {error}"
-                                            );
-                                            break;
-                                        }
-                                    }
-                                    let Some(next) = cx.update(|cx| {
-                                        try_apply(current, std::slice::from_ref(id), cx)
-                                    }) else {
-                                        break;
-                                    };
-                                    current = next;
-                                }
-                            }
-                        }
-                    }
                     match result {
-                        Ok((failed, _)) if failed > 0 => {
-                            cx.update(|cx| {
-                                Toasts::show(Outcome::Failed, "toast-local-delete-failed", cx);
-                            });
+                        Ok((failed, deleted)) => {
+                            if !deleted.is_empty()
+                                && let Some(current) = cx.update(|cx| {
+                                    try_apply_deleted(&library, &playback, epoch, &deleted, cx)
+                                })
+                            {
+                                reconcile_deleted(deleted, current, library, playback, io, cx)
+                                    .await;
+                            }
+                            if failed > 0 {
+                                cx.update(|cx| {
+                                    Toasts::show(Outcome::Failed, "toast-local-delete-failed", cx);
+                                });
+                            }
                         }
                         Err(error) => {
                             log::warn!("local: deletion task failed: {error}");
@@ -234,7 +203,6 @@ impl Confirm {
                                 Toasts::show(Outcome::Failed, "toast-local-delete-failed", cx);
                             });
                         }
-                        Ok(_) => {}
                     }
                 })
                 .detach();
@@ -295,10 +263,129 @@ impl Render for Confirm {
     }
 }
 
-/// Treats a replacement or an inaccessible path as unsafe to remove from the new scan.
-fn confirmed_missing(id: &TrackId, exists: impl FnOnce(&Path) -> io::Result<bool>) -> bool {
-    id.local()
-        .is_some_and(|path| matches!(exists(path), Ok(false)))
+/// What an on-disk existence check learned about a previously deleted local track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathState {
+    /// Confirmed absent on disk, so it is safe to hide and drop from the queue.
+    Missing,
+    /// Present on disk (or not a local track), so leave it alone.
+    Keep,
+    /// Existence could not be checked, so leave it alone and offer to retry.
+    Unresolved,
+}
+
+/// Applies deleted local track removals when the local shelf epoch still matches `expected`,
+/// returning the newer epoch otherwise.
+fn try_apply_deleted(
+    library: &Entity<Library>,
+    playback: &Entity<Playback>,
+    expected: u64,
+    ids: &[TrackId],
+    cx: &mut App,
+) -> Option<u64> {
+    let current = library.read(cx).shelf_epoch(Shelf::Local);
+    if current != expected {
+        return Some(current);
+    }
+    library.update(cx, |library, cx| library.hide_local_tracks(ids, cx));
+    playback.update(cx, |playback, cx| playback.remove_from_queue(ids, cx));
+    None
+}
+
+/// Rechecks deleted local track paths off-thread against the current local epoch, applying
+/// confirmed-missing IDs to both library and queue and surfacing a retry toast for any that
+/// could not be verified.
+async fn reconcile_deleted(
+    ids: Vec<TrackId>,
+    mut current: u64,
+    library: Entity<Library>,
+    playback: Entity<Playback>,
+    io: Io,
+    cx: &mut AsyncApp,
+) {
+    // A new scan may have seen a replacement at the same path. Apply each check before
+    // inspecting the next file in the batch.
+    let mut unresolved = Vec::new();
+    for id in ids {
+        loop {
+            let candidate = id.clone();
+            match io
+                .spawn_blocking(move || {
+                    check_deleted_path(&candidate, |path| {
+                        Path::try_exists(path).inspect_err(|error| {
+                            log::warn!(
+                                "local: cannot verify deleted track file {candidate}: {error}"
+                            );
+                        })
+                    })
+                })
+                .await
+            {
+                Ok(PathState::Missing) => {}
+                Ok(PathState::Keep) => break,
+                Ok(PathState::Unresolved) => {
+                    unresolved.push(id);
+                    break;
+                }
+                Err(error) => {
+                    log::warn!("local: deletion reconciliation failed: {error}");
+                    unresolved.push(id);
+                    break;
+                }
+            }
+            let Some(next) = cx.update(|cx| {
+                try_apply_deleted(&library, &playback, current, std::slice::from_ref(&id), cx)
+            }) else {
+                break;
+            };
+            current = next;
+        }
+    }
+    if !unresolved.is_empty() {
+        cx.update(|cx| show_reconcile_failed(unresolved, library, playback, io, cx));
+    }
+}
+
+/// Posts a failure toast whose retry action rechecks only the unresolved deleted paths against
+/// the current local epoch without deleting any files.
+fn show_reconcile_failed(
+    unresolved: Vec<TrackId>,
+    library: Entity<Library>,
+    playback: Entity<Playback>,
+    io: Io,
+    cx: &mut App,
+) {
+    let count = unresolved.len();
+    Toasts::post(
+        Toast::new(Outcome::Failed, "toast-local-delete-cleanup-failed")
+            .count(count)
+            .action("trouble-retry", move |cx| {
+                let current = library.read(cx).shelf_epoch(Shelf::Local);
+                let ids = unresolved.clone();
+                let library = library.clone();
+                let playback = playback.clone();
+                let io = io.clone();
+                cx.spawn(async move |cx| {
+                    reconcile_deleted(ids, current, library, playback, io, cx).await;
+                })
+                .detach();
+            })
+            .lasting(),
+        cx,
+    );
+}
+
+/// Classifies a deleted track path so absent files are cleaned up, live replacements are kept,
+/// and unreadable paths are surfaced for retry.
+fn check_deleted_path(id: &TrackId, exists: impl FnOnce(&Path) -> io::Result<bool>) -> PathState {
+    let Some(path) = id.local() else {
+        return PathState::Keep;
+    };
+    match exists(path) {
+        Ok(false) => PathState::Missing,
+        Ok(true) => PathState::Keep,
+        Err(_) => PathState::Unresolved,
+    }
 }
 
 #[cfg(test)]
@@ -306,16 +393,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confirmed_missing_keeps_only_absent_local_paths() {
+    fn check_deleted_path_distinguishes_missing_present_and_unresolved() {
         let id = TrackId::Local("/music/song.flac".into());
-        assert!(confirmed_missing(&id, |_| Ok(false)));
-        assert!(!confirmed_missing(&id, |_| Ok(true)));
-        assert!(!confirmed_missing(&id, |_| Err(
-            io::ErrorKind::PermissionDenied.into()
-        )));
-        assert!(!confirmed_missing(
-            &TrackId::Provider("song".into()),
-            |_| Ok(false)
-        ));
+        assert_eq!(check_deleted_path(&id, |_| Ok(false)), PathState::Missing);
+        assert_eq!(check_deleted_path(&id, |_| Ok(true)), PathState::Keep);
+        assert_eq!(
+            check_deleted_path(&id, |_| Err(io::ErrorKind::PermissionDenied.into())),
+            PathState::Unresolved
+        );
+        assert_eq!(
+            check_deleted_path(&TrackId::Provider("song".into()), |_| Ok(false)),
+            PathState::Keep
+        );
     }
 }
