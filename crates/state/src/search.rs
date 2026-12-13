@@ -242,6 +242,14 @@ impl Catalog {
         }
     }
 
+    /// Whether `found` successfully replaces at least one category that already holds rows.
+    fn replaces_populated(&self, found: &Found) -> bool {
+        (!self.tracks.is_empty() && found.tracks.is_ok())
+            || (!self.albums.is_empty() && found.albums.is_ok())
+            || (!self.playlists.is_empty() && found.playlists.is_ok())
+            || (!self.artists.is_empty() && found.artists.is_ok())
+    }
+
     /// Replaces each category that answered and keeps the current rows for any that failed,
     /// returning the failure messages in category order.
     fn merge(&mut self, found: Found) -> Vec<String> {
@@ -542,7 +550,11 @@ impl Search {
         })
         .detach();
 
-        cx.observe(&library, |this, _, cx| this.rank(cx)).detach();
+        cx.observe(&library, |this, _, cx| {
+            this.preview_hits = None;
+            this.rank(cx);
+        })
+        .detach();
         // turning the outside catalogs off takes their sections down at once, and turning them
         // back on asks them for what is typed
         let settings = Sonora::global(cx).settings.clone();
@@ -557,7 +569,11 @@ impl Search {
             this.ask_outside(&query, cx);
         })
         .detach();
-        cx.observe(&stations, |this, _, cx| this.rank(cx)).detach();
+        cx.observe(&stations, |this, _, cx| {
+            this.preview_hits = None;
+            this.rank(cx);
+        })
+        .detach();
 
         Self {
             query: String::new(),
@@ -906,9 +922,9 @@ impl Search {
                             for part in parts {
                                 pending.apply_part(part);
                             }
-                            Some(this.rank_job(pending, cx))
+                            Some((this.rank_generation, this.rank_job(pending, cx)))
                         });
-                        let Ok(Some(job)) = job else {
+                        let Ok(Some((generation, job))) = job else {
                             return false;
                         };
                         let Some(job) = job else {
@@ -929,6 +945,9 @@ impl Search {
                         let current = this.update(cx, |this, cx| {
                             if this.query != query {
                                 return false;
+                            }
+                            if this.rank_generation != generation {
+                                return true;
                             }
                             pin_linked(&mut hits, this.linked.as_ref());
                             this.portraits.fill(&mut hits);
@@ -964,7 +983,13 @@ impl Search {
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
                 // answered, so asking it again fetches the rest
-                let mut trouble = this.catalog.merge(found);
+                let mut trouble = Self::accept_catalog(
+                    &mut this.catalog,
+                    &mut this.hits,
+                    &mut this.preview_hits,
+                    this.linked.as_ref(),
+                    found,
+                );
                 match trouble.first() {
                     Some(reason) if !local => Network::failed(reason, cx),
                     Some(_) => {}
@@ -1136,6 +1161,25 @@ impl Search {
     fn cancel_ranking(&mut self) {
         self.rank_generation = self.rank_generation.wrapping_add(1);
         self.ranking = None;
+    }
+
+    /// Merges `found` into `catalog`, drops any streamed `preview_hits`, and clears stale `hits`
+    /// (keeping `linked`) when a retry replaces a previously populated category.
+    fn accept_catalog(
+        catalog: &mut Catalog,
+        hits: &mut Vec<Hit>,
+        preview_hits: &mut Option<Vec<Hit>>,
+        linked: Option<&Hit>,
+        found: Found,
+    ) -> Vec<String> {
+        let replaced_populated = catalog.replaces_populated(&found);
+        let trouble = catalog.merge(found);
+        *preview_hits = None;
+        if replaced_populated {
+            hits.clear();
+            pin_linked(hits, linked);
+        }
+        trouble
     }
 
     fn rank(&mut self, cx: &mut Context<Self>) {
@@ -2737,22 +2781,17 @@ fn apply_portraits(
     changed
 }
 
-/// Copies cached portrait entries for artist hits from `src` into `dst` and fills missing
-/// covers in `hits` from the merged cache, skipping unrelated cached artists and keeping any
-/// known portrait URL in `dst` over an empty miss.
+/// Copies non-empty cached portrait URLs for artist hits from `src` into `dst` and fills
+/// missing covers in `hits` from the merged cache, skipping unrelated artists and empty misses
+/// so full results can retry them.
 fn adopt_portraits(dst: &mut Portraits, src: &Portraits, hits: &mut [Hit]) {
     for hit in hits.iter() {
         if let Hit::Artist(artist) = hit
             && let Some(id) = &artist.id
-            && let Some(url) = src.urls.get(id.as_str())
+            && let Some(url) = src.urls.get(id.as_str()).filter(|url| !url.is_empty())
+            && dst.urls.get(id.as_str()) != Some(url)
         {
-            let keep = match url.is_empty() {
-                true => !dst.urls.contains_key(id.as_str()),
-                false => dst.urls.get(id.as_str()) != Some(url),
-            };
-            if keep {
-                dst.remember(id.as_str().to_owned(), url.clone());
-            }
+            dst.remember(id.as_str().to_owned(), url.clone());
         }
     }
     dst.fill(hits);
@@ -3485,12 +3524,24 @@ mod tests {
         let mut current = "дора".to_owned();
         let mut served = None;
         let mut catalog = Catalog::default();
-        let mut hits = Vec::new();
+        let mut hits = vec![Hit::Song(Box::new(rhapsody()))];
+        let mut preview = Some(vec![Hit::Song(Box::new(dora()))]);
+        let linked = artist_hit("Дора", Some(ItemId::provider("dora")));
 
-        catalog.merge(Found {
-            tracks: Ok(vec![dora()]),
-            ..Found::failed(anyhow::anyhow!("failed"))
-        });
+        let trouble = Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &mut preview,
+            Some(&linked),
+            Found {
+                tracks: Ok(vec![dora()]),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert_eq!(trouble.len(), 3);
+        assert!(preview.is_none());
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody"]);
+
         let retry = Search::begin_query(
             &mut current,
             &mut served,
@@ -3509,12 +3560,39 @@ mod tests {
         )]));
         assert_eq!((pending.tracks.len(), pending.albums.len()), (1, 1));
 
-        let trouble = catalog.merge(Found {
-            albums: Ok(vec![local_album("a", "Дорадура", "Дора")]),
-            ..Found::failed(anyhow::anyhow!("failed"))
-        });
+        hits.push(Hit::Song(Box::new(dora())));
+        preview = Some(vec![Hit::Song(Box::new(dora()))]);
+        let trouble = Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &mut preview,
+            Some(&linked),
+            Found {
+                albums: Ok(vec![local_album("a", "Дорадура", "Дора")]),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
         assert_eq!((trouble.len(), catalog.albums.len()), (3, 1));
         assert_eq!(catalog.tracks[0].name, "Дорога");
+        assert!(preview.is_none());
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Дорога"]);
+
+        preview = Some(vec![Hit::Song(Box::new(dora()))]);
+        let trouble = Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &mut preview,
+            Some(&linked),
+            Found {
+                tracks: Ok(Vec::new()),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert_eq!(trouble.len(), 3);
+        assert!(catalog.tracks.is_empty());
+        assert_eq!(catalog.albums.len(), 1);
+        assert!(preview.is_none());
+        assert_eq!(hit_keys(&hits), [linked.key()]);
     }
 
     #[test]
@@ -3625,6 +3703,7 @@ mod tests {
         let mut quick = Portraits::default();
         quick.remember("queen".into(), "quick".into());
         quick.remember("muse".into(), String::new());
+        quick.remember("blur".into(), String::new());
         let mut page = Portraits::default();
         page.remember("muse".into(), "cached".into());
         let artist = |name: &str| artist_hit(name, Some(ItemId::provider(name)));
@@ -3637,6 +3716,7 @@ mod tests {
             hits.each_ref().map(cover),
             [Some("quick"), Some("cached"), None]
         );
+        assert!(!page.urls.contains_key("blur"));
 
         let found = HashMap::from([
             ("blur".into(), "late".into()),
