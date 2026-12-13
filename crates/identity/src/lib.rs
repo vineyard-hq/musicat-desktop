@@ -2,8 +2,8 @@
 //! in.
 //!
 //! The sign-in is OpenID Connect's authorization code flow with PKCE (S256) against the Musicat
-//! application in Authentik, as a public client: no secret ships in the app. Each attempt listens
-//! on 127.0.0.1 on a free port, sends the browser to Authentik with a fresh `state` and verifier,
+//! application in ZITADEL, as a public client: no secret ships in the app. Each attempt listens
+//! on 127.0.0.1 on a free port, sends the browser to ZITADEL with a fresh `state` and verifier,
 //! and takes the code only from the callback that carries that `state`. The access token is then
 //! shown to the Musicat API's `GET /me`, which answers with the account.
 //!
@@ -31,7 +31,7 @@ use grant::Grant;
 use loopback::Listener;
 use provider::{Provider, Secrets};
 
-/// How long one request to Authentik or the API may take.
+/// How long one request to ZITADEL or the API may take.
 const REQUEST_WAIT: Duration = Duration::from_secs(15);
 
 /// Why a browser sign-in did not finish. It is found in the error's chain, so a caller can say
@@ -44,9 +44,9 @@ pub enum Problem {
     Declined,
     /// The browser did not come back in time.
     TimedOut,
-    /// Authentik answered with an error of its own, or refused the code.
+    /// ZITADEL answered with an error of its own, or refused the code.
     Refused,
-    /// Authentik or the Musicat API could not be reached, or could not answer.
+    /// ZITADEL or the Musicat API could not be reached, or could not answer.
     Unreachable,
     /// The Musicat API did not accept the access token, or answered for another account.
     Rejected,
@@ -80,11 +80,11 @@ impl Problem {
 pub struct Pages {
     /// Shown when the browser brought a code back.
     pub done: String,
-    /// Shown when Authentik sent the browser back with an error.
+    /// Shown when ZITADEL sent the browser back with an error.
     pub failed: String,
 }
 
-/// A signed-in Musicat account, as the API and Authentik describe it. Its clones share one set
+/// A signed-in Musicat account, as the API and ZITADEL describe it. Its clones share one set
 /// of tokens, and [`Account::bearer`] hands out a fresh access token.
 #[derive(Clone)]
 pub struct Account {

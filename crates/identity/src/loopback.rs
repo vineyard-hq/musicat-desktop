@@ -32,7 +32,7 @@ pub(crate) enum Arrival {
     Stray,
     /// The authorization code to exchange.
     Code(String),
-    /// Authentik sent the browser back with an error, such as `access_denied`.
+    /// ZITADEL sent the browser back with an error, such as `access_denied`.
     Error {
         error: String,
         description: Option<String>,
@@ -51,7 +51,7 @@ impl Listener {
         })
     }
 
-    /// `http://127.0.0.1:<port>/callback`, the address Authentik sends the browser back to.
+    /// `http://127.0.0.1:<port>/callback`, the address ZITADEL sends the browser back to.
     pub(crate) fn redirect_uri(&self) -> &str {
         &self.redirect_uri
     }
@@ -83,8 +83,8 @@ impl Listener {
                         _ => Problem::Refused,
                     };
                     let said = match description {
-                        Some(description) => format!("authentik answered {error}: {description}"),
-                        None => format!("authentik answered {error}"),
+                        Some(description) => format!("ZITADEL answered {error}: {description}"),
+                        None => format!("ZITADEL answered {error}"),
                     };
                     return Err(anyhow!(said).context(problem));
                 }
@@ -110,7 +110,7 @@ async fn request_line(socket: &mut TcpStream) -> Result<String> {
 }
 
 /// Reads a request line as this attempt's callback. It must be a `GET` of the callback path
-/// carrying exactly one `state`, equal to the one sent, and, when Authentik names itself with
+/// carrying exactly one `state`, equal to the one sent, and, when ZITADEL names itself with
 /// `iss` (RFC 9207), naming the expected issuer.
 pub(crate) fn arrival(line: &str, state: &str, issuer: &str) -> Arrival {
     let mut parts = line.split_ascii_whitespace();

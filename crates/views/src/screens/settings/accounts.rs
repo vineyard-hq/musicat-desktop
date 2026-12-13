@@ -31,7 +31,7 @@ use crate::shared::sign_in::SignInChoice as _;
 use crate::shared::text;
 
 /// The Musicat account's own settings page, where its email and password are changed.
-const ACCOUNT_SETTINGS_URL: &str = "https://account.vinn.network/if/user/#/settings";
+const ACCOUNT_SETTINGS_URL: &str = "https://account.vinn.network/ui/console/users/me";
 /// The icon beside a provider's sign-in error.
 const ERROR_ICON: Pixels = px(14.);
 /// How large a provider's mark draws on its card, and how long it takes to turn to its brand
