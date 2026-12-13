@@ -12,9 +12,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// spells, such as `2017-10` for a month, which is also how builds before it stored a date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseDate {
-    Year(u32),
-    YearMonth { year: u32, month: u8 },
-    YearMonthDay { year: u32, month: u8, day: u8 },
+    Year(u16),
+    YearMonth { year: u16, month: u8 },
+    YearMonthDay { year: u16, month: u8, day: u8 },
 }
 
 impl ReleaseDate {
@@ -23,7 +23,9 @@ impl ReleaseDate {
         if !(1..=9999).contains(&year) {
             return None;
         }
-        let year = year as u32;
+        // All four-digit years fit in u16, keeping the date and content type
+        // within the track's existing size budget.
+        let year = year as u16;
         if !(1..=12).contains(&month) {
             return Some(Self::Year(year));
         }
@@ -57,9 +59,9 @@ impl ReleaseDate {
     /// Returns the date components in chronological sort order.
     pub fn parts(self) -> (u32, Option<u8>, Option<u8>) {
         match self {
-            Self::Year(year) => (year, None, None),
-            Self::YearMonth { year, month } => (year, Some(month), None),
-            Self::YearMonthDay { year, month, day } => (year, Some(month), Some(day)),
+            Self::Year(year) => (u32::from(year), None, None),
+            Self::YearMonth { year, month } => (u32::from(year), Some(month), None),
+            Self::YearMonthDay { year, month, day } => (u32::from(year), Some(month), Some(day)),
         }
     }
 
@@ -156,12 +158,17 @@ impl Spelled {
     fn date(self) -> Option<ReleaseDate> {
         match self {
             Self::Text(text) => ReleaseDate::parse(&text),
-            Self::Tagged(Tagged::Year(year)) => Some(ReleaseDate::Year(year)),
-            Self::Tagged(Tagged::YearMonth { year, month }) => {
-                Some(ReleaseDate::YearMonth { year, month })
-            }
+            Self::Tagged(Tagged::Year(year)) => Some(ReleaseDate::Year(year.try_into().ok()?)),
+            Self::Tagged(Tagged::YearMonth { year, month }) => Some(ReleaseDate::YearMonth {
+                year: year.try_into().ok()?,
+                month,
+            }),
             Self::Tagged(Tagged::YearMonthDay { year, month, day }) => {
-                Some(ReleaseDate::YearMonthDay { year, month, day })
+                Some(ReleaseDate::YearMonthDay {
+                    year: year.try_into().ok()?,
+                    month,
+                    day,
+                })
             }
         }
     }
@@ -239,4 +246,20 @@ fn zone_of(time: &str) -> (&str, i64) {
     let hours: i64 = hours.parse().unwrap_or(0);
     let minutes: i64 = minutes.parse().unwrap_or(0);
     (clock, sign * (hours * 3_600 + minutes * 60))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_years_preserve_iso_and_legacy_precision_without_wrapping() {
+        for date in ["0001", "2020-02", "9999-12-31"] {
+            assert_eq!(ReleaseDate::parse(date).unwrap().to_string(), date);
+        }
+        let date: ReleaseDate =
+            serde_json::from_str(r#"{"YearMonth":{"year":2020,"month":2}}"#).unwrap();
+        assert_eq!(date.parts(), (2020, Some(2), None));
+        assert!(serde_json::from_str::<ReleaseDate>(r#"{"Year":65537}"#).is_err());
+    }
 }

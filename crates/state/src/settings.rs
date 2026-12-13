@@ -4220,7 +4220,7 @@ mod tests {
         let default_settings = AppSettings::load_from(path.clone(), store);
         assert!(!default_settings.include_music_videos());
 
-        let mut updated = default_settings.values.clone();
+        let mut updated = default_settings.values;
         updated.include_music_videos = true;
         fs::write(&path, serde_json::to_vec(&updated).unwrap()).unwrap();
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));

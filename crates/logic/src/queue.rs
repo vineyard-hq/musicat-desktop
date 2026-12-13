@@ -2227,7 +2227,7 @@ mod tests {
 
         // remove_upcoming keeps its existing behavior for already-heard tracks.
         let mut order = super::Order::new(false);
-        order.start(vec![video.clone(), track("audio")], 0, Some("src"));
+        order.start(vec![video, track("audio")], 0, Some("src"));
         order.advance();
         order.remove_upcoming(&[TrackId::from("auto-video")]);
         order.set_shuffle(true);

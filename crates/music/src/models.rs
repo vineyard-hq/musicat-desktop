@@ -1331,6 +1331,7 @@ mod tests {
     /// The second of [`V0_52_0`], built by hand.
     fn blue_monday() -> Track {
         Track {
+            content_kind: ContentKind::Unspecified,
             id: Some(TrackId::Provider("4uLU6hMCjMI75M1A2tKUQC".to_owned())),
             name: "Blue Monday (Remastered)".to_owned(),
             subtitle_len: 12,
