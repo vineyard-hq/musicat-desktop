@@ -57,3 +57,18 @@ pub(crate) async fn me(http: &Client, api: &str, access_token: &str) -> Result<M
         .context("cannot read the Musicat API's account")
         .context(Problem::Rejected)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_contract_reads_account_capabilities() {
+        let contract: serde_json::Value =
+            serde_json::from_str(include_str!("../../../contracts/desktop.json")).unwrap();
+        let me: Me = serde_json::from_value(contract["me"].clone()).unwrap();
+        assert_eq!(me.subject, "alice");
+        assert!(me.library_sync && me.playlist_management && me.playback_sync);
+        assert!(!me.playlist_covers);
+    }
+}

@@ -297,13 +297,30 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
 
+  assets:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 .github/ci/check-assets.py
+
+  audit:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/audit.yml
+
   # The one check main's branch rules require. It passes when every dependency passed or was
   # skipped on purpose (prose only, a release branch, macOS off), and fails on any failure or
   # cancellation, so the rules never need to know which jobs a given change runs.
   passed:
     name: ci passed
     if: always()
-    needs: [changes, check, windows, touches-macos, macos, build]
+    needs: [changes, check, windows, touches-macos, macos, build, assets, audit]
     runs-on: ubuntu-latest
     steps:
       - name: every job passed or was skipped

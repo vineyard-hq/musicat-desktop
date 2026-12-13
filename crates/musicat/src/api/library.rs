@@ -490,6 +490,14 @@ mod tests {
     use super::super::tests::{CHANNEL, credit, song};
     use super::*;
 
+    #[test]
+    fn desktop_contract_round_trips_a_library_track() {
+        let contract = super::super::tests::desktop_contract();
+        let entry: Entry = serde_json::from_value(contract["track"].clone()).unwrap();
+        let saved = Item::of_track(&entry.track().unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(saved).unwrap(), contract["track"]);
+    }
+
     fn entry(source: &str, id: &str) -> Entry {
         Entry {
             source: source.to_owned(),

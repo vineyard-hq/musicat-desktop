@@ -1647,6 +1647,24 @@ fn artist_refs(credits: &[Credited]) -> Vec<ArtistRef> {
 mod tests {
     use super::*;
 
+    /// Shared examples exercised against the API's routes in its private CI.
+    pub(super) fn desktop_contract() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../contracts/desktop.json")).unwrap()
+    }
+
+    #[test]
+    fn desktop_contract_renames_a_playlist() {
+        let contract = desktop_contract();
+        let sheet: Sheet = serde_json::from_value(contract["playlist"].clone()).unwrap();
+        let patch = Patch {
+            base_revision: sheet.revision - 1,
+            name: Some(sheet.name),
+            description: None,
+        };
+        assert_eq!(serde_json::to_value(patch).unwrap(), contract["patch"]);
+        assert_eq!(sheet.description.as_deref(), Some("First mix"));
+    }
+
     fn row(source: &str, id: &str) -> Row {
         Row {
             source: source.to_owned(),
