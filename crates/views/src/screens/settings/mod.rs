@@ -14,8 +14,8 @@ use input::{CHECKLIST_CONTEXT, SEARCH_CONTEXT};
 use music::SignInPrompt;
 use router::{Destination, SettingsPage, SettingsTab, navigate};
 use state::{
-    AppSettings, Contributors, Drm, Equalizer, Io, Outputs, Playback, Scan, Scrobbling, Session,
-    SessionState, Sleep, Soloist, Sonora, Updates,
+    AppSettings, Contributors, DownloadsChanged, Drm, Equalizer, Io, Outputs, Playback, Scan,
+    Scrobbling, Session, SessionState, Sleep, Soloist, Sonora, Updates,
 };
 use ui::FocusAfterFrame as _;
 use ui::{
@@ -424,6 +424,9 @@ impl SettingsView {
         })
         .detach();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        let downloads = Sonora::global(cx).downloads.clone();
+        cx.subscribe(&downloads, |_, _, _: &DownloadsChanged, cx| cx.notify())
+            .detach();
         playback.update(cx, |playback, cx| playback.measure_storage(cx));
         let trail = router::trail(cx);
         cx.observe(&trail, |this, _, cx| this.poll_storage(cx))
