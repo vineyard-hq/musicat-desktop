@@ -142,6 +142,14 @@ fn named(qualifier: &str, into: &mut Vec<Version>) {
     }
 }
 
+/// Whether an album name suggests a different recording. Use this conservative check when
+/// comparing releases without recording ids, since a label may apply to only some tracks.
+pub fn versioned_release(album: &str) -> bool {
+    let mut versions = Vec::new();
+    named(&album.to_lowercase(), &mut versions);
+    !versions.is_empty()
+}
+
 /// The song's name with its qualifiers taken off, such as `Coffee` for `Coffee (Live in
 /// London)`, so a search for it finds every version.
 pub fn plain(title: &str) -> String {

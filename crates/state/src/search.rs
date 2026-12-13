@@ -1107,21 +1107,16 @@ fn in_library(hit: &Hit, library: &Library) -> bool {
     }
 }
 
-/// The top artist's id when `hits` leads with an unambiguous exact openable artist for `asked`.
-fn top_exact_artist<'a>(hits: &'a [Hit], asked: &str) -> Option<&'a ItemId> {
+/// The top artist's id when `hits` leads with an unambiguous exact openable artist for `query`.
+fn top_exact_artist<'a>(hits: &'a [Hit], query: &Query) -> Option<&'a ItemId> {
     let Some(Hit::Artist(artist)) = hits.first() else {
         return None;
     };
     let artist_id = artist.id.as_ref()?;
-    let asked = asked.trim();
-    if asked.is_empty() {
-        return None;
-    }
-    let query = Query::new(asked);
     if query.terms.is_empty() || !query.exact_artist(&artist.name) {
         return None;
     }
-    if ambiguous_artist(&hits[1..], artist_id, &query) {
+    if ambiguous_artist(&hits[1..], artist_id, query) {
         return None;
     }
     Some(artist_id)
@@ -1161,10 +1156,162 @@ fn credited_to(hit: &Hit, artist_id: &ItemId, albums: &[Album]) -> bool {
     }
 }
 
+/// Matches recordings by title, version and ISRC. Without both codes, require a plain
+/// recording with the same credited artists and known durations within two seconds.
+fn same_recording(left: &Track, right: &Track) -> bool {
+    fn isrc(track: &Track) -> Option<&str> {
+        track
+            .meta
+            .isrc
+            .as_deref()
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+    }
+
+    let left_name = left.name.trim();
+    let right_name = right.name.trim();
+    if left_name.is_empty()
+        || !left_name.eq_ignore_ascii_case(right_name)
+        || left.explicit != right.explicit
+    {
+        return false;
+    }
+
+    let versions = left.versions();
+    if versions != right.versions() {
+        return false;
+    }
+
+    if let (Some(left), Some(right)) = (isrc(left), isrc(right)) {
+        return left.eq_ignore_ascii_case(right);
+    }
+
+    if !versions.is_empty()
+        || left.duration.is_zero()
+        || right.duration.is_zero()
+        || left.duration.abs_diff(right.duration) > Duration::from_secs(2)
+    {
+        return false;
+    }
+    // A release can label a remix or remaster without changing the individual song titles.
+    if left.album != right.album
+        && (music::version::versioned_release(&left.album)
+            || music::version::versioned_release(&right.album))
+    {
+        return false;
+    }
+
+    let Some(left_artists) = typed_artist_ids(&left.artist_refs) else {
+        return false;
+    };
+    let Some(right_artists) = typed_artist_ids(&right.artist_refs) else {
+        return false;
+    };
+    left_artists == right_artists
+}
+
+/// Sorted, deduplicated artist ids when `credits` is non-empty and every entry is a non-channel
+/// artist with an id.
+fn typed_artist_ids(credits: &[ArtistRef]) -> Option<Vec<&ItemId>> {
+    if credits.is_empty() {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(credits.len());
+    for credit in credits {
+        if credit.channel {
+            return None;
+        }
+        let id = credit.id.as_ref().filter(|id| !id.is_empty())?;
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
 fn has_artist(credits: &[ArtistRef], artist_id: &ItemId) -> bool {
     credits
         .iter()
         .any(|credit| !credit.channel && credit.id.as_ref() == Some(artist_id))
+}
+
+/// Fill unsaved song slots with distinct recordings, relaxing the album limit before
+/// allowing repeats. Keep the chosen songs in rank order and saved rows in place.
+fn diversify_songs<'a>(
+    selected: &mut [&'a Hit],
+    pool: &'a [Hit],
+    album_cap: Option<usize>,
+    saved: impl Fn(&Hit) -> bool,
+    mut eligible: impl FnMut(&'a Track) -> bool,
+) {
+    let mut slots = Vec::new();
+    let mut occupied: Vec<&'a Track> = Vec::new();
+    for (at, &hit) in selected.iter().enumerate() {
+        let Hit::Song(track) = hit else {
+            continue;
+        };
+        if !track.playable {
+            continue;
+        }
+        if saved(hit) {
+            occupied.push(track);
+        } else if eligible(track) {
+            slots.push(at);
+        }
+    }
+    let needed = slots.len();
+    if needed == 0 {
+        return;
+    }
+
+    let candidates: Vec<(&'a Hit, &'a Track)> = pool
+        .iter()
+        .filter_map(|hit| match hit {
+            Hit::Song(track) if track.playable && !saved(hit) && eligible(track) => {
+                Some((hit, track.as_ref()))
+            }
+            _ => None,
+        })
+        .collect();
+    if candidates.len() <= needed {
+        return;
+    }
+
+    let mut chosen: Vec<usize> = Vec::with_capacity(needed);
+    let mut pick = |allow_over_cap: bool, allow_dup: bool| {
+        for (at, &(_, track)) in candidates.iter().enumerate() {
+            if chosen.len() == needed {
+                break;
+            }
+            if chosen.contains(&at)
+                || (!allow_dup && occupied.iter().any(|seen| same_recording(seen, track)))
+            {
+                continue;
+            }
+            if !allow_over_cap
+                && let (Some(cap), Some(album_id)) = (album_cap, track.album_id.as_ref())
+                && occupied
+                    .iter()
+                    .filter(|seen| seen.album_id.as_ref() == Some(album_id))
+                    .count()
+                    >= cap
+            {
+                continue;
+            }
+            chosen.push(at);
+            occupied.push(track);
+        }
+    };
+    if album_cap.is_some() {
+        pick(false, false);
+    }
+    pick(true, false);
+    pick(true, true);
+
+    chosen.sort_unstable();
+    for (slot, at) in slots.into_iter().zip(chosen) {
+        selected[slot] = candidates[at].0;
+    }
 }
 
 /// Let one unsaved playlist compete for a row. Take more in rank order only when
@@ -1176,6 +1323,8 @@ fn shortlist(
     albums: &[Album],
     saved: impl Fn(&Hit) -> bool,
 ) -> Vec<Hit> {
+    const MAX_PER_ALBUM: usize = 2;
+
     if limit == 0 || hits.is_empty() {
         return Vec::new();
     }
@@ -1190,26 +1339,54 @@ fn shortlist(
         seen += 1;
         seen <= slots
     };
-    let mut picks: Vec<_> = match top_exact_artist(hits, asked) {
-        Some(artist_id) => std::iter::once(&hits[0])
-            .chain(
-                hits[1..]
-                    .iter()
-                    .filter(|hit| saved(hit) || credited_to(hit, artist_id, albums)),
-            )
-            .chain(
-                hits[1..]
-                    .iter()
-                    .filter(|hit| !saved(hit) && !credited_to(hit, artist_id, albums)),
-            )
-            .filter(keep)
-            .take(limit)
-            .cloned()
-            .collect(),
-        None => hits.iter().filter(keep).take(limit).cloned().collect(),
+    let query = Query::new(asked);
+    let mut selected: Vec<&Hit> = match top_exact_artist(hits, &query) {
+        Some(artist_id) => {
+            let mut selected: Vec<&Hit> = std::iter::once(&hits[0])
+                .chain(
+                    hits[1..]
+                        .iter()
+                        .filter(|hit| saved(hit) || credited_to(hit, artist_id, albums)),
+                )
+                .chain(
+                    hits[1..]
+                        .iter()
+                        .filter(|hit| !saved(hit) && !credited_to(hit, artist_id, albums)),
+                )
+                .filter(keep)
+                .take(limit)
+                .collect();
+            diversify_songs(
+                &mut selected,
+                &hits[1..],
+                Some(MAX_PER_ALBUM),
+                &saved,
+                |track| has_artist(&track.artist_refs, artist_id),
+            );
+            selected
+        }
+        None => {
+            let mut selected: Vec<&Hit> = hits.iter().filter(keep).take(limit).collect();
+            if !query.terms.is_empty() {
+                let mut folded = Folded::default();
+                for exact in [true, false] {
+                    diversify_songs(&mut selected, hits, None, &saved, |track| {
+                        // Match the same fields as song ranking, without the provider rank floor.
+                        let fields = [
+                            (TITLE, track.name.as_str()),
+                            (ARTIST, &*track.artists),
+                            (ALBUM, &*track.album),
+                        ];
+                        fit(&fields, &query, &mut folded)
+                            .is_some_and(|score| (score >= EXACT - LOOSE_PENALTY) == exact)
+                    });
+                }
+            }
+            selected
+        }
     };
-    picks.sort_by_key(|hit| matches!(hit, Hit::Playlist(_)));
-    picks
+    selected.sort_by_key(|hit| matches!(hit, Hit::Playlist(_)));
+    selected.into_iter().cloned().collect()
 }
 
 fn hit_name(hit: &Hit) -> &str {
@@ -2954,6 +3131,74 @@ mod tests {
                     .map(|row| row.score);
                 assert_eq!(actual, expected, "{asked} on {}", track.name);
             }
+        }
+    }
+
+    #[test]
+    fn same_recording_is_conservative_across_versions_isrc_credits_and_duration() {
+        let make = |name: &str, album: &str, secs: u64, isrc: Option<&str>| {
+            let mut row = track(name, "Queen", album);
+            Arc::make_mut(&mut row.artist_refs)[0].id = Some(ItemId::provider("queen"));
+            row.duration = Duration::from_secs(secs);
+            if let Some(code) = isrc {
+                row.meta.edit(|meta| meta.isrc = Some(code.to_owned()));
+            }
+            row
+        };
+        let edit = |base: &Track, f: fn(&mut Track)| {
+            let mut row = base.clone();
+            f(&mut row);
+            row
+        };
+
+        let studio = make("Hero", "Opera", 200, None);
+        let hits = make("  hero ", "Hits", 202, None);
+        let isrc = make("Hero", "A", 200, Some("USRC1"));
+        assert!(same_recording(&studio, &hits));
+        assert!(same_recording(
+            &make("Hero (Live)", "Live at Wembley", 210, Some("USRC1")),
+            &make("hero (live)", "Live Anthology", 0, Some(" usrc1 ")),
+        ));
+
+        for (left, right) in [
+            (make("   ", "A", 200, None), make("   ", "B", 200, None)),
+            (
+                studio.clone(),
+                make("Hero (Radio Edit)", "Single", 200, None),
+            ),
+            (studio.clone(), make("Hero", "Live at Wembley", 200, None)),
+            (
+                studio.clone(),
+                make("Hero", "Opera 2011 Remaster", 200, None),
+            ),
+            (
+                studio.clone(),
+                make("Hero", "Opera - Radio Remix", 200, None),
+            ),
+            (studio.clone(), edit(&hits, |t| t.explicit = true)),
+            (
+                isrc.clone(),
+                make("Hero", "Live at Wembley", 200, Some("USRC1")),
+            ),
+            (isrc, make("Hero", "B", 200, Some("USRC2"))),
+            (
+                make("Hero (Live)", "Wembley", 210, None),
+                make("Hero (Live)", "Montreal", 211, None),
+            ),
+            (
+                studio.clone(),
+                edit(&hits, |t| {
+                    Arc::make_mut(&mut t.artist_refs)[0].channel = true
+                }),
+            ),
+            (
+                studio.clone(),
+                edit(&hits, |t| Arc::make_mut(&mut t.artist_refs)[0].id = None),
+            ),
+            (studio, make("Hero", "Hits", 203, None)),
+            (make("Hero", "A", 0, None), make("Hero", "B", 0, None)),
+        ] {
+            assert!(!same_recording(&left, &right));
         }
     }
 }
