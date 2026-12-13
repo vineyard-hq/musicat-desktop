@@ -1330,7 +1330,7 @@ mod tests {
     /// Adding tracks to or reordering a local playlist with a custom cover updates the fallback
     /// shown if the custom picture is later removed.
     #[tokio::test]
-    async fn custom_cover_fallback_updates_after_add_and_reorder() {
+    async fn custom_cover_fallback_updates_after_add_reorder_and_removal() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let db = Database::at(dir.join("state.sqlite"));
@@ -1384,6 +1384,13 @@ mod tests {
                 fallback: Some("file:///art/b.jpg".to_owned()),
             }
         );
+        client
+            .remove_tracks_from_playlist(&id, &reordered[..1])
+            .await
+            .unwrap();
+        let after_removal = client.playlist(&id).await.unwrap().playlist;
+        assert_eq!(after_removal.cover, Some(expected_cover));
+        assert_eq!(after_removal.cover_origin, after_add.cover_origin);
     }
 
     #[tokio::test]

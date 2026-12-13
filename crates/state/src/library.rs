@@ -525,18 +525,17 @@ async fn put_songs(
 
 /// Check the current destination before trusting an unwritten removal. A failed read
 /// must abort a move before its source copy is removed.
-async fn destination_has(
+async fn destination_membership(
     client: &dyn MusicApi,
     playlist: &ItemId,
-    track: &TrackId,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<HashSet<TrackId>> {
     let membership = client
         .playlist_memberships(&[(playlist.to_string(), 0)])
         .await
         .into_iter()
         .next()
         .context("missing destination playlist membership")??;
-    Ok(membership.tracks.contains(track))
+    Ok(membership.tracks)
 }
 
 /// Only a verified destination copy can replace a successful add. The caller may
@@ -553,17 +552,42 @@ async fn ensure_destination(
     Ok(false)
 }
 
-/// Separate album songs already present behind an Undo toast from new additions.
-fn album_restorations(songs: &mut Vec<Track>, held: &HashSet<TrackId>) -> Vec<TrackId> {
-    let mut restored = Vec::new();
-    songs.retain(|song| {
-        if let Some(id) = song.id.as_ref().filter(|id| held.contains(*id)) {
-            restored.push(id.clone());
-            return false;
+/// A held song still at the provider can return in place. A missing one must be
+/// appended and its old position discarded only after the write succeeds.
+#[derive(Default)]
+struct Readds {
+    restore: Vec<TrackId>,
+    append: Vec<TrackId>,
+}
+
+impl Readds {
+    /// Resolve every overlap in one membership read, including songs from an album.
+    async fn resolve(
+        songs: &mut Vec<Track>,
+        pending: &HashSet<TrackId>,
+        membership: impl Future<Output = anyhow::Result<HashSet<TrackId>>>,
+    ) -> anyhow::Result<Self> {
+        let mut result = Self::default();
+        if !songs
+            .iter()
+            .any(|song| song.id.as_ref().is_some_and(|id| pending.contains(id)))
+        {
+            return Ok(result);
         }
-        true
-    });
-    restored
+        let present = membership.await?;
+        songs.retain(|song| {
+            let Some(id) = song.id.as_ref().filter(|id| pending.contains(*id)) else {
+                return true;
+            };
+            if present.contains(id) {
+                result.restore.push(id.clone());
+                return false;
+            }
+            result.append.push(id.clone());
+            true
+        });
+        Ok(result)
+    }
 }
 
 /// A confirmed write. Local storage ignores duplicates, so only a fresh read can give its count.
@@ -612,9 +636,9 @@ async fn reconcile_addition(
     }
 }
 
-/// Cover state read back after reordering a local playlist, since its cover or custom-cover
+/// Cover state read back after changing a local playlist, since its cover or custom-cover
 /// fallback comes from the first song that has artwork.
-enum ReorderedCover {
+enum LocalCoverUpdate {
     Unchanged,
     Updated {
         cover: Option<String>,
@@ -624,24 +648,24 @@ enum ReorderedCover {
     Refresh,
 }
 
-/// Reads a local playlist's refreshed cover and fallback after a reorder; streaming playlists
+/// Reads a local playlist's refreshed cover and fallback after a change. Streaming playlists
 /// skip the extra read.
-async fn reconcile_reorder_cover(
+async fn read_local_cover(
     id: &ItemId,
     read: impl Future<Output = anyhow::Result<PlaylistDetail>>,
-) -> ReorderedCover {
+) -> LocalCoverUpdate {
     if !id.is_local() {
-        return ReorderedCover::Unchanged;
+        return LocalCoverUpdate::Unchanged;
     }
     match read.await {
-        Ok(detail) => ReorderedCover::Updated {
+        Ok(detail) => LocalCoverUpdate::Updated {
             cover: detail.playlist.cover,
             cover_origin: detail.playlist.cover_origin,
             modified_at: detail.playlist.modified_at,
         },
         Err(error) => {
-            log::warn!("library: cannot read the reordered local playlist: {error:#}");
-            ReorderedCover::Refresh
+            log::warn!("library: cannot read the changed local playlist: {error:#}");
+            LocalCoverUpdate::Refresh
         }
     }
 }
@@ -823,6 +847,7 @@ impl ManagedEdit {
         match covers
             .change_cover(&self.playlist_id, cover_revision, image.as_deref())
             .await
+            .inspect_err(|error| check_cover_rejection(error, upload_attempted))
         {
             Ok(detail) => Ok(ManagedPlaylistOutcome::Saved(detail)),
             Err(error) => match saved_metadata {
@@ -860,7 +885,8 @@ async fn run_playlist_cover_edit(
     }
     let reported = covers
         .edit_playlist_appearance(playlist_id, name, image.as_deref())
-        .await?;
+        .await
+        .inspect_err(|error| check_cover_rejection(error, upload_attempted))?;
     Ok(match picture {
         Some(path) if reported.is_none() || reported.as_deref() == before => {
             (Some(format!("file://{}", path.display())), true)
@@ -868,6 +894,14 @@ async fn run_playlist_cover_edit(
         Some(_) => (reported, false),
         None => (reported, true),
     })
+}
+
+/// Providers may decode an image inside their upload method. A typed rejection
+/// means no upload occurred, even though we entered the provider call.
+fn check_cover_rejection(error: &anyhow::Error, attempted: &AtomicBool) {
+    if music::cover::unusable(error).is_some() {
+        attempted.store(false, Ordering::Release);
+    }
 }
 
 /// Downgrades a known provider cover to `Unknown` only when a replacement upload may have reached
@@ -1094,6 +1128,8 @@ struct TakenBack {
 #[derive(Default)]
 struct HeldQueue {
     items: Vec<HeldRows>,
+    /// Immutable request order for the one in-flight removal. Reads may prune held rows.
+    requested: Arc<[TrackId]>,
     next: usize,
     /// Listing requests started before a removal finished cannot replace its visible count.
     generation: u64,
@@ -1340,8 +1376,7 @@ impl HeldQueue {
             .items
             .iter_mut()
             .find(|held| held.stage == Stage::Writing)?;
-        let mut removed = distinct(&held.rows);
-        removed.truncate(count);
+        let removed: Vec<_> = self.requested.iter().take(count).cloned().collect();
         let ids: HashSet<_> = removed.iter().collect();
         held.rows.retain(|row| !ids.contains(row));
         Some((held.playlist.clone(), removed))
@@ -1353,6 +1388,7 @@ impl HeldQueue {
             .items
             .iter()
             .position(|held| held.stage == Stage::Waiting)?;
+        self.requested = distinct(&self.items[at].rows).into();
         self.items[at].stage = Stage::Writing;
         Some(at)
     }
@@ -1361,6 +1397,7 @@ impl HeldQueue {
     fn finish(&mut self, hold: usize) -> Option<HeldRows> {
         let at = self.items.iter().position(|held| held.id == hold)?;
         let held = self.items.remove(at);
+        self.requested = Arc::default();
         self.generation += 1;
         self.last_removal
             .insert(held.playlist.clone(), self.generation);
@@ -1380,6 +1417,7 @@ impl HeldQueue {
 
     /// Drops streaming removals and re-queues interrupted local ones, returning toasts to close.
     fn forget_streaming(&mut self, signed_out: bool) -> Vec<usize> {
+        self.requested = Arc::default();
         self.last_removal.retain(|id, _| id.is_local());
         let mut closed = Vec::new();
         self.items
@@ -2658,6 +2696,8 @@ pub struct Library {
     /// Counts the accounts and folder sets each shelf has had, so an Undo made under one never
     /// acts on the next.
     epochs: [u64; 2],
+    /// A rescan of the same roots still writes to the same local playlists.
+    local_roots: HashSet<PathBuf>,
     sweeps: HashMap<usize, Sweep>,
     /// The sweep each family is gathering this turn's removals into.
     gathering: HashMap<Family, usize>,
@@ -2774,8 +2814,12 @@ impl Library {
             SessionEvent::WentOffline => {}
             SessionEvent::Reconnected => this.refresh(Shelf::Streaming, cx),
             SessionEvent::LocalChanged => {
-                this.epochs[Shelf::Local.slot()] += 1;
-                this.forget_local_held_rows(cx);
+                let roots = session.read(cx).local_roots();
+                if this.local_roots != roots || session.read(cx).client_of(Shelf::Local).is_none() {
+                    this.local_roots = roots;
+                    this.epochs[Shelf::Local.slot()] += 1;
+                    this.forget_local_held_rows(cx);
+                }
                 this.hidden_local_tracks.clear();
                 match session.read(cx).client_of(Shelf::Local) {
                     Some(_) => this.load(Shelf::Local, cx),
@@ -2811,6 +2855,7 @@ impl Library {
         })
         .detach();
 
+        let local_roots = session.read(cx).local_roots();
         let mut library = Self {
             shelves: [
                 Held::empty(Shape::Saved),
@@ -2838,6 +2883,7 @@ impl Library {
             primed: [true, true],
             asked: [None, None],
             epochs: [0, 0],
+            local_roots,
             sweeps: HashMap::new(),
             gathering: HashMap::new(),
             next_sweep: 0,
@@ -4674,7 +4720,7 @@ impl Library {
     pub fn add_tracks_to_playlist(
         &mut self,
         playlist_id: ItemId,
-        mut addition: Addition,
+        addition: Addition,
         cx: &mut Context<Self>,
     ) {
         if self
@@ -4684,26 +4730,14 @@ impl Library {
             Toasts::show(Outcome::Info, "toast-playlist-ruled", cx);
             return;
         }
-        // a track whose removal from the playlist still waits is only taken back, whether
-        // added by id or as a whole song
-        let ids = addition.ids();
-        if !ids.is_empty() {
-            let back = self.take_back_tracks(&playlist_id, &ids, cx);
-            if !back.is_empty() {
-                addition = addition.only(|id| !back.contains(id));
-            }
-        }
         if addition.is_empty() {
             self.write_held_rows(cx);
             return;
         }
         let added = playlist_id.clone();
         let shelf = Shelf::of(&playlist_id);
-        // No held write can start while the album is being resolved by playlist_task.
-        let pending = match addition {
-            Addition::Album(_) => self.withheld(&playlist_id),
-            _ => HashSet::new(),
-        };
+        // The playlist task keeps unwritten holds from reaching the provider during the read.
+        let pending = self.withheld(&playlist_id);
         let known = match addition {
             Addition::Album(_) if !shelf.local() => self
                 .contents
@@ -4729,8 +4763,17 @@ impl Library {
             },
             move |client| async move {
                 let mut songs = addition.resolve(&client).await?;
-                let back = album_restorations(&mut songs, &pending);
-                songs.retain(|song| song.id.as_ref().is_some_and(|id| !known.contains(id)));
+                let back = Readds::resolve(
+                    &mut songs,
+                    &pending,
+                    destination_membership(client.as_ref(), &playlist_id),
+                )
+                .await?;
+                songs.retain(|song| {
+                    song.id
+                        .as_ref()
+                        .is_some_and(|id| pending.contains(id) || !known.contains(id))
+                });
                 if songs.is_empty() {
                     return Ok((back, None));
                 }
@@ -4744,8 +4787,15 @@ impl Library {
                 Ok((back, Some(addition)))
             },
             move |this, (back, addition), cx| {
-                if !back.is_empty() {
-                    this.take_back_tracks(&added, &back, cx);
+                if shelf.local() && this.epochs[shelf.slot()] != epoch {
+                    this.refresh(shelf, cx);
+                    return;
+                }
+                if !back.restore.is_empty() {
+                    this.take_back_tracks(&added, &back.restore, cx);
+                }
+                if !back.append.is_empty() {
+                    this.forget_replaced_rows(&added, &back.append, cx);
                 }
                 if let Some(addition) = addition {
                     this.note_added(&added, addition, epoch, cx);
@@ -4802,7 +4852,11 @@ impl Library {
                 let track_text = track.to_string();
                 let present = ensure_destination(
                     restore,
-                    destination_has(client.as_ref(), &target, &track),
+                    async {
+                        Ok(destination_membership(client.as_ref(), &target)
+                            .await?
+                            .contains(&track))
+                    },
                     client
                         .add_tracks_to_playlist(target.as_str(), std::slice::from_ref(&track_text)),
                 )
@@ -4830,17 +4884,12 @@ impl Library {
                         true
                     }
                     Some(addition) => {
-                        // The original copy disappeared remotely. Forget its old position before
-                        // counting the newly appended copy, which Undo may now remove.
-                        if restore
-                            && !this
-                                .cancel_removal(&playlist_id, std::slice::from_ref(&track_id), cx)
-                                .is_empty()
-                        {
-                            cx.emit(LibraryEvent::TracksDropped {
-                                playlist: playlist_id.clone(),
-                                tracks: vec![track_id.clone()],
-                            });
+                        if restore {
+                            this.forget_replaced_rows(
+                                &playlist_id,
+                                std::slice::from_ref(&track_id),
+                                cx,
+                            );
                         }
                         this.note_added(&playlist_id, addition, epoch, cx);
                         !restore && held
@@ -5187,6 +5236,15 @@ impl Library {
         self.held_rows.withheld(playlist_id, epoch)
     }
 
+    /// A page fetched before this removal completed may still include the deleted rows.
+    pub(crate) fn removal_generation(&self, playlist: &ItemId) -> u64 {
+        self.held_rows
+            .last_removal
+            .get(playlist)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// How many rows of `playlist_id` are held back from the provider in the current epoch.
     fn withheld_count(&self, playlist_id: &ItemId) -> u32 {
         let epoch = self.epochs[Shelf::of(playlist_id).slot()];
@@ -5330,6 +5388,17 @@ impl Library {
         rows.into_iter().collect()
     }
 
+    /// Newly appended copies no longer occupy the positions stored for Undo.
+    fn forget_replaced_rows(&mut self, id: &ItemId, tracks: &[TrackId], cx: &mut Context<Self>) {
+        let rows = self.cancel_removal(id, tracks, cx);
+        if !rows.is_empty() {
+            cx.emit(LibraryEvent::TracksDropped {
+                playlist: id.clone(),
+                tracks: distinct(&rows),
+            });
+        }
+    }
+
     /// Cancel unwritten removals without assuming the provider still has these rows.
     fn cancel_removal(
         &mut self,
@@ -5428,7 +5497,7 @@ impl Library {
         let held = &self.held_rows.items[at];
         let hold = held.id;
         let playlist_id = held.playlist.clone();
-        let tracks = distinct(&held.rows);
+        let tracks = self.held_rows.requested.clone();
         // A new order of the playlist waits for this write, so the guard that turns changes
         // away for an unwritten order must not see it.
         let order = self.reorders.remove(&playlist_id);
@@ -5445,9 +5514,10 @@ impl Library {
             move |client| async move {
                 client
                     .remove_tracks_from_playlist(written.as_str(), &texts(&tracks))
-                    .await
+                    .await?;
+                Ok(read_local_cover(&written, client.playlist(written.as_str())).await)
             },
-            move |this, result, cx| this.held_rows_written(hold, result.is_ok(), cx),
+            move |this, result, cx| this.held_rows_written(hold, result, cx),
             cx,
         );
         if started && let Some(order) = order {
@@ -5459,16 +5529,22 @@ impl Library {
 
     /// Settles a held row removal once the provider answers, and writes the next one. Rows the
     /// provider kept come back on the pages that left them out.
-    fn held_rows_written(&mut self, hold: usize, written: bool, cx: &mut Context<Self>) {
+    fn held_rows_written(
+        &mut self,
+        hold: usize,
+        written: Result<LocalCoverUpdate, ()>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(held) = self.held_rows.finish(hold)
             && self.epochs[Shelf::of(&held.playlist).slot()] == held.epoch
         {
             match written {
-                true => {
+                Ok(cover) => {
                     let tracks = distinct(&held.rows);
                     self.note_removed(&held.playlist, tracks, 0, cx);
+                    self.apply_local_cover(&held.playlist, cover, held.epoch, cx);
                 }
-                false => {
+                Err(()) => {
                     if self.reorders.remove(&held.playlist).is_some() {
                         cx.emit(LibraryEvent::ReorderFailed(held.playlist.clone()));
                     }
@@ -5577,7 +5653,7 @@ impl Library {
         };
         let epoch = self.epochs[Shelf::Local.slot()];
         if base == wanted {
-            self.reordered(id, Ok((wanted, ReorderedCover::Unchanged)), epoch, cx);
+            self.reordered(id, Ok((wanted, LocalCoverUpdate::Unchanged)), epoch, cx);
             return;
         }
         let changed = id.clone();
@@ -5603,8 +5679,7 @@ impl Library {
                 };
                 let outcome = match written {
                     Ok(()) => {
-                        let cover =
-                            reconcile_reorder_cover(&id, client.playlist(id.as_str())).await;
+                        let cover = read_local_cover(&id, client.playlist(id.as_str())).await;
                         Ok((wanted, cover))
                     }
                     Err(error) => Err(error),
@@ -5623,12 +5698,45 @@ impl Library {
         }
     }
 
+    /// Both reordering and removing songs can change the first available artwork.
+    fn apply_local_cover(
+        &mut self,
+        id: &ItemId,
+        cover: LocalCoverUpdate,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        match cover {
+            LocalCoverUpdate::Unchanged => {}
+            LocalCoverUpdate::Updated {
+                cover,
+                cover_origin,
+                modified_at,
+            } if self.epochs[Shelf::Local.slot()] == epoch => {
+                let found = self.amend_playlist_quietly(id, |row| {
+                    row.cover = cover;
+                    row.cover_origin = cover_origin;
+                    row.modified_at = modified_at;
+                });
+                if found {
+                    cx.notify();
+                }
+                if !found || self.loading(Shelf::Local, LibraryPart::Playlists) {
+                    self.refresh(Shelf::Local, cx);
+                }
+            }
+            LocalCoverUpdate::Updated { .. } | LocalCoverUpdate::Refresh => {
+                self.refresh(Shelf::Local, cx);
+            }
+        }
+    }
+
     /// Settles a written order. The next order of the same playlist builds on what was written,
     /// while a failure drops it too, since it was counted from an order the provider never took.
     fn reordered(
         &mut self,
         id: ItemId,
-        written: anyhow::Result<(Vec<TrackId>, ReorderedCover)>,
+        written: anyhow::Result<(Vec<TrackId>, LocalCoverUpdate)>,
         epoch: u64,
         cx: &mut Context<Self>,
     ) {
@@ -5638,29 +5746,7 @@ impl Library {
                 if let Some(next) = self.reorders.get_mut(&id) {
                     next.base = order;
                 }
-                match cover {
-                    ReorderedCover::Unchanged => {}
-                    ReorderedCover::Updated {
-                        cover,
-                        cover_origin,
-                        modified_at,
-                    } if self.epochs[Shelf::Local.slot()] == epoch => {
-                        let found = self.amend_playlist_quietly(&id, |row| {
-                            row.cover = cover;
-                            row.cover_origin = cover_origin;
-                            row.modified_at = modified_at;
-                        });
-                        if found {
-                            cx.notify();
-                        }
-                        if !found || self.loading(Shelf::Local, LibraryPart::Playlists) {
-                            self.refresh(Shelf::Local, cx);
-                        }
-                    }
-                    ReorderedCover::Updated { .. } | ReorderedCover::Refresh => {
-                        self.refresh(Shelf::Local, cx);
-                    }
-                }
+                self.apply_local_cover(&id, cover, epoch, cx);
                 self.refresh_managed_revision(&id, cx);
                 cx.emit(LibraryEvent::PlaylistReordered(id));
             }
@@ -7183,10 +7269,10 @@ mod tests {
     };
 
     use super::{
-        Addition, CoverEdit, HeldQueue, ManagedEdit, ManagedPlaylistOutcome, Outcome,
-        PlaylistAddition, QueuePlan, ReorderedCover, Stage, adjusted_track_count, bare, distinct,
+        Addition, CoverEdit, HeldQueue, LocalCoverUpdate, ManagedEdit, ManagedPlaylistOutcome,
+        Outcome, PlaylistAddition, QueuePlan, Stage, adjusted_track_count, bare, distinct,
         downgrade_provider_cover_if_attempted, keeps_shown, managed_edit_done_toast,
-        merged_playlist, partial_cover_toast, reconcile_addition, reconcile_reorder_cover,
+        merged_playlist, partial_cover_toast, read_local_cover, reconcile_addition,
         run_playlist_cover_edit, song_ids, whole,
     };
 
@@ -7794,6 +7880,16 @@ mod tests {
         downgrade_provider_cover_if_attempted(&mut origin, true, attempted.load(Ordering::Acquire));
         assert_eq!(origin, CoverOrigin::Provider);
 
+        let invalid: Arc<dyn PlaylistCovers> = Arc::new(FakeCovers(Mutex::new(Some(Err(
+            music::cover::Unusable::NotAPicture.into(),
+        )))));
+        assert!(
+            run_playlist_cover_edit(Some(invalid), "mix", None, Some(&file), None, &attempted)
+                .await
+                .is_err()
+        );
+        assert!(!attempted.load(Ordering::Acquire));
+
         let missing = dir.path().join("missing.png");
         let covers: Arc<dyn PlaylistCovers> = Arc::new(FakeCovers(Mutex::new(None)));
         let attempted = AtomicBool::new(false);
@@ -7890,19 +7986,19 @@ mod tests {
             } if cover == "file:///covers/mix.jpg" && fallback == "file:///art/a.jpg"
         ));
 
-        let streaming = reconcile_reorder_cover(&ItemId::provider("mix"), async {
+        let streaming = read_local_cover(&ItemId::provider("mix"), async {
             panic!("unexpected read")
         })
         .await;
-        assert!(matches!(streaming, ReorderedCover::Unchanged));
+        assert!(matches!(streaming, LocalCoverUpdate::Unchanged));
 
         detail.playlist.cover_origin = CoverOrigin::Own {
             fallback: Some("file:///art/b.jpg".to_owned()),
         };
-        let reordered = reconcile_reorder_cover(&ItemId::local("mix"), async { Ok(detail) }).await;
+        let reordered = read_local_cover(&ItemId::local("mix"), async { Ok(detail) }).await;
         assert!(matches!(
             reordered,
-            ReorderedCover::Updated {
+            LocalCoverUpdate::Updated {
                 cover: Some(ref cover),
                 cover_origin: CoverOrigin::Own {
                     fallback: Some(ref fallback),
@@ -7911,11 +8007,11 @@ mod tests {
             } if cover == "file:///covers/mix.jpg" && fallback == "file:///art/b.jpg"
         ));
 
-        let failed = reconcile_reorder_cover(&ItemId::local("mix"), async {
+        let failed = read_local_cover(&ItemId::local("mix"), async {
             anyhow::bail!("read failed")
         })
         .await;
-        assert!(matches!(failed, ReorderedCover::Refresh));
+        assert!(matches!(failed, LocalCoverUpdate::Refresh));
     }
 
     #[test]
@@ -7990,6 +8086,7 @@ mod tests {
         assert!(queue.overlaps_write(&id, before));
         assert!(queue.overlaps_write(&id, during));
         assert!(!queue.overlaps_write(&id, queue.generation));
+        assert!(queue.last_removal[&id] > during);
     }
 
     #[test]
@@ -8005,19 +8102,53 @@ mod tests {
             |_| false,
         );
         let at = queue.start_next_waiting().unwrap();
+        // A refresh observes A gone before B fails. The prefix still names A.
+        queue.reconcile(&id, 1, &[bare(b.clone())]);
         assert_eq!(queue.confirm_prefix(1), Some((id, vec![a])));
         assert_eq!(queue.items[at].rows, vec![b]);
     }
 
-    #[test]
-    fn an_album_cancels_only_overlapping_removals_before_adding_new_songs() {
+    #[tokio::test]
+    async fn readding_a_remotely_deleted_song_keeps_it_in_the_write() {
+        let [a, b] = ["a", "b"].map(TrackId::from);
+        let pending = [a.clone(), b.clone()].into_iter().collect();
+        for mut songs in [
+            vec![bare(a.clone())],
+            vec![bare(a.clone()), bare(b.clone())],
+        ] {
+            let before = songs.len();
+            let back = super::Readds::resolve(&mut songs, &pending, async {
+                Ok([b.clone()].into_iter().collect())
+            })
+            .await
+            .unwrap();
+            assert_eq!(back.append, std::slice::from_ref(&a));
+            assert_eq!(back.restore.len(), before - 1);
+            assert_eq!(song_ids(&songs), std::slice::from_ref(&a));
+        }
+        let mut songs = vec![bare(a)];
+        assert!(
+            super::Readds::resolve(&mut songs, &pending, async { anyhow::bail!("offline") })
+                .await
+                .is_err()
+        );
+        assert_eq!(songs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_album_cancels_only_overlapping_removals_before_adding_new_songs() {
         let mut queue = HeldQueue::default();
         let id = ItemId::provider("mix");
         let [a, b, c] = ["a", "b", "c"].map(TrackId::from);
         let at = queue.hold(id.clone(), None, 1, vec![a.clone(), c.clone()], |_| false);
         queue.items[at].stage = Stage::Shown(12);
         let mut songs = vec![bare(a.clone()), bare(b.clone())];
-        let back = super::album_restorations(&mut songs, &queue.withheld(&id, 1));
+        let back = super::Readds::resolve(&mut songs, &queue.withheld(&id, 1), async {
+            Ok([a.clone()].into_iter().collect())
+        })
+        .await
+        .unwrap()
+        .restore;
         assert_eq!(super::song_ids(&songs), vec![b]);
         assert_eq!(
             queue.take_back_tracks(&id, 1, &back, |_| true).rows,
@@ -8168,7 +8299,9 @@ mod tests {
         assert!(!queue.has_pending(&streaming));
         assert!(queue.has_waiting());
 
-        // local rescan increments local epoch to 3, dropping stale local removal
+        // A scan of the same roots keeps the epoch. Changing roots drops the old hold.
+        assert!(queue.forget_stale_local(2).is_empty());
+        assert!(queue.has_pending(&local));
         let closed = queue.forget_stale_local(3);
         assert!(closed.is_empty());
         assert!(!queue.has_pending(&local));

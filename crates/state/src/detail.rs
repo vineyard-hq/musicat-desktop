@@ -454,8 +454,8 @@ impl Detail {
             }
             LibraryEvent::TracksHidden(ids) => {
                 let before = this.tracks.len();
-                this.tracks
-                    .retain(|track| !track.id.as_ref().is_some_and(|id| ids.contains(id)));
+                let hidden = ids.iter().cloned().collect();
+                this.withheld.settle(&mut this.tracks, &hidden, true);
                 if this.tracks.len() != before {
                     cx.notify();
                 }
@@ -646,6 +646,8 @@ impl Detail {
             return;
         };
 
+        let id = id.clone();
+        let generation = self.library.read(cx).removal_generation(&id);
         self.loading_more = true;
         cx.notify();
 
@@ -658,6 +660,12 @@ impl Detail {
             this.update(cx, |this, cx| {
                 this.loading_more = false;
                 this.request = None;
+                // A continuation belongs to the earlier provider snapshot. Restart at page
+                // one instead of appending deleted rows or publishing the old count.
+                if this.library.read(cx).removal_generation(&id) != generation {
+                    this.load(Collection::Playlist, id, true, cx);
+                    return;
+                }
                 match loaded {
                     Ok((tracks, continuation)) => {
                         this.take_rows(tracks, cx);
@@ -1130,6 +1138,7 @@ impl Detail {
             .is_local()
             .then(|| self.session.read(cx).local_client())
             .flatten();
+        let generation = self.library.read(cx).removal_generation(&id);
         let (preview, mut batches) = mpsc::channel(2);
         let preview = (kind == Collection::Playlist && self.tracks.is_empty()).then_some(preview);
         let request = self.io.spawn({
@@ -1180,7 +1189,11 @@ impl Detail {
         self.task = Some(cx.spawn(async move |this, cx| {
             while let Some(batch) = batches.recv().await {
                 if this
-                    .update(cx, |this, cx| this.preview_playlist(batch, cx))
+                    .update(cx, |this, cx| {
+                        if this.library.read(cx).removal_generation(&id) == generation {
+                            this.preview_playlist(batch, cx);
+                        }
+                    })
                     .is_err()
                 {
                     return;
@@ -1191,6 +1204,12 @@ impl Detail {
             this.update(cx, |this, cx| {
                 this.loading = false;
                 this.request = None;
+                if kind == Collection::Playlist
+                    && this.library.read(cx).removal_generation(&id) != generation
+                {
+                    this.load(kind, id, true, cx);
+                    return;
+                }
                 let restored = std::mem::take(&mut this.restored);
                 // the provider answered that the account has no such playlist: the kept copy
                 // goes, a read of it still on its way is dropped, and neither it nor a download
@@ -1732,6 +1751,28 @@ mod tests {
             ["A", "B", "Outside Cut", "D", "E", "Outside Cut"]
         );
         assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_visible_file_shifts_the_withheld_row_before_undo() {
+        let mut shown: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| Track {
+                id: Some(TrackId::from(name)),
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        let mut withheld = Withheld::default();
+        let b = [TrackId::from("b")].into_iter().collect();
+        withheld.hold(&mut shown, &b);
+        withheld.settle(
+            &mut shown,
+            &[TrackId::from("a")].into_iter().collect(),
+            true,
+        );
+        withheld.restore(&mut shown, &b);
+        assert_eq!(names(&shown), ["b", "c"]);
     }
 
     #[test]
