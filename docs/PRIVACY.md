@@ -119,8 +119,7 @@ If your server supports it, **Check unknown tracks with Musicat** in Playback se
 lets you opt in to sending unresolved YouTube video IDs to Musicat. This is off by default.
 Requests use your account for authentication and rate limiting. The shared classification
 cache contains no account references, titles, artists, artwork or listening history.
-Confirmed results can be retained across requests. An unresolved result has a 24-hour
-cooldown. Turning on **Include music videos in automatic queues** stops these lookups.
+Confirmed results can be retained across requests. The server waits 24 hours before retrying an unresolved ID. Turning on **Include music videos in automatic queues** stops these lookups.
 
 ## Updates and installation count
 

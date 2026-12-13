@@ -113,11 +113,20 @@ async fn resolve_in(
     let mut verdicts = HashMap::new();
     let mut lookup_ids = Vec::new();
     for (id, track) in &unique {
-        match Verdict::from_content_kind(track.content_kind) {
-            Some(verdict) => {
-                verdicts.insert(id.clone(), verdict);
+        match track.content_kind {
+            ContentKind::Song => {
+                verdicts.insert(id.clone(), Verdict::Song);
             }
-            None => lookup_ids.push(id.clone()),
+            ContentKind::Video => {
+                verdicts.insert(id.clone(), Verdict::Video);
+            }
+            ContentKind::Unknown if is_provider_id(id) => {
+                lookup_ids.push(id.clone());
+            }
+            ContentKind::Unspecified
+            | ContentKind::Upload
+            | ContentKind::Podcast
+            | ContentKind::Unknown => {}
         }
     }
 
@@ -127,8 +136,9 @@ async fn resolve_in(
     }
 
     let mut pending: Vec<TrackId> = lookup_ids
-        .into_iter()
-        .filter(|id| !verdicts.contains_key(id))
+        .iter()
+        .filter(|id| !verdicts.contains_key(*id))
+        .cloned()
         .collect();
 
     if !pending.is_empty()
@@ -175,6 +185,12 @@ async fn resolve_in(
             }
             tokio::time::sleep(delay).await;
         }
+
+        // Reconcile looked-up verdicts with the persistent cache so a late reply rejected by
+        // `write_all_newer` cannot override a newer cached verdict in memory. Tracks with explicit
+        // input metadata are excluded from `lookup_ids`, preserving metadata priority.
+        let refreshed = load_verdicts(cache, lookup_ids).await;
+        verdicts.extend(refreshed);
     }
 
     unique
@@ -195,6 +211,9 @@ async fn remember_in(cache: Cache, tracks: &[Track], policy: Policy) {
         else {
             continue;
         };
+        if !is_provider_id(id) {
+            continue;
+        }
         updates.insert(id.clone(), verdict);
     }
     if updates.is_empty() {
@@ -243,6 +262,10 @@ async fn store_verdicts(
         }
     })
     .await;
+}
+
+fn is_provider_id(id: &TrackId) -> bool {
+    id.provider().is_some_and(|raw| !raw.is_empty())
 }
 
 fn cache_key(id: &TrackId) -> String {
@@ -317,6 +340,25 @@ mod tests {
             let _guard = DropFlag(self.dropped.clone());
             self.started.notify_one();
             std::future::pending::<BatchReply>().await
+        }
+    }
+
+    struct GatedClassifier {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        reply: Mutex<Option<BatchReply>>,
+    }
+
+    #[async_trait]
+    impl TrackClassification for GatedClassifier {
+        async fn classify(&self, _ids: &[TrackId]) -> BatchReply {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.reply
+                .lock()
+                .expect("reply lock")
+                .take()
+                .unwrap_or_else(|| Ok(Vec::new()))
         }
     }
 
@@ -515,5 +557,111 @@ mod tests {
         ];
         let resolved = resolve_in(cache, None, candidates, policy).await;
         assert_eq!(track_ids(&resolved), vec!["a"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_reconciles_delayed_race_against_cache_and_preserves_metadata_priority() {
+        let (_dir, cache) = temp_cache();
+        let policy = Policy {
+            request_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(5),
+            ..fast_policy()
+        };
+
+        // Pre-seed opposing cached verdicts for tracks that carry explicit input metadata.
+        remember_in(
+            cache.clone(),
+            &[
+                track("explicit_song", ContentKind::Video),
+                track("explicit_video", ContentKind::Song),
+            ],
+            policy,
+        )
+        .await;
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let service: Arc<dyn TrackClassification> = Arc::new(GatedClassifier {
+            started: started.clone(),
+            release: release.clone(),
+            reply: Mutex::new(Some(Ok(vec![(
+                TrackId::Provider("raced".to_owned()),
+                ContentKind::Song,
+            )]))),
+        });
+
+        let candidates = vec![
+            track("explicit_song", ContentKind::Song),
+            track("explicit_video", ContentKind::Video),
+            track("raced", ContentKind::Unknown),
+        ];
+        let handle = tokio::spawn(resolve_in(cache.clone(), Some(service), candidates, policy));
+
+        started.notified().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        remember_in(cache.clone(), &[track("raced", ContentKind::Video)], policy).await;
+        release.notify_one();
+
+        let resolved = handle.await.expect("resolve task");
+        assert_eq!(track_ids(&resolved), vec!["explicit_song"]);
+
+        // Persistent cache still reflects the newer explicit Video verdict.
+        let from_cache = resolve_in(
+            cache,
+            None,
+            vec![track("raced", ContentKind::Unknown)],
+            policy,
+        )
+        .await;
+        assert!(from_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_non_unknown_and_non_provider_candidates() {
+        let (_dir, cache) = temp_cache();
+        let candidates = vec![
+            track("explicit_song", ContentKind::Song),
+            track("explicit_video", ContentKind::Video),
+            track("unspecified", ContentKind::Unspecified),
+            track("upload", ContentKind::Upload),
+            track("podcast", ContentKind::Podcast),
+            Track {
+                id: Some(TrackId::Local(std::path::PathBuf::from("/music/a.flac"))),
+                name: "local".to_owned(),
+                playable: true,
+                content_kind: ContentKind::Unknown,
+                ..Default::default()
+            },
+            Track {
+                id: Some(TrackId::Station("https://radio.example/stream".to_owned())),
+                name: "station".to_owned(),
+                playable: true,
+                content_kind: ContentKind::Unknown,
+                ..Default::default()
+            },
+            Track {
+                id: Some(TrackId::outside("youtube", "ext1")),
+                name: "outside".to_owned(),
+                playable: true,
+                content_kind: ContentKind::Unknown,
+                ..Default::default()
+            },
+            track("", ContentKind::Unknown),
+            track("unknown_provider", ContentKind::Unknown),
+        ];
+        let service = Arc::new(ScriptedClassifier::new(vec![Ok(vec![(
+            TrackId::Provider("unknown_provider".to_owned()),
+            ContentKind::Song,
+        )])]));
+
+        let resolved = resolve_in(cache, Some(service.clone()), candidates, fast_policy()).await;
+        assert_eq!(
+            service.recorded_calls(),
+            vec![vec![TrackId::Provider("unknown_provider".to_owned())]]
+        );
+        assert_eq!(
+            track_ids(&resolved),
+            vec!["explicit_song", "unknown_provider"]
+        );
     }
 }

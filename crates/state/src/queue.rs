@@ -5,9 +5,9 @@ use std::rc::{Rc, Weak};
 use gpui::{App, Context, Entity};
 use logic::queue::{Order, Removed};
 use music::connect::QueuedTrack;
-use music::{Track, TrackId};
+use music::{ItemId, Track, TrackId};
 
-use crate::{AppSettings, Origin, Outcome, Session, SessionEvent, Toast, Toasts};
+use crate::{AppSettings, Origin, Outcome, Session, SessionEvent, Toast, Toasts, Whence};
 
 mod view;
 pub use logic::queue::{QueueKind, QueuePlacement, QueuePosition, QueueSections, QueueSlot, Stub};
@@ -142,16 +142,7 @@ impl Queue {
 
     /// Remove only automatic occurrences, even if the same ID was also queued by hand.
     pub(crate) fn filter_radio(&mut self, cx: &mut Context<Self>) {
-        self.edit(cx, |order| {
-            order.remove_matching(|track, kind, origin| {
-                let automatic = match kind {
-                    QueueKind::Queued => false,
-                    QueueKind::Suggested => true,
-                    QueueKind::Context => origin.is_some_and(Origin::is_radio),
-                };
-                automatic && !logic::station::automatic(track, false)
-            })
-        });
+        self.edit(cx, filter_radio_order);
     }
 
     /// Restores a saved queue. A queue saved by an older version has one origin for all of it,
@@ -387,6 +378,31 @@ impl Queue {
     }
 }
 
+/// Filters automatic radio videos out of `order` while keeping history, current playback,
+/// explicit radio seeds, manual entries and tracks from unclassified providers.
+fn filter_radio_order(order: &mut Order<Origin>) {
+    order.filter_matching(is_filtered_radio_entry);
+}
+
+/// Whether a queue entry is an automatic radio video or unclassified recommendation candidate
+/// that `filter_radio` excludes from future playback.
+fn is_filtered_radio_entry(track: &Track, kind: QueueKind, origin: Option<&Origin>) -> bool {
+    let automatic = match kind {
+        QueueKind::Queued => false,
+        QueueKind::Suggested => true,
+        QueueKind::Context => {
+            origin.is_some_and(|origin| origin.is_radio() && !is_radio_seed(track, origin))
+        }
+    };
+    automatic && !logic::station::automatic(track, false)
+}
+
+/// Whether `track` is the explicit seed of a track radio `origin`.
+fn is_radio_seed(track: &Track, origin: &Origin) -> bool {
+    origin.whence == Whence::Radio
+        && track.id.as_ref().and_then(ItemId::of_track).as_ref() == Some(&origin.id)
+}
+
 /// Turns a synced catalog track into a [`Stub`] for [`Order::revive`], preserving its display
 /// fields without local provenance.
 fn sync_stub(track: Track) -> Option<Stub> {
@@ -408,4 +424,148 @@ fn sync_stub(track: Track) -> Option<Stub> {
         released: track.release_date,
         ai: track.meta.ai,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use music::{ContentKind, ItemId, RadioSeed, Track, TrackId};
+
+    use super::{Order, Origin, QueuePlacement, filter_radio_order};
+
+    fn track(id: &str, content_kind: ContentKind) -> Track {
+        Track {
+            id: Some(TrackId::from(id)),
+            name: id.to_owned(),
+            playable: true,
+            content_kind,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filter_radio_preserves_seed_manual_unrelated_and_history_while_blocking_reappearance() {
+        let seed_id = TrackId::from("seed-video");
+        let origin = Origin::radio(&seed_id);
+
+        let build = || {
+            let mut order = Order::new(false);
+            order.start(
+                vec![
+                    track("seed-video", ContentKind::Video),
+                    track("heard-video", ContentKind::Video),
+                    track("current-video", ContentKind::Video),
+                    track("upcoming-video", ContentKind::Video),
+                    track("radio-audio", ContentKind::Song),
+                    track("unrelated-provider", ContentKind::Unspecified),
+                ],
+                0,
+                Some(origin.clone()),
+            );
+            order.advance();
+            order.advance();
+            order.insert(
+                [track("manual-video", ContentKind::Video)],
+                Some(origin.clone()),
+                QueuePlacement::Next,
+            );
+            order.suggest(
+                vec![track("suggested-video", ContentKind::Video)],
+                origin.clone(),
+            );
+            filter_radio_order(&mut order);
+            order
+        };
+
+        // History and current remain visible, while upcoming automatic videos are dropped.
+        let mut shuffled = build();
+        let past: Vec<_> = shuffled.past().map(|t| t.name.as_str()).collect();
+        assert_eq!(past, ["seed-video", "heard-video"]);
+        assert_eq!(shuffled.current().unwrap().name, "current-video");
+        let upcoming: Vec<_> = shuffled.upcoming().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            upcoming,
+            ["manual-video", "radio-audio", "unrelated-provider"]
+        );
+
+        // Shuffle does not bring back heard-video or current-video.
+        shuffled.set_shuffle(true);
+        let mut after_shuffle: Vec<_> = shuffled.upcoming().map(|t| t.name.as_str()).collect();
+        after_shuffle.sort();
+        assert_eq!(
+            after_shuffle,
+            [
+                "manual-video",
+                "radio-audio",
+                "seed-video",
+                "unrelated-provider"
+            ]
+        );
+        shuffled.set_shuffle(false);
+        let mut after_unshuffle: Vec<_> = shuffled.upcoming().map(|t| t.name.as_str()).collect();
+        after_unshuffle.sort();
+        assert_eq!(
+            after_unshuffle,
+            [
+                "manual-video",
+                "radio-audio",
+                "seed-video",
+                "unrelated-provider"
+            ]
+        );
+
+        // Reset keeps the explicit seed, audio and unrelated provider without heard-video.
+        let mut reset_order = build();
+        reset_order.reset();
+        let all: Vec<_> = reset_order.tracks().map(|t| t.name.as_str()).collect();
+        assert!(!all.contains(&"heard-video"));
+        assert!(!all.contains(&"upcoming-video"));
+        assert!(all.contains(&"seed-video"));
+        assert!(all.contains(&"radio-audio"));
+        assert!(all.contains(&"unrelated-provider"));
+
+        // Repeat (rewind) omits heard-video and current-video while keeping seed and manual entry.
+        let mut repeated = build();
+        assert_eq!(repeated.rewind().unwrap().name, "seed-video");
+        let looped: Vec<_> = repeated.tracks().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            looped,
+            [
+                "seed-video",
+                "manual-video",
+                "radio-audio",
+                "unrelated-provider"
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_radio_keeps_non_radio_origins_and_filters_collection_radio_videos() {
+        let mut album = Order::new(false);
+        album.start(
+            vec![
+                track("album-video-1", ContentKind::Video),
+                track("album-video-2", ContentKind::Video),
+            ],
+            0,
+            Some(Origin::album(ItemId::provider("alb1"))),
+        );
+        filter_radio_order(&mut album);
+        assert_eq!(album.tracks().count(), 2);
+
+        let mut collection_radio = Order::new(false);
+        collection_radio.start(
+            vec![
+                track("audio", ContentKind::Song),
+                track("pl1", ContentKind::Video),
+            ],
+            0,
+            Some(Origin::collection_radio(
+                RadioSeed::Playlist,
+                ItemId::provider("pl1"),
+            )),
+        );
+        filter_radio_order(&mut collection_radio);
+        let names: Vec<_> = collection_radio.tracks().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["audio"]);
+    }
 }

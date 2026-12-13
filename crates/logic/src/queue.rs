@@ -141,6 +141,8 @@ struct Entry<O> {
     kind: QueueKind,
     /// Whether the provider mixed the song in as a recommendation, as smart shuffle does.
     recommended: bool,
+    /// Whether this entry was filtered out of future playback while staying in history or current.
+    filtered: bool,
 }
 
 /// Where fetched tracks go in the queue.
@@ -225,6 +227,7 @@ impl<O> Entry<O> {
             origin,
             kind,
             recommended: false,
+            filtered: false,
         }
     }
 
@@ -517,6 +520,8 @@ pub struct Order<O> {
     pub sections: QueueSections,
     shuffle: bool,
     revision: u64,
+    /// Monotonic counter incremented on replacements, shuffles, clears and destructive edits.
+    generation: u64,
     /// Counts the times the suggestions were replaced or dropped.
     suggested: u64,
 }
@@ -532,6 +537,7 @@ impl<O: Clone + PartialEq> Order<O> {
             sections: QueueSections::new(0, false, []),
             shuffle,
             revision: 0,
+            generation: 0,
             suggested: 0,
         }
     }
@@ -550,6 +556,7 @@ impl<O: Clone + PartialEq> Order<O> {
         if self.current.is_some() || self.past.is_empty() {
             self.reorder();
         }
+        self.bump_generation();
         self.changed();
     }
 
@@ -563,6 +570,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let mut suggested = VecDeque::new();
         let mut manual = VecDeque::new();
         self.upcoming.retain(|entry| match entry.kind {
+            _ if entry.filtered => false,
             // smart shuffle mixes its picks into a shuffled collection only
             _ if entry.recommended && !shuffle => false,
             QueueKind::Context if shuffle || known.contains(entry.uid.as_str()) => true,
@@ -591,6 +599,10 @@ impl<O: Clone + PartialEq> Order<O> {
         manual.append(&mut self.upcoming);
         self.upcoming = manual;
         self.upcoming.append(&mut suggested);
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn changed(&mut self) {
@@ -654,6 +666,7 @@ impl<O: Clone + PartialEq> Order<O> {
                 .chain(self.upcoming.iter())
                 .cloned(),
         );
+        self.bump_generation();
         self.changed();
         self.current().cloned()
     }
@@ -672,6 +685,7 @@ impl<O: Clone + PartialEq> Order<O> {
     /// the next account starts with none of it.
     pub fn empty(&mut self) {
         self.suggested += 1;
+        self.bump_generation();
         if sift(
             &mut self.past,
             &mut self.current,
@@ -686,6 +700,7 @@ impl<O: Clone + PartialEq> Order<O> {
     pub fn purge(&mut self) {
         let suggested = self.drop_suggested();
         self.suggested += 1;
+        self.bump_generation();
         let sifted = sift(
             &mut self.past,
             &mut self.current,
@@ -739,6 +754,12 @@ impl<O: Clone + PartialEq> Order<O> {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Monotonic counter incremented on replacements, shuffles, clears and destructive edits, so
+    /// async work such as delayed classification can discard stale results.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn past(&self) -> impl ExactSizeIterator<Item = &Track> {
@@ -933,6 +954,28 @@ impl<O: Clone + PartialEq> Order<O> {
         self.source
             .retain(|entry| heard.contains(&entry.uid) || !marked(entry));
         if before != self.upcoming.len() + self.source.len() {
+            self.bump_generation();
+            self.changed();
+        }
+    }
+
+    /// Removes matching occurrences from what is still to come and from the shuffle and reset
+    /// source, and marks matching occurrences already in history or currently playing so repeat
+    /// will not replay them. History and the current track stay intact.
+    pub fn filter_matching(&mut self, remove: impl Fn(&Track, QueueKind, Option<&O>) -> bool) {
+        let marked = |entry: &Entry<O>| remove(&entry.track, entry.kind, entry.origin.as_ref());
+        let before = self.upcoming.len() + self.source.len();
+        self.upcoming.retain(|entry| !marked(entry));
+        self.source.retain(|entry| !marked(entry));
+        let mut retired = false;
+        for entry in self.past.iter_mut().chain(self.current.iter_mut()) {
+            if !entry.filtered && marked(entry) {
+                entry.filtered = true;
+                retired = true;
+            }
+        }
+        self.bump_generation();
+        if before != self.upcoming.len() + self.source.len() || retired {
             self.changed();
         }
     }
@@ -950,6 +993,7 @@ impl<O: Clone + PartialEq> Order<O> {
             &mut self.source,
             |entry| !matches(entry),
         ) {
+            self.bump_generation();
             self.changed();
         }
         current_removed
@@ -993,6 +1037,7 @@ impl<O: Clone + PartialEq> Order<O> {
             });
             false
         });
+        self.bump_generation();
         if !removed.is_empty() {
             self.changed();
         }
@@ -1058,6 +1103,7 @@ impl<O: Clone + PartialEq> Order<O> {
             past.clear();
         }
         self.past = past;
+        self.bump_generation();
         self.changed();
         self.current().cloned()
     }
@@ -1078,6 +1124,7 @@ impl<O: Clone + PartialEq> Order<O> {
             past.clear();
         }
         self.past = past;
+        self.bump_generation();
         self.changed();
         self.current().cloned()
     }
@@ -1192,6 +1239,7 @@ impl<O: Clone + PartialEq> Order<O> {
             .collect();
         self.source.retain(|entry| !apart.contains(&entry.uid));
         self.suggested += 1;
+        self.bump_generation();
         self.changed();
     }
 
@@ -1256,6 +1304,7 @@ impl<O: Clone + PartialEq> Order<O> {
         });
         self.upcoming = shared.chain(tail).chain(kept).collect();
         self.suggested += 1;
+        self.bump_generation();
         self.changed();
     }
 
@@ -1379,6 +1428,7 @@ impl<O: Clone + PartialEq> Order<O> {
             QueuePosition::Upcoming(index) => (self.upcoming.remove(index)?, index, false),
             QueuePosition::Past(_) | QueuePosition::Current => return None,
         };
+        self.bump_generation();
         self.changed();
         Some(Removed {
             entry,
@@ -1447,10 +1497,24 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Starts the queue over from its first song, for repeat all. What was queued by hand joins
     /// the collection it played in, so the next loop has no stale hand-queued run.
     pub fn rewind(&mut self) -> Option<Track> {
+        let has_kept = self
+            .past
+            .iter()
+            .chain(self.current.as_ref())
+            .chain(
+                self.upcoming
+                    .iter()
+                    .filter(|entry| entry.kind != QueueKind::Suggested),
+            )
+            .any(|entry| !entry.filtered);
+        if !has_kept {
+            return None;
+        }
         self.drop_suggested();
         let mut entries = std::mem::take(&mut self.past);
         entries.extend(self.current.take());
         entries.extend(self.upcoming.drain(..));
+        entries.retain(|entry| !entry.filtered);
         for entry in &mut entries {
             entry.kind = QueueKind::Context;
         }
@@ -1470,6 +1534,8 @@ impl<O: Clone + PartialEq> Order<O> {
                 if !select_past(&mut self.past, &mut self.current, &mut self.upcoming, index) {
                     return None;
                 }
+                // The chosen history entry is explicit. Its former followers are not.
+                self.upcoming.retain(|entry| !entry.filtered);
             }
             QueuePosition::Upcoming(index) => {
                 let preserve = self.upcoming.get(index)?.kind == QueueKind::Context;
@@ -1635,6 +1701,7 @@ mod tests {
             origin: None,
             kind: super::QueueKind::Context,
             recommended: false,
+            filtered: false,
         }
     }
 
@@ -2103,5 +2170,67 @@ mod tests {
 
         assert!(order.is_empty());
         assert_eq!(order.tracks().count(), 0);
+    }
+
+    #[test]
+    fn generation_invalidates_pending_batches_on_clear_and_reset_but_not_additions() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("a"), track("b")], 0, Some("src"));
+        let started = order.generation();
+        order.insert([track("hand")], None, super::QueuePlacement::Next);
+        order.extend_context(vec![track("more")], "src");
+        order.suggest(vec![track("suggestion")], "radio");
+        assert_eq!(order.generation(), started);
+        order.clear_upcoming();
+        let cleared = order.generation();
+        assert_ne!(cleared, started);
+        assert!(order.clear_upcoming().is_empty());
+        assert_ne!(order.generation(), cleared);
+        let pending = order.generation();
+        order.start(vec![track("a"), track("b")], 0, Some("src"));
+        assert_ne!(order.generation(), pending);
+        let pending = order.generation();
+        order.reset();
+        assert_ne!(order.generation(), pending);
+    }
+
+    #[test]
+    fn filter_matching_preserves_only_the_selected_video_when_replaying_history() {
+        let mut order = super::Order::new(false);
+        let mut video = track("video");
+        video.content_kind = music::ContentKind::Video;
+        order.start(
+            vec![video.clone(), video.clone(), video, track("song")],
+            2,
+            Some("radio"),
+        );
+        order.filter_matching(|t, _, _| t.content_kind == music::ContentKind::Video);
+        assert_eq!(
+            order.select(super::QueuePosition::Past(0)).unwrap().name,
+            "video"
+        );
+        assert_eq!(order.advance().unwrap().name, "song");
+    }
+
+    #[test]
+    fn filter_matching_does_not_repeat_filtered_current_or_change_remove_upcoming() {
+        let mut video = track("auto-video");
+        video.content_kind = music::ContentKind::Video;
+
+        // When only a filtered current track exists, rewind returns None without dropping it.
+        let mut only_video = super::Order::new(false);
+        only_video.start(vec![video.clone()], 0, Some("radio"));
+        only_video.filter_matching(|track, _, _| track.content_kind == music::ContentKind::Video);
+        assert_eq!(only_video.current().unwrap().name, "auto-video");
+        assert!(only_video.rewind().is_none());
+        assert_eq!(only_video.current().unwrap().name, "auto-video");
+
+        // remove_upcoming keeps its existing behavior for already-heard tracks.
+        let mut order = super::Order::new(false);
+        order.start(vec![video.clone(), track("audio")], 0, Some("src"));
+        order.advance();
+        order.remove_upcoming(&[TrackId::from("auto-video")]);
+        order.set_shuffle(true);
+        assert!(order.upcoming().any(|t| t.name == "auto-video"));
     }
 }
