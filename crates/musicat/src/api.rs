@@ -735,7 +735,8 @@ impl AccountApi {
             let back = rows.clone();
             let inserted = self
                 .rewrite(playlist_id, |held| Ok(appended(held, rows)))
-                .await?;
+                .await
+                .map_err(|error| append_error(error, &back))?;
             self.removed().forget(playlist, &back);
             if let Some(error) = refused {
                 let confirmed = back.iter().filter_map(Row::track_id).collect();
@@ -751,8 +752,13 @@ impl AccountApi {
 impl music::features::PlaylistInsert for AccountApi {
     async fn insert_track(&self, playlist_id: &str, track: &TrackId) -> Result<bool> {
         let id = playlist_uuid(playlist_id)?;
-        let (rows, refused) = self.catalogued(id, &[native(track.clone())]).await;
-        self.append(playlist_id, id, rows, refused).await
+        let song = native(track.clone());
+        let sheet = self.sheet(id).await?;
+        insert_missing(&sheet.tracks, &song, async {
+            let (rows, refused) = self.catalogued(id, std::slice::from_ref(&song)).await;
+            self.append(playlist_id, id, rows, refused).await
+        })
+        .await
     }
 }
 
@@ -1610,6 +1616,30 @@ fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
     })
 }
 
+/// A failed lookup can cut a batch short before the write. Only the resolved prefix
+/// was sent, even when the server never returned its final revision.
+fn append_error(error: anyhow::Error, attempted: &[Row]) -> anyhow::Error {
+    if error.is::<music::UnconfirmedPlaylistWrite>() {
+        return error.context(music::UnconfirmedAddition(
+            attempted.iter().filter_map(Row::track_id).collect(),
+        ));
+    }
+    error
+}
+
+/// Pending removals still have a provider row, even if the catalog is now unavailable.
+/// The append checks duplicates again against the revision it writes.
+async fn insert_missing(
+    rows: &[Row],
+    song: &TrackId,
+    insert: impl Future<Output = Result<bool>>,
+) -> Result<bool> {
+    if rows.iter().any(|row| row.track_id().as_ref() == Some(song)) {
+        return Ok(false);
+    }
+    insert.await
+}
+
 /// `rows` with `added` at the end, each song the list holds already left where it is. `None`
 /// when nothing is new.
 fn appended(mut rows: Vec<Row>, added: Vec<Row>) -> Option<Vec<Row>> {
@@ -1867,6 +1897,33 @@ mod tests {
 
     /// The API holds each song once, so a song already in keeps its place and a write that
     /// changes nothing is not sent.
+    #[tokio::test]
+    async fn existing_destination_needs_no_catalog_lookup() {
+        let rows = [row(YOUTUBE_MUSIC, "aaaaaaaaaaa")];
+        let song = native(TrackId::outside(YOUTUBE, "aaaaaaaaaaa"));
+        let missing = || async { anyhow::bail!("catalog unavailable") };
+        assert!(!insert_missing(&rows, &song, missing()).await.unwrap());
+        assert!(insert_missing(&[], &song, missing()).await.is_err());
+    }
+
+    #[test]
+    fn lost_reply_only_covers_the_resolved_prefix() {
+        let rows = [
+            row(YOUTUBE_MUSIC, "aaaaaaaaaaa"),
+            row(YOUTUBE_MUSIC, "bbbbbbbbbbb"),
+        ];
+        let lost = anyhow::anyhow!("lost reply").context(music::UnconfirmedPlaylistWrite);
+        let error = append_error(lost, &rows[..1]);
+        assert_eq!(
+            error
+                .downcast_ref::<music::UnconfirmedAddition>()
+                .unwrap()
+                .0,
+            [rows[0].track_id().unwrap()]
+        );
+        assert!(error.is::<music::UnconfirmedPlaylistWrite>());
+    }
+
     #[test]
     fn a_song_goes_in_once() {
         let rows = vec![row(YOUTUBE_MUSIC, "aaaaaaaaaaa")];

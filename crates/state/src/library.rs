@@ -602,14 +602,45 @@ async fn transfer_song(
     let failed_add = |error| DestinationWrite::reconcile(error, playlist, track, false);
     let present = destination.await.map_err(failed_add)?;
     if let Err(error) = remove_source.await {
-        // An uncertain source removal alone says nothing about a destination
-        // we only read.
-        if present {
-            return Err(error);
-        }
-        return Err(DestinationWrite::reconcile(error, playlist, track, true));
+        // A lost source reply can mean the destination is now the only copy.
+        // Only a definite rejection may leave a pre-existing copy queued for deletion.
+        return Err(DestinationWrite::reconcile(
+            error, playlist, track, !present,
+        ));
     }
     Ok(present)
+}
+
+/// Some providers return an ordinary transport error even when a removal committed.
+/// Keep a pending destination delete only if the source is known to be safe.
+async fn check_source_removal(
+    removal: anyhow::Result<()>,
+    held_destination: bool,
+    still_present: impl Future<Output = anyhow::Result<bool>>,
+) -> anyhow::Result<()> {
+    let Err(error) = removal else { return Ok(()) };
+    if !held_destination
+        || music::Conflict::of(&error)
+        || error.is::<music::UnconfirmedPlaylistWrite>()
+        || matches!(still_present.await, Ok(true))
+    {
+        return Err(error);
+    }
+    Err(error.context(music::UnconfirmedPlaylistWrite))
+}
+
+/// A provider may silently skip an unavailable song even on a successful append.
+async fn restore_playlist_song(
+    track: &TrackId,
+    add: impl Future<Output = anyhow::Result<()>>,
+    membership: impl Future<Output = anyhow::Result<HashSet<TrackId>>>,
+) -> anyhow::Result<()> {
+    add.await?;
+    anyhow::ensure!(
+        membership.await?.contains(track),
+        "source playlist did not restore the song"
+    );
+    Ok(())
 }
 
 /// State of the source after a concurrent edit defeated a move.
@@ -5586,12 +5617,26 @@ impl Library {
                     },
                     async {
                         if let Some(from) = &from {
-                            client
+                            let removed = client
                                 .remove_track_from_playlist(from.as_str(), &track_text)
-                                .await?;
+                                .await;
+                            check_source_removal(removed, restore, async {
+                                Ok(destination_membership(client.as_ref(), from)
+                                    .await?
+                                    .contains(&track))
+                            })
+                            .await?;
                         }
                         if unlike {
-                            client.set_track_saved(&track_text, false).await?;
+                            let removed = client.set_track_saved(&track_text, false).await;
+                            check_source_removal(removed, restore, async {
+                                Ok(client
+                                    .saved_tracks()
+                                    .await?
+                                    .iter()
+                                    .any(|song| song.id.as_ref() == Some(&track)))
+                            })
+                            .await?;
                         }
                         Ok(())
                     },
@@ -5601,12 +5646,15 @@ impl Library {
                     present = verify_move(ensure(), async {
                         match &from {
                             Some(id) => {
-                                client
-                                    .add_tracks_to_playlist(
+                                restore_playlist_song(
+                                    &track,
+                                    client.add_tracks_to_playlist(
                                         id.as_str(),
                                         std::slice::from_ref(&track_text),
-                                    )
-                                    .await
+                                    ),
+                                    destination_membership(client.as_ref(), id),
+                                )
+                                .await
                             }
                             None => client.set_track_saved(&track_text, true).await,
                         }
@@ -9410,10 +9458,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_source_removal_protects_only_acknowledged_destination_writes() {
+    async fn failed_source_removal_protects_new_writes_and_possible_last_copies() {
         let id = ItemId::provider("target");
         let [a, b] = ["a", "b"].map(TrackId::from);
-        for present in [false, true] {
+        for (present, lost) in [(false, false), (true, false), (true, true)] {
             let mut queue = HeldQueue::default();
             queue.hold(id.clone(), None, 1, vec![a.clone(), b.clone()], |_| false);
             let before = queue.next;
@@ -9421,7 +9469,14 @@ mod tests {
                 &id,
                 &a,
                 super::ensure_destination(true, async { Ok(present) }, async { Ok(()) }),
-                async { anyhow::bail!("source refused removal") },
+                async {
+                    if lost {
+                        return Err(
+                            anyhow::anyhow!("lost reply").context(music::UnconfirmedPlaylistWrite)
+                        );
+                    }
+                    anyhow::bail!("source refused removal")
+                },
             )
             .await
             .unwrap_err();
@@ -9435,12 +9490,47 @@ mod tests {
                 );
             }
             let writing = queue.start_next_waiting().unwrap();
-            let expected = if present {
+            let expected = if present && !lost {
                 vec![a.clone(), b.clone()]
             } else {
                 vec![b.clone()]
             };
             assert_eq!(queue.items[writing].rows, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_source_delete_keeps_destination_unless_source_is_confirmed() {
+        for result in [Ok(true), Ok(false), Err(anyhow::anyhow!("read failed"))] {
+            let protected = !matches!(result, Ok(true));
+            let error =
+                super::check_source_removal(Err(anyhow::anyhow!("interrupted")), true, async {
+                    result
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.is::<music::UnconfirmedPlaylistWrite>(), protected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skipped_rollback_is_not_reported_as_restored() {
+        let song = TrackId::from("a");
+        for present in [true, false] {
+            let rollback = super::restore_playlist_song(&song, async { Ok(()) }, async {
+                Ok(present.then(|| song.clone()).into_iter().collect())
+            });
+            let error =
+                super::verify_move(async { anyhow::bail!("destination missing") }, rollback)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<super::MoveRecovery>()
+                    .unwrap()
+                    .restored,
+                present
+            );
         }
     }
 
