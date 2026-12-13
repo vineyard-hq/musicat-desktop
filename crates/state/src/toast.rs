@@ -98,6 +98,8 @@ pub struct Toast {
     expired: Option<Run>,
     /// How long the toast stays while nobody holds it, or `None` to stay until dismissed.
     linger: Option<Duration>,
+    /// Whether another toast with the same message can take this one's place.
+    coalesce: bool,
     /// When the clock last started running.
     rest: Instant,
     /// Time the clock already ran before it was last paused.
@@ -121,6 +123,7 @@ impl Toast {
             dismissed: None,
             expired: None,
             single_line: false,
+            coalesce: true,
             linger: match outcome {
                 Outcome::Loading => None,
                 _ => Some(LINGER),
@@ -247,6 +250,12 @@ impl Toast {
         self
     }
 
+    /// Keeps a separate toast when its action belongs to a specific batch.
+    pub fn separate(mut self) -> Self {
+        self.coalesce = false;
+        self
+    }
+
     /// How long a running clock still has to go, or `None` for a toast that never expires.
     fn left(&self) -> Option<Duration> {
         let ran = self.spent + self.rest.elapsed();
@@ -263,15 +272,9 @@ impl Toast {
     }
 
     fn same(&self, other: &Self) -> bool {
-        // Lasting actions may own different batches even when their messages match.
-        if self.linger.is_none() || other.linger.is_none() {
-            match (&self.action, &other.action) {
-                (Some(a), Some(b)) if Rc::ptr_eq(&a.run, &b.run) => {}
-                (None, None) => {}
-                _ => return false,
-            }
-        }
-        self.outcome == other.outcome
+        self.coalesce
+            && other.coalesce
+            && self.outcome == other.outcome
             && self.key == other.key
             && self.name == other.name
             && self.count == other.count
@@ -539,10 +542,19 @@ mod tests {
             Toast::new(Outcome::Failed, "toast-local-delete-cleanup-failed")
                 .count(1)
                 .action("trouble-retry", |_| {})
+                .separate()
                 .lasting()
         };
-        let first = retry();
-        assert!(first.same(&first.clone()));
-        assert!(!first.same(&retry()));
+        assert!(!retry().same(&retry()));
+    }
+
+    #[test]
+    fn repeated_playback_warnings_with_settings_actions_coalesce() {
+        let warning = || {
+            Toast::new(Outcome::Failed, "toast-widevine-failed")
+                .open("nav-settings", Target::PlaybackSettings)
+                .lasting()
+        };
+        assert!(warning().same(&warning()));
     }
 }

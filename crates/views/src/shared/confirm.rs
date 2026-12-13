@@ -370,6 +370,7 @@ fn show_reconcile_failed(
                 })
                 .detach();
             })
+            .separate()
             .lasting(),
         cx,
     );
