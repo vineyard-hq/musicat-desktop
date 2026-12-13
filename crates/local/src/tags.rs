@@ -3,6 +3,7 @@ use std::io::{ErrorKind, Read as _};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -31,6 +32,9 @@ const DRAFT_EXTENSION: usize = 8;
 
 /// Numbers the copies this process makes, so two never share a name.
 static DRAFTS: AtomicU64 = AtomicU64::new(0);
+/// Held across a whole save, so two saves never interleave: a later one never reads a file the
+/// earlier one is about to replace, nor moves its copy over what the earlier one just wrote.
+static SAVING: Mutex<()> = Mutex::new(());
 
 /// The tags the editor and the lyrics read. Pictures are left in the file, since a cover of
 /// several megabytes is none of theirs.
@@ -302,6 +306,12 @@ pub fn write(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<bool> {
     Ok(date_changed)
 }
 
+/// Holds every other save off until the guard drops. A save of several files takes it before it
+/// plans the first, so what it read stays true until its last file is written.
+pub fn saving() -> MutexGuard<'static, ()> {
+    SAVING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Writes the editor's tags as `plan` says.
 pub fn write_planned(path: &Path, tags: &TrackTags, plan: Plan) -> Result<()> {
     let date_changed = plan.date_changed;
@@ -338,23 +348,67 @@ pub fn write_date(path: &Path, value: &str, keep_dates: bool) -> Result<()> {
 /// decoder playing the file keeps reading the audio it opened rather than bytes the new tag has
 /// shifted. Given `times`, the copy takes them before it replaces the file, so its date added in
 /// the library stays where it was. A file that cannot be edited this way is left as it was and the
-/// error says why, rather than rewritten under a decoder.
+/// error says why, rather than rewritten under a decoder. A file with several hard links is edited
+/// where it is instead, since a copy moved over one name would leave the others on the old tags;
+/// a decoder playing it may then stumble once.
 fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> Result<()> {
+    if links(path)? > 1 {
+        edit_in_place(path, &change)?;
+        return keep_times(path, path, times);
+    }
     let draft = Draft::beside(path)?;
     edit_in_place(&draft.path, &change)?;
-    if let Some(times) = times {
-        File::options()
-            .write(true)
-            .open(&draft.path)
-            .and_then(|file| file.set_times(times))
-            .with_context(|| format!("cannot keep the dates of {}", path.display()))?;
-    }
+    keep_times(&draft.path, path, times)?;
     draft.replace().with_context(|| {
         format!(
             "cannot save the tags of {}: the edited copy could not take its place, so it is unchanged",
             path.display()
         )
     })
+}
+
+/// Gives the file at `written` the `times` read from `path` before the write, if any.
+fn keep_times(written: &Path, path: &Path, times: Option<FileTimes>) -> Result<()> {
+    let Some(times) = times else {
+        return Ok(());
+    };
+    File::options()
+        .write(true)
+        .open(written)
+        .and_then(|file| file.set_times(times))
+        .with_context(|| format!("cannot keep the dates of {}", path.display()))
+}
+
+/// How many hard links the file at `path`, or the file a symbolic link there names, has.
+fn links(path: &Path) -> Result<u64> {
+    let context = || format!("cannot read the links of {}", path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path)
+            .map(|meta| meta.nlink())
+            .with_context(context)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = File::open(path).with_context(context)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is open for the duration of the call and `info` is a valid out
+        // pointer.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .with_context(context)?;
+        Ok(u64::from(info.nNumberOfLinks))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = context;
+        Ok(1)
+    }
 }
 
 /// The times a write keeps with `keep_dates`, read before the write opens the file.
@@ -473,18 +527,20 @@ impl Draft {
                 path: draft,
                 target,
             };
-            File::open(&draft.target)
-                .and_then(|mut original| {
-                    #[cfg(windows)]
-                    carry_dacl(&original, &copy)?;
-                    std::io::copy(&mut original, &mut copy)?;
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    carry_attributes(&original, &copy)?;
-                    #[cfg(target_os = "linux")]
-                    mirror_acl(&original, &copy)?;
-                    copy.set_permissions(original.metadata()?.permissions())
-                })
-                .with_context(|| format!("cannot make a copy of {}", path.display()))?;
+            let copied = File::open(&draft.target).and_then(|mut original| {
+                #[cfg(windows)]
+                carry_dacl(&original, &copy)?;
+                std::io::copy(&mut original, &mut copy)?;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                carry_attributes(&original, &copy)?;
+                #[cfg(target_os = "linux")]
+                mirror_acl(&original, &copy)?;
+                copy.set_permissions(original.metadata()?.permissions())
+            });
+            // The handle closes before a failed copy is dropped, since Windows will not remove a
+            // file this handle still holds without sharing.
+            drop(copy);
+            copied.with_context(|| format!("cannot make a copy of {}", path.display()))?;
             return Ok(draft);
         }
         anyhow::bail!("cannot find a free name for a copy of {}", path.display())
@@ -497,10 +553,20 @@ impl Draft {
     }
 }
 
-/// Whether `path` names a copy a tag edit made, which a crash may have left beside the file.
+/// Whether `path` names a copy a tag edit made, which a crash may have left beside the file: the
+/// prefix, a process id, a dash, a serial and at most an extension, so music whose own name only
+/// starts like one is still scanned.
 pub(super) fn is_draft(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(DRAFT_PREFIX.as_bytes()))
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(rest) = name.strip_prefix(DRAFT_PREFIX) else {
+        return false;
+    };
+    let stem = rest.split_once('.').map_or(rest, |(stem, _)| stem);
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    stem.split_once('-')
+        .is_some_and(|(pid, serial)| digits(pid) && digits(serial))
 }
 
 impl Drop for Draft {
@@ -1101,5 +1167,30 @@ pub(super) mod tests {
 
         assert!(link.symlink_metadata().unwrap().is_symlink());
         assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
+    }
+
+    #[test]
+    fn only_a_name_shaped_like_a_copy_is_a_copy() {
+        assert!(is_draft(Path::new("/music/.sonora-draft-412-7.flac")));
+        assert!(is_draft(Path::new("/music/.sonora-draft-412-7")));
+        assert!(!is_draft(Path::new("/music/.sonora-draft-notes.flac")));
+        assert!(!is_draft(Path::new("/music/.sonora-draft-412.flac")));
+        assert!(!is_draft(Path::new("/music/song.flac")));
+    }
+
+    #[test]
+    fn saving_a_hard_linked_file_changes_every_name() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("song.flac");
+        let link = root.path().join("link.flac");
+        flac(&path, &["TITLE=Song"]);
+        std::fs::hard_link(&path, &link).unwrap();
+
+        let mut tags = read(&path).unwrap();
+        tags.title = "Renamed".to_owned();
+        write(&path, &tags, false).unwrap();
+
+        assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
+        assert_eq!(stored(&link).title().as_deref(), Some("Renamed"));
     }
 }
