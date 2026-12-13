@@ -689,23 +689,10 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
             let level = ((level * 100.).round() as u32).to_string();
             lounge.send("setVolume", vec![("volume", level)]).await
         }
-        Command::Enqueue { id, .. } => {
-            let queued = lock(&shared.casts).get_mut(device).is_some_and(|cast| {
-                let queued = cast
-                    .queue
-                    .as_ref()
-                    .is_some_and(|queue| queue.send(id.clone()).is_ok());
-                if queued {
-                    cast.handed.push(id.clone());
-                }
-                queued
-            });
-            if queued {
-                return Ok(());
-            }
-            lounge.enqueue(&id).await?;
-            if let Some(cast) = lock(&shared.casts).get_mut(device) {
-                cast.handed.push(id);
+        Command::Enqueue { id, .. } => enqueue_one(shared, device, &lounge, id).await,
+        Command::EnqueueBatch { ids, .. } => {
+            for id in ids {
+                enqueue_one(shared, device, &lounge, id).await?;
             }
             Ok(())
         }
@@ -715,6 +702,33 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
         | Command::SelectQueue(_)
         | Command::Start(_) => Ok(()),
     }
+}
+
+/// Adds one video to the screen's queue in arrival order, preserving repeats.
+async fn enqueue_one(
+    shared: &Arc<Shared>,
+    device: &str,
+    lounge: &Lounge,
+    id: String,
+) -> Result<()> {
+    let queued = lock(&shared.casts).get_mut(device).is_some_and(|cast| {
+        let queued = cast
+            .queue
+            .as_ref()
+            .is_some_and(|queue| queue.send(id.clone()).is_ok());
+        if queued {
+            cast.handed.push(id.clone());
+        }
+        queued
+    });
+    if queued {
+        return Ok(());
+    }
+    lounge.enqueue(&id).await?;
+    if let Some(cast) = lock(&shared.casts).get_mut(device) {
+        cast.handed.push(id);
+    }
+    Ok(())
 }
 
 /// Sends the devices that run YouTube, and the one whose screen plays what this app handed it.

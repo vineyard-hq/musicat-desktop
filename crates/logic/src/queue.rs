@@ -1394,15 +1394,25 @@ impl<O: Clone + PartialEq> Order<O> {
         }
         // only the collection's own songs belong in its order, or a shuffle would deal a queued,
         // a suggested or a recommended one in a second time
-        let apart: HashSet<_> = self
+        let apart: HashSet<String> = self
             .past
             .iter()
             .chain(&self.current)
             .chain(&self.upcoming)
             .filter(|entry| entry.kind != QueueKind::Context || entry.recommended)
-            .map(|entry| &entry.uid)
+            .map(|entry| entry.source_uid().to_owned())
             .collect();
         self.source.retain(|entry| !apart.contains(&entry.uid));
+        for entry in self
+            .past
+            .iter_mut()
+            .chain(self.current.as_mut())
+            .chain(self.upcoming.iter_mut())
+            .filter(|entry| entry.kind == QueueKind::Queued)
+        {
+            entry.replay_of = None;
+            entry.regenerated = 0;
+        }
         self.suggested += 1;
         self.bump_generation();
         self.changed();
@@ -1532,8 +1542,26 @@ impl<O: Clone + PartialEq> Order<O> {
 
     /// Inserts `entries` at `at`, keeping their order.
     fn insert_entries(&mut self, at: usize, entries: impl IntoIterator<Item = Entry<O>>) {
-        for (offset, entry) in entries.into_iter().enumerate() {
-            self.upcoming.insert(at + offset, entry);
+        let entries: Vec<Entry<O>> = entries.into_iter().collect();
+        if entries.is_empty() {
+            return;
+        }
+        let at = at.min(self.upcoming.len());
+        self.upcoming.reserve(entries.len());
+        if at == self.upcoming.len() {
+            self.upcoming.extend(entries);
+        } else if at <= self.upcoming.len() - at {
+            let head: Vec<Entry<O>> = self.upcoming.drain(..at).collect();
+            for entry in entries.into_iter().rev() {
+                self.upcoming.push_front(entry);
+            }
+            for entry in head.into_iter().rev() {
+                self.upcoming.push_front(entry);
+            }
+        } else {
+            let mut tail = self.upcoming.split_off(at);
+            self.upcoming.extend(entries);
+            self.upcoming.append(&mut tail);
         }
     }
 
@@ -1580,9 +1608,12 @@ impl<O: Clone + PartialEq> Order<O> {
             };
             entry.manual |= promoted;
             // a hand-queued song is no longer the collection's, or a reshuffle would bring it
-            // back from the collection a second time
+            // back from the collection a second time; sever any replay link so repeat all and
+            // saves keep it as a distinct manually queued occurrence
             if entry.kind == QueueKind::Queued {
                 self.source.retain(|kept| kept.uid != entry.source_uid());
+                entry.replay_of = None;
+                entry.regenerated = 0;
             }
         }
         self.changed();
@@ -2969,46 +3000,198 @@ mod tests {
     }
 
     #[test]
-    fn undo_keeps_surviving_original_when_unshuffle_does_not_regenerate_it() {
+    fn undo_keeps_surviving_coexisting_row_when_unshuffle_does_not_regenerate_it() {
         let mut order = super::Order::new(false);
-        order.start(["x", "a", "b"].map(track).to_vec(), 2, Some(()));
+        order.start(["x", "y", "a", "b"].map(track).to_vec(), 3, Some(()));
         order.set_shuffle(true);
         order.select(super::QueuePosition::Past(0));
 
         assert_eq!(order.current().unwrap().name, "x");
-        let original_a_uid = order
+        let original_a = order
             .upcoming
             .iter()
-            .find(|entry| entry.track.name == "a" && entry.replay_of.is_none())
+            .position(|entry| entry.track.name == "a" && entry.replay_of.is_none())
+            .unwrap();
+        let original_a_uid = order.upcoming[original_a].uid.clone();
+        let replay_a_uid = order
+            .upcoming
+            .iter()
+            .find(|entry| entry.track.name == "a" && entry.replay_of.is_some())
             .unwrap()
             .uid
             .clone();
+        assert_ne!(original_a_uid, replay_a_uid);
+
+        order.move_upcoming_to_gap(original_a, 0);
+        assert_eq!(order.upcoming[0].uid, original_a_uid);
+        assert_eq!(order.upcoming[0].kind, super::QueueKind::Queued);
+
+        let removed = order.remove(super::QueuePosition::Upcoming(0)).unwrap();
+        order.set_shuffle(false);
+        assert_eq!(ids(&order.upcoming), ["a", "y", "b"]);
+        assert_eq!(order.upcoming[0].uid, replay_a_uid);
+
+        order.put_back(vec![removed]);
+
+        assert_eq!(ids(&order.upcoming), ["a", "a", "y", "b"]);
+        assert_eq!(order.upcoming[0].uid, original_a_uid);
+        assert_eq!(order.upcoming[1].uid, replay_a_uid);
+        assert_eq!(
+            order.upcoming[0].source_uid(),
+            order.upcoming[1].source_uid()
+        );
+    }
+
+    #[test]
+    fn rewind_preserves_manually_queued_replay_and_normal_shuffle_dedup() {
+        let mut order = super::Order::new(false);
+        order.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        order.set_shuffle(true);
+        order.insert([track("d")], None, super::QueuePlacement::Next);
+
         let replay_a = order
             .upcoming
             .iter()
             .position(|entry| entry.track.name == "a" && entry.replay_of.is_some())
             .unwrap();
-        let replay_a_uid = order.upcoming[replay_a].uid.clone();
-        assert_ne!(original_a_uid, replay_a_uid);
-
         order.move_upcoming_to_gap(replay_a, 0);
-        assert_eq!(order.upcoming[0].uid, replay_a_uid);
+        assert_eq!(ids(&order.upcoming), ["a", "d", "c"]);
         assert_eq!(order.upcoming[0].kind, super::QueueKind::Queued);
+        assert!(order.upcoming[0].replay_of.is_none());
 
-        let removed = order.remove(super::QueuePosition::Upcoming(0)).unwrap();
+        order.rewind();
+        let mut names = ids(&order.upcoming);
+        names.push(order.current().unwrap().name.clone());
+        names.sort();
+        assert_eq!(names, ["a", "a", "b", "c", "d"]);
+
         order.set_shuffle(false);
-        assert_eq!(ids(&order.upcoming), ["a", "b"]);
-        assert_eq!(order.upcoming[0].uid, original_a_uid);
+        assert_eq!(order.current().unwrap().name, "a");
+        assert_eq!(ids(&order.upcoming), ["b", "a", "d", "c"]);
 
-        order.put_back(vec![removed]);
+        // Toggling shuffle after dragging a replay into the manual run neither duplicates it nor
+        // loses it on repeat all.
+        let mut toggled = super::Order::new(false);
+        toggled.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        toggled.set_shuffle(true);
+        toggled.insert([track("d")], None, super::QueuePlacement::Next);
+        let replay_a = toggled
+            .upcoming
+            .iter()
+            .position(|entry| entry.track.name == "a" && entry.replay_of.is_some())
+            .unwrap();
+        toggled.move_upcoming_to_gap(replay_a, 0);
+        toggled.set_shuffle(false);
+        toggled.set_shuffle(true);
+        let mut names = ids(&toggled.upcoming);
+        names.sort();
+        assert_eq!(names, ["a", "c", "d"]);
+        toggled.rewind();
+        let mut names = ids(&toggled.upcoming);
+        names.push(toggled.current().unwrap().name.clone());
+        names.sort();
+        assert_eq!(names, ["a", "a", "b", "c", "d"]);
 
-        assert_eq!(ids(&order.upcoming), ["a", "a", "b"]);
-        assert_eq!(order.upcoming[0].uid, replay_a_uid);
-        assert_eq!(order.upcoming[1].uid, original_a_uid);
-        assert_eq!(
-            order.upcoming[0].source_uid(),
-            order.upcoming[1].source_uid()
+        // An unpromoted shuffle replay still deduplicates on repeat all.
+        let mut plain = super::Order::new(false);
+        plain.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        plain.set_shuffle(true);
+        plain.insert([track("d")], None, super::QueuePlacement::Next);
+        plain.rewind();
+        let mut names = ids(&plain.upcoming);
+        names.push(plain.current().unwrap().name.clone());
+        names.sort();
+        assert_eq!(names, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn bulk_insert_splices_preserving_placement_order_and_kinds() {
+        let mut order = super::Order::new(false);
+        order.start(
+            ["curr", "ctx-0", "ctx-1", "ctx-2"].map(track).to_vec(),
+            0,
+            Some(()),
         );
+        order.suggest(vec![track("sug-0")], ());
+
+        order.insert(
+            [track("next-0"), track("next-1")],
+            None,
+            super::QueuePlacement::Next,
+        );
+        order.insert(
+            [track("end-0"), track("end-1")],
+            None,
+            super::QueuePlacement::End,
+        );
+        order.insert([track("gap-q")], None, super::QueuePlacement::Gap(2));
+        order.insert(
+            [track("gap-c-0"), track("gap-c-1")],
+            None,
+            super::QueuePlacement::Gap(6),
+        );
+        order.insert(
+            [track("last-0"), track("last-1")],
+            None,
+            super::QueuePlacement::Last,
+        );
+        order.insert([track("clamped")], None, super::QueuePlacement::Gap(99));
+        order.insert(Vec::new(), None, super::QueuePlacement::Next);
+
+        assert_eq!(
+            ids(&order.upcoming),
+            [
+                "next-0", "next-1", "gap-q", "end-0", "end-1", "ctx-0", "gap-c-0", "gap-c-1",
+                "ctx-1", "ctx-2", "last-0", "last-1", "clamped", "sug-0",
+            ]
+        );
+        let kinds: Vec<super::QueueKind> = order.upcoming.iter().map(|entry| entry.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                super::QueueKind::Queued,
+                super::QueueKind::Queued,
+                super::QueueKind::Queued,
+                super::QueueKind::Queued,
+                super::QueueKind::Queued,
+                super::QueueKind::Context,
+                super::QueueKind::Context,
+                super::QueueKind::Context,
+                super::QueueKind::Context,
+                super::QueueKind::Context,
+                super::QueueKind::Context,
+                super::QueueKind::Context,
+                super::QueueKind::Context,
+                super::QueueKind::Suggested,
+            ]
+        );
+
+        let mut large = super::Order::<()>::new(false);
+        let base: Vec<Track> = (0..=20_000)
+            .map(|index| track(&index.to_string()))
+            .collect();
+        large.start(base, 0, None);
+
+        let mid: Vec<Track> = (0..20_000)
+            .map(|index| track(&format!("mid-{index}")))
+            .collect();
+        large.insert(mid, None, super::QueuePlacement::Gap(10_000));
+
+        let late: Vec<Track> = (0..20_000)
+            .map(|index| track(&format!("late-{index}")))
+            .collect();
+        large.insert(late, None, super::QueuePlacement::Gap(30_000));
+
+        assert_eq!(large.upcoming.len(), 60_000);
+        assert!(large.upcoming.iter().enumerate().all(|(index, entry)| {
+            let expected = match index {
+                0..10_000 => (index + 1).to_string(),
+                10_000..30_000 => format!("mid-{}", index - 10_000),
+                30_000..50_000 => format!("late-{}", index - 30_000),
+                _ => (index - 40_000 + 1).to_string(),
+            };
+            entry.track.name == expected && entry.kind == super::QueueKind::Context
+        }));
     }
 
     #[test]

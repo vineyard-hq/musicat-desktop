@@ -740,7 +740,9 @@ impl Listening {
                     // a track this queue already has is moved on to, so the rest of it stays
                     match queue.read(cx).upcoming_index(&id) {
                         Some(index) => playback.play_upcoming_at(index, at, cx),
-                        None => playback.start_at(vec![track], 0, None, at, cx),
+                        None => {
+                            playback.start_at(vec![track], 0, None, at, None, cx);
+                        }
                     }
                     if !playing {
                         playback.pause(cx);

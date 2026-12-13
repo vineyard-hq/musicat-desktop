@@ -1427,6 +1427,14 @@ async fn control(session: &Session, device: &str, command: Command) {
                 .await
         }
         Command::Enqueue { id, .. } => remote.enqueue(&track_uri(&id)).await,
+        Command::EnqueueBatch { ids, .. } => {
+            for id in ids {
+                if let Err(error) = remote.enqueue(&track_uri(&id)).await.map_err(sign_in_error) {
+                    log::warn!("connect: cannot control {device}: {error}");
+                }
+            }
+            return;
+        }
         Command::Start(start) => play_from(&remote, &start, session.username(), "").await,
         Command::Volume(level) => remote.volume(volume_word(level)).await,
         _ => return,

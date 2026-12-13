@@ -947,7 +947,7 @@ pub struct Playback {
     saved_generation: u64,
     /// The collection last fetched for a play button, before or after its press.
     warm: Option<Warm>,
-    enqueue: Option<Task<()>>,
+    enqueue: Option<(Option<Origin>, Task<()>)>,
     suggest: Option<Task<()>>,
     /// The track the engine was asked to fetch ahead, so it is asked once.
     preloaded: Option<Preloaded>,
@@ -1940,17 +1940,23 @@ impl Playback {
 
     /// Replaces the queue with `tracks` and plays the one at `index` here from `at`, as another
     /// device handed it over. A seek after `start` would be lost while the track loads. An
-    /// unplayable or offline-unreachable handover is rejected before replacing the local queue.
+    /// unplayable or offline-unreachable handover is rejected before changing shuffle or replacing
+    /// the local queue, returning whether playback started.
     pub(crate) fn start_at(
         &mut self,
         tracks: Vec<Track>,
         index: usize,
         origin: Option<Origin>,
         at: Duration,
+        shuffle: Option<bool>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.accept_start(&tracks, index, false, cx) {
-            return;
+            return false;
+        }
+        if let Some(shuffle) = shuffle {
+            self.queue
+                .update(cx, |queue, cx| queue.set_shuffle(shuffle, cx));
         }
         self.fetch = None;
         self.sought = None;
@@ -1958,10 +1964,11 @@ impl Playback {
             .queue
             .update(cx, |queue, cx| queue.start(tracks, index, origin, cx))
         else {
-            return;
+            return false;
         };
         self.leave_station();
         self.load_from(&track, at, Start::Pick, cx);
+        true
     }
 
     /// Replaces the queue with `tracks` and plays the first playable one, or a random one when
@@ -2245,19 +2252,9 @@ impl Playback {
     /// place there, so they stay behind with a toast saying so.
     fn queue_elsewhere(&self, tracks: &[Track], cx: &mut Context<Self>) -> Option<bool> {
         let (devices, steered) = self.steering(cx)?;
-        let mut kept = false;
-        for track in tracks {
-            match &track.id {
-                Some(TrackId::Provider(id)) => devices.read(cx).control(
-                    &steered.device.id,
-                    Command::Enqueue {
-                        id: id.clone(),
-                        added_by: None,
-                    },
-                ),
-                Some(TrackId::Local(_) | TrackId::Station(_) | TrackId::Outside(_)) => kept = true,
-                None => {}
-            }
+        let (command, kept) = crate::devices::remote_enqueue(tracks);
+        if let Some(command) = command {
+            devices.read(cx).control(&steered.device.id, command);
         }
         if kept {
             Toasts::show(Outcome::Info, "toast-queue-local-elsewhere", cx);
@@ -2592,7 +2589,8 @@ impl Playback {
                 })
             }),
         };
-        self.enqueue = Some(Io::global(cx).load(
+        let queued_origin = origin.clone();
+        let task = Io::global(cx).load(
             load,
             move |this, loaded, cx| {
                 this.enqueue = None;
@@ -2633,7 +2631,8 @@ impl Playback {
                 }
             },
             cx,
-        ));
+        );
+        self.enqueue = Some((queued_origin, task));
     }
 
     /// The collection the current track was queued from. `None` when the user added it on its
@@ -2681,6 +2680,12 @@ impl Playback {
     /// Drops any warmed playlist snapshot or in-flight read invalidated by a confirmed playlist
     /// edit, restarting a pressed fetch so the listener still starts the updated playlist.
     fn on_library_event(&mut self, event: &LibraryEvent, cx: &mut Context<Self>) {
+        if let LibraryEvent::PlaylistGone(id) = event
+            && let Some((Some(origin), _)) = &self.enqueue
+            && origin.is_playlist(id)
+        {
+            self.enqueue = None;
+        }
         if matches!(event, LibraryEvent::TrackUnsaved) {
             self.saved_generation = self.saved_generation.wrapping_add(1);
         }

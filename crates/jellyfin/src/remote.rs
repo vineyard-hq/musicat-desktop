@@ -501,10 +501,17 @@ async fn play(client: &JellyfinClient, data: &serde_json::Value) -> Vec<Command>
         }
     };
     if how == "PlayNext" || how == "PlayLast" {
-        return ids
-            .into_iter()
-            .map(|id| Command::Enqueue { id, added_by: None })
-            .collect();
+        return match ids.len() {
+            0 => Vec::new(),
+            1 => vec![Command::Enqueue {
+                id: ids.remove(0),
+                added_by: None,
+            }],
+            _ => vec![Command::EnqueueBatch {
+                ids,
+                added_by: None,
+            }],
+        };
     }
     if how == "PlayInstantMix"
         && let Some(seed) = ids.first()
@@ -698,6 +705,19 @@ async fn control(client: &JellyfinClient, session: &str, command: Command) -> Re
             format!("/Sessions/{session}/Playing?playCommand=PlayLast&itemIds={id}"),
             None,
         ),
+        Command::EnqueueBatch { ids, .. } => {
+            for chunk in ids.chunks(CARRIED) {
+                let path = format!(
+                    "/Sessions/{session}/Playing?playCommand=PlayLast&itemIds={}",
+                    chunk.join(",")
+                );
+                client
+                    .request(Method::POST, &path, None)
+                    .await
+                    .with_context(|| format!("cannot control the jellyfin session {session}"))?;
+            }
+            return Ok(());
+        }
         Command::Start(start) => {
             return play_on(client, session, &start.state, start.state.position).await;
         }

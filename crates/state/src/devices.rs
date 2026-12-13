@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -6,7 +6,7 @@ use anyhow::Result;
 use gpui::{App, Context, Entity, Task};
 use music::connect::{
     Collection, Command, Connect, Device, Elsewhere, Event, Invite, Jam, Mode, Naming, QueuedTrack,
-    Request, Roster, Snapshot, Start,
+    Repeat, Request, Roster, Snapshot, Start,
 };
 use music::features::Radio;
 use music::{Contributor, Features, ItemId, MusicApi, Track, TrackId};
@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::queue::Reach;
 use crate::{
     AppSettings, ConnectName, Io, Library, Origin, Outcome, Playback, Queue, QueueKind,
-    QueuePosition, QueueSections, Session, SessionEvent, Shelf, Toasts, Whence,
+    QueuePlacement, QueuePosition, QueueSections, Session, SessionEvent, Shelf, Toasts, Whence,
 };
 
 /// How many upcoming tracks Connect reports, few enough not to overload Spotify's web player.
@@ -170,6 +170,69 @@ struct LateSeek {
     asked: Instant,
 }
 
+/// One remote enqueue request waiting for its track metadata and contributor profile.
+#[derive(Clone)]
+struct PendingEnqueue {
+    id: String,
+    added_by: Option<String>,
+    /// Contributor already known at arrival time so cache eviction does not lose them.
+    known: Option<Arc<Contributor>>,
+}
+
+/// Serializes remote enqueue lookups in arrival order without deduplicating repeated track ids.
+/// Only one lookup batch runs at a time; requests arriving while it runs wait in FIFO order.
+struct EnqueueQueue<T = Task<()>> {
+    pending: VecDeque<PendingEnqueue>,
+    in_flight: Option<T>,
+}
+
+impl<T> Default for EnqueueQueue<T> {
+    fn default() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            in_flight: None,
+        }
+    }
+}
+
+impl<T> EnqueueQueue<T> {
+    /// Appends one or more requests in arrival order, preserving repeated track ids.
+    fn push(&mut self, items: impl IntoIterator<Item = PendingEnqueue>) {
+        self.pending.extend(items);
+    }
+
+    /// Claims the next ordered batch to resolve when no lookup is already in flight.
+    fn take_ready(&mut self) -> Option<Vec<PendingEnqueue>> {
+        if self.in_flight.is_some() || self.pending.is_empty() {
+            return None;
+        }
+        Some(self.pending.drain(..).collect())
+    }
+
+    /// Stores the active lookup task for the claimed batch.
+    fn start(&mut self, task: T) {
+        self.in_flight = Some(task);
+    }
+
+    /// Marks the active lookup batch finished so the next queued batch may run.
+    fn finish(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// Drops queued requests and cancels any in-flight lookup on disconnect or sign-out.
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.in_flight = None;
+    }
+}
+
+/// One track resolved for a remote enqueue request, paired with its contributor attribution.
+struct ResolvedEnqueue {
+    track: Track,
+    added_by: Option<String>,
+    known: Option<Arc<Contributor>>,
+}
+
 /// The provider's device network as the app sees it: this app listed as a device, playback
 /// reported to the account's other apps, their commands carried out, and the account's other
 /// devices to hand playback to. Only a provider that has such a network gives it anything to do.
@@ -227,7 +290,7 @@ pub struct Devices {
     /// A seek another device asked for while the song was loading here. It is made once the
     /// song plays, unless another song has taken its place by then.
     seek_due: Option<LateSeek>,
-    queuing: HashMap<String, Task<()>>,
+    queuing: EnqueueQueue,
     liking: HashMap<String, Task<()>>,
     /// Notifies `Playback::ticks` twice a second while another device plays, so its progress is
     /// redrawn.
@@ -302,7 +365,7 @@ impl Devices {
             changing: None,
             filling: None,
             seek_due: None,
-            queuing: HashMap::new(),
+            queuing: EnqueueQueue::default(),
             liking: HashMap::new(),
             ticking: None,
         };
@@ -1497,7 +1560,8 @@ impl Devices {
             Command::Volume(level) => self.here(cx, |playback, cx| playback.set_volume(level, cx)),
             Command::Shuffle(on) => self.queue.update(cx, |queue, cx| queue.set_shuffle(on, cx)),
             Command::Repeat(mode) => self.here(cx, |playback, cx| playback.set_repeat(mode, cx)),
-            Command::Enqueue { id, added_by } => self.enqueue(id, added_by, cx),
+            Command::Enqueue { id, added_by } => self.enqueue(vec![id], added_by, cx),
+            Command::EnqueueBatch { ids, added_by } => self.enqueue(ids, added_by, cx),
             Command::Start(start) => self.start(start, cx),
             Command::SetQueue { upcoming } => self.set_queue(upcoming, cx),
             Command::Released => {
@@ -1511,33 +1575,48 @@ impl Devices {
         }
     }
 
-    fn enqueue(&mut self, id: String, added_by: Option<String>, cx: &mut Context<Self>) {
-        let Some(client) = self.session.read(cx).client() else {
+    /// Queues remote track ids in arrival order, preserving repeated ids across in-flight reads.
+    fn enqueue(&mut self, ids: Vec<String>, added_by: Option<String>, cx: &mut Context<Self>) {
+        if ids.is_empty() || self.session.read(cx).client().is_none() {
             return;
-        };
-        let key = id.clone();
-        let slot = id.clone();
+        }
         // someone known now stays named, even if the people kept start over during the read
         let known = added_by.as_deref().and_then(|adder| self.known(adder));
-        let stranger = added_by.clone().filter(|_| known.is_none());
+        self.queuing.push(ids.into_iter().map(|id| PendingEnqueue {
+            id,
+            added_by: added_by.clone(),
+            known: known.clone(),
+        }));
+        self.drain_enqueues(cx);
+    }
+
+    /// Resolves and applies the next queued remote enqueue batch once no earlier batch is in flight.
+    fn drain_enqueues(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.session.read(cx).client() else {
+            self.queuing.clear();
+            return;
+        };
+        let Some(batch) = self.queuing.take_ready() else {
+            return;
+        };
         let task = self.io.load(
-            read_track(client, id, stranger),
+            read_enqueues(client, batch),
             move |this, found, cx| {
-                this.queuing.remove(&key);
-                match found {
-                    Ok((mut track, person)) => {
-                        this.meet(person);
-                        let added_by =
-                            known.or_else(|| added_by.as_deref().and_then(|id| this.known(id)));
-                        track.meta.edit(|meta| meta.added_by = added_by);
-                        this.here(cx, |playback, cx| playback.enqueue(track, cx))
+                this.queuing.finish();
+                if let Ok((tracks, people)) = found {
+                    this.meet(people);
+                    let ready = resolve_enqueued(tracks, |id| this.known(id));
+                    if !ready.is_empty() {
+                        this.here(cx, |playback, cx| {
+                            playback.enqueue_tracks(ready, None, QueuePlacement::End, cx)
+                        });
                     }
-                    Err(error) => log::warn!("connect: cannot queue {key}: {error:#}"),
                 }
+                this.drain_enqueues(cx);
             },
             cx,
         );
-        self.queuing.insert(slot, task);
+        self.queuing.start(task);
     }
 
     /// Shows a like made in another of the account's apps, reading the track in first when it
@@ -1673,27 +1752,43 @@ impl Devices {
                 }
                 match loaded {
                     Ok((tracks, index, origin, window, gaps)) => {
-                        if restart {
-                            this.claimed = true;
-                            let queue = this.queue.clone();
-                            this.here(cx, |playback, cx| {
-                                if let Some(shuffle) = state.shuffle {
-                                    queue.update(cx, |queue, cx| queue.set_shuffle(shuffle, cx));
+                        let applied = apply_loaded(
+                            &mut (&mut *this, &mut *cx),
+                            restart,
+                            window,
+                            gaps,
+                            |(this, cx)| {
+                                let mut started = false;
+                                this.here(cx, |playback, cx| {
+                                    started = apply_restart(
+                                        &mut (&mut *playback, &mut *cx),
+                                        |(playback, cx)| {
+                                            playback.start_at(
+                                                tracks,
+                                                index,
+                                                origin,
+                                                state.live_position(),
+                                                state.shuffle,
+                                                cx,
+                                            )
+                                        },
+                                        state.repeat,
+                                        state.playing,
+                                        |(playback, cx), repeat| playback.set_repeat(repeat, cx),
+                                        |(playback, cx)| playback.pause(cx),
+                                    );
+                                });
+                                if started {
+                                    this.claimed = true;
                                 }
-                                if let Some(repeat) = state.repeat {
-                                    playback.set_repeat(repeat, cx);
-                                }
-                                playback.start_at(tracks, index, origin, state.live_position(), cx);
-                                if !state.playing {
-                                    playback.pause(cx);
-                                }
-                            });
-                        }
-                        if let Some(window) = window {
-                            this.apply_window(window, reach, cx);
-                        }
-                        if gaps {
-                            this.fill(state.clone(), cx);
+                                started
+                            },
+                            |(this, cx), window| this.apply_window(window, reach, cx),
+                            |(this, cx)| this.fill(state.clone(), cx),
+                        );
+                        if !applied {
+                            this.sent = None;
+                            this.publish(cx);
                         }
                     }
                     Err(error) => {
@@ -1901,18 +1996,183 @@ pub(crate) fn collection_of(origin: &Origin) -> Option<Collection> {
     }
 }
 
-/// Reads a track and, when `adder` is someone the Jam does not list, their profile.
-async fn read_track(
-    client: Arc<dyn MusicApi>,
-    id: String,
-    adder: Option<String>,
-) -> Result<(Track, Option<(String, Arc<Contributor>)>)> {
-    let track = client.track(&id).await?;
-    let person = match adder {
-        Some(adder) => person(&*client, adder).await,
-        None => None,
+/// Builds one ordered Connect enqueue command for `tracks`, preserving repeated ids and reporting
+/// whether any local, station or outside track stayed behind.
+pub(crate) fn remote_enqueue(tracks: &[Track]) -> (Option<Command>, bool) {
+    let mut ids = Vec::new();
+    let mut kept = false;
+    for track in tracks {
+        match &track.id {
+            Some(TrackId::Provider(id)) => ids.push(id.clone()),
+            Some(TrackId::Local(_) | TrackId::Station(_) | TrackId::Outside(_)) => kept = true,
+            None => {}
+        }
+    }
+    let command = match ids.len() {
+        0 => None,
+        1 => Some(Command::Enqueue {
+            id: ids.remove(0),
+            added_by: None,
+        }),
+        _ => Some(Command::EnqueueBatch {
+            ids,
+            added_by: None,
+        }),
     };
-    Ok((track, person))
+    (command, kept)
+}
+
+/// Applies a loaded Connect start or queue edit, rejecting a restart whose target track cannot
+/// start before mutating options, claimed state, or the remote queue window.
+fn apply_loaded<C>(
+    ctx: &mut C,
+    restart: bool,
+    window: Option<RemoteWindow>,
+    gaps: bool,
+    start: impl FnOnce(&mut C) -> bool,
+    apply_window: impl FnOnce(&mut C, RemoteWindow),
+    fill: impl FnOnce(&mut C),
+) -> bool {
+    if restart && !start(ctx) {
+        return false;
+    }
+    if let Some(window) = window {
+        apply_window(ctx, window);
+    }
+    if gaps {
+        fill(ctx);
+    }
+    true
+}
+
+/// Applies a Connect restart's repeat mode and pause state only after playback has started.
+fn apply_restart<C>(
+    ctx: &mut C,
+    start: impl FnOnce(&mut C) -> bool,
+    repeat: Option<Repeat>,
+    playing: bool,
+    set_repeat: impl FnOnce(&mut C, Repeat),
+    pause: impl FnOnce(&mut C),
+) -> bool {
+    if !start(ctx) {
+        return false;
+    }
+    if let Some(repeat) = repeat {
+        set_repeat(ctx, repeat);
+    }
+    if !playing {
+        pause(ctx);
+    }
+    true
+}
+
+/// Reads unique tracks and unknown contributor profiles for an ordered remote enqueue batch,
+/// then reconstructs the resolved tracks in arrival order with repeats preserved.
+async fn read_enqueues(
+    client: Arc<dyn MusicApi>,
+    batch: Vec<PendingEnqueue>,
+) -> Result<(Vec<ResolvedEnqueue>, Vec<(String, Arc<Contributor>)>)> {
+    Ok(read_enqueues_with(
+        batch,
+        |id| {
+            let client = client.clone();
+            async move { client.track(&id).await }
+        },
+        |ids| {
+            let client = client.clone();
+            async move { client.tracks_by_id(&ids).await }
+        },
+        |adder| {
+            let client = client.clone();
+            async move { person(&*client, adder).await }
+        },
+    )
+    .await)
+}
+
+async fn read_enqueues_with<FT, FTB, FP>(
+    batch: Vec<PendingEnqueue>,
+    mut read_track: impl FnMut(String) -> FT,
+    mut read_tracks: impl FnMut(Vec<String>) -> FTB,
+    mut read_person: impl FnMut(String) -> FP,
+) -> (Vec<ResolvedEnqueue>, Vec<(String, Arc<Contributor>)>)
+where
+    FT: Future<Output = Result<Track>>,
+    FTB: Future<Output = Result<HashMap<String, Track>>>,
+    FP: Future<Output = Option<(String, Arc<Contributor>)>>,
+{
+    let unique_ids: Vec<String> = {
+        let mut seen = HashSet::new();
+        batch
+            .iter()
+            .map(|item| &item.id)
+            .filter(|id| seen.insert(id.as_str()))
+            .cloned()
+            .collect()
+    };
+    let batched = unique_ids.len() > 1;
+    let mut tracks = HashMap::new();
+    match unique_ids.len() {
+        0 => {}
+        1 => {
+            let id = unique_ids.into_iter().next().unwrap_or_default();
+            match read_track(id.clone()).await {
+                Ok(track) => {
+                    tracks.insert(id, track);
+                }
+                Err(error) => log::warn!("connect: cannot queue {id}: {error:#}"),
+            }
+        }
+        _ => match read_tracks(unique_ids).await {
+            Ok(found) => tracks = found,
+            Err(error) => log::warn!("connect: cannot read queued tracks: {error:#}"),
+        },
+    }
+    let mut people = Vec::new();
+    {
+        let mut seen_strangers = HashSet::new();
+        for item in &batch {
+            if item.known.is_none()
+                && tracks.contains_key(&item.id)
+                && let Some(adder) = item.added_by.as_ref()
+                && seen_strangers.insert(adder.as_str())
+            {
+                people.extend(read_person(adder.clone()).await);
+            }
+        }
+    }
+    let mut resolved = Vec::with_capacity(batch.len());
+    for item in batch {
+        let Some(track) = tracks.get(&item.id).cloned() else {
+            if batched {
+                log::warn!("connect: cannot queue {}", item.id);
+            }
+            continue;
+        };
+        resolved.push(ResolvedEnqueue {
+            track,
+            added_by: item.added_by,
+            known: item.known,
+        });
+    }
+    (resolved, people)
+}
+
+/// Attaches each resolved track's contributor attribution while preserving batch order.
+fn resolve_enqueued(
+    resolved: Vec<ResolvedEnqueue>,
+    mut known: impl FnMut(&str) -> Option<Arc<Contributor>>,
+) -> Vec<Track> {
+    resolved
+        .into_iter()
+        .map(|mut item| {
+            let added_by = item
+                .known
+                .or_else(|| item.added_by.as_deref().and_then(&mut known));
+            item.track.meta.edit(|meta| meta.added_by = added_by);
+            item.track
+        })
+        .collect()
 }
 
 /// The profile of someone a queue names by an id the Jam's members do not list, keyed by that id.
@@ -2195,4 +2455,408 @@ fn jumped(state: &Snapshot, row: &QueuedTrack, forward: bool) -> Option<Snapshot
     jump.index = None;
     jump.playing = true;
     Some(seeked(&jump, Duration::ZERO))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use anyhow::anyhow;
+    use futures::StreamExt as _;
+    use music::connect::{Command, QueuedTrack, Repeat};
+    use music::{Contributor, Track, TrackId};
+
+    use super::{
+        EnqueueQueue, PendingEnqueue, RemoteWindow, apply_loaded, apply_restart,
+        read_enqueues_with, remote_enqueue, resolve_enqueued,
+    };
+
+    fn provider_track(id: &str) -> Track {
+        Track {
+            id: Some(TrackId::Provider(id.to_owned())),
+            name: format!("Track {id}"),
+            ..Track::default()
+        }
+    }
+
+    fn contributor(id: &str, name: &str) -> Arc<Contributor> {
+        Arc::new(Contributor {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            avatar: None,
+        })
+    }
+
+    #[test]
+    fn remote_enqueue_batches_ordered_selection_with_repeats_and_local_filter() {
+        assert_eq!(remote_enqueue(&[]), (None, false));
+
+        let single = [provider_track("a")];
+        assert_eq!(
+            remote_enqueue(&single),
+            (
+                Some(Command::Enqueue {
+                    id: "a".to_owned(),
+                    added_by: None,
+                }),
+                false,
+            )
+        );
+
+        let repeated = [
+            provider_track("a"),
+            provider_track("b"),
+            provider_track("a"),
+        ];
+        assert_eq!(
+            remote_enqueue(&repeated),
+            (
+                Some(Command::EnqueueBatch {
+                    ids: vec!["a".to_owned(), "b".to_owned(), "a".to_owned()],
+                    added_by: None,
+                }),
+                false,
+            )
+        );
+
+        let mixed = [
+            provider_track("first"),
+            Track {
+                id: Some(TrackId::Local(PathBuf::from("/local.flac"))),
+                ..Track::default()
+            },
+            provider_track("second"),
+            Track {
+                id: Some(TrackId::Station("https://radio.example/stream".to_owned())),
+                ..Track::default()
+            },
+            Track {
+                id: Some(TrackId::outside("youtube", "abc")),
+                ..Track::default()
+            },
+            Track::default(),
+            provider_track("first"),
+        ];
+        assert_eq!(
+            remote_enqueue(&mixed),
+            (
+                Some(Command::EnqueueBatch {
+                    ids: vec!["first".to_owned(), "second".to_owned(), "first".to_owned()],
+                    added_by: None,
+                }),
+                true,
+            )
+        );
+
+        let local_only = [Track {
+            id: Some(TrackId::Local(PathBuf::from("/only.flac"))),
+            ..Track::default()
+        }];
+        assert_eq!(remote_enqueue(&local_only), (None, true));
+    }
+
+    #[test]
+    fn enqueue_queue_serializes_batches_and_preserves_repeated_ids() {
+        let item = |id: &str| PendingEnqueue {
+            id: id.to_owned(),
+            added_by: None,
+            known: None,
+        };
+        let mut queue = EnqueueQueue::<usize>::default();
+        assert!(queue.take_ready().is_none());
+
+        queue.push([item("a")]);
+        let first = queue.take_ready().expect("first batch should start");
+        assert_eq!(
+            first
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        queue.start(1);
+
+        // Arriving tracks, including another copy of the in-flight id, wait in FIFO order.
+        queue.push([item("b")]);
+        queue.push([item("a")]);
+        assert!(queue.take_ready().is_none());
+
+        queue.finish();
+        let next = queue.take_ready().expect("queued batch should drain next");
+        assert_eq!(
+            next.iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"]
+        );
+        queue.start(2);
+
+        queue.push([item("c")]);
+        queue.clear();
+        assert!(queue.take_ready().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_enqueues_preserves_order_repeats_and_contributors_despite_out_of_order_lookups() {
+        let bob = contributor("u2", "Bob");
+        let batch = vec![
+            PendingEnqueue {
+                id: "slow".to_owned(),
+                added_by: Some("u1".to_owned()),
+                known: None,
+            },
+            PendingEnqueue {
+                id: "fast".to_owned(),
+                added_by: None,
+                known: None,
+            },
+            PendingEnqueue {
+                id: "slow".to_owned(),
+                added_by: Some("u2".to_owned()),
+                known: Some(bob),
+            },
+            PendingEnqueue {
+                id: "slow".to_owned(),
+                added_by: Some("u1".to_owned()),
+                known: None,
+            },
+        ];
+        let single_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let batch_calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let person_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let (resolved, people) = read_enqueues_with(
+            batch,
+            {
+                let single_calls = single_calls.clone();
+                move |id| {
+                    single_calls.lock().unwrap().push(id.clone());
+                    async move { Ok(provider_track(&id)) }
+                }
+            },
+            {
+                let batch_calls = batch_calls.clone();
+                move |ids| {
+                    batch_calls.lock().unwrap().push(ids.clone());
+                    async move {
+                        let found: HashMap<String, Track> = futures::stream::iter(ids)
+                            .map(|id| async move {
+                                if id == "slow" {
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                }
+                                let track = provider_track(&id);
+                                (id, track)
+                            })
+                            .buffer_unordered(8)
+                            .collect()
+                            .await;
+                        Ok(found)
+                    }
+                }
+            },
+            {
+                let person_calls = person_calls.clone();
+                move |adder| {
+                    person_calls.lock().unwrap().push(adder.clone());
+                    async move {
+                        let person = contributor(&adder, "Alice");
+                        Some((adder, person))
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(single_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            *batch_calls.lock().unwrap(),
+            vec![vec!["slow".to_owned(), "fast".to_owned()]]
+        );
+        assert_eq!(*person_calls.lock().unwrap(), vec!["u1".to_owned()]);
+
+        let known_people: HashMap<String, Arc<Contributor>> = people.into_iter().collect();
+        let ready = resolve_enqueued(resolved, |id| known_people.get(id).cloned());
+        let ids: Vec<_> = ready.iter().filter_map(Track::provider_id).collect();
+        assert_eq!(ids, vec!["slow", "fast", "slow", "slow"]);
+        let adders: Vec<_> = ready
+            .iter()
+            .map(|track| {
+                track
+                    .meta
+                    .added_by
+                    .as_ref()
+                    .map(|person| person.name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            adders,
+            vec![Some("Alice"), None, Some("Bob"), Some("Alice")]
+        );
+
+        // Repeated occurrences of a single track fetch once and still emit every occurrence.
+        let repeat_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (resolved, _) = read_enqueues_with(
+            vec![
+                PendingEnqueue {
+                    id: "same".to_owned(),
+                    added_by: None,
+                    known: None,
+                },
+                PendingEnqueue {
+                    id: "same".to_owned(),
+                    added_by: None,
+                    known: None,
+                },
+            ],
+            {
+                let repeat_calls = repeat_calls.clone();
+                move |id| {
+                    repeat_calls.lock().unwrap().push(id.clone());
+                    async move { Ok(provider_track(&id)) }
+                }
+            },
+            |_| async { Err(anyhow!("batch read should not run for one unique id")) },
+            |_| async { None },
+        )
+        .await;
+        assert_eq!(*repeat_calls.lock().unwrap(), vec!["same".to_owned()]);
+        let repeated = resolve_enqueued(resolved, |_| None);
+        assert_eq!(
+            repeated
+                .iter()
+                .filter_map(Track::provider_id)
+                .collect::<Vec<_>>(),
+            vec!["same", "same"]
+        );
+
+        // An unavailable track is skipped without dropping or reordering surviving entries.
+        let (resolved, _) = read_enqueues_with(
+            vec![
+                PendingEnqueue {
+                    id: "first".to_owned(),
+                    added_by: None,
+                    known: None,
+                },
+                PendingEnqueue {
+                    id: "missing".to_owned(),
+                    added_by: None,
+                    known: None,
+                },
+                PendingEnqueue {
+                    id: "last".to_owned(),
+                    added_by: None,
+                    known: None,
+                },
+            ],
+            |_| async { Err(anyhow!("unused")) },
+            |_| async {
+                Ok(HashMap::from([
+                    ("first".to_owned(), provider_track("first")),
+                    ("last".to_owned(), provider_track("last")),
+                ]))
+            },
+            |_| async { None },
+        )
+        .await;
+        let surviving = resolve_enqueued(resolved, |_| None);
+        assert_eq!(
+            surviving
+                .iter()
+                .filter_map(Track::provider_id)
+                .collect::<Vec<_>>(),
+            vec!["first", "last"]
+        );
+    }
+
+    #[test]
+    fn rejected_connect_restart_leaves_options_and_window_untouched() {
+        let sample_window = || -> RemoteWindow {
+            (
+                vec![(
+                    provider_track("prev"),
+                    QueuedTrack::new("prev".to_owned(), false),
+                )],
+                Some(QueuedTrack::new("cur".to_owned(), false)),
+                vec![(
+                    provider_track("next"),
+                    QueuedTrack::new("next".to_owned(), true),
+                )],
+            )
+        };
+
+        let mut events = Vec::new();
+        let applied = apply_loaded(
+            &mut events,
+            true,
+            Some(sample_window()),
+            true,
+            |events| {
+                apply_restart(
+                    events,
+                    |events| {
+                        events.push("start");
+                        false
+                    },
+                    Some(Repeat::All),
+                    false,
+                    |events, _| events.push("repeat"),
+                    |events| events.push("pause"),
+                )
+            },
+            |events, _| events.push("window"),
+            |events| events.push("fill"),
+        );
+        assert!(!applied);
+        assert_eq!(events, vec!["start"]);
+
+        let mut events = Vec::new();
+        let mut applied_repeat = None;
+        let applied = apply_loaded(
+            &mut (&mut events, &mut applied_repeat),
+            true,
+            Some(sample_window()),
+            true,
+            |state| {
+                apply_restart(
+                    state,
+                    |(events, _)| {
+                        events.push("start");
+                        true
+                    },
+                    Some(Repeat::One),
+                    false,
+                    |(events, applied_repeat), repeat| {
+                        **applied_repeat = Some(repeat);
+                        events.push("repeat");
+                    },
+                    |(events, _)| events.push("pause"),
+                )
+            },
+            |(events, _), _| events.push("window"),
+            |(events, _)| events.push("fill"),
+        );
+        assert!(applied);
+        assert_eq!(applied_repeat, Some(Repeat::One));
+        assert_eq!(events, vec!["start", "repeat", "pause", "window", "fill"]);
+
+        // A non-restart queue edit applies its window without calling start.
+        let mut events = Vec::new();
+        let applied = apply_loaded(
+            &mut events,
+            false,
+            Some(sample_window()),
+            false,
+            |events| {
+                events.push("start");
+                false
+            },
+            |events, _| events.push("window"),
+            |events| events.push("fill"),
+        );
+        assert!(applied);
+        assert_eq!(events, vec!["window"]);
+    }
 }
