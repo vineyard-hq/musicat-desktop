@@ -146,6 +146,25 @@ impl Queue {
         self.edit(cx, |order| order.revive(resume))
     }
 
+    /// Restores an exact synced playback queue (`past`, `current`, `upcoming`) in order without
+    /// reshuffling, leaving local origins unset.
+    pub(crate) fn restore_synced(
+        &mut self,
+        past: Vec<Track>,
+        current: Track,
+        upcoming: Vec<Track>,
+        cx: &mut Context<Self>,
+    ) -> Option<Track> {
+        let current = sync_stub(current)?;
+        let resume = Resume {
+            current: Some(current),
+            past: past.into_iter().filter_map(sync_stub).collect(),
+            upcoming: upcoming.into_iter().filter_map(sync_stub).collect(),
+            ..Resume::default()
+        };
+        self.revive(resume, cx)
+    }
+
     /// Replaces the suggestions with `tracks` from the radio `origin`.
     pub fn suggest(&mut self, tracks: Vec<Track>, origin: Origin, cx: &mut Context<Self>) {
         self.edit(cx, |order| order.suggest(tracks, origin));
@@ -352,4 +371,26 @@ impl Queue {
     pub fn select(&mut self, position: QueuePosition, cx: &mut Context<Self>) -> Option<Track> {
         self.edit(cx, |order| order.select(position))
     }
+}
+
+/// Turns a synced catalog track into a [`Stub`] for [`Order::revive`], preserving its display
+/// fields without local provenance.
+fn sync_stub(track: Track) -> Option<Stub> {
+    Some(Stub {
+        id: track.id?,
+        name: track.name,
+        artists: track.artists,
+        credited: track.artist_refs,
+        album: track.album,
+        album_artist: track.album_artist,
+        album_id: track.album_id,
+        cover: track.cover,
+        seconds: track.duration.as_secs_f32(),
+        explicit: track.explicit,
+        from: None,
+        kind: QueueKind::Context,
+        recommended: false,
+        released: track.release_date,
+        ai: track.meta.ai,
+    })
 }

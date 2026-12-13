@@ -20,15 +20,15 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
-    ManagedPlaylistCovers, OutsideInPlaylists, PlaylistManagement, PlaylistOrder, PlaylistPatch,
-    SongFavorites,
+    HistorySync, ManagedPlaylistCovers, OutsideInPlaylists, PlaybackSync, PlaylistManagement,
+    PlaylistOrder, PlaylistPatch, SongFavorites,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
-    Conflict, CoverSize, Credit, Feed, Found, Genre, GenreDetail, GenreSection, Gone, HomeFeed,
-    ItemId, MediaKind, MusicApi, Playlist, PlaylistDetail, PlaylistPreview, ProviderSession,
-    SavedArtist, SearchPart, Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId,
-    UserProfile,
+    Conflict, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail, GenreSection, Gone,
+    HomeFeed, ItemId, MediaKind, MusicApi, Playlist, PlaylistDetail, PlaylistPreview,
+    ProviderSession, SavedArtist, SearchPart, Shape, SignInFailure, SignInProblem, Throttled,
+    Track, TrackId, UserProfile,
 };
 use reqwest::header::ACCEPT;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 mod covers;
 mod library;
+mod sync;
 
 /// How long one request to the API may take, and how long it may take to connect.
 const REQUEST_WAIT: Duration = Duration::from_secs(20);
@@ -114,30 +115,66 @@ pub(crate) fn session(
     let playlist_management = account.playlist_management;
     let managed_playlist_covers =
         supports_playlist_covers(account.playlist_management, account.playlist_covers);
-    let api = AccountApi(Arc::new(Inner {
-        account,
-        base: config.api,
+    let client = ApiClient::new(account, config.api);
+    let api = Arc::new(AccountApi(Arc::new(Inner {
+        client: client.clone(),
         catalog: catalog.api,
-        rejected: AtomicBool::new(false),
         removed: Mutex::default(),
         covers,
-    }));
+    })));
+    let features = register_sync(
+        catalog
+            .features
+            .with::<dyn OutsideInPlaylists>(api.clone())
+            .with::<dyn PlaylistOrder>(api.clone())
+            .with::<dyn SongFavorites>(api.clone())
+            .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
+            .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone()),
+        &client,
+    );
     ProviderSession {
         profile,
-        features: catalog
-            .features
-            .with::<dyn OutsideInPlaylists>(Arc::new(api.clone()))
-            .with::<dyn PlaylistOrder>(Arc::new(api.clone()))
-            .with::<dyn SongFavorites>(Arc::new(api.clone()))
-            .with_if::<dyn PlaylistManagement>(playlist_management, || Arc::new(api.clone()))
-            .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || {
-                Arc::new(api.clone())
-            }),
-        api: Arc::new(api),
+        features,
+        api,
         playback: catalog.playback,
         shape: Shape::Saved,
         authenticated: true,
     }
+}
+
+/// Registers cross-device sync features on `features` only when the account's API advertises
+/// `playback_sync` in `GET /me`.
+pub(super) fn register_sync(features: Features, client: &ApiClient) -> Features {
+    if !client.playback_sync() {
+        return features;
+    }
+    let sync = Arc::new(sync::SyncApi::new(client.clone()));
+    features
+        .with::<dyn HistorySync>(sync.clone())
+        .with::<dyn PlaybackSync>(sync)
+}
+
+/// Shared authenticated transport to the Musicat API. Clones share one account and one
+/// credential-rejection flag across playlists, library and cross-device sync.
+#[derive(Clone)]
+pub(super) struct ApiClient(Arc<ClientInner>);
+
+struct ClientInner {
+    credentials: Credentials,
+    /// The API's base address with no trailing slash.
+    base: String,
+    /// Whether the sign-in service or the API turned the account's credentials away, which
+    /// makes the session stale so the app restores it, or asks for a new sign-in.
+    rejected: AtomicBool,
+}
+
+enum Credentials {
+    Account(identity::Account),
+    #[cfg(test)]
+    Test {
+        token: String,
+        playback_sync: bool,
+    },
 }
 
 /// The Musicat API as the signed-in account sees it. Clones share the account.
@@ -145,15 +182,10 @@ pub(crate) fn session(
 struct AccountApi(Arc<Inner>);
 
 struct Inner {
-    account: identity::Account,
-    /// The API's base address with no trailing slash.
-    base: String,
+    client: ApiClient,
     /// The public catalogue every read beyond the account's own playlists goes to. It is a guest
     /// client, so it is never handed the account's token or a Musicat playlist id.
     catalog: Arc<dyn MusicApi>,
-    /// Whether the sign-in service or the API turned the account's credentials away, which
-    /// makes the session stale so the app restores it, or asks for a new sign-in.
-    rejected: AtomicBool,
     /// The rows this account's removals took out, kept so an Undo puts a song back exactly as it
     /// was, artist ids included, which the page's [`Track`] does not carry.
     removed: Mutex<Removed>,
@@ -258,11 +290,11 @@ struct Deleted {
 
 /// What the API says when it refuses.
 #[derive(Default, Deserialize)]
-struct Refusal {
+pub(super) struct Refusal {
     #[serde(default)]
-    error: String,
+    pub(super) error: String,
     #[serde(default)]
-    message: String,
+    pub(super) message: String,
 }
 
 /// Where a playlist id read at the boundary lives. A Musicat id, which is a UUID, is one of the
@@ -274,7 +306,114 @@ enum Held<'a> {
     Catalog(&'a str),
 }
 
-impl AccountApi {
+impl ApiClient {
+    fn new(account: identity::Account, base: String) -> Self {
+        Self(Arc::new(ClientInner {
+            credentials: Credentials::Account(account),
+            base,
+            rejected: AtomicBool::new(false),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(base: String, token: impl Into<String>, playback_sync: bool) -> Self {
+        Self(Arc::new(ClientInner {
+            credentials: Credentials::Test {
+                token: token.into(),
+                playback_sync,
+            },
+            base,
+            rejected: AtomicBool::new(false),
+        }))
+    }
+
+    pub(super) fn alive(&self) -> bool {
+        !self.0.rejected.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn library_sync(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.library_sync,
+            #[cfg(test)]
+            Credentials::Test { .. } => false,
+        }
+    }
+
+    pub(super) fn playback_sync(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.playback_sync,
+            #[cfg(test)]
+            Credentials::Test { playback_sync, .. } => *playback_sync,
+        }
+    }
+
+    fn playlist_management(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.playlist_management,
+            #[cfg(test)]
+            Credentials::Test { .. } => false,
+        }
+    }
+
+    fn playlist_covers(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.playlist_covers,
+            #[cfg(test)]
+            Credentials::Test { .. } => false,
+        }
+    }
+
+    fn account_id(&self) -> &str {
+        match &self.0.credentials {
+            Credentials::Account(account) => &account.id,
+            #[cfg(test)]
+            Credentials::Test { .. } => "test-account",
+        }
+    }
+
+    fn account_label(&self) -> &str {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.label(),
+            #[cfg(test)]
+            Credentials::Test { .. } => "Test",
+        }
+    }
+
+    pub(super) fn base(&self) -> &str {
+        &self.0.base
+    }
+
+    pub(super) fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.0.base)
+    }
+
+    /// Marks the shared session credentials as rejected so the app restores or signs in again.
+    pub(super) fn mark_rejected(&self) {
+        self.0.rejected.store(true, Ordering::Relaxed);
+    }
+
+    async fn bearer(&self) -> Result<String> {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.bearer().await,
+            #[cfg(test)]
+            Credentials::Test { token, .. } => Ok(token.clone()),
+        }
+    }
+
+    /// A bearer token for the Musicat API, marking the shared client rejected when the sign-in
+    /// has ended.
+    pub(super) async fn access_token(&self) -> Result<String> {
+        match self.bearer().await {
+            Ok(token) => Ok(token),
+            // the sign-in has ended, so the app asks for a new one
+            Err(error) if identity::Problem::of(&error) == Some(identity::Problem::Refused) => {
+                self.mark_rejected();
+                Err(error.context(SignInFailure(SignInProblem::Credentials)))
+            }
+            Err(error) => Err(error.context("cannot sign in to the musicat api")),
+        }
+    }
+
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.send(http()?.get(self.url(path))).await
     }
@@ -289,6 +428,53 @@ impl AccountApi {
             .await
     }
 
+    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+        self.send_refusing(request, refused).await
+    }
+
+    /// Sends `request` with the account's access token and reads the answer, turning a refusal
+    /// into an error through `on_refusal`.
+    pub(super) async fn send_refusing<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
+    ) -> Result<T> {
+        let token = self.access_token().await?;
+        let response = request
+            .header(ACCEPT, "application/json")
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("cannot reach the musicat api")?;
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json()
+                .await
+                .context("cannot read the musicat api's answer");
+        }
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            self.mark_rejected();
+        }
+        let refusal = response.json().await.unwrap_or_default();
+        Err(on_refusal(status, refusal))
+    }
+}
+
+impl AccountApi {
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.0.client.get(path).await
+    }
+
+    async fn write<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        self.0.client.write(method, path, body).await
+    }
+
     fn removed(&self) -> std::sync::MutexGuard<'_, Removed> {
         self.0
             .removed
@@ -296,37 +482,11 @@ impl AccountApi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.0.base)
-    }
-
-    /// Sends `request` with the account's access token and reads the answer, turning a refusal
-    /// into an error that says why.
-    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
-        let token = match self.0.account.bearer().await {
-            Ok(token) => token,
-            // the sign-in has ended, so the app asks for a new one
-            Err(error) if identity::Problem::of(&error) == Some(identity::Problem::Refused) => {
-                self.0.rejected.store(true, Ordering::Relaxed);
-                return Err(error.context(SignInFailure(SignInProblem::Credentials)));
-            }
-            Err(error) => return Err(error.context("cannot sign in to the musicat api")),
-        };
-        send_bearer(request, &token).await.inspect_err(|error| {
-            if error
-                .downcast_ref::<SignInFailure>()
-                .is_some_and(|failure| failure.0 == SignInProblem::Credentials)
-            {
-                self.0.rejected.store(true, Ordering::Relaxed);
-            }
-        })
-    }
-
     /// Refuses a playlist metadata or deletion write when the API does not advertise playlist
     /// management, before anything is sent.
     fn playlist_management(&self) -> Result<()> {
         anyhow::ensure!(
-            self.0.account.playlist_management,
+            self.0.client.playlist_management(),
             "the musicat account does not support playlist management"
         );
         Ok(())
@@ -337,8 +497,8 @@ impl AccountApi {
     fn managed_playlist_covers(&self) -> Result<()> {
         anyhow::ensure!(
             supports_playlist_covers(
-                self.0.account.playlist_management,
-                self.0.account.playlist_covers,
+                self.0.client.playlist_management(),
+                self.0.client.playlist_covers(),
             ),
             "the musicat account does not support playlist covers"
         );
@@ -386,8 +546,8 @@ impl AccountApi {
             id: ItemId::provider(summary.id),
             name: summary.name,
             description: clean_description(summary.description),
-            owner: self.0.account.label().to_owned(),
-            owner_id: self.0.account.id.clone(),
+            owner: self.0.client.account_label().to_owned(),
+            owner_id: self.0.client.account_id().to_owned(),
             owned: true,
             cover,
             track_count: summary.track_count,
@@ -485,7 +645,7 @@ impl MusicApi for AccountApi {
     /// Stale once the credentials were turned away, so the heartbeat restores the session from
     /// the keychain. A request that only failed to get through leaves it alive.
     fn alive(&self) -> bool {
-        !self.0.rejected.load(Ordering::Relaxed)
+        self.0.client.alive()
     }
 
     fn cover_at(&self, cover: &str, size: CoverSize) -> Option<String> {
@@ -506,8 +666,8 @@ impl MusicApi for AccountApi {
 
     async fn profile(&self) -> Result<UserProfile> {
         Ok(UserProfile {
-            id: self.0.account.id.clone(),
-            display_name: self.0.account.label().to_owned(),
+            id: self.0.client.account_id().to_owned(),
+            display_name: self.0.client.account_label().to_owned(),
             avatar: None,
         })
     }
@@ -871,7 +1031,7 @@ impl PlaylistOrder for AccountApi {
 #[async_trait]
 impl PlaylistManagement for AccountApi {
     fn manages(&self, playlist_id: &str) -> bool {
-        manages_playlist(self.0.account.playlist_management, playlist_id)
+        manages_playlist(self.0.client.playlist_management(), playlist_id)
     }
 
     fn name_limit(&self) -> usize {
@@ -1186,7 +1346,7 @@ impl Removed {
 
 /// The client every request goes through: no redirects, so the token never follows one, and
 /// bounded waits.
-fn http() -> Result<&'static Client> {
+pub(super) fn http() -> Result<&'static Client> {
     static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -1199,26 +1359,6 @@ fn http() -> Result<&'static Client> {
         })
         .as_ref()
         .map_err(|error| anyhow!("cannot build the musicat api client: {error}"))
-}
-
-/// Sends `request` with `token` as its bearer credential and parses the JSON answer, turning any
-/// non-success status into a typed error through [`refused`].
-async fn send_bearer<T: DeserializeOwned>(request: RequestBuilder, token: &str) -> Result<T> {
-    let response = request
-        .header(ACCEPT, "application/json")
-        .bearer_auth(token)
-        .send()
-        .await
-        .context("cannot reach the musicat api")?;
-    let status = response.status();
-    if status.is_success() {
-        return response
-            .json()
-            .await
-            .context("cannot read the musicat api's answer");
-    }
-    let refusal = response.json().await.unwrap_or_default();
-    Err(refused(status, refusal))
 }
 
 /// Whether a Musicat account with `playlist_management` manages `playlist_id`: only when the API
@@ -1304,8 +1444,13 @@ fn playlist_uuid(id: &str) -> Result<Uuid> {
     Uuid::parse_str(id).context("not a musicat playlist id")
 }
 
-/// What a refusal of the API means, as an error a caller can act on.
-fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
+/// Builds an error from an API refusal, attaching shared auth and rate-limit contexts before
+/// handing other statuses to `map`.
+pub(super) fn refusal_with(
+    status: StatusCode,
+    refusal: Refusal,
+    map: fn(StatusCode, anyhow::Error) -> anyhow::Error,
+) -> anyhow::Error {
     let said = anyhow!(
         "the musicat api answered {status}: {} {}",
         refusal.error,
@@ -1315,11 +1460,19 @@ fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             said.context(SignInFailure(SignInProblem::Credentials))
         }
+        StatusCode::TOO_MANY_REQUESTS => said.context(Throttled),
+        _ => map(status, said),
+    }
+}
+
+/// What a refusal of the API means on playlist and library routes, as an error a caller can act
+/// on.
+fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
+    refusal_with(status, refusal, |status, said| match status {
         StatusCode::NOT_FOUND => said.context(Gone),
         StatusCode::CONFLICT => said.context(Conflict),
-        StatusCode::TOO_MANY_REQUESTS => said.context(Throttled),
         _ => said,
-    }
+    })
 }
 
 /// `rows` with `added` at the end, each song the list holds already left where it is. `None`
@@ -2178,8 +2331,8 @@ mod tests {
             seen
         });
 
-        let client = http().unwrap();
-        let url = format!("{base}/playlists/{playlist_id}");
+        let client = ApiClient::for_test(base, "tok-1", false);
+        let path = format!("/playlists/{playlist_id}");
         let rev3 = 3u32.to_be_bytes();
 
         // 1. PATCH succeeds and returns full playlist at revision 4 with cleared description.
@@ -2191,38 +2344,28 @@ mod tests {
             },
         )
         .unwrap();
-        let sheet: Sheet = send_bearer(client.request(Method::PATCH, &url).json(&patch), "tok-1")
-            .await
-            .unwrap();
+        let sheet: Sheet = client.write(Method::PATCH, &path, &patch).await.unwrap();
         assert_eq!(sheet.name, "Renamed");
         assert_eq!(sheet.description, None);
         assert_eq!(sheet.revision, 4);
 
         // 2. Stale PATCH answers 409 Conflict.
-        let conflict =
-            send_bearer::<Sheet>(client.request(Method::PATCH, &url).json(&patch), "tok-1")
-                .await
-                .err()
-                .expect("409 must fail");
+        let conflict: Result<Sheet> = client.write(Method::PATCH, &path, &patch).await;
+        let conflict = conflict.err().expect("409 must fail");
         assert!(Conflict::of(&conflict));
 
         // 3. DELETE with original revision sends JSON {base_revision} and accepts {ok: true}.
         let delete = DeletePlaylist {
             base_revision: base_revision(Some(&4u32.to_be_bytes())).unwrap(),
         };
-        let deleted: Deleted =
-            send_bearer(client.request(Method::DELETE, &url).json(&delete), "tok-1")
-                .await
-                .unwrap();
+        let deleted: Deleted = client.write(Method::DELETE, &path, &delete).await.unwrap();
         assert!(deleted.ok);
 
         // 4. DELETE on missing playlist answers 404 Gone.
-        let gone =
-            send_bearer::<Deleted>(client.request(Method::DELETE, &url).json(&delete), "tok-1")
-                .await
-                .err()
-                .expect("404 must fail");
+        let gone: Result<Deleted> = client.write(Method::DELETE, &path, &delete).await;
+        let gone = gone.err().expect("404 must fail");
         assert!(Gone::of(&gone));
+        assert!(client.alive());
 
         let seen = server.await.unwrap();
         assert_eq!(seen.len(), 4);

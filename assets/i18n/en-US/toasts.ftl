@@ -282,3 +282,5 @@ toast-uploads-finished = Uploads finished
 toast-artist-linked = Artist linked to YouTube Music
 toast-artist-link-failed = Couldn't link the artist
 toast-artist-link-unreadable = That isn't a link to a YouTube Music artist
+toast-playback-sync-available = Continue { $name } from another device?
+toast-playback-sync-continue = Continue on this device

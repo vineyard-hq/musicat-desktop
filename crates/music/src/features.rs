@@ -18,6 +18,9 @@ use async_trait::async_trait;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::sync::{
+    HistoryEntry, HistorySnapshot, PlaybackPosition, PlaybackSnapshot, PlaybackWrite,
+};
 use crate::uploads::{
     Committed, LibrarySong, SendFailure, UploadCommit, UploadFile, UploadGrant, UploadPart,
 };
@@ -213,6 +216,52 @@ pub trait SongFavorites: Send + Sync {
     /// Favorites `track`, a song of the account's own catalog with its id and title, keeping
     /// the text it carries. A song of another service, a file or a station is refused unsent.
     async fn save_song(&self, track: &Track) -> Result<()>;
+}
+
+/// The account keeps listening history across devices, separate from any local play log.
+/// Only catalog songs the provider agrees to sync travel through it; local files, radio
+/// stations, foreign tracks and playlist origins never do.
+#[async_trait]
+pub trait HistorySync: Send + Sync {
+    /// Whether `track` is eligible to be synced to this provider's history.
+    fn syncs_track(&self, track: &Track) -> bool;
+
+    /// Reads the account's synced listening history, newest first, up to
+    /// [`crate::sync::HISTORY_LIMIT`] entries, along with the current server generation.
+    async fn history(&self) -> Result<HistorySnapshot>;
+
+    /// Appends `items` (1 to [`crate::sync::HISTORY_BATCH_LIMIT`]) against `generation`,
+    /// returning the server's resulting generation. Fails with [`crate::sync::StaleHistory`]
+    /// in the error chain when `generation` is stale.
+    async fn push_history(&self, generation: u64, items: &[HistoryEntry]) -> Result<u64>;
+
+    /// Removes the history entry identified by `id`, returning the server's resulting generation.
+    async fn delete_history_entry(&self, id: &str) -> Result<u64>;
+
+    /// Clears the account's synced listening history, returning the server's new generation.
+    async fn clear_history(&self) -> Result<u64>;
+}
+
+/// The account keeps active playback state and queue window across devices. Only catalog songs
+/// the provider agrees to sync travel through it; local files, radio stations, foreign tracks
+/// and playlist origins never do.
+#[async_trait]
+pub trait PlaybackSync: Send + Sync {
+    /// Whether `track` is eligible to be synced to this provider's playback state.
+    fn syncs_track(&self, track: &Track) -> bool;
+
+    /// Reads the account's current synced playback state, or `None` when none has been saved.
+    async fn playback(&self) -> Result<Option<PlaybackSnapshot>>;
+
+    /// Replaces the account's synced playback state against `update.base_revision`, returning
+    /// the new positive revision. Fails with [`crate::sync::StalePlayback`] in the error chain
+    /// when `base_revision` is stale.
+    async fn put_playback(&self, update: &PlaybackWrite) -> Result<u64>;
+
+    /// Updates only the playback position against `update.base_revision` for `update.device_id`,
+    /// returning the new positive revision. Fails with [`crate::sync::StalePlayback`] in the
+    /// error chain when `base_revision` is stale or another device owns the playback state.
+    async fn patch_playback(&self, update: &PlaybackPosition) -> Result<u64>;
 }
 
 /// A playlist can be made public or private.
@@ -685,6 +734,8 @@ impl Feature for dyn PlaylistCovers {}
 impl Feature for dyn PlaylistOrder {}
 impl Feature for dyn OutsideInPlaylists {}
 impl Feature for dyn SongFavorites {}
+impl Feature for dyn HistorySync {}
+impl Feature for dyn PlaybackSync {}
 impl Feature for dyn PlaylistVisibility {}
 impl Feature for dyn PlaylistManagement {}
 impl Feature for dyn ManagedPlaylistCovers {}

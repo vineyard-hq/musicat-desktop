@@ -35,6 +35,7 @@ use storage::Database;
 use ui::{
     Layout, Look, Mode, Pace, Pin, Rounding, RowSize, Sorting, Stillness, ThemeKind, ThemeOverrides,
 };
+use uuid::Uuid;
 
 use self::equalizer::Profile;
 use crate::equalizer::DeviceRule;
@@ -496,6 +497,8 @@ struct Values {
     /// The provider to select on startup. Omit to restore the last-used provider.
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
+    /// Whether listening history and queue continuation sync across devices through Musicat.
+    playback_sync: bool,
     normalisation: bool,
     gapless: bool,
     sponsorblock: bool,
@@ -929,6 +932,7 @@ impl Default for Values {
     fn default() -> Self {
         Self {
             provider: None,
+            playback_sync: true,
             normalisation: false,
             gapless: true,
             sponsorblock: false,
@@ -1075,6 +1079,9 @@ struct StateValues {
     theme_variants: HashMap<String, String>,
     /// The search results the listener chose, newest first, without repeats.
     picks: Vec<Picked>,
+    /// Stable random anonymous UUID v4 retained per installation for Musicat playback sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_device_id: Option<String>,
 }
 
 impl Default for StateValues {
@@ -1108,6 +1115,7 @@ impl Default for StateValues {
             system_theme: ThemeKind::Dark.id().to_owned(),
             theme_variants: HashMap::new(),
             picks: Vec::new(),
+            sync_device_id: None,
         }
     }
 }
@@ -1459,6 +1467,21 @@ impl AppSettings {
 
     pub fn offline_mode(&self) -> bool {
         self.values.offline_mode
+    }
+
+    /// Whether playback history and queue continuation sync across devices through Musicat.
+    pub fn playback_sync(&self) -> bool {
+        self.values.playback_sync
+    }
+
+    /// The installation's stable random anonymous UUID for Musicat playback sync.
+    /// Generates and persists a random UUID v4 the first time it is requested.
+    pub fn sync_device_id(&mut self, cx: &mut Context<Self>) -> String {
+        let (id, created) = ensure_sync_device_id(&mut self.state.sync_device_id);
+        if created {
+            self.save_state_quietly(cx);
+        }
+        id
     }
 
     /// Whether Sonora shows up as a Spotify Connect device while a Spotify account is signed in.
@@ -2195,6 +2218,15 @@ impl AppSettings {
 
     pub fn set_offline_mode(&mut self, offline_mode: bool, cx: &mut Context<Self>) {
         self.values.offline_mode = offline_mode;
+        self.schedule_save(cx);
+    }
+
+    /// Enables or disables Musicat playback history and queue sync and persists the preference.
+    pub fn set_playback_sync(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.values.playback_sync == enabled {
+            return;
+        }
+        self.values.playback_sync = enabled;
         self.schedule_save(cx);
     }
 
@@ -4099,6 +4131,20 @@ fn place_lyrics_provider(
     true
 }
 
+/// Returns the installation's retained anonymous sync device UUID, generating a random UUID v4
+/// when missing or invalid and reporting whether a new id was created.
+fn ensure_sync_device_id(slot: &mut Option<String>) -> (String, bool) {
+    if let Some(existing) = slot.as_deref()
+        && let Ok(parsed) = Uuid::parse_str(existing)
+        && parsed.get_version() == Some(uuid::Version::Random)
+    {
+        return (existing.to_owned(), false);
+    }
+    let generated = Uuid::new_v4().to_string();
+    *slot = Some(generated.clone());
+    (generated, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4822,5 +4868,78 @@ mod tests {
         assert!(source_on(&loaded.sources, "spotify"));
         assert!(!source_on(&loaded.sources, "tidal"));
         assert!(!source_on(&loaded.sources, "apple"));
+    }
+
+    #[test]
+    fn playback_sync_defaults_on_and_persists_off_across_restarts() {
+        let values: Values = serde_json::from_str("{}").unwrap();
+        assert!(values.playback_sync);
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let fresh = AppSettings::load_from(path.clone(), store);
+        assert!(fresh.playback_sync());
+
+        fs::write(&path, r#"{"playback_sync": false}"#).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let before = AppSettings::load_from(path.clone(), store);
+        assert!(!before.playback_sync());
+
+        let saved = serde_json::to_vec(&before.values).unwrap();
+        fs::write(&path, saved).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let after = AppSettings::load_from(path, store);
+        assert!(!after.playback_sync());
+    }
+
+    #[test]
+    fn sync_device_id_generates_random_uuid_v4_and_persists_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let settings_path = root.path().join("settings.json");
+        let db_path = root.path().join("state.sqlite");
+
+        let store = StateStore::new(Database::at(db_path.clone()));
+        let mut before = AppSettings::load_from(settings_path.clone(), store);
+        assert!(before.state.sync_device_id.is_none());
+
+        let (id, created) = ensure_sync_device_id(&mut before.state.sync_device_id);
+        assert!(created);
+        let parsed = Uuid::parse_str(&id).expect("sync device id is a valid UUID");
+        assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+
+        let (again, created_again) = ensure_sync_device_id(&mut before.state.sync_device_id);
+        assert!(!created_again);
+        assert_eq!(again, id);
+
+        before.store.save(&before.state).expect("state saves");
+
+        let store = StateStore::new(Database::at(db_path));
+        let mut after = AppSettings::load_from(settings_path, store);
+        assert_eq!(after.state.sync_device_id.as_deref(), Some(id.as_str()));
+        let (reloaded, created_after) = ensure_sync_device_id(&mut after.state.sync_device_id);
+        assert!(!created_after);
+        assert_eq!(reloaded, id);
+
+        let mut other = None;
+        let (other_id, other_created) = ensure_sync_device_id(&mut other);
+        assert!(other_created);
+        assert_ne!(other_id, id);
+    }
+
+    #[test]
+    fn sync_device_id_replaces_blank_or_invalid_stored_values() {
+        for stored in [
+            Some(String::new()),
+            Some("not-a-uuid".to_owned()),
+            Some(Uuid::nil().to_string()),
+        ] {
+            let mut slot = stored;
+            let (id, created) = ensure_sync_device_id(&mut slot);
+            assert!(created);
+            let parsed = Uuid::parse_str(&id).expect("replacement is a valid UUID");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+            assert_eq!(slot.as_deref(), Some(id.as_str()));
+        }
     }
 }

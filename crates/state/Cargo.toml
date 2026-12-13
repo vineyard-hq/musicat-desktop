@@ -38,6 +38,7 @@ tempfile.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 ui.workspace = true
+uuid.workspace = true
 webview.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]

@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Search from the title bar and press Enter to browse results by song, artist, album or playlist.
 - Sign in to Musicat in your browser and stay signed in between launches.
+- Sync recent listening history and resume playback across Musicat devices.
+- Turn Sync playback and history on or off per device in Settings → Account.
 - Album and playlist pages show their blurred cover behind the header.
 - Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
 - Open Profile from the account menu to edit your details and arrange listening cards. Changes last until you quit. Friends and requests are a demo.

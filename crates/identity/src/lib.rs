@@ -93,6 +93,10 @@ pub struct Account {
     /// Whether the Musicat API keeps this account's library, as `GET /me` said at sign-in or
     /// restore. It is `false` for an API that does not report it, and is not kept in the keychain.
     pub library_sync: bool,
+    /// Whether the Musicat API keeps this account's listening history and playback state across
+    /// devices, as `GET /me` said at sign-in or restore. It is `false` for an API that does not
+    /// report it, and is not kept in the keychain.
+    pub playback_sync: bool,
     /// Whether the Musicat API lets this account edit and delete its playlists, as `GET /me` said
     /// at sign-in or restore. It is `false` for an API that does not report it, and is not kept in
     /// the keychain.
@@ -262,6 +266,8 @@ mod tests {
         slow: Duration,
         /// What `/me` says about library sync; `None` leaves the field out, like an older API.
         library_sync: Option<bool>,
+        /// What `/me` says about playback sync; `None` leaves the field out, like an older API.
+        playback_sync: Option<bool>,
         /// What `/me` says about playlist management; `None` leaves the field out, like an older API.
         playlist_management: Option<bool>,
         /// What `/me` says about playlist covers; `None` leaves the field out, like an older API.
@@ -336,13 +342,25 @@ mod tests {
                                 "subject": "subject-1",
                                 "created_at": "2026-12-11T00:00:00Z",
                             });
-                            if let Some(sync) = seen.lock().unwrap().library_sync {
+                            let (library_sync, playback_sync, playlist_management, playlist_covers) = {
+                                let seen = seen.lock().unwrap();
+                                (
+                                    seen.library_sync,
+                                    seen.playback_sync,
+                                    seen.playlist_management,
+                                    seen.playlist_covers,
+                                )
+                            };
+                            if let Some(sync) = library_sync {
                                 me["library_sync"] = sync.into();
                             }
-                            if let Some(management) = seen.lock().unwrap().playlist_management {
+                            if let Some(sync) = playback_sync {
+                                me["playback_sync"] = sync.into();
+                            }
+                            if let Some(management) = playlist_management {
                                 me["playlist_management"] = management.into();
                             }
-                            if let Some(covers) = seen.lock().unwrap().playlist_covers {
+                            if let Some(covers) = playlist_covers {
                                 me["playlist_covers"] = covers.into();
                             }
                             ("200 OK", me)
@@ -590,6 +608,43 @@ mod tests {
         }));
         let (_, account) = kept(&seen).await;
         assert!(account.library_sync);
+    }
+
+    /// `playback_sync` comes from `/me` on sign-in and on restore, reads `false` when an older
+    /// API leaves it out, and follows the API's latest answer rather than anything kept.
+    #[tokio::test]
+    async fn playback_sync_follows_the_api_at_sign_in_and_restore() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (config, account) = kept(&seen).await;
+        assert!(!account.playback_sync, "an older API sends no field");
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playback_sync
+        );
+
+        seen.lock().unwrap().playback_sync = Some(true);
+        let restored = Account::restore(&config).await.unwrap().unwrap();
+        assert!(restored.playback_sync);
+        assert!(!restored.library_sync);
+
+        seen.lock().unwrap().playback_sync = Some(false);
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playback_sync
+        );
+
+        let seen = Arc::new(Mutex::new(Seen {
+            playback_sync: Some(true),
+            ..Seen::default()
+        }));
+        let (_, account) = kept(&seen).await;
+        assert!(account.playback_sync);
     }
 
     /// `playlist_management` comes from `/me` on sign-in and on restore, reads `false` when an

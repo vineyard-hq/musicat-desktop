@@ -13,14 +13,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use music::cover::WEBP_MAX_BYTES;
-use music::{SignInFailure, SignInProblem};
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use super::{AccountApi, Refusal, http, playlist_uuid, refused};
+use super::{AccountApi, ApiClient, Refusal, http, playlist_uuid, refused};
 
 /// The media type every Musicat playlist cover is uploaded and served as.
 const WEBP: &str = "image/webp";
@@ -361,7 +360,7 @@ impl AccountApi {
             )
             .await
             .context("musicat did not grant a playlist cover upload")?;
-        parse_upload(grant, size, &self.0.base)
+        parse_upload(grant, size, self.0.client.base())
     }
 
     /// Uploads raw WebP bytes directly to the validated presigned URL in `upload` with exact
@@ -438,23 +437,7 @@ impl AccountApi {
     /// Returns `Ok(None)` when the playlist has no custom cover.
     pub(super) async fn playlist_cover(&self, playlist_id: &str) -> Result<Option<Vec<u8>>> {
         let id = playlist_uuid(playlist_id)?;
-        let token = self.bearer().await?;
-        match fetch_cover_bytes(
-            &self.url(&format!("/playlists/{id}/cover")),
-            &token,
-            MAX_COVER_BYTES,
-        )
-        .await?
-        {
-            Fetched::Cover(bytes) => Ok(Some(bytes)),
-            Fetched::Missing => Ok(None),
-            Fetched::Refused(status, refusal) => {
-                if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                    self.0.rejected.store(true, Ordering::Relaxed);
-                }
-                Err(refused(status, refusal))
-            }
-        }
+        fetch_cover(&self.0.client, &format!("/playlists/{id}/cover")).await
     }
 
     /// Returns a `file://` URL for the cached WebP cover of playlist `id` at `revision`,
@@ -468,15 +451,20 @@ impl AccountApi {
             .get_or_fetch(playlist, revision, || self.playlist_cover(id))
             .await
     }
+}
 
-    async fn bearer(&self) -> Result<String> {
-        match self.0.account.bearer().await {
-            Ok(token) => Ok(token),
-            Err(error) if identity::Problem::of(&error) == Some(identity::Problem::Refused) => {
-                self.0.rejected.store(true, Ordering::Relaxed);
-                Err(error.context(SignInFailure(SignInProblem::Credentials)))
+/// Fetches a playlist's private WebP cover through the shared [`ApiClient`], marking the session
+/// credentials rejected on 401 or 403.
+async fn fetch_cover(client: &ApiClient, path: &str) -> Result<Option<Vec<u8>>> {
+    let token = client.access_token().await?;
+    match fetch_cover_bytes(&client.url(path), &token, MAX_COVER_BYTES).await? {
+        Fetched::Cover(bytes) => Ok(Some(bytes)),
+        Fetched::Missing => Ok(None),
+        Fetched::Refused(status, refusal) => {
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                client.mark_rejected();
             }
-            Err(error) => Err(error.context("cannot sign in to the musicat api")),
+            Err(refused(status, refusal))
         }
     }
 }
@@ -1005,6 +993,21 @@ mod tests {
             Fetched::Refused(StatusCode::UNAUTHORIZED, ref refusal)
                 if refusal.error == "unauthorized" && refusal.message == "bad token"
         ));
+
+        let client = ApiClient::for_test(base, "bearer-1", false);
+        assert!(client.alive());
+        assert_eq!(
+            fetch_cover(&client, "/ok").await.unwrap(),
+            Some(SAMPLE_WEBP.to_vec())
+        );
+        assert_eq!(fetch_cover(&client, "/missing").await.unwrap(), None);
+        assert!(client.alive());
+        let rejected = fetch_cover(&client, "/denied").await.unwrap_err();
+        assert_eq!(
+            rejected.downcast_ref::<music::SignInFailure>(),
+            Some(&music::SignInFailure(music::SignInProblem::Credentials))
+        );
+        assert!(!client.alive());
     }
 
     /// Session cover cache fetches over HTTP on misses, returns `file://` paths named by UUID and

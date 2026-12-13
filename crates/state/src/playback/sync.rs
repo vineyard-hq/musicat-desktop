@@ -1,0 +1,1736 @@
+//! Cross-device playback state sync over [`music::features::PlaybackSync`].
+//!
+//! Fetches a recent checkpoint from another device on sign-in, reconnect, or toggle-on and
+//! offers an actionable toast without modifying local playback until the listener explicitly
+//! chooses to continue. Reports intentional active listening, pauses, seeks and periodic
+//! progress for provider-eligible catalog tracks using compare-and-swap revisions.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use gpui::{App, Context, Entity, Task};
+use logic::live::ListenMode;
+use music::features::PlaybackSync;
+use music::sync::{
+    PLAYBACK_PAST_LIMIT, PLAYBACK_UPCOMING_LIMIT, PlaybackPosition, PlaybackSnapshot,
+    PlaybackWrite, StalePlayback,
+};
+use music::{ArtistRef, Track, TrackId};
+use tokio::task::AbortHandle;
+
+use super::{Intent, Playback, PlaybackState};
+use crate::{Io, Network, Outcome, Reconnected, SessionState, Shelf, Toast, Toasts, join};
+
+/// How often active playback reports its position while playing (~20–30s).
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(25);
+/// Delay before flushing a queue-only edit while actively playing so rapid edits coalesce.
+const QUEUE_DEBOUNCE: Duration = Duration::from_millis(1500);
+/// Minimum position change before a pause or periodic report sends a position-only patch.
+const MIN_POSITION_DELTA: Duration = Duration::from_secs(1);
+/// Maximum age of another device's checkpoint to offer "Continue on this device".
+const CHECKPOINT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Aborts the underlying tokio task when the owning GPUI task is dropped or replaced.
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Identifies one remote checkpoint revision from a specific device so the same checkpoint is
+/// not offered again once shown or dismissed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckpointKey {
+    device_id: String,
+    revision: u64,
+}
+
+impl CheckpointKey {
+    fn of(snapshot: &PlaybackSnapshot) -> Self {
+        Self {
+            device_id: snapshot.device_id.clone(),
+            revision: snapshot.revision,
+        }
+    }
+}
+
+/// A remote checkpoint currently offered via toast and awaiting an explicit listener decision.
+struct PendingOffer {
+    id: u64,
+    snapshot: Box<PlaybackSnapshot>,
+}
+
+/// Compact identity of the synced queue window (eligible provider ids in order), used to tell
+/// whether a queue edit or track switch requires a full `PUT` or a position-only `PATCH`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueueFingerprint {
+    current: String,
+    past: Vec<String>,
+    upcoming: Vec<String>,
+}
+
+impl QueueFingerprint {
+    fn of_write(write: &PlaybackWrite) -> Option<Self> {
+        Some(Self {
+            current: write.current.provider_id()?.to_owned(),
+            past: write
+                .past
+                .iter()
+                .filter_map(|track| track.provider_id().map(str::to_owned))
+                .collect(),
+            upcoming: write
+                .upcoming
+                .iter()
+                .filter_map(|track| track.provider_id().map(str::to_owned))
+                .collect(),
+        })
+    }
+}
+
+/// Whether a playback sync write replaces the whole queue window or updates only the position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteKind {
+    Position,
+    Full,
+}
+
+/// Why a playback sync write was requested, which governs CAS conflict retries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteReason {
+    /// Periodic progress report while playing; never overwrites another device on conflict.
+    Periodic,
+    /// Pause or seek report; never overwrites another device on conflict.
+    Pause,
+    /// Intentional active playback start, track switch, or queue edit while playing.
+    Explicit,
+}
+
+/// A coalesced playback sync write waiting for an in-flight read or write to finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingWrite {
+    kind: WriteKind,
+    reason: WriteReason,
+    retried: bool,
+}
+
+impl PendingWrite {
+    fn new(kind: WriteKind, reason: WriteReason) -> Self {
+        Self {
+            kind,
+            reason,
+            retried: false,
+        }
+    }
+
+    /// Coalesces a newer write request into an already queued one, keeping the wider payload
+    /// and stronger intent.
+    fn merge(self, newer: Self) -> Self {
+        let kind = match (self.kind, newer.kind) {
+            (WriteKind::Full, _) | (_, WriteKind::Full) => WriteKind::Full,
+            (WriteKind::Position, WriteKind::Position) => WriteKind::Position,
+        };
+        let reason = match (self.reason, newer.reason) {
+            (WriteReason::Explicit, _) | (_, WriteReason::Explicit) => WriteReason::Explicit,
+            (WriteReason::Pause, _) | (_, WriteReason::Pause) => WriteReason::Pause,
+            (WriteReason::Periodic, WriteReason::Periodic) => WriteReason::Periodic,
+        };
+        Self {
+            kind,
+            reason,
+            retried: false,
+        }
+    }
+}
+
+/// Why `GET /playback` is being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchPurpose {
+    /// Initial check on sign-in, reconnect, or toggle-on.
+    Bootstrap,
+    /// Refresh after a `409 StalePlayback` conflict to learn the server's new revision and owner.
+    Conflict { reason: WriteReason, retried: bool },
+}
+
+/// Decision taken from the remote snapshot returned after a `409 StalePlayback` conflict.
+#[derive(Debug, PartialEq)]
+enum ConflictOutcome {
+    /// Retry the write once against the refreshed revision.
+    Retry { revision: u64, owned_by_self: bool },
+    /// Yield ownership to the server's current owner, optionally offering its recent checkpoint.
+    Yield(Option<Box<PlaybackSnapshot>>),
+}
+
+/// What a single write request sent over the wire, kept until its response lands.
+enum SentWrite {
+    Full {
+        fingerprint: QueueFingerprint,
+        position: Duration,
+    },
+    Position {
+        position: Duration,
+    },
+}
+
+/// Cross-device playback sync state held by [`Playback`].
+pub(super) struct SyncState {
+    enabled: bool,
+    network_lost: bool,
+    /// Bumped on every reset (sign-out, offline, toggle-off, account switch) so late network
+    /// responses and obsolete toast actions are ignored.
+    epoch: u64,
+    next_offer_id: u64,
+    device_id: Option<String>,
+    account: Option<(String, String)>,
+    bootstrapped: bool,
+    known_revision: Option<u64>,
+    owned_by_self: bool,
+    /// True only after intentional active playback of an eligible track in the current epoch.
+    /// Stays false across paused startup restore and remote checkpoint restore.
+    active_listening: bool,
+    last_synced_queue: Option<QueueFingerprint>,
+    last_sent_position: Option<Duration>,
+    pending_offer: Option<PendingOffer>,
+    offer_toast: Option<usize>,
+    seen_checkpoint: Option<CheckpointKey>,
+    pending_write: Option<PendingWrite>,
+    fetch_task: Option<Task<()>>,
+    write_task: Option<Task<()>>,
+    progress_task: Option<Task<()>>,
+    debounce_task: Option<Task<()>>,
+}
+
+impl SyncState {
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            network_lost: false,
+            epoch: 0,
+            next_offer_id: 0,
+            device_id: None,
+            account: None,
+            bootstrapped: false,
+            known_revision: None,
+            owned_by_self: false,
+            active_listening: false,
+            last_synced_queue: None,
+            last_sent_position: None,
+            pending_offer: None,
+            offer_toast: None,
+            seen_checkpoint: None,
+            pending_write: None,
+            fetch_task: None,
+            write_task: None,
+            progress_task: None,
+            debounce_task: None,
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Drops every retained async task without disturbing settings flags, for app shutdown.
+    pub(super) fn stop_tasks(&mut self) {
+        self.fetch_task = None;
+        self.write_task = None;
+        self.progress_task = None;
+        self.debounce_task = None;
+    }
+
+    /// Cancels all in-flight sync work, bumps the epoch to invalidate late responses and toast
+    /// callbacks, and clears session sync state. Returns any active offer toast id to close.
+    fn reset(&mut self) -> Option<usize> {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.stop_tasks();
+        self.device_id = None;
+        self.account = None;
+        self.bootstrapped = false;
+        self.known_revision = None;
+        self.owned_by_self = false;
+        self.active_listening = false;
+        self.last_synced_queue = None;
+        self.last_sent_position = None;
+        self.pending_offer = None;
+        self.seen_checkpoint = None;
+        self.pending_write = None;
+        self.offer_toast.take()
+    }
+
+    /// Stages a remote checkpoint offer and returns its `(epoch, offer_id)` and any previous
+    /// offer toast id that should be closed.
+    fn stage_offer(&mut self, snapshot: PlaybackSnapshot) -> (u64, u64, Option<usize>) {
+        self.next_offer_id = self.next_offer_id.wrapping_add(1);
+        let offer_id = self.next_offer_id;
+        self.seen_checkpoint = Some(CheckpointKey::of(&snapshot));
+        self.pending_offer = Some(PendingOffer {
+            id: offer_id,
+            snapshot: Box::new(snapshot),
+        });
+        (self.epoch, offer_id, self.offer_toast.take())
+    }
+
+    /// Claims the offered checkpoint only when `epoch` and `offer_id` still match the active
+    /// offer, rejecting obsolete toast actions.
+    fn take_offer(
+        &mut self,
+        epoch: u64,
+        offer_id: u64,
+    ) -> Option<(Box<PlaybackSnapshot>, Option<usize>)> {
+        if self.epoch != epoch
+            || self
+                .pending_offer
+                .as_ref()
+                .is_none_or(|offer| offer.id != offer_id)
+        {
+            return None;
+        }
+        let offer = self.pending_offer.take()?;
+        Some((offer.snapshot, self.offer_toast.take()))
+    }
+
+    /// Dismisses the pending offer only when `epoch` and `offer_id` still match it.
+    fn dismiss_offer(&mut self, epoch: u64, offer_id: u64) -> bool {
+        if self.epoch != epoch
+            || self
+                .pending_offer
+                .as_ref()
+                .is_none_or(|offer| offer.id != offer_id)
+        {
+            return false;
+        }
+        self.pending_offer = None;
+        self.offer_toast = None;
+        true
+    }
+
+    /// Drops any active offer when the listener starts playing locally instead, returning its
+    /// toast id to close.
+    fn drop_offer(&mut self) -> Option<usize> {
+        self.pending_offer = None;
+        self.offer_toast.take()
+    }
+}
+
+impl Playback {
+    /// Subscribes playback sync to [`Network`] connectivity changes once `Sonora` is installed.
+    pub(super) fn watch_sync_network(&mut self, network: &Entity<Network>, cx: &mut Context<Self>) {
+        self.sync.network_lost = Network::lost(cx);
+        cx.observe(network, |this, _, cx| this.on_sync_network_change(cx))
+            .detach();
+        cx.subscribe(network, |this, _, _: &Reconnected, cx| {
+            this.on_sync_network_change(cx);
+        })
+        .detach();
+        if !self.sync.network_lost && !self.sync.bootstrapped && self.sync.fetch_task.is_none() {
+            self.on_sync_session_change(cx);
+        }
+    }
+
+    /// Applies a toggle of [`AppSettings::playback_sync`], cancelling and clearing state when
+    /// turned off and bootstrapping when turned back on.
+    pub(super) fn set_playback_sync_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.sync.enabled == enabled {
+            return;
+        }
+        self.sync.enabled = enabled;
+        match enabled {
+            true => self.on_sync_session_change(cx),
+            false => self.clear_sync(cx),
+        }
+    }
+
+    /// Handles `SessionEvent::SignedIn` and `SessionEvent::Reconnected` for playback sync.
+    pub(super) fn on_sync_session_change(&mut self, cx: &mut Context<Self>) {
+        let Some(sync) = self.sync_feature(cx) else {
+            self.clear_sync(cx);
+            return;
+        };
+        let account = self.sync_account(cx);
+        if self.sync.account != account {
+            self.clear_sync(cx);
+            self.sync.account = account;
+        }
+        if !self.sync.bootstrapped && self.sync.fetch_task.is_none() {
+            self.start_sync_fetch(sync, FetchPurpose::Bootstrap, cx);
+        }
+    }
+
+    /// Handles `SessionEvent::Reconnected` by clearing stale revision state before re-checking.
+    pub(super) fn on_sync_reconnected(&mut self, cx: &mut Context<Self>) {
+        self.clear_sync(cx);
+        self.on_sync_session_change(cx);
+    }
+
+    /// Cancels and clears sync state when the network drops, and re-bootstraps when it returns.
+    fn on_sync_network_change(&mut self, cx: &mut Context<Self>) {
+        let lost = Network::lost(cx);
+        if lost == self.sync.network_lost {
+            return;
+        }
+        self.sync.network_lost = lost;
+        self.clear_sync(cx);
+        if !lost {
+            self.on_sync_session_change(cx);
+        }
+    }
+
+    /// Cancels every sync task, closes any offer toast, and clears all sync session state.
+    pub(super) fn clear_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.sync.reset() {
+            Toasts::close(id, cx);
+        }
+    }
+
+    /// Reports intentional active listening once the engine confirms playback of an eligible
+    /// track, dismissing any stale remote checkpoint offer and arming periodic progress.
+    pub(super) fn on_sync_playing(&mut self, cx: &mut Context<Self>) {
+        if self.steered(cx).is_some() {
+            return;
+        }
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let Some(track) = self.track.as_ref() else {
+            return;
+        };
+        if !is_eligible_track(&*sync, track) {
+            self.on_sync_ineligible();
+            return;
+        }
+        self.sync.active_listening = true;
+        if let Some(id) = self.sync.drop_offer() {
+            Toasts::close(id, cx);
+        }
+        let fingerprint = self.sync_queue_fingerprint(&*sync, cx);
+        let needs_full = !self.sync.owned_by_self || self.sync.last_synced_queue != fingerprint;
+        if needs_full {
+            self.request_sync_write(WriteKind::Full, WriteReason::Explicit, cx);
+        } else {
+            let pos = self.live_position();
+            let moved = self
+                .sync
+                .last_sent_position
+                .is_none_or(|sent| pos.abs_diff(sent) >= MIN_POSITION_DELTA);
+            if moved || self.sync.progress_task.is_none() {
+                self.request_sync_write(WriteKind::Position, WriteReason::Explicit, cx);
+            }
+        }
+        if self.sync.progress_task.is_none() {
+            self.arm_sync_progress(cx);
+        }
+    }
+
+    /// Stops periodic progress and reports the pause position, but only after intentional active
+    /// listening on this device — never from a paused startup or restored queue.
+    pub(super) fn on_sync_paused(&mut self, cx: &mut Context<Self>) {
+        self.sync.progress_task = None;
+        self.sync.debounce_task = None;
+        if !self.sync.active_listening || self.steered(cx).is_some() {
+            return;
+        }
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let Some(track) = self.track.as_ref() else {
+            return;
+        };
+        if !is_eligible_track(&*sync, track) {
+            self.on_sync_ineligible();
+            return;
+        }
+        if !self.sync.owned_by_self && self.sync.write_task.is_none() {
+            return;
+        }
+        let fingerprint = self.sync_queue_fingerprint(&*sync, cx);
+        let queue_changed = self.sync.last_synced_queue != fingerprint;
+        let pos = self.position;
+        let moved = self
+            .sync
+            .last_sent_position
+            .is_none_or(|sent| pos.abs_diff(sent) >= MIN_POSITION_DELTA);
+        if queue_changed {
+            self.request_sync_write(WriteKind::Full, WriteReason::Pause, cx);
+        } else if moved {
+            self.request_sync_write(WriteKind::Position, WriteReason::Pause, cx);
+        }
+    }
+
+    /// Reports a seek position when this device already owns active playback, and resets the
+    /// periodic progress timer while playing.
+    pub(super) fn on_sync_seeked(&mut self, cx: &mut Context<Self>) {
+        if !self.sync.active_listening || self.steered(cx).is_some() {
+            return;
+        }
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let Some(track) = self.track.as_ref() else {
+            return;
+        };
+        if !is_eligible_track(&*sync, track) {
+            self.on_sync_ineligible();
+            return;
+        }
+        if !self.sync.owned_by_self && self.sync.write_task.is_none() {
+            return;
+        }
+        let fingerprint = self.sync_queue_fingerprint(&*sync, cx);
+        let kind = match self.sync.last_synced_queue == fingerprint {
+            true => WriteKind::Position,
+            false => WriteKind::Full,
+        };
+        self.request_sync_write(kind, WriteReason::Pause, cx);
+        if self.state == PlaybackState::Playing {
+            self.arm_sync_progress(cx);
+        }
+    }
+
+    /// Stops periodic sync timers when playback ends or fails without writing an ended track.
+    pub(super) fn on_sync_stopped(&mut self) {
+        self.sync.progress_task = None;
+        self.sync.debounce_task = None;
+        if self.track.is_none() {
+            self.sync.active_listening = false;
+        }
+    }
+
+    /// Debounces queue-only edits while actively playing an eligible track. Ignored while paused
+    /// or when only local files, stations, outside tracks, or radio suggestions changed.
+    pub(super) fn on_sync_queue_changed(&mut self, cx: &mut Context<Self>) {
+        if self.state != PlaybackState::Playing
+            || !self.sync.active_listening
+            || self.steered(cx).is_some()
+        {
+            return;
+        }
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let Some(fingerprint) = self.sync_queue_fingerprint(&*sync, cx) else {
+            return;
+        };
+        if self.sync.last_synced_queue.as_ref() == Some(&fingerprint) {
+            return;
+        }
+        let epoch = self.sync.epoch;
+        self.sync.debounce_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(QUEUE_DEBOUNCE).await;
+            this.update(cx, |this, cx| {
+                this.sync.debounce_task = None;
+                if this.sync.epoch != epoch
+                    || this.state != PlaybackState::Playing
+                    || !this.sync.active_listening
+                    || this.steered(cx).is_some()
+                {
+                    return;
+                }
+                this.request_sync_write(WriteKind::Full, WriteReason::Explicit, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Stops active sync reporting when playback moves onto a local file, station, or outside song.
+    fn on_sync_ineligible(&mut self) {
+        self.sync.active_listening = false;
+        self.sync.progress_task = None;
+        self.sync.debounce_task = None;
+        self.sync.pending_write = None;
+    }
+
+    /// Returns the signed-in provider's [`PlaybackSync`] feature when sync is enabled, online,
+    /// and supported by the active streaming account.
+    fn sync_feature(&self, cx: &App) -> Option<Arc<dyn PlaybackSync>> {
+        if !self.sync.enabled || Network::lost(cx) {
+            return None;
+        }
+        let session = self.session.read(cx);
+        if session.local_only() || !matches!(session.state(), SessionState::SignedIn(_)) {
+            return None;
+        }
+        session
+            .features_of(Shelf::Streaming)
+            .get::<dyn PlaybackSync>()
+    }
+
+    fn sync_account(&self, cx: &App) -> Option<(String, String)> {
+        let session = self.session.read(cx);
+        session
+            .provider_slug()
+            .zip(session.account_id())
+            .map(|(slug, id)| (slug.to_owned(), id.to_owned()))
+    }
+
+    /// Returns this installation's retained anonymous sync device UUID, caching it for the epoch.
+    fn sync_device_id(&mut self, cx: &mut Context<Self>) -> String {
+        if let Some(id) = &self.sync.device_id {
+            return id.clone();
+        }
+        let id = self
+            .settings
+            .update(cx, |settings, cx| settings.sync_device_id(cx));
+        self.sync.device_id = Some(id.clone());
+        id
+    }
+
+    fn sync_queue_fingerprint(
+        &self,
+        sync: &dyn PlaybackSync,
+        cx: &App,
+    ) -> Option<QueueFingerprint> {
+        let current = self
+            .track
+            .as_ref()
+            .filter(|track| is_eligible_track(sync, track))?;
+        let current_id = current.provider_id()?.to_owned();
+        let queue = self.queue.read(cx);
+        let mut past: Vec<String> = queue
+            .past()
+            .filter(|track| is_eligible_track(sync, track))
+            .filter_map(|track| track.provider_id().map(str::to_owned))
+            .collect();
+        if past.len() > PLAYBACK_PAST_LIMIT {
+            past.drain(..past.len() - PLAYBACK_PAST_LIMIT);
+        }
+        let upcoming = queue
+            .chosen_upcoming()
+            .filter(|track| is_eligible_track(sync, track))
+            .take(PLAYBACK_UPCOMING_LIMIT)
+            .filter_map(|track| track.provider_id().map(str::to_owned))
+            .collect();
+        Some(QueueFingerprint {
+            current: current_id,
+            past,
+            upcoming,
+        })
+    }
+
+    /// Starts a retained `GET /playback` request on `Io::global`, aborting any prior fetch.
+    fn start_sync_fetch(
+        &mut self,
+        sync: Arc<dyn PlaybackSync>,
+        purpose: FetchPurpose,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.sync.epoch;
+        let io = Io::global(cx);
+        let request = io.spawn(async move { sync.playback().await });
+        let abort = AbortOnDrop(request.abort_handle());
+        self.sync.fetch_task = Some(cx.spawn(async move |this, cx| {
+            let _abort = abort;
+            let result = join(request).await;
+            this.update(cx, |this, cx| {
+                this.on_sync_fetched(epoch, purpose, result, cx)
+            })
+            .ok();
+        }));
+    }
+
+    fn on_sync_fetched(
+        &mut self,
+        epoch: u64,
+        purpose: FetchPurpose,
+        result: Result<Option<PlaybackSnapshot>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync.epoch != epoch {
+            return;
+        }
+        self.sync.fetch_task = None;
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let remote = match result {
+            Ok(remote) => {
+                Network::reached(cx);
+                remote.and_then(|snapshot| sanitize_checkpoint(&*sync, snapshot))
+            }
+            Err(error) => {
+                log::warn!("playback sync: cannot read remote playback state: {error:#}");
+                crate::noted(&error, cx);
+                return;
+            }
+        };
+        let device_id = self.sync_device_id(cx);
+        let now_ms = now_utc_ms();
+
+        match purpose {
+            FetchPurpose::Bootstrap => {
+                self.sync.bootstrapped = true;
+                match remote {
+                    Some(snapshot) => {
+                        let same_device = snapshot.device_id == device_id;
+                        self.sync.known_revision = Some(snapshot.revision);
+                        self.sync.owned_by_self = same_device;
+                        if let Some(pending) = self.sync.pending_write.take() {
+                            let may_take_over = same_device
+                                || (pending.reason == WriteReason::Explicit
+                                    && self.state == PlaybackState::Playing
+                                    && self.sync.active_listening);
+                            if may_take_over {
+                                self.dispatch_sync_write(pending, cx);
+                                return;
+                            }
+                        }
+                        if should_offer_checkpoint(
+                            &snapshot,
+                            &device_id,
+                            now_ms,
+                            self.sync.seen_checkpoint.as_ref(),
+                            self.sync.active_listening,
+                        ) {
+                            self.offer_synced_checkpoint(snapshot, cx);
+                        }
+                    }
+                    None => {
+                        self.sync.known_revision = Some(0);
+                        self.sync.owned_by_self = false;
+                        if let Some(pending) = self.sync.pending_write.take() {
+                            self.dispatch_sync_write(pending, cx);
+                        }
+                    }
+                }
+            }
+            FetchPurpose::Conflict { reason, retried } => {
+                self.sync.bootstrapped = true;
+                let remote_revision = remote.as_ref().map_or(0, |snapshot| snapshot.revision);
+                self.sync.known_revision = Some(remote_revision);
+                let actively_playing =
+                    self.state == PlaybackState::Playing && self.sync.active_listening;
+                match decide_conflict_refresh(
+                    remote,
+                    &device_id,
+                    now_ms,
+                    reason,
+                    retried,
+                    actively_playing,
+                    self.sync.seen_checkpoint.as_ref(),
+                ) {
+                    ConflictOutcome::Retry {
+                        revision,
+                        owned_by_self,
+                    } => {
+                        self.sync.known_revision = Some(revision);
+                        self.sync.owned_by_self = owned_by_self;
+                        let retry = PendingWrite {
+                            kind: match owned_by_self && reason != WriteReason::Explicit {
+                                true => WriteKind::Position,
+                                false => WriteKind::Full,
+                            },
+                            reason,
+                            retried: true,
+                        };
+                        let next = match self.sync.pending_write.take() {
+                            Some(queued) => retry.merge(queued),
+                            None => retry,
+                        };
+                        self.dispatch_sync_write(next, cx);
+                    }
+                    ConflictOutcome::Yield(offer) => {
+                        self.sync.owned_by_self = false;
+                        self.sync.progress_task = None;
+                        self.sync.debounce_task = None;
+                        self.sync.pending_write = None;
+                        if let Some(snapshot) = offer {
+                            self.offer_synced_checkpoint(*snapshot, cx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Posts the actionable localized "Continue on this device" toast without modifying local
+    /// playback or queue state.
+    fn offer_synced_checkpoint(&mut self, snapshot: PlaybackSnapshot, cx: &mut Context<Self>) {
+        let track_name = snapshot.current.name.clone();
+        let artists = snapshot.current.artists.as_ref().to_owned();
+        let (epoch, offer_id, previous_toast) = self.sync.stage_offer(snapshot);
+        if let Some(id) = previous_toast {
+            Toasts::close(id, cx);
+        }
+        let accept = cx.entity().downgrade();
+        let decline = accept.clone();
+        let dismiss = accept.clone();
+        let mut toast = Toast::new(Outcome::Info, "toast-playback-sync-available")
+            .name(track_name)
+            .action("toast-playback-sync-continue", move |cx| {
+                accept
+                    .update(cx, |this, cx| {
+                        this.apply_synced_checkpoint(epoch, offer_id, cx);
+                    })
+                    .ok();
+            })
+            .cancel("common-not-now", move |cx| {
+                decline
+                    .update(cx, |this, _| {
+                        this.dismiss_synced_checkpoint(epoch, offer_id);
+                    })
+                    .ok();
+            })
+            .on_dismiss(move |cx| {
+                dismiss
+                    .update(cx, |this, _| {
+                        this.dismiss_synced_checkpoint(epoch, offer_id);
+                    })
+                    .ok();
+            })
+            .lasting();
+        if !artists.is_empty() {
+            toast = toast.detail(artists);
+        }
+        self.sync.offer_toast = Some(Toasts::post(toast, cx));
+    }
+
+    /// Restores the offered remote checkpoint's exact queue and seek position paused on this
+    /// device when the listener clicks "Continue on this device". Rejects obsolete offers.
+    fn apply_synced_checkpoint(&mut self, epoch: u64, offer_id: u64, cx: &mut Context<Self>) {
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let Some((snapshot, toast_id)) = self.sync.take_offer(epoch, offer_id) else {
+            return;
+        };
+        if let Some(id) = toast_id {
+            Toasts::close(id, cx);
+        }
+        let Some(clean) = sanitize_checkpoint(&*sync, *snapshot) else {
+            return;
+        };
+        self.halt();
+        self.fetch = None;
+        self.sought = None;
+        self.vetting = None;
+        self.unvetted = false;
+        self.leave_station();
+        self.preloaded = None;
+        self.seek_in_flight = None;
+        self.seek_next = None;
+        self.seek_target = None;
+        self.failures = 0;
+        self.throttles = 0;
+
+        let at = clean.position;
+        let revision = clean.revision;
+        let revived = self.queue.update(cx, |queue, cx| {
+            queue.restore_synced(clean.past, clean.current, clean.upcoming, cx)
+        });
+        let Some(track) = revived else {
+            return;
+        };
+        // Restoring a checkpoint holds it paused at the remote seek position without auto-play
+        // or writing back to the server until the listener intentionally plays here.
+        self.sync.active_listening = false;
+        self.sync.owned_by_self = false;
+        self.sync.known_revision = Some(revision);
+        self.sync.last_synced_queue = None;
+        self.sync.last_sent_position = None;
+        self.sync.pending_write = None;
+        self.sync.write_task = None;
+        self.sync.progress_task = None;
+        self.sync.debounce_task = None;
+
+        self.track = Some(self.on_air.reset(&track));
+        self.intent = Intent::Pause;
+        self.pressed = None;
+        self.state = PlaybackState::Paused;
+        self.position = at;
+        self.clock.reset(at, false);
+        self.stored = at;
+        self.resume_at = Some(at);
+        self.resume_ready = false;
+        self.remember(true, cx);
+        self.prepare_resume(cx);
+        cx.notify();
+    }
+
+    fn dismiss_synced_checkpoint(&mut self, epoch: u64, offer_id: u64) {
+        self.sync.dismiss_offer(epoch, offer_id);
+    }
+
+    /// Queues or immediately dispatches a single-flight playback sync write.
+    fn request_sync_write(&mut self, kind: WriteKind, reason: WriteReason, cx: &mut Context<Self>) {
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let requested = PendingWrite::new(kind, reason);
+        if self.sync.write_task.is_some() || self.sync.fetch_task.is_some() {
+            self.sync.pending_write = Some(match self.sync.pending_write {
+                Some(existing) => existing.merge(requested),
+                None => requested,
+            });
+            return;
+        }
+        if self.sync.known_revision.is_none() {
+            if reason != WriteReason::Explicit {
+                return;
+            }
+            self.sync.pending_write = Some(match self.sync.pending_write {
+                Some(existing) => existing.merge(requested),
+                None => requested,
+            });
+            self.start_sync_fetch(sync, FetchPurpose::Bootstrap, cx);
+            return;
+        }
+        self.dispatch_sync_write(requested, cx);
+    }
+
+    /// Sends one `PUT /playback` or `PATCH /playback` built from live playback and queue state.
+    fn dispatch_sync_write(&mut self, request: PendingWrite, cx: &mut Context<Self>) {
+        if self.steered(cx).is_some() {
+            return;
+        }
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let Some(base_revision) = self.sync.known_revision else {
+            return;
+        };
+        let Some(current) = self.track.clone() else {
+            return;
+        };
+        if !is_eligible_track(&*sync, &current) {
+            self.on_sync_ineligible();
+            return;
+        }
+        if request.reason != WriteReason::Explicit && !self.sync.owned_by_self {
+            return;
+        }
+        let device_id = self.sync_device_id(cx);
+        let position = self.live_position();
+        let fingerprint = self.sync_queue_fingerprint(&*sync, cx);
+        let use_patch = request.kind == WriteKind::Position
+            && self.sync.owned_by_self
+            && self.sync.last_synced_queue == fingerprint;
+
+        let epoch = self.sync.epoch;
+        let io = Io::global(cx);
+        let (sent, handle) = match use_patch {
+            true => {
+                let update = PlaybackPosition {
+                    device_id,
+                    base_revision,
+                    position,
+                };
+                let handle = io.spawn(async move { sync.patch_playback(&update).await });
+                (SentWrite::Position { position }, handle)
+            }
+            false => {
+                let (past, upcoming) = {
+                    let queue = self.queue.read(cx);
+                    let past: Vec<Track> = queue.past().cloned().collect();
+                    let upcoming: Vec<Track> = queue.chosen_upcoming().cloned().collect();
+                    (past, upcoming)
+                };
+                let Some(write) = build_playback_write(
+                    &*sync,
+                    &device_id,
+                    base_revision,
+                    &current,
+                    &past,
+                    &upcoming,
+                    position,
+                ) else {
+                    self.on_sync_ineligible();
+                    return;
+                };
+                let Some(fingerprint) = QueueFingerprint::of_write(&write) else {
+                    return;
+                };
+                let handle = io.spawn(async move { sync.put_playback(&write).await });
+                (
+                    SentWrite::Full {
+                        fingerprint,
+                        position,
+                    },
+                    handle,
+                )
+            }
+        };
+        let abort = AbortOnDrop(handle.abort_handle());
+        self.sync.write_task = Some(cx.spawn(async move |this, cx| {
+            let _abort = abort;
+            let result = join(handle).await;
+            this.update(cx, |this, cx| {
+                this.on_sync_write_done(epoch, request, sent, result, cx)
+            })
+            .ok();
+        }));
+    }
+
+    fn on_sync_write_done(
+        &mut self,
+        epoch: u64,
+        request: PendingWrite,
+        sent: SentWrite,
+        result: Result<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync.epoch != epoch {
+            return;
+        }
+        self.sync.write_task = None;
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        match result {
+            Ok(revision) => {
+                Network::reached(cx);
+                self.sync.known_revision = Some(revision);
+                self.sync.owned_by_self = true;
+                let position = match sent {
+                    SentWrite::Full {
+                        fingerprint,
+                        position,
+                    } => {
+                        self.sync.last_synced_queue = Some(fingerprint);
+                        position
+                    }
+                    SentWrite::Position { position } => position,
+                };
+                self.sync.last_sent_position = Some(position);
+                if let Some(next) = self.sync.pending_write.take() {
+                    self.dispatch_sync_write(next, cx);
+                }
+            }
+            Err(error) if StalePlayback::of(&error) => {
+                log::info!("playback sync: server playback state moved ahead, refreshing");
+                self.sync.owned_by_self = false;
+                self.start_sync_fetch(
+                    sync,
+                    FetchPurpose::Conflict {
+                        reason: request.reason,
+                        retried: request.retried,
+                    },
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.sync.pending_write = None;
+                log::warn!("playback sync: cannot save playback state: {error:#}");
+                crate::noted(&error, cx);
+            }
+        }
+    }
+
+    /// Starts or restarts the ~25s periodic progress timer while actively playing.
+    fn arm_sync_progress(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.sync.epoch;
+        self.sync.progress_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_INTERVAL).await;
+                let keep_going = this
+                    .update(cx, |this, cx| this.on_sync_progress_tick(epoch, cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn on_sync_progress_tick(&mut self, epoch: u64, cx: &mut Context<Self>) -> bool {
+        let keep = self.check_sync_progress(epoch, cx);
+        if !keep && self.sync.epoch == epoch {
+            self.sync.progress_task = None;
+        }
+        keep
+    }
+
+    fn check_sync_progress(&mut self, epoch: u64, cx: &mut Context<Self>) -> bool {
+        if self.sync.epoch != epoch
+            || self.state != PlaybackState::Playing
+            || !self.sync.active_listening
+            || self.steered(cx).is_some()
+        {
+            return false;
+        }
+        let Some(sync) = self.sync_feature(cx) else {
+            return false;
+        };
+        if !self.sync.owned_by_self
+            && self.sync.write_task.is_none()
+            && self.sync.fetch_task.is_none()
+        {
+            return false;
+        }
+        let Some(track) = self.track.as_ref() else {
+            return false;
+        };
+        if !is_eligible_track(&*sync, track) {
+            self.on_sync_ineligible();
+            return false;
+        }
+        let fingerprint = self.sync_queue_fingerprint(&*sync, cx);
+        if self.sync.last_synced_queue != fingerprint {
+            self.request_sync_write(WriteKind::Full, WriteReason::Periodic, cx);
+        } else {
+            let pos = self.live_position();
+            let moved = self
+                .sync
+                .last_sent_position
+                .is_none_or(|sent| pos.abs_diff(sent) >= MIN_POSITION_DELTA);
+            if moved {
+                self.request_sync_write(WriteKind::Position, WriteReason::Periodic, cx);
+            }
+        }
+        true
+    }
+}
+
+/// Whether `track` is an eligible catalog song that may travel through [`PlaybackSync`].
+/// Local files, radio stations, outside songs and live streams are always excluded.
+fn is_eligible_track(sync: &dyn PlaybackSync, track: &Track) -> bool {
+    track.provider_id().is_some()
+        && ListenMode::of(Some(track)).holds_place()
+        && sync.syncs_track(track)
+}
+
+/// Strips local-only metadata from `track` before handing it to [`PlaybackSync`], keeping only
+/// catalog identity, display text, provider artist credits, duration and public artwork URL.
+fn sanitize_track(track: &Track) -> Option<Track> {
+    let id = track.provider_id()?;
+    let artist_refs: Arc<[ArtistRef]> = track
+        .artist_refs
+        .iter()
+        .map(|credit| ArtistRef {
+            name: credit.name.clone(),
+            id: credit
+                .id
+                .as_ref()
+                .filter(|id| !id.is_local() && !id.is_empty())
+                .cloned(),
+            channel: credit.channel,
+        })
+        .collect();
+    let cover = track
+        .cover
+        .as_ref()
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .cloned();
+    Some(Track {
+        id: Some(TrackId::Provider(id.to_owned())),
+        name: track.name.clone(),
+        playable: true,
+        artists: track.artists.clone(),
+        artist_refs,
+        album: track.album.clone(),
+        cover,
+        duration: track.duration,
+        ..Track::default()
+    })
+}
+
+/// Builds a bounded, sanitized [`PlaybackWrite`] containing only eligible catalog tracks, or
+/// `None` when `current` is ineligible.
+fn build_playback_write(
+    sync: &dyn PlaybackSync,
+    device_id: &str,
+    base_revision: u64,
+    current: &Track,
+    past: &[Track],
+    upcoming: &[Track],
+    position: Duration,
+) -> Option<PlaybackWrite> {
+    if !is_eligible_track(sync, current) {
+        return None;
+    }
+    let current = sanitize_track(current)?;
+    let mut synced_past: Vec<Track> = past
+        .iter()
+        .filter(|track| is_eligible_track(sync, track))
+        .filter_map(sanitize_track)
+        .collect();
+    if synced_past.len() > PLAYBACK_PAST_LIMIT {
+        synced_past.drain(..synced_past.len() - PLAYBACK_PAST_LIMIT);
+    }
+    let synced_upcoming: Vec<Track> = upcoming
+        .iter()
+        .filter(|track| is_eligible_track(sync, track))
+        .take(PLAYBACK_UPCOMING_LIMIT)
+        .filter_map(sanitize_track)
+        .collect();
+    let clamped_position = match current.duration.is_zero() {
+        true => position,
+        false => position.min(current.duration),
+    };
+    Some(PlaybackWrite {
+        device_id: device_id.to_owned(),
+        base_revision,
+        current,
+        past: synced_past,
+        upcoming: synced_upcoming,
+        position: clamped_position,
+    })
+}
+
+/// Validates and bounds a remote [`PlaybackSnapshot`] before offering or restoring it.
+fn sanitize_checkpoint(
+    sync: &dyn PlaybackSync,
+    snapshot: PlaybackSnapshot,
+) -> Option<PlaybackSnapshot> {
+    if !is_eligible_track(sync, &snapshot.current) {
+        return None;
+    }
+    let current = sanitize_track(&snapshot.current)?;
+    let mut past: Vec<Track> = snapshot
+        .past
+        .iter()
+        .filter(|track| is_eligible_track(sync, track))
+        .filter_map(sanitize_track)
+        .collect();
+    if past.len() > PLAYBACK_PAST_LIMIT {
+        past.drain(..past.len() - PLAYBACK_PAST_LIMIT);
+    }
+    let upcoming = snapshot
+        .upcoming
+        .iter()
+        .filter(|track| is_eligible_track(sync, track))
+        .take(PLAYBACK_UPCOMING_LIMIT)
+        .filter_map(sanitize_track)
+        .collect();
+    let position = match current.duration.is_zero() {
+        true => snapshot.position,
+        false => snapshot.position.min(current.duration),
+    };
+    Some(PlaybackSnapshot {
+        device_id: snapshot.device_id,
+        revision: snapshot.revision,
+        updated_at_ms: snapshot.updated_at_ms,
+        current,
+        past,
+        upcoming,
+        position,
+    })
+}
+
+/// Whether `snapshot` is a recent, unseen checkpoint from another device.
+fn is_offerable_checkpoint(
+    snapshot: &PlaybackSnapshot,
+    device_id: &str,
+    now_ms: i64,
+    seen: Option<&CheckpointKey>,
+) -> bool {
+    if snapshot.device_id == device_id || snapshot.revision == 0 || snapshot.updated_at_ms <= 0 {
+        return false;
+    }
+    let age_ms = now_ms.saturating_sub(snapshot.updated_at_ms);
+    if age_ms > CHECKPOINT_MAX_AGE_MS {
+        return false;
+    }
+    seen.is_none_or(|known| {
+        known.device_id != snapshot.device_id || known.revision != snapshot.revision
+    })
+}
+
+/// Whether a bootstrap read should offer `snapshot` via toast. Suppresses offers once the
+/// listener has already started active listening on this device.
+fn should_offer_checkpoint(
+    snapshot: &PlaybackSnapshot,
+    device_id: &str,
+    now_ms: i64,
+    seen: Option<&CheckpointKey>,
+    active_listening: bool,
+) -> bool {
+    !active_listening && is_offerable_checkpoint(snapshot, device_id, now_ms, seen)
+}
+
+/// Decides whether a `409 StalePlayback` conflict refresh retries once or yields to another
+/// device. Periodic and pause writes never overwrite another device's checkpoint.
+fn decide_conflict_refresh(
+    remote: Option<PlaybackSnapshot>,
+    device_id: &str,
+    now_ms: i64,
+    reason: WriteReason,
+    retried: bool,
+    actively_playing: bool,
+    seen: Option<&CheckpointKey>,
+) -> ConflictOutcome {
+    let Some(snapshot) = remote else {
+        return match reason == WriteReason::Explicit && !retried && actively_playing {
+            true => ConflictOutcome::Retry {
+                revision: 0,
+                owned_by_self: false,
+            },
+            false => ConflictOutcome::Yield(None),
+        };
+    };
+    if snapshot.device_id == device_id {
+        return match !retried {
+            true => ConflictOutcome::Retry {
+                revision: snapshot.revision,
+                owned_by_self: true,
+            },
+            false => ConflictOutcome::Yield(None),
+        };
+    }
+    if reason == WriteReason::Explicit && !retried && actively_playing {
+        return ConflictOutcome::Retry {
+            revision: snapshot.revision,
+            owned_by_self: false,
+        };
+    }
+    ConflictOutcome::Yield(
+        is_offerable_checkpoint(&snapshot, device_id, now_ms, seen).then(|| Box::new(snapshot)),
+    )
+}
+
+fn now_utc_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use music::features::PlaybackSync;
+    use music::sync::{
+        PLAYBACK_PAST_LIMIT, PLAYBACK_UPCOMING_LIMIT, PlaybackPosition, PlaybackSnapshot,
+        PlaybackWrite,
+    };
+    use music::{ArtistRef, Contributor, ItemId, Track, TrackId};
+
+    use super::{
+        CHECKPOINT_MAX_AGE_MS, CheckpointKey, ConflictOutcome, PendingWrite, SyncState, WriteKind,
+        WriteReason, build_playback_write, decide_conflict_refresh, is_eligible_track,
+        sanitize_checkpoint, sanitize_track, should_offer_checkpoint,
+    };
+
+    const THIS_DEVICE: &str = "11111111-1111-4111-8111-111111111111";
+    const OTHER_DEVICE: &str = "22222222-2222-4222-8222-222222222222";
+    const NOW_MS: i64 = 1_800_000_000_000;
+
+    /// Accepts only 11-character provider video ids with a non-empty title, mirroring Musicat's
+    /// YouTube Music eligibility rule.
+    struct YoutubeOnlySync;
+
+    #[async_trait]
+    impl PlaybackSync for YoutubeOnlySync {
+        fn syncs_track(&self, track: &Track) -> bool {
+            track
+                .provider_id()
+                .is_some_and(|id| id.len() == 11 && id.is_ascii())
+                && !track.name.trim().is_empty()
+        }
+
+        async fn playback(&self) -> Result<Option<PlaybackSnapshot>> {
+            Ok(None)
+        }
+
+        async fn put_playback(&self, _update: &PlaybackWrite) -> Result<u64> {
+            Ok(1)
+        }
+
+        async fn patch_playback(&self, _update: &PlaybackPosition) -> Result<u64> {
+            Ok(1)
+        }
+    }
+
+    fn yt_track(id: &str, name: &str) -> Track {
+        Track {
+            id: Some(TrackId::Provider(id.to_owned())),
+            name: name.to_owned(),
+            playable: true,
+            artists: "Artist".into(),
+            artist_refs: vec![ArtistRef {
+                name: "Artist".to_owned(),
+                id: Some(ItemId::provider("UC1234567890")),
+                channel: false,
+            }]
+            .into(),
+            album: "Album".into(),
+            cover: Some("https://i.ytimg.com/vi/aaaaaaaaaaa/hq.jpg".into()),
+            duration: Duration::from_secs(200),
+            ..Track::default()
+        }
+    }
+
+    fn snapshot_from(device_id: &str, revision: u64, updated_at_ms: i64) -> PlaybackSnapshot {
+        PlaybackSnapshot {
+            device_id: device_id.to_owned(),
+            revision,
+            updated_at_ms,
+            current: yt_track("aaaaaaaaaaa", "Current"),
+            past: vec![yt_track("bbbbbbbbbbb", "Past")],
+            upcoming: vec![yt_track("ccccccccccc", "Upcoming")],
+            position: Duration::from_secs(45),
+        }
+    }
+
+    /// Only provider-eligible YouTube catalog tracks pass eligibility; local files, stations,
+    /// outside songs and non-matching ids are excluded, and local metadata is stripped.
+    #[test]
+    fn eligibility_and_sanitization_strip_local_tracks_and_metadata() {
+        let sync = YoutubeOnlySync;
+        let mut dirty = yt_track("aaaaaaaaaaa", "Clean Song");
+        dirty.cover = Some("file:///home/user/cover.jpg".into());
+        dirty.added_at = Some(1234567);
+        dirty.album_id = Some(ItemId::local("local:album:1"));
+        dirty.genres = vec!["Local Tag".to_owned()];
+        dirty.artist_refs = vec![
+            ArtistRef {
+                name: "Catalog Artist".to_owned(),
+                id: Some(ItemId::provider("UC1234567890")),
+                channel: false,
+            },
+            ArtistRef {
+                name: "Local Artist".to_owned(),
+                id: Some(ItemId::local("local:artist:1")),
+                channel: false,
+            },
+        ]
+        .into();
+        dirty.meta.edit(|meta| {
+            meta.added_by = Some(Arc::new(Contributor::unnamed("friend")));
+            meta.playcount = Some(99);
+            meta.tags = vec!["private".to_owned()];
+        });
+
+        assert!(is_eligible_track(&sync, &dirty));
+        let clean = sanitize_track(&dirty).unwrap();
+        assert_eq!(clean.cover, None);
+        assert_eq!(clean.added_at, None);
+        assert_eq!(clean.album_id, None);
+        assert!(clean.genres.is_empty());
+        assert!(clean.meta.is_empty());
+        assert_eq!(
+            clean.artist_refs[0].id,
+            Some(ItemId::provider("UC1234567890"))
+        );
+        assert_eq!(clean.artist_refs[1].id, None);
+
+        for bad_id in [
+            None,
+            Some(TrackId::Local("C:/music/song.flac".into())),
+            Some(TrackId::Station("https://radio.example/stream".to_owned())),
+            Some(TrackId::outside("youtube", "aaaaaaaaaaa")),
+            Some(TrackId::outside("spotify", "4uLU6hMCjMI")),
+            Some(TrackId::Provider("spotify_track_id_22ch".to_owned())),
+        ] {
+            let track = Track {
+                id: bad_id,
+                ..yt_track("aaaaaaaaaaa", "Blocked")
+            };
+            assert!(!is_eligible_track(&sync, &track));
+        }
+    }
+
+    /// Building a playback write omits ineligible tracks, keeps the newest `PLAYBACK_PAST_LIMIT`
+    /// past tracks in oldest-first order, caps upcoming at `PLAYBACK_UPCOMING_LIMIT`, clamps
+    /// position, and refuses an ineligible current track.
+    #[test]
+    fn build_write_filters_ineligible_tracks_and_enforces_window_limits() {
+        let sync = YoutubeOnlySync;
+        let current = yt_track("cur00000000", "Current");
+        let mut past = Vec::new();
+        for i in 0..(PLAYBACK_PAST_LIMIT + 5) {
+            past.push(yt_track(&format!("past{i:07}"), &format!("Past {i}")));
+        }
+        past.push(Track {
+            id: Some(TrackId::Local("file.flac".into())),
+            ..yt_track("aaaaaaaaaaa", "Local")
+        });
+
+        let mut upcoming = vec![
+            Track {
+                id: Some(TrackId::Station("https://radio.example/live".to_owned())),
+                ..yt_track("aaaaaaaaaaa", "Station")
+            },
+            Track {
+                id: Some(TrackId::outside("youtube", "out00000000")),
+                ..yt_track("aaaaaaaaaaa", "Outside")
+            },
+        ];
+        for i in 0..(PLAYBACK_UPCOMING_LIMIT + 10) {
+            upcoming.push(yt_track(&format!("next{i:07}"), &format!("Next {i}")));
+        }
+
+        let write = build_playback_write(
+            &sync,
+            THIS_DEVICE,
+            4,
+            &current,
+            &past,
+            &upcoming,
+            Duration::from_secs(999),
+        )
+        .unwrap();
+        assert_eq!(write.base_revision, 4);
+        assert_eq!(write.position, Duration::from_secs(200));
+        assert_eq!(write.past.len(), PLAYBACK_PAST_LIMIT);
+        assert_eq!(
+            write.past.first().unwrap().provider_id(),
+            Some("past0000005")
+        );
+        assert_eq!(
+            write.past.last().unwrap().provider_id(),
+            Some("past0000024")
+        );
+        assert_eq!(write.upcoming.len(), PLAYBACK_UPCOMING_LIMIT);
+        assert_eq!(
+            write.upcoming.first().unwrap().provider_id(),
+            Some("next0000000")
+        );
+        assert_eq!(
+            write.upcoming.last().unwrap().provider_id(),
+            Some("next0000199")
+        );
+
+        let local_current = Track {
+            id: Some(TrackId::Local("song.mp3".into())),
+            ..current
+        };
+        assert!(
+            build_playback_write(
+                &sync,
+                THIS_DEVICE,
+                4,
+                &local_current,
+                &past,
+                &upcoming,
+                Duration::ZERO,
+            )
+            .is_none()
+        );
+    }
+
+    /// Checkpoint offers trigger only for recent checkpoints from another device that have not
+    /// already been offered/dismissed and while the listener is not already actively playing.
+    #[test]
+    fn checkpoint_offer_filters_self_stale_seen_and_active_listening() {
+        let recent = snapshot_from(OTHER_DEVICE, 5, NOW_MS - 60_000);
+        assert!(should_offer_checkpoint(
+            &recent,
+            THIS_DEVICE,
+            NOW_MS,
+            None,
+            false
+        ));
+
+        // Same device is never offered.
+        let own = snapshot_from(THIS_DEVICE, 5, NOW_MS - 60_000);
+        assert!(!should_offer_checkpoint(
+            &own,
+            THIS_DEVICE,
+            NOW_MS,
+            None,
+            false
+        ));
+
+        // Expired or invalid timestamp is never offered.
+        let stale = snapshot_from(OTHER_DEVICE, 5, NOW_MS - CHECKPOINT_MAX_AGE_MS - 1);
+        assert!(!should_offer_checkpoint(
+            &stale,
+            THIS_DEVICE,
+            NOW_MS,
+            None,
+            false
+        ));
+        let zero_ts = snapshot_from(OTHER_DEVICE, 5, 0);
+        assert!(!should_offer_checkpoint(
+            &zero_ts,
+            THIS_DEVICE,
+            NOW_MS,
+            None,
+            false
+        ));
+
+        // Already seen revision from that device is suppressed, while a newer revision is offered.
+        let seen = CheckpointKey::of(&recent);
+        assert!(!should_offer_checkpoint(
+            &recent,
+            THIS_DEVICE,
+            NOW_MS,
+            Some(&seen),
+            false
+        ));
+        let newer = snapshot_from(OTHER_DEVICE, 6, NOW_MS - 10_000);
+        assert!(should_offer_checkpoint(
+            &newer,
+            THIS_DEVICE,
+            NOW_MS,
+            Some(&seen),
+            false
+        ));
+
+        // Active listening on this device suppresses bootstrap offers.
+        assert!(!should_offer_checkpoint(
+            &recent,
+            THIS_DEVICE,
+            NOW_MS,
+            None,
+            true
+        ));
+    }
+
+    /// Sanitized checkpoints reject ineligible current tracks, drop ineligible queue items, and
+    /// clamp out-of-range seek positions to track duration.
+    #[test]
+    fn sanitize_checkpoint_filters_and_clamps_position() {
+        let sync = YoutubeOnlySync;
+        let mut snap = snapshot_from(OTHER_DEVICE, 3, NOW_MS);
+        snap.position = Duration::from_secs(500);
+        snap.past.push(Track {
+            id: Some(TrackId::Local("secret.wav".into())),
+            ..yt_track("aaaaaaaaaaa", "Local")
+        });
+        snap.upcoming.insert(
+            0,
+            Track {
+                id: Some(TrackId::outside("spotify", "aaaaaaaaaaa")),
+                ..yt_track("aaaaaaaaaaa", "Foreign")
+            },
+        );
+
+        let clean = sanitize_checkpoint(&sync, snap).unwrap();
+        assert_eq!(clean.position, Duration::from_secs(200));
+        assert_eq!(clean.past.len(), 1);
+        assert_eq!(clean.upcoming.len(), 1);
+        assert_eq!(clean.upcoming[0].provider_id(), Some("ccccccccccc"));
+
+        let mut bad = snapshot_from(OTHER_DEVICE, 3, NOW_MS);
+        bad.current.id = Some(TrackId::Station("https://radio.example/stream".to_owned()));
+        assert!(sanitize_checkpoint(&sync, bad).is_none());
+    }
+
+    /// Conflict resolution never lets periodic or pause writes overwrite another device, allows
+    /// at most one retry for intentional active playback or same-device races, and offers the
+    /// other device's recent checkpoint when yielding.
+    #[test]
+    fn conflict_refresh_protects_other_device_and_bounds_retries() {
+        let other = snapshot_from(OTHER_DEVICE, 9, NOW_MS - 5_000);
+
+        // Periodic and pause conflicts yield to the other device and offer their checkpoint.
+        assert_eq!(
+            decide_conflict_refresh(
+                Some(other.clone()),
+                THIS_DEVICE,
+                NOW_MS,
+                WriteReason::Periodic,
+                false,
+                true,
+                None,
+            ),
+            ConflictOutcome::Yield(Some(Box::new(other.clone())))
+        );
+        assert_eq!(
+            decide_conflict_refresh(
+                Some(other.clone()),
+                THIS_DEVICE,
+                NOW_MS,
+                WriteReason::Pause,
+                false,
+                false,
+                None,
+            ),
+            ConflictOutcome::Yield(Some(Box::new(other.clone())))
+        );
+
+        // An explicit active play retries once against the refreshed revision, then yields.
+        assert_eq!(
+            decide_conflict_refresh(
+                Some(other.clone()),
+                THIS_DEVICE,
+                NOW_MS,
+                WriteReason::Explicit,
+                false,
+                true,
+                None,
+            ),
+            ConflictOutcome::Retry {
+                revision: 9,
+                owned_by_self: false,
+            }
+        );
+        assert_eq!(
+            decide_conflict_refresh(
+                Some(other.clone()),
+                THIS_DEVICE,
+                NOW_MS,
+                WriteReason::Explicit,
+                true,
+                true,
+                None,
+            ),
+            ConflictOutcome::Yield(Some(Box::new(other)))
+        );
+
+        // Same-device conflict may retry once even for a pause report.
+        let own = snapshot_from(THIS_DEVICE, 10, NOW_MS - 1_000);
+        assert_eq!(
+            decide_conflict_refresh(
+                Some(own),
+                THIS_DEVICE,
+                NOW_MS,
+                WriteReason::Pause,
+                false,
+                false,
+                None,
+            ),
+            ConflictOutcome::Retry {
+                revision: 10,
+                owned_by_self: true,
+            }
+        );
+    }
+
+    /// Pending write coalescing preserves the wider payload and strongest intent.
+    #[test]
+    fn pending_writes_coalesce_to_wider_kind_and_stronger_reason() {
+        let periodic = PendingWrite::new(WriteKind::Position, WriteReason::Periodic);
+        let pause = PendingWrite::new(WriteKind::Position, WriteReason::Pause);
+        let explicit_full = PendingWrite::new(WriteKind::Full, WriteReason::Explicit);
+
+        assert_eq!(periodic.merge(pause), pause);
+        assert_eq!(pause.merge(explicit_full), explicit_full);
+        assert_eq!(
+            explicit_full.merge(periodic),
+            PendingWrite::new(WriteKind::Full, WriteReason::Explicit)
+        );
+    }
+
+    /// Resetting sync state bumps the epoch, clears session state, and rejects obsolete toast
+    /// accept/dismiss callbacks from prior epochs or superseded offers.
+    #[test]
+    fn reset_invalidates_obsolete_offers_and_clears_session_state() {
+        let mut state = SyncState::new(true);
+        state.bootstrapped = true;
+        state.known_revision = Some(7);
+        state.owned_by_self = true;
+        state.active_listening = true;
+        state.pending_write = Some(PendingWrite::new(WriteKind::Full, WriteReason::Explicit));
+
+        let (epoch1, offer1, prev) = state.stage_offer(snapshot_from(OTHER_DEVICE, 7, NOW_MS));
+        assert_eq!(prev, None);
+        state.offer_toast = Some(42);
+
+        // A newer offer supersedes the previous one; the old offer id is rejected.
+        let (epoch2, offer2, prev) = state.stage_offer(snapshot_from(OTHER_DEVICE, 8, NOW_MS));
+        assert_eq!(epoch1, epoch2);
+        assert_eq!(prev, Some(42));
+        state.offer_toast = Some(43);
+        assert!(state.take_offer(epoch1, offer1).is_none());
+        assert!(!state.dismiss_offer(epoch1, offer1));
+
+        // Reset bumps epoch, returns the active toast id, and rejects the previously staged offer.
+        assert_eq!(state.reset(), Some(43));
+        assert_ne!(state.epoch, epoch2);
+        assert!(!state.bootstrapped);
+        assert_eq!(state.known_revision, None);
+        assert!(!state.owned_by_self);
+        assert!(!state.active_listening);
+        assert_eq!(state.pending_write, None);
+        assert!(state.take_offer(epoch2, offer2).is_none());
+        assert!(!state.dismiss_offer(epoch2, offer2));
+    }
+}

@@ -14,6 +14,7 @@ YouTube Music as a guest. Only the Musicat account requires sign-in.
 | Playlists and library sync | [`musicat/src/api.rs`](../crates/musicat/src/api.rs) and [`library.rs`](../crates/musicat/src/api/library.rs) |
 | Search, recommendations and streams | [`youtube`](../crates/youtube/src) |
 | Queue order and playback | [`logic`](../crates/logic/src), [`state`](../crates/state/src), [`engine`](../crates/engine/src) and [`sound`](../crates/sound/src) |
+| Playback and history sync | [`music/src/sync.rs`](../crates/music/src/sync.rs), [`musicat/src/api/sync.rs`](../crates/musicat/src/api/sync.rs), [`state/src/history/sync.rs`](../crates/state/src/history/sync.rs) and [`state/src/playback/sync.rs`](../crates/state/src/playback/sync.rs) |
 
 See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
 
@@ -66,6 +67,30 @@ run. Changes to the profile preview never update the account. The friends demo u
 
 The [Musicat lyrics source](../crates/musicat/src/lyrics.rs) intercepts tracks from the retired
 shared library so their metadata never reaches outside lyrics services.
+
+## Playback and history sync
+
+When `GET /me` reports `playback_sync`, the Musicat session registers `HistorySync` and
+`PlaybackSync`. **Sync playback and history** in **Settings → Account** defaults to on and
+applies only to this device; turning it off cancels active sync tasks and switches history
+to local-only mode without deleting remote data.
+
+- **Listening history.** Syncs up to 5,000 recent plays per account (`GET`/`POST`/`DELETE /history`)
+  with server generation tokens. Eligible plays, single deletes and clears go through a
+  per-account SQLite outbox in `state.sqlite` and retry with backoff (5 s–300 s), on
+  reconnect and across restarts, reconciling `409` stale-generation conflicts before
+  retrying. Pre-existing local plays are never uploaded.
+- **Playback state.** Uses a persistent random UUID v4 device ID in `state.sqlite` and
+  compare-and-swap revisions (`GET`/`PUT`/`PATCH /playback`). On sign-in, reconnect or
+  toggle-on, a checkpoint from another device less than 24 hours old triggers an opt-in
+  **Continue on this device** toast that restores the queue (up to 20 past and 200 chosen
+  upcoming tracks) and seek position paused. Only intentional active playback writes back:
+  full `PUT` on play start, track change or debounced (1.5 s) queue edits, and position
+  `PATCH` every ~25 s while playing and on pause or seek. Periodic and pause writes yield
+  on `409` conflicts instead of overwriting another device.
+- **Exclusions.** Only eligible YouTube Music catalog tracks travel through sync; local
+  files, radio stations, live streams, outside tracks, autoplay suggestions, playlist
+  origins, private or credentialed artwork URLs and remote-steered sessions are excluded.
 
 ## Local development
 
