@@ -1878,6 +1878,7 @@ impl Playback {
         tracks: &[Track],
         index: usize,
         origin: Option<&Origin>,
+        tail: Option<&[connect::QueuedTrack]>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(id) = tracks
@@ -1887,7 +1888,7 @@ impl Playback {
         else {
             return false;
         };
-        let shuffled = self.queue.read(cx).shuffle();
+        let shuffled = tail.is_none() && self.queue.read(cx).shuffle();
         let mut upcoming: Vec<_> = tracks
             .iter()
             .enumerate()
@@ -1899,6 +1900,11 @@ impl Playback {
         // shuffles
         if shuffled {
             fastrand::shuffle(&mut upcoming);
+        }
+        if let Some(tail) = tail
+            && !preserve_cast_queue(&mut upcoming, tail)
+        {
+            return false;
         }
         let context = origin.and_then(|origin| match origin.whence {
             Whence::Radio => Some(connect::Collection::Radio(origin.id.to_string())),
@@ -2609,7 +2615,13 @@ impl Playback {
                     }
                 }
                 if this.track.is_none() && this.queue.read(cx).has_next() {
+                    // Selecting the next track resets intent. Keep a pause requested
+                    // during the gap so the deferred load opens the decoder paused.
+                    let intent = this.intent;
                     this.follow_queue(Start::Segue, cx);
+                    if intent == Intent::Pause && this.track.is_some() {
+                        this.intent = Intent::Pause;
+                    }
                 } else if this.topping.is_none() && this.classification.is_none() {
                     this.stranded(cx);
                 }
@@ -2797,9 +2809,15 @@ impl Playback {
     ) -> bool {
         // Cast appends to the tail. Advancing after an append could start an
         // unrelated queued track, so send a start for the whole supported selection.
-        if self.steering(cx).is_some() {
+        if let Some(remote) = self.steered(cx) {
             return crate::devices::remote_selection(&tracks)
-                && self.hand_over(&tracks, 0, origin.as_ref(), cx);
+                && self.hand_over(
+                    &tracks,
+                    0,
+                    origin.as_ref(),
+                    Some(&remote.state.upcoming),
+                    cx,
+                );
         }
         match self.place(tracks, origin, QueuePlacement::Gap(0), cx) {
             Placement::Rejected => false,
@@ -3706,7 +3724,7 @@ impl Playback {
         self.starts += 1;
         self.fetch = None;
         self.sought = None;
-        if hand_over && self.hand_over(&tracks, index, origin.as_ref(), cx) {
+        if hand_over && self.hand_over(&tracks, index, origin.as_ref(), None, cx) {
             return false;
         }
         let Some(track) = self
@@ -5328,7 +5346,10 @@ impl Playback {
                 match read {
                     Ok(read) if whole || !read.is_empty() => {
                         let mut resume = resume;
-                        resume.keep(|id| id.provider().is_none_or(|song| read.contains_key(song)));
+                        resume.keep(|id| {
+                            !id.is_station()
+                                && id.provider().is_none_or(|song| read.contains_key(song))
+                        });
                         this.take_up(resume, read, cx);
                     }
                     // unchecked, the queue is kept for a run that can ask, but not shown
@@ -7923,6 +7944,19 @@ fn request_pending_play(
     *intent = Intent::Play;
 }
 
+/// CLI Play Now inserts ahead of the existing queue. Reject an oversized handoff
+/// before the receiver replaces its playlist and loses the overflow.
+fn preserve_cast_queue(
+    upcoming: &mut Vec<connect::QueuedTrack>,
+    tail: &[connect::QueuedTrack],
+) -> bool {
+    if upcoming.len() + tail.len() > connect::CAST_UPCOMING_LIMIT {
+        return false;
+    }
+    upcoming.extend_from_slice(tail);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -7943,6 +7977,24 @@ mod tests {
         reloads_after_retune, reloads_without, request_pending_play, resolve_collection_source,
         seek_target, switched_off, unavailable_toast, volume_after,
     };
+
+    #[test]
+    fn cast_play_now_preserves_repeats_and_rejects_overflow_before_replacement() {
+        use music::connect::{CAST_UPCOMING_LIMIT, QueuedTrack};
+        let next = QueuedTrack::new("selection".into(), false);
+        let repeated = QueuedTrack::new("existing".into(), false);
+        let mut pending = vec![next.clone(); CAST_UPCOMING_LIMIT - 2];
+        assert!(super::preserve_cast_queue(
+            &mut pending,
+            &[repeated.clone(), repeated.clone()]
+        ));
+        assert_eq!(
+            &pending[CAST_UPCOMING_LIMIT - 2..],
+            &[repeated.clone(), repeated]
+        );
+        assert!(!super::preserve_cast_queue(&mut pending, &[next]));
+        assert_eq!(pending.len(), CAST_UPCOMING_LIMIT);
+    }
 
     #[test]
     fn a_scrub_during_debounce_overrides_the_pending_start() {

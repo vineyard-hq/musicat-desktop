@@ -315,6 +315,11 @@ impl Resuming {
             .headers(self.address.headers.clone());
         let Some(range) = range(at, until) else {
             let response = Failure::check(request.send().await?, name)?;
+            if response.status() == StatusCode::PARTIAL_CONTENT {
+                return Err(Failure::Final(anyhow!(
+                    "unexpected partial {name} response without a range request"
+                )));
+            }
             return Ok((response, false, None));
         };
         request = request.header(RANGE, range);

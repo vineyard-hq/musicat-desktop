@@ -909,9 +909,18 @@ async fn hydrate_track_ids(
         return Ok(hydrated);
     }
     let mut missing = Vec::new();
-    for chunk in ids.chunks(STUB_CHUNK_SIZE) {
-        let omitted = fetch_track_batch(transport, chunk, &mut hydrated).await?;
-        missing.extend(omitted);
+    // Bound both the parallel requests and the work started before the omission
+    // limit is checked. The caller restores the original order by recording id.
+    for group in ids.chunks(4 * STUB_CHUNK_SIZE) {
+        let batches = group.chunks(STUB_CHUNK_SIZE).map(|chunk| async move {
+            let mut rows = HashMap::new();
+            let omitted = fetch_track_batch(transport, chunk, &mut rows).await?;
+            Ok::<_, anyhow::Error>((rows, omitted))
+        });
+        for (rows, omitted) in futures::future::try_join_all(batches).await? {
+            hydrated.extend(rows);
+            missing.extend(omitted);
+        }
         anyhow::ensure!(
             missing.len() <= MAX_HYDRATION_RETRY_IDS,
             "incomplete soundcloud track hydration"

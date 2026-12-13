@@ -33,8 +33,6 @@ const MDX: &str = "urn:x-cast:com.google.youtube.mdx";
 const HERE: &str = "sonora";
 /// What the screen calls this remote.
 const REMOTE_NAME: &str = "Sonora";
-/// How many upcoming tracks a handoff carries. Each is a request of its own.
-const CARRIED: usize = 50;
 /// How long to wait before polling a screen again after the poll failed.
 const RETRY: Duration = Duration::from_secs(5);
 /// How often a bind is tried on a screen whose app was only just launched, and how long apart.
@@ -481,7 +479,7 @@ async fn hand(shared: &Arc<Shared>, device: &str, state: &Snapshot, at: Duration
         .track
         .iter()
         .chain(state.upcoming.iter())
-        .take(CARRIED + 1)
+        .take(music::connect::CAST_UPCOMING_LIMIT + 1)
         .map(|track| track.id.clone())
         .collect();
     let Some(first) = videos.first() else {

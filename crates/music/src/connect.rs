@@ -7,6 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+/// The receiver queues each upcoming song individually after starting the first.
+pub const CAST_UPCOMING_LIMIT: usize = 50;
+
 /// The collection a track plays from, as far as the remote end needs to know it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Collection {

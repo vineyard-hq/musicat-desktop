@@ -68,8 +68,7 @@ pub(super) struct WirePublisher {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct WireMedia {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub transcodings: Vec<crate::playback::Transcoding>,
+    pub transcodings: Option<Vec<crate::playback::Transcoding>>,
 }
 
 /// A SoundCloud user (artist or playlist curator).
@@ -162,7 +161,10 @@ impl WireTrack {
 
     /// Whether this track includes every metadata field required to decide public playability.
     fn has_required_metadata(&self) -> bool {
-        self.media.is_some()
+        self.media
+            .as_ref()
+            .and_then(|media| media.transcodings.as_ref())
+            .is_some()
             && trimmed(self.title.as_deref()).is_some()
             && self.sharing.as_deref() == Some("public")
             && self.streamable == Some(true)
@@ -183,12 +185,11 @@ impl WireTrack {
         };
         self.may_be_playable_metadata()
             && self.has_required_metadata()
-            && self.media.as_ref().is_some_and(|media| {
-                media
-                    .transcodings
-                    .iter()
-                    .any(|t| t.encoding_for(id).is_some())
-            })
+            && self
+                .media
+                .as_ref()
+                .and_then(|media| media.transcodings.as_ref())
+                .is_some_and(|rows| rows.iter().any(|t| t.encoding_for(id).is_some()))
     }
 
     /// Maps a playable public track into a [`Track`] carrying SoundCloud outside provenance.
@@ -703,6 +704,21 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn missing_renditions_require_hydration_but_an_empty_list_is_definitive() {
+        for (media, missing) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"transcodings":null}), true),
+            (serde_json::json!({"transcodings":[]}), false),
+        ] {
+            let mut row = playable_track_json();
+            row["media"] = media;
+            let track: WireTrack = serde_json::from_value(row).unwrap();
+            assert_eq!(track.needs_hydration(), missing);
+            assert!(!track.is_playable_public());
+        }
     }
 
     #[test]

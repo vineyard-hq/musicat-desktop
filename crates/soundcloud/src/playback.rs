@@ -153,7 +153,9 @@ impl Client {
             id,
             duration,
             track_authorization: track.track_authorization,
-            transcodings: media.transcodings,
+            transcodings: media
+                .transcodings
+                .context("missing soundcloud transcodings")?,
         })
     }
 

@@ -172,10 +172,14 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
                         && at >= target + Duration::from_millis(300) =>
                     {
                         eprintln!("playing {id} at {at:?} after {:?}", started.elapsed());
-                        if id != &recording || !target.is_zero() {
+                        if id != &recording || target == Duration::from_secs(55) {
                             return Ok(());
                         }
-                        player.seek(Duration::from_secs(20));
+                        if target.is_zero() {
+                            target = Duration::from_secs(20);
+                            player.seek(target);
+                            continue;
+                        }
                         player.pause();
                         target = Duration::from_secs(55);
                         awaiting_resume = true;
@@ -195,11 +199,15 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
                         awaiting_resume = false;
                         player.play();
                     }
-                    Event::Blocked
-                    | Event::Throttled { .. }
-                    | Event::Unavailable { .. }
-                    | Event::Gated
-                    | Event::Ended { .. } => bail!("playback stopped for {id}"),
+                    Event::Ended {
+                        request: reported, ..
+                    }
+                    | Event::Unavailable {
+                        request: reported, ..
+                    } if reported == request => bail!("playback stopped for {id}"),
+                    Event::Blocked | Event::Throttled { .. } | Event::Gated => {
+                        bail!("playback stopped for {id}")
+                    }
                     _ => {}
                 }
             }
