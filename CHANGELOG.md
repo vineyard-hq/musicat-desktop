@@ -58,6 +58,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Single-word searches return results faster in large music libraries.
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.
 - Quick search gives songs and albums by the artist you searched for priority over unrelated results.
