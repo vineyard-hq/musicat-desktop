@@ -57,6 +57,11 @@ impl Global for Installed {}
 impl EventEmitter<PowerbarEvent> for Powerbar {}
 
 impl Powerbar {
+    /// The widest field the title bar should leave room for.
+    pub(crate) fn max_width(cx: &App) -> Pixels {
+        cx.theme().metrics.cover * WIDTH
+    }
+
     pub fn entity(
         search: Entity<Search>,
         submitted: Entity<Search>,
@@ -73,7 +78,7 @@ impl Powerbar {
                 Input::new("powerbar-label", cx)
                     .name("powerbar-title")
                     .icon("icons/search.svg")
-                    .compact()
+                    .control()
                     .clearable()
             });
             cx.observe(&input, |this: &mut Powerbar, input, cx| {
@@ -353,6 +358,15 @@ impl Powerbar {
         self.rebuild_items(cx);
     }
 
+    /// Drops every recent search of the active providers and empties the list.
+    fn clear_recent(&mut self, cx: &mut Context<Self>) {
+        Hit::clear_recent(cx);
+        self.cursor = None;
+        self.cascade.clear();
+        self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
+        self.rebuild_items(cx);
+    }
+
     /// The result the keys act on, the one under the keyboard cursor.
     fn target(&self) -> Option<Hit> {
         self.cursor.and_then(|idx| self.hits.get(idx)).cloned()
@@ -563,13 +577,33 @@ impl Powerbar {
             .flex_col()
             .w_full()
             .when(self.recalling(cx) && !self.hits.is_empty(), |this| {
-                let label = t!("search-recent");
                 this.child(
-                    Label::new(label)
-                        .eyebrow()
-                        .heading("powerbar-recent-heading", 2)
-                        .px(theme.metrics.pad * 2.)
-                        .pt(theme.metrics.pad * 1.5),
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.metrics.pad)
+                        .pl(theme.metrics.pad * 2.)
+                        .pr(theme.metrics.pad)
+                        .pt(theme.metrics.pad)
+                        .child(
+                            Label::new(t!("search-recent"))
+                                .eyebrow()
+                                .heading("powerbar-recent-heading", 2),
+                        )
+                        .child(
+                            Button::new("powerbar-clear-recent")
+                                .ghost()
+                                .small()
+                                .label(t!("search-clear"))
+                                .name(t!("search-clear-recent"))
+                                .tint(theme.muted_foreground)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.clear_recent(cx);
+                                })),
+                        ),
                 )
             })
             .map(|this| match quiet {
@@ -636,7 +670,6 @@ impl Render for Powerbar {
                 None => t!("powerbar-label"),
             };
             let button = Button::new("powerbar-show")
-                .small()
                 .name(t!("powerbar-title"))
                 .icon("icons/search.svg")
                 .when(wide, |button| {
@@ -647,17 +680,18 @@ impl Render for Powerbar {
                     button
                         .secondary()
                         .w_full()
+                        .justify_start()
+                        .px_3()
+                        .gap_2()
                         .label(label)
                         .when(query.is_empty(), |button| {
                             button.tint(theme.muted_foreground)
                         })
                 })
-                .when(!wide, Button::ghost)
+                .when(!wide, |button| button.small().ghost())
                 .on_click(cx.listener(move |this, _, window, cx| this.edit(&query, window, cx)));
             return field
-                .when(wide, |this| {
-                    this.w_full().max_w(theme.metrics.cover * WIDTH)
-                })
+                .when(wide, |this| this.w_full())
                 .tip_label(tip, Perch::Below)
                 .child(button)
                 .into_any_element();
@@ -666,7 +700,6 @@ impl Render for Powerbar {
         let panel = self.panel(window, cx);
         field
             .w_full()
-            .max_w(theme.metrics.cover * WIDTH)
             .key_context(POWERBAR_CONTEXT)
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
@@ -680,6 +713,8 @@ impl Render for Powerbar {
             .child(
                 Dropdown::new("powerbar-dropdown", self.input.clone())
                     .w_full()
+                    // Keep the recent-search heading and its action readable in a tight title bar.
+                    .panel_min_width(theme.metrics.cover * 2.)
                     .open(!empty)
                     .child(panel),
             )

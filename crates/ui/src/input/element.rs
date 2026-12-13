@@ -10,7 +10,7 @@ use i18n::t;
 use crate::button::Button;
 use crate::glass::{Glass as _, blurring};
 use crate::input::{
-    CARET, CARET_LINES, Copy, Cut, INPUT_CONTEXT, Input, Paste, SelectAll, clamp_offset,
+    CARET, CARET_LINES, Copy, Cut, Height, INPUT_CONTEXT, Input, Paste, SelectAll, clamp_offset,
     clamp_range, masked_text, primary_paste, span,
 };
 use crate::menu::{Menu, MenuItem};
@@ -268,10 +268,11 @@ impl Element for Text {
 impl Render for Input {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
-        let height = match (self.bare, self.compact) {
+        let height = match (self.bare, self.height) {
             (true, _) => theme.metrics.list_row,
-            (false, true) => theme.metrics.control_small,
-            (false, false) => theme.metrics.field,
+            (false, Height::Field) => theme.metrics.field,
+            (false, Height::Control) => theme.metrics.control,
+            (false, Height::Compact) => theme.metrics.control_small,
         };
         let radius = match self.tucked {
             true => crate::tucked(theme.radius, window),
