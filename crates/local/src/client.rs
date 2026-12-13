@@ -1514,6 +1514,9 @@ impl FileDeletion for LocalClient {
         let path = wire::path_from_track_id(&track_id)
             .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
 
+        // a tag save under way would move its copy back over the deleted file, so the delete
+        // waits for it
+        let _saving = tags::saving();
         // a file that cannot be found may sit on an unplugged drive, so its references stay
         std::fs::remove_file(path).with_context(|| format!("cannot delete {}", path.display()))?;
         self.store.forget_track(&self.aliases(&track_id, false))

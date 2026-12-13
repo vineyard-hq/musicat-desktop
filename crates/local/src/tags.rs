@@ -32,8 +32,9 @@ const DRAFT_EXTENSION: usize = 8;
 
 /// Numbers the copies this process makes, so two never share a name.
 static DRAFTS: AtomicU64 = AtomicU64::new(0);
-/// Held across a whole save, so two saves never interleave: a later one never reads a file the
-/// earlier one is about to replace, nor moves its copy over what the earlier one just wrote.
+/// Held across a whole save, and by a delete, so two saves never interleave: a later one never
+/// reads a file the earlier one is about to replace, nor moves its copy over what the earlier one
+/// just wrote, and a deleted file is never brought back by a save's copy.
 static SAVING: Mutex<()> = Mutex::new(());
 
 /// The tags the editor and the lyrics read. Pictures are left in the file, since a cover of
