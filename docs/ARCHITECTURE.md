@@ -67,6 +67,11 @@ play offline. On a Musicat session, storage usage,
 `clear_cache` (and turning off Keep played tracks) and `remove_all` downloads operate under
 `StorageScope::Account`, leaving other accounts and services untouched.
 
+Before opening the same profile in an older build, let the current build finish any
+pending download or sign-out cleanup. Older builds can ignore these requests and play
+audio that the account asked to remove. Returning to a newer build can then replay a
+pending clear against downloads added during the downgrade.
+
 ## Playlists and library
 
 A playlist stores each song once, identified by its service and track ID. Saving the queue

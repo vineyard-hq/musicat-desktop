@@ -283,7 +283,8 @@ struct Entry {
 
 impl Entry {
     /// A playlist may have enlisted the track while the stored list was unavailable.
-    fn merge_restored(&mut self, single: bool, track: Option<Track>) {
+    fn merge_restored(&mut self, single: bool, done: bool, track: Option<Track>) {
+        self.done |= done;
         self.single |= single && !self.unpinned;
         if self.track.is_none() {
             self.track = track;
@@ -1124,7 +1125,7 @@ impl Downloads {
             .filter(|id| !held.contains(id))
             .filter(|id| !self.tracks.get(id).is_some_and(|entry| entry.single))
             .collect();
-        self.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
+        self.release_set_tracks(provider.clone(), &gone, cx);
         let id = id.to_string();
         let target = provider.clone();
         self.write_for(provider, move |store| store.forget_set(&target, kind, &id));
@@ -1161,6 +1162,7 @@ impl Downloads {
                         Toast::new(Outcome::Failed, "toast-download-clear-failed"),
                         cx,
                     );
+                    this.pump(cx);
                     return;
                 }
                 schedule_purges(&this.io, this.store.database.clone());
@@ -1175,6 +1177,7 @@ impl Downloads {
                         this.stamp = stamp_of(&this.store.database, provider);
                     }
                 }
+                this.pump(cx);
                 this.measure_after_recovery(target, cx);
                 cx.emit(DownloadsChanged);
                 cx.notify();
@@ -1433,7 +1436,7 @@ impl Downloads {
                 gone.len()
             );
         }
-        self.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
+        self.release_set_tracks(provider.clone(), &gone, cx);
         self.persist(
             provider,
             Some((Collection::Playlist, id, fresh)),
@@ -1509,13 +1512,17 @@ impl Downloads {
             return;
         };
         let meta = keep_meta.then(|| track.clone());
+        let resumed = self
+            .removed_during_restore
+            .as_mut()
+            .is_some_and(|removed| removed.uncertain.remove(&id));
         match self.tracks.get_mut(&id) {
             Some(entry) => {
                 entry.single |= single;
                 if let Some(meta) = meta {
                     entry.track = Some(meta);
                 }
-                if !entry.done && self.failed.remove(&id) {
+                if !entry.done && (self.failed.remove(&id) || resumed) {
                     self.queue.push_back(id);
                 }
             }
@@ -1576,7 +1583,11 @@ impl Downloads {
     /// to fetch through, a network to fetch from, and the engine can download at all. Soloist
     /// cannot, so what waits stays queued while it plays.
     fn pump(&mut self, cx: &mut Context<Self>) {
-        if Network::lost(cx) || self.provider.is_none() || !self.session.read(cx).downloads() {
+        if self.clearing.is_some()
+            || Network::lost(cx)
+            || self.provider.is_none()
+            || !self.session.read(cx).downloads()
+        {
             return;
         }
         // A failed audio handoff can still replay against the original folder. Hold new
@@ -1601,7 +1612,12 @@ impl Downloads {
             let Some(id) = self.queue.pop_front() else {
                 return;
             };
-            if self.tracks.get(&id).is_none_or(|entry| entry.done) {
+            if self
+                .removed_during_restore
+                .as_ref()
+                .is_some_and(|removed| removed.uncertain.contains(&id))
+                || self.tracks.get(&id).is_none_or(|entry| entry.done)
+            {
                 continue;
             }
             let progress = Fraction::default();
@@ -1830,6 +1846,22 @@ impl Downloads {
         }
     }
 
+    /// Stop fetching immediately but keep the row and file until the initial snapshot
+    /// reveals standalone pins and memberships in sets that have not loaded yet.
+    fn release_set_tracks(&mut self, provider: Arc<str>, ids: &[String], cx: &mut Context<Self>) {
+        let Some(removed) = &mut self.removed_during_restore else {
+            return self.drop_tracks(provider, ids, Removal::Unpinned, cx);
+        };
+        removed.uncertain.extend(ids.iter().cloned());
+        self.queue.retain(|id| !removed.uncertain.contains(id));
+        for id in ids {
+            if let Some(run) = self.running.remove(id) {
+                self.abandoned.insert(run.serial, run.task);
+            }
+        }
+        self.pump(cx);
+    }
+
     /// Takes tracks off the list and removes their audio. A download of one still under way is
     /// left to end, and its file is removed when it does. Its place in line goes to the next
     /// track at once.
@@ -1845,6 +1877,9 @@ impl Downloads {
         }
         if let Some(removed) = &mut self.removed_during_restore {
             removed.tracks.extend(ids.iter().cloned());
+            for id in ids {
+                removed.uncertain.remove(id);
+            }
         }
         let playback = self.playback.read(cx);
         for id in ids {
@@ -1952,9 +1987,8 @@ impl Downloads {
                 {
                     return;
                 }
-                if let Some(removed) = this.removed_during_restore.take() {
-                    removed.filter(&mut restored);
-                }
+                let removed = this.removed_during_restore.take().unwrap_or_default();
+                removed.filter(&mut restored);
                 let Restored { tracks, sets } = restored;
                 let keep_meta = this.keeps_track_metadata(cx);
                 for (kind, id, set) in sets {
@@ -1987,7 +2021,7 @@ impl Downloads {
                     let order = index as u64;
                     match this.tracks.get_mut(&id) {
                         Some(entry) => {
-                            entry.merge_restored(single, track);
+                            entry.merge_restored(single, done, track);
                         }
                         None => {
                             this.tracks.insert(
@@ -2005,6 +2039,20 @@ impl Downloads {
                     }
                 }
                 this.next_order = this.next_order.max(shift);
+                if !removed.uncertain.is_empty() {
+                    let held = this.held_by_sets();
+                    let gone = removed.unowned(&this.tracks, &held);
+                    for id in removed.uncertain {
+                        if this.tracks.get(&id).is_some_and(|entry| !entry.done)
+                            && !this.queue.contains(&id)
+                        {
+                            this.queue.push_back(id);
+                        }
+                    }
+                    this.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
+                }
+                this.queue
+                    .retain(|id| this.tracks.get(id).is_some_and(|entry| !entry.done));
                 this.rebuild_completed();
                 this.unsealed = this
                     .session
@@ -2265,8 +2313,16 @@ fn publish_with_sync(
 /// Only the audio phase can remove files. The durable rename prevents a later list retry
 /// from clearing fresh audio after a successful handoff.
 fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) -> Result<PathBuf> {
-    sync_journal(path.parent().context("missing journal directory")?)?;
     let vault = vault.context("vault is not available")?;
+    let audio = path.with_extension("audio");
+    if let PurgeScope::Musicat {
+        accounts,
+        sign_out: true,
+    } = scope
+    {
+        vault.pause_caches(&audio, music::MUSICAT_ACCOUNT, accounts);
+    }
+    sync_journal(path.parent().context("missing journal directory")?)?;
     let pinned = path.with_extension("pinned");
     let source = if path.extension().is_some_and(|ext| ext == "audio")
         && let PurgeScope::Musicat {
@@ -2287,6 +2343,8 @@ fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) ->
     } else {
         path
     };
+    // The durable pinned phase cannot replay cache removal, even on a later retry.
+    vault.resume_caches(&audio);
     scope.hand_off_audio(vault)?;
     let list = path.with_extension("json");
     move_marker(source, &list)?;
@@ -2492,14 +2550,28 @@ struct Restored {
 struct RemovedDuringRestore {
     tracks: HashSet<String>,
     sets: HashSet<(Collection, ItemId)>,
+    /// Tracks whose last visible set went away before stored ownership was known.
+    uncertain: HashSet<String>,
 }
 
 impl RemovedDuringRestore {
-    fn filter(self, restored: &mut Restored) {
+    /// Called only after the saved tracks and sets have been merged with local changes.
+    fn unowned(&self, tracks: &HashMap<String, Entry>, held: &HashSet<String>) -> Vec<String> {
+        self.uncertain
+            .iter()
+            .filter(|id| !held.contains(*id) && !tracks.get(*id).is_some_and(|entry| entry.single))
+            .cloned()
+            .collect()
+    }
+
+    fn filter(&self, restored: &mut Restored) {
         restored.tracks.retain(|row| !self.tracks.contains(&row.id));
         restored.sets.retain_mut(|(kind, id, set)| {
             if self.sets.contains(&(*kind, id.clone())) {
                 return false;
+            }
+            if set.tracks.is_empty() {
+                return true;
             }
             set.tracks.retain(|track| {
                 !track
@@ -2894,12 +2966,12 @@ mod tests {
             order: 0,
             track: None,
         };
-        entry.merge_restored(true, None);
-        assert!(entry.single);
+        entry.merge_restored(true, true, None);
+        assert!(entry.single && entry.done);
         entry.single = false;
         entry.unpinned = true;
-        entry.merge_restored(true, None);
-        assert!(!entry.single);
+        entry.merge_restored(true, false, None);
+        assert!(!entry.single && entry.done);
     }
 
     #[test]
@@ -3370,6 +3442,50 @@ mod tests {
             }),
             tracks: vec![sample_track("t1", "Track One")],
         }
+    }
+
+    #[test]
+    fn cancelled_playlist_only_releases_tracks_without_another_owner_after_restore() {
+        let removed = RemovedDuringRestore {
+            uncertain: HashSet::from(["pin".into(), "shared".into(), "alone".into()]),
+            ..Default::default()
+        };
+        let mut entry = Entry {
+            single: false,
+            unpinned: false,
+            done: false,
+            added_at: 0,
+            order: 0,
+            track: None,
+        };
+        entry.merge_restored(true, true, None);
+        let tracks = HashMap::from([("pin".into(), entry)]);
+        assert_eq!(
+            removed.unowned(&tracks, &HashSet::from(["shared".into()])),
+            ["alone"]
+        );
+    }
+
+    #[test]
+    fn restore_keeps_an_empty_playlist_but_drops_one_emptied_by_removal() {
+        let mut empty = sample_playlist_set("empty");
+        empty.tracks.clear();
+        let mut snapshot = Restored {
+            tracks: vec![],
+            sets: vec![
+                (Collection::Playlist, ItemId::provider("empty"), empty),
+                (
+                    Collection::Playlist,
+                    ItemId::provider("full"),
+                    sample_playlist_set("full"),
+                ),
+            ],
+        };
+        let mut removed = RemovedDuringRestore::default();
+        removed.tracks.insert("t1".into());
+        removed.filter(&mut snapshot);
+        assert_eq!(snapshot.sets.len(), 1);
+        assert_eq!(snapshot.sets[0].1, ItemId::provider("empty"));
     }
 
     #[test]

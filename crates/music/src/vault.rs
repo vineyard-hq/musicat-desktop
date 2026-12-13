@@ -126,6 +126,8 @@ pub struct Vault {
     /// Serializes a locked clear with settling the list and publishing the key.
     owed: Mutex<u64>,
     unlocking_key: Mutex<()>,
+    /// Account caches still subject to a replayable clear, keyed by cleanup request.
+    cache_pauses: Mutex<HashMap<PathBuf, CachePause>>,
     /// Turns true once the vault has its key or will not get one this session.
     settled: watch::Sender<bool>,
     /// What the cache takes on disk, once a sweep has counted it.
@@ -164,6 +166,12 @@ impl fmt::Debug for Vault {
     }
 }
 
+/// The shelves covered by a sign-out whose cache step can still replay.
+struct CachePause {
+    provider: &'static str,
+    accounts: Vec<String>,
+}
+
 impl Vault {
     /// A vault that caches at most `limit` bytes in `root` and keeps downloads in `pinned`.
     pub fn new(root: PathBuf, pinned: PathBuf, limit: u64) -> Self {
@@ -175,6 +183,7 @@ impl Vault {
             keys: OnceLock::new(),
             owed: Mutex::new(0),
             unlocking_key: Mutex::new(()),
+            cache_pauses: Mutex::default(),
             settled: watch::Sender::new(false),
             used: Mutex::new(None),
             wanted: Mutex::new(HashMap::new()),
@@ -285,18 +294,30 @@ impl Vault {
     fn owe_clear(&self, place: Place, provider: &str, scope: &str) -> Result<()> {
         let base = self.base(place);
         create_private(base)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(base.join(OWED))?;
-        // Older records never contain a second tab. Escape only scopes that would
-        // otherwise split a record, including those in already published journals.
-        if scope.contains(['\t', '\r', '\n']) {
-            writeln!(file, "{provider}\t\t{}", serde_json::to_string(scope)?)?;
-        } else {
-            writeln!(file, "{provider}\t{scope}")?;
+        Self::append_clear(base, |file| {
+            if scope.contains(['\t', '\r', '\n']) {
+                writeln!(file, "{provider}\t\t{}", serde_json::to_string(scope)?)?;
+            } else {
+                writeln!(file, "{provider}\t{scope}")?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Replace the whole list only after the new record has been written and synced.
+    fn append_clear(base: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+        let list = base.join(OWED);
+        let mut file = NamedTempFile::new_in(base)?;
+        match File::open(&list) {
+            Ok(mut previous) => {
+                io::copy(&mut previous, &mut file)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        file.sync_all()?;
+        write(file.as_file_mut())?;
+        file.as_file().sync_all()?;
+        file.persist(list).map_err(io::Error::from)?;
         #[cfg(unix)]
         File::open(base)?.sync_all()?;
         Ok(())
@@ -347,6 +368,28 @@ impl Vault {
             File::open(base)?.sync_all()?;
         }
         Ok(())
+    }
+
+    /// Prevent a replacement engine from caching until its predecessor's cache clear
+    /// can no longer replay. Multiple overlapping sign-outs release their pauses separately.
+    pub fn pause_caches(&self, request: &Path, provider: &'static str, accounts: &[String]) {
+        self.cache_pauses
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .insert(
+                request.to_owned(),
+                CachePause {
+                    provider,
+                    accounts: accounts.to_vec(),
+                },
+            );
+    }
+
+    pub fn resume_caches(&self, request: &Path) {
+        self.cache_pauses
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .remove(request);
     }
 
     /// Fence late writes and detach the live folder before scheduling recursive cleanup.
@@ -1305,6 +1348,19 @@ impl Shelf {
         let Some(prk) = self.vault.keys.get() else {
             return Ok(None);
         };
+        if place == Place::Cache
+            && self
+                .vault
+                .cache_pauses
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .values()
+                .any(|pause| {
+                    pause.provider == self.provider && pause.accounts.contains(&self.scope)
+                })
+        {
+            return Ok(None);
+        }
         let (name, path) = self
             .spot(prk, place, id, variant)
             .context("cannot name the entry")?;
@@ -2431,6 +2487,48 @@ mod tests {
         assert!(vault.unlocked());
         assert!(!vault.unlocking());
         assert!(!owed.exists());
+    }
+
+    #[test]
+    fn interrupted_append_keeps_the_last_complete_clear_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = open_vault(&dir);
+        vault.owe_clear(Place::Cache, PROVIDER, "first").unwrap();
+        let base = vault.base(Place::Cache);
+        let before = fs::read(base.join(OWED)).unwrap();
+        assert!(
+            Vault::append_clear(base, |file| {
+                file.write_all(b"musicat\t\t\"partial")?;
+                bail!("simulated short write")
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(base.join(OWED)).unwrap(), before);
+        vault.owe_clear(Place::Cache, PROVIDER, "second").unwrap();
+        assert!(vault.unlock(&KEY));
+    }
+
+    #[test]
+    fn overlapping_cache_retries_only_pause_their_own_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = open_vault(&dir);
+        vault.unlock(&KEY);
+        let a = vault.shelf(PROVIDER).within("a");
+        let b = vault.shelf(PROVIDER).within("b");
+        let can_cache = |shelf: &Shelf| {
+            shelf
+                .begin(Place::Cache, "id", "best", Box::new(|| None))
+                .unwrap()
+                .is_some()
+        };
+        for request in ["first", "second"] {
+            vault.pause_caches(Path::new(request), PROVIDER, &["a".into()]);
+        }
+        vault.resume_caches(Path::new("first"));
+        assert!(!can_cache(&a));
+        assert!(can_cache(&b));
+        vault.resume_caches(Path::new("second"));
+        assert!(can_cache(&a));
     }
 
     #[tokio::test]

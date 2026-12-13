@@ -1565,13 +1565,15 @@ impl Session {
         }
         let database = self.database.clone();
         let sign_ins = self.sign_ins;
+        let transition = Arc::new(());
+        let until = Arc::downgrade(&transition);
         let request = self.io.spawn(async move {
             let reader = provider.clone();
             let stored = join(tokio::task::spawn_blocking(move || reader.cleanup_owner())).await?;
             let accounts = cleanup_owners(live, stored);
             if !accounts.is_empty() {
                 crate::downloads::arm_accounts(database, accounts.clone(), move || {
-                    provider.fence_playback()
+                    provider.fence_playback(until)
                 })
                 .await?;
             }
@@ -1612,6 +1614,7 @@ impl Session {
                 this.finish_sign_out(index, accounts, leave, cx);
             })
             .ok();
+            drop(transition);
         }));
         cx.notify();
     }

@@ -1596,7 +1596,7 @@ pub trait MusicProvider: Send + Sync {
         Ok(self.stored_account())
     }
     /// Prevent late playback writes once cleanup is committed, before detaching any cache.
-    fn fence_playback(&self) {}
+    fn fence_playback(&self, _until: std::sync::Weak<()>) {}
     /// The owner of playback opened in this run, for scoped sign-out cleanup when the
     /// keychain cannot answer. This does not establish that a credential is stored.
     fn playback_account(&self) -> Option<String> {

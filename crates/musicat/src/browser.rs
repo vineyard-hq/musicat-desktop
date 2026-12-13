@@ -87,6 +87,33 @@ impl CoverSlot {
 struct Active {
     account: Option<String>,
     fences: Vec<Arc<AtomicBool>>,
+    signing_out: Weak<()>,
+}
+
+impl Active {
+    /// A heartbeat or offline transition can replace the engine while cleanup runs.
+    fn open(&mut self, account: &str) -> Arc<AtomicBool> {
+        if self.account.as_deref() != Some(account) {
+            self.stop_writes();
+            self.account = Some(account.to_owned());
+        } else {
+            self.fences.retain(|fence| Arc::strong_count(fence) > 1);
+        }
+        let left = Arc::new(AtomicBool::new(self.signing_out.upgrade().is_some()));
+        self.fences.push(left.clone());
+        left
+    }
+
+    fn stop_writes(&mut self) {
+        for fence in self.fences.drain(..) {
+            fence.store(true, Ordering::Release);
+        }
+    }
+
+    fn fence_until(&mut self, until: Weak<()>) {
+        self.signing_out = until;
+        self.stop_writes();
+    }
 }
 
 /// Where the newest sign-in stands, as far as cancelling it is concerned.
@@ -132,18 +159,7 @@ impl BrowserProvider {
 
     /// Builds an account-scoped playback engine and records its late-write fence under `account`.
     fn open_playback(&self, account: &str, online: bool) -> Arc<dyn PlaybackFactory> {
-        let left = Arc::new(AtomicBool::new(false));
-        let mut active = self.active();
-        if active.account.as_deref() != Some(account) {
-            for fence in active.fences.drain(..) {
-                fence.store(true, Ordering::Release);
-            }
-            active.account = Some(account.to_owned());
-        } else {
-            active.fences.retain(|fence| Arc::strong_count(fence) > 1);
-        }
-        active.fences.push(left.clone());
-        drop(active);
+        let left = self.active().open(account);
         (self.playback)(account, left, online)
     }
 
@@ -202,10 +218,8 @@ impl MusicProvider for BrowserProvider {
         Account::cleanup_owner(&self.config)
     }
 
-    fn fence_playback(&self) {
-        for fence in self.active().fences.drain(..) {
-            fence.store(true, Ordering::Release);
-        }
+    fn fence_playback(&self, until: Weak<()>) {
+        self.active().fence_until(until);
     }
 
     fn playback_account(&self) -> Option<String> {
@@ -317,9 +331,7 @@ impl MusicProvider for BrowserProvider {
         self.library_sync.store(false, Ordering::Release);
         {
             let mut active = self.active();
-            for fence in active.fences.drain(..) {
-                fence.store(true, Ordering::Release);
-            }
+            active.stop_writes();
             active.account = None;
         }
         self.purge_covers();
@@ -376,6 +388,19 @@ mod tests {
     /// A restore of a stored account that meets a Musicat API answering 503 reads as a lost
     /// network, so the app keeps the account and carries on offline instead of dropping it.
     /// The text alone does not read as offline, so the mapping is what keeps it.
+    #[test]
+    fn sign_out_fences_a_reconnected_engine_but_not_a_later_sign_in() {
+        let mut active = super::Active::default();
+        let original = active.open("a");
+        let transition = std::sync::Arc::new(());
+        active.fence_until(std::sync::Arc::downgrade(&transition));
+        let replacement = active.open("a");
+        drop(transition);
+        assert!(original.load(std::sync::atomic::Ordering::Acquire));
+        assert!(replacement.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!active.open("a").load(std::sync::atomic::Ordering::Acquire));
+    }
+
     #[test]
     fn an_unavailable_api_reads_as_a_lost_network() {
         let error = anyhow!("the Musicat API answered 503 Service Unavailable")
