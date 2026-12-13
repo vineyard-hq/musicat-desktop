@@ -201,16 +201,18 @@ impl Held {
         }
     }
 
-    /// Lays the recorded favorite changes over the favorite tracks that a load has just
-    /// replaced, then forgets them. The shelf shows the change the listener made rather than
-    /// the provider's list from before it. Nothing happens while the favorites are not there
-    /// to amend, and the changes are dropped all the same, since a load that failed leaves
-    /// the cache as the optimistic change already left it. On a list without dates a song
-    /// favorited again moves to the newest end, even when the load still lists it where it was.
-    fn reapply_edits(&mut self) {
+    /// Apply favorite edits to a refreshed list and keep pending unlikes hidden from playback.
+    /// On undated lists, favoriting a song again moves it to the newest end.
+    fn reapply_edits(&mut self, pending: impl Fn(&TrackId) -> bool) {
         let undated = self.arrival;
         let arrival = undated.unwrap_or(Arrival::OldestFirst);
         let edits = std::mem::take(&mut self.edits);
+        self.edits.extend(
+            edits
+                .iter()
+                .filter(|(id, edit)| edit.is_none() && pending(id))
+                .cloned(),
+        );
         let Some(favorites) = self.favorites_mut() else {
             return;
         };
@@ -1143,6 +1145,20 @@ struct TakenBack {
     settled: Vec<(usize, usize)>,
 }
 
+impl TakenBack {
+    /// Refresh the Undo offer after pruning rows. A write in flight still needs its callback.
+    fn retain_hold(&mut self, held: &HeldRows, before: usize) -> bool {
+        if let Stage::Shown(toast) = held.stage {
+            if held.rows.is_empty() {
+                self.closed.push(toast);
+            } else if before != held.rows.len() {
+                self.settled.push((held.id, toast));
+            }
+        }
+        !held.rows.is_empty() || held.stage == Stage::Writing
+    }
+}
+
 /// Pending playlist row removals, oldest first, waiting for their toast to go or for the
 /// provider to confirm them.
 #[derive(Default)]
@@ -1193,15 +1209,11 @@ impl HeldQueue {
                     std::iter::repeat_n(id, count)
                 })
                 .collect();
-            if let Stage::Shown(toast) = held.stage {
-                if held.rows.is_empty() {
-                    changes.closed.push(toast);
-                } else if before != held.rows.len() {
-                    changes.settled.push((held.id, toast));
-                }
-            }
-            !held.rows.is_empty() || held.stage == Stage::Writing
+            changes.retain_hold(held, before)
         });
+        if !changes.rows.is_empty() {
+            self.record_removal(playlist);
+        }
         changes
     }
 
@@ -1421,10 +1433,14 @@ impl HeldQueue {
         let at = self.items.iter().position(|held| held.id == hold)?;
         let held = self.items.remove(at);
         self.requested = Arc::default();
-        self.generation += 1;
-        self.last_removal
-            .insert(held.playlist.clone(), self.generation);
+        self.record_removal(&held.playlist);
         Some(held)
+    }
+
+    /// Reject reads begun before a provider write or a complete page confirmed a drop.
+    fn record_removal(&mut self, playlist: &ItemId) {
+        self.generation += 1;
+        self.last_removal.insert(playlist.clone(), self.generation);
     }
 
     /// An overlapping listing may reuse a visible count but cannot supply a missing one.
@@ -1480,10 +1496,40 @@ impl HeldQueue {
         closed
     }
 
+    /// File deletion is final even while a playlist Undo or provider response is pending.
+    fn prune_deleted(&mut self, ids: &HashSet<TrackId>) -> TakenBack {
+        let mut changes = TakenBack::default();
+        let mut affected = HashSet::new();
+        self.items.retain_mut(|held| {
+            if !held.playlist.is_local() {
+                return true;
+            }
+            let before = held.rows.len();
+            held.rows.retain(|row| !ids.contains(row));
+            if before == held.rows.len() {
+                return true;
+            }
+            affected.insert(held.playlist.clone());
+            changes.retain_hold(held, before)
+        });
+        for playlist in affected {
+            self.record_removal(&playlist);
+        }
+        changes
+    }
+
+    /// A listing containing provisional counts must not replace the offline copy.
+    fn provisional(&self, shelf: Shelf) -> bool {
+        self.items
+            .iter()
+            .any(|held| Shelf::of(&held.playlist) == shelf && !held.rows.is_empty())
+    }
+
     /// Follow exact file moves before the refreshed playlist can reconcile the old IDs away.
+    /// The old client follows the same moves when deleting an in-flight request.
     fn remap_local(&mut self, mut refreshed: impl FnMut(&TrackId) -> Option<TrackId>) {
         for held in &mut self.items {
-            if held.playlist.is_local() && held.stage != Stage::Writing {
+            if held.playlist.is_local() {
                 for row in &mut held.rows {
                     if let Some(id) = refreshed(row) {
                         *row = id;
@@ -3076,6 +3122,9 @@ impl Library {
     /// Remembers a list that has just arrived in full, for the next launch to show. A part that
     /// failed keeps whatever was remembered before it.
     fn keep(&self, shelf: Shelf, kind: Kind, part: LibraryPart, cx: &App) {
+        if part == LibraryPart::Playlists && self.held_rows.provisional(shelf) {
+            return;
+        }
         let Some(provider) = self.provider_of(shelf, cx) else {
             return;
         };
@@ -3613,28 +3662,24 @@ impl Library {
         if ids.is_empty() {
             return;
         }
-        let removed: bool = {
+        {
             let held = self.held_mut(Shelf::Local);
-            let mut removed = false;
             if let Some(ready) = held.ready_mut() {
-                let before = ready.tracks.len();
                 ready
                     .tracks
                     .retain(|track| !track.id.as_ref().is_some_and(|id| ids.contains(id)));
-                removed |= ready.tracks.len() != before;
             }
             held.starred.dates.take();
-            let before = held.starred.tracks.len();
             held.starred
                 .tracks
                 .retain(|track| !track.id.as_ref().is_some_and(|id| ids.contains(id)));
-            removed || held.starred.tracks.len() != before
-        };
-        if removed {
-            self.hidden_local_tracks.extend(ids.iter().cloned());
-            cx.emit(LibraryEvent::TracksHidden(ids.to_vec()));
-            cx.notify();
         }
+        let deleted = ids.iter().cloned().collect();
+        let changes = self.held_rows.prune_deleted(&deleted);
+        self.update_hold_toasts(&changes, cx);
+        self.hidden_local_tracks.extend(deleted);
+        cx.emit(LibraryEvent::TracksHidden(ids.to_vec()));
+        cx.notify();
     }
 
     pub fn local_track_hidden(&self, id: &TrackId) -> bool {
@@ -5146,6 +5191,7 @@ impl Library {
                 }
                 if let Some(track) = liked {
                     this.set_saved(track, true);
+                    cx.emit(LibraryEvent::TrackSaved);
                     cx.notify();
                 }
                 if !held {
@@ -7228,9 +7274,9 @@ impl Library {
                 if trim {
                     this.io.trim_heap_after_burst();
                 }
-                let held = this.held_mut(shelf);
+                let held = &mut this.shelves[shelf.slot()];
                 if part == LibraryPart::Tracks && held.shape == Shape::Saved {
-                    held.reapply_edits();
+                    held.reapply_edits(|id| this.pending.contains_key(id));
                 }
                 settle(&mut held.state, &mut held.awaited, part, shelf.fatal());
                 this.keep(shelf, Kind::Listed, part, cx);
@@ -7258,7 +7304,7 @@ impl Library {
         };
         let before =
             (arrived && part == LibraryPart::Playlists && !shelf.local()).then(|| counts(self));
-        let held = self.held_mut(shelf);
+        let held = &mut self.shelves[shelf.slot()];
         let listed = shelf == Shelf::Streaming
             && part == LibraryPart::Playlists
             && held.awaited.contains(&part);
@@ -7268,7 +7314,7 @@ impl Library {
         }
         place(&mut held.state, &mut held.awaited, landed, shelf.fatal());
         if part == LibraryPart::Tracks && held.shape == Shape::Saved {
-            held.reapply_edits();
+            held.reapply_edits(|id| self.pending.contains_key(id));
         }
         if arrived {
             self.keep(shelf, Kind::Listed, part, cx);
@@ -7305,13 +7351,13 @@ impl Library {
 
     fn land_starred(&mut self, shelf: Shelf, landed: Landed, cx: &mut Context<Self>) {
         let part = landed.part();
-        let held = self.held_mut(shelf);
+        let held = &mut self.shelves[shelf.slot()];
         if part == LibraryPart::Tracks {
             held.starring = false;
         }
         if star(held, landed) {
             if part == LibraryPart::Tracks && held.shape.is_catalog() {
-                held.reapply_edits();
+                held.reapply_edits(|id| self.pending.contains_key(id));
             }
             self.keep(shelf, Kind::Starred, part, cx);
         }
@@ -8278,6 +8324,44 @@ mod tests {
     }
 
     #[test]
+    fn favorite_refresh_keeps_only_pending_unlikes() {
+        let mut shelf = super::Held::empty(super::Shape::Saved);
+        let a = TrackId::from("a");
+        let b = TrackId::from("b");
+        shelf.edits = vec![(a.clone(), None), (b.clone(), None)];
+        shelf.state = super::LibraryState::Ready(super::Ready {
+            tracks: vec![bare(a.clone()), bare(b)].into(),
+            ..Default::default()
+        });
+        shelf.reapply_edits(|id| *id == a);
+        assert!(shelf.ready().unwrap().tracks.is_empty());
+        assert_eq!(shelf.edits.len(), 1);
+        assert_eq!(shelf.edits[0].0, a);
+        shelf.reapply_edits(|_| false);
+        assert!(shelf.edits.is_empty());
+    }
+
+    #[test]
+    fn deleted_files_leave_only_surviving_rows_for_undo() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::local("mix");
+        let a = TrackId::Local("a.flac".into());
+        let b = TrackId::Local("b.flac".into());
+        let at = queue.hold(id, None, 1, vec![a.clone(), b.clone()], |_| false);
+        let hold = queue.items[at].id;
+        queue.items[at].stage = Stage::Shown(10);
+        assert!(queue.provisional(super::Shelf::Local));
+        assert!(!queue.provisional(super::Shelf::Streaming));
+        let changed = queue.prune_deleted(&[a].into_iter().collect());
+        assert_eq!(changed.settled, [(hold, 10)]);
+        assert_eq!(queue.items[at].rows, std::slice::from_ref(&b));
+        let changed = queue.prune_deleted(&[b].into_iter().collect());
+        assert_eq!(changed.closed, [10]);
+        assert!(queue.take_back_hold(hold, [1, 1]).is_none());
+        assert!(!queue.provisional(super::Shelf::Local));
+    }
+
+    #[test]
     fn a_rescan_keeps_undo_and_writes_the_renamed_file() {
         let mut queue = HeldQueue::default();
         let id = ItemId::local("mix");
@@ -8418,6 +8502,8 @@ mod tests {
         });
         let changes = queue.reconcile(&playlist, 1, &tracks);
         assert_eq!(changes.rows, vec![c]);
+        assert!(queue.overlaps_write(&playlist, 0));
+        let confirmed = queue.generation;
         assert_eq!(queue.withheld_count(&playlist, 1), 2);
         assert!(queue.can_restore(&playlist, 1, &a));
         assert!(!queue.can_restore(&playlist, 2, &a));
@@ -8426,6 +8512,7 @@ mod tests {
                 false
             });
         assert_eq!(taken.rows, vec![a]);
+        assert_eq!(queue.generation, confirmed);
         assert!(queue.can_restore(&playlist, 1, &b));
         assert_eq!(queue.start_next_waiting(), Some(at));
         assert!(!queue.can_restore(&playlist, 1, &b));
