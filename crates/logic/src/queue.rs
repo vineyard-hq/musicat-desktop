@@ -550,6 +550,7 @@ pub struct Order<O> {
     revision: u64,
     /// Monotonic counter incremented on replacements, shuffles, clears and destructive edits.
     generation: u64,
+    station_generation: u64,
     /// Counts the times the suggestions were replaced or dropped.
     suggested: u64,
 }
@@ -566,6 +567,7 @@ impl<O: Clone + PartialEq> Order<O> {
             shuffle,
             revision: 0,
             generation: 0,
+            station_generation: 0,
             suggested: 0,
         }
     }
@@ -629,8 +631,14 @@ impl<O: Clone + PartialEq> Order<O> {
         self.upcoming.append(&mut suggested);
     }
 
-    fn bump_generation(&mut self) {
+    /// An edit confined to existing entries leaves the station's unheard page valid.
+    fn bump_entries(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn bump_generation(&mut self) {
+        self.bump_entries();
+        self.station_generation = self.generation;
     }
 
     fn changed(&mut self) {
@@ -791,6 +799,12 @@ impl<O: Clone + PartialEq> Order<O> {
     /// async work such as delayed classification can discard stale results.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// A station page contains only unheard tracks. Removing a single existing
+    /// occurrence leaves that page valid, while clearing or rebuilding does not.
+    pub fn station_generation(&self) -> u64 {
+        self.station_generation
     }
 
     pub fn past(&self) -> impl ExactSizeIterator<Item = &Track> {
@@ -1005,8 +1019,8 @@ impl<O: Clone + PartialEq> Order<O> {
                 retired = true;
             }
         }
-        self.bump_generation();
         if before != self.upcoming.len() + self.source.len() || retired {
+            self.bump_entries();
             self.changed();
         }
     }
@@ -1469,7 +1483,7 @@ impl<O: Clone + PartialEq> Order<O> {
             QueuePosition::Upcoming(index) => (self.upcoming.remove(index)?, index, false),
             QueuePosition::Past(_) | QueuePosition::Current => return None,
         };
-        self.bump_generation();
+        self.bump_entries();
         self.changed();
         Some(Removed {
             entry,
@@ -2233,6 +2247,27 @@ mod tests {
 
         assert!(order.is_empty());
         assert_eq!(order.tracks().count(), 0);
+    }
+
+    #[test]
+    fn station_page_survives_filtering_suggestions_and_single_removal_but_not_clear() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("seed"), track("other")], 0, Some("radio"));
+        let page = order.station_generation();
+        let initial = order.generation();
+        order.filter_matching(|_| false);
+        assert_eq!(order.generation(), initial);
+        order.suggest(vec![track("video")], "similar");
+        order.filter_matching(|entry| entry.kind == super::QueueKind::Suggested);
+        assert_eq!(order.upcoming().len(), 1);
+        assert_ne!(order.generation(), initial);
+        assert_eq!(order.station_generation(), page);
+        let filtered = order.generation();
+        order.remove(super::QueuePosition::Upcoming(0)).unwrap();
+        assert_ne!(order.generation(), filtered);
+        assert_eq!(order.station_generation(), page);
+        order.clear_upcoming();
+        assert_ne!(order.station_generation(), page);
     }
 
     #[test]
