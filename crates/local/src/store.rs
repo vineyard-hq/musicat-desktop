@@ -54,9 +54,15 @@ impl Store {
     }
 
     /// Repairs durable references only for exact moves whose old paths are no longer indexed.
-    pub fn reconcile(&self, report: &ScanReport, tracks: &[Track]) -> Result<()> {
+    /// Returns the committed track moves for clients still using the previous paths.
+    pub fn reconcile<'a>(
+        &self,
+        report: &'a ScanReport,
+        tracks: &[Track],
+    ) -> Result<HashMap<&'a str, &'a str>> {
+        let mut moved = HashMap::new();
         if report.moved.is_empty() && report.moved_albums.is_empty() {
-            return Ok(());
+            return Ok(moved);
         }
         let ids: HashSet<&TrackId> = tracks
             .iter()
@@ -76,6 +82,7 @@ impl Store {
             {
                 continue;
             }
+            moved.insert(from.as_str(), to.as_str());
             transaction.execute(
                 "UPDATE OR IGNORE playlist_tracks SET track_id = ?2 WHERE track_id = ?1",
                 params![from, to],
@@ -94,7 +101,8 @@ impl Store {
         }
         transaction
             .commit()
-            .context("cannot commit moved music references")
+            .context("cannot commit moved music references")?;
+        Ok(moved)
     }
 
     /// Drops a deleted track, under each of its ids, from every playlist and from the favorites,

@@ -132,6 +132,8 @@ pub struct LocalClient {
     scanned: Scanned,
     lookup: Lookup,
     store: Store,
+    /// Exact moves committed after this client was created, guarded through playlist deletion.
+    moved_since: Mutex<HashMap<String, String>>,
     index: Index,
     pending_tracks: PendingSaves,
     pending_albums: PendingSaves,
@@ -192,10 +194,49 @@ impl LocalClient {
             lookup: Lookup::new(&scanned),
             scanned,
             store: Store::new(database),
+            moved_since: Mutex::default(),
             index,
             pending_tracks: PendingSaves::default(),
             pending_albums: PendingSaves::default(),
             pending_artists: PendingSaves::default(),
+        }
+    }
+
+    /// Serialize exact ID migrations with deletes from clients still serving older scans.
+    /// A delete either runs before SQLite moves the row or follows its new ID.
+    pub(super) fn reconcile(&self, previous: &[Arc<Self>]) -> Result<()> {
+        let mut pending: Vec<_> = previous
+            .iter()
+            .map(|old| old.moved_since.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let moved = self
+            .store
+            .reconcile(&self.scanned.report, &self.scanned.tracks)?;
+        for (old, moves) in previous.iter().zip(&mut pending) {
+            for current in moves.values_mut() {
+                if let Some(to) = moved.get(current.as_str()) {
+                    (*to).clone_into(current);
+                }
+            }
+            for (&from, &to) in &moved {
+                if old.track_by_id(from).is_some() {
+                    moves
+                        .entry(from.to_owned())
+                        .or_insert_with(|| to.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Report broken references only after applying the scan's exact moves.
+    pub(super) fn check_missing(&self, roots: &[PathBuf]) {
+        match self.store.missing_tracks(&self.scanned.tracks, roots) {
+            Ok(0) => {}
+            Ok(missing) => {
+                log::info!("local: {missing} playlist or favorite songs point to missing files")
+            }
+            Err(error) => log::warn!("local: cannot check missing music references: {error:#}"),
         }
     }
 
@@ -648,10 +689,8 @@ impl MusicApi for LocalClient {
     }
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
-        self.store.remove(
-            playlist_id,
-            &self.aliases(&self.current_id(track_id), false),
-        )
+        self.remove_tracks_from_playlist(playlist_id, &[track_id.to_owned()])
+            .await
     }
 
     async fn remove_tracks_from_playlist(
@@ -659,9 +698,16 @@ impl MusicApi for LocalClient {
         playlist_id: &str,
         track_ids: &[String],
     ) -> Result<()> {
+        let moves = self.moved_since.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<String> = track_ids
             .iter()
-            .flat_map(|id| self.aliases(&self.current_id(id), false))
+            .flat_map(|id| {
+                let current = self.current_id(id);
+                match moves.get(&current) {
+                    Some(new) => vec![new.clone()],
+                    None => self.aliases(&current, false),
+                }
+            })
             .collect();
         self.store.remove(playlist_id, &ids)
     }
@@ -1325,6 +1371,42 @@ mod tests {
                 fallback: Some("file:///art/b.jpg".to_owned())
             }
         );
+    }
+
+    #[tokio::test]
+    async fn an_old_client_removes_a_song_after_its_playlist_row_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::at(dir.path().join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.path().join("cache.sqlite")));
+        let scan = |id: &str, moved| {
+            Arc::new(LocalClient::new(
+                Scanned {
+                    tracks: vec![test_track(id, "Song", "Artist", "Album")],
+                    albums: vec![],
+                    portraits: HashMap::new(),
+                    banners: HashMap::new(),
+                    artists: vec![],
+                    report: ScanReport {
+                        moved,
+                        ..Default::default()
+                    },
+                },
+                db.clone(),
+                index.clone(),
+            ))
+        };
+        let old = scan("local:a", vec![]);
+        let id = old.create_playlist("Mix").await.unwrap();
+        old.add_tracks_to_playlist(&id, &["local:a".into()])
+            .await
+            .unwrap();
+        let new = scan("local:b", vec![("local:a".into(), "local:b".into())]);
+        new.reconcile(std::slice::from_ref(&old)).unwrap();
+        assert_eq!(new.playlist(&id).await.unwrap().tracks.len(), 1);
+        old.remove_tracks_from_playlist(&id, &["local:a".into()])
+            .await
+            .unwrap();
+        assert!(new.playlist(&id).await.unwrap().tracks.is_empty());
     }
 
     /// Adding tracks to or reordering a local playlist with a custom cover updates the fallback

@@ -14,7 +14,7 @@ mod tags;
 mod wire;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
@@ -33,6 +33,8 @@ pub struct LocalProvider {
     cache_dir: PathBuf,
     database: Database,
     index: index::Index,
+    /// Older scans may still be applying playlist edits.
+    clients: Mutex<Vec<Weak<client::LocalClient>>>,
 }
 
 impl LocalProvider {
@@ -41,6 +43,7 @@ impl LocalProvider {
             cache_dir,
             database,
             index: index::Index::new(cache),
+            clients: Mutex::default(),
         }
     }
 
@@ -77,20 +80,19 @@ impl LocalProvider {
                 .is_some_and(|paths| !paths.is_empty() && paths.iter().all(&active))
                 && scanned.albums.iter().any(|album| album.id.as_str() == to)
         });
-        let store = store::Store::new(self.database.clone());
-        store.reconcile(&scanned.report, &scanned.tracks)?;
-        match store.missing_tracks(&scanned.tracks, &roots) {
-            Ok(0) => {}
-            Ok(missing) => {
-                log::info!("local: {missing} playlist or favorite songs point to missing files")
-            }
-            Err(error) => log::warn!("local: cannot check missing music references: {error:#}"),
-        }
         let client = Arc::new(client::LocalClient::new(
             scanned,
             self.database.clone(),
             self.index.clone(),
         ));
+        {
+            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            clients.retain(|old| old.strong_count() > 0);
+            let previous: Vec<_> = clients.iter().filter_map(Weak::upgrade).collect();
+            client.reconcile(&previous)?;
+            clients.push(Arc::downgrade(&client));
+        }
+        client.check_missing(&roots);
         let playback: Arc<dyn PlaybackFactory> = playback::factory();
 
         Ok(ProviderSession {
