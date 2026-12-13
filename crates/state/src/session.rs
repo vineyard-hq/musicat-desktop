@@ -33,6 +33,16 @@ const BACKOFF: [Duration; 5] = [
     Duration::from_secs(300),
 ];
 
+/// The saved owner could not be verified, so no cleanup or credential removal was started.
+#[derive(Debug)]
+struct UnverifiedOwner;
+
+impl std::fmt::Display for UnverifiedOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot verify the saved sign-in")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub problem: Option<SignInProblem>,
@@ -1569,7 +1579,9 @@ impl Session {
         let until = Arc::downgrade(&transition);
         let request = self.io.spawn(async move {
             let reader = provider.clone();
-            let stored = join(tokio::task::spawn_blocking(move || reader.cleanup_owner())).await?;
+            let stored = join(tokio::task::spawn_blocking(move || reader.cleanup_owner()))
+                .await
+                .map_err(|error| error.context(UnverifiedOwner))?;
             let accounts = cleanup_owners(live, stored);
             if !accounts.is_empty() {
                 crate::downloads::arm_accounts(database, accounts.clone(), move || {
@@ -1589,10 +1601,12 @@ impl Session {
                     Ok(accounts) => accounts,
                     Err(error) => {
                         log::warn!("session: cannot record download cleanup: {error:#}");
-                        Toasts::post(
-                            Toast::new(Outcome::Failed, "toast-sign-out-storage-failed"),
-                            cx,
-                        );
+                        let message = if error.is::<UnverifiedOwner>() {
+                            "toast-sign-out-owner-unverified"
+                        } else {
+                            "toast-sign-out-storage-failed"
+                        };
+                        Toasts::post(Toast::new(Outcome::Failed, message), cx);
                         if restore && !Network::lost(cx) && !this.settings.read(cx).offline_mode() {
                             this.restore_if_offline(cx);
                         }

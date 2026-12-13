@@ -128,8 +128,8 @@ pub struct Vault {
     /// Serializes a locked clear with settling the list and publishing the key.
     owed: Mutex<u64>,
     unlocking_key: Mutex<()>,
-    /// Account caches still subject to a replayable clear, keyed by cleanup request.
-    cache_pauses: Mutex<HashMap<PathBuf, CachePause>>,
+    /// Shelves still subject to a replayable clear, keyed by cleanup request.
+    audio_pauses: Mutex<HashMap<PathBuf, AudioPause>>,
     /// Turns true once the vault has its key or will not get one this session.
     settled: watch::Sender<bool>,
     /// What the cache takes on disk, once a sweep has counted it.
@@ -168,8 +168,9 @@ impl fmt::Debug for Vault {
     }
 }
 
-/// The shelves covered by a sign-out whose cache step can still replay.
-struct CachePause {
+/// A sign-out blocks both stores until the cache and downloads detach in turn.
+struct AudioPause {
+    cache: bool,
     provider: &'static str,
     accounts: Vec<String>,
 }
@@ -185,7 +186,7 @@ impl Vault {
             keys: OnceLock::new(),
             owed: Mutex::new(0),
             unlocking_key: Mutex::new(()),
-            cache_pauses: Mutex::default(),
+            audio_pauses: Mutex::default(),
             settled: watch::Sender::new(false),
             used: Mutex::new(None),
             wanted: Mutex::new(HashMap::new()),
@@ -383,23 +384,35 @@ impl Vault {
         Ok(())
     }
 
-    /// Prevent a replacement engine from caching until its predecessor's cache clear
-    /// can no longer replay. Multiple overlapping sign-outs release their pauses separately.
-    pub fn pause_caches(&self, request: &Path, provider: &'static str, accounts: &[String]) {
-        self.cache_pauses
+    /// Hide the old audio from a returning session immediately, even before the worker
+    /// starts. Retrying the download phase must not pause a fresh cache again.
+    pub fn pause_audio(&self, request: &Path, provider: &'static str, accounts: &[String]) {
+        self.audio_pauses
             .lock()
             .unwrap_or_else(|held| held.into_inner())
-            .insert(
-                request.to_owned(),
-                CachePause {
-                    provider,
-                    accounts: accounts.to_vec(),
-                },
-            );
+            .entry(request.to_owned())
+            .or_insert_with(|| AudioPause {
+                provider,
+                accounts: accounts.to_vec(),
+                cache: true,
+            });
     }
 
+    /// New cached audio is safe once the cache step can no longer replay.
     pub fn resume_caches(&self, request: &Path) {
-        self.cache_pauses
+        if let Some(pause) = self
+            .audio_pauses
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .get_mut(request)
+        {
+            pause.cache = false;
+        }
+    }
+
+    /// Release only this request, leaving any overlapping sign-out in effect.
+    pub fn resume_downloads(&self, request: &Path) {
+        self.audio_pauses
             .lock()
             .unwrap_or_else(|held| held.into_inner())
             .remove(request);
@@ -791,7 +804,7 @@ impl Shelf {
     /// Whether track `id` has been downloaded. It answers no while the vault is still unlocking,
     /// so an engine calls [`settle`](Self::settle) first.
     pub fn holds(&self, id: &str) -> bool {
-        self.plain_file(id).is_some() || self.holds_sealed(id)
+        !self.paused(Place::Pinned) && (self.plain_file(id).is_some() || self.holds_sealed(id))
     }
 
     fn holds_sealed(&self, id: &str) -> bool {
@@ -806,7 +819,7 @@ impl Shelf {
     /// before the shelf did is, so [`unseal`](Self::unseal) has something to do. It answers no
     /// while the vault is locked.
     pub fn sealed_download(&self, id: &str) -> bool {
-        self.plain && self.holds_sealed(id)
+        self.plain && !self.paused(Place::Pinned) && self.holds_sealed(id)
     }
 
     /// Rewrites a sealed download of track `id` as a plain file named after `label`, and removes
@@ -837,7 +850,7 @@ impl Shelf {
     /// Whether track `id` has been downloaded, or may have been since the vault is still
     /// unlocking and cannot tell yet.
     pub fn may_hold(&self, id: &str) -> bool {
-        self.vault.unlocking() || self.holds(id)
+        !self.paused(Place::Pinned) && (self.vault.unlocking() || self.holds(id))
     }
 
     /// Waits up to [`UNLOCK_WAIT`] for the vault to have its key or give up on it.
@@ -884,12 +897,20 @@ impl Shelf {
 
     /// A pending sign-out can still remove the folder used by this shelf.
     pub fn cache_paused(&self) -> bool {
+        self.paused(Place::Cache)
+    }
+
+    fn paused(&self, place: Place) -> bool {
         self.vault
-            .cache_pauses
+            .audio_pauses
             .lock()
             .unwrap_or_else(|held| held.into_inner())
             .values()
-            .any(|pause| pause.provider == self.provider && pause.accounts.contains(&self.scope))
+            .any(|pause| {
+                (place == Place::Pinned || pause.cache)
+                    && pause.provider == self.provider
+                    && pause.accounts.contains(&self.scope)
+            })
     }
 
     /// Removes what this shelf cached, for its own scope alone, and at once refuses what its
@@ -1135,6 +1156,7 @@ impl Shelf {
             return false;
         };
         self.vault.caching.load(Ordering::Relaxed)
+            && !self.cache_paused()
             && self
                 .spot(prk, Place::Cache, id, variant)
                 .is_some_and(|(_, path)| path.is_file())
@@ -1169,6 +1191,9 @@ impl Shelf {
     }
 
     fn find_in(&self, prk: &hkdf::Prk, place: Place, id: &str, variant: &str) -> Option<Kept> {
+        if self.paused(place) {
+            return None;
+        }
         let (name, path) = self.spot(prk, place, id, variant)?;
         let file = match File::open(&path) {
             Ok(file) => file,
@@ -1256,6 +1281,9 @@ impl Shelf {
 
     /// The plain download of track `id`, ready to play.
     fn find_plain(&self, id: &str) -> Option<Kept> {
+        if !self.plain || self.paused(Place::Pinned) {
+            return None;
+        }
         let (path, facts) = self.plain_file(id)?;
         let file = File::open(&path)
             .inspect_err(|error| log::warn!("vault: cannot open a plain download: {error}"))
@@ -1365,15 +1393,15 @@ impl Shelf {
         variant: &str,
         facts: Describe,
     ) -> Result<Option<Pending>> {
+        if self.paused(place) {
+            return Ok(None);
+        }
         if place == Place::Pinned && self.plain {
             return self.begin_plain(id, facts).map(Some);
         }
         let Some(prk) = self.vault.keys.get() else {
             return Ok(None);
         };
-        if place == Place::Cache && self.cache_paused() {
-            return Ok(None);
-        }
         let (name, path) = self
             .spot(prk, place, id, variant)
             .context("cannot name the entry")?;
@@ -2521,6 +2549,38 @@ mod tests {
         assert!(vault.unlock(&KEY));
     }
 
+    #[tokio::test]
+    async fn returning_owner_cannot_open_attached_audio_while_sign_out_waits() {
+        let (_dir, vault) = unlocked_vault();
+        for owner in ["a", "b"] {
+            let shelf = vault.shelf(PROVIDER).within(owner);
+            keep_cached(&shelf, "cached", "best", b"facts", b"cached").await;
+            keep_download(&shelf, "pinned", "best", b"facts", b"pinned").await;
+        }
+        let request = Path::new("logout");
+        vault.pause_audio(request, PROVIDER, &["a".into()]);
+        let a = vault.shelf(PROVIDER).within("a");
+        let b = vault.shelf(PROVIDER).within("b");
+        assert!(!a.caches("cached", "best") && !a.may_hold("pinned"));
+        assert!(a.find("cached", "best").await.is_none());
+        assert!(a.find("pinned", "best").await.is_none());
+        assert!(a.open_pinned("pinned").is_none());
+        assert!(b.find("cached", "best").await.is_some());
+        assert!(b.open_pinned("pinned").is_some());
+
+        a.try_forget_cache().unwrap();
+        vault.resume_caches(request);
+        vault.pause_audio(request, PROVIDER, &["a".into()]);
+        keep_cached(&a, "fresh", "best", b"facts", b"new").await;
+        assert!(a.find("fresh", "best").await.is_some());
+        assert!(a.open_pinned("pinned").is_none());
+        a.try_forget_downloads().unwrap();
+        vault.resume_downloads(request);
+        assert!(!a.holds("pinned"));
+        keep_download(&a, "pinned", "best", b"facts", b"new").await;
+        assert!(a.open_pinned("pinned").is_some());
+    }
+
     #[test]
     fn overlapping_cache_retries_only_pause_their_own_account() {
         let dir = tempfile::tempdir().unwrap();
@@ -2535,7 +2595,7 @@ mod tests {
                 .is_some()
         };
         for request in ["first", "second"] {
-            vault.pause_caches(Path::new(request), PROVIDER, &["a".into()]);
+            vault.pause_audio(Path::new(request), PROVIDER, &["a".into()]);
         }
         vault.resume_caches(Path::new("first"));
         assert!(!can_cache(&a));

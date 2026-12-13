@@ -37,6 +37,9 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
    queue aside for that account and returns to the welcome screen. The app blocks further
    writes from both playback engines. Cleanup continues even if keychain removal fails.
    A locked vault clears the account’s audio on unlock. The browser session stays signed in.
+   If the same account signs back in during cleanup, it cannot play audio awaiting
+   removal. Cache access resumes once the old cache is cleared. Download access resumes
+   once the old downloads are cleared.
 
 ## Automatic queues
 

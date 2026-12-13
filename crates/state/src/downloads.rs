@@ -2338,7 +2338,7 @@ fn publish_with_sync(
     } = &scope
         && let Some(vault) = vault
     {
-        vault.pause_caches(&path, music::MUSICAT_ACCOUNT, accounts);
+        vault.pause_audio(&path, music::MUSICAT_ACCOUNT, accounts);
     }
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
@@ -2367,7 +2367,7 @@ fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) ->
         sign_out: true,
     } = scope
     {
-        vault.pause_caches(&audio, music::MUSICAT_ACCOUNT, accounts);
+        vault.pause_audio(&audio, music::MUSICAT_ACCOUNT, accounts);
     }
     sync_journal(path.parent().context("missing journal directory")?)?;
     let pinned = path.with_extension("pinned");
@@ -2393,6 +2393,9 @@ fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) ->
     // The durable pinned phase cannot replay cache removal, even on a later retry.
     vault.resume_caches(&audio);
     scope.hand_off_audio(vault)?;
+    // Old downloads have detached or are owed before unlock. Even a failed marker
+    // rename can no longer expose them, and list recovery still gates new downloads.
+    vault.resume_downloads(&audio);
     let list = path.with_extension("json");
     move_marker(source, &list)?;
     Ok(list)

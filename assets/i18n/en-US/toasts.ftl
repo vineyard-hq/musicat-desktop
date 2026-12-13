@@ -107,6 +107,7 @@ toast-sign-in-to-play = { $name } only streams to a signed-in listener
 toast-plan-refused = { $name } only plays music on a paid plan
 toast-plan-upgrade = See plans
 toast-restore-failed = { $name } could not sign back in, so Musicat carried on without it
+toast-sign-out-owner-unverified = Musicat couldn’t verify the saved account. You’re still signed in. Check keychain access or sign in again to refresh your saved account.
 toast-sign-out-storage-failed = You’re still signed in because Musicat couldn’t save the cleanup request. Check your storage and try again.
 toast-download-clearing = Downloads are being cleared. Try again when cleanup finishes.
 toast-download-clear-failed = Musicat couldn’t save the request to remove downloads. Check your storage and try again.
