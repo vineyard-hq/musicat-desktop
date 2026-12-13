@@ -1038,7 +1038,11 @@ impl<O: Clone + PartialEq> Order<O> {
             &mut self.source,
             |entry| !matches(entry),
         ) {
-            self.bump_generation();
+            if current_removed {
+                self.bump_generation();
+            } else {
+                self.bump_entries();
+            }
             self.changed();
         }
         current_removed
@@ -2247,6 +2251,19 @@ mod tests {
 
         assert!(order.is_empty());
         assert_eq!(order.tracks().count(), 0);
+    }
+
+    #[test]
+    fn station_page_survives_removal_by_id_unless_the_current_track_is_removed() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("seed"), track("other")], 0, Some("radio"));
+        let page = order.station_generation();
+        let initial = order.generation();
+        assert!(!order.remove_tracks(&[TrackId::from("other")]));
+        assert_ne!(order.generation(), initial);
+        assert_eq!(order.station_generation(), page);
+        assert!(order.remove_tracks(&[TrackId::from("seed")]));
+        assert_ne!(order.station_generation(), page);
     }
 
     #[test]

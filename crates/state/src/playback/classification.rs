@@ -109,21 +109,159 @@ static CLOCK: MonotonicClock = MonotonicClock::new();
 // owns the guard through commit even if the calling playback task is cancelled.
 static EXPLICIT_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Resolves pending recommendation candidates into confirmed songs, preserving their original
-/// order. Reads the persistent cache first and, when `service` is present, queries at most the
-/// closest [`MAX_CANDIDATES`] unique uncached track ids with brief bounded polling for pending
-/// entries.
+/// One retained writer per application runtime keeps SQLite contention off the
+/// page loader. Only lookups that depend on earlier observations wait for a flush.
+struct Writer {
+    cache: Cache,
+    observed: tokio::sync::watch::Sender<()>,
+    pending: Arc<std::sync::Mutex<Pending>>,
+    sender: tokio::sync::mpsc::Sender<Write>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+/// Keep the last observation for each ID, oldest first, while SQLite is busy.
+/// A full replacement invalidates older disk entries for displaced IDs.
+#[derive(Default)]
+struct Pending {
+    entries: Vec<(TrackId, Verdict)>,
+    reset: bool,
+}
+
+impl Pending {
+    fn append(&mut self, newer: Vec<(TrackId, Verdict)>) {
+        let ids: HashSet<_> = newer.iter().map(|(id, _)| id).collect();
+        self.entries.retain(|(id, _)| !ids.contains(id));
+        self.entries.extend(newer);
+        if self.entries.len() > CACHE_MAX_ENTRIES {
+            self.entries.drain(..self.entries.len() - CACHE_MAX_ENTRIES);
+            self.reset = true;
+        }
+    }
+}
+
+enum Write {
+    Wake,
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+impl Writer {
+    fn new(cache: Cache) -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let pending = Arc::new(std::sync::Mutex::new(Pending::default()));
+        let pages = pending.clone();
+        let database = cache.clone();
+        let task = tokio::spawn(async move {
+            let mut backlog = Pending::default();
+            while let Some(work) = receiver.recv().await {
+                let page = std::mem::take(&mut *pages.lock().expect("classification buffer"));
+                backlog.reset |= page.reset;
+                backlog.append(page.entries);
+                if backlog.reset {
+                    let old = cache.clone();
+                    if !matches!(
+                        tokio::task::spawn_blocking(move || old.forget_exactly(CACHE_PREFIX)).await,
+                        Ok(Ok(()))
+                    ) {
+                        continue;
+                    }
+                    backlog.reset = false;
+                }
+                // A failed flush drops its acknowledgement. Retain the latest
+                // observations for the next wake rather than trusting stale disk data.
+                if !persist_page(
+                    cache.clone(),
+                    backlog.entries.clone(),
+                    Policy::DEFAULT,
+                    |floor| CLOCK.now_at_least(floor),
+                )
+                .await
+                {
+                    continue;
+                }
+                backlog.entries.clear();
+                if let Write::Flush(done) = work {
+                    let _ = done.send(());
+                }
+            }
+        });
+        Self {
+            cache: database,
+            pending,
+            observed: tokio::sync::watch::channel(()).0,
+            sender,
+            _task: task,
+        }
+    }
+
+    async fn flush(&self) -> bool {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.sender.send(Write::Flush(done)).await.is_ok() && wait.await.is_ok()
+    }
+}
+
+static WRITER: std::sync::LazyLock<Writer> =
+    std::sync::LazyLock::new(|| Writer::new(Cache::standard()));
+
+/// Reuse the same candidates locally if the listener revokes online consent mid-page.
 pub(super) async fn resolve(
     service: Option<Arc<dyn TrackClassification>>,
     candidates: Vec<Track>,
+    stop_online: tokio::sync::watch::Receiver<()>,
 ) -> Vec<Track> {
-    resolve_in(Cache::standard(), service, candidates, Policy::DEFAULT).await
+    WRITER.resolve_page(service, candidates, stop_online).await
 }
 
-/// Caches explicit song and video classifications from `tracks`, overriding any stale cached
-/// verdict for those track ids.
-pub(super) async fn remember(tracks: &[Track]) {
-    remember_in(Cache::standard(), tracks, Policy::DEFAULT).await;
+/// Queue explicit observations in order without awaiting a SQLite write.
+pub(super) fn remember(tracks: &[Track]) {
+    WRITER.enqueue(tracks);
+}
+
+impl Writer {
+    fn enqueue(&self, tracks: &[Track]) {
+        let entries = observations(tracks);
+        if entries.is_empty() {
+            return;
+        }
+        let mut page = self.pending.lock().expect("classification buffer");
+        page.append(entries);
+        self.observed.send_replace(());
+        // A full channel already has a wake or flush that will drain this buffer.
+        let _ = self.sender.try_send(Write::Wake);
+    }
+
+    async fn resolve_page(
+        &self,
+        service: Option<Arc<dyn TrackClassification>>,
+        candidates: Vec<Track>,
+        mut stop_online: tokio::sync::watch::Receiver<()>,
+    ) -> Vec<Track> {
+        let observations = self.observed.subscribe();
+        if !self.flush().await {
+            return Vec::new();
+        }
+        let lookup = resolve_in(
+            self.cache.clone(),
+            service,
+            candidates.clone(),
+            Policy::DEFAULT,
+        );
+        let result = tokio::select! {
+            biased;
+            _ = stop_online.changed() => None,
+            songs = lookup => Some(songs),
+        };
+        if let Some(songs) = result
+            && !observations.has_changed().unwrap_or(true)
+        {
+            return songs;
+        }
+        // Consent changed or a newer explicit page arrived during the lookup.
+        // Read the committed winners without issuing any more online requests.
+        if !self.flush().await {
+            return Vec::new();
+        }
+        resolve_in(self.cache.clone(), None, candidates, Policy::DEFAULT).await
+    }
 }
 
 async fn resolve_in(
@@ -275,14 +413,20 @@ where
         .collect()
 }
 
+#[cfg(test)]
 async fn remember_in(cache: Cache, tracks: &[Track], policy: Policy) {
     remember_at(cache, tracks, policy, |floor| CLOCK.now_at_least(floor)).await;
 }
 
+#[cfg(test)]
 async fn remember_at(cache: Cache, tracks: &[Track], policy: Policy, now: impl FnOnce(i64) -> i64) {
-    let guard = EXPLICIT_WRITES.lock().await;
-    let mut updates = HashMap::new();
-    for track in tracks {
+    persist_page(cache, observations(tracks), policy, now).await;
+}
+
+fn observations(tracks: &[Track]) -> Vec<(TrackId, Verdict)> {
+    let mut updates = Vec::new();
+    let mut seen = HashSet::new();
+    for track in tracks.iter().rev() {
         let (Some(id), Some(verdict)) = (&track.id, Verdict::from_content_kind(track.content_kind))
         else {
             continue;
@@ -290,14 +434,26 @@ async fn remember_at(cache: Cache, tracks: &[Track], policy: Policy, now: impl F
         if !is_provider_id(id) {
             continue;
         }
-        updates.insert(id.clone(), verdict);
+        if seen.insert(id) {
+            updates.push((id.clone(), verdict));
+        }
     }
-    if updates.is_empty() {
-        return;
+    updates.reverse();
+    updates
+}
+
+async fn persist_page(
+    cache: Cache,
+    entries: Vec<(TrackId, Verdict)>,
+    policy: Policy,
+    now: impl FnOnce(i64) -> i64,
+) -> bool {
+    if entries.is_empty() {
+        return true;
     }
+    let guard = EXPLICIT_WRITES.lock().await;
     let saved_at = next_timestamp(&cache, now).await;
-    let entries: Vec<(TrackId, Verdict)> = updates.into_iter().collect();
-    store_verdicts(cache, entries, policy, saved_at, Some(guard)).await;
+    store_verdicts(cache, entries, policy, saved_at, Some(guard)).await
 }
 
 /// Computes a monotonic write timestamp ordered strictly after every cached classification under
@@ -338,8 +494,8 @@ async fn store_verdicts(
     policy: Policy,
     saved_at: i64,
     explicit: Option<tokio::sync::MutexGuard<'static, ()>>,
-) {
-    let _ = tokio::task::spawn_blocking(move || {
+) -> bool {
+    tokio::task::spawn_blocking(move || {
         let rows = entries
             .into_iter()
             .filter_map(|(id, kind)| Some((cache_key(&id), serde_json::to_string(&kind).ok()?)))
@@ -356,8 +512,10 @@ async fn store_verdicts(
                 policy.cache_max_bytes,
             );
         }
+        written.is_ok()
     })
-    .await;
+    .await
+    .unwrap_or(false)
 }
 
 fn is_provider_id(id: &TrackId) -> bool {
@@ -490,6 +648,100 @@ mod tests {
             .iter()
             .filter_map(|track| track.id.as_ref().map(ToString::to_string))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn writer_retries_failed_video_before_trusting_a_cached_song() {
+        let (dir, cache) = temp_cache();
+        remember_in(
+            cache.clone(),
+            &[track("cached", ContentKind::Song)],
+            fast_policy(),
+        )
+        .await;
+        let db = rusqlite::Connection::open(dir.path().join("cache.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON snapshots BEGIN SELECT RAISE(ABORT, 'busy'); END;").unwrap();
+        let writer = Writer::new(cache.clone());
+        writer.enqueue(&[track("cached", ContentKind::Video)]);
+        let (_stop, changes) = tokio::sync::watch::channel(());
+        assert!(
+            writer
+                .resolve_page(None, vec![track("cached", ContentKind::Unknown)], changes)
+                .await
+                .is_empty()
+        );
+        db.execute_batch("DROP TRIGGER fail_write").unwrap();
+        assert!(writer.flush().await);
+        let id = TrackId::from("cached");
+        assert_eq!(
+            load_verdicts(cache, vec![id.clone()])
+                .await
+                .unwrap()
+                .get(&id),
+            Some(&Verdict::Video)
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_overflow_keeps_recent_updates_and_evicts_the_oldest_id() {
+        let (_dir, cache) = temp_cache();
+        let writer = Writer::new(cache.clone());
+        for page in 0..32 {
+            let tracks: Vec<_> = (0..128)
+                .map(|i| track(&format!("id{}", page * 128 + i), ContentKind::Song))
+                .collect();
+            writer.enqueue(&tracks);
+        }
+        writer.enqueue(&[track("id0", ContentKind::Video)]);
+        writer.enqueue(&[track("extra", ContentKind::Song)]);
+        assert!(writer.flush().await);
+        let ids = ["id0", "id1", "extra"].map(TrackId::from);
+        let values = load_verdicts(cache, ids.to_vec()).await.unwrap();
+        assert_eq!(values.get(&ids[0]), Some(&Verdict::Video));
+        assert!(!values.contains_key(&ids[1]));
+        assert_eq!(values.get(&ids[2]), Some(&Verdict::Song));
+    }
+
+    #[tokio::test]
+    async fn pending_page_keeps_local_songs_when_online_consent_is_revoked() {
+        let (_dir, cache) = temp_cache();
+        let writer = Arc::new(Writer::new(cache));
+        let guard = EXPLICIT_WRITES.lock().await;
+        // Exceed the old channel capacity while the writer cannot commit.
+        for _ in 0..64 {
+            writer.enqueue(&[track("cached", ContentKind::Video)]);
+        }
+        writer.enqueue(&[track("cached", ContentKind::Song)]);
+        drop(guard);
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let service = Arc::new(HangingClassifier {
+            started: started.clone(),
+            dropped: dropped.clone(),
+        });
+        let (stop, changes) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(async move {
+            writer
+                .resolve_page(
+                    Some(service),
+                    vec![
+                        track("cached", ContentKind::Unknown),
+                        track("pending", ContentKind::Unknown),
+                    ],
+                    changes,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .expect("online lookup started");
+        stop.send_replace(());
+        let songs = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(track_ids(&songs), ["cached"]);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

@@ -612,7 +612,7 @@ impl Origin {
                 result => result?,
             };
             crate::ai_filter::drop_marked(marks.clone(), &mut page).await;
-            classification::remember(&page).await;
+            classification::remember(&page);
             tracks.extend(page);
             if next.is_none()
                 || next == token
@@ -825,6 +825,7 @@ pub struct Playback {
     radio: bool,
     include_music_videos: bool,
     classify_online: bool,
+    stop_online: tokio::sync::watch::Sender<()>,
     start_classification: Option<Task<()>>,
     classification: Option<Task<()>>,
     similar_classification: Option<Task<()>>,
@@ -1065,9 +1066,11 @@ impl Playback {
             let classify_online = settings.read(cx).classify_online();
             if this.classify_online != classify_online {
                 this.classify_online = classify_online;
-                let cancelled = this.similar_classification.is_some();
-                this.cancel_pending_lookups(cx);
-                if cancelled || (classify_online && this.queue.read(cx).similar().count() == 0) {
+                if !classify_online {
+                    // Keep each page and its original ownership checks. Only stop the HTTP work.
+                    this.stop_online.send_replace(());
+                } else if this.queue.read(cx).similar().count() == 0 {
+                    this.similar_classification = None;
                     this.retry_similar(cx);
                 }
             }
@@ -1151,6 +1154,7 @@ impl Playback {
             radio,
             include_music_videos,
             classify_online,
+            stop_online: tokio::sync::watch::channel(()).0,
             start_classification: None,
             classification: None,
             similar_classification: None,
@@ -2611,6 +2615,22 @@ impl Playback {
         }
     }
 
+    /// A failed explicit radio start should never replace active or manually queued playback.
+    fn unavailable_radio(&mut self, error: Option<anyhow::Error>, cx: &mut Context<Self>) {
+        if self.has_active_playback() {
+            return;
+        }
+        let queued = self.queue.read(cx).has_next();
+        self.resume_after_lookup(cx);
+        if !queued && self.track.is_none() {
+            let reason = error.map_or_else(
+                || "no tracks are available to stream".to_owned(),
+                |error| crate::blamed(&error, cx),
+            );
+            self.failed(reason, cx);
+        }
+    }
+
     /// A new station cannot own the queue until it finds a playable song. Follow
     /// untried cursors under the same start request and the station's dry limit.
     fn continue_start(
@@ -2623,23 +2643,23 @@ impl Playback {
     ) {
         let dry = station::dry_after(dry, 0);
         let Some(token) = next.filter(|_| !station::ran_dry(dry)) else {
-            return self.resume_after_lookup(cx);
+            return self.unavailable_radio(None, cx);
         };
         let shelf = origin.shelf();
         if !shelf.local()
             && (Network::lost(cx)
                 || matches!(self.session.read(cx).state(), SessionState::Offline(_)))
         {
-            return self.resume_after_lookup(cx);
+            return self.unavailable_radio(None, cx);
         }
         let Some(client) = self.client_for(shelf, cx) else {
-            return self.resume_after_lookup(cx);
+            return self.unavailable_radio(None, cx);
         };
         let features = self.features(shelf, cx);
         let skip_ai = self.skips_ai(cx);
         let include = self.include_music_videos;
         let start = self.starts;
-        let generation = self.queue.read(cx).generation();
+        let generation = self.queue.read(cx).station_generation();
         let seed = origin.clone();
         self.start_classification = Some(Io::global(cx).load(
             async move {
@@ -2651,7 +2671,7 @@ impl Playback {
                 if this.starts != start {
                     return;
                 }
-                if this.queue.read(cx).generation() != generation {
+                if this.queue.read(cx).station_generation() != generation {
                     return this.resume_after_lookup(cx);
                 }
                 match result {
@@ -2659,7 +2679,7 @@ impl Playback {
                         tracks.retain(|track| track.playable);
                         this.arrive(origin, tracks, next, shuffled, dry, cx);
                     }
-                    Err(_) => this.resume_after_lookup(cx),
+                    Err(error) => this.unavailable_radio(Some(error), cx),
                 }
             },
             cx,
@@ -2912,7 +2932,9 @@ impl Playback {
         let io = Io::global(cx);
         let station_page = matches!(
             target,
-            RecommendationTarget::Context | RecommendationTarget::Refill
+            RecommendationTarget::Context
+                | RecommendationTarget::Refill
+                | RecommendationTarget::Start { .. }
         );
         let batch_generation = move |queue: &Queue| {
             if station_page {
@@ -2922,6 +2944,7 @@ impl Playback {
             }
         };
         let queue_generation = batch_generation(self.queue.read(cx));
+        let stop_online = self.stop_online.subscribe();
         let slot = match target {
             RecommendationTarget::Start { .. } => &mut self.start_classification,
             RecommendationTarget::Similar(_) => &mut self.similar_classification,
@@ -2930,7 +2953,10 @@ impl Playback {
         };
         *slot = Some(cx.spawn(async move |this, cx| {
             let mut tasks = tokio::task::JoinSet::new();
-            tasks.spawn_on(classification::resolve(service, pending), &io.handle());
+            tasks.spawn_on(
+                classification::resolve(service, pending, stop_online),
+                &io.handle(),
+            );
             let mut songs = tasks
                 .join_next()
                 .await
@@ -3728,12 +3754,17 @@ impl Playback {
         ) {
             return;
         }
-        self.cancel_collection_start(cx);
-        if self.listen_mode().wraps_back() && !self.queue.read(cx).has_previous() {
-            return self.last_station(cx);
-        }
-        if self.restarts(cx) {
+        let wrap = self.listen_mode().wraps_back() && !self.queue.read(cx).has_previous();
+        if !wrap && self.restarts(cx) {
+            // A seek leaves the song-radio seed and its pending first page in place.
+            if self.sought.is_some() || self.start_classification.is_some() {
+                self.cancel_collection_start(cx);
+            }
             return self.seek(self.restart_at(), cx);
+        }
+        self.cancel_collection_start(cx);
+        if wrap {
+            return self.last_station(cx);
         }
         let start = self.burst();
         let Some(track) = self.queue.update(cx, |queue, cx| queue.previous(cx)) else {
@@ -6024,7 +6055,7 @@ async fn track_pages(
         };
         // The preference can change while this page is in flight. Explicit provider
         // evidence always supersedes earlier local decisions, without an API lookup.
-        classification::remember(&page).await;
+        classification::remember(&page);
         unheard(&mut page, heard);
         crate::ai_filter::drop_marked(marks.clone(), &mut page).await;
         tracks.extend(page);
