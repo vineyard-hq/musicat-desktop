@@ -477,7 +477,10 @@ fn start_order_in_place(
 mod tests {
     use music::{ContentKind, ItemId, RadioSeed, Track, TrackId};
 
-    use super::{Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, put_back_order, start_order_in_place};
+    use super::{
+        Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, put_back_order,
+        start_order_in_place,
+    };
 
     fn track(id: &str, content_kind: ContentKind) -> Track {
         Track {
@@ -785,7 +788,11 @@ mod tests {
         assert_eq!(order.revision(), rev);
         assert_eq!(order.past().len(), 2);
 
-        let dropped = vec![named_track("a", "Alpha"), named_track("b", "Beta"), named_track("c", "Gamma")];
+        let dropped = vec![
+            named_track("a", "Alpha"),
+            named_track("b", "Beta"),
+            named_track("c", "Gamma"),
+        ];
         let started = start_order_in_place(&mut order, dropped, None);
         assert_eq!(started.as_ref().map(|t| t.name.as_str()), Some("Alpha"));
         assert!(order.shuffle());

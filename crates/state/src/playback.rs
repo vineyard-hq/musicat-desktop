@@ -2854,9 +2854,6 @@ impl Playback {
         if pressed.is_none() && !held {
             return;
         }
-        if pressed.is_some() {
-            self.fetch = None;
-        }
         match (loaded, pressed) {
             // the press takes the tracks, and the queue holds them from here
             (Ok((tracks, next)), Some(shuffled)) => {
@@ -3095,6 +3092,7 @@ impl Playback {
     /// the shuffle setting. Used when hand-queued or dropped songs start playback from an idle
     /// queue.
     fn begin_ordered(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) -> bool {
+        self.start_classification = None;
         self.starts += 1;
         if !self.accept_start(&tracks, 0, true, cx) {
             return false;
@@ -3145,7 +3143,6 @@ impl Playback {
             self.track = None;
             self.state = PlaybackState::Loading;
         }
-        self.starts += 1;
         let (token, fetch) = match running {
             Some(running) => running,
             None => {
