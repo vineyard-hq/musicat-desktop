@@ -297,13 +297,13 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
 
-  # The one check main's branch rules require. It passes when every job above passed or was
+  # The one check main's branch rules require. It passes when every dependency passed or was
   # skipped on purpose (prose only, a release branch, macOS off), and fails on any failure or
   # cancellation, so the rules never need to know which jobs a given change runs.
   passed:
     name: ci passed
     if: always()
-    needs: [changes, check, windows, touches-macos, macos]
+    needs: [changes, check, windows, touches-macos, macos, build]
     runs-on: ubuntu-latest
     steps:
       - name: every job passed or was skipped
