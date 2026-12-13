@@ -5,18 +5,18 @@ members-picked = Mengantrekan lagu yang sedang diputar
 # login
 login-restoring = Memeriksa sesi yang tersimpan…
 login-authorizing = Menunggu otorisasi di peramban…
-login-browser-confirmed = Berhasil masuk. Anda dapat kembali ke Sonora.
+login-browser-confirmed = Berhasil masuk. Anda dapat kembali ke Musicat.
 login-signed-in = Masuk sebagai { $name }
 login-failed-title = Gagal masuk
 login-window-title = Masuk ke { $provider }
 login-problem-region = Spotify tidak mendukung sesi dari wilayah tempat Anda berada saat ini. Masuk dari negara asal Anda, atau ubah pengaturan negara di akun Spotify Anda.
 login-problem-credentials = Sesi tersimpan untuk layanan ini sudah tidak berlaku. Masuk kembali untuk melanjutkan.
 login-problem-password = Server tidak menerima nama pengguna dan kata sandi tersebut. Periksa kembali dan coba lagi.
-login-problem-network = Sonora tidak dapat terhubung ke layanan musik. Periksa koneksi internet Anda dan coba lagi.
+login-problem-network = Musicat tidak dapat terhubung ke layanan musik. Periksa koneksi internet Anda dan coba lagi.
 login-problem-blocked = Layanan musik menolak koneksi dari jaringan Anda. Jika Anda memakai VPN, coba server lain atau matikan VPN.
 login-problem-cancelled = Proses masuk tidak disetujui di peramban, atau waktunya habis. Mulai lagi untuk menyelesaikan.
 login-problem-refused = Spotify menolak permintaan masuk. Tunggu beberapa saat dan coba lagi.
-login-problem-premium = Sonora memerlukan akun Spotify Premium untuk streaming. Akun ini tidak memiliki langganan Premium. Masuk dengan akun Premium untuk melanjutkan.
+login-problem-premium = Musicat memerlukan akun Spotify Premium untuk streaming. Akun ini tidak memiliki langganan Premium. Masuk dengan akun Premium untuk melanjutkan.
 login-problem-subscription = Tidak ada langganan aktif pada Apple ID ini.
 login-subscription-check = Periksa Apple Music
 login-sign-in = Masuk dengan { $provider }
@@ -53,17 +53,17 @@ login-username-hint = Nama pengguna
 login-password-hint = Kata sandi
 login-server-submit = Masuk
 login-account-title = Pilih akun
-login-account-detail = Sesi ini terhubung ke lebih dari satu akun Google. Pilih akun yang ingin digunakan Sonora.
+login-account-detail = Sesi ini terhubung ke lebih dari satu akun Google. Pilih akun yang ingin digunakan Musicat.
 login-profile-title = Pilih profil
-login-profile-detail = Akun ini memiliki lebih dari satu profil. Pilih profil yang akan digunakan Sonora.
+login-profile-detail = Akun ini memiliki lebih dari satu profil. Pilih profil yang akan digunakan Musicat.
 login-server-pick-title = Pilih server
-login-server-pick-detail = Akun Plex ini dapat memakai lebih dari satu server. Pilih server yang akan diputar Sonora.
+login-server-pick-detail = Akun Plex ini dapat memakai lebih dari satu server. Pilih server yang akan diputar Musicat.
 login-library-title = Pilih pustaka musik
-login-library-detail = Server ini memiliki lebih dari satu pustaka musik. Pilih pustaka yang akan ditampilkan Sonora.
+login-library-detail = Server ini memiliki lebih dari satu pustaka musik. Pilih pustaka yang akan ditampilkan Musicat.
 login-choose-title = Masuk ke { $provider }
 login-choose-detail = Pilih cara untuk Masuk ke { $provider }.
 login-providers = Layanan musik
-login-welcome-title = Selamat datang di Sonora
+login-welcome-title = Selamat datang di Musicat
 login-welcome-detail = Anda dapat menambahkan layanan lain nanti di Pengaturan.
 login-or = atau
 login-offline-title = Offline
@@ -124,7 +124,7 @@ powerbar-song = Buka lagu
 search-placeholder = Apa yang ingin Anda dengarkan?
 search-browse = Jelajahi
 search-submit = Cari
-search-open-link = Buka tautan di Sonora
+search-open-link = Buka tautan di Musicat
 search-recent = Pencarian terbaru
 search-forget = Hapus dari riwayat
 genre-empty = Belum ada yang bisa ditampilkan di sini
@@ -196,3 +196,107 @@ tags-comment = Komentar
 album-disc = Disk { $number }
 powerbar-queue = Antrekan
 tags-album-artists = Artis album
+
+login-subsonic-hint = Untuk Navidrome, Gonic, dan server OpenSubsonic lainnya.
+folder-empty = Folder ini kosong
+folder-missing = Folder ini tidak lagi ada di koleksi Anda
+release-countdown-heading = Hitung mundur rilisan
+release-countdown-left =
+    Rilis dalam { $days ->
+        [one] { $days } hari
+       *[other] { $days } hari
+    }, { $hours ->
+        [one] { $hours } jam
+       *[other] { $hours } jam
+    }, { $minutes ->
+        [one] { $minutes } menit
+       *[other] { $minutes } menit
+    }, dan { $seconds ->
+        [one] { $seconds } detik
+       *[other] { $seconds } detik
+    }
+release-countdown-days = { $count ->
+        [one] Hari
+       *[other] Hari
+    }
+release-countdown-hours = { $count ->
+        [one] Jam
+       *[other] Jam
+    }
+release-countdown-minutes = { $count ->
+        [one] Menit
+       *[other] Menit
+    }
+release-countdown-seconds = { $count ->
+        [one] Detik
+       *[other] Detik
+    }
+album-more-by = Lainnya dari { $artist }
+album-similar-artists = Artis serupa
+album-disc-work = Disk { $number } · { $work }
+album-other-tracks = Lagu lainnya
+genre-featured = Unggulan
+song-credits-performance = Penampil
+song-credits-writing = Komposisi & lirik
+song-credits-production = Produksi & teknik suara
+song-credits-sources = Sumber
+song-role-main-artist = Artis utama
+song-role-featured-artist = Artis tamu
+song-role-performer = Penampil
+song-role-remixer = Remixer
+song-role-actor = Aktor
+song-role-conductor = Konduktor
+song-role-orchestra = Orkestra
+song-role-composer = Komposer
+song-role-lyricist = Penulis lirik
+song-role-writer = Penulis
+song-role-arranger = Pengaransemen
+song-role-producer = Produser
+song-role-co-producer = Ko-produser
+song-role-mixing-engineer = Teknisi mixing
+song-role-mastering-engineer = Teknisi mastering
+song-role-recording-engineer = Teknisi rekaman
+song-role-engineer = Teknisi suara
+song-role-publisher = Penerbit
+song-role-assistant-engineer = Asisten teknisi
+song-role-executive-producer = Produser eksekutif
+song-role-vocalist = Vokal
+song-role-background-vocalist = Vokal latar
+song-role-programmer = Pemrograman
+song-role-soloist = Solois
+song-role-choir = Paduan suara
+song-role-chorus-master = Pemimpin paduan suara
+song-role-concertmaster = Konsermaster
+releases-eyebrow = Dari artis yang Anda ikuti
+releases-checking = Memeriksa { $done } dari { $total } artis
+releases-filters = Jenis rilisan
+releases-filter-albums = Album
+releases-filter-singles = Singel dan EP
+releases-filter-compilations = Kompilasi
+releases-filter-appears-on = Tampil di
+releases-empty = Tidak ada rilisan dari artis yang Anda ikuti pada periode ini.
+releases-no-artists = Ikuti artis untuk melihat rilisan baru mereka di sini.
+releases-filtered = Tidak ada rilisan dengan jenis ini.
+releases-not-loaded = Rilisan baru tidak dapat dimuat.
+releases-load-more = Muat lebih banyak
+releases-this-week = Minggu ini
+releases-last-week = Minggu lalu
+releases-month = { $month ->
+    [1] Januari
+    [2] Februari
+    [3] Maret
+    [4] April
+    [5] Mei
+    [6] Juni
+    [7] Juli
+    [8] Agustus
+    [9] September
+    [10] Oktober
+    [11] November
+   *[12] Desember
+}
+releases-month-year = { releases-month } { $year }
+releases-unsupported = Layanan ini belum mendukung Rilisan Baru.
+releases-guest = Rilisan Baru tidak tersedia dalam mode tamu. Tanpa akun yang masuk, Musicat tidak dapat melihat artis mana yang Anda ikuti.
+releases-offline = Hubungkan kembali untuk menyelesaikan pemuatan rilisan baru.
+releases-incomplete = Rilisan beberapa artis tidak dapat dimuat.

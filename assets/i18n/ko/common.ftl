@@ -22,6 +22,8 @@ common-copy = 복사하기
 common-paste = 붙여넣기
 common-show-all = 모두 보기
 common-show-less = 접기
+common-open-named = { $name } 열기
+shelf-earlier = 이전
 common-local-files = 로컬 파일
 common-server-address = 서버 주소
 common-api-key = API 키
@@ -56,6 +58,7 @@ runtime-hours = { $hours }시간 { $minutes }분
 nav-history = 재생 기록
 nav-releases = 최신 발매작
 nav-home = 홈
+nav-new = 에디터 추천
 nav-search = 검색
 nav-library = 내 라이브러리
 sidebar-library = 라이브러리
@@ -128,7 +131,7 @@ downloads-cancel-all = 모든 다운로드 취소
 app-sign-out = 로그아웃
 app-quit = 종료
 app-settings = 설정…
-app-hide = Sonora 숨기기
+app-hide = Musicat 숨기기
 app-hide-others = 다른 앱 숨기기
 app-show-all = 모두 보여주기
 app-edit = 편집
@@ -141,7 +144,7 @@ window-maximize = 최대화
 window-restore = 이전 크기로 복원
 
 # tray menu
-tray-show = Sonora 표시
+tray-show = Musicat 표시
 tray-play = 재생
 tray-pause = 일시정지
 
@@ -290,4 +293,4 @@ nav-return-top = 맨 위로 돌아가기
 
 # power
 wake-reason = 음악 재생 중
-autostart-reason = 로그인할 때 Sonora 열기
+autostart-reason = 로그인할 때 Musicat 열기

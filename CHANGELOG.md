@@ -25,6 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
 - Open Profile from the account menu to edit your details and arrange listening cards. Changes last until you quit. Friends and requests are a demo.
 - Remove songs you already played from the queue history.
+- Use Musicat in Traditional Chinese, picked automatically on matching systems.
 - Close a running Musicat from the command line with `quit`, which saves your queue and settings just like Quit in the app.
 - Settings → About shows the commit an installed Musicat build was made from beside its version, so two builds of the same version can be told apart.
 - Save the current song and upcoming tracks as a playlist. Musicat skips suggestions and duplicates.

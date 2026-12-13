@@ -103,7 +103,7 @@ playlist-create-shelf = Simpan ke
 playlist-edit-title = Ubah playlist
 playlist-cover-choose = Pilih gambar
 playlist-cover-remove = Hapus sampul
-playlist-cover-unopenable = Sonora tidak bisa membuka file ini
+playlist-cover-unopenable = Musicat tidak bisa membuka file ini
 playlist-cover-too-large = Gambar ini lebih besar dari 40 MB
 playlist-cover-not-a-picture = File ini bukan gambar JPEG, PNG, atau WebP
 
@@ -127,9 +127,9 @@ confirm-delete-track-files = { $count ->
    *[other] { $count } file akan dihapus permanen dari disk. Tindakan ini tidak dapat dibatalkan.
     }
 confirm-uninstall-widevine-title = Copot modul Widevine?
-confirm-uninstall-widevine = Sonora akan menghapus salinan yang diunduhnya dari Google. Lagu Apple Music tidak dapat diputar sampai modul diunduh lagi.
+confirm-uninstall-widevine = Musicat akan menghapus salinan yang diunduhnya dari Google. Lagu Apple Music tidak dapat diputar sampai modul diunduh lagi.
 confirm-remove-soloist-title = Hapus Soloist?
-confirm-remove-soloist = Sonora akan menghapus program Soloist, kunci API Anda, dan data masuknya. Spotify akan kembali ke pemutar bawaan.
+confirm-remove-soloist = Musicat akan menghapus program Soloist, kunci API Anda, dan data masuknya. Spotify akan kembali ke pemutar bawaan.
 confirm-remove-downloads-title = Hapus semua unduhan?
 confirm-remove-downloads = Semua lagu yang Anda unduh dari semua layanan akan dihapus dari komputer ini. Lagu-lagu itu akan di-stream lagi sampai Anda mengunduhnya kembali.
 confirm-delete-named = Hapus “{ $name }”? Tindakan ini tidak dapat dibatalkan.
@@ -162,3 +162,18 @@ stations-import = Impor stasiun
 stations-export = Ekspor stasiun
 menu-import-stations = Impor stasiun…
 menu-export-stations = Ekspor stasiun…
+
+menu-new-folder = Folder baru
+menu-search-folders = Cari folder
+menu-go-to-folder = Buka folder
+menu-move-to-folder = Pindahkan ke folder
+menu-folder-top = Tanpa folder
+smart-rules-custom-field = Bidang khusus
+smart-rules-custom-field-pick = Bidang khusus…
+smart-rules-custom-field-placeholder = Nama tag
+folder-name-placeholder = Nama folder
+folder-create-title = Buat folder
+folder-rename-title = Ubah nama folder
+folder-delete-title = Hapus folder
+folder-delete-confirm = Hapus “{ $name }”? Daftar putar di dalamnya tetap berada di koleksi Anda.
+cover-copy-address = Salin alamat gambar
