@@ -1,90 +1,60 @@
-# Musicat architecture
+# Musicat desktop architecture
 
-What exists in this repository and its sibling `musicat-api` after the Authentik-only cutover.
-Goals and status are in [ROADMAP.md](ROADMAP.md). When this file and the code disagree, the code is
-right and this file needs a fix. This file says nothing about what is deployed to production.
+Musicat is a Rust desktop app built with [GPUI](https://github.com/zed-industries/zed).
+Your Musicat account holds your playlists and library. The player browses and streams
+YouTube Music as a guest. Only the Musicat account requires sign-in.
 
-## What Musicat is
+## Where to start
 
-A desktop music player with a Musicat account. The account signs in through the browser and keeps
-playlists of songs from other services, which play through the client's own providers.
+| To change | Start in |
+| --- | --- |
+| Startup and service registration | [`sonora/src/main.rs`](../crates/sonora/src/main.rs) |
+| Screens, player controls and reusable widgets | [`views`](../crates/views/src) and [`ui`](../crates/ui/src) |
+| Sign-in and session restoration | [`identity`](../crates/identity/src) and [`state/src/session.rs`](../crates/state/src/session.rs) |
+| Playlists and library sync | [`musicat/src/api.rs`](../crates/musicat/src/api.rs) and [`library.rs`](../crates/musicat/src/api/library.rs) |
+| Search, recommendations and streams | [`youtube`](../crates/youtube/src) |
+| Queue order and playback | [`logic`](../crates/logic/src), [`state`](../crates/state/src), [`engine`](../crates/engine/src) and [`sound`](../crates/sound/src) |
 
-## Repositories
+See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
 
-| Repository | Role |
-|---|---|
-| `vineyard-hq/musicat-desktop` (this one) | The native desktop client, a fork of [Sonora](https://github.com/sonorahq/sonora) (Rust, GPUI, GPL-3.0-or-later) |
-| `vineyard-hq/musicat-api` | The Musicat API (Node.js, Fastify, PostgreSQL 17), which keeps accounts, playlists and library items |
-| `music-app` (private) | The legacy Supabase backend and its deployment record. This client no longer uses it |
+## From sign-in to playback
 
-## Runtime
+1. **Sign in.** The app opens the system browser. A temporary listener on this computer
+   receives the result. The client gets the account from `GET /me` and keeps a refresh token
+   in the operating system’s keychain for the next launch.
+2. **Browse.** The Musicat session uses a guest YouTube Music session for Home, search,
+   artist and album pages, public playlists and radio. It sends Musicat playlist IDs only
+   to Musicat. The guest session never receives the Musicat access token.
+3. **Play.** A view requests playback through `state::Playback`. The playback engine
+   streams the selected YouTube Music track. SoundCloud entries in saved playlists
+   can be moved or removed but cannot be played.
+4. **Sign out.** The app returns to the welcome screen and sets the queue aside for that
+   account. The browser session stays signed in.
 
-```
- desktop client ── browser sign-in (OIDC, PKCE) ── Authentik at account.vinn.network
-        │
-        └── access token ── Musicat API at musicat-api.vinn.network ── PostgreSQL 17
-```
+## Playlists and library
 
-- **Identity.** The Musicat application in Authentik, issuer
-  `https://account.vinn.network/application/o/musicat/`. The client signs in through the system
-  browser with a loopback redirect, and keeps the refresh token in the system keychain entry of
-  its instance. The issuer, client id and API address are constants in
-  `crates/identity/src/config.rs`. `MUSICAT_CLIENT_ID` and `MUSICAT_API_URL` override the last two
-  at run time only, and no build-time environment changes them.
-- **Musicat API.** Every route but `/health` and `/ready` takes the Authentik access token as a
-  bearer token, checks it locally and against Authentik's UserInfo, and makes an account for a new
-  issuer and subject. `GET /me` answers with that account. `GET /playlists`, `POST /playlists`,
-  `GET /playlists/:id` and `PUT /playlists/:id/tracks` list, make, read and rewrite playlists. A
-  rewrite sends the whole ordered list against the revision it was read at, and a stale revision is
-  refused. A playlist song is a `youtube_music` or `soundcloud` source with that service's id and
-  the title, artists, album, length and cover the listener saw.
-- **Library sync.** `GET /me` also answers `library_sync: true`, which is how a client detects that
-  the server has the library routes. `GET /library/:kind` lists, `PUT /library/:kind` saves and
-  `DELETE /library/:kind` removes an item of the signed-in account, where `:kind` is `tracks`
-  (liked songs), `albums` (saved albums) or `artists` (followed artists). An item is a
-  `youtube_music` source with that service's id (an 11-character video id for a track) and the
-  title, artists, album, length and cover. A saved song or album also carries `artist_refs`, its
-  ordered credited artists as `{name, provider_id?}` in the playlist artists format (default `[]`),
-  while `artists` stays a nullable display line for legacy or incomplete credits and is derived
-  when only `artist_refs` is sent. YouTube artist ids are kept where the catalogue gives them, for
-  library and playlist songs, and never guessed from commas. A list is newest first, 100 items a page, with a
-  `next_cursor` to pass as `before` for the next older page. Saving an item already kept and removing
-  one that is not there both succeed without change. The client shows the like, save and follow
-  controls only when `library_sync` is true. Against an older server it keeps playlists and hides
-  those controls. When it saves an item it may first look up the item's details through the guest
-  YouTube Music client. It writes nothing to a Google account.
-- **Catalogue and playback.** The account has no catalogue of its own. Home, genres, search across
-  songs, albums, artists and playlists, the track, album, artist and public playlist pages, playback
-  and track radio all go to the anonymous YouTube Music guest client, which never receives the
-  account's token or a Musicat playlist id. Its Home is what YouTube Music offers a guest, not a
-  Google account's recommendations. A Musicat playlist id goes to the API alone and any other
-  playlist id to the catalogue. SoundCloud songs in a playlist are listed but do not play. The account
-  has no uploads or lyrics of its own.
-- **Sign-out.** Local only. The client forgets the kept sign-in and revokes nothing at Authentik or
-  the API. Manage account opens `https://account.vinn.network/if/user/#/settings`.
+A playlist stores each song once, identified by its service and track ID. Saving the queue
+keeps the current song and upcoming tracks in order, skips suggestions and takes the first
+occurrence of each song. Edits send the ordered list with the revision the client read.
+If another device changed the playlist, the edit fails to avoid overwriting that change.
 
-## The native client
+The client shows like, save and follow controls when the account reports `library_sync`.
+Playlists still work without it. Saved items retain display metadata and artist credits,
+including artist IDs when available. Use those IDs for links. Never split an artist name
+on commas to infer separate credits.
 
-The crate layout and dependency rules are in [AGENTS.md](../AGENTS.md). The Musicat parts are below.
+## Profile and lyrics
 
-| Place | What it does |
-|---|---|
-| `crates/identity` | The browser sign-in, the kept refresh token and `GET /me` |
-| `crates/musicat` | `BrowserProvider`, the playlists and library the Musicat API keeps, the Musicat session that hands every catalogue read and playback to a guest YouTube Music session, and `MusicatLyrics`, which keeps tracks of the legacy library from every outside lyrics source |
-| `crates/music` | `MusicProvider`, `MusicApi` and the optional features every provider implements |
-| `crates/instance` | Which Musicat this process is, which names its folders, pipe and keychain entry, with debug builds as a separate `dev` instance |
-| `crates/sonora/src/main.rs` | Where providers are registered |
+The [profile editor](../crates/views/src/shared/profile) holds edits in memory for the current
+run. Changes to the profile preview never update the account. The friends demo uses sample data.
 
-## Historical
+The [Musicat lyrics source](../crates/musicat/src/lyrics.rs) intercepts tracks from the retired
+shared library so their metadata never reaches outside lyrics services.
 
-Before the cutover, Musicat was a shared library on Supabase (music-app). Listeners signed in with
-an email and password or an invite code, the owner uploaded recordings to Cloudflare R2, and the
-client played, downloaded and looked up lyrics and artist profiles for them through Supabase Edge
-Functions. This client no longer signs in to that backend or offers those features. Whether that
-backend still runs is recorded in music-app, not here.
+## Local development
 
-## Rules that hold across all of it
+The default build needs no sign-in configuration. To override the client ID or API address
+for one run, set `MUSICAT_CLIENT_ID` or `MUSICAT_API_URL` before launch. The client requires
+HTTPS except on loopback. Debug builds use a separate `dev` profile.
 
-- Tracks of the legacy library are never sent to an outside lyrics source.
-- No metadata goes to a third party beyond what [PRIVACY.md](PRIVACY.md) describes.
-- Nothing experimental is merged into `main` or deployed to production without the owner's word.
+See [Privacy](PRIVACY.md) for what the app sends and what stays on the device.
