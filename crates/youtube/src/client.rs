@@ -322,7 +322,12 @@ impl MusicApi for YouTubeClient {
             liked: None,
             views: None,
         };
-        let mut track = wire::track(source);
+        let content_kind = wire::content_kind(
+            details
+                .get("musicVideoType")
+                .and_then(serde_json::Value::as_str),
+        );
+        let mut track = wire::track_with_kind(source, content_kind);
         track.cover = details
             .get("thumbnail")
             .and_then(|thumbnail| wire::cover(&collect_thumbnails(thumbnail)))
@@ -513,11 +518,7 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        Ok(search::tracks(&self.api, query)
-            .await?
-            .into_iter()
-            .map(wire::track)
-            .collect())
+        search::tracks(&self.api, query).await
     }
 
     async fn search_albums(&self, query: &str) -> Result<Vec<Album>> {

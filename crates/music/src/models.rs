@@ -194,6 +194,27 @@ pub struct ScanReport {
     pub album_move_paths: std::collections::HashMap<String, Vec<String>>,
 }
 
+/// The provider's explicit content type. Unknown applies only to providers that
+/// classify recommendations, so older records and other services remain playable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentKind {
+    #[default]
+    Unspecified,
+    Song,
+    Video,
+    Upload,
+    Podcast,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ContentKind {
+    pub fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+}
+
 /// A song or episode as a provider lists it. The default is an unplayable track with no id, so a
 /// caller that builds one from `..Default::default()` sets `playable` itself.
 ///
@@ -204,6 +225,8 @@ pub struct ScanReport {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Track {
+    #[serde(skip_serializing_if = "ContentKind::is_unspecified")]
+    pub content_kind: ContentKind,
     pub id: Option<TrackId>,
     /// The full title, as every player, scrobbler and lyrics search should name the track.
     pub name: String,

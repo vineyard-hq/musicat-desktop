@@ -29,6 +29,10 @@ pub(crate) struct Me {
     /// predates playlist covers does not send the field, which reads as `false`.
     #[serde(default)]
     pub(crate) playlist_covers: bool,
+    /// Whether the API classifies YouTube video ids as songs or videos. An API that predates track
+    /// classification does not send the field, which reads as `false`.
+    #[serde(default)]
+    pub(crate) track_classification: bool,
 }
 
 /// Asks the API at `api` which account `access_token` signs in to.

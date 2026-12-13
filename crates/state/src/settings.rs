@@ -504,6 +504,9 @@ struct Values {
     sponsorblock: bool,
     /// Whether songs the streaming service marks as made by AI are taken out of the queue.
     skip_ai_music: bool,
+    /// Whether music videos are allowed in autoplay, radio and other automatic queues.
+    include_music_videos: bool,
+    classify_online: bool,
     /// Whether played tracks are kept, sealed, so playing one again downloads nothing.
     keep_tracks: bool,
     /// How many gigabytes the cache of played tracks may take. Downloads do not count.
@@ -937,6 +940,8 @@ impl Default for Values {
             gapless: true,
             sponsorblock: false,
             skip_ai_music: false,
+            include_music_videos: false,
+            classify_online: false,
             keep_tracks: true,
             offline_mode: false,
             cache_gb: crate::vault::CACHE_GB,
@@ -1452,6 +1457,11 @@ impl AppSettings {
 
     pub fn skip_ai_music(&self) -> bool {
         self.values.skip_ai_music
+    }
+
+    /// Whether music videos are allowed in autoplay, radio and other automatic queues.
+    pub fn include_music_videos(&self) -> bool {
+        self.values.include_music_videos
     }
 
     pub fn keep_tracks(&self) -> bool {
@@ -2208,6 +2218,25 @@ impl AppSettings {
 
     pub fn set_skip_ai_music(&mut self, skip: bool, cx: &mut Context<Self>) {
         self.values.skip_ai_music = skip;
+        self.schedule_save(cx);
+    }
+
+    /// Permission to send unresolved recommendation IDs to a capable Musicat server.
+    pub fn classify_online(&self) -> bool {
+        self.values.classify_online
+    }
+
+    pub fn set_classify_online(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.values.classify_online = enabled;
+        self.schedule_save(cx);
+    }
+
+    /// Sets whether music videos are allowed in automatic queues and persists the preference.
+    pub fn set_include_music_videos(&mut self, include: bool, cx: &mut Context<Self>) {
+        if self.values.include_music_videos == include {
+            return;
+        }
+        self.values.include_music_videos = include;
         self.schedule_save(cx);
     }
 
@@ -4178,6 +4207,25 @@ mod tests {
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let settings = AppSettings::load_from(path, store);
         assert!(!settings.taskbar_progress());
+    }
+
+    #[test]
+    fn include_music_videos_defaults_off_and_persists_across_restarts() {
+        let values: Values = serde_json::from_str("{}").unwrap();
+        assert!(!values.include_music_videos);
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let default_settings = AppSettings::load_from(path.clone(), store);
+        assert!(!default_settings.include_music_videos());
+
+        let mut updated = default_settings.values.clone();
+        updated.include_music_videos = true;
+        fs::write(&path, serde_json::to_vec(&updated).unwrap()).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let reloaded = AppSettings::load_from(path, store);
+        assert!(reloaded.include_music_videos());
     }
 
     #[test]

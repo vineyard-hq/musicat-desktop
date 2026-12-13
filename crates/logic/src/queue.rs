@@ -56,6 +56,8 @@ pub struct Resume<O> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Stub {
+    #[serde(skip_serializing_if = "music::ContentKind::is_unspecified")]
+    pub content_kind: music::ContentKind,
     pub id: TrackId,
     pub name: String,
     pub artists: Arc<str>,
@@ -256,6 +258,7 @@ impl<O> Removed<O> {
 fn stub(track: &Track) -> Option<Stub> {
     Some(Stub {
         id: track.id.clone()?,
+        content_kind: track.content_kind,
         name: track.name.clone(),
         artists: track.artists.clone(),
         credited: track.artist_refs.clone(),
@@ -276,6 +279,7 @@ fn stub(track: &Track) -> Option<Stub> {
 fn hydrate(stub: Stub) -> Track {
     Track {
         id: Some(stub.id),
+        content_kind: stub.content_kind,
         name: stub.name,
         playable: true,
         artists: stub.artists,
@@ -697,7 +701,7 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Updates tracks in place without changing their order, kind or origin, and reports whether any
     /// entry changed. Entries that shared a track continue to share its replacement.
     pub fn refresh<'a>(&mut self, fresh: impl Fn(&TrackId) -> Option<&'a Track>) -> bool {
-        let mut copies: HashMap<*const Track, Arc<Track>> = HashMap::new();
+        let mut copies: HashMap<_, Arc<Track>> = HashMap::new();
         let mut changed = false;
         for entry in self
             .past
@@ -711,8 +715,18 @@ impl<O: Clone + PartialEq> Order<O> {
             };
             if entry.track.as_ref() != track {
                 let copy = copies
-                    .entry(std::ptr::from_ref(track))
-                    .or_insert_with(|| Arc::new(track.clone()));
+                    .entry((std::ptr::from_ref(track), entry.track.content_kind))
+                    .or_insert_with(|| {
+                        let mut updated = track.clone();
+                        if matches!(
+                            updated.content_kind,
+                            music::ContentKind::Unknown | music::ContentKind::Unspecified
+                        ) && !entry.track.content_kind.is_unspecified()
+                        {
+                            updated.content_kind = entry.track.content_kind;
+                        }
+                        Arc::new(updated)
+                    });
                 entry.track = Arc::clone(copy);
                 changed = true;
             }
@@ -900,13 +914,19 @@ impl<O: Clone + PartialEq> Order<O> {
         if ids.is_empty() {
             return;
         }
+        self.remove_matching(|track, _, _| track.id.as_ref().is_some_and(|id| ids.contains(id)));
+    }
+
+    /// Removes matching occurrences from the remaining play order and its shuffle source.
+    /// The same track can be queued by hand and recommended independently.
+    pub fn remove_matching(&mut self, remove: impl Fn(&Track, QueueKind, Option<&O>) -> bool) {
         let heard: HashSet<String> = self
             .past
             .iter()
             .chain(self.current.as_ref())
             .map(|entry| entry.uid.clone())
             .collect();
-        let marked = |entry: &Entry<O>| entry.id().is_some_and(|id| ids.contains(id));
+        let marked = |entry: &Entry<O>| remove(&entry.track, entry.kind, entry.origin.as_ref());
         let before = self.upcoming.len() + self.source.len();
         // shuffle lines up played songs again under their own uid, so upcoming is sifted alone
         self.upcoming.retain(|entry| !marked(entry));
@@ -1580,6 +1600,32 @@ mod tests {
             duration: Duration::from_secs(180),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn automatic_queue_filter_preserves_manual_duplicate_after_restore_and_shuffle() {
+        let mut order = super::Order::new(false);
+        let mut video = track("clip");
+        video.content_kind = music::ContentKind::Video;
+        order.start(
+            vec![video.clone(), video.clone(), track("audio")],
+            0,
+            Some("radio"),
+        );
+        order.insert([video], None, super::QueuePlacement::Next);
+        let mut restored = super::Order::new(false);
+        restored.revive(order.record("test").unwrap());
+        restored.remove_matching(|track, kind, _| {
+            kind != super::QueueKind::Queued && !crate::station::automatic(track, false)
+        });
+        restored.set_shuffle(true);
+        restored.set_shuffle(false);
+        assert_eq!(
+            restored.current().unwrap().content_kind,
+            music::ContentKind::Video
+        );
+        assert_eq!(restored.upcoming().filter(|t| t.name == "clip").count(), 1);
+        assert_eq!(restored.upcoming().filter(|t| t.name == "audio").count(), 1);
     }
 
     fn entry(id: &str) -> Entry<()> {

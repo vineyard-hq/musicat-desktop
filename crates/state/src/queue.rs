@@ -140,6 +140,20 @@ impl Queue {
         self.edit(cx, |order| order.set_shuffle(on));
     }
 
+    /// Remove only automatic occurrences, even if the same ID was also queued by hand.
+    pub(crate) fn filter_radio(&mut self, cx: &mut Context<Self>) {
+        self.edit(cx, |order| {
+            order.remove_matching(|track, kind, origin| {
+                let automatic = match kind {
+                    QueueKind::Queued => false,
+                    QueueKind::Suggested => true,
+                    QueueKind::Context => origin.is_some_and(Origin::is_radio),
+                };
+                automatic && !logic::station::automatic(track, false)
+            })
+        });
+    }
+
     /// Restores a saved queue. A queue saved by an older version has one origin for all of it,
     /// which goes to every track except the ones queued by hand.
     pub(crate) fn revive(&mut self, resume: Resume, cx: &mut Context<Self>) -> Option<Track> {
@@ -378,6 +392,7 @@ impl Queue {
 fn sync_stub(track: Track) -> Option<Stub> {
     Some(Stub {
         id: track.id?,
+        content_kind: track.content_kind,
         name: track.name,
         artists: track.artists,
         credited: track.artist_refs,

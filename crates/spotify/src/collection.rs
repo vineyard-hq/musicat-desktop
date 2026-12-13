@@ -355,6 +355,7 @@ pub(super) fn track_from(uri: &str, track: &TrackMessage) -> Track {
     let (artists, artist_refs) = artists_from(&track.artist);
 
     Track {
+        content_kind: music::ContentKind::Unspecified,
         id: uri
             .strip_prefix(TRACK_PREFIX)
             .map(|id| TrackId::Provider(id.to_owned())),

@@ -105,6 +105,10 @@ pub struct Account {
     /// `GET /me` said at sign-in or restore. It is `false` for an API that does not report it,
     /// and is not kept in the keychain.
     pub playlist_covers: bool,
+    /// Whether the Musicat API classifies YouTube video ids as songs or videos, as `GET /me` said
+    /// at sign-in or restore. It is `false` for an API that does not report it, and is not kept in
+    /// the keychain.
+    pub track_classification: bool,
     /// The account's subject at the issuer.
     pub subject: String,
     pub name: Option<String>,
@@ -272,6 +276,8 @@ mod tests {
         playlist_management: Option<bool>,
         /// What `/me` says about playlist covers; `None` leaves the field out, like an older API.
         playlist_covers: Option<bool>,
+        /// What `/me` says about track classification; `None` leaves the field out, like an older API.
+        track_classification: Option<bool>,
     }
 
     /// An issuer and a Musicat API on one loopback port: discovery, token, userinfo and `/me`.
@@ -342,13 +348,20 @@ mod tests {
                                 "subject": "subject-1",
                                 "created_at": "2026-12-11T00:00:00Z",
                             });
-                            let (library_sync, playback_sync, playlist_management, playlist_covers) = {
+                            let (
+                                library_sync,
+                                playback_sync,
+                                playlist_management,
+                                playlist_covers,
+                                track_classification,
+                            ) = {
                                 let seen = seen.lock().unwrap();
                                 (
                                     seen.library_sync,
                                     seen.playback_sync,
                                     seen.playlist_management,
                                     seen.playlist_covers,
+                                    seen.track_classification,
                                 )
                             };
                             if let Some(sync) = library_sync {
@@ -362,6 +375,9 @@ mod tests {
                             }
                             if let Some(covers) = playlist_covers {
                                 me["playlist_covers"] = covers.into();
+                            }
+                            if let Some(classification) = track_classification {
+                                me["track_classification"] = classification.into();
                             }
                             ("200 OK", me)
                         }
@@ -733,6 +749,50 @@ mod tests {
         }));
         let (_, account) = kept(&seen).await;
         assert!(account.playlist_covers);
+    }
+
+    /// `track_classification` comes from `/me` on sign-in and on restore, reads `false` when an
+    /// older API leaves it out, and follows the API's latest answer rather than anything kept.
+    #[tokio::test]
+    async fn track_classification_follows_the_api_at_sign_in_and_restore() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (config, account) = kept(&seen).await;
+        assert!(
+            !account.track_classification,
+            "an older API sends no track_classification field"
+        );
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .track_classification
+        );
+
+        seen.lock().unwrap().track_classification = Some(true);
+        assert!(
+            Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .track_classification
+        );
+
+        seen.lock().unwrap().track_classification = Some(false);
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .track_classification
+        );
+
+        let seen = Arc::new(Mutex::new(Seen {
+            track_classification: Some(true),
+            ..Seen::default()
+        }));
+        let (_, account) = kept(&seen).await;
+        assert!(account.track_classification);
     }
 
     /// An outage keeps the sign-in for a later try. The issuer refusing the refresh token

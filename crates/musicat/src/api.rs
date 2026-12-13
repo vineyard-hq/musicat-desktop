@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use music::features::{
     DownloadGap, Downloads, HistorySync, Keeps, ManagedPlaylistCovers, OutsideInPlaylists,
     PlaybackSync, PlaylistManagement, PlaylistOrder, PlaylistPatch, SongFavorites,
+    TrackClassification,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
@@ -38,6 +39,7 @@ use tokio::sync::{Semaphore, mpsc::Sender};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+mod classification;
 mod covers;
 mod library;
 mod sync;
@@ -126,17 +128,20 @@ pub(crate) fn session(
         removed: Mutex::default(),
         covers,
     })));
-    let features = register_sync(
-        catalog
-            .features
-            .with::<dyn OutsideInPlaylists>(api.clone())
-            .with::<dyn PlaylistOrder>(api.clone())
-            .with::<dyn SongFavorites>(api.clone())
-            .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
-            .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone())
-            .fact(Keeps)
-            .fact(Downloads)
-            .fact(DownloadGap(DOWNLOAD_GAP)),
+    let features = register_track_classification(
+        register_sync(
+            catalog
+                .features
+                .with::<dyn OutsideInPlaylists>(api.clone())
+                .with::<dyn PlaylistOrder>(api.clone())
+                .with::<dyn SongFavorites>(api.clone())
+                .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
+                .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone())
+                .fact(Keeps)
+                .fact(Downloads)
+                .fact(DownloadGap(DOWNLOAD_GAP)),
+            &client,
+        ),
         &client,
     );
     ProviderSession {
@@ -161,6 +166,17 @@ pub(super) fn register_sync(features: Features, client: &ApiClient) -> Features 
         .with::<dyn PlaybackSync>(sync)
 }
 
+/// Registers [`TrackClassification`] on `features` only when the account's API advertises
+/// `track_classification` in `GET /me`.
+pub(super) fn register_track_classification(features: Features, client: &ApiClient) -> Features {
+    if !client.track_classification() {
+        return features;
+    }
+    features.with::<dyn TrackClassification>(Arc::new(classification::ClassificationApi::new(
+        client.clone(),
+    )))
+}
+
 /// Shared authenticated transport to the Musicat API. Clones share one account and one
 /// credential-rejection flag across playlists, library and cross-device sync.
 #[derive(Clone)]
@@ -181,6 +197,7 @@ enum Credentials {
     Test {
         token: String,
         playback_sync: bool,
+        track_classification: bool,
     },
 }
 
@@ -328,6 +345,24 @@ impl ApiClient {
             credentials: Credentials::Test {
                 token: token.into(),
                 playback_sync,
+                track_classification: false,
+            },
+            base,
+            rejected: AtomicBool::new(false),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_track_classification(
+        base: String,
+        token: impl Into<String>,
+        track_classification: bool,
+    ) -> Self {
+        Self(Arc::new(ClientInner {
+            credentials: Credentials::Test {
+                token: token.into(),
+                playback_sync: false,
+                track_classification,
             },
             base,
             rejected: AtomicBool::new(false),
@@ -351,6 +386,17 @@ impl ApiClient {
             Credentials::Account(account) => account.playback_sync,
             #[cfg(test)]
             Credentials::Test { playback_sync, .. } => *playback_sync,
+        }
+    }
+
+    pub(super) fn track_classification(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.track_classification,
+            #[cfg(test)]
+            Credentials::Test {
+                track_classification,
+                ..
+            } => *track_classification,
         }
     }
 
