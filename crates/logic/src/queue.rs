@@ -284,6 +284,8 @@ pub struct Removed<O> {
     entry: Entry<O>,
     index: usize,
     batch: u64,
+    /// The revision when this removal happened, to detect later consumption of a replacement.
+    revision: u64,
     /// Whether the track came out of the queue history rather than what is still to come.
     played: bool,
 }
@@ -572,6 +574,9 @@ pub struct Order<O> {
     station_generation: u64,
     /// Counts the times the suggestions were replaced or dropped.
     suggested: u64,
+    /// The revision when an occurrence of a source entry was last moved from upcoming to current
+    /// or past.
+    consumed: HashMap<String, u64>,
 }
 
 impl<O: Clone + PartialEq> Order<O> {
@@ -588,6 +593,7 @@ impl<O: Clone + PartialEq> Order<O> {
             generation: 0,
             station_generation: 0,
             suggested: 0,
+            consumed: HashMap::new(),
         }
     }
 
@@ -725,6 +731,7 @@ impl<O: Clone + PartialEq> Order<O> {
             entry.manual = true;
         }
         self.suggested += 1;
+        self.consumed.clear();
         if let Some(origin) = resume.origin {
             self.past
                 .iter_mut()
@@ -761,6 +768,7 @@ impl<O: Clone + PartialEq> Order<O> {
     pub fn empty(&mut self) {
         self.suggested += 1;
         self.bump_generation();
+        self.consumed.clear();
         if sift(
             &mut self.past,
             &mut self.current,
@@ -1109,6 +1117,8 @@ impl<O: Clone + PartialEq> Order<O> {
     pub fn clear_upcoming(&mut self) -> Vec<Removed<O>> {
         let mut removed = Vec::new();
         let mut kept = 0;
+        let batch = self.suggested;
+        let revision = self.revision.wrapping_add(1);
         self.upcoming.retain(|entry| {
             if entry.kind == QueueKind::Suggested {
                 kept += 1;
@@ -1117,7 +1127,8 @@ impl<O: Clone + PartialEq> Order<O> {
             removed.push(Removed {
                 entry: entry.clone(),
                 index: kept,
-                batch: self.suggested,
+                batch,
+                revision,
                 played: false,
             });
             false
@@ -1167,6 +1178,7 @@ impl<O: Clone + PartialEq> Order<O> {
             .filter(|track| included(track))
             .count();
         let tracks = tracks.into_iter().filter(included);
+        self.consumed.clear();
         self.fill(tagged(tracks, origin, QueueKind::Context).collect(), index)
     }
 
@@ -1532,8 +1544,32 @@ impl<O: Clone + PartialEq> Order<O> {
             entry,
             index,
             batch: self.suggested,
+            revision: self.revision,
             played,
         })
+    }
+
+    /// Whether an upcoming removal can still be put back without duplicating an occurrence that
+    /// was already consumed after it was removed.
+    fn can_restore_upcoming(&self, taken: &Removed<O>) -> bool {
+        if taken.played
+            || (taken.entry.kind == QueueKind::Suggested && taken.batch != self.suggested)
+        {
+            return false;
+        }
+        let source_uid = taken.entry.source_uid();
+        if self
+            .consumed
+            .get(source_uid)
+            .is_some_and(|&at| at > taken.revision)
+        {
+            return false;
+        }
+        !self
+            .past
+            .iter()
+            .chain(&self.current)
+            .any(|seen| seen.uid == taken.entry.uid)
     }
 
     /// Restores removals newest first, clamping positions to today's queue. Occurrences already
@@ -1550,23 +1586,32 @@ impl<O: Clone + PartialEq> Order<O> {
         removed: Vec<Removed<O>>,
         exclude: impl Fn(QueueEntry<'_, O>) -> bool,
     ) {
-        // A reset or shuffle may have restored the same occurrence already. Identities
-        // distinguish those from separate additions of the same song.
+        let eligible: Vec<bool> = removed
+            .iter()
+            .map(|taken| !exclude(taken.entry.view()) && self.can_restore_upcoming(taken))
+            .collect();
+        // A reset or shuffle may have restored the same occurrence already, possibly under a
+        // fresh replay uid. Source identities distinguish those from separate additions of the
+        // same song.
         let restoring: HashSet<&str> = removed
             .iter()
-            .filter(|taken| !taken.played && !exclude(taken.entry.view()))
-            .map(|taken| taken.entry.source_uid())
+            .zip(&eligible)
+            .filter_map(|(taken, &ok)| ok.then_some(taken.entry.source_uid()))
             .collect();
         let before_upcoming = self.upcoming.len();
         self.upcoming
             .retain(|entry| !restoring.contains(entry.source_uid()));
         let mut changed = self.upcoming.len() != before_upcoming;
-        for Removed {
-            mut entry,
-            index,
-            batch,
-            played,
-        } in removed.into_iter().rev()
+        drop(restoring);
+        for (
+            Removed {
+                mut entry,
+                index,
+                played,
+                ..
+            },
+            ok,
+        ) in removed.into_iter().zip(eligible).rev()
         {
             let excluded = exclude(entry.view());
             if played {
@@ -1579,15 +1624,7 @@ impl<O: Clone + PartialEq> Order<O> {
                 }
                 continue;
             }
-            if excluded || (entry.kind == QueueKind::Suggested && batch != self.suggested)
-                || self
-                    .current
-                    .as_ref()
-                    .is_some_and(|playing| playing.source_uid() == entry.source_uid())
-                || self.past.iter().any(|played| {
-                    played.uid == entry.uid
-                        || (entry.replay_of.is_some() && played.replay_of == entry.replay_of)
-                })
+            if !ok
                 || self
                     .upcoming
                     .iter()
@@ -1610,6 +1647,10 @@ impl<O: Clone + PartialEq> Order<O> {
             self.past.push(played);
         }
         self.changed();
+        if let Some(current) = self.current.as_ref() {
+            self.consumed
+                .insert(current.source_uid().to_owned(), self.revision);
+        }
         self.current().cloned()
     }
 
@@ -1649,7 +1690,12 @@ impl<O: Clone + PartialEq> Order<O> {
             entry.replay_of = None;
             entry.kind = QueueKind::Context;
         }
-        self.fill(entries, 0)
+        let result = self.fill(entries, 0);
+        if let Some(current) = self.current.as_ref() {
+            self.consumed
+                .insert(current.source_uid().to_owned(), self.revision);
+        }
+        result
     }
 
     pub fn previous(&mut self) -> Option<Track> {
@@ -1670,6 +1716,7 @@ impl<O: Clone + PartialEq> Order<O> {
             }
             QueuePosition::Upcoming(index) => {
                 let preserve = self.upcoming.get(index)?.kind == QueueKind::Context;
+                let skipped_start = self.past.len() + usize::from(self.current.is_some());
                 select_upcoming(
                     &mut self.past,
                     &mut self.current,
@@ -1677,6 +1724,11 @@ impl<O: Clone + PartialEq> Order<O> {
                     index,
                     |entry| preserve && entry.kind == QueueKind::Queued,
                 );
+                let revision = self.revision.wrapping_add(1);
+                for entry in self.current.iter().chain(&self.past[skipped_start..]) {
+                    self.consumed
+                        .insert(entry.source_uid().to_owned(), revision);
+                }
             }
             _ => return None,
         }
@@ -2626,5 +2678,105 @@ mod tests {
         let mut names = ids(&order.upcoming);
         names.sort();
         assert_eq!(names, ["a", "c", "d"]);
+    }
+
+    #[test]
+    fn undo_restores_unplayed_replay_while_original_is_current() {
+        let mut order = super::Order::new(false);
+        order.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        order.set_shuffle(true);
+        order.select(super::QueuePosition::Past(0));
+
+        assert_eq!(order.current().unwrap().name, "a");
+        let replay = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.replay_of.is_some())
+            .unwrap();
+        let removed = order
+            .remove(super::QueuePosition::Upcoming(replay))
+            .unwrap();
+        assert!(!ids(&order.upcoming).contains(&"a".to_owned()));
+
+        order.put_back(vec![removed]);
+
+        assert_eq!(order.upcoming[replay].track.name, "a");
+        assert!(order.upcoming[replay].replay_of.is_some());
+
+        // Reject once a replacement replay is consumed after the removal.
+        let removed = order
+            .remove(super::QueuePosition::Upcoming(replay))
+            .unwrap();
+        order.advance();
+        order.set_shuffle(false);
+        order.set_shuffle(true);
+        let replacement = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.track.name == "a")
+            .unwrap();
+        order.select(super::QueuePosition::Upcoming(replacement));
+        order.put_back(vec![removed]);
+
+        assert!(!ids(&order.upcoming).contains(&"a".to_owned()));
+    }
+
+    #[test]
+    fn undo_restores_fresh_replay_when_an_earlier_replay_is_in_history() {
+        let mut order = super::Order::new(false);
+        order.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        order.set_shuffle(true);
+        order.insert([track("d")], None, super::QueuePlacement::Last);
+
+        while !order.past.iter().any(|entry| entry.replay_of.is_some()) {
+            order.advance();
+        }
+        order.set_shuffle(false);
+        order.set_shuffle(true);
+
+        let fresh = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.track.name == "a")
+            .unwrap();
+        assert!(order.upcoming[fresh].replay_of.is_some());
+        let removed = order.remove(super::QueuePosition::Upcoming(fresh)).unwrap();
+
+        order.put_back(vec![removed]);
+
+        assert_eq!(order.upcoming[fresh].track.name, "a");
+        assert!(order.upcoming[fresh].replay_of.is_some());
+
+        // Still reconciles regenerated upcoming rows and rejects once a replacement is consumed.
+        let removed = order.remove(super::QueuePosition::Upcoming(fresh)).unwrap();
+        order.set_shuffle(false);
+        order.set_shuffle(true);
+        order.put_back(vec![removed]);
+        assert_eq!(
+            order
+                .upcoming
+                .iter()
+                .filter(|entry| entry.track.name == "a")
+                .count(),
+            1
+        );
+
+        let fresh = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.track.name == "a")
+            .unwrap();
+        let removed = order.remove(super::QueuePosition::Upcoming(fresh)).unwrap();
+        order.set_shuffle(false);
+        order.set_shuffle(true);
+        let replacement = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.track.name == "a")
+            .unwrap();
+        order.select(super::QueuePosition::Upcoming(replacement));
+        order.put_back(vec![removed]);
+
+        assert!(!ids(&order.upcoming).contains(&"a".to_owned()));
     }
 }

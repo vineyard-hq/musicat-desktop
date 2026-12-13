@@ -101,8 +101,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::devices::{collection_of, lined_up};
 use crate::{
-    AppSettings, Devices, Elsewhere, Equalizer, Io, Network, Outcome, QueueKind, QueuePosition,
-    Session, SessionEvent, SessionState, Shelf, Sonora, Target, Toast, Toasts,
+    AppSettings, Devices, Elsewhere, Equalizer, Io, Library, LibraryEvent, Network, Outcome,
+    QueueKind, QueuePosition, Session, SessionEvent, SessionState, Shelf, Sonora, Target, Toast,
+    Toasts,
 };
 
 mod classification;
@@ -194,17 +195,18 @@ const WARM_TTL: Duration = Duration::from_secs(120);
 const KEYS_FAQ: &str = "https://sonorahq.org/faq#spotify-playback-keys";
 
 /// A collection fetched for a play button, so a press on it need not wait for its tracks.
-struct Warm {
+struct Warm<T = Task<()>> {
     origin: Origin,
     /// The tracks, the radio continuation and when they arrived.
     loaded: Option<(Vec<Track>, Option<station::Next>, Instant)>,
-    /// The fetch while it runs unclaimed. A press moves it to the playback's `fetch`.
-    fetch: Option<Task<()>>,
+    /// The fetch while it runs unclaimed, tagged with its read token. A press moves it to the
+    /// playback's `fetch`.
+    fetch: Option<(u64, T)>,
     /// Drops `loaded` once `WARM_TTL` is up, so tracks no press can use any more are not held.
-    expiry: Option<Task<()>>,
+    expiry: Option<T>,
 }
 
-impl Warm {
+impl<T> Warm<T> {
     /// Whether a press on `origin` can use this, which takes a fetch still running or tracks
     /// that arrived recently.
     fn serves(&self, origin: &Origin) -> bool {
@@ -214,6 +216,54 @@ impl Warm {
             .is_some_and(|(_, _, at)| at.elapsed() < WARM_TTL);
         self.origin == *origin && (self.fetch.is_some() || recent)
     }
+
+    /// Whether this warm slot is still waiting on the in-flight read identified by `origin` and
+    /// `token`.
+    fn awaits(&self, origin: &Origin, token: u64) -> bool {
+        self.origin == *origin && self.fetch.as_ref().is_some_and(|(id, _)| *id == token)
+    }
+
+    /// Stores `tracks` and `next` for the matching in-flight read `token`, replacing the fetch
+    /// with `expiry`. Returns `false` if this slot no longer awaits that read.
+    fn finish(
+        &mut self,
+        origin: &Origin,
+        token: u64,
+        tracks: Vec<Track>,
+        next: Option<station::Next>,
+        expiry: Option<T>,
+    ) -> bool {
+        if !self.awaits(origin, token) {
+            return false;
+        }
+        self.loaded = Some((tracks, next, Instant::now()));
+        self.fetch = None;
+        self.expiry = expiry;
+        true
+    }
+}
+
+/// The collection a press is waiting on, whether it asked for shuffle, and the token of the
+/// in-flight read serving it.
+struct Sought {
+    origin: Origin,
+    shuffled: bool,
+    token: u64,
+}
+
+/// What a confirmed playlist event requires of any warmed slot or in-flight pressed playlist read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaylistInvalidation {
+    /// Nothing warmed or in flight is affected.
+    None,
+    /// Only the warmed snapshot or unclaimed warm fetch was dropped.
+    DroppedWarm,
+    /// The pressed fetch for the playlist was invalidated and should be restarted with a fresh
+    /// read.
+    RefetchSought,
+    /// The playlist was deleted while a pressed fetch was waiting on it, so the fetch is dropped
+    /// without retrying.
+    CancelSought,
 }
 
 /// A track the engine was asked to fetch ahead, and whether it was also lined up to follow the
@@ -562,6 +612,11 @@ impl Origin {
         !matches!(self.whence, Whence::Local)
     }
 
+    /// Whether this origin is the playlist with `id`.
+    fn is_playlist(&self, id: &ItemId) -> bool {
+        self.whence == Whence::Playlist && self.id == *id
+    }
+
     /// Loads the collection once for playback or queue placement, retaining radio continuation.
     /// `features` are those of the provider holding it. Without [`Radio`] a song collection is
     /// just the track itself, and a collection's radio cannot be had at all.
@@ -872,9 +927,12 @@ pub struct Playback {
     load: Option<Task<()>>,
     /// The collection being fetched to start or extend the queue.
     fetch: Option<Task<()>>,
-    /// The collection a press is waiting on and whether it asked for shuffle. It means
-    /// something only while `fetch` holds the load.
-    sought: Option<(Origin, bool)>,
+    /// The collection a press is waiting on, whether it asked for shuffle, and its read token.
+    /// It means something only while `fetch` holds the load.
+    sought: Option<Sought>,
+    /// Monotonic token handed to each collection fetch so invalidated or superseded reads are
+    /// ignored if they finish late.
+    collect_token: u64,
     /// The collection last fetched for a play button, before or after its press.
     warm: Option<Warm>,
     enqueue: Option<Task<()>>,
@@ -1126,9 +1184,9 @@ impl Playback {
         .detach();
         let playback_entity = cx.weak_entity();
         cx.defer(move |cx| {
-            let Some(network) = cx
+            let Some((network, library)) = cx
                 .try_global::<Sonora>()
-                .map(|sonora| sonora.network.clone())
+                .map(|sonora| (sonora.network.clone(), sonora.library.clone()))
             else {
                 return;
             };
@@ -1141,6 +1199,7 @@ impl Playback {
                         }
                     })
                     .detach();
+                    this.watch_library(&library, cx);
                 })
                 .ok();
         });
@@ -1198,6 +1257,7 @@ impl Playback {
             load: None,
             fetch: None,
             sought: None,
+            collect_token: 0,
             warm: None,
             enqueue: None,
             suggest: None,
@@ -2576,13 +2636,69 @@ impl Playback {
         self.playing_from(origin, cx) == Some(true) || self.awaits(origin)
     }
 
+    /// Subscribes to [`LibraryEvent`] once `Sonora` is installed, so confirmed playlist edits
+    /// invalidate warmed snapshots and in-flight reads for that playlist.
+    fn watch_library(&mut self, library: &Entity<Library>, cx: &mut Context<Self>) {
+        cx.subscribe(library, |this, _, event: &LibraryEvent, cx| {
+            this.on_library_event(event, cx);
+        })
+        .detach();
+    }
+
+    /// Drops any warmed playlist snapshot or in-flight read invalidated by a confirmed playlist
+    /// edit, restarting a pressed fetch so the listener still starts the updated playlist.
+    fn on_library_event(&mut self, event: &LibraryEvent, cx: &mut Context<Self>) {
+        match invalidate_playlist_reads(
+            event,
+            self.fetch.is_some(),
+            &mut self.warm,
+            &mut self.sought,
+        ) {
+            PlaylistInvalidation::None | PlaylistInvalidation::DroppedWarm => {}
+            PlaylistInvalidation::CancelSought => {
+                self.fetch = None;
+                if self.is_loading() && self.track.is_none() {
+                    self.state = PlaybackState::Idle;
+                    cx.notify();
+                }
+            }
+            PlaylistInvalidation::RefetchSought => {
+                let Some(origin) = self.sought.as_ref().map(|sought| sought.origin.clone()) else {
+                    return;
+                };
+                let Some(client) = self.client_for(origin.shelf(), cx) else {
+                    self.fetch = None;
+                    self.sought = None;
+                    if self.is_loading() && self.track.is_none() {
+                        self.state = PlaybackState::Idle;
+                        cx.notify();
+                    }
+                    return;
+                };
+                let token = self.next_collect_token();
+                let fetch = self.collect(origin, client, Duration::ZERO, token, cx);
+                if let Some(sought) = self.sought.as_mut() {
+                    sought.token = token;
+                }
+                self.fetch = Some(fetch);
+            }
+        }
+    }
+
+    /// Allocates a fresh token for a collection fetch so a superseded or invalidated read can be
+    /// ignored if its result arrives late.
+    fn next_collect_token(&mut self) -> u64 {
+        self.collect_token = self.collect_token.wrapping_add(1);
+        self.collect_token
+    }
+
     /// Whether a press on `origin` is waiting for its tracks.
     fn awaits(&self, origin: &Origin) -> bool {
         self.fetch.is_some()
             && self
                 .sought
                 .as_ref()
-                .is_some_and(|(sought, _)| sought == origin)
+                .is_some_and(|sought| sought.origin == *origin)
     }
 
     /// Fetches `origin` ahead of a press, as when the pointer rests on its play button, so the
@@ -2601,10 +2717,12 @@ impl Playback {
         let Some(client) = self.client_for(origin.shelf(), cx) else {
             return;
         };
+        let token = self.next_collect_token();
+        let fetch = self.collect(origin.clone(), client, WARM_DWELL, token, cx);
         self.warm = Some(Warm {
             origin: origin.clone(),
             loaded: None,
-            fetch: Some(self.collect(origin.clone(), client, WARM_DWELL, cx)),
+            fetch: Some((token, fetch)),
             expiry: None,
         });
     }
@@ -2626,12 +2744,13 @@ impl Playback {
         })
     }
 
-    /// Fetches the tracks of `origin` after `dwell` and hands them to `collected`.
+    /// Fetches the tracks of `origin` after `dwell` and hands them to `collected` with `token`.
     fn collect(
         &self,
         origin: Origin,
         client: Arc<dyn MusicApi>,
         dwell: Duration,
+        token: u64,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let io = Io::global(cx);
@@ -2648,28 +2767,44 @@ impl Playback {
                     .await
             }))
             .await;
-            this.update(cx, |this, cx| this.collected(origin, loaded, cx))
+            this.update(cx, |this, cx| this.collected(origin, token, loaded, cx))
                 .ok();
         })
     }
 
     /// Takes the tracks of `origin` once they arrive. A press that was waiting on them starts
     /// the queue. With no press they are kept for one, and the track a press would open is
-    /// fetched ahead too.
+    /// fetched ahead too. A read whose token is no longer awaited — because it was superseded or
+    /// its playlist changed while it ran — is discarded.
     fn collected(
         &mut self,
         origin: Origin,
+        token: u64,
         loaded: Result<(Vec<Track>, Option<station::Next>)>,
         cx: &mut Context<Self>,
     ) {
-        let pressed = match self.awaits(&origin) {
-            true => self.sought.take().map(|(_, shuffled)| shuffled),
+        let pressed = match self.fetch.is_some()
+            && self
+                .sought
+                .as_ref()
+                .is_some_and(|sought| sought.origin == origin && sought.token == token)
+        {
+            true => {
+                self.fetch = None;
+                self.sought.take().map(|sought| sought.shuffled)
+            }
             false => None,
         };
+        let held = self
+            .warm
+            .as_ref()
+            .is_some_and(|warm| warm.awaits(&origin, token));
+        if pressed.is_none() && !held {
+            return;
+        }
         if pressed.is_some() {
             self.fetch = None;
         }
-        let held = self.warm.as_ref().is_some_and(|warm| warm.origin == origin);
         match (loaded, pressed) {
             // the press takes the tracks, and the queue holds them from here
             (Ok((tracks, next)), Some(shuffled)) => {
@@ -2689,25 +2824,9 @@ impl Playback {
                         self.preload(&tracks[index]);
                     }
                 }
-                let kept = Some((tracks, next, Instant::now()));
                 let expiry = Some(Self::expire_warm(origin.clone(), cx));
-                match &mut self.warm {
-                    Some(warm) if held => {
-                        warm.loaded = kept;
-                        warm.fetch = None;
-                        warm.expiry = expiry;
-                    }
-                    // another collection is being fetched for the pointer, so this one is
-                    // not kept
-                    Some(warm) if warm.fetch.is_some() => {}
-                    _ => {
-                        self.warm = Some(Warm {
-                            origin,
-                            loaded: kept,
-                            fetch: None,
-                            expiry,
-                        })
-                    }
+                if let Some(warm) = &mut self.warm {
+                    warm.finish(&origin, token, tracks, next, expiry);
                 }
             }
             (Err(error), pressed) => {
@@ -2921,7 +3040,7 @@ impl Playback {
             return self.arrive(origin, tracks, next, shuffled, 0, cx);
         }
         let running = match serves {
-            true => self.warm.as_mut().and_then(|warm| warm.fetch.take()),
+            true => self.warm.take().and_then(|warm| warm.fetch),
             false => None,
         };
         if !self.has_active_playback() && self.steering(cx).is_none() {
@@ -2929,11 +3048,21 @@ impl Playback {
             self.track = None;
             self.state = PlaybackState::Loading;
         }
-        self.fetch = Some(match running {
+        self.starts += 1;
+        let (token, fetch) = match running {
             Some(running) => running,
-            None => self.collect(origin.clone(), client, Duration::ZERO, cx),
+            None => {
+                let token = self.next_collect_token();
+                let fetch = self.collect(origin.clone(), client, Duration::ZERO, token, cx);
+                (token, fetch)
+            }
+        };
+        self.fetch = Some(fetch);
+        self.sought = Some(Sought {
+            origin,
+            shuffled,
+            token,
         });
-        self.sought = Some((origin, shuffled));
         cx.notify();
     }
 
@@ -6409,6 +6538,42 @@ fn drop_withheld(origin: &Origin, tracks: &mut Vec<Track>, withheld: &HashSet<Tr
     tracks.retain(|track| !is_withheld(origin, track, withheld));
 }
 
+/// Drops any warmed snapshot or in-flight read belonging to a playlist that `event` confirmed
+/// changed, leaving pending Undo holds intact so Undo can still restore the tracks.
+fn invalidate_playlist_reads<T>(
+    event: &LibraryEvent,
+    fetching: bool,
+    warm: &mut Option<Warm<T>>,
+    sought: &mut Option<Sought>,
+) -> PlaylistInvalidation {
+    let Some(playlist) = crate::detail::edited(event) else {
+        return PlaylistInvalidation::None;
+    };
+    let dropped_warm = warm
+        .as_ref()
+        .is_some_and(|warm| warm.origin.is_playlist(playlist));
+    if dropped_warm {
+        *warm = None;
+    }
+    let matches_sought = fetching
+        && sought
+            .as_ref()
+            .is_some_and(|sought| sought.origin.is_playlist(playlist));
+    if !matches_sought {
+        return match dropped_warm {
+            true => PlaylistInvalidation::DroppedWarm,
+            false => PlaylistInvalidation::None,
+        };
+    }
+    match event {
+        LibraryEvent::PlaylistGone(_) => {
+            *sought = None;
+            PlaylistInvalidation::CancelSought
+        }
+        _ => PlaylistInvalidation::RefetchSought,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -6418,10 +6583,11 @@ mod tests {
     use music::{ItemId, Track, TrackId};
 
     use super::{
-        DEFAULT_UNMUTE_VOLUME, Lane, LiveClock, MuteMemory, Origin, QueuePick, QueuePosition,
-        SwitchedOff, Unreachable, VOLUME_STEP, drop_withheld, gain, is_withheld, may_request,
-        partition_dropped_songs, queue_pick, reloads_after_retune, reloads_without, seek_target,
-        switched_off, unavailable_toast, volume_after,
+        DEFAULT_UNMUTE_VOLUME, Lane, LibraryEvent, LiveClock, MuteMemory, Origin,
+        PlaylistInvalidation, QueuePick, QueuePosition, Sought, SwitchedOff, Unreachable,
+        VOLUME_STEP, Warm, drop_withheld, gain, invalidate_playlist_reads, is_withheld,
+        may_request, partition_dropped_songs, queue_pick, reloads_after_retune, reloads_without,
+        seek_target, switched_off, unavailable_toast, volume_after,
     };
 
     #[test]
@@ -6585,6 +6751,184 @@ mod tests {
         let mut album_tracks = original;
         drop_withheld(&album, &mut album_tracks, &withheld);
         assert_eq!(album_tracks.len(), 5);
+    }
+
+    #[test]
+    fn confirmed_playlist_removal_invalidates_warmed_snapshot_while_preserving_undo() {
+        let track = |id: &str, name: &str| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let playlist_id = ItemId::provider("pl-1");
+        let playlist = Origin::playlist(playlist_id.clone());
+        let removed = TrackId::Provider("b".into());
+        let tracks = vec![
+            track("a", "First"),
+            track("b", "Removed"),
+            track("c", "Third"),
+        ];
+        let mut warm = Some(Warm::<()> {
+            origin: playlist.clone(),
+            loaded: Some((tracks.clone(), None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+        let mut sought = None;
+
+        // Holding tracks for Undo leaves the warmed snapshot intact so Undo can still restore them.
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::TracksHeld {
+                    playlist: playlist_id.clone(),
+                    tracks: vec![removed.clone()],
+                },
+                false,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::None
+        );
+        assert!(warm.as_ref().is_some_and(|slot| slot.serves(&playlist)));
+
+        // Undoing the removal keeps the warmed snapshot with the restored track.
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::TracksRestored {
+                    playlist: playlist_id.clone(),
+                    tracks: vec![removed.clone()],
+                },
+                false,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::None
+        );
+        assert_eq!(
+            warm.as_ref()
+                .and_then(|slot| slot.loaded.as_ref())
+                .map(|(loaded, _, _)| loaded.len()),
+            Some(3)
+        );
+
+        // Confirming the removal drops the stale warmed snapshot.
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::TracksDropped {
+                    playlist: playlist_id.clone(),
+                    tracks: vec![removed.clone()],
+                },
+                false,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::DroppedWarm
+        );
+        assert!(warm.is_none());
+
+        // Confirmed removals for another playlist never drop an unrelated playlist or an album.
+        let mut other_playlist = Some(Warm::<()> {
+            origin: Origin::playlist(ItemId::provider("pl-2")),
+            loaded: Some((tracks.clone(), None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+        let mut same_id_album = Some(Warm::<()> {
+            origin: Origin::album(playlist_id.clone()),
+            loaded: Some((tracks, None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+        let dropped = LibraryEvent::TracksDropped {
+            playlist: playlist_id,
+            tracks: vec![removed],
+        };
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, false, &mut other_playlist, &mut sought),
+            PlaylistInvalidation::None
+        );
+        assert!(other_playlist.is_some());
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, false, &mut same_id_album, &mut sought),
+            PlaylistInvalidation::None
+        );
+        assert!(same_id_album.is_some());
+    }
+
+    #[test]
+    fn confirmed_playlist_removal_invalidates_in_flight_warm_and_sought_reads() {
+        let track = |id: &str, name: &str| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let playlist_id = ItemId::provider("pl-1");
+        let playlist = Origin::playlist(playlist_id.clone());
+        let dropped = LibraryEvent::TracksDropped {
+            playlist: playlist_id.clone(),
+            tracks: vec![TrackId::Provider("b".into())],
+        };
+
+        // An in-flight warm fetch is dropped on confirmed removal, and a late stale token cannot
+        // populate a replacement warm read.
+        let mut warm = Some(Warm::<()> {
+            origin: playlist.clone(),
+            loaded: None,
+            fetch: Some((1, ())),
+            expiry: None,
+        });
+        let mut sought = None;
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, false, &mut warm, &mut sought),
+            PlaylistInvalidation::DroppedWarm
+        );
+        assert!(warm.is_none());
+
+        let mut replacement = Warm::<()> {
+            origin: playlist.clone(),
+            loaded: None,
+            fetch: Some((2, ())),
+            expiry: None,
+        };
+        assert!(!replacement.finish(&playlist, 1, vec![track("b", "Stale")], None, None));
+        assert!(replacement.loaded.is_none());
+        assert!(replacement.finish(&playlist, 2, vec![track("a", "Fresh")], None, None));
+        assert_eq!(
+            replacement
+                .loaded
+                .as_ref()
+                .map(|(loaded, _, _)| loaded[0].name.as_ref()),
+            Some("Fresh")
+        );
+
+        // An in-flight pressed read restarts on confirmed removal, cancels on deletion, and is
+        // ignored once no fetch task is running.
+        sought = Some(Sought {
+            origin: playlist.clone(),
+            shuffled: true,
+            token: 3,
+        });
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, true, &mut warm, &mut sought),
+            PlaylistInvalidation::RefetchSought
+        );
+        assert!(sought.is_some());
+        assert_eq!(
+            invalidate_playlist_reads(&dropped, false, &mut warm, &mut sought),
+            PlaylistInvalidation::None
+        );
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::PlaylistGone(playlist_id),
+                true,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::CancelSought
+        );
+        assert!(sought.is_none());
     }
 
     #[test]
