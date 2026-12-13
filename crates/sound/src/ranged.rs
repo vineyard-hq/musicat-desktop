@@ -12,9 +12,10 @@
 //! [`Reach::enter`], which guesses a byte from the time and lets the decoder read forward to the
 //! target.
 //!
-//! [`File`] puts those together for a plain audio file. It tells FLAC, Ogg and MP3 apart by
-//! their first bytes and enters each the way its frames allow. [`ogg`] and [`mp3`] hold what is
-//! particular to those two formats.
+//! [`File`] puts those together for a plain audio file. It tells FLAC and Ogg apart by their
+//! first bytes and enters each the way its frames allow; formats without frame timestamps, such
+//! as MP3, fall back to sample counting from the top. [`ogg`] holds Ogg header parsing and
+//! [`mp3`] holds MPEG Layer III frame header and sync helpers.
 
 pub mod mp3;
 pub mod ogg;
@@ -62,19 +63,10 @@ const LEADS: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(60)];
 /// connection that streams it brings in about as fast as a new request would.
 const NEARBY: u64 = 2 * 1024 * 1024;
 
-/// How far past a graft's byte a [`Resync`] looks for the first frame before it gives up and
-/// splices at the byte itself. It holds several frames of any MPEG audio file.
-const RESYNC_WINDOW: usize = 16 * 1024;
-
 /// Finds where a file's header ends in what has arrived of it, which is what a decoder entered
 /// part way needs in front of the frames. It answers `None` while too little has arrived to say
 /// and `Some(None)` when the file is not in its format.
 pub type Finder = fn(&Spool) -> Option<Option<usize>>;
-
-/// Finds where the first whole frame starts in bytes read from part way into a file, so a
-/// decoder entered there does not have to make sense of the tail of a frame first. It answers
-/// `None` when it sees no frame it can vouch for in what it was given.
-pub type Resync = fn(&[u8]) -> Option<usize>;
 
 /// Builds the request and the body for a download that starts at a byte of the file. The byte
 /// has already been rounded down to the reach's alignment.
@@ -144,9 +136,6 @@ pub struct Reach<B> {
     /// What a new download's first byte is rounded down to a multiple of, for a body that can
     /// only start on a block boundary.
     align: u64,
-    /// Moves a graft forward onto the first frame, for a format a decoder cannot be relied on to
-    /// find its way into.
-    resync: Option<Resync>,
     /// How far past what a download has received a seek may enter and still wait for it.
     nearby: u64,
     /// The download the last seek past the main one started. It is only replaced once a decoder
@@ -167,7 +156,6 @@ struct Ahead<B> {
 pub enum Kind {
     Flac,
     Ogg,
-    Mp3,
 }
 
 /// A plain audio file a seek can enter part way: its format, and the reach that fetches it from
@@ -413,7 +401,6 @@ impl<B: Body> Reach<B> {
             runtime: tokio::runtime::Handle::current(),
             start: Box::new(start),
             align: 1,
-            resync: None,
             nearby: NEARBY,
             ahead: Mutex::new(None),
         }
@@ -437,8 +424,7 @@ impl<B: Body> Reach<B> {
     /// Opens a decoder with `open` over the file's first `head` bytes followed by the file from
     /// byte `from`. It reads `main` when that has the byte or is close to it, the last download
     /// a seek started when that one is and has not broken, and otherwise a new download from
-    /// there, which is kept once `open` succeeds. A reach for MP3 moves the splice onto the next
-    /// frame.
+    /// there, which is kept once `open` succeeds.
     pub fn exact<D>(
         &self,
         main: &Stream<B>,
@@ -446,22 +432,7 @@ impl<B: Body> Reach<B> {
         from: u64,
         open: impl FnOnce(Reader<B>) -> Option<D>,
     ) -> Option<D> {
-        let covered = self.covers(main, from);
-        self.graft(main, head, from, covered, open)
-    }
-
-    /// What [`exact`](Self::exact) does, for a caller that already knows whether `main` covers
-    /// `from`, so the wait for a nearby byte is not made twice.
-    fn graft<D>(
-        &self,
-        main: &Stream<B>,
-        head: usize,
-        from: u64,
-        covered: bool,
-        open: impl FnOnce(Reader<B>) -> Option<D>,
-    ) -> Option<D> {
-        let (stream, at, started) = self.locate(main, head, from, covered)?;
-        let at = self.resync(&stream, at);
+        let (stream, at, started) = self.locate(main, head, from)?;
         let decoder = open(stream.spliced(head, at))?;
         if let Some(ahead) = started {
             *lock(&self.ahead) = Some(ahead);
@@ -470,20 +441,21 @@ impl<B: Body> Reach<B> {
     }
 
     /// The download that holds byte `from` or soon will, where that byte sits in its spool, and
-    /// that download again when one had to be started for it. `covered` says whether `main`
-    /// covers `from`.
+    /// that download again when one had to be started for it.
     fn locate(
         &self,
         main: &Stream<B>,
         head: usize,
         from: u64,
-        covered: bool,
     ) -> Option<(Stream<B>, usize, Option<Ahead<B>>)> {
         if main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
             return None;
         }
-        if covered {
+        if self.covers(main, from) {
             return Some((main.clone(), usize::try_from(from).ok()?, None));
+        }
+        if main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
+            return None;
         }
         let mut held = lock(&self.ahead).clone();
         if let Some(ahead) = &mut held {
@@ -538,34 +510,6 @@ impl<B: Body> Reach<B> {
         }
         let reached = stream.awaiting(|_, spool, _| (spool.len() as u64 > at).then_some(()));
         reached.is_some()
-    }
-
-    /// Where the first frame at or after spool byte `at` of `stream` starts, once enough has
-    /// arrived to say. It is `at` itself when the reach does not resync, when no frame turns up
-    /// in [`RESYNC_WINDOW`], or when the bytes stop arriving.
-    fn resync(&self, stream: &Stream<B>, at: usize) -> usize {
-        let Some(resync) = self.resync else {
-            return at;
-        };
-        let wanted = at.saturating_add(RESYNC_WINDOW);
-        let found = stream.awaiting(|body, spool, complete| {
-            let end = body.limit(spool, complete).min(wanted);
-            let full = end == wanted || complete;
-            if end <= at {
-                return full.then_some(at);
-            }
-            if body.ready(spool, at..end).is_err() {
-                return Some(at);
-            }
-            let Ok(window) = spool.view(at..end) else {
-                return Some(at);
-            };
-            match resync(&window) {
-                Some(found) => Some(at + found),
-                None => full.then_some(at),
-            }
-        });
-        found.unwrap_or(at)
     }
 
     /// Opens a decoder with `open` a little before `at` in a file that is still arriving and
@@ -632,9 +576,6 @@ impl Kind {
         match &magic {
             b"fLaC" => Some(Self::Flac),
             b"OggS" => Some(Self::Ogg),
-            _ if magic.starts_with(b"ID3") || mp3::Header::parse(&magic).is_some() => {
-                Some(Self::Mp3)
-            }
             _ => None,
         }
     }
@@ -643,21 +584,15 @@ impl Kind {
 impl<B: Body> File<B> {
     /// The file `main` is downloading, when its first bytes are in a format a seek can enter
     /// part way, with `reach` fitted to that format.
-    pub fn detect(main: &Stream<B>, mut reach: Reach<B>) -> Option<Arc<Self>> {
+    pub fn detect(main: &Stream<B>, reach: Reach<B>) -> Option<Arc<Self>> {
         let kind = main.with(|_, spool| Kind::detect(spool)).flatten()?;
-        if kind == Kind::Mp3 {
-            reach.resync = Some(mp3::sync);
-        }
         log::debug!("{}: {} can seek ahead as {kind:?}", reach.name, reach.id);
         Some(Arc::new(Self { kind, reach }))
     }
 
     /// Opens a decoder with `open` at `at` in a track of `length` that `main` is still
     /// downloading, and says where it starts. FLAC and Ogg frames carry their time, so the
-    /// decoder lands on `at` exactly. An MP3 frame does not, so it takes the range shortcut only
-    /// when a verified Xing or Info seek table maps `at` to a byte; any other MP3, or a position
-    /// the download has nearly reached, returns `None` so the caller counts decoded samples from
-    /// the top.
+    /// decoder lands on `at` exactly.
     ///
     /// `None` leaves the caller to open the file the way it would without a reach, as it does
     /// for a seek to the top or into a track already whole.
@@ -674,23 +609,6 @@ impl<B: Body> File<B> {
         let finder = match self.kind {
             Kind::Flac => flac_head,
             Kind::Ogg => ogg::head,
-            Kind::Mp3 => {
-                let layout = mp3::Layout::measure(main, length)?;
-                let from = layout.byte(at);
-                if self.reach.covers(main, from) {
-                    return None;
-                }
-                let decoder = self.reach.graft(main, layout.head, from, false, open)?;
-                let start = layout.time(from);
-                log::debug!(
-                    "playback: entered the {} track {} at byte {from}, taken as {:.1}s for {:.1}s",
-                    self.reach.name,
-                    self.reach.id,
-                    start.as_secs_f64(),
-                    at.as_secs_f64()
-                );
-                return Some((decoder, start));
-            }
         };
         let span = Span::measure(main, length, finder)?;
         let decoder = self.reach.enter(main, span, at, open)?;
@@ -932,11 +850,8 @@ mod tests {
     fn a_kind_is_told_by_the_first_bytes() {
         assert_eq!(Kind::detect(&spool(&flac())), Some(Kind::Flac));
         assert_eq!(Kind::detect(&spool(b"OggS\0\x02")), Some(Kind::Ogg));
-        assert_eq!(Kind::detect(&spool(b"ID3\x04\0\0")), Some(Kind::Mp3));
-        assert_eq!(
-            Kind::detect(&spool(&[0xff, 0xfb, 0x90, 0x00])),
-            Some(Kind::Mp3)
-        );
+        assert_eq!(Kind::detect(&spool(b"ID3\x04\0\0")), None);
+        assert_eq!(Kind::detect(&spool(&[0xff, 0xfb, 0x90, 0x00])), None);
         assert_eq!(Kind::detect(&spool(b"\0\0\0\x20ftypM4A ")), None);
         assert_eq!(Kind::detect(&spool(b"fLa")), None, "too short to tell");
     }
@@ -957,6 +872,44 @@ mod tests {
         );
     }
 
+    /// Minimal valid FLAC stream header for fixed 4096-sample, 44.1 kHz, 16-bit stereo frames.
+    fn flac_stream_header(total_samples: u64) -> Vec<u8> {
+        let mut head = b"fLaC".to_vec();
+        head.extend([0x80, 0x00, 0x00, 34]);
+        head.extend(4096u16.to_be_bytes());
+        head.extend(4096u16.to_be_bytes());
+        head.extend([0u8; 6]);
+        let packed =
+            (44_100u64 << 44) | (1u64 << 41) | (15u64 << 36) | (total_samples & 0xf_ffff_ffff);
+        head.extend(packed.to_be_bytes());
+        head.extend([0u8; 16]);
+        head
+    }
+
+    /// Valid constant-silence 4096-sample, 44.1 kHz, 16-bit stereo FLAC frame `number`.
+    fn flac_silence_frame(number: u32) -> Vec<u8> {
+        use symphonia::core::checksum::{Crc8Ccitt, Crc16Ansi};
+        use symphonia::core::io::Monitor as _;
+
+        let mut frame = vec![0xff, 0xf8, 0xc9, 0x18];
+        if number < 0x80 {
+            frame.push(number as u8);
+        } else {
+            assert!(number < 0x800);
+            frame.push(0xc0 | (number >> 6) as u8);
+            frame.push(0x80 | (number & 0x3f) as u8);
+        }
+        let mut crc8 = Crc8Ccitt::new(0);
+        crc8.process_buf_bytes(&frame);
+        frame.push(crc8.crc());
+        // Two independent 16-bit constant-zero subframes.
+        frame.extend([0u8; 6]);
+        let mut crc16 = Crc16Ansi::new(0);
+        crc16.process_buf_bytes(&frame);
+        frame.extend(crc16.crc().to_be_bytes());
+        frame
+    }
+
     /// Silent MPEG-1 Layer III frames at 44.1 kHz stereo.
     fn mp3_frames(header: [u8; 4], length: usize, count: usize) -> Vec<u8> {
         let mut frame = header.to_vec();
@@ -964,15 +917,15 @@ mod tests {
         frame.repeat(count)
     }
 
-    /// A Xing header frame carrying a linear 100-entry seek table over `bytes`.
-    fn linear_xing_frame(frames: u32, bytes: u32) -> Vec<u8> {
+    /// A Xing or Info header frame carrying a 100-entry seek table over `bytes`.
+    fn mp3_toc_frame(kind: &[u8; 4], frames: u32, bytes: u32, toc: &[u8; 100]) -> Vec<u8> {
         let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
         frame.resize(4 + 32, 0);
-        frame.extend(b"Xing");
+        frame.extend(kind);
         frame.extend(0x07u32.to_be_bytes());
         frame.extend(frames.to_be_bytes());
         frame.extend(bytes.to_be_bytes());
-        frame.extend((0..100u32).map(|percent| (percent * 256 / 100) as u8));
+        frame.extend_from_slice(toc);
         frame.resize(417, 0);
         frame
     }
@@ -1012,7 +965,7 @@ mod tests {
             .nearby(1024);
             File::detect(&download, reach)
         };
-        assert!(file.is_some());
+        assert!(file.is_none());
 
         let progressive = Arc::new(Progressive::new(
             "test",
@@ -1021,9 +974,15 @@ mod tests {
             download.clone(),
             file,
         ));
+        let cancel = progressive.current_cancel();
         let handle = Interrupter::Progressive(progressive);
         let seek = handle.prepare_seek();
         let opener = std::thread::spawn(move || seek.open(duration / 2));
+        let started = Instant::now();
+        while !cancel.is_waiting() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
         download.push(&second_half);
         download.finish_test(None);
 
@@ -1067,6 +1026,7 @@ mod tests {
             .nearby(1024);
             File::detect(&stalled, reach)
         };
+        assert!(stalled_file.is_none());
         let stalled_progressive = Arc::new(Progressive::new(
             "test",
             "vbr-cancel".to_owned(),
@@ -1090,26 +1050,268 @@ mod tests {
     }
 
     #[test]
+    fn quantized_xing_toc_uses_sample_counting_on_partial_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let slow_frames = 50usize;
+        let fast_frames = 250usize;
+        let total_frames = slow_frames + fast_frames;
+        let duration = Duration::from_secs_f64(total_frames as f64 * 1152.0 / 44_100.0);
+        let total_bytes = (417 + slow_frames * 104 + fast_frames * 1044) as u64;
+
+        // Standard 1/256-quantized Xing TOC for a 32 kbps intro followed by 320 kbps audio:
+        // consecutive percent entries quantize to the same bucket in the slow section.
+        let mut toc = [0u8; 100];
+        for (percent, entry) in toc.iter_mut().enumerate() {
+            let frame_idx = percent * total_frames / 100;
+            let offset = 417
+                + frame_idx.min(slow_frames) * 104
+                + frame_idx.saturating_sub(slow_frames) * 1044;
+            *entry = ((offset as u64 * 256) / total_bytes).min(255) as u8;
+        }
+        assert!(toc.is_sorted() && toc[99] > toc[0]);
+        assert_eq!(toc[13], toc[14]);
+        assert_eq!(toc[14], toc[15]);
+
+        let mut prefix = mp3_toc_frame(b"Xing", total_frames as u32, total_bytes as u32, &toc);
+        prefix.extend(mp3_frames([0xff, 0xfb, 0x10, 0x00], 104, 20));
+        let mut rest = mp3_frames([0xff, 0xfb, 0x10, 0x00], 104, slow_frames - 20);
+        rest.extend(mp3_frames([0xff, 0xfb, 0xe0, 0x00], 1044, fast_frames));
+        assert_eq!((prefix.len() + rest.len()) as u64, total_bytes);
+
+        let seek_at = duration * 13 / 100;
+        let range_starts = Arc::new(AtomicUsize::new(0));
+        let download = Stream::manual(Plain, Some(total_bytes));
+        download.push(&prefix);
+        let file = {
+            let _entered = runtime.enter();
+            let starts = range_starts.clone();
+            let reach = Reach::new("test", "xing-quantized", move |_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                (
+                    Address::new(
+                        "test",
+                        reqwest::Client::new(),
+                        "http://127.0.0.1:1/unused".to_owned(),
+                    ),
+                    Plain,
+                )
+            })
+            .nearby(1024);
+            File::detect(&download, reach)
+        };
+        assert!(file.is_none());
+
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            "xing-quantized".to_owned(),
+            duration,
+            download.clone(),
+            file,
+        ));
+        let cancel = progressive.current_cancel();
+        let handle = Interrupter::Progressive(progressive);
+        let seek = handle.prepare_seek();
+        let opener = std::thread::spawn(move || seek.open(seek_at));
+        let started = Instant::now();
+        while !cancel.is_waiting() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        download.push(&rest);
+        download.finish_test(None);
+
+        let mut decoder = opener.join().unwrap().unwrap();
+        assert_eq!(range_starts.load(Ordering::SeqCst), 0);
+        let mut drained = 0usize;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        // Seeking to 13% skips 39 frames, leaving ~261 frames (~601,344 samples).
+        assert!(
+            (585_000..606_000).contains(&drained),
+            "unexpected remaining sample count: {drained}"
+        );
+        assert!(!decoder.is_interrupted());
+        assert!(decoder.error().is_none());
+
+        // A stalled partial Xing stream still cancels promptly without starting a range fetch.
+        let cancel_starts = Arc::new(AtomicUsize::new(0));
+        let stalled = Stream::manual(Plain, Some(total_bytes));
+        stalled.push(&prefix);
+        let stalled_file = {
+            let _entered = runtime.enter();
+            let starts = cancel_starts.clone();
+            let reach = Reach::new("test", "xing-cancel", move |_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                (
+                    Address::new(
+                        "test",
+                        reqwest::Client::new(),
+                        "http://127.0.0.1:1/unused".to_owned(),
+                    ),
+                    Plain,
+                )
+            })
+            .nearby(1024);
+            File::detect(&stalled, reach)
+        };
+        assert!(stalled_file.is_none());
+        let stalled_progressive = Arc::new(Progressive::new(
+            "test",
+            "xing-cancel".to_owned(),
+            duration,
+            stalled,
+            stalled_file,
+        ));
+        let cancel = stalled_progressive.current_cancel();
+        let stalled_handle = Interrupter::Progressive(stalled_progressive);
+        let seek = stalled_handle.prepare_seek();
+        let blocked = std::thread::spawn(move || seek.open(seek_at));
+        let started = Instant::now();
+        while !cancel.is_waiting() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        stalled_handle.interrupt();
+        assert!(blocked.join().unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(cancel_starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn misleading_monotonic_info_toc_uses_sample_counting_on_partial_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let prefix_frames = 50usize;
+        let total_frames = 400usize;
+        let duration = Duration::from_secs_f64(total_frames as f64 * 1152.0 / 44_100.0);
+        let total_bytes = ((total_frames + 1) * 417) as u64;
+
+        // Structurally valid, strictly monotonic Info TOC whose 50% entry points 75% into the
+        // constant-bitrate file (100 frames past the true midpoint).
+        let mut toc = [0u8; 100];
+        for (percent, entry) in toc.iter_mut().enumerate() {
+            *entry = match percent < 50 {
+                true => (percent * 192 / 50) as u8,
+                false => (192 + (percent - 50) * 64 / 50) as u8,
+            };
+        }
+        assert!(toc.is_sorted() && toc[99] > toc[0]);
+        assert_eq!(toc[50], 192);
+
+        let mut prefix = mp3_toc_frame(b"Info", total_frames as u32, total_bytes as u32, &toc);
+        prefix.extend(mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, prefix_frames));
+        assert!(prefix.len() > 16 * 1024);
+        let rest = mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, total_frames - prefix_frames);
+        assert_eq!((prefix.len() + rest.len()) as u64, total_bytes);
+
+        let range_starts = Arc::new(AtomicUsize::new(0));
+        let download = Stream::manual(Plain, Some(total_bytes));
+        download.push(&prefix);
+        let file = {
+            let _entered = runtime.enter();
+            let starts = range_starts.clone();
+            let reach = Reach::new("test", "info-misleading-toc", move |_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                (
+                    Address::new(
+                        "test",
+                        reqwest::Client::new(),
+                        "http://127.0.0.1:1/unused".to_owned(),
+                    ),
+                    Plain,
+                )
+            })
+            .nearby(1024);
+            File::detect(&download, reach)
+        };
+        assert!(file.is_none());
+
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            "info-misleading-toc".to_owned(),
+            duration,
+            download.clone(),
+            file,
+        ));
+        let cancel = progressive.current_cancel();
+        let handle = Interrupter::Progressive(progressive);
+        let seek = handle.prepare_seek();
+        let opener = std::thread::spawn(move || seek.open(duration / 2));
+        let started = Instant::now();
+        while !cancel.is_waiting() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        download.push(&rest);
+        download.finish_test(None);
+
+        let mut decoder = opener.join().unwrap().unwrap();
+        assert_eq!(range_starts.load(Ordering::SeqCst), 0);
+        let mut drained = 0usize;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        // True midpoint leaves ~200 frames (~460,800 samples); trusting the misleading Info TOC
+        // would jump 75% into the file and leave only ~100 frames (~230,400 samples).
+        assert!(
+            (445_000..465_000).contains(&drained),
+            "unexpected remaining sample count: {drained}"
+        );
+        assert!(!decoder.is_interrupted());
+        assert!(decoder.error().is_none());
+    }
+
+    #[test]
     fn ranged_read_disconnect_reaches_decoded_error_for_active_reader() {
         use crate::decode::{Interrupter, Progressive};
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let total_frames = 400usize;
-        let duration = Duration::from_secs_f64(total_frames as f64 * 1152.0 / 44_100.0);
-        let total_bytes = ((total_frames + 1) * 417) as u64;
-        let mut head = linear_xing_frame(total_frames as u32, total_bytes as u32);
-        head.extend(mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, 40));
-        let seek_at = duration / 2;
+        let total_frames = 441u32;
+        let total_samples = u64::from(total_frames) * 4096;
+        let duration = Duration::from_secs_f64(total_samples as f64 / 44_100.0);
+        let header = flac_stream_header(total_samples);
+        let total_bytes = header.len() as u64
+            + (0..total_frames)
+                .map(|number| flac_silence_frame(number).len() as u64)
+                .sum::<u64>();
+        let mut head = header.clone();
+        head.extend(flac_silence_frame(0));
+        head.extend(flac_silence_frame(1));
+        let mut ahead_bytes = header;
+        for number in 105..=370 {
+            ahead_bytes.extend(flac_silence_frame(number));
+        }
+        let seek_at = Duration::from_secs(25);
 
         // 1. Active ranged reader disconnects while main completes cleanly.
         let main = Stream::manual(Plain, Some(total_bytes));
         main.push(&head);
-        let layout = mp3::Layout::measure(&main, duration).unwrap();
-        let from = layout.byte(seek_at);
+        let span = Span::measure(&main, duration, flac_head).unwrap();
+        let from = span.byte(seek_at.saturating_sub(LEADS[0]));
         let ahead = Stream::manual(Plain, None);
-        ahead.push(&mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, 100));
+        ahead.push(&ahead_bytes);
         let file = {
             let _entered = runtime.enter();
             let reach = Reach::new("test", "ranged-fail", move |_| {
@@ -1125,7 +1327,7 @@ mod tests {
             .nearby(1024);
             *lock(&reach.ahead) = Some(Ahead {
                 stream: ahead.clone(),
-                head: layout.head,
+                head: span.head,
                 from,
             });
             File::detect(&main, reach).unwrap()
@@ -1154,7 +1356,7 @@ mod tests {
             drained += batch.len();
         }
         assert!(
-            drained > 180_000,
+            drained > 600_000,
             "valid ranged samples must drain: {drained}"
         );
         assert!(!decoder.is_interrupted());
@@ -1170,7 +1372,7 @@ mod tests {
         let broken_main = Stream::manual(Plain, Some(total_bytes));
         broken_main.push(&head);
         let healthy_ahead = Stream::manual(Plain, None);
-        healthy_ahead.push(&mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, 100));
+        healthy_ahead.push(&ahead_bytes);
         let file = {
             let _entered = runtime.enter();
             let reach = Reach::new("test", "ranged-ok", move |_| {
@@ -1186,7 +1388,7 @@ mod tests {
             .nearby(1024);
             *lock(&reach.ahead) = Some(Ahead {
                 stream: healthy_ahead.clone(),
-                head: layout.head,
+                head: span.head,
                 from,
             });
             File::detect(&broken_main, reach).unwrap()
@@ -1211,7 +1413,7 @@ mod tests {
             drained += batch.len();
         }
         assert!(
-            drained > 180_000,
+            drained > 600_000,
             "healthy ranged samples must drain: {drained}"
         );
         assert!(!decoder.is_interrupted());
@@ -1276,7 +1478,7 @@ mod tests {
             .nearby(1024);
             File::detect(&download, reach)
         };
-        assert!(file.is_some());
+        assert!(file.is_none());
 
         let progressive = Arc::new(Progressive::new(
             "test",
@@ -1285,9 +1487,15 @@ mod tests {
             download.clone(),
             file,
         ));
+        let cancel = progressive.current_cancel();
         let handle = Interrupter::Progressive(progressive);
         let seek = handle.prepare_seek();
         let opener = std::thread::spawn(move || seek.open(duration / 2));
+        let started = Instant::now();
+        while !cancel.is_waiting() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
         download.push(&slow_half);
         download.push(&fast_half);
         download.finish_test(None);

@@ -180,11 +180,17 @@ impl Progressive {
 
 impl Read for TrackedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(buf).inspect_err(|error| {
-            if !self.cancel.cancelled() && error.kind() != io::ErrorKind::Interrupted {
+        match self.reader.read(buf) {
+            // An I/O error makes the decoder discard its buffered frames. Let it
+            // drain them as at EOF, then surface the failure through Decoded::error.
+            Err(error)
+                if !self.cancel.cancelled() && error.kind() != io::ErrorKind::Interrupted =>
+            {
                 self.error.get_or_init(|| error.to_string());
+                Ok(0)
             }
-        })
+            result => result,
+        }
     }
 }
 
