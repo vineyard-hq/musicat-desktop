@@ -266,16 +266,9 @@ nav-return-top = 返回頂部
 wake-reason = 正在播放音樂
 
 nav-releases = 最新發行
-nav-radio = 電台
-filter-stations = 篩選電台
-stations-empty = 輸入串流網址以新增電台，或匯入電台清單。
-stations-not-loaded = 無法載入電台。
 kind-station = 電台
 count-releases = { $count ->
    *[other] { $count } 張作品
-}
-count-stations = { $count ->
-   *[other] { $count } 個電台
 }
 count-playlists =
     { $count ->

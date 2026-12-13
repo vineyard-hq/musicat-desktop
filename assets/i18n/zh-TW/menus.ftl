@@ -146,10 +146,6 @@ confirm-delete-track-files = { $count ->
     [one] 檔案將從磁碟上永久刪除。此操作無法復原。
    *[other] 這 { $count } 個檔案將從磁碟上永久刪除。此操作無法復原。
     }
-confirm-uninstall-widevine-title = 解除安裝 Widevine 模組？
-confirm-uninstall-widevine = Musicat 將刪除從 Google 下載的副本。在重新下載之前，Apple Music 的歌曲將無法播放。
-confirm-remove-soloist-title = 移除 Soloist？
-confirm-remove-soloist = Musicat 將刪除 Soloist 程式、你的 API 金鑰及其登入資訊。Spotify 將改回使用內建播放器。
 confirm-remove-downloads-title = 移除所有下載？
 confirm-remove-downloads = 你從所有服務下載的歌曲都將從此電腦上刪除。在重新下載之前，它們將改為線上串流。
 confirm-delete-named = 刪除「{ $name }」？此操作無法復原。
@@ -160,27 +156,3 @@ confirm-continue = 繼續
 menu-playlist-from-folder = 從資料夾建立播放清單…
 
 # station editor
-station-create = 新增電台
-station-create-title = 新增電台
-station-edit-title = 編輯電台
-station-delete-title = 移除電台
-station-name = 名稱
-station-name-placeholder = 電台名稱
-station-name-missing = 請輸入電台名稱
-station-address = 串流網址
-station-address-placeholder = https://example.com/stream.mp3
-station-address-wrong = 請輸入以 http:// 或 https:// 開頭的網址
-station-homepage = 網站
-station-homepage-placeholder = 選填
-station-cover = 標誌
-station-cover-placeholder = 圖片網址，選填
-station-cover-choose = 選擇圖片
-station-play = 播放
-station-website = 開啟網站
-station-copy-address = 複製串流網址
-station-edit = 編輯
-station-remove = 移除
-stations-import = 匯入電台
-stations-export = 匯出電台
-menu-import-stations = 匯入電台…
-menu-export-stations = 匯出電台…
