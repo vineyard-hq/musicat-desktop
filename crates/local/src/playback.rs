@@ -94,14 +94,18 @@ impl Fetch for Local {
         let mut decoder = match loaded.map_or_else(|| decode(path), Ok) {
             Ok(decoder) => decoder,
             Err(error) => {
-                log::warn!("playback: cannot decode the local track {id}: {error:#}");
+                log::warn!(
+                    "playback: cannot decode the local track: {}",
+                    music::trouble::log_category(&error)
+                );
                 return None;
             }
         };
-        if !at.is_zero()
-            && let Err(error) = decoder.try_seek(at)
-        {
-            log::warn!("playback: cannot start {id} at {}s: {error}", at.as_secs());
+        if !at.is_zero() && decoder.try_seek(at).is_err() {
+            log::warn!(
+                "playback: cannot start the local track at {}s",
+                at.as_secs()
+            );
         }
         Some(Decoded::new(decoder))
     }

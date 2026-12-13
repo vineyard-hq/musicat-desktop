@@ -1390,7 +1390,10 @@ impl Devices {
                         library.liked_elsewhere(&TrackId::Provider(id), Some(track), cx)
                     }),
                     Err(error) => {
-                        log::warn!("connect: cannot read the liked track {id}: {error:#}")
+                        log::warn!(
+                            "connect: cannot read the liked track: {}",
+                            music::trouble::log_category(&error)
+                        )
                     }
                 }
             },
@@ -1870,7 +1873,10 @@ where
             Ok(track) => {
                 tracks.insert(id, track);
             }
-            Err(error) => log::warn!("connect: cannot queue {id}: {error:#}"),
+            Err(error) => log::warn!(
+                "connect: cannot queue track: {}",
+                music::trouble::log_category(&error)
+            ),
         }
     }
     let strangers: Vec<String> = {

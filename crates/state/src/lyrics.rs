@@ -438,7 +438,7 @@ impl Lyrics {
                     return;
                 }
                 if this.seen.get().is_none_or(|seen| seen < asked) {
-                    log::debug!("lyrics: {} is off screen, rechecks stop", track.name);
+                    log::debug!("lyrics: track is off screen, rechecks stop");
                     this.wanted = None;
                     this.waiting = Some(track);
                     this.rechecks = 0;
@@ -446,7 +446,7 @@ impl Lyrics {
                     cx.notify();
                     return;
                 }
-                log::debug!("lyrics: rechecking {} ({})", track.name, this.rechecks);
+                log::debug!("lyrics: rechecking track ({})", this.rechecks);
                 this.load(id, track, cx);
             })
             .ok();
@@ -1099,7 +1099,10 @@ impl Lyrics {
                         }
                     }
                     Err(error) => {
-                        log::warn!("lyrics: cannot look up {}: {error:#}", track.name);
+                        log::warn!(
+                            "lyrics: cannot look up track: {}",
+                            music::trouble::log_category(&error)
+                        );
                         let reason = crate::blamed(&error, cx);
                         if current {
                             this.state = LyricsState::Failed(reason);

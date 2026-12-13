@@ -178,7 +178,10 @@ impl PurgeScope {
             Ok(())
         })();
         if let Err(error) = &cleared {
-            log::warn!("downloads: cannot purge the downloads list: {error:#}");
+            log::warn!(
+                "downloads: cannot purge the downloads list: {}",
+                music::trouble::log_category(error)
+            );
         }
         cleared.is_ok()
     }
@@ -1059,7 +1062,10 @@ impl Downloads {
                             .then_some(more)
                             .flatten(),
                         Err(error) => {
-                            log::warn!("downloads: cannot list more of playlist {id}: {error:#}");
+                            log::warn!(
+                                "downloads: cannot list more of playlist: {}",
+                                music::trouble::log_category(&error)
+                            );
                             None
                         }
                     })
@@ -1198,7 +1204,10 @@ impl Downloads {
             this.update(cx, |this, cx| {
                 this.clearing = None;
                 if let Err(error) = result {
-                    log::warn!("downloads: cannot record clear: {error:#}");
+                    log::warn!(
+                        "downloads: cannot record clear: {}",
+                        music::trouble::log_category(&error)
+                    );
                     Toasts::post(
                         Toast::new(Outcome::Failed, "toast-download-clear-failed"),
                         cx,
@@ -1314,7 +1323,8 @@ impl Downloads {
                     Ok(found) => found,
                     Err(error) => {
                         return log::warn!(
-                            "downloads: cannot check the downloaded songs: {error:#}"
+                            "downloads: cannot check the downloaded songs: {}",
+                            music::trouble::log_category(&error)
                         );
                     }
                 };
@@ -1390,7 +1400,10 @@ impl Downloads {
                 let applied = this.update(cx, |this, cx| match listed {
                     Ok(detail) => this.catch_up(detail, cx),
                     Err(error) => {
-                        log::warn!("downloads: cannot list playlist {id} again: {error:#}");
+                        log::warn!(
+                            "downloads: cannot list playlist again: {}",
+                            music::trouble::log_category(&error)
+                        );
                         crate::noted(&error, cx);
                         if music::trouble::offline(&format!("{error:#}")) {
                             this.owed.push_front(id);
@@ -1477,7 +1490,7 @@ impl Downloads {
         self.rebuild_completed();
         if !added.is_empty() || !gone.is_empty() {
             log::info!(
-                "downloads: playlist {id} gained {} tracks and lost {}",
+                "downloads: playlist gained {} tracks and lost {}",
                 added.len(),
                 gone.len()
             );
@@ -1805,7 +1818,7 @@ impl Downloads {
                     self.pace = Some((gap * 2).clamp(initial_gap, initial_gap * 4));
                 }
                 log::warn!(
-                    "downloads: the provider is throttling {id}, retrying after a {}s rest",
+                    "downloads: the provider is throttling downloads, retrying after a {}s rest",
                     wait.as_secs()
                 );
                 self.resting = Some(Instant::now() + wait);
@@ -1819,7 +1832,10 @@ impl Downloads {
             Err(error) => {
                 self.successes = 0;
                 let reason = format!("{error:#}");
-                log::warn!("downloads: cannot download {id}: {reason}");
+                log::warn!(
+                    "downloads: cannot download track: {}",
+                    music::trouble::log_category(&reason)
+                );
                 crate::noted(&error, cx);
                 if self.tracks.contains_key(&id) {
                     match music::trouble::offline(&reason) {
@@ -1852,7 +1868,10 @@ impl Downloads {
 
     /// Says the tracks of an album or playlist could not be listed.
     fn failed_to_fetch(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
-        log::warn!("downloads: cannot list the tracks to download: {error:#}");
+        log::warn!(
+            "downloads: cannot list the tracks to download: {}",
+            music::trouble::log_category(error)
+        );
         crate::noted(error, cx);
         Toasts::post(Toast::new(Outcome::Failed, "toast-download-failed"), cx);
     }
@@ -2151,7 +2170,10 @@ impl Downloads {
                         }
                         continue;
                     }
-                    Err(error) => log::warn!("downloads: cannot read the list: {error:#}"),
+                    Err(error) => log::warn!(
+                        "downloads: cannot read the list: {}",
+                        music::trouble::log_category(&error)
+                    ),
                 }
                 cx.background_executor().timer(delay).await;
                 delay = (delay * 2).min(MAX_RETRY);
@@ -2618,7 +2640,10 @@ fn publish_with_sync(
     state.recovered = false;
     drop(guard);
     if let Err(error) = sync(&database.download_purges()) {
-        log::warn!("downloads: waiting for the published clear to sync: {error:#}");
+        log::warn!(
+            "downloads: waiting for the published clear to sync: {}",
+            music::trouble::log_category(&error)
+        );
         return Ok(false);
     }
     Ok(true)
@@ -2746,13 +2771,19 @@ pub(crate) fn recover_audio(database: &Database, vault: &Arc<Vault>) -> Result<(
                     {
                         // hand_off_marker paused these exact shelves before attempting any I/O.
                         // The list worker retains the request and retries after unlock.
-                        log::warn!("downloads: scoped audio clear still pending: {error:#}");
+                        log::warn!(
+                            "downloads: scoped audio clear still pending: {}",
+                            music::trouble::log_category(&error)
+                        );
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
                 if let Err(error) = advance_list(source) {
-                    log::warn!("downloads: list transition still pending: {error:#}");
+                    log::warn!(
+                        "downloads: list transition still pending: {}",
+                        music::trouble::log_category(&error)
+                    );
                 }
             }
         }
@@ -2787,7 +2818,10 @@ fn recover(database: &Database, vault: Option<&Arc<Vault>>, provider: Option<&st
             true => match hand_off_marker(&path, &scope, vault).and_then(advance_list) {
                 Ok(list) => list,
                 Err(error) => {
-                    log::warn!("downloads: audio cleanup still pending: {error:#}");
+                    log::warn!(
+                        "downloads: audio cleanup still pending: {}",
+                        music::trouble::log_category(&error)
+                    );
                     blocked.push(scope);
                     continue;
                 }
@@ -2814,7 +2848,10 @@ fn run_pending(database: &Database, provider: Option<&str>) -> bool {
     let dir = database.download_purges();
     if let Err(error) = recover(database, Vault::shared().as_ref(), provider) {
         fences().entry(dir).or_default().recovered = false;
-        log::warn!("downloads: cannot recover pending clears: {error:#}");
+        log::warn!(
+            "downloads: cannot recover pending clears: {}",
+            music::trouble::log_category(&error)
+        );
         return false;
     }
     let (pending, mut ready) = {
@@ -3038,7 +3075,10 @@ impl Store {
                 continue;
             }
             if let Err(error) = (queued.edit)(self) {
-                log::warn!("downloads: cannot save the list, retrying: {error:#}");
+                log::warn!(
+                    "downloads: cannot save the list, retrying: {}",
+                    music::trouble::log_category(&error)
+                );
                 blocked.insert(queued.provider.clone());
                 deferred.push_back(queued);
             }
@@ -3079,7 +3119,7 @@ impl Store {
                     serde_json::from_str::<Track>(&value)
                         .inspect_err(|error| {
                             log::warn!(
-                                "downloads: cannot restore {provider} download track {id}: {error}"
+                                "downloads: cannot restore download track: {:?} at line {} column {}", error.classify(), error.line(), error.column()
                             );
                         })
                         .ok()
@@ -3115,7 +3155,10 @@ impl Store {
                 let set = serde_json::from_str::<Set>(&value)
                     .inspect_err(|error| {
                         log::warn!(
-                            "downloads: cannot restore {provider} download set {id}: {error}"
+                            "downloads: cannot restore download set: {:?} at line {} column {}",
+                            error.classify(),
+                            error.line(),
+                            error.column()
                         );
                     })
                     .ok()?;

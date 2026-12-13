@@ -2212,7 +2212,10 @@ impl Playback {
         };
         if let Err(error) = engine.preload(id, segue) {
             self.preloaded = None;
-            log::warn!("playback: cannot preload {}: {error:#}", track.name);
+            log::warn!(
+                "playback: cannot preload a track: {}",
+                music::trouble::log_category(&error)
+            );
         }
     }
 
@@ -2317,7 +2320,7 @@ impl Playback {
     }
 
     fn toast_outside_rejected(track: &Track, key: &'static str, cx: &mut App) {
-        log::warn!("playback: passing over {} ({key})", track.name);
+        log::warn!("playback: passing over a track ({key})");
         let toast = Toast::new(Outcome::Failed, key)
             .name(track.name.clone())
             .target(song_target(track));
@@ -6938,7 +6941,7 @@ impl Playback {
         start: Start,
         cx: &mut Context<Self>,
     ) {
-        log::warn!("playback: passing over {} ({key})", track.name);
+        log::warn!("playback: passing over a track ({key})");
         if let Some(id) = self.failed_toast.take() {
             Toasts::close(id, cx);
         }

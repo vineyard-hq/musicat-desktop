@@ -129,8 +129,11 @@ pub async fn collection_radio(
             Ok((tracks, next)) if !tracks.is_empty() => {
                 return Ok((tracks, next.map(Next::Provider)));
             }
-            Ok(_) => log::warn!("station: the {seed:?} radio of {id} came back empty, blending"),
-            Err(error) => log::warn!("station: no {seed:?} radio of {id}, blending: {error:#}"),
+            Ok(_) => log::warn!("station: the requested radio came back empty, blending"),
+            Err(error) => log::warn!(
+                "station: no radio, blending: {}",
+                music::trouble::log_category(&error)
+            ),
         }
     }
     let songs = match seed {

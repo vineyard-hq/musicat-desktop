@@ -129,7 +129,6 @@ pub struct Reach<B> {
     /// The subsystem the downloads log as.
     name: &'static str,
     /// The track, for the log.
-    id: String,
     /// The runtime the downloads run on, which the audio thread enters to start one.
     runtime: tokio::runtime::Handle,
     start: Box<Start<B>>,
@@ -289,7 +288,7 @@ impl Resuming {
                         return Err(error.context(format!("{name} keeps refusing the url")));
                     }
                     self.address.renewals -= 1;
-                    log::info!("{name}: asking for a fresh url after {error:#}");
+                    log::info!("{name}: refreshing an expired url");
                     let (url, headers) = renew.url().await?;
                     self.address.url = url;
                     self.address.headers.extend(headers);
@@ -388,16 +387,14 @@ impl stream::Source for Resuming {
 }
 
 impl<B: Body> Reach<B> {
-    /// A reach for track `id` whose downloads `start` builds from a byte. It has to be made on
+    /// A reach whose downloads `start` builds from a byte. It has to be made on
     /// the tokio runtime, which is where its downloads later run.
     pub fn new(
         name: &'static str,
-        id: &str,
         start: impl Fn(u64) -> (Address, B) + Send + Sync + 'static,
     ) -> Self {
         Self {
             name,
-            id: id.to_owned(),
             runtime: tokio::runtime::Handle::current(),
             start: Box::new(start),
             align: 1,
@@ -487,11 +484,7 @@ impl<B: Body> Reach<B> {
             Stream::seeded(&bytes, file, None, body)
         };
         stream.cancel = main.cancel.clone();
-        log::info!(
-            "{}: fetching {} from byte {start} to reach a seek",
-            self.name,
-            self.id
-        );
+        log::info!("{}: fetching from byte {start} to reach a seek", self.name,);
         let ahead = Ahead {
             stream: stream.clone(),
             head,
@@ -534,11 +527,10 @@ impl<B: Body> Reach<B> {
             }
             self.exact(main, span.head, from, |reader| {
                 let mut decoder = open(reader)?;
-                let seek = decoder.try_seek(at).inspect_err(|error| {
+                let seek = decoder.try_seek(at).inspect_err(|_| {
                     log::debug!(
-                        "playback: entering the {} track {} at byte {from} missed {}s: {error}",
+                        "playback: entering the {} track at byte {from} missed {}s",
                         self.name,
-                        self.id,
                         at.as_secs()
                     )
                 });
@@ -547,10 +539,9 @@ impl<B: Body> Reach<B> {
         });
         if entered.is_none() && !main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
             log::warn!(
-                "playback: cannot reach {}s in the {} track {}",
+                "playback: cannot reach {}s in the {} track",
                 at.as_secs(),
                 self.name,
-                self.id
             );
         }
         entered
@@ -586,7 +577,7 @@ impl<B: Body> File<B> {
     /// part way, with `reach` fitted to that format.
     pub fn detect(main: &Stream<B>, reach: Reach<B>) -> Option<Arc<Self>> {
         let kind = main.with(|_, spool| Kind::detect(spool)).flatten()?;
-        log::debug!("{}: {} can seek ahead as {kind:?}", reach.name, reach.id);
+        log::debug!("{}: can seek ahead as {kind:?}", reach.name);
         Some(Arc::new(Self { kind, reach }))
     }
 
@@ -652,11 +643,7 @@ impl Backoff {
         if self.since.elapsed() >= RETRY_WINDOW {
             return Err(error);
         }
-        log::debug!(
-            "{}: asking again in {:?} after {error:#}",
-            self.name,
-            self.wait
-        );
+        log::debug!("{}: asking again in {:?}", self.name, self.wait);
         tokio::time::sleep(self.wait).await;
         self.wait = (self.wait * 2).min(LONGEST_WAIT);
         Ok(())
@@ -716,9 +703,8 @@ pub fn ahead<B: Body>(main: &Stream<B>, at: Duration) -> bool {
 }
 
 /// A decoder over `data` that only reads forward and is not told the length, so opening it part
-/// way into a file reads no further than the first frame. `name` and `id` name the track in the
-/// warning a file that will not decode leaves.
-pub fn forward<R>(name: &str, id: &str, data: R) -> Option<rodio::Decoder<'static, Media>>
+/// way into a file reads no further than the first frame. Only the source name is logged on failure.
+pub fn forward<R>(name: &str, data: R) -> Option<rodio::Decoder<'static, Media>>
 where
     R: Read + Seek + Send + Sync + 'static,
 {
@@ -727,7 +713,7 @@ where
         .with_data(Media::new(data))
         .with_seekable(false)
         .build()
-        .inspect_err(|error| log::warn!("playback: cannot decode the {name} track {id}: {error}"))
+        .inspect_err(|_| log::warn!("playback: cannot decode the {name} track"))
         .ok()
 }
 
@@ -951,7 +937,7 @@ mod tests {
         let file = {
             let _entered = runtime.enter();
             let starts = range_starts.clone();
-            let reach = Reach::new("test", "vbr", move |_| {
+            let reach = Reach::new("test", move |_| {
                 starts.fetch_add(1, Ordering::SeqCst);
                 (
                     Address::new(
@@ -967,13 +953,7 @@ mod tests {
         };
         assert!(file.is_none());
 
-        let progressive = Arc::new(Progressive::new(
-            "test",
-            "vbr".to_owned(),
-            duration,
-            download.clone(),
-            file,
-        ));
+        let progressive = Arc::new(Progressive::new("test", duration, download.clone(), file));
         let cancel = progressive.current_cancel();
         let handle = Interrupter::Progressive(progressive);
         let seek = handle.prepare_seek();
@@ -1012,7 +992,7 @@ mod tests {
         let stalled_file = {
             let _entered = runtime.enter();
             let starts = cancel_starts.clone();
-            let reach = Reach::new("test", "vbr-cancel", move |_| {
+            let reach = Reach::new("test", move |_| {
                 starts.fetch_add(1, Ordering::SeqCst);
                 (
                     Address::new(
@@ -1027,13 +1007,8 @@ mod tests {
             File::detect(&stalled, reach)
         };
         assert!(stalled_file.is_none());
-        let stalled_progressive = Arc::new(Progressive::new(
-            "test",
-            "vbr-cancel".to_owned(),
-            duration,
-            stalled,
-            stalled_file,
-        ));
+        let stalled_progressive =
+            Arc::new(Progressive::new("test", duration, stalled, stalled_file));
         let cancel = stalled_progressive.current_cancel();
         let stalled_handle = Interrupter::Progressive(stalled_progressive);
         let seek = stalled_handle.prepare_seek();
@@ -1091,7 +1066,7 @@ mod tests {
         let file = {
             let _entered = runtime.enter();
             let starts = range_starts.clone();
-            let reach = Reach::new("test", "xing-quantized", move |_| {
+            let reach = Reach::new("test", move |_| {
                 starts.fetch_add(1, Ordering::SeqCst);
                 (
                     Address::new(
@@ -1107,13 +1082,7 @@ mod tests {
         };
         assert!(file.is_none());
 
-        let progressive = Arc::new(Progressive::new(
-            "test",
-            "xing-quantized".to_owned(),
-            duration,
-            download.clone(),
-            file,
-        ));
+        let progressive = Arc::new(Progressive::new("test", duration, download.clone(), file));
         let cancel = progressive.current_cancel();
         let handle = Interrupter::Progressive(progressive);
         let seek = handle.prepare_seek();
@@ -1151,7 +1120,7 @@ mod tests {
         let stalled_file = {
             let _entered = runtime.enter();
             let starts = cancel_starts.clone();
-            let reach = Reach::new("test", "xing-cancel", move |_| {
+            let reach = Reach::new("test", move |_| {
                 starts.fetch_add(1, Ordering::SeqCst);
                 (
                     Address::new(
@@ -1166,13 +1135,8 @@ mod tests {
             File::detect(&stalled, reach)
         };
         assert!(stalled_file.is_none());
-        let stalled_progressive = Arc::new(Progressive::new(
-            "test",
-            "xing-cancel".to_owned(),
-            duration,
-            stalled,
-            stalled_file,
-        ));
+        let stalled_progressive =
+            Arc::new(Progressive::new("test", duration, stalled, stalled_file));
         let cancel = stalled_progressive.current_cancel();
         let stalled_handle = Interrupter::Progressive(stalled_progressive);
         let seek = stalled_handle.prepare_seek();
@@ -1226,7 +1190,7 @@ mod tests {
         let file = {
             let _entered = runtime.enter();
             let starts = range_starts.clone();
-            let reach = Reach::new("test", "info-misleading-toc", move |_| {
+            let reach = Reach::new("test", move |_| {
                 starts.fetch_add(1, Ordering::SeqCst);
                 (
                     Address::new(
@@ -1242,13 +1206,7 @@ mod tests {
         };
         assert!(file.is_none());
 
-        let progressive = Arc::new(Progressive::new(
-            "test",
-            "info-misleading-toc".to_owned(),
-            duration,
-            download.clone(),
-            file,
-        ));
+        let progressive = Arc::new(Progressive::new("test", duration, download.clone(), file));
         let cancel = progressive.current_cancel();
         let handle = Interrupter::Progressive(progressive);
         let seek = handle.prepare_seek();
@@ -1314,7 +1272,7 @@ mod tests {
         ahead.push(&ahead_bytes);
         let file = {
             let _entered = runtime.enter();
-            let reach = Reach::new("test", "ranged-fail", move |_| {
+            let reach = Reach::new("test", move |_| {
                 (
                     Address::new(
                         "test",
@@ -1334,7 +1292,6 @@ mod tests {
         };
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "ranged-fail".to_owned(),
             duration,
             main.clone(),
             Some(file),
@@ -1375,7 +1332,7 @@ mod tests {
         healthy_ahead.push(&ahead_bytes);
         let file = {
             let _entered = runtime.enter();
-            let reach = Reach::new("test", "ranged-ok", move |_| {
+            let reach = Reach::new("test", move |_| {
                 (
                     Address::new(
                         "test",
@@ -1395,7 +1352,6 @@ mod tests {
         };
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "ranged-ok".to_owned(),
             duration,
             broken_main.clone(),
             Some(file),
@@ -1464,7 +1420,7 @@ mod tests {
         let file = {
             let _entered = runtime.enter();
             let starts = range_starts.clone();
-            let reach = Reach::new("test", "info-late-vbr", move |_| {
+            let reach = Reach::new("test", move |_| {
                 starts.fetch_add(1, Ordering::SeqCst);
                 (
                     Address::new(
@@ -1480,13 +1436,7 @@ mod tests {
         };
         assert!(file.is_none());
 
-        let progressive = Arc::new(Progressive::new(
-            "test",
-            "info-late-vbr".to_owned(),
-            duration,
-            download.clone(),
-            file,
-        ));
+        let progressive = Arc::new(Progressive::new("test", duration, download.clone(), file));
         let cancel = progressive.current_cancel();
         let handle = Interrupter::Progressive(progressive);
         let seek = handle.prepare_seek();

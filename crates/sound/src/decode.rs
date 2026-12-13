@@ -36,7 +36,6 @@ pub enum PreparedSeek {
 /// One plain file and its optional byte-range index. All reopens share the spool.
 pub struct Progressive {
     name: &'static str,
-    id: String,
     duration: Duration,
     stream: Stream,
     file: Option<Arc<ranged::File>>,
@@ -56,14 +55,12 @@ struct TrackedReader {
 impl Progressive {
     pub fn new(
         name: &'static str,
-        id: String,
         duration: Duration,
         stream: Stream,
         file: Option<Arc<ranged::File>>,
     ) -> Self {
         Self {
             name,
-            id,
             duration,
             stream,
             file,
@@ -102,7 +99,7 @@ impl Progressive {
                 cancel: cancel.clone(),
                 error: error.clone(),
             };
-            let Some(decoder) = ranged::forward(self.name, &self.id, tracked) else {
+            let Some(decoder) = ranged::forward(self.name, tracked) else {
                 ensure!(!cancel.cancelled(), "progressive seek interrupted");
                 bail!(
                     "{}",
@@ -135,7 +132,7 @@ impl Progressive {
                 cancel: cancel.clone(),
                 error: error.clone(),
             };
-            ranged::forward(self.name, &self.id, tracked)
+            ranged::forward(self.name, tracked)
         };
         let entered = self
             .file

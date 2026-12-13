@@ -1285,7 +1285,7 @@ async fn engine_loop<F: Fetch>(
                 let loaded = match result {
                     Ok(loaded) => loaded,
                     Err(error) => {
-                        log::warn!("playback: cannot load {}: {error:#}", logged(&id));
+                        log::warn!("playback: cannot load {}: {}", logged(&id), music::trouble::log_category(&error));
                         if current_load {
                             let Some(active) = current.as_ref() else {
                                 continue;
@@ -1438,12 +1438,13 @@ fn announce_length(
     }
 }
 
-/// How a track id is named in the log. A station's id holds its stream address, which can
-/// carry the listener's own token, so it is left out.
-fn logged(id: &TrackId) -> String {
-    match id.is_station() {
-        true => "a radio station".to_owned(),
-        false => id.to_string(),
+/// Describe the source without disclosing listening history or local filenames.
+fn logged(id: &TrackId) -> &'static str {
+    match id {
+        TrackId::Local(_) => "a local track",
+        TrackId::Station(_) => "a radio station",
+        TrackId::Outside(_) => "an outside track",
+        TrackId::Provider(_) => "a provider track",
     }
 }
 
@@ -2200,11 +2201,11 @@ fn audio_loop<F: Fetch>(
                             }
                         }
                         false => {
-                            if let Err(error) = held.source.try_seek(position) {
+                            if held.source.try_seek(position).is_err() {
                                 if seek_gate.superseded(seq) {
                                     continue;
                                 }
-                                log::warn!("playback: cannot seek {}: {error}", held.id);
+                                log::warn!("playback: cannot seek {}", logged(&held.id));
                             }
                             held.base = position;
                             held.offset = 0;
@@ -2246,7 +2247,11 @@ fn audio_loop<F: Fetch>(
                     continue;
                 }
                 if let Some(reason) = &error {
-                    log::warn!("playback: {} stopped early: {reason}", logged(&held.id));
+                    log::warn!(
+                        "playback: {} stopped early: {}",
+                        logged(&held.id),
+                        music::trouble::log_category(reason)
+                    );
                     if let Some(join) = &mut joining {
                         // This was the preloaded follower. Keep the heard track's
                         // original boundary and let the next load retry the follower.
@@ -2484,7 +2489,11 @@ fn log_open_failure(action: &str, id: &TrackId, error: &OpenError) {
     match error {
         OpenError::Unavailable => log::warn!("playback: cannot {action} {}", logged(id)),
         OpenError::Failed(error) => {
-            log::warn!("playback: cannot {action} {}: {error:#}", logged(id));
+            log::warn!(
+                "playback: cannot {action} {}: {}",
+                logged(id),
+                music::trouble::log_category(error)
+            );
         }
     }
 }
@@ -2611,8 +2620,9 @@ async fn unseal<F: Fetch>(fetch: &F, ids: Vec<TrackId>) {
             .and_then(|rewritten| rewritten);
         if let Err(error) = rewritten {
             log::warn!(
-                "playback: cannot rewrite a {} download: {error:#}",
-                fetch.name()
+                "playback: cannot rewrite a {} download: {}",
+                fetch.name(),
+                music::trouble::log_category(&error)
             );
         }
     }

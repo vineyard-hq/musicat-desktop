@@ -207,19 +207,15 @@ impl Client {
         let head = stream
             .with(|_, spool| spool.bytes(0..spool.len().min(sound::stream::PREROLL)))
             .context("cannot read soundcloud preroll")??;
-        let id = track.id;
-        tokio::task::spawn_blocking(move || probe_progressive(id, head)).await??;
-        let reach = ranged::Reach::new("soundcloud", &track.id.to_string(), move |_| {
-            (address.clone(), Plain)
-        })
-        .nearby(128 * 1024);
+        tokio::task::spawn_blocking(move || probe_progressive(head)).await??;
+        let reach =
+            ranged::Reach::new("soundcloud", move |_| (address.clone(), Plain)).nearby(128 * 1024);
         let file = ranged::File::detect(&stream, reach);
         let duration = Duration::from_millis(track.duration);
         Ok(Loaded {
             duration,
             audio: Audio::Progressive(Arc::new(Progressive::new(
                 "soundcloud",
-                id.to_string(),
                 duration,
                 stream,
                 file,
@@ -407,8 +403,8 @@ fn track_id(id: &TrackId) -> Result<u64> {
 }
 
 /// A range index is optional, but the engine's forward decoder must produce audio.
-fn probe_progressive(id: u64, head: Vec<u8>) -> Result<()> {
-    let mut decoder = ranged::forward("soundcloud", &id.to_string(), std::io::Cursor::new(head))
+fn probe_progressive(head: Vec<u8>) -> Result<()> {
+    let mut decoder = ranged::forward("soundcloud", std::io::Cursor::new(head))
         .context("cannot decode soundcloud preroll")?;
     ensure!(
         decoder.next().is_some_and(f32::is_finite),
@@ -772,7 +768,7 @@ mod tests {
         let picked = load_renditions(1, &formats, Duration::from_secs(1), |format, _| {
             let head = responses.next().unwrap();
             async move {
-                probe_progressive(1, head)?;
+                probe_progressive(head)?;
                 anyhow::Ok(&format.url)
             }
         })

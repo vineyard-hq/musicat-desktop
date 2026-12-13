@@ -811,7 +811,7 @@ async fn pump<S: Source, B: Body>(
                 return;
             }
             Err(error) => {
-                log::warn!("playback: the stream broke: {error:#}");
+                log::warn!("playback: the stream broke");
                 if let Some(shared) = weak.upgrade() {
                     shared.finish(Some(format!("{error:#}")));
                 }
@@ -1115,7 +1115,6 @@ mod tests {
         finish(&download, None);
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "1".to_owned(),
             Duration::from_secs(4),
             download,
             None,
@@ -1149,7 +1148,6 @@ mod tests {
         finish(&complete, None);
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "end-complete".to_owned(),
             Duration::from_secs(4),
             complete,
             None,
@@ -1170,7 +1168,6 @@ mod tests {
         feed(&incomplete, &frame.repeat(40));
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "end-incomplete".to_owned(),
             Duration::from_secs(10),
             incomplete,
             None,
@@ -1189,7 +1186,6 @@ mod tests {
         finish(&broken, Some("connection reset by peer".to_owned()));
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "end-broken".to_owned(),
             Duration::from_secs(10),
             broken,
             None,
@@ -1210,7 +1206,6 @@ mod tests {
         finish(&unknown, None);
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "end-unknown".to_owned(),
             Duration::ZERO,
             unknown,
             None,
@@ -1243,7 +1238,6 @@ mod tests {
         feed(&download, &frame.repeat(100));
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "disconnect".to_owned(),
             Duration::from_secs(10),
             download.clone(),
             None,
@@ -1293,7 +1287,6 @@ mod tests {
         finish(&clean, None);
         let handle = Interrupter::Progressive(Arc::new(Progressive::new(
             "test",
-            "eof".to_owned(),
             Duration::from_secs(4),
             clean,
             None,
@@ -1316,7 +1309,6 @@ mod tests {
         feed(&stalled, &frame.repeat(200));
         let progressive = Arc::new(Progressive::new(
             "test",
-            "cancel".to_owned(),
             Duration::from_secs(10),
             stalled,
             None,
