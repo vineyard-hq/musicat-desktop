@@ -386,6 +386,8 @@ pub enum Failure {
     ReadOnlyPlaylist,
     /// No upcoming row in the queue carries this id.
     UnknownQueueEntry(String),
+    /// Pending playlist changes kept the app open instead of quitting.
+    QuitCancelled,
 }
 
 /// Why a line could not be read off the socket.
@@ -714,5 +716,14 @@ mod tests {
         // the server answers a version failure instead of taking the close for a launch handover.
         let abandon = receive::<Request>(&mut r#"{"v":0,"body":null}"#.as_bytes());
         assert!(matches!(abandon, Err(Error::Version(0))), "{abandon:?}");
+    }
+
+    #[test]
+    fn quit_cancelled_failure_round_trips() {
+        let reply = Reply::Failed(Failure::QuitCancelled);
+        let mut line = Vec::new();
+        send(&mut line, &reply).unwrap();
+        let read: Reply = receive(&mut BufReader::new(line.as_slice())).unwrap();
+        assert_eq!(read, reply);
     }
 }

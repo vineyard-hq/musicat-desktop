@@ -1058,6 +1058,9 @@ impl MusicApi for JellyfinClient {
             None,
         )
         .await
+        .map_err(|error| {
+            music::UnconfirmedAddition::classify(error, track_ids.iter().map(String::as_str))
+        })
         .context("cannot add to the playlist")?;
         Ok(())
     }
@@ -1704,6 +1707,10 @@ mod tests {
                         };
                         let (status, body) = route(&request);
                         kept.lock().unwrap().push(request);
+                        // A zero status simulates a server dropping the reply after reading the write.
+                        if status == 0 {
+                            return;
+                        }
                         let answer = format!(
                             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
                              content-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -2092,6 +2099,29 @@ mod tests {
         assert_eq!(albums.query["AlbumArtistIds"], "a1");
         assert_eq!(albums.query["IncludeItemTypes"], "MusicAlbum");
         assert_eq!(albums.query["Recursive"], "true");
+    }
+
+    #[tokio::test]
+    async fn only_a_lost_append_reply_marks_the_batch_uncertain() {
+        for status in [0, 403] {
+            let server = Mock::start(move |_| (status, String::new())).await;
+            let error = server
+                .client()
+                .add_tracks_to_playlist("mix", &["a".into(), "b".into()])
+                .await
+                .unwrap_err();
+            assert_eq!(server.seen().len(), 1);
+            assert_eq!(error.is::<music::UnconfirmedPlaylistWrite>(), status == 0);
+            if status == 0 {
+                assert_eq!(
+                    error
+                        .downcast_ref::<music::UnconfirmedAddition>()
+                        .unwrap()
+                        .0,
+                    ["a", "b"].map(TrackId::from)
+                );
+            }
+        }
     }
 
     #[tokio::test]

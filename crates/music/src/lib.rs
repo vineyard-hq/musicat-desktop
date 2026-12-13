@@ -1231,6 +1231,36 @@ impl std::fmt::Display for PartialAddition {
 #[derive(Debug)]
 pub struct UnconfirmedPlaylistWrite;
 
+/// IDs sent in a single append whose response was lost. A sequential writer may
+/// still have an unsent suffix, which must not supersede an earlier removal.
+#[derive(Debug)]
+pub struct UnconfirmedAddition(pub Vec<TrackId>);
+
+impl UnconfirmedAddition {
+    /// Distinguish an interrupted reply from connection setup and explicit HTTP failures.
+    pub fn classify<'a>(
+        error: anyhow::Error,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> anyhow::Error {
+        if let Some(cause) = error.downcast_ref::<reqwest::Error>()
+            && !cause.is_connect()
+            && !cause.is_builder()
+            && !cause.is_status()
+        {
+            return error
+                .context(UnconfirmedPlaylistWrite)
+                .context(Self(ids.into_iter().map(TrackId::from).collect()));
+        }
+        error
+    }
+}
+
+impl std::fmt::Display for UnconfirmedAddition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot confirm the playlist addition")
+    }
+}
+
 impl std::fmt::Display for UnconfirmedPlaylistWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("cannot confirm the playlist write")

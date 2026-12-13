@@ -372,8 +372,8 @@ impl Store {
     }
 
     /// Adds `track_ids` to the end of a playlist in order, in one write. A track it holds
-    /// already stays where it is.
-    pub fn extend(&self, id: &str, track_ids: &[String]) -> Result<()> {
+    /// already stays where it is. Returns the number of newly inserted rows.
+    pub fn extend(&self, id: &str, track_ids: &[String]) -> Result<usize> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
@@ -385,8 +385,9 @@ impl Store {
                 |row| row.get(0),
             )
             .context("cannot place a track in a local playlist")?;
+        let mut inserted = 0;
         for (position, track_id) in (start..).zip(track_ids) {
-            transaction
+            inserted += transaction
                 .execute(
                     "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
                      VALUES (?, ?, ?)",
@@ -394,10 +395,13 @@ impl Store {
                 )
                 .context("cannot add a track to a local playlist")?;
         }
-        touch(&transaction, id)?;
+        if inserted != 0 {
+            touch(&transaction, id)?;
+        }
         transaction
             .commit()
-            .context("cannot add tracks to a local playlist")
+            .context("cannot add tracks to a local playlist")?;
+        Ok(inserted)
     }
 
     /// Removes the track and its old aliases together, preserving unrelated playlist members.

@@ -86,6 +86,7 @@ pub fn hide_to_tray(cx: &mut App) {
 pub fn register(lingers: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
     bind_keys(cx);
     cx.set_global(TrayHosted(lingers));
+    ui::set_window_close_guard(should_close_window, cx);
     Sonora::on_quit_cancelled(show, cx);
 
     cx.on_action(|_: &Quit, cx: &mut App| state::Sonora::quit(cx));

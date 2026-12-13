@@ -1,9 +1,10 @@
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Div, ElementId, Font, MouseButton, Pixels, SharedString, Stateful, StyleRefinement,
-    Window, WindowControlArea, div, font, px, svg,
+    App, Div, ElementId, Font, Global, MouseButton, Pixels, SharedString, Stateful,
+    StyleRefinement, Window, WindowControlArea, div, font, px, svg,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use gpui::{CursorStyle, Decorations, ResizeEdge};
@@ -25,6 +26,29 @@ const CAPTION_FONTS: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 const RESIZE_EDGE: Pixels = px(5.);
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const RESIZE_CORNER: Pixels = px(10.);
+
+type WindowCloseGuard = Rc<dyn Fn(&mut App) -> bool>;
+
+/// Callback installed by the host app to decide whether closing a window may proceed immediately.
+struct WindowCloseGuardHook(WindowCloseGuard);
+
+impl Global for WindowCloseGuardHook {}
+
+/// Registers the guard consulted before a window-close button or shortcut removes a window.
+pub fn set_window_close_guard(guard: impl Fn(&mut App) -> bool + 'static, cx: &mut App) {
+    cx.set_global(WindowCloseGuardHook(Rc::new(guard)));
+}
+
+/// Removes `window` unless the installed close guard keeps it open.
+pub fn request_window_close(window: &mut Window, cx: &mut App) {
+    let allow = cx
+        .try_global::<WindowCloseGuardHook>()
+        .map(|hook| Rc::clone(&hook.0))
+        .is_none_or(|guard| guard(cx));
+    if allow {
+        window.remove_window();
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
@@ -93,7 +117,7 @@ impl Control {
                         match self {
                             Self::Minimize => window.minimize_window(),
                             Self::Maximize | Self::Restore => window.zoom_window(),
-                            Self::Close => window.remove_window(),
+                            Self::Close => request_window_close(window, cx),
                         }
                     })
             })
@@ -347,5 +371,113 @@ fn resize_handle(edge: ResizeEdge) -> Div {
         ResizeEdge::TopRight => handle.top_0().right_0().size(RESIZE_CORNER),
         ResizeEdge::BottomLeft => handle.bottom_0().left_0().size(RESIZE_CORNER),
         ResizeEdge::BottomRight => handle.bottom_0().right_0().size(RESIZE_CORNER),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::{Render, TestAppContext};
+
+    use super::*;
+
+    struct Empty;
+
+    impl Render for Empty {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn request_window_close_honors_installed_guard(cx: &mut TestAppContext) {
+        let allow = Rc::new(Cell::new(false));
+        let checked = Rc::new(Cell::new(0usize));
+        {
+            let allow = Rc::clone(&allow);
+            let checked = Rc::clone(&checked);
+            cx.update(move |cx| {
+                set_window_close_guard(
+                    move |_| {
+                        checked.set(checked.get() + 1);
+                        allow.get()
+                    },
+                    cx,
+                );
+            });
+        }
+
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, cx| request_window_close(window, cx))
+            .unwrap();
+        assert_eq!(checked.get(), 1);
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+        allow.set(true);
+        window
+            .update(cx, |_, window, cx| request_window_close(window, cx))
+            .unwrap();
+        assert_eq!(checked.get(), 2);
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui::test]
+    fn request_window_close_without_guard_removes_window(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, cx| request_window_close(window, cx))
+            .unwrap();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui::test]
+    fn custom_close_control_honors_installed_guard(cx: &mut TestAppContext) {
+        struct CloseHost;
+
+        impl Render for CloseHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                Control::Close.wire(div().id("custom-close").size(px(24.)))
+            }
+        }
+
+        let allow = Rc::new(Cell::new(false));
+        let checked = Rc::new(Cell::new(0usize));
+        {
+            let allow = Rc::clone(&allow);
+            let checked = Rc::clone(&checked);
+            cx.update(move |cx| {
+                set_window_close_guard(
+                    move |_| {
+                        checked.set(checked.get() + 1);
+                        allow.get()
+                    },
+                    cx,
+                );
+            });
+        }
+
+        let window = cx.add_window(|_, _| CloseHost);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_click(gpui::point(px(12.), px(12.)), gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(checked.get(), 1);
+        assert_eq!(visual.update(|_, cx| cx.windows().len()), 1);
+
+        allow.set(true);
+        visual.simulate_click(gpui::point(px(12.), px(12.)), gpui::Modifiers::none());
+        visual.run_until_parked();
+        drop(visual);
+        assert_eq!(checked.get(), 2);
+        assert!(cx.update(|cx| cx.windows().is_empty()));
     }
 }

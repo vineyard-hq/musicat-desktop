@@ -16,6 +16,20 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// queue is fetched before the answer, which can take a while on a slow network.
 const ANSWER: Duration = Duration::from_secs(60);
 
+/// The reply channel for `sonora quit`, paired with a signal fired once the reply has been
+/// written to the socket so shutdown does not exit before the CLI reads it.
+pub struct QuitReply {
+    reply: oneshot::Sender<Reply>,
+    flushed: oneshot::Receiver<()>,
+}
+
+impl QuitReply {
+    /// Splits the reply sender and the signal fired once the socket thread writes the answer.
+    pub fn into_parts(self) -> (oneshot::Sender<Reply>, oneshot::Receiver<()>) {
+        (self.reply, self.flushed)
+    }
+}
+
 /// A command from the command line and where its answer goes.
 pub enum Asked {
     /// A command answered once.
@@ -23,8 +37,8 @@ pub enum Asked {
     /// `sonora watch`, answered again on every change until the command line hangs up and the
     /// receiver goes with it.
     Watch(Watch, UnboundedSender<Reply>),
-    /// `sonora quit`, already answered, so the reply is written before the app goes away.
-    Quit,
+    /// `sonora quit`, answered once shutdown decides whether it can proceed.
+    Quit(QuitReply),
 }
 
 pub enum Instance {
@@ -164,34 +178,7 @@ fn serve(
         Err(_) => return,
     };
     if command {
-        let reply = match wire::receive::<Request>(&mut reader) {
-            Ok(Request::Watch(watch)) => return follow(&connection, watch, commands),
-            Ok(Request::Quit) => {
-                if let Err(error) = wire::send(&mut &connection, &Reply::Done) {
-                    log::warn!("single: cannot answer a command: {error}");
-                }
-                commands.send(Asked::Quit).ok();
-                return;
-            }
-            Ok(request) => {
-                let (reply, answered) = oneshot::channel();
-                if commands.send(Asked::Once(request, reply)).is_err() {
-                    return;
-                }
-                match answered.blocking_recv() {
-                    Ok(reply) => reply,
-                    Err(_) => return,
-                }
-            }
-            Err(wire::Error::Version(_)) => Reply::Failed(Failure::Version(wire::VERSION)),
-            Err(error) => {
-                log::warn!("single: cannot read a command: {error}");
-                Reply::Failed(Failure::Malformed)
-            }
-        };
-        if let Err(error) = wire::send(&mut &connection, &reply) {
-            log::warn!("single: cannot answer a command: {error}");
-        }
+        serve_command(&mut reader, &mut &connection, commands);
         return;
     }
 
@@ -208,16 +195,66 @@ fn serve(
     sender.send(items).ok();
 }
 
+/// Reads one JSON command from `reader`, forwards it to `commands`, and writes its reply to
+/// `writer`. `Request::Quit` stays pending until the app decides whether shutdown can proceed,
+/// and signals the flush channel once the reply line has been written.
+fn serve_command(
+    reader: &mut impl io::BufRead,
+    writer: &mut impl Write,
+    commands: &UnboundedSender<Asked>,
+) {
+    let mut sent = None;
+    let reply = match wire::receive::<Request>(reader) {
+        Ok(Request::Watch(watch)) => return follow(writer, watch, commands),
+        Ok(Request::Quit) => {
+            let (reply, answered) = oneshot::channel();
+            let (written, flushed) = oneshot::channel();
+            if commands
+                .send(Asked::Quit(QuitReply { reply, flushed }))
+                .is_err()
+            {
+                return;
+            }
+            sent = Some(written);
+            match answered.blocking_recv() {
+                Ok(reply) => reply,
+                Err(_) => return,
+            }
+        }
+        Ok(request) => {
+            let (reply, answered) = oneshot::channel();
+            if commands.send(Asked::Once(request, reply)).is_err() {
+                return;
+            }
+            match answered.blocking_recv() {
+                Ok(reply) => reply,
+                Err(_) => return,
+            }
+        }
+        Err(wire::Error::Version(_)) => Reply::Failed(Failure::Version(wire::VERSION)),
+        Err(error) => {
+            log::warn!("single: cannot read a command: {error}");
+            Reply::Failed(Failure::Malformed)
+        }
+    };
+    if let Err(error) = wire::send(writer, &reply) {
+        log::warn!("single: cannot answer a command: {error}");
+    }
+    if let Some(written) = sent {
+        let _ = written.send(());
+    }
+}
+
 /// Keeps a `sonora watch` connection open, writing each reply the app sends until the command
 /// line hangs up. A write that fails ends it, which drops the receiver, so the app stops
 /// sending to it.
-fn follow(connection: &Stream, watch: Watch, commands: &UnboundedSender<Asked>) {
+fn follow(writer: &mut impl Write, watch: Watch, commands: &UnboundedSender<Asked>) {
     let (sink, mut replies) = mpsc::unbounded_channel();
     if commands.send(Asked::Watch(watch, sink)).is_err() {
         return;
     }
     while let Some(reply) = replies.blocking_recv() {
-        if let Err(error) = wire::send(&mut &*connection, &reply) {
+        if let Err(error) = wire::send(writer, &reply) {
             log::debug!("single: a watch ended: {error}");
             return;
         }
@@ -405,4 +442,84 @@ fn user_sid() -> io::Result<String> {
     let sid = unsafe { widestring::U16CStr::from_ptr_str(text) }.to_string_lossy();
     unsafe { LocalFree(text.cast()) };
     Ok(sid)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn encoded_quit() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        wire::send(&mut bytes, &Request::Quit).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn quit_reply_stays_pending_until_done_and_signals_flush() {
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let request = encoded_quit();
+        let handle = thread::spawn(move || {
+            let mut reader = Cursor::new(request);
+            let mut writer = Vec::new();
+            serve_command(&mut reader, &mut writer, &commands);
+            writer
+        });
+
+        let Asked::Quit(quit_reply) = received.blocking_recv().unwrap() else {
+            panic!("expected Asked::Quit");
+        };
+        let (reply, mut flushed) = quit_reply.into_parts();
+        assert!(!handle.is_finished());
+        assert!(flushed.try_recv().is_err());
+
+        reply.send(Reply::Done).unwrap();
+        let written = handle.join().unwrap();
+        assert!(flushed.try_recv().is_ok());
+        let decoded: Reply = wire::receive(&mut Cursor::new(written)).unwrap();
+        assert_eq!(decoded, Reply::Done);
+    }
+
+    #[test]
+    fn quit_reply_reports_failure_when_shutdown_is_cancelled() {
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let request = encoded_quit();
+        let handle = thread::spawn(move || {
+            let mut reader = Cursor::new(request);
+            let mut writer = Vec::new();
+            serve_command(&mut reader, &mut writer, &commands);
+            writer
+        });
+
+        let Asked::Quit(quit_reply) = received.blocking_recv().unwrap() else {
+            panic!("expected Asked::Quit");
+        };
+        let (reply, _flushed) = quit_reply.into_parts();
+        reply.send(Reply::Failed(Failure::QuitCancelled)).unwrap();
+
+        let written = handle.join().unwrap();
+        let decoded: Reply = wire::receive(&mut Cursor::new(written)).unwrap();
+        assert_eq!(decoded, Reply::Failed(Failure::QuitCancelled));
+    }
+
+    #[test]
+    fn quit_reply_writes_nothing_if_sender_is_dropped() {
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let request = encoded_quit();
+        let handle = thread::spawn(move || {
+            let mut reader = Cursor::new(request);
+            let mut writer = Vec::new();
+            serve_command(&mut reader, &mut writer, &commands);
+            writer
+        });
+
+        let Asked::Quit(quit_reply) = received.blocking_recv().unwrap() else {
+            panic!("expected Asked::Quit");
+        };
+        drop(quit_reply);
+
+        let written = handle.join().unwrap();
+        assert!(written.is_empty());
+    }
 }

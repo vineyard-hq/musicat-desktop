@@ -301,6 +301,62 @@ pub(crate) fn settled<T>(result: Result<T>, cx: &mut gpui::App) -> std::result::
     }
 }
 
+/// How long shutdown waits for an external quit caller (such as the CLI socket thread) to flush
+/// its reply before exiting the process.
+pub(crate) const QUIT_REPLY_FLUSH: Duration = Duration::from_millis(500);
+
+/// The outcome of a quit request once any deferred playlist removals have settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitOutcome {
+    /// Shutdown is proceeding.
+    Proceed,
+    /// Shutdown was cancelled so pending playlist changes stay visible.
+    Cancelled,
+}
+
+type QuitNotify = Box<dyn FnOnce(QuitOutcome)>;
+
+/// An external caller waiting for a quit request to either proceed or be cancelled.
+pub(crate) struct QuitWaiter {
+    notify: QuitNotify,
+    flushed: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// Collects external quit callers until shutdown either commits or cancels.
+#[derive(Default)]
+pub(crate) struct QuitWaiters {
+    pending: Vec<QuitWaiter>,
+    flushes: Vec<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl QuitWaiters {
+    pub(crate) fn push(&mut self, waiter: QuitWaiter) {
+        self.pending.push(waiter);
+    }
+
+    /// Answers every waiting caller with `outcome`, retaining any flush acknowledgments only when
+    /// shutdown is proceeding.
+    pub(crate) fn resolve(&mut self, outcome: QuitOutcome) {
+        for waiter in self.pending.drain(..) {
+            (waiter.notify)(outcome);
+            if outcome == QuitOutcome::Proceed
+                && let Some(flushed) = waiter.flushed
+            {
+                self.flushes.push(flushed);
+            }
+        }
+    }
+
+    /// Takes every flush acknowledgment queued by callers that were answered with `Proceed`.
+    pub(crate) fn take_flushes(&mut self) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        std::mem::take(&mut self.flushes)
+    }
+
+    pub(crate) fn has_flushes(&self) -> bool {
+        !self.flushes.is_empty()
+    }
+}
+
 type QuitCancelled = Rc<dyn Fn(&mut App)>;
 
 /// Callback installed by the binary to keep or restore a window if shutdown is cancelled.
@@ -363,6 +419,23 @@ impl Sonora {
             .library
             .clone()
             .update(cx, |library, cx| library.quit(cx));
+    }
+
+    /// Finishes deferred playlist removals before quitting, reporting the final outcome to
+    /// `notify` and waiting briefly on `flushed` before exiting when shutdown proceeds.
+    pub fn quit_with(
+        notify: impl FnOnce(QuitOutcome) + 'static,
+        flushed: tokio::sync::oneshot::Receiver<()>,
+        cx: &mut App,
+    ) {
+        let waiter = QuitWaiter {
+            notify: Box::new(notify),
+            flushed: Some(flushed),
+        };
+        Self::global(cx)
+            .library
+            .clone()
+            .update(cx, |library, cx| library.quit_with(Some(waiter), cx));
     }
 
     /// Whether shutting down will wait to drain deferred playlist removals before exiting.
@@ -635,4 +708,57 @@ pub fn init(
         wake,
         autostart,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[test]
+    fn quit_waiters_proceed_notifies_all_and_keeps_flush_signals() {
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut waiters = QuitWaiters::default();
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        for (id, flushed) in [(1usize, rx1), (2usize, rx2)] {
+            let outcomes = Rc::clone(&outcomes);
+            waiters.push(QuitWaiter {
+                notify: Box::new(move |outcome| outcomes.borrow_mut().push((id, outcome))),
+                flushed: Some(flushed),
+            });
+        }
+
+        waiters.resolve(QuitOutcome::Proceed);
+        assert_eq!(
+            *outcomes.borrow(),
+            vec![(1, QuitOutcome::Proceed), (2, QuitOutcome::Proceed)]
+        );
+        assert!(waiters.has_flushes());
+        let flushes = waiters.take_flushes();
+        assert_eq!(flushes.len(), 2);
+        assert!(!waiters.has_flushes());
+        assert!(tx1.send(()).is_ok());
+        assert!(tx2.send(()).is_ok());
+    }
+
+    #[test]
+    fn quit_waiters_cancelled_notifies_all_and_drops_flush_signals() {
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut waiters = QuitWaiters::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let outcomes = Rc::clone(&outcomes);
+            waiters.push(QuitWaiter {
+                notify: Box::new(move |outcome| outcomes.borrow_mut().push(outcome)),
+                flushed: Some(rx),
+            });
+        }
+
+        waiters.resolve(QuitOutcome::Cancelled);
+        assert_eq!(*outcomes.borrow(), vec![QuitOutcome::Cancelled]);
+        assert!(!waiters.has_flushes());
+        assert!(tx.send(()).is_err());
+    }
 }

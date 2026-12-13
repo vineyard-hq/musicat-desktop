@@ -132,6 +132,7 @@ pub(crate) fn session(
         register_sync(
             catalog
                 .features
+                .with::<dyn music::features::PlaylistInsert>(api.clone())
                 .with::<dyn OutsideInPlaylists>(api.clone())
                 .with::<dyn PlaylistOrder>(api.clone())
                 .with::<dyn SongFavorites>(api.clone())
@@ -610,11 +611,11 @@ impl AccountApi {
         &self,
         playlist_id: &str,
         change: impl FnOnce(Vec<Row>) -> Result<Option<Vec<Row>>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let id = playlist_uuid(playlist_id)?;
         let sheet = self.sheet(id).await?;
         let Some(tracks) = change(sheet.tracks)? else {
-            return Ok(());
+            return Ok(false);
         };
         anyhow::ensure!(
             tracks.len() <= SONGS,
@@ -636,7 +637,7 @@ impl AccountApi {
                 }
                 _ => error.context("musicat did not save the playlist"),
             })?;
-        Ok(())
+        Ok(true)
     }
 
     fn listed(&self, summary: Summary, cover: Option<String>) -> Playlist {
@@ -729,18 +730,29 @@ impl AccountApi {
         playlist: Uuid,
         rows: Vec<Row>,
         refused: Option<anyhow::Error>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !rows.is_empty() {
             let back = rows.clone();
-            self.rewrite(playlist_id, |held| Ok(appended(held, rows)))
+            let inserted = self
+                .rewrite(playlist_id, |held| Ok(appended(held, rows)))
                 .await?;
             self.removed().forget(playlist, &back);
             if let Some(error) = refused {
                 let confirmed = back.iter().filter_map(Row::track_id).collect();
                 return Err(error.context(music::PartialAddition(confirmed)));
             }
+            return Ok(inserted);
         }
-        refused.map_or(Ok(()), Err)
+        refused.map_or(Ok(false), Err)
+    }
+}
+
+#[async_trait]
+impl music::features::PlaylistInsert for AccountApi {
+    async fn insert_track(&self, playlist_id: &str, track: &TrackId) -> Result<bool> {
+        let id = playlist_uuid(playlist_id)?;
+        let (rows, refused) = self.catalogued(id, &[native(track.clone())]).await;
+        self.append(playlist_id, id, rows, refused).await
     }
 }
 
@@ -905,7 +917,9 @@ impl MusicApi for AccountApi {
             }
         }
         let (rows, refused) = self.catalogued(id, &songs).await;
-        self.append(playlist_id, id, rows, refused).await
+        self.append(playlist_id, id, rows, refused)
+            .await
+            .map(|_| ())
     }
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
@@ -1115,7 +1129,9 @@ impl OutsideInPlaylists for AccountApi {
                 }
             }
         }
-        self.append(playlist_id, id, rows, refused).await
+        self.append(playlist_id, id, rows, refused)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -1129,6 +1145,7 @@ impl PlaylistOrder for AccountApi {
     ) -> Result<()> {
         self.rewrite(playlist_id, |rows| reordered(rows, seen, wanted).map(Some))
             .await
+            .map(|_| ())
     }
 }
 

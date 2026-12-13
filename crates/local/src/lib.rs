@@ -107,6 +107,7 @@ impl LocalProvider {
             // it went into a playlist, but a playlist only ever grows at its end.
             features: Features::default()
                 .with::<dyn PlaylistCovers>(client.clone())
+                .with::<dyn music::features::PlaylistInsert>(client.clone())
                 .with::<dyn PlaylistMigrations>(client.clone())
                 .with::<dyn PlaylistOrder>(client.clone())
                 .with::<dyn TagEditing>(client.clone())

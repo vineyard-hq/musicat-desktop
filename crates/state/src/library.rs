@@ -48,6 +48,8 @@ const PIN_POLL: Duration = Duration::from_secs(60);
 const REORDER_PAUSE: Duration = Duration::from_millis(1200);
 /// How soon a new order waiting on another playlist change tries again.
 const REORDER_RETRY: Duration = Duration::from_millis(300);
+/// How soon local hold reconciliation retries after a store read failure or scan mismatch.
+const LOCAL_SYNC_RETRY: Duration = Duration::from_millis(300);
 /// How long a pause in the favorite answers waits before the library announces it, so
 /// favoriting many items at once announces once instead of once per item.
 const SETTLE_PAUSE: Duration = Duration::from_millis(100);
@@ -595,19 +597,14 @@ async fn transfer_song(
     playlist: &ItemId,
     track: &TrackId,
     destination: impl Future<Output = anyhow::Result<bool>>,
-    ensure_unique: impl Future<Output = anyhow::Result<()>>,
-    repeats: bool,
     remove_source: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<bool> {
     let failed_add = |error| DestinationWrite::reconcile(error, playlist, track, false);
     let present = destination.await.map_err(failed_add)?;
-    if present && !repeats {
-        ensure_unique.await.map_err(failed_add)?;
-    }
     if let Err(error) = remove_source.await {
         // An uncertain source removal alone says nothing about a destination
         // we only read.
-        if present && repeats {
+        if present {
             return Err(error);
         }
         return Err(DestinationWrite::reconcile(error, playlist, track, true));
@@ -665,7 +662,10 @@ impl Readds {
     /// Keep existing copies in place. If the reply was lost, cancel older deletes
     /// of attempted appends too, without claiming that those songs were saved.
     fn failed(mut self, error: anyhow::Error) -> anyhow::Error {
-        if !error.is::<music::UnconfirmedPlaylistWrite>() {
+        if let Some(attempt) = error.downcast_ref::<music::UnconfirmedAddition>() {
+            let sent: HashSet<_> = attempt.0.iter().collect();
+            self.append.retain(|track| sent.contains(track));
+        } else if !error.is::<music::UnconfirmedPlaylistWrite>() {
             self.append.clear();
         }
         if self.restore.is_empty() && self.append.is_empty() {
@@ -1233,6 +1233,9 @@ struct HeldTargets {
 /// Rows taken out of a playlist that the provider has not dropped yet. Pages leave them out
 /// already, and an Undo shows them again without asking the provider anything.
 struct HeldRows {
+    /// Admission of rows that joined this toast after it opened. An older Add may
+    /// only cancel rows that were already pending when it started.
+    joined: HashMap<TrackId, usize>,
     /// Tells this removal apart from the next one of the same playlist.
     id: usize,
     playlist: ItemId,
@@ -1305,10 +1308,32 @@ enum Stage {
 struct TakenBack {
     /// Every removed row put back, one entry per copy so the playlist count stays accurate.
     rows: Vec<TrackId>,
+    /// Local rows whose displayed track id changed during reconciliation and should be hidden.
+    held: Vec<TrackId>,
     /// Toasts that became empty and should be closed.
     closed: Vec<usize>,
     /// `(hold_id, toast_id)` pairs whose toast should be updated with the remaining count.
     settled: Vec<(usize, usize)>,
+    /// A local store read failed or reflected another scan, so reconciliation should retry.
+    retry: bool,
+}
+
+/// What reconciling local holds against a newly installed scan changed.
+#[derive(Default)]
+struct LocalSync {
+    changes: TakenBack,
+    dropped: Vec<(ItemId, Vec<TrackId>)>,
+    held: Vec<(ItemId, Vec<TrackId>)>,
+    retry: bool,
+}
+
+/// Outcome of reconciling one local hold against durable store state and a scan's rows.
+enum LocalReconcile {
+    Applied {
+        dropped: Vec<TrackId>,
+        held: Vec<TrackId>,
+    },
+    Retry,
 }
 
 impl TakenBack {
@@ -1375,10 +1400,16 @@ impl HeldQueue {
     }
 
     /// Match the number of copies available to Undo to a complete provider response.
-    /// Local holds consult durable SQLite row presence so a file omitted by a scan keeps its
-    /// pending delete separate from visible rows and Undo, while a confirmed collision drops
-    /// cleanly. An in-flight request keeps its slot until the provider replies.
-    fn reconcile(&mut self, playlist: &ItemId, epoch: u64, tracks: &[Track]) -> TakenBack {
+    /// Local holds consult durable SQLite row presence only when `tracks` and the durable lookup
+    /// represent the same `local_scan`, so a mismatched read or store failure keeps the hold and
+    /// Undo offer intact for retry. An in-flight request keeps its slot until the provider replies.
+    fn reconcile(
+        &mut self,
+        playlist: &ItemId,
+        epoch: u64,
+        tracks: &[Track],
+        local_scan: Option<u64>,
+    ) -> TakenBack {
         let mut changes = TakenBack::default();
         if !self.has_pending(playlist) {
             return changes;
@@ -1395,13 +1426,29 @@ impl HeldQueue {
             if let Some(local) = &mut held.local
                 && let Some(migrations) = local.migrations.clone()
             {
-                reconcile_local_entries(
+                let Some(expected_scan) = local_scan else {
+                    changes.retry = true;
+                    return true;
+                };
+                match reconcile_local_entries(
                     &held.playlist,
                     local,
+                    expected_scan,
                     |id| copies.contains_key(id),
                     migrations.as_ref(),
-                    &mut changes.rows,
-                );
+                ) {
+                    LocalReconcile::Applied {
+                        dropped,
+                        held: shown,
+                    } => {
+                        changes.rows.extend(dropped);
+                        changes.held.extend(shown);
+                    }
+                    LocalReconcile::Retry => {
+                        changes.retry = true;
+                        return true;
+                    }
+                }
                 held.sync_visible_rows();
             } else {
                 held.rows = distinct(&held.rows)
@@ -1521,8 +1568,13 @@ impl HeldQueue {
                 .collect(),
             false => Vec::new(),
         };
+        let id = self.next;
+        self.next += 1;
         match joined {
             Some(at) => {
+                self.items[at]
+                    .joined
+                    .extend(rows.iter().cloned().map(|row| (row, id)));
                 self.items[at].rows.extend(rows);
                 if let Some(held_local) = &mut self.items[at].local {
                     held_local.entries.extend(entries);
@@ -1537,9 +1589,8 @@ impl HeldQueue {
                 if let Some(local) = &mut local {
                     local.entries = entries;
                 }
-                let id = self.next;
-                self.next += 1;
                 self.items.push(HeldRows {
+                    joined: HashMap::new(),
                     id,
                     playlist: playlist_id,
                     rows,
@@ -1617,6 +1668,7 @@ impl HeldQueue {
             }
             self.items[at].stage = Stage::Waiting;
             return Some(HeldRows {
+                joined: HashMap::new(),
                 id: self.items[at].id,
                 playlist: self.items[at].playlist.clone(),
                 rows: restored,
@@ -1721,10 +1773,12 @@ impl HeldQueue {
                     (back, changed)
                 }
                 None => {
+                    let held = &mut self.items[index];
                     let (back, kept): (Vec<TrackId>, Vec<TrackId>) =
-                        std::mem::take(&mut self.items[index].rows)
-                            .into_iter()
-                            .partition(|row| wanted.contains(row));
+                        std::mem::take(&mut held.rows).into_iter().partition(|row| {
+                            wanted.contains(row)
+                                && held.joined.get(row).is_none_or(|at| *at < before)
+                        });
                     let changed = !back.is_empty();
                     self.items[index].rows = kept;
                     (back, changed)
@@ -1917,13 +1971,12 @@ impl HeldQueue {
 
     /// Reconciles local holds for `local_epoch` after a same-roots rescan while retaining each
     /// hold's original client and IDs so per-client move and collision tracking stays aligned.
-    fn sync_local(
-        &mut self,
-        local_epoch: u64,
-        current: &dyn PlaylistMigrations,
-    ) -> (TakenBack, Vec<(ItemId, Vec<TrackId>)>) {
+    fn sync_local(&mut self, local_epoch: u64, current: &dyn PlaylistMigrations) -> LocalSync {
         let mut changes = TakenBack::default();
         let mut dropped: HashMap<ItemId, Vec<TrackId>> = HashMap::new();
+        let mut held_tracks: HashMap<ItemId, Vec<TrackId>> = HashMap::new();
+        let mut retry = false;
+        let expected_scan = current.scan_id();
         self.items.retain_mut(|held| {
             if !held.playlist.is_local() || held.epoch != local_epoch {
                 return true;
@@ -1935,27 +1988,47 @@ impl HeldQueue {
                 return true;
             };
             let before = held.rows.len();
-            let mut playlist_dropped = Vec::new();
-            reconcile_local_entries(
+            match reconcile_local_entries(
                 &held.playlist,
                 local,
+                expected_scan,
                 |id| current.indexes_track(id),
                 migrations.as_ref(),
-                &mut playlist_dropped,
-            );
-            held.sync_visible_rows();
-            if !playlist_dropped.is_empty() {
-                dropped
-                    .entry(held.playlist.clone())
-                    .or_default()
-                    .extend(playlist_dropped);
+            ) {
+                LocalReconcile::Applied {
+                    dropped: playlist_dropped,
+                    held: playlist_held,
+                } => {
+                    held.sync_visible_rows();
+                    if !playlist_dropped.is_empty() {
+                        dropped
+                            .entry(held.playlist.clone())
+                            .or_default()
+                            .extend(playlist_dropped);
+                    }
+                    if !playlist_held.is_empty() {
+                        held_tracks
+                            .entry(held.playlist.clone())
+                            .or_default()
+                            .extend(playlist_held);
+                    }
+                }
+                LocalReconcile::Retry => {
+                    retry = true;
+                    return true;
+                }
             }
             changes.retain_hold(held, before)
         });
         for playlist in dropped.keys() {
             self.record_removal(playlist);
         }
-        (changes, dropped.into_iter().collect())
+        LocalSync {
+            changes,
+            dropped: dropped.into_iter().collect(),
+            held: held_tracks.into_iter().collect(),
+            retry,
+        }
     }
 
     /// Closes Undo toasts for local removals from an earlier folder set and queues them to write
@@ -1992,39 +2065,55 @@ impl HeldQueue {
 }
 
 /// Reconciles one local hold's entries against durable SQLite row presence on its original client
-/// and visibility in the active scan. Rows still in SQLite but omitted from the scan stay queued
-/// for deletion with `shown = None`; rows that collided or disappeared from SQLite are dropped.
+/// and visibility in `expected_scan`. A store read error or scan mismatch preserves the hold for
+/// retry; otherwise rows still in SQLite but omitted from the scan stay queued for deletion with
+/// `shown = None`, and rows that collided or disappeared from SQLite are dropped.
 fn reconcile_local_entries(
     playlist: &ItemId,
     local: &mut LocalHold,
+    expected_scan: u64,
     is_visible: impl Fn(&TrackId) -> bool,
     migrations: &dyn PlaylistMigrations,
-    dropped_visible: &mut Vec<TrackId>,
-) {
-    let stored = migrations.durable_playlist_tracks(
+) -> LocalReconcile {
+    let stored = match migrations.durable_playlist_tracks(
         playlist.as_str(),
         &mut local.entries.iter().map(|entry| &entry.original),
-    );
+    ) {
+        Ok(stored) => stored,
+        Err(error) => {
+            log::warn!("library: cannot verify stored local tracks in {playlist}: {error:#}");
+            return LocalReconcile::Retry;
+        }
+    };
+    if stored.scan != expected_scan {
+        return LocalReconcile::Retry;
+    }
+    let mut dropped = Vec::new();
+    let mut held = Vec::new();
     local
         .entries
-        .retain_mut(|entry| match stored.get(&entry.original).cloned() {
+        .retain_mut(|entry| match stored.tracks.get(&entry.original).cloned() {
             Some(durable) if is_visible(&durable) => {
+                if entry.shown.as_ref() != Some(&durable) {
+                    held.push(durable.clone());
+                }
                 entry.shown = Some(durable);
                 true
             }
             Some(_) => {
                 if let Some(previous) = entry.shown.take() {
-                    dropped_visible.push(previous);
+                    dropped.push(previous);
                 }
                 true
             }
             None => {
                 if let Some(previous) = entry.shown.take() {
-                    dropped_visible.push(previous);
+                    dropped.push(previous);
                 }
                 false
             }
         });
+    LocalReconcile::Applied { dropped, held }
 }
 
 /// Adjusts a provider playlist's `track_count` for rows currently withheld from it.
@@ -3277,10 +3366,16 @@ pub struct Library {
     held_rows: HeldQueue,
     /// Normal quits allow accepted removals to finish before GPUI's short shutdown window.
     quitting: Option<Task<()>>,
+    /// External callers waiting for quit to either commit or cancel.
+    quit_waiters: crate::QuitWaiters,
+    /// Holds the short flush wait before `cx.quit()` once shutdown is committed.
+    quit_commit: Option<Task<()>>,
     /// An installed update has a relaunch helper waiting for process exit.
     restarting: bool,
     /// Waits for the change running now before the next held row removal is written.
     rows_timer: Option<Task<()>>,
+    /// Retries local hold reconciliation after a store read failure or scan mismatch.
+    local_sync_timer: Option<Task<()>>,
     /// The smart playlist the rules editor has open, once `open_smart_playlist` answers.
     pub smart_editing: Option<SmartEditing>,
     /// Counts the opens so a slow read for an earlier playlist never lands over a later
@@ -3392,23 +3487,13 @@ impl Library {
                 if this.local_roots != roots || client.is_none() {
                     this.local_roots = roots;
                     this.epochs[Shelf::Local.slot()] += 1;
+                    this.local_sync_timer = None;
                     let local = this.held_mut(Shelf::Local);
                     local.stale.clear();
                     local.retry_listing = false;
                     this.release_local_held_rows(cx);
-                } else if let Some(current) = session
-                    .read(cx)
-                    .features_of(Shelf::Local)
-                    .get::<dyn PlaylistMigrations>()
-                {
-                    let local_epoch = this.epochs[Shelf::Local.slot()];
-                    let (changes, dropped) =
-                        this.held_rows.sync_local(local_epoch, current.as_ref());
-                    this.update_hold_toasts(&changes, cx);
-                    for (playlist, tracks) in dropped {
-                        cx.emit(LibraryEvent::TracksDropped { playlist, tracks });
-                    }
-                    this.write_held_rows(cx);
+                } else {
+                    this.sync_local_holds(false, cx);
                 }
                 this.hidden_local_tracks.clear();
                 match client {
@@ -3481,8 +3566,11 @@ impl Library {
             raised: HashMap::new(),
             held_rows: HeldQueue::default(),
             quitting: None,
+            quit_waiters: crate::QuitWaiters::default(),
+            quit_commit: None,
             restarting: false,
             rows_timer: None,
+            local_sync_timer: None,
             smart_editing: None,
             smart_opening: 0,
             reorders: HashMap::new(),
@@ -5459,6 +5547,7 @@ impl Library {
         );
         let shelf = Shelf::of(&playlist_id);
         let scan = self.local_scan;
+        let insert = self.feature::<dyn music::features::PlaylistInsert>(shelf, cx);
         self.mutate_playlist(
             PlaylistMutation {
                 action: "move track to playlist",
@@ -5487,10 +5576,14 @@ impl Library {
                 let mut present = transfer_song(
                     &target,
                     &track,
-                    ensure(),
-                    client
-                        .add_tracks_to_playlist(target.as_str(), std::slice::from_ref(&track_text)),
-                    client.playlist_repeats(),
+                    async {
+                        // For unique playlists the insert itself reports whether the row
+                        // already existed, even if another device changed the playlist.
+                        if restore && let Some(insert) = insert.as_ref() {
+                            return Ok(!insert.insert_track(target.as_str(), &track).await?);
+                        }
+                        ensure().await
+                    },
                     async {
                         if let Some(from) = &from {
                             client
@@ -5519,14 +5612,7 @@ impl Library {
                         }
                     })
                     .await
-                    .map_err(|error| {
-                        DestinationWrite::reconcile(
-                            error,
-                            &target,
-                            &track,
-                            !client.playlist_repeats(),
-                        )
-                    })?;
+                    .map_err(|error| DestinationWrite::reconcile(error, &target, &track, false))?;
                 }
                 Ok(match present {
                     true => None,
@@ -6261,10 +6347,85 @@ impl Library {
         }
     }
 
+    /// Monotonic counter incremented whenever a new local scan or root set is installed.
+    pub(crate) fn local_scan(&self) -> u64 {
+        self.local_scan
+    }
+
+    /// The scan id of the active local client, used to pair playlist reads with durable lookups.
+    fn local_scan_id(&self, cx: &App) -> Option<u64> {
+        self.session
+            .read(cx)
+            .features_of(Shelf::Local)
+            .get::<dyn PlaylistMigrations>()
+            .map(|migrations| migrations.scan_id())
+    }
+
+    /// Reconciles local playlist holds against the active scan's migration view, scheduling a retry
+    /// when a store read fails or reflects a different scan so holds are never dropped on error.
+    fn sync_local_holds(&mut self, from_retry: bool, cx: &mut Context<Self>) {
+        self.local_sync_timer = None;
+        let Some(current) = self
+            .session
+            .read(cx)
+            .features_of(Shelf::Local)
+            .get::<dyn PlaylistMigrations>()
+        else {
+            return;
+        };
+        let local_epoch = self.epochs[Shelf::Local.slot()];
+        let sync = self.held_rows.sync_local(local_epoch, current.as_ref());
+        let changed = !sync.dropped.is_empty()
+            || !sync.held.is_empty()
+            || !sync.changes.closed.is_empty()
+            || !sync.changes.settled.is_empty();
+        self.update_hold_toasts(&sync.changes, cx);
+        for (playlist, tracks) in sync.dropped {
+            cx.emit(LibraryEvent::TracksDropped { playlist, tracks });
+        }
+        for (playlist, tracks) in sync.held {
+            cx.emit(LibraryEvent::TracksHeld { playlist, tracks });
+        }
+        self.write_held_rows(cx);
+        if from_retry && changed {
+            self.refresh(Shelf::Local, cx);
+        }
+        if sync.retry {
+            self.schedule_local_sync(cx);
+        }
+    }
+
+    fn schedule_local_sync(&mut self, cx: &mut Context<Self>) {
+        if self.local_sync_timer.is_some() {
+            return;
+        }
+        self.local_sync_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOCAL_SYNC_RETRY).await;
+            this.update(cx, |this, cx| this.sync_local_holds(true, cx))
+                .ok();
+        }));
+    }
+
     /// Forget songs already absent from a complete provider page, including on Undo.
     fn reconcile_holds(&mut self, playlist: &ItemId, tracks: &[Track], cx: &mut Context<Self>) {
+        let local_scan = playlist
+            .is_local()
+            .then(|| self.local_scan_id(cx))
+            .flatten();
+        self.reconcile_holds_for_scan(playlist, tracks, local_scan, cx);
+    }
+
+    fn reconcile_holds_for_scan(
+        &mut self,
+        playlist: &ItemId,
+        tracks: &[Track],
+        local_scan: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let epoch = self.epochs[Shelf::of(playlist).slot()];
-        let changes = self.held_rows.reconcile(playlist, epoch, tracks);
+        let changes = self
+            .held_rows
+            .reconcile(playlist, epoch, tracks, local_scan);
         self.update_hold_toasts(&changes, cx);
         if !changes.rows.is_empty() {
             cx.emit(LibraryEvent::TracksDropped {
@@ -6272,14 +6433,24 @@ impl Library {
                 tracks: changes.rows,
             });
         }
+        if !changes.held.is_empty() {
+            cx.emit(LibraryEvent::TracksHeld {
+                playlist: playlist.clone(),
+                tracks: changes.held,
+            });
+        }
         if !changes.closed.is_empty() && self.held_rows.has_waiting() {
             self.write_held_rows(cx);
         }
+        if changes.retry && playlist.is_local() {
+            self.schedule_local_sync(cx);
+        }
+        changes.retry
     }
 
     /// Whether shutting down has deferred playlist removals to drain before exiting.
     pub(crate) fn has_pending_quit(&self) -> bool {
-        self.quitting.is_some() || !self.held_rows.items.is_empty()
+        self.quitting.is_some() || self.quit_commit.is_some() || !self.held_rows.items.is_empty()
     }
 
     /// The installer is already committed. Keep waiting for the serialized writer
@@ -6292,8 +6463,16 @@ impl Library {
     /// Drain pending removals through the normal serialized writer. A stalled provider
     /// cancels the quit request so later removals are never silently abandoned.
     pub(crate) fn quit(&mut self, cx: &mut Context<Self>) {
-        if self.held_rows.items.is_empty() {
-            cx.quit();
+        self.quit_with(None, cx);
+    }
+
+    /// Like [`Self::quit`], reporting whether shutdown proceeds or is cancelled to `waiter`.
+    pub(crate) fn quit_with(&mut self, waiter: Option<crate::QuitWaiter>, cx: &mut Context<Self>) {
+        if let Some(waiter) = waiter {
+            self.quit_waiters.push(waiter);
+        }
+        if self.quit_commit.is_some() || self.held_rows.items.is_empty() {
+            self.finish_quit(cx);
             return;
         }
         if self.quitting.is_some() {
@@ -6309,12 +6488,45 @@ impl Library {
                     Toasts::show(Outcome::Info, "toast-playlist-restart-pending", cx);
                 } else if this.quitting.take().is_some() {
                     Toasts::show(Outcome::Info, "toast-playlist-quit-pending", cx);
-                    crate::quit_cancelled(cx);
+                    this.cancel_quit(cx);
                 }
             })
             .ok();
         }));
         self.write_held_rows(cx);
+    }
+
+    /// Answers waiting quit callers with `Proceed` and exits once any IPC reply has flushed.
+    fn finish_quit(&mut self, cx: &mut Context<Self>) {
+        self.quitting = None;
+        self.quit_waiters.resolve(crate::QuitOutcome::Proceed);
+        if self.quit_commit.is_some() {
+            return;
+        }
+        if !self.quit_waiters.has_flushes() {
+            cx.quit();
+            return;
+        }
+        self.quit_commit = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let pending = this
+                    .update(cx, |this, _| this.quit_waiters.take_flushes())
+                    .unwrap_or_default();
+                if pending.is_empty() {
+                    break;
+                }
+                let wait = futures::future::join_all(pending);
+                let timer = cx.background_executor().timer(crate::QUIT_REPLY_FLUSH);
+                let _ = futures::future::select(std::pin::pin!(wait), std::pin::pin!(timer)).await;
+            }
+            cx.update(|cx| cx.quit());
+        }));
+    }
+
+    /// Answers waiting quit callers with `Cancelled` and invokes the quit-cancelled window hook.
+    fn cancel_quit(&mut self, cx: &mut Context<Self>) {
+        self.quit_waiters.resolve(crate::QuitOutcome::Cancelled);
+        crate::quit_cancelled(cx);
     }
 
     /// Writes the oldest held row removal whose toast has gone, one at a time and after the
@@ -6337,8 +6549,7 @@ impl Library {
         }
         self.held_rows.drop_stale_waiting(self.epochs);
         if self.quitting.is_some() && self.held_rows.items.is_empty() {
-            self.quitting = None;
-            cx.quit();
+            self.finish_quit(cx);
             return;
         }
         if !self.held_rows.has_waiting() {
@@ -6480,7 +6691,7 @@ impl Library {
                             self.restore_rows(held.playlist, &held.rows, cx);
                         }
                         if cancelled {
-                            crate::quit_cancelled(cx);
+                            self.cancel_quit(cx);
                         }
                     }
                 }
@@ -6500,7 +6711,7 @@ impl Library {
                     self.refresh(Shelf::Local, cx);
                 }
                 if cancelled {
-                    crate::quit_cancelled(cx);
+                    self.cancel_quit(cx);
                 }
             }
         }
@@ -7456,7 +7667,24 @@ impl Library {
         complete_tracks: Option<&[Track]>,
         cx: &mut Context<Self>,
     ) {
-        self.sync_playlist_with_cover(fresh, false, complete_tracks, cx);
+        let local_scan = fresh
+            .id
+            .is_local()
+            .then(|| self.local_scan_id(cx))
+            .flatten();
+        self.sync_playlist_snapshot(fresh, false, complete_tracks, local_scan, cx);
+    }
+
+    /// Same as [`Self::sync_playlist_tracks`], tagging a local read with the scan id that produced
+    /// `complete_tracks` so mismatched reads never release pending local holds.
+    pub(crate) fn sync_playlist_tracks_for_scan(
+        &mut self,
+        fresh: &Playlist,
+        complete_tracks: Option<&[Track]>,
+        local_scan: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_playlist_snapshot(fresh, false, complete_tracks, local_scan, cx);
     }
 
     fn sync_playlist_with_cover(
@@ -7466,8 +7694,26 @@ impl Library {
         complete_tracks: Option<&[Track]>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tracks) = complete_tracks {
-            self.reconcile_holds(&fresh.id, tracks, cx);
+        let local_scan = fresh
+            .id
+            .is_local()
+            .then(|| self.local_scan_id(cx))
+            .flatten();
+        self.sync_playlist_snapshot(fresh, replace_cover, complete_tracks, local_scan, cx);
+    }
+
+    fn sync_playlist_snapshot(
+        &mut self,
+        fresh: &Playlist,
+        replace_cover: bool,
+        complete_tracks: Option<&[Track]>,
+        local_scan: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tracks) = complete_tracks
+            && self.reconcile_holds_for_scan(&fresh.id, tracks, local_scan, cx)
+        {
+            return;
         }
         let mut adjusted = fresh.clone();
         if complete_tracks.is_none() && self.defer_partial_count(&fresh.id) {
@@ -8268,13 +8514,13 @@ fn merged_playlist(listed: &Playlist, fresh: &Playlist, replace_cover: bool) -> 
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use music::features::{
-        ManagedPlaylistCovers, PlaylistCovers, PlaylistManagement, PlaylistMigrations,
-        PlaylistPatch,
+        DurablePlaylistTracks, ManagedPlaylistCovers, PlaylistCovers, PlaylistManagement,
+        PlaylistMigrations, PlaylistPatch,
     };
     use music::{
         Conflict, CoverOrigin, Features, ItemId, Playlist, PlaylistDetail, Track, TrackId,
@@ -9119,14 +9365,9 @@ mod tests {
         let error = back.failed(lost());
         let protected = &error.downcast_ref::<super::Readds>().unwrap().append;
         assert_eq!(protected, std::slice::from_ref(&a));
-        let error = super::transfer_song(
-            &id,
-            &a,
-            async { Err(lost()) },
-            async { Ok(()) },
-            false,
-            async { panic!("source must remain untouched") },
-        )
+        let error = super::transfer_song(&id, &a, async { Err(lost()) }, async {
+            panic!("source must remain untouched")
+        })
         .await
         .unwrap_err();
         let moved = error.downcast_ref::<super::DestinationWrite>().unwrap();
@@ -9172,7 +9413,7 @@ mod tests {
     async fn failed_source_removal_protects_only_acknowledged_destination_writes() {
         let id = ItemId::provider("target");
         let [a, b] = ["a", "b"].map(TrackId::from);
-        for (present, repeats) in [(false, true), (true, false), (true, true)] {
+        for present in [false, true] {
             let mut queue = HeldQueue::default();
             queue.hold(id.clone(), None, 1, vec![a.clone(), b.clone()], |_| false);
             let before = queue.next;
@@ -9180,8 +9421,6 @@ mod tests {
                 &id,
                 &a,
                 super::ensure_destination(true, async { Ok(present) }, async { Ok(()) }),
-                async { Ok(()) },
-                repeats,
                 async { anyhow::bail!("source refused removal") },
             )
             .await
@@ -9196,7 +9435,7 @@ mod tests {
                 );
             }
             let writing = queue.start_next_waiting().unwrap();
-            let expected = if present && repeats {
+            let expected = if present {
                 vec![a.clone(), b.clone()]
             } else {
                 vec![b.clone()]
@@ -9239,6 +9478,26 @@ mod tests {
         assert!(restored.get());
     }
 
+    #[test]
+    fn lost_reply_protects_the_attempted_song_but_not_unsent_songs() {
+        let [a, b, c] = ["a", "b", "c"].map(TrackId::from);
+        let back = super::Readds {
+            restore: Vec::new(),
+            append: vec![a.clone(), b.clone(), c],
+        };
+        let error = back.failed(
+            anyhow::anyhow!("lost reply")
+                .context(music::UnconfirmedPlaylistWrite)
+                .context(music::UnconfirmedAddition(vec![b.clone()]))
+                .context(music::PartialAddition(vec![a.clone()])),
+        );
+        assert_eq!(error.downcast_ref::<super::Readds>().unwrap().append, [b]);
+        assert_eq!(
+            error.downcast_ref::<music::PartialAddition>().unwrap().0,
+            [a]
+        );
+    }
+
     #[tokio::test]
     async fn partial_add_restores_existing_rows_and_cancels_only_confirmed_appends() {
         let mut queue = HeldQueue::default();
@@ -9273,6 +9532,24 @@ mod tests {
         );
         let writing = queue.start_next_waiting().unwrap();
         assert_eq!(queue.items[writing].rows, [c]);
+    }
+
+    #[test]
+    fn partial_add_cannot_cancel_a_later_removal_in_the_same_toast() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::provider("mix");
+        let [a, b] = ["a", "b"].map(TrackId::from);
+        let at = queue.hold(id.clone(), None, 1, vec![a.clone()], |_| false);
+        queue.items[at].stage = Stage::Shown(1);
+        let before = queue.next;
+        assert_eq!(
+            queue.hold(id.clone(), None, 1, vec![b.clone()], |_| true),
+            at
+        );
+        let confirmed = music::PartialAddition(vec![a.clone(), b.clone()]);
+        let taken = queue.take_back_tracks(&id, 1, &confirmed.0, before, |_| true);
+        assert_eq!(taken.rows, [a]);
+        assert_eq!(queue.items[at].rows, [b]);
     }
 
     #[test]
@@ -9330,8 +9607,10 @@ mod tests {
         assert!(!queue.provisional(super::Shelf::Local));
     }
 
-    #[derive(Default)]
     struct FakeLocalMigrations {
+        scan: u64,
+        reconciled_scan: AtomicU64,
+        fail_durable: AtomicBool,
         durable: Mutex<HashMap<(String, TrackId), TrackId>>,
         indexed: Mutex<HashSet<TrackId>>,
     }
@@ -9341,7 +9620,18 @@ mod tests {
             durable: impl IntoIterator<Item = (&'static str, TrackId, TrackId)>,
             indexed: impl IntoIterator<Item = TrackId>,
         ) -> Arc<Self> {
+            Self::for_scan(1, durable, indexed)
+        }
+
+        fn for_scan(
+            scan: u64,
+            durable: impl IntoIterator<Item = (&'static str, TrackId, TrackId)>,
+            indexed: impl IntoIterator<Item = TrackId>,
+        ) -> Arc<Self> {
             Arc::new(Self {
+                scan,
+                reconciled_scan: AtomicU64::new(scan),
+                fail_durable: AtomicBool::new(false),
                 durable: Mutex::new(
                     durable
                         .into_iter()
@@ -9350,6 +9640,14 @@ mod tests {
                 ),
                 indexed: Mutex::new(indexed.into_iter().collect()),
             })
+        }
+
+        fn set_reconciled_scan(&self, scan: u64) {
+            self.reconciled_scan.store(scan, Ordering::Relaxed);
+        }
+
+        fn set_fail_durable(&self, fail: bool) {
+            self.fail_durable.store(fail, Ordering::Relaxed);
         }
 
         fn set_durable(&self, playlist: &str, original: TrackId, current: Option<TrackId>) {
@@ -9366,6 +9664,14 @@ mod tests {
     }
 
     impl PlaylistMigrations for FakeLocalMigrations {
+        fn scan_id(&self) -> u64 {
+            self.scan
+        }
+
+        fn reconciled_scan_id(&self) -> u64 {
+            self.reconciled_scan.load(Ordering::Relaxed)
+        }
+
         fn migrated_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId> {
             let target = self
                 .durable
@@ -9380,15 +9686,22 @@ mod tests {
             &self,
             playlist_id: &str,
             tracks: &mut dyn Iterator<Item = &TrackId>,
-        ) -> HashMap<TrackId, TrackId> {
+        ) -> anyhow::Result<DurablePlaylistTracks> {
+            if self.fail_durable.load(Ordering::Relaxed) {
+                anyhow::bail!("cannot read local playlist");
+            }
             let stored = self.durable.lock().unwrap();
-            tracks
+            let rows = tracks
                 .filter_map(|track| {
                     stored
                         .get(&(playlist_id.to_owned(), track.clone()))
                         .map(|target| (track.clone(), target.clone()))
                 })
-                .collect()
+                .collect();
+            Ok(DurablePlaylistTracks {
+                scan: self.reconciled_scan.load(Ordering::Relaxed),
+                tracks: rows,
+            })
         }
 
         fn indexes_track(&self, track: &TrackId) -> bool {
@@ -9434,14 +9747,15 @@ mod tests {
         );
         queue.items[collided_at].stage = Stage::Shown(2);
 
-        let (changes, dropped) = queue.sync_local(1, rescan.as_ref());
-        assert_eq!(changes.closed, [2]);
-        assert_eq!(dropped, [(collided.clone(), vec![old.clone()])]);
+        let sync = queue.sync_local(1, rescan.as_ref());
+        assert!(!sync.retry);
+        assert_eq!(sync.changes.closed, [2]);
+        assert_eq!(sync.dropped, [(collided.clone(), vec![old.clone()])]);
         assert!(!queue.has_pending(&collided));
         assert!(!queue.can_restore(&collided, 1, &new));
         assert!(
             queue
-                .reconcile(&id, 1, &[bare(new.clone())])
+                .reconcile(&id, 1, &[bare(new.clone())], Some(1))
                 .closed
                 .is_empty()
         );
@@ -9475,7 +9789,7 @@ mod tests {
         let hold_id = queue.items[at].id;
         queue.items[at].stage = Stage::Shown(10);
 
-        let changes = queue.reconcile(&id, 1, &[bare(b.clone())]);
+        let changes = queue.reconcile(&id, 1, &[bare(b.clone())], Some(1));
         assert_eq!(changes.closed, [10]);
         assert_eq!(changes.rows, std::slice::from_ref(&a));
         assert!(queue.withheld(&id, 1).is_empty());
@@ -9507,7 +9821,7 @@ mod tests {
         let hold_id = queue.items[at].id;
         queue.items[at].stage = Stage::Shown(11);
 
-        let changes = queue.reconcile(&id, 1, &[bare(b.clone())]);
+        let changes = queue.reconcile(&id, 1, &[bare(b.clone())], Some(1));
         assert_eq!(changes.settled, [(hold_id, 11)]);
         assert_eq!(queue.withheld(&id, 1), HashSet::from([b.clone()]));
         assert_eq!(queue.withheld_count(&id, 1), 1);
@@ -9527,7 +9841,7 @@ mod tests {
         );
         let hold_id = queue.items[at].id;
         queue.items[at].stage = Stage::Shown(12);
-        queue.reconcile(&id, 1, &[bare(b.clone())]);
+        queue.reconcile(&id, 1, &[bare(b.clone())], Some(1));
         let restored = queue.take_back_hold(hold_id, [0, 1]).unwrap();
         assert_eq!(restored.rows, std::slice::from_ref(&b));
         assert!(queue.has_waiting());
@@ -9546,7 +9860,7 @@ mod tests {
             |_| false,
         );
         queue.items[at].stage = Stage::Shown(13);
-        let changes = queue.reconcile(&id, 1, &[bare(b)]);
+        let changes = queue.reconcile(&id, 1, &[bare(b)], Some(1));
         assert_eq!(changes.closed, [13]);
         assert!(!queue.has_pending(&id));
         assert!(queue.start_next_waiting().is_none());
@@ -9647,9 +9961,10 @@ mod tests {
         scan1.set_durable("mix", a.clone(), None);
         let scan2 =
             FakeLocalMigrations::new([("mix", a.clone(), a.clone())], [a.clone(), b.clone()]);
-        let (changes, dropped) = queue.sync_local(1, scan2.as_ref());
-        assert_eq!(changes.closed, [20]);
-        assert_eq!(dropped, [(id.clone(), vec![a.clone()])]);
+        let sync = queue.sync_local(1, scan2.as_ref());
+        assert!(!sync.retry);
+        assert_eq!(sync.changes.closed, [20]);
+        assert_eq!(sync.dropped, [(id.clone(), vec![a.clone()])]);
         assert!(!queue.has_pending(&id));
         assert!(queue.start_next_waiting().is_none());
 
@@ -9667,6 +9982,103 @@ mod tests {
             toast == 21
         });
         assert_ne!(second, first);
+    }
+
+    #[test]
+    fn store_read_failure_preserves_local_hold_and_retries_until_confirmed() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::local("mix");
+        let a = TrackId::Local("a.flac".into());
+
+        let origin = FakeLocalMigrations::for_scan(1, [("mix", a.clone(), a.clone())], [a.clone()]);
+        let rescan = FakeLocalMigrations::for_scan(1, [], [a.clone()]);
+        let at = queue.hold_with(
+            id.clone(),
+            None,
+            1,
+            vec![a.clone()],
+            local_hold(1, origin.clone()),
+            |_| false,
+        );
+        queue.items[at].stage = Stage::Shown(30);
+
+        // A transient SQLite read error keeps the hold and Undo offer intact and requests retry.
+        origin.set_fail_durable(true);
+        let sync = queue.sync_local(1, rescan.as_ref());
+        assert!(sync.retry);
+        assert!(sync.changes.closed.is_empty());
+        assert!(sync.dropped.is_empty());
+        assert_eq!(queue.withheld(&id, 1), HashSet::from([a.clone()]));
+        assert!(queue.can_restore(&id, 1, &a));
+
+        let reconciled = queue.reconcile(&id, 1, &[], Some(1));
+        assert!(reconciled.retry);
+        assert!(reconciled.closed.is_empty());
+        assert!(queue.can_restore(&id, 1, &a));
+
+        // Once reads recover with a confirmed empty result, retry drops the hold and closes Undo.
+        origin.set_durable("mix", a.clone(), None);
+        origin.set_fail_durable(false);
+        let sync = queue.sync_local(1, rescan.as_ref());
+        assert!(!sync.retry);
+        assert_eq!(sync.changes.closed, [30]);
+        assert_eq!(sync.dropped, [(id.clone(), vec![a])]);
+        assert!(!queue.has_pending(&id));
+        assert!(queue.start_next_waiting().is_none());
+    }
+
+    #[test]
+    fn stale_scan_reconcile_preserves_local_hold_and_undo_across_rename() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::local("mix");
+        let a = TrackId::Local("a.flac".into());
+        let b = TrackId::Local("b.flac".into());
+
+        let origin = FakeLocalMigrations::for_scan(1, [("mix", a.clone(), a.clone())], [a.clone()]);
+        let at = queue.hold_with(
+            id.clone(),
+            None,
+            1,
+            vec![a.clone()],
+            local_hold(1, origin.clone()),
+            |_| false,
+        );
+        queue.items[at].stage = Stage::Shown(40);
+
+        // Scan 2 reconciles A -> B in SQLite before scan 1's playlist read finishes.
+        origin.set_durable("mix", a.clone(), Some(b.clone()));
+        origin.set_reconciled_scan(2);
+
+        // Stale reads from scan 1 (either pre-migration [A] or torn empty []) must not release the
+        // hold or close the Undo toast.
+        let stale_old = queue.reconcile(&id, 1, &[bare(a.clone())], Some(1));
+        assert!(stale_old.retry);
+        assert!(stale_old.closed.is_empty());
+        assert!(queue.can_restore(&id, 1, &a));
+        assert_eq!(queue.items[at].stage, Stage::Shown(40));
+
+        let stale_empty = queue.reconcile(&id, 1, &[], Some(1));
+        assert!(stale_empty.retry);
+        assert!(stale_empty.closed.is_empty());
+        assert!(queue.can_restore(&id, 1, &a));
+
+        let untagged = queue.reconcile(&id, 1, &[], None);
+        assert!(untagged.retry);
+        assert!(untagged.closed.is_empty());
+
+        // Once scan 2 installs, sync_local and a scan-2 playlist read match and keep Undo for B.
+        let rescan = FakeLocalMigrations::for_scan(2, [], [b.clone()]);
+        let sync = queue.sync_local(1, rescan.as_ref());
+        assert!(!sync.retry);
+        assert!(sync.changes.closed.is_empty());
+        assert_eq!(sync.held, [(id.clone(), vec![b.clone()])]);
+        assert_eq!(queue.withheld(&id, 1), HashSet::from([b.clone()]));
+        assert!(queue.can_restore(&id, 1, &b));
+
+        let fresh = queue.reconcile(&id, 1, &[bare(b.clone())], Some(2));
+        assert!(!fresh.retry);
+        assert!(fresh.closed.is_empty());
+        assert!(queue.can_restore(&id, 1, &b));
     }
 
     #[test]
@@ -9709,7 +10121,7 @@ mod tests {
         );
         let at = queue.start_next_waiting().unwrap();
         // A refresh observes A gone before B fails. The prefix still names A.
-        queue.reconcile(&id, 1, &[bare(b.clone())]);
+        queue.reconcile(&id, 1, &[bare(b.clone())], None);
         assert_eq!(queue.confirm_prefix(1), Some((id, vec![a])));
         assert_eq!(queue.items[at].rows, vec![b]);
     }
@@ -9788,7 +10200,7 @@ mod tests {
             id: Some(id),
             ..Track::default()
         });
-        let changes = queue.reconcile(&playlist, 1, &tracks);
+        let changes = queue.reconcile(&playlist, 1, &tracks, None);
         assert_eq!(changes.rows, vec![c]);
         assert!(queue.overlaps_write(&playlist, 0));
         let confirmed = queue.generation;
@@ -9948,11 +10360,11 @@ mod tests {
         assert_eq!(queue.withheld_count(&local, 3), 0);
         assert!(!queue.can_restore(&local, 3, &b));
         assert!(!queue.can_restore(&local, 3, &c));
-        let reconciled = queue.reconcile(&local, 3, &[]);
+        let reconciled = queue.reconcile(&local, 3, &[], None);
         assert!(reconciled.rows.is_empty());
         let moved = FakeLocalMigrations::new([], [TrackId::Local("C:/music/moved.flac".into())]);
-        let (synced, dropped) = queue.sync_local(3, moved.as_ref());
-        assert!(synced.closed.is_empty() && dropped.is_empty());
+        let sync = queue.sync_local(3, moved.as_ref());
+        assert!(sync.changes.closed.is_empty() && sync.dropped.is_empty());
 
         let first = queue.start_next_waiting().expect("first local removal");
         let first_id = queue.items[first].id;

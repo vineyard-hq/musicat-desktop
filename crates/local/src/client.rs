@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,7 +9,8 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use music::cover::{self, CoverLimits};
 use music::features::{
-    FileDeletion, PlaylistCovers, PlaylistFiles, PlaylistMigrations, PlaylistOrder, TagEditing,
+    DurablePlaylistTracks, FileDeletion, PlaylistCovers, PlaylistFiles, PlaylistMigrations,
+    PlaylistOrder, TagEditing,
 };
 use music::order;
 use music::{
@@ -34,6 +36,8 @@ const COVER_LIMITS: CoverLimits = CoverLimits {
 };
 /// How long a single-item save/unsave waits for others to join its batch.
 const COALESCE: Duration = Duration::from_millis(10);
+/// Monotonic identifier assigned to each local scan client.
+static NEXT_SCAN: AtomicU64 = AtomicU64::new(1);
 
 /// Where a new cover for `playlist_id` goes, in Sonora's data folder rather than the cache,
 /// since the listener's picture cannot be fetched again.
@@ -131,6 +135,7 @@ impl PendingSaves {
 /// The library a scan found, which never changes for the life of the client, with where each
 /// track, album and artist sits in it by id.
 pub struct LocalClient {
+    scan_id: u64,
     scanned: Scanned,
     lookup: Lookup,
     store: Store,
@@ -152,6 +157,8 @@ struct MigrationState {
     /// Direct track ids of this client whose old path later held a new file, so a subsequent
     /// move of that path never retargets this client's original track.
     reused: HashSet<String>,
+    /// The scan id of the latest scan that reconciled this client's store.
+    reconciled_scan: u64,
 }
 
 /// Positions in a scan's lists by id, built once so a lookup by id costs a hash rather than a
@@ -204,11 +211,16 @@ impl Lookup {
 
 impl LocalClient {
     pub fn new(scanned: Scanned, database: Database, index: Index) -> Self {
+        let scan_id = NEXT_SCAN.fetch_add(1, Ordering::Relaxed);
         Self {
+            scan_id,
             lookup: Lookup::new(&scanned),
             scanned,
             store: Store::new(database),
-            migrations: Mutex::default(),
+            migrations: Mutex::new(MigrationState {
+                reconciled_scan: scan_id,
+                ..Default::default()
+            }),
             index,
             pending_tracks: PendingSaves::default(),
             pending_albums: PendingSaves::default(),
@@ -228,11 +240,16 @@ impl LocalClient {
         let migrations = self
             .store
             .reconcile(&self.scanned.report, &self.scanned.tracks)?;
-        for guard in &mut pending {
+        for (old, guard) in previous.iter().zip(&mut pending) {
             let state = &mut **guard;
             for id in &state.moved_away {
                 if self.track_by_id(id).is_some() {
                     state.reused.insert(id.clone());
+                }
+            }
+            for (from, _) in &old.scanned.report.moved {
+                if old.track_by_id(from).is_none() && self.track_by_id(from).is_some() {
+                    state.reused.insert(from.clone());
                 }
             }
         }
@@ -241,7 +258,9 @@ impl LocalClient {
             for migration in &migrations {
                 apply_migration(state, migration, old.track_by_id(&migration.from).is_some());
             }
+            state.reconciled_scan = self.scan_id;
         }
+        own.reconciled_scan = self.scan_id;
         // Carry forward still-live chained migrations from older clients in case an intermediate
         // scan reconciled SQLite before `Session` installed it.
         for state in &pending {
@@ -379,6 +398,24 @@ impl LocalClient {
                 .map(|(from, _)| from.clone()),
         );
         ids
+    }
+
+    /// Whether any non-reused, unindexed alias of `owner` from this scan's move report still sits
+    /// in `stored`.
+    fn has_stored_alias(
+        &self,
+        owner: &str,
+        state: &MigrationState,
+        stored: &HashSet<String>,
+    ) -> bool {
+        self.scanned.report.moved.iter().any(|(from, to)| {
+            to == owner
+                && from != owner
+                && self.track_by_id(from).is_none()
+                && !state.reused.contains(from)
+                && !state.moved_away.contains(from)
+                && stored.contains(from)
+        })
     }
 
     /// The library tracks `ids` name, each once and in order, without copying them.
@@ -728,7 +765,7 @@ impl MusicApi for LocalClient {
 
     async fn add_tracks_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
         let ids: Vec<String> = track_ids.iter().map(|id| self.current_id(id)).collect();
-        self.store.extend(playlist_id, &ids)
+        self.store.extend(playlist_id, &ids).map(|_| ())
     }
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
@@ -1184,11 +1221,32 @@ impl MusicApi for LocalClient {
 impl LocalClient {
     fn durable_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId> {
         self.durable_playlist_tracks(playlist_id, &mut std::iter::once(track))
+            .unwrap()
+            .tracks
             .remove(track)
     }
 }
 
+#[async_trait]
+impl music::features::PlaylistInsert for LocalClient {
+    async fn insert_track(&self, playlist_id: &str, track: &TrackId) -> Result<bool> {
+        let id = self.current_id(&track.to_string());
+        Ok(self.store.extend(playlist_id, &[id])? != 0)
+    }
+}
+
 impl PlaylistMigrations for LocalClient {
+    fn scan_id(&self) -> u64 {
+        self.scan_id
+    }
+
+    fn reconciled_scan_id(&self) -> u64 {
+        self.migrations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconciled_scan
+    }
+
     fn migrated_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId> {
         let id = track.to_string();
         let state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
@@ -1200,35 +1258,46 @@ impl PlaylistMigrations for LocalClient {
         &self,
         playlist_id: &str,
         tracks: &mut dyn Iterator<Item = &TrackId>,
-    ) -> HashMap<TrackId, TrackId> {
+    ) -> Result<DurablePlaylistTracks> {
         let state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
-        let stored = match self.store.tracks(playlist_id) {
-            Ok(rows) => Some(rows.into_iter().collect::<HashSet<_>>()),
-            Err(error) => {
-                log::warn!("local: cannot verify stored tracks in {playlist_id}: {error:#}");
-                None
-            }
-        };
-        tracks
+        let stored: HashSet<String> = self.store.tracks(playlist_id)?.into_iter().collect();
+        if stored.is_empty() {
+            return Ok(DurablePlaylistTracks {
+                scan: state.reconciled_scan,
+                tracks: HashMap::new(),
+            });
+        }
+        let rows = tracks
             .filter_map(|track| {
                 let id = track.to_string();
-                let candidate = if let Some(target) = state
+                let (candidate, migrated) = if let Some(target) = state
                     .playlists
                     .get(playlist_id)
                     .and_then(|playlist| playlist.get(&id))
                 {
-                    target
+                    (target.as_str(), true)
                 } else if state.moved_away.contains(&id) || state.reused.contains(&id) {
                     return None;
                 } else {
-                    &id
+                    (id.as_str(), false)
                 };
-                stored
-                    .as_ref()
-                    .is_none_or(|rows| rows.contains(candidate))
-                    .then(|| (track.clone(), TrackId::from(candidate.as_str())))
+                let alias_owner = if !migrated {
+                    self.track_by_id(candidate).is_some().then_some(candidate)
+                } else if self.track_by_id(&id).is_none() && self.track_by_id(candidate).is_some() {
+                    Some(candidate)
+                } else {
+                    None
+                };
+                let survives = stored.contains(candidate)
+                    || alias_owner
+                        .is_some_and(|owner| self.has_stored_alias(owner, &state, &stored));
+                survives.then(|| (track.clone(), TrackId::from(candidate)))
             })
-            .collect()
+            .collect();
+        Ok(DurablePlaylistTracks {
+            scan: state.reconciled_scan,
+            tracks: rows,
+        })
     }
 
     fn indexes_track(&self, track: &TrackId) -> bool {
@@ -2331,10 +2400,10 @@ mod tests {
         assert!(!client.playlist_repeats());
 
         let id = client.create_playlist("Mix").await.unwrap();
-        client
-            .add_tracks_to_playlist(&id, &["local:0".to_owned()])
-            .await
-            .unwrap();
+        use music::features::PlaylistInsert as _;
+        let first = TrackId::from("local:0");
+        assert!(client.insert_track(&id, &first).await.unwrap());
+        assert!(!client.insert_track(&id, &first).await.unwrap());
         // Adding the same song again leaves count and order unchanged.
         client
             .add_tracks_to_playlist(&id, &["local:0".to_owned()])
@@ -2360,5 +2429,119 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["local:0", "local:1", "local:2"]
         );
+    }
+
+    #[tokio::test]
+    async fn durable_playlist_tracks_distinguishes_store_errors_from_empty_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::at(dir.path().join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.path().join("cache.sqlite")));
+
+        let client = scan_tracks(&db, &index, &["local:a"], vec![]);
+        let mix = client.create_playlist("Mix").await.unwrap();
+        let a = TrackId::from("local:a");
+        client
+            .add_tracks_to_playlist(&mix, &["local:a".into()])
+            .await
+            .unwrap();
+
+        let present = client
+            .durable_playlist_tracks(&mix, &mut std::iter::once(&a))
+            .unwrap();
+        assert_eq!(present.scan, client.scan_id());
+        assert_eq!(present.tracks.get(&a), Some(&a));
+
+        // A successful empty lookup reports no surviving rows rather than failing.
+        client
+            .remove_tracks_from_playlist(&mix, &["local:a".into()])
+            .await
+            .unwrap();
+        let empty = client
+            .durable_playlist_tracks(&mix, &mut std::iter::once(&a))
+            .unwrap();
+        assert_eq!(empty.scan, client.scan_id());
+        assert!(empty.tracks.is_empty());
+
+        // A SQLite read error surfaces as Err so callers keep the hold instead of confirming presence.
+        db.open()
+            .unwrap()
+            .execute("DROP TABLE playlist_tracks", [])
+            .unwrap();
+        assert!(
+            client
+                .durable_playlist_tracks(&mix, &mut std::iter::once(&a))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_playlist_tracks_keeps_eligible_aliases_and_excludes_reused_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::at(dir.path().join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.path().join("cache.sqlite")));
+
+        let first = scan_tracks(&db, &index, &["local:a"], vec![]);
+        let mix = first.create_playlist("Mix").await.unwrap();
+        first
+            .add_tracks_to_playlist(&mix, &["local:a".into()])
+            .await
+            .unwrap();
+
+        let second = scan_tracks(
+            &db,
+            &index,
+            &["local:b"],
+            vec![("local:a".into(), "local:b".into())],
+        );
+        second.reconcile(std::slice::from_ref(&first)).unwrap();
+        assert_eq!(first.reconciled_scan_id(), second.scan_id());
+        assert_eq!(second.reconciled_scan_id(), second.scan_id());
+
+        // Simulate a row still stored under its old path (e.g. written by `first` after reconcile)
+        // while `second` displays it as `local:b`.
+        second
+            .remove_tracks_from_playlist(&mix, &["local:b".into()])
+            .await
+            .unwrap();
+        first
+            .add_tracks_to_playlist(&mix, &["local:a".into()])
+            .await
+            .unwrap();
+        assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a"]);
+        assert_eq!(playlist_track_ids(&second, &mix).await, ["local:b"]);
+
+        let b = TrackId::from("local:b");
+        let found = second
+            .durable_playlist_tracks(&mix, &mut std::iter::once(&b))
+            .unwrap();
+        assert_eq!(found.scan, second.scan_id());
+        assert_eq!(found.tracks.get(&b), Some(&b));
+
+        // Removing through the displayed identity deletes the alias stored under the old path.
+        second
+            .remove_tracks_from_playlist(&mix, &["local:b".into()])
+            .await
+            .unwrap();
+        assert!(second.store.tracks(&mix).unwrap().is_empty());
+
+        // Once a later scan reuses `local:a` for a new file, `second` must neither treat it as a
+        // surviving alias for `local:b` nor delete it.
+        let third = scan_tracks(&db, &index, &["local:a", "local:b"], vec![]);
+        third.reconcile(&[first.clone(), second.clone()]).unwrap();
+        assert_eq!(second.reconciled_scan_id(), third.scan_id());
+        third
+            .add_tracks_to_playlist(&mix, &["local:a".into()])
+            .await
+            .unwrap();
+        let after_reuse = second
+            .durable_playlist_tracks(&mix, &mut std::iter::once(&b))
+            .unwrap();
+        assert_eq!(after_reuse.scan, third.scan_id());
+        assert!(after_reuse.tracks.is_empty());
+        second
+            .remove_tracks_from_playlist(&mix, &["local:b".into()])
+            .await
+            .unwrap();
+        assert_eq!(playlist_track_ids(&third, &mix).await, ["local:a"]);
     }
 }

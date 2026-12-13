@@ -353,6 +353,9 @@ fn describe(failure: &Failure) -> String {
             "the provider picks this playlist's tracks, so they cannot be changed".to_owned()
         }
         Failure::UnknownQueueEntry(uid) => format!("no upcoming queue row with id '{uid}'"),
+        Failure::QuitCancelled => {
+            "shutdown was cancelled while saving pending playlist changes".to_owned()
+        }
     }
 }
 
@@ -469,5 +472,53 @@ mod tests {
         assert_eq!(show(&Value::Liked(false)), "off");
         assert_eq!(json(&Value::Liked(true)), "true");
         assert_eq!(json(&Value::Liked(false)), "false");
+    }
+
+    struct MemoryStream {
+        reply: io::Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl MemoryStream {
+        fn answering(reply: &Reply) -> Self {
+            let mut bytes = Vec::new();
+            wire::send(&mut bytes, reply).unwrap();
+            Self {
+                reply: io::Cursor::new(bytes),
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MemoryStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reply.read(buf)
+        }
+    }
+
+    impl Write for MemoryStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn quit_exits_with_success_when_done_and_failure_when_cancelled() {
+        let mut ok_stream = MemoryStream::answering(&Reply::Done);
+        assert_eq!(
+            run(&mut ok_stream, &Request::Quit, Format::Text),
+            ExitCode::SUCCESS
+        );
+
+        let mut cancelled_stream = MemoryStream::answering(&Reply::Failed(Failure::QuitCancelled));
+        assert_eq!(
+            run(&mut cancelled_stream, &Request::Quit, Format::Text),
+            ExitCode::from(FAILED)
+        );
     }
 }

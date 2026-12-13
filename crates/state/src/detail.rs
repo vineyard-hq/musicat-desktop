@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, Context, Entity, EventEmitter, Task};
-use music::features::PlaylistOrder;
+use music::features::{PlaylistMigrations, PlaylistOrder};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, ArtistRef, Contributor, ItemId, Playlist, PlaylistDetail,
     PlaylistPreview, ReleaseType, SavedArtist, Track, TrackId,
@@ -297,6 +297,10 @@ pub struct Detail {
     reload_after_order: bool,
     /// Retry an ambiguous paged count once the removal settles.
     reload_after_removal: bool,
+    /// Retry a local playlist read that observed a superseded scan once the scan settles.
+    reload_after_scan: bool,
+    /// The local scan id that produced the loaded playlist rows, for reconciling local holds.
+    local_read_scan: Option<u64>,
     /// Where the open playlist is kept between visits.
     kept: Option<Kept>,
     /// Where the load under way keeps the playlist once it is whole: a handle made as the load
@@ -363,7 +367,21 @@ impl Detail {
         // A page that opened while the account was still signing back in waits for it. Once the
         // session settles anywhere but signed in, there is nothing coming to wait for.
         cx.observe(&session, |this, session, cx| {
-            let restoring = matches!(session.read(cx).state(), SessionState::Restoring);
+            let (scanning, restoring) = {
+                let session = session.read(cx);
+                (
+                    session.scanning(),
+                    matches!(session.state(), SessionState::Restoring),
+                )
+            };
+            if this.reload_after_scan
+                && !scanning
+                && let (Some(kind), Some(id)) = (this.kind, this.id.clone())
+            {
+                this.reload_after_scan = false;
+                this.load(kind, id, true, cx);
+                return;
+            }
             if this.loading && this.task.is_none() && !restoring {
                 this.loading = false;
                 cx.notify();
@@ -572,6 +590,8 @@ impl Detail {
             release_tries: 0,
             reload_after_order: false,
             reload_after_removal: false,
+            reload_after_scan: false,
+            local_read_scan: None,
             kept: None,
             loading_kept: None,
             restoring: None,
@@ -1158,6 +1178,7 @@ impl Detail {
         }
         self.loading_more = false;
         self.reload_after_removal = false;
+        self.reload_after_scan = false;
         self.reload_after_order = self.library.read(cx).reordering(&id);
 
         self.loading = true;
@@ -1172,6 +1193,18 @@ impl Detail {
             .is_local()
             .then(|| self.session.read(cx).local_client())
             .flatten();
+        let local_migrations = (kind == Collection::Playlist && id.is_local())
+            .then(|| {
+                self.session
+                    .read(cx)
+                    .features_of(Shelf::Local)
+                    .get::<dyn PlaylistMigrations>()
+            })
+            .flatten();
+        let local_read_scan = local_migrations
+            .as_ref()
+            .map(|migrations| migrations.scan_id());
+        let local_scan = self.library.read(cx).local_scan();
         let generation = self.library.read(cx).removal_generation(&id);
         let (preview, mut batches) = mpsc::channel(2);
         let preview = (kind == Collection::Playlist && self.tracks.is_empty()).then_some(preview);
@@ -1246,6 +1279,33 @@ impl Detail {
                     this.load(kind, id, true, cx);
                     return;
                 }
+                let mut sync_scan = local_read_scan;
+                if kind == Collection::Playlist && id.is_local() {
+                    match local_read_action(
+                        local_scan,
+                        this.library.read(cx).local_scan(),
+                        local_read_scan,
+                        local_migrations
+                            .as_ref()
+                            .map(|migrations| migrations.reconciled_scan_id()),
+                        this.session.read(cx).scanning(),
+                    ) {
+                        LocalReadAction::Accept => {}
+                        LocalReadAction::RetryNow => {
+                            this.load(kind, id, true, cx);
+                            return;
+                        }
+                        LocalReadAction::WaitForScan => {
+                            this.reload_after_scan = true;
+                            this.loading = true;
+                            cx.notify();
+                            return;
+                        }
+                        LocalReadAction::AcceptWithoutReconcile => {
+                            sync_scan = None;
+                        }
+                    }
+                }
                 let restored = std::mem::take(&mut this.restored);
                 // the provider answered that the account has no such playlist: the kept copy
                 // goes, a read of it still on its way is dropped, and neither it nor a download
@@ -1285,6 +1345,7 @@ impl Detail {
                             return;
                         }
                         this.stale = false;
+                        this.local_read_scan = sync_scan;
                         let synced = match &detail {
                             Loaded::Playlist(playlist) => Some(playlist.clone()),
                             Loaded::Album(_) => None,
@@ -1296,7 +1357,12 @@ impl Detail {
                                 .is_none()
                                 .then_some(fresh.tracks.as_slice());
                             this.library.update(cx, |library, cx| {
-                                library.sync_playlist_tracks(&fresh.playlist, complete, cx)
+                                library.sync_playlist_tracks_for_scan(
+                                    &fresh.playlist,
+                                    complete,
+                                    sync_scan,
+                                    cx,
+                                )
                             });
                         }
                         this.keep_complete(cx);
@@ -1386,8 +1452,9 @@ impl Detail {
             &self.tracks,
             &self.withheld,
         );
+        let local_scan = self.local_read_scan;
         self.library.update(cx, |library, cx| {
-            library.sync_playlist_tracks(&fresh, Some(&complete), cx);
+            library.sync_playlist_tracks_for_scan(&fresh, Some(&complete), local_scan, cx);
         });
         self.sync_unlisted_count(&fresh.id, cx);
     }
@@ -1507,6 +1574,8 @@ impl Detail {
     fn clear(&mut self) {
         self.task = None;
         self.reload_after_removal = false;
+        self.reload_after_scan = false;
+        self.local_read_scan = None;
         self.fill = None;
         if let Some(request) = self.request.take() {
             request.abort();
@@ -1713,6 +1782,41 @@ fn complete_playlist_snapshot<'a>(
     let mut fresh = playlist.clone();
     fresh.track_count = complete_track_count(raw_track_count, complete.len());
     (fresh, complete)
+}
+
+/// What `Detail::load` should do with a local playlist read before adopting or reconciling it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalReadAction {
+    /// The read matches the active local scan and durable store reconciliation state.
+    Accept,
+    /// A newer local scan is already installed, so retry the read immediately.
+    RetryNow,
+    /// A newer scan reconciled SQLite in the background and is still finishing; wait for it.
+    WaitForScan,
+    /// A newer scan reconciled SQLite but no scan is still running; show the rows without
+    /// reconciling local holds against the mismatched scan.
+    AcceptWithoutReconcile,
+}
+
+/// Classifies a completed local playlist read against the library's installed scan counter, the
+/// captured client's reconciled scan id, and whether a local scan is still running.
+fn local_read_action(
+    started_library_scan: u64,
+    current_library_scan: u64,
+    read_scan: Option<u64>,
+    reconciled_scan: Option<u64>,
+    scanning: bool,
+) -> LocalReadAction {
+    if current_library_scan != started_library_scan {
+        return LocalReadAction::RetryNow;
+    }
+    if read_scan != reconciled_scan {
+        return match scanning {
+            true => LocalReadAction::WaitForScan,
+            false => LocalReadAction::AcceptWithoutReconcile,
+        };
+    }
+    LocalReadAction::Accept
 }
 
 /// The downloaded copy of an album or playlist, which stands in for its page while the provider
@@ -2110,5 +2214,25 @@ mod tests {
             5
         );
         assert_eq!(unlisted_track_count(None, shown.len(), withheld.len()), 5);
+    }
+
+    #[test]
+    fn local_read_action_rejects_or_retries_mismatched_scans() {
+        assert_eq!(
+            local_read_action(1, 1, Some(10), Some(10), false),
+            LocalReadAction::Accept
+        );
+        assert_eq!(
+            local_read_action(1, 2, Some(10), Some(10), false),
+            LocalReadAction::RetryNow
+        );
+        assert_eq!(
+            local_read_action(1, 1, Some(10), Some(11), true),
+            LocalReadAction::WaitForScan
+        );
+        assert_eq!(
+            local_read_action(1, 1, Some(10), Some(11), false),
+            LocalReadAction::AcceptWithoutReconcile
+        );
     }
 }

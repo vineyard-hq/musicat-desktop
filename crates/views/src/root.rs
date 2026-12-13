@@ -20,7 +20,7 @@ use state::{
 use ui::WindowFrame;
 use ui::{
     ActiveTheme as _, Dismiss, Entrance, FORM_CONTEXT, FocusAfterFrame as _, INPUT_CONTEXT, Look,
-    Springs, Sprung, Stillness, Theme, ThemeKind, Themed, clear_listing,
+    Modal, Springs, Sprung, Stillness, Theme, ThemeKind, Themed, clear_listing,
 };
 
 use crate::chrome::{
@@ -646,6 +646,7 @@ impl Root {
         if !can_open_page(
             self.signing_in,
             self.screens.settings_open,
+            Modal::any_open(window, cx),
             &window.context_stack(),
         ) {
             return;
@@ -1910,7 +1911,7 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(|this, _: &ToggleFullscreen, _, cx| this.toggle_fullscreen(cx)))
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(|_: &CloseWindow, window, cx| ui::request_window_close(window, cx))
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleWindowFullscreen, window, _| window.toggle_fullscreen())
@@ -1968,10 +1969,15 @@ impl Render for Root {
     }
 }
 
-/// Whether a page navigation shortcut may run: not during sign-in, not while settings are
-/// open, and not while a modal, form, quick search or cover viewer holds focus.
-fn can_open_page(signing_in: bool, settings_open: bool, contexts: &[KeyContext]) -> bool {
-    if signing_in || settings_open {
+/// Whether a page navigation shortcut may run: not during sign-in, not while settings or a
+/// modal are open, and not while an input, form, quick search or cover viewer holds focus.
+fn can_open_page(
+    signing_in: bool,
+    settings_open: bool,
+    modal_open: bool,
+    contexts: &[KeyContext],
+) -> bool {
+    if signing_in || settings_open || modal_open {
         return false;
     }
     !contexts.iter().any(|context| {
@@ -2076,9 +2082,32 @@ mod tests {
 
     #[test]
     fn page_shortcuts_respect_sign_in_and_modal_focus() {
-        assert!(can_open_page(false, false, &contexts(&["Workspace"])));
-        assert!(!can_open_page(true, false, &contexts(&["Workspace"])));
-        assert!(!can_open_page(false, true, &contexts(&["Workspace"])));
+        assert!(can_open_page(
+            false,
+            false,
+            false,
+            &contexts(&["Workspace"])
+        ));
+        assert!(!can_open_page(
+            true,
+            false,
+            false,
+            &contexts(&["Workspace"])
+        ));
+        assert!(!can_open_page(
+            false,
+            true,
+            false,
+            &contexts(&["Workspace"])
+        ));
+        // A confirmation modal without a focus handle (such as Recents' Clear history dialog)
+        // leaves only Workspace in the context stack and must still block Ctrl+1 navigation.
+        assert!(!can_open_page(
+            false,
+            false,
+            true,
+            &contexts(&["Workspace"])
+        ));
         for modal in [
             INPUT_CONTEXT,
             FORM_CONTEXT,
@@ -2087,7 +2116,7 @@ mod tests {
             COVER_VIEWER_CONTEXT,
         ] {
             assert!(
-                !can_open_page(false, false, &contexts(&["Workspace", modal])),
+                !can_open_page(false, false, false, &contexts(&["Workspace", modal])),
                 "page shortcut should be blocked under {modal}"
             );
         }
