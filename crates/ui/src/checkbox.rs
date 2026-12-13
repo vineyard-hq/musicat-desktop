@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Div, ElementId, Interactivity, SharedString, Stateful, StyleRefinement,
-    Window, div, px, svg,
+    App, BoxShadow, ClickEvent, Div, ElementId, FocusHandle, Interactivity, Pixels, SharedString,
+    Stateful, StyleRefinement, Window, div, point, px, svg,
 };
 
 use crate::metrics::Text;
@@ -11,6 +11,8 @@ use crate::theme::ActiveTheme as _;
 const SCALE: f32 = 0.66;
 const MARK: f32 = 0.68;
 const GAP: f32 = 8.;
+/// How far the ring a keyboard focus draws reaches beyond the checkbox and its label.
+const RING: Pixels = px(2.);
 
 type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -25,6 +27,7 @@ pub struct Checkbox {
     name: Option<SharedString>,
     /// Whether the checkbox is its own node in the accessibility tree.
     announced: bool,
+    focus: Option<FocusHandle>,
     on_click: Option<Click>,
 }
 
@@ -41,6 +44,7 @@ impl Checkbox {
             label: None,
             name: None,
             announced: true,
+            focus: None,
             on_click: None,
         }
     }
@@ -61,6 +65,13 @@ impl Checkbox {
     /// elsewhere in the row or that has none.
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Lets the keyboard reach the checkbox through `focus`, so a form can place it in its Tab
+    /// order and Space toggles it. A ring shows the focus when it came from the keyboard.
+    pub fn focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
         self
     }
 
@@ -100,6 +111,7 @@ impl RenderOnce for Checkbox {
             label,
             name,
             announced,
+            focus,
             on_click,
         } = self;
         let theme = *cx.theme();
@@ -176,6 +188,18 @@ impl RenderOnce for Checkbox {
             .text_color(theme.foreground)
             .when(disabled, |this| this.opacity(0.4))
             .when(!disabled, |this| this.cursor_pointer())
+            .when_some(focus.filter(|_| !disabled), |this, focus| {
+                let ring = BoxShadow {
+                    color: theme.primary,
+                    offset: point(Pixels::ZERO, Pixels::ZERO),
+                    blur_radius: Pixels::ZERO,
+                    spread_radius: RING,
+                    inset: false,
+                };
+                this.track_focus(&focus)
+                    .rounded(radius)
+                    .focus_visible(move |style| style.shadow(vec![ring]))
+            })
             .child(square)
             .children(label.map(|label| div().child(label)));
 
