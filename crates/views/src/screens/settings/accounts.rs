@@ -185,12 +185,14 @@ impl SettingsView {
 
     /// The row that opens the streaming services page. It ends in the mark of every service:
     /// the one in use in its brand colour, the others with an account in the foreground, and
-    /// the rest faint. Screen readers hear the service in use, or guest mode when that is what
+    /// the rest faint. A tight column leaves the faint marks out, so the strip never runs over
+    /// the row's name. Screen readers hear the service in use, or guest mode when that is what
     /// plays, as the row's description.
-    pub(super) fn accounts_link_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn accounts_link_row(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let cards = self.account_cards(cx);
         let faint = theme.muted_foreground.opacity(UNUSED_MARK);
+        let tight = !super::Layout::of(window, cx).room().fits(Room::Snug);
         let current = cards.iter().find_map(|card| match card {
             Card::Offline { active: true } => Some(t!("login-offline-title")),
             Card::Account(account) if account.active => Some(match account.guest {
@@ -201,6 +203,14 @@ impl SettingsView {
         });
         let marks = cards
             .iter()
+            .filter(|card| {
+                !tight
+                    || match card {
+                        Card::Account(account) => account.active || account.stored,
+                        Card::Offline { active } => *active,
+                        Card::SoundCloud => false,
+                    }
+            })
             .map(|card| match card {
                 Card::SoundCloud => (ProviderMark::Other.logo(), faint),
                 Card::Account(account) => {
@@ -315,7 +325,7 @@ impl SettingsView {
     }
 
     /// The row that opens the music folders page, saying how many folders it watches.
-    pub(super) fn local_folder_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn local_folder_row(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let paths = self.session.read(cx).local_paths().len();
         let value = match paths {
             0 => t!("settings-local-folder-empty"),
@@ -324,7 +334,10 @@ impl SettingsView {
 
         Button::new("music-folders")
             .label(t!("settings-music-folders"))
-            .detail(value)
+            .map(|row| match super::Layout::of(window, cx).room() {
+                Room::Tight => row.aria_description(value),
+                _ => row.detail(value),
+            })
             .drill(cx)
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::MusicFolders), cx))
             .into_any_element()

@@ -1,9 +1,12 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{AnyElement, AnyView, App, Context, Entity, FocusHandle, Render, Window, div};
+use gpui::{
+    AnyElement, AnyView, App, Context, Entity, FocusHandle, Render, ScrollHandle, Window, div,
+};
 use i18n::t;
+use input::{NextSettingsTab, PreviousSettingsTab, SETTINGS_CONTEXT};
 use router::{Destination, SettingsPage, SettingsTab, navigate};
-use ui::{ActiveTheme as _, Button, Modal};
+use ui::{ActiveTheme as _, Button, Modal, Scrollbar, Scroller};
 
 use super::layout::Nav;
 use super::{Layout, SettingsView};
@@ -11,10 +14,11 @@ use crate::screens::equalizer::EqualizerView;
 use crate::shared::nav::{nav_icon, nav_row};
 
 /// The dialog settings open in, centred over the page they were opened on: the search and the
-/// categories in a column of their own, and the page of the category on show beside them. A
-/// dialog too narrow for that column puts the search across its top and the categories in a
-/// rail of icons. Escape, the close button and a click outside step out of whatever is open
-/// inside it first, and close it once nothing is, back onto the page beneath.
+/// categories in a sidebar flush beside the page of the category on show, the way the app's
+/// own sidebar stands beside its pages. A dialog whose sidebar would crowd the page puts the
+/// search across its top and the categories in a rail of icons. Escape, the close button and a
+/// click outside step out of whatever is open inside it first, and close it once nothing is,
+/// back onto the page beneath.
 pub struct SettingsModal {
     view: Entity<SettingsView>,
     /// The equalizer's page, which opens from Sound in the same pane.
@@ -25,6 +29,8 @@ pub struct SettingsModal {
     /// What holds the keyboard while the equalizer is on show, since its page has no focus of
     /// its own to hold it in the dialog.
     focus: FocusHandle,
+    /// Scrolls the categories where the dialog is too short to show them all.
+    scrollbar: Entity<Scrollbar>,
 }
 
 impl SettingsModal {
@@ -36,11 +42,13 @@ impl SettingsModal {
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         cx.observe(&router::trail(cx), |_, _, cx| cx.notify())
             .detach();
+        let me = cx.entity_id();
         Self {
             view,
             equalizer,
             calm: None,
             focus: cx.focus_handle(),
+            scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).passive().watching(me)),
         }
     }
 
@@ -53,8 +61,39 @@ impl SettingsModal {
         }
     }
 
-    /// The categories as buttons, the one on show chosen. A search chooses none, since its
-    /// results come from all of them.
+    /// Keyboard navigation follows the same categories the listener can see.
+    fn tabs(cx: &App) -> Vec<SettingsTab> {
+        let studio = super::studio::uploads_open(cx);
+        SettingsTab::ALL
+            .into_iter()
+            .filter(|tab| *tab != SettingsTab::Studio || studio)
+            .collect()
+    }
+
+    /// Steps from the current tab, including from a drill-in or the equalizer, wrapping at either end.
+    fn step(&self, forward: bool, cx: &mut Context<Self>) {
+        let view = self.view.read(cx);
+        if view.grabbed || view.recording.is_some() || view.popovers.any() {
+            return;
+        }
+        let Some(page) = router::trail(cx).read(cx).current().settings_page() else {
+            return;
+        };
+        let tabs = Self::tabs(cx);
+        let Some(at) = tabs.iter().position(|tab| *tab == page.tab()) else {
+            return;
+        };
+        let next = match forward {
+            true => (at + 1) % tabs.len(),
+            false => (at + tabs.len() - 1) % tabs.len(),
+        };
+        self.scrollbar.read(cx).scroll().scroll_to_item(next);
+        self.view.update(cx, |view, cx| view.clear_search(cx));
+        navigate(Destination::Settings(tabs[next].lead()), cx);
+    }
+
+    /// The categories as buttons, the one on show lit as the app's sidebar lights the page that
+    /// is open. A search chooses none, since its results come from all of them.
     fn categories(&self, nav: Nav, cx: &mut Context<Self>) -> Vec<Button> {
         let theme = *cx.theme();
         let chosen = match self.view.read(cx).searching() {
@@ -66,18 +105,14 @@ impl SettingsModal {
                 .map(SettingsPage::tab),
         };
         let calm = self.calm;
-        // Studio holds the library owner's tools, so only an account that may use them sees it
-        let studio = super::studio::uploads_open(cx);
-        let tabs: Vec<SettingsTab> = SettingsTab::ALL
-            .into_iter()
-            .filter(|tab| *tab != SettingsTab::Studio || studio)
-            .collect();
+        let tabs = Self::tabs(cx);
         let count = tabs.len();
         let accent = theme.sidebar_accent;
 
         tabs.into_iter()
             .enumerate()
             .map(|(index, tab)| {
+                let on = chosen == Some(tab);
                 let button = match nav {
                     Nav::Column => nav_row(tab.id(), tab.key(), theme.muted_foreground, accent)
                         .icon(tab.icon())
@@ -90,9 +125,17 @@ impl SettingsModal {
                         accent,
                     ),
                 };
+                // the chosen category is announced as selected but lit, not filled, the way the
+                // sidebar marks where the app is
                 button
                     .tab()
-                    .selected(chosen == Some(tab))
+                    .selected(on)
+                    .backgroundless()
+                    .lit(on, accent)
+                    .tint(match on {
+                        true => theme.foreground,
+                        false => theme.muted_foreground,
+                    })
                     .aria_position_in_set(index + 1)
                     .aria_size_of_set(count)
                     .when(calm == Some(tab), Button::hoverless)
@@ -116,47 +159,70 @@ impl Render for SettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = Layout::of(window, cx);
         let theme = *cx.theme();
+        let metrics = theme.metrics;
+        let gutter = layout.gutter;
         let search = self
             .view
             .update(cx, |view, cx| view.search_field(window, cx));
         let categories = self.categories(layout.nav, cx);
+        // a list cut short by a short dialog fades at the end that has more, so it reads as one
+        // that scrolls
         let list = div()
             .id("settings-categories")
             .role(Role::TabList)
             .aria_label(t!("nav-settings"))
-            .flex()
-            .flex_col()
-            .gap_px()
+            .relative()
+            .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .children(categories);
+            .w_full()
+            .child(
+                Scroller::new("settings-categories-scroll", &self.scrollbar)
+                    .fade_ends(metrics.pad * 2.)
+                    .flex()
+                    .flex_col()
+                    .gap_px()
+                    .map(|list| match layout.nav {
+                        Nav::Column => list.px(gutter).pb(gutter),
+                        Nav::Rail => list.items_center().py(metrics.pad),
+                    })
+                    .children(categories),
+            );
         let page: AnyView = match router::trail(cx).read(cx).current() {
             Destination::Equalizer => self.equalizer.clone().into(),
             _ => self.view.clone().into(),
         };
-        let pad = theme.metrics.pad;
         let close = {
             let (view, equalizer) = (self.view.clone(), self.equalizer.clone());
             Button::new("settings-close")
                 .icon("icons/x.svg")
                 .small()
                 .ghost()
+                .tint(theme.muted_foreground)
                 .tooltip("settings-close")
                 .on_click(move |_, _, cx| dismiss(&view, &equalizer, cx))
         };
-        // the page stands inset on a surface of its own, the categories on the dialog itself
-        let pane = div().flex_1().min_w_0().h_full().p(pad).child(
-            div()
-                .relative()
-                .size_full()
-                .overflow_hidden()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .child(page)
-                .child(div().absolute().top(pad).right(pad).child(close)),
-        );
+        // the page stands flush on the main surface, a hairline from the sidebar, with the close
+        // button at the end of the line the title and the search share
+        let radius = ui::corners(theme.radius);
+        let pane = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(theme.background)
+            .rounded_br(radius)
+            .when(layout.nav == Nav::Column, |pane| pane.rounded_tr(radius))
+            .border_color(theme.sidebar_border)
+            .border_l_1()
+            .when(layout.nav == Nav::Rail, |pane| pane.border_t_1())
+            .child(page)
+            .child(
+                div()
+                    .absolute()
+                    .top(gutter + (metrics.field - metrics.control_small) / 2.)
+                    .right(gutter)
+                    .child(close),
+            );
 
         let body: AnyElement = match layout.nav {
             Nav::Column => div()
@@ -169,11 +235,9 @@ impl Render for SettingsModal {
                         .h_full()
                         .flex()
                         .flex_col()
-                        .gap(pad * 2.)
-                        .p(pad * 2.)
-                        .pr(pad)
-                        .child(search)
-                        .child(list.flex_1()),
+                        .gap(metrics.pad * 1.5)
+                        .child(div().flex_none().px(gutter).pt(gutter).child(search))
+                        .child(list),
                 )
                 .child(pane)
                 .into_any_element(),
@@ -181,7 +245,7 @@ impl Render for SettingsModal {
                 .flex()
                 .flex_col()
                 .size_full()
-                .child(div().flex_none().p(pad * 2.).pb(pad).child(search))
+                .child(div().flex_none().p(gutter).child(search))
                 .child(
                     div()
                         .flex()
@@ -194,8 +258,6 @@ impl Render for SettingsModal {
                                 .h_full()
                                 .flex()
                                 .flex_col()
-                                .items_center()
-                                .py(pad)
                                 .child(list),
                         )
                         .child(pane),
@@ -206,7 +268,18 @@ impl Render for SettingsModal {
         let view = self.view.clone();
         let equalizer = self.equalizer.clone();
         Modal::new("settings-dialog", t!("nav-settings"))
-            .pane(div().size_full().track_focus(&self.focus).child(body))
+            .bg(theme.sidebar)
+            .pane(
+                div()
+                    .size_full()
+                    .track_focus(&self.focus)
+                    .key_context(SETTINGS_CONTEXT)
+                    .on_action(cx.listener(|this, _: &NextSettingsTab, _, cx| this.step(true, cx)))
+                    .on_action(
+                        cx.listener(|this, _: &PreviousSettingsTab, _, cx| this.step(false, cx)),
+                    )
+                    .child(body),
+            )
             .on_dismiss(move |_, _, cx| dismiss(&view, &equalizer, cx))
             .w(layout.dialog.width)
             .h(layout.dialog.height)

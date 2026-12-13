@@ -200,6 +200,7 @@ impl SettingsView {
 
         let picker = Picker::new(TYPEFACES, &self.popovers, current)
             .name(t!("settings-typeface"))
+            .max_w(Picker::WIDE)
             .width(Picker::WIDE)
             .menu(self.typefaces.menu("typefaces-menu", Picker::WIDE))
             .items(items)
@@ -290,15 +291,17 @@ impl SettingsView {
             t!("settings-blur-title"),
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .children(window.into_iter().chain([interface])),
         )
+        .wide()
         .into_any_element()
     }
 
     /// The text in one row: the size's stepper, then the typeface's picker.
-    pub(super) fn font_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn font_row(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let look = self.look(cx);
         let overrides = self.settings.read(cx).theme_overrides();
@@ -326,15 +329,23 @@ impl SettingsView {
             Theme::set(Look { font, ..look }, &overrides, cx);
             cx.notify();
         }));
+        let tight = super::Layout::of(window, cx).room() == ui::Room::Tight;
         let actions = div()
             .flex()
-            .items_center()
+            .map(|row| match tight {
+                true => row.flex_col().items_start(),
+                false => row.items_center(),
+            })
             .gap_3()
             .child(size)
-            .child(ui::Separator::vertical().h(theme.metrics.control_small * SEPARATOR))
+            .when(!tight, |row| {
+                row.child(ui::Separator::vertical().h(theme.metrics.control_small * SEPARATOR))
+            })
             .child(typeface);
 
-        Row::new(t!("settings-typeface"), actions).into_any_element()
+        Row::new(t!("settings-typeface"), actions)
+            .wide()
+            .into_any_element()
     }
 
     /// One card per icon pack, its thumbnail drawn with five of the pack's own glyphs.

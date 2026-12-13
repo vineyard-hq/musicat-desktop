@@ -82,8 +82,14 @@ impl SettingsView {
 
         Row::new(
             t!("settings-group-background"),
-            div().flex().items_center().gap_2().children([field, drift]),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children([field, drift]),
         )
+        .wide()
         .into_any_element()
     }
 

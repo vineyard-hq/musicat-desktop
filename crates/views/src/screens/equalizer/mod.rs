@@ -460,13 +460,10 @@ impl EqualizerView {
             .large()
             .left()
             .width(width)
-            .map(|picker| match room {
-                Room::Wide | Room::Vast | Room::Grand => picker.w(width),
-                Room::Roomy => picker.flex_1().min_w_0(),
-                Room::Tight | Room::Snug => match advanced {
-                    true => picker.w_full(),
-                    false => picker.flex_1().min_w_0(),
-                },
+            .map(|picker| match (advanced, room) {
+                (true, Room::Wide | Room::Vast | Room::Grand) => picker.w(width),
+                (true, Room::Tight | Room::Snug) => picker.w_full(),
+                _ => picker.flex_1().min_w_0(),
             });
         let action = |id: &'static str, icon: &'static str, tooltip: &'static str| {
             Button::new(id).ghost().icon(icon).tooltip(tooltip)

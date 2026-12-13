@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, MouseUpEvent, SharedString, div};
+use gpui::{AnyElement, App, Context, MouseUpEvent, SharedString, Window, div};
 use i18n::t;
 use music::drm::Origin;
 use music::features::{AiMarks, SkipSegments, Transcodes};
@@ -145,7 +145,7 @@ impl SettingsView {
 
     /// How many gigabytes the cache of played tracks may take, as a slider with the size before
     /// it. The label follows a drag at once, and the limit changes when the drag lets go.
-    pub(super) fn cache_size_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn cache_size_row(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let (low, high) = state::CACHE_GB_RANGE;
         let current = self
@@ -163,7 +163,10 @@ impl SettingsView {
                     .flex_none()
                     .w(theme.metrics.cover * SLEEP_LABEL)
                     .whitespace_nowrap()
-                    .text_right(),
+                    .when(
+                        super::Layout::of(window, cx).room().fits(ui::Room::Snug),
+                        |label| label.text_right(),
+                    ),
             )
             .child(
                 div()
@@ -337,7 +340,7 @@ impl SettingsView {
     /// The sleep timer as a slider in its row with the time it is set to before it: off at the
     /// left, end of track at the right, minutes in between with the quarter hours widened. The
     /// label follows a drag at once, and the timer is armed when the drag lets go.
-    pub(super) fn sleep_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn sleep_row(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let current = self
             .pending_sleep
@@ -353,7 +356,10 @@ impl SettingsView {
                     .flex_none()
                     .w(theme.metrics.cover * SLEEP_LABEL)
                     .whitespace_nowrap()
-                    .text_right()
+                    .when(
+                        super::Layout::of(window, cx).room().fits(ui::Room::Snug),
+                        |label| label.text_right(),
+                    )
                     .text_color(match current {
                         Some(_) => theme.foreground,
                         None => theme.muted_foreground,

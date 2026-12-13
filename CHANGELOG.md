@@ -61,6 +61,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Manage your Musicat downloads and cached audio in Settings → Playback under Storage.
 - Logging out asks before deleting this device's downloads, cached audio and saved pages.
 - Search shows a more compact Best match with larger artwork and a three-song preview.
+- Switch Settings categories with Ctrl+Tab or Ctrl+Shift+Tab and read long labels in narrow windows.
 - Musicat now uses SF Pro at 15 px by default.
 - Buttons leave more room between their icon and their label.
 - Settings group each section's options on a panel under its heading, with less empty space, and pages use more of the dialog's width.

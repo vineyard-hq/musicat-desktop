@@ -88,7 +88,7 @@ impl SettingsView {
         Toasts::show(Outcome::Done, "toast-cover-server-saved", cx);
     }
 
-    /// The switch at the Discord page's title that puts the playing track on the profile.
+    /// The switch at the Discord section's title that puts the playing track on the profile.
     pub(super) fn discord_switch(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = self.settings.read(cx).discord_presence();
 
@@ -213,7 +213,7 @@ impl SettingsView {
             .gap_2()
             .children(shown.into_iter().chain(quiet))
             .flex_wrap()
-            .pt(cx.theme().metrics.pad)
+            .py(cx.theme().metrics.pad * 1.5)
             .into_any_element()
     }
 }

@@ -259,12 +259,13 @@ impl Render for NowPlayingPreview {
 }
 
 /// How wide the miniature stands beside the page's settings, or `None` where the column has no
-/// room for both and the miniature stands over them, as wide as the column.
+/// room for both and the miniature stands over them, as wide as the column. Only a wide column
+/// leaves the settings beside it room for their labels and controls on one line.
 pub(in crate::screens::settings) fn beside(window: &Window, cx: &gpui::App) -> Option<Pixels> {
     let layout = Layout::of(window, cx);
     layout
         .room()
-        .fits(Room::Roomy)
+        .fits(Room::Wide)
         .then(|| (layout.width * SIDE_SHARE).round())
 }
 

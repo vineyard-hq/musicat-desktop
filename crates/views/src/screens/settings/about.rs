@@ -272,7 +272,7 @@ impl SettingsView {
             .child(
                 Label::new(t!("common-sonora"))
                     .title()
-                    .heading("settings-about-name", 2),
+                    .heading("settings-about-name", 3),
             )
     }
 
@@ -301,7 +301,7 @@ impl SettingsView {
             .eyebrow()
             .flex_1()
             .min_w_0()
-            .heading("settings-team", 2);
+            .heading("settings-team", 3);
 
         let members = div()
             .grid()

@@ -386,6 +386,7 @@ pub(in crate::screens::settings) fn preview(
         .role(Role::Group)
         .aria_label(t!("settings-discord-preview"))
         .w(CARD_WIDTH)
+        .max_w_full()
         .p(CARD_PAD)
         .flex()
         .flex_col()

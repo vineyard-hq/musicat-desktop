@@ -17,7 +17,9 @@ const DASH: Pixels = px(6.);
 const DASH_GAP: Pixels = px(4.);
 const DASH_WIDTH: Pixels = px(1.);
 
-/// A setting label and control with optional hints, warning and live status.
+/// A setting label and control with optional hints, warning and live status. The label wraps
+/// rather than cuts, and where the column is too narrow for both on one line the control stands
+/// under the label, all but a switch, which always stays at the end of the line.
 /// The caller names and disables the control separately from the label.
 #[derive(IntoElement)]
 pub(crate) struct Row {
@@ -28,6 +30,19 @@ pub(crate) struct Row {
     control: AnyElement,
     disabled: bool,
     yielding: bool,
+    /// How the control keeps to the label's line as the column narrows.
+    fit: Fit,
+}
+
+/// How a row's control keeps to the label's line as the column narrows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// Always beside the label, as a switch.
+    Inline,
+    /// Beside the label while both fit on one line.
+    Usual,
+    /// Beside the label only in a roomy column, for a control as wide as a few buttons.
+    Wide,
 }
 
 impl Row {
@@ -40,14 +55,15 @@ impl Row {
             control: control.into_any_element(),
             disabled: false,
             yielding: false,
+            fit: Fit::Usual,
         }
     }
 
     /// A row that turns its setting on and off with `switch`, which screen readers hear by the
-    /// row's title.
+    /// row's title. The switch stays beside the label however narrow the column.
     pub(crate) fn switch(title: SharedString, switch: Switch) -> Self {
         let switch = switch.name(title.clone());
-        Self::new(title, switch)
+        Self::new(title, switch).inline()
     }
 
     /// A picker named for the setting it changes.
@@ -55,9 +71,24 @@ impl Row {
         Self::new(title.clone(), picker.name(title))
     }
 
-    /// A segmented choice named for the setting it changes.
+    /// A segmented choice named for the setting it changes, which stands under the label once
+    /// the column is no longer roomy.
     pub(crate) fn tabs(title: SharedString, tabs: TabBar) -> Self {
-        Self::new(title.clone(), tabs.name(title))
+        Self::new(title.clone(), tabs.name(title).max_w_full()).wide()
+    }
+
+    /// Keeps the control beside the label however narrow the column, for one as small as a
+    /// switch.
+    pub(crate) fn inline(mut self) -> Self {
+        self.fit = Fit::Inline;
+        self
+    }
+
+    /// Puts the control under the label once the column is no longer roomy, for one as wide as
+    /// a few buttons or chips side by side.
+    pub(crate) fn wide(mut self) -> Self {
+        self.fit = Fit::Wide;
+        self
     }
 
     /// Lets the control give up width before the label does, for a text field that still works
@@ -106,7 +137,7 @@ impl Row {
 }
 
 impl RenderOnce for Row {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             title,
             detail,
@@ -115,8 +146,16 @@ impl RenderOnce for Row {
             control,
             disabled,
             yielding,
+            fit,
         } = self;
         let theme = *cx.theme();
+        let room = super::Layout::of(window, cx).room();
+        let stacked = match fit {
+            Fit::Inline => false,
+            Fit::Usual => yielding && !room.fits(Room::Snug),
+            Fit::Wide => !room.fits(Room::Roomy),
+        };
+        let wrap = fit == Fit::Usual && !yielding;
         let info = detail.map(|detail| {
             ui::Hint::new(
                 SharedString::from(format!("settings-row-detail-{title}")),
@@ -133,18 +172,22 @@ impl RenderOnce for Row {
 
         div()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_4()
+            .map(|row| match stacked {
+                true => row.flex_col().items_start().gap_2(),
+                false => row.items_center().justify_between().gap_4(),
+            })
+            .when(wrap, |row| row.flex_wrap().gap_y_1())
             .min_h(theme.metrics.row)
             .py(theme.metrics.pad * 0.75)
             .when(disabled, |this| this.text_color(theme.muted_foreground))
             .child(
                 div()
-                    .map(|this| match yielding {
-                        true => this.flex_none(),
-                        false => this.flex_1().min_w_0(),
+                    .map(|this| match (yielding, stacked) {
+                        (_, true) => this.w_full(),
+                        (true, false) => this.flex_none(),
+                        (false, false) => this.flex_1().min_w_0(),
                     })
+                    .when(wrap, |label| label.min_w(theme.metrics.cover))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -157,8 +200,7 @@ impl RenderOnce for Row {
                             .child(
                                 Label::new(title.clone())
                                     .spoken(SharedString::from(format!("settings-row-{title}")))
-                                    .min_w_0()
-                                    .truncate(),
+                                    .min_w_0(),
                             )
                             .children(info),
                     )
@@ -167,7 +209,6 @@ impl RenderOnce for Row {
                             .id(SharedString::from(format!("settings-row-status-{title}")))
                             .role(Role::Paragraph)
                             .aria_label(status.clone())
-                            .pr_8()
                             .text_size(theme.text(ui::Text::Small))
                             .text_color(theme.muted_foreground)
                             .child(status)
@@ -175,11 +216,14 @@ impl RenderOnce for Row {
             )
             .child(
                 div()
-                    .map(|this| match yielding {
-                        true => this.flex_1().min_w_0().flex().justify_end(),
-                        false => this.flex_none(),
+                    .map(|this| match (yielding, stacked) {
+                        (true, true) => this.w_full(),
+                        (true, false) => this.flex_1().min_w_0().justify_end(),
+                        (false, true) => this.max_w_full(),
+                        (false, false) => this.flex_none().max_w_full(),
                     })
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .children(warning)
@@ -365,13 +409,35 @@ impl RenderOnce for DashedOutline {
     }
 }
 
-/// The grid option cards stand in: `columns` across where the page is wide, fewer as it narrows.
-pub(super) fn grid(columns: u16, window: &Window, cx: &App) -> Div {
-    let columns = match super::Layout::of(window, cx).room() {
-        Room::Tight => columns.min(2),
-        Room::Snug => columns.min(3),
-        Room::Roomy => columns.min(4),
-        Room::Wide | Room::Vast | Room::Grand => columns,
+/// The grid `count` option cards stand in: all across where the page is wide, fewer as it
+/// narrows, avoiding a single card on the last line where possible.
+pub(super) fn grid(count: u16, window: &Window, cx: &App) -> Div {
+    let most = match super::Layout::of(window, cx).room() {
+        Room::Tight => 2,
+        Room::Snug => 3,
+        Room::Roomy => 4,
+        Room::Wide | Room::Vast | Room::Grand => count,
     };
-    div().grid().grid_cols(columns.max(1)).gap_3()
+    div().grid().grid_cols(balanced(count, most)).gap_3()
+}
+
+/// How many of `count` cards stand across when at most `most` fit: as many as fit, less as
+/// many as it takes for the last line to hold more than one, down to two across.
+fn balanced(count: u16, most: u16) -> u16 {
+    let mut across = most.min(count).max(1);
+    while across > 2 && count % across == 1 {
+        across -= 1;
+    }
+    across
+}
+
+#[cfg(test)]
+mod tests {
+    use super::balanced;
+
+    #[test]
+    fn four_cards_split_evenly_when_only_three_fit() {
+        assert_eq!(balanced(4, 3), 2);
+        assert_eq!(balanced(4, 4), 4);
+    }
 }
