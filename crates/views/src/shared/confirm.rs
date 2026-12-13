@@ -180,7 +180,14 @@ impl Confirm {
                         Ok((failed, deleted)) => {
                             if !deleted.is_empty()
                                 && let Some(current) = cx.update(|cx| {
-                                    try_apply_deleted(&library, &playback, epoch, &deleted, cx)
+                                    with_local_epoch(&library, epoch, cx, |cx| {
+                                        library.update(cx, |library, cx| {
+                                            library.hide_local_tracks(&deleted, cx);
+                                        });
+                                        playback.update(cx, |playback, cx| {
+                                            playback.remove_from_queue(&deleted, cx);
+                                        });
+                                    })
                                 })
                             {
                                 reconcile_deleted(deleted, current, library, playback, io, cx)
@@ -270,27 +277,46 @@ enum PathState {
     Unresolved,
 }
 
-/// Applies deleted local track removals when the local shelf epoch still matches `expected`,
-/// returning the newer epoch otherwise.
-fn try_apply_deleted(
+/// Runs `apply` when the local shelf epoch still matches `expected`, returning the newer epoch
+/// otherwise.
+fn with_local_epoch(
     library: &Entity<Library>,
-    playback: &Entity<Playback>,
     expected: u64,
-    ids: &[TrackId],
     cx: &mut App,
+    apply: impl FnOnce(&mut App),
 ) -> Option<u64> {
     let current = library.read(cx).shelf_epoch(Shelf::Local);
     if current != expected {
         return Some(current);
     }
-    library.update(cx, |library, cx| library.hide_local_tracks(ids, cx));
-    playback.update(cx, |playback, cx| playback.remove_from_queue(ids, cx));
+    apply(cx);
     None
 }
 
-/// Rechecks deleted local track paths off-thread against the current local epoch, applying
-/// confirmed-missing IDs to both library and queue and surfacing a retry toast for any that
-/// could not be verified.
+/// Records an on-disk check for `id`, returning `true` when the track is confirmed missing and
+/// should be hidden in the library.
+fn record_path_state(
+    id: &TrackId,
+    state: PathState,
+    missing: &mut Vec<TrackId>,
+    unresolved: &mut Vec<TrackId>,
+) -> bool {
+    match state {
+        PathState::Missing => {
+            missing.push(id.clone());
+            true
+        }
+        PathState::Keep => false,
+        PathState::Unresolved => {
+            unresolved.push(id.clone());
+            false
+        }
+    }
+}
+
+/// Rechecks deleted local track paths off-thread against the current local epoch, hiding
+/// confirmed-missing IDs in the library promptly, removing them from the queue in one batch,
+/// and surfacing a retry toast for any that could not be verified.
 async fn reconcile_deleted(
     ids: Vec<TrackId>,
     mut current: u64,
@@ -299,31 +325,47 @@ async fn reconcile_deleted(
     io: Io,
     cx: &mut AsyncApp,
 ) {
-    // A new scan may have seen a replacement at the same path. Apply each check before
-    // inspecting the next file in the batch.
-    let mut unresolved = Vec::new();
-    for id in ids {
-        loop {
+    // A new scan may have seen a replacement at the same path. Hide confirmed-missing tracks in
+    // the library promptly, then remove them from the queue in one batch so playback never
+    // advances into another pending deleted track. Restart the pass if the epoch changes so
+    // stale results never remove a replacement.
+    let unresolved = 'pass: loop {
+        let mut missing = Vec::new();
+        let mut unresolved = Vec::new();
+        for id in &ids {
             let candidate = id.clone();
-            match io
+            let state = io
                 .spawn_blocking(move || check_deleted_path(&candidate, Path::try_exists))
                 .await
-            {
-                Ok(PathState::Missing) => {}
-                Ok(PathState::Keep) => break,
-                Ok(PathState::Unresolved) | Err(_) => {
-                    unresolved.push(id);
-                    break;
-                }
+                .unwrap_or(PathState::Unresolved);
+            if !record_path_state(id, state, &mut missing, &mut unresolved) {
+                continue;
             }
-            let Some(next) = cx.update(|cx| {
-                try_apply_deleted(&library, &playback, current, std::slice::from_ref(&id), cx)
-            }) else {
-                break;
-            };
-            current = next;
+            if let Some(next) = cx.update(|cx| {
+                with_local_epoch(&library, current, cx, |cx| {
+                    library.update(cx, |library, cx| {
+                        library.hide_local_tracks(std::slice::from_ref(id), cx);
+                    });
+                })
+            }) {
+                current = next;
+                continue 'pass;
+            }
         }
-    }
+        if let Some(next) = cx.update(|cx| {
+            with_local_epoch(&library, current, cx, |cx| {
+                if !missing.is_empty() {
+                    playback.update(cx, |playback, cx| {
+                        playback.remove_from_queue(&missing, cx);
+                    });
+                }
+            })
+        }) {
+            current = next;
+            continue 'pass;
+        }
+        break unresolved;
+    };
     if !unresolved.is_empty() {
         log::warn!("local: could not verify some deleted track files");
         cx.update(|cx| show_reconcile_failed(unresolved, library, playback, io, cx));
@@ -390,5 +432,28 @@ mod tests {
             check_deleted_path(&TrackId::Provider("song".into()), |_| Ok(false)),
             PathState::Keep
         );
+    }
+
+    #[test]
+    fn record_path_state_partitions_missing_and_unresolved() {
+        let current = TrackId::Local("/music/current.flac".into());
+        let next = TrackId::Local("/music/next.flac".into());
+        let kept = TrackId::Local("/music/kept.flac".into());
+        let unknown = TrackId::Local("/music/unknown.flac".into());
+        let mut missing = Vec::new();
+        let mut unresolved = Vec::new();
+        for (id, state, hide) in [
+            (&current, PathState::Missing, true),
+            (&kept, PathState::Keep, false),
+            (&unknown, PathState::Unresolved, false),
+            (&next, PathState::Missing, true),
+        ] {
+            assert_eq!(
+                record_path_state(id, state, &mut missing, &mut unresolved),
+                hide
+            );
+        }
+        assert_eq!(missing, [current, next]);
+        assert_eq!(unresolved, [unknown]);
     }
 }
