@@ -19,7 +19,7 @@ use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 
 /// How many results the powerbar lists, taken from the top of the ranked search.
-const MAX_HITS: usize = 8;
+const MAX_HITS: usize = 7;
 /// Maximum width of the title bar field and its dropdown, in covers.
 const WIDTH: f32 = 3.2;
 /// How tall the results may grow, as a share of the room under the title bar, before they scroll.
