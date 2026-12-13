@@ -330,7 +330,8 @@ impl Root {
         let quick = cx.new(searcher);
         let powerbar = Powerbar::entity(quick, queries.clone(), window, playback.clone(), cx);
         cx.subscribe(&powerbar, |this, _, event, cx| match event {
-            PowerbarEvent::Search(query) => this.search_for(query, cx),
+            PowerbarEvent::Search(query) => this.search_for(query, None, cx),
+            PowerbarEvent::Submit { query, quick } => this.search_for(query, Some(quick), cx),
         })
         .detach();
         let genres = cx.new(|cx| Genres::new(session.clone(), io.clone(), cx));
@@ -639,12 +640,12 @@ impl Root {
 
     /// An empty submission clears the current results. From another page it returns to the
     /// last search instead.
-    fn search_for(&mut self, query: &str, cx: &mut Context<Self>) {
+    fn search_for(&mut self, query: &str, quick: Option<&Entity<Search>>, cx: &mut Context<Self>) {
         if !query.is_empty() || matches!(router::trail(cx).read(cx).current(), Destination::Search)
         {
             self.screens
                 .search
-                .update(cx, |search, cx| search.search_for(query, cx));
+                .update(cx, |search, cx| search.search_for(query, quick, cx));
         }
         navigate(Destination::Search, cx);
         self.pending = Some(Focus::Results);

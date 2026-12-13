@@ -62,6 +62,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Improve small text readability on Windows and tighten the spacing between track titles and artists.
+- Pressing Enter opens full results immediately when quick search has finished.
+- Search stays responsive while matching songs in large libraries.
 - Single-word searches return results faster in large music libraries.
 - Quick search shows fewer repeat recordings and a wider mix of albums when you search for an artist.
 - The taller search bar stays centered in the window as you switch tabs, with its icon and text on the left.

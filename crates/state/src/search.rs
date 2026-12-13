@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::mem::DropGuard;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -27,6 +28,8 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 const OUTSIDE_WAIT: Duration = Duration::from_secs(10);
 /// How many artists' portraits are remembered between searches.
 const KEPT_PORTRAITS: usize = 512;
+/// How many rows a background rank scans between cancellation checks.
+const CANCEL_STRIDE: usize = 256;
 const LIMIT: usize = 20;
 const EXACT: u32 = 100;
 const PREFIX: u32 = 80;
@@ -404,6 +407,12 @@ impl Portraits {
         self.urls.clear();
         self.oldest_first.clear();
     }
+
+    /// Fills missing `Hit::Artist` covers from cached non-empty portrait URLs, keeping any
+    /// existing provider cover. Returns whether any hit was updated.
+    fn fill(&self, hits: &mut [Hit]) -> bool {
+        fill_portraits(hits, &self.urls)
+    }
 }
 
 /// The lists to rank, with one slice per library shelf.
@@ -411,6 +420,42 @@ struct SearchRows<'a> {
     tracks: &'a [&'a [Track]],
     albums: &'a [&'a [Album]],
     playlists: &'a [&'a [Playlist]],
+}
+
+/// Shared snapshots of the ready library shelves, stations and catalog for one background
+/// ranking pass.
+struct RankJob {
+    tracks: Vec<Arc<Vec<Track>>>,
+    albums: Vec<Arc<Vec<Album>>>,
+    playlists: Vec<Arc<Vec<Playlist>>>,
+    stations: Vec<RadioStation>,
+    catalog: Catalog,
+    asked: String,
+}
+
+impl RankJob {
+    /// Ranks the snapshotted library, stations and catalog off the UI thread, returning
+    /// `None` if `stop` is raised before completion.
+    fn run(&self, stop: Option<&AtomicBool>) -> Option<Vec<Hit>> {
+        let tracks: Vec<&[Track]> = self.tracks.iter().map(|rows| rows.as_slice()).collect();
+        let albums: Vec<&[Album]> = self.albums.iter().map(|rows| rows.as_slice()).collect();
+        let playlists: Vec<&[Playlist]> =
+            self.playlists.iter().map(|rows| rows.as_slice()).collect();
+        let stations: Vec<&RadioStation> = self.stations.iter().collect();
+        let kept = kept_catalog_ids(&tracks, &self.catalog.tracks, stop)?;
+        rank_kept(
+            SearchRows {
+                tracks: &tracks,
+                albums: &albums,
+                playlists: &playlists,
+            },
+            &|id| kept.contains(id),
+            &stations,
+            &self.catalog,
+            &self.asked,
+            stop,
+        )
+    }
 }
 
 /// What one outside service has answered for the query so far.
@@ -454,6 +499,10 @@ pub struct Search {
     stations: Entity<RadioStations>,
     io: Io,
     task: Option<Task<()>>,
+    ranking: Option<Task<()>>,
+    /// Monotonic counter bumped whenever ranking starts or cancels so stale jobs (including
+    /// A-B-A queries) never overwrite newer hits.
+    rank_generation: u64,
     faces: Option<Task<()>>,
     /// Whether this search also asks the outside services' catalogs.
     asks_outside: bool,
@@ -527,6 +576,8 @@ impl Search {
             stations,
             io,
             task: None,
+            ranking: None,
+            rank_generation: 0,
             faces: None,
             asks_outside: false,
             catalogs: None,
@@ -600,18 +651,19 @@ impl Search {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loading
+        self.loading || self.ranking.is_some()
     }
 
     /// A provider failure replaces the results page only if no source has usable matches.
     pub fn error(&self) -> Option<&str> {
         self.error
             .as_deref()
-            .filter(|_| !has_matches(&self.hits, &self.sections))
+            .filter(|_| self.ranking.is_none() && !has_matches(&self.hits, &self.sections))
     }
 
     fn forget_results(&mut self) {
         self.task = None;
+        self.cancel_ranking();
         self.faces = None;
         self.query.clear();
         self.served = None;
@@ -628,12 +680,13 @@ impl Search {
     }
 
     /// Accepts `raw` as the next query, returning the trimmed query when a search should run.
-    /// Changing the query clears the previous query's catalog and served state; retrying the
-    /// same unfinished query keeps its salvaged catalog.
+    /// Changing the query clears the previous query's hits, catalog and served state; retrying
+    /// the same unfinished query keeps its salvaged catalog and current hits.
     fn begin_query(
         current: &mut String,
         served: &mut Option<String>,
         catalog: &mut Catalog,
+        hits: &mut Vec<Hit>,
         loading: bool,
         raw: &str,
     ) -> Option<String> {
@@ -645,6 +698,7 @@ impl Search {
         if query != *current {
             *served = None;
             catalog.clear();
+            hits.clear();
             *current = query.clone();
         }
         Some(query)
@@ -653,10 +707,70 @@ impl Search {
     /// Debounces text searches and resolves active-provider links into metadata and name searches.
     /// Changing the query cancels pending work and signing out clears the results.
     pub fn ask(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.ask_with_debounce(query, true, cx);
+    }
+
+    /// Submits `query` immediately without typing debounce. When `quick` already holds a
+    /// completed, ranked plain-text answer for the same query in the same session, adopts it
+    /// directly instead of re-fetching from the provider.
+    pub fn submit(&mut self, query: &str, quick: Option<&Entity<Self>>, cx: &mut Context<Self>) {
+        let trimmed = query.trim();
+        let is_link = self.session.read(cx).read_link(trimmed).is_some();
+        if let Some(source) = quick
+            && source.entity_id() != cx.entity_id()
+            && !is_link
+        {
+            let adopted = {
+                let from = source.read(cx);
+                let same_session = self.session == from.session
+                    && self.library == from.library
+                    && self.stations == from.stations;
+                if same_session && from.is_ready_for(trimmed) {
+                    let same_query = self.query == trimmed;
+                    self.task = None;
+                    self.faces = None;
+                    self.cancel_ranking();
+                    self.query = trimmed.to_owned();
+                    self.served = Some(trimmed.to_owned());
+                    self.matching = trimmed.to_owned();
+                    self.linked = None;
+                    self.catalog = from.catalog.clone();
+                    self.hits = from.hits.clone();
+                    self.preview_hits = None;
+                    self.loading = false;
+                    self.error = None;
+                    adopt_portraits(&mut self.portraits, &from.portraits, &mut self.hits);
+                    Some(same_query)
+                } else {
+                    None
+                }
+            };
+            if let Some(same_query) = adopted {
+                self.fetch_portraits(cx);
+                if !same_query {
+                    self.ask_outside_with_debounce(trimmed, false, cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.ask_with_debounce(trimmed, false, cx);
+    }
+
+    /// Whether this search holds a completed, ranked plain-text answer for `trimmed`.
+    fn is_ready_for(&self, trimmed: &str) -> bool {
+        !trimmed.is_empty()
+            && self.served.as_deref() == Some(trimmed)
+            && self.linked.is_none()
+            && !self.is_loading()
+    }
+
+    fn ask_with_debounce(&mut self, query: &str, debounce: bool, cx: &mut Context<Self>) {
         let Some(query) = Self::begin_query(
             &mut self.query,
             &mut self.served,
             &mut self.catalog,
+            &mut self.hits,
             self.loading,
             query,
         ) else {
@@ -669,11 +783,12 @@ impl Search {
         self.task = None;
         let linked = self.session.read(cx).read_link(&query);
         // a pasted link names one of the account's own items, which no other service holds
-        self.ask_outside(
+        self.ask_outside_with_debounce(
             match linked {
                 Some(_) => "",
                 None => &query,
             },
+            debounce,
             cx,
         );
         if linked.is_some() {
@@ -715,7 +830,9 @@ impl Search {
         let io = self.io.clone();
         let preview_columns = self.preview_columns;
         self.task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(DEBOUNCE).await;
+            if debounce {
+                cx.background_executor().timer(DEBOUNCE).await;
+            }
 
             let mut asked = query.clone();
             if let Some((slug, mut linked)) = linked {
@@ -763,7 +880,7 @@ impl Search {
             }
 
             let (preview, mut updates) = tokio::sync::mpsc::channel(4);
-            let request = io.spawn(async move {
+            let mut request = io.spawn(async move {
                 if preview_columns {
                     client.search_with_preview(&asked, preview).await
                 } else {
@@ -773,37 +890,76 @@ impl Search {
             });
             let _abort =
                 DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
-            let mut pending = None;
-            while let Some(part) = updates.recv().await {
-                let current = this.update(cx, |this, cx| {
-                    if this.query != query {
-                        return false;
+            let found = {
+                let preview_loop = async {
+                    let mut pending = None;
+                    while let Some(part) = updates.recv().await {
+                        let mut parts = vec![part];
+                        while let Ok(more) = updates.try_recv() {
+                            parts.push(more);
+                        }
+                        let job = this.update(cx, |this, cx| {
+                            if this.query != query {
+                                return None;
+                            }
+                            let pending = pending.get_or_insert_with(|| this.catalog.clone());
+                            for part in parts {
+                                pending.apply_part(part);
+                            }
+                            Some(this.rank_job(pending, cx))
+                        });
+                        let Ok(Some(job)) = job else {
+                            return false;
+                        };
+                        let Some(job) = job else {
+                            continue;
+                        };
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let worker_stop = Arc::clone(&stop);
+                        let _cancel = DropGuard::new(stop, |flag: Arc<AtomicBool>| {
+                            flag.store(true, Ordering::Relaxed);
+                        });
+                        let Some(mut hits) = cx
+                            .background_executor()
+                            .spawn(async move { job.run(Some(&worker_stop)) })
+                            .await
+                        else {
+                            return false;
+                        };
+                        let current = this.update(cx, |this, cx| {
+                            if this.query != query {
+                                return false;
+                            }
+                            pin_linked(&mut hits, this.linked.as_ref());
+                            this.portraits.fill(&mut hits);
+                            this.preview_hits = Some(hits);
+                            cx.notify();
+                            true
+                        });
+                        if !current.unwrap_or(false) {
+                            return false;
+                        }
                     }
-                    let pending = pending.get_or_insert_with(|| this.catalog.clone());
-                    pending.apply_part(part);
-                    let mut hits = this.ranked(pending, cx);
-                    if let Some(linked) = &this.linked {
-                        hits.retain(|hit| !same_hit(hit, linked));
-                        hits.insert(0, linked.clone());
-                    }
-                    this.preview_hits = Some(hits);
-                    cx.notify();
                     true
-                });
-                if !current.unwrap_or(false) {
-                    return;
+                };
+                tokio::select! {
+                    biased;
+                    result = &mut request => result,
+                    keep_waiting = preview_loop => {
+                        if !keep_waiting {
+                            return;
+                        }
+                        request.await
+                    },
                 }
             }
-            let found = request
-                .await
-                .unwrap_or_else(|error| Found::failed(error.into()));
+            .unwrap_or_else(|error| Found::failed(error.into()));
 
             this.update(cx, |this, cx| {
                 if this.query != query {
                     return;
                 }
                 this.loading = false;
-                this.preview_hits = None;
 
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
@@ -832,6 +988,10 @@ impl Search {
     /// account's search waits. What answered for an earlier query is dropped at once, and an
     /// answer that lands after the query changed is thrown away.
     fn ask_outside(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.ask_outside_with_debounce(query, true, cx);
+    }
+
+    fn ask_outside_with_debounce(&mut self, query: &str, debounce: bool, cx: &mut Context<Self>) {
         self.outside_tasks.clear();
         self.sections.clear();
         // the outside catalogs receive the query, so the listener can keep search to their own
@@ -867,7 +1027,9 @@ impl Search {
             let io = self.io.clone();
             let query = query.to_owned();
             self.outside_tasks.push(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(DEBOUNCE).await;
+                if debounce {
+                    cx.background_executor().timer(DEBOUNCE).await;
+                }
                 let asked = query.clone();
                 let found = join(io.spawn(async move {
                     tokio::time::timeout(OUTSIDE_WAIT, api.search(&asked))
@@ -956,68 +1118,107 @@ impl Search {
             }
 
             this.update(cx, |this, cx| {
-                for (asked, found) in answered {
-                    for id in asked {
-                        if !found.contains_key(&id) && !this.portraits.urls.contains_key(&id) {
-                            this.portraits.remember(id, String::new());
-                        }
-                    }
-                    for (id, url) in found {
-                        this.portraits.remember(id, url);
-                    }
+                if apply_portraits(
+                    &mut this.portraits,
+                    answered,
+                    &mut this.hits,
+                    this.preview_hits.as_deref_mut(),
+                ) {
+                    cx.notify();
                 }
-                this.rank(cx);
             })
             .ok();
         }));
     }
 
+    /// Cancels any in-flight background ranking job and invalidates its generation so a
+    /// queued completion cannot overwrite newer results.
+    fn cancel_ranking(&mut self) {
+        self.rank_generation = self.rank_generation.wrapping_add(1);
+        self.ranking = None;
+    }
+
     fn rank(&mut self, cx: &mut Context<Self>) {
-        let query = self.matching.trim();
-        if query.is_empty() {
+        self.cancel_ranking();
+        let Some(job) = self.rank_job(&self.catalog, cx) else {
             self.hits.clear();
+            self.preview_hits = None;
             cx.notify();
             return;
-        }
+        };
 
-        self.hits = self.ranked(&self.catalog, cx);
-        if let Some(linked) = &self.linked {
-            self.hits.retain(|hit| !same_hit(hit, linked));
-            self.hits.insert(0, linked.clone());
-        }
-        self.fetch_portraits(cx);
+        let generation = self.rank_generation;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        self.ranking = Some(cx.spawn(async move |this, cx| {
+            let _cancel = DropGuard::new(stop, |flag: Arc<AtomicBool>| {
+                flag.store(true, Ordering::Relaxed);
+            });
+            let Some(mut hits) = cx
+                .background_executor()
+                .spawn(async move { job.run(Some(&worker_stop)) })
+                .await
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if this.rank_generation != generation {
+                    return;
+                }
+                this.ranking = None;
+                pin_linked(&mut hits, this.linked.as_ref());
+                this.portraits.fill(&mut hits);
+                this.hits = hits;
+                if !this.loading {
+                    this.preview_hits = None;
+                }
+                this.fetch_portraits(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
-    /// Ranks `catalog` against the library and the radio stations. A streaming run reaches the
-    /// local files too, so a local song turns up beside the provider's.
-    fn ranked(&self, catalog: &Catalog, cx: &Context<Self>) -> Vec<Hit> {
+    /// Snapshots the ready library shelves, radio stations and catalog so ranking runs off the
+    /// UI thread without cloning or indexing the library. A streaming run reaches the local
+    /// files too, so a local song turns up beside the provider's.
+    fn rank_job(&self, catalog: &Catalog, cx: &Context<Self>) -> Option<RankJob> {
+        let asked = self.matching.trim();
+        if asked.is_empty() {
+            return None;
+        }
         let held = self.library.read(cx);
         let local_only = self.session.read(cx).local_only();
-        let shelves = match local_only {
-            true => vec![held.state(Shelf::Local)],
-            false => vec![held.state(Shelf::Streaming), held.state(Shelf::Local)],
+        let shelves: &[Shelf] = match local_only {
+            true => &[Shelf::Local],
+            false => &[Shelf::Streaming, Shelf::Local],
         };
-        let tracks: Vec<&[Track]> = shelves.iter().map(|state| state.tracks()).collect();
-        let albums: Vec<&[Album]> = shelves.iter().map(|state| state.albums()).collect();
-        let playlists: Vec<&[Playlist]> = shelves.iter().map(|state| state.playlists()).collect();
-        let stations = self.stations.read(cx).stations();
-        let stations: Vec<&RadioStation> = stations.iter().map(|listed| &listed.station).collect();
-        let kept = |id: &TrackId| {
-            (!local_only || Shelf::of_track(id) == Some(Shelf::Local)) && held.track_in_library(id)
-        };
-        rank_kept(
-            SearchRows {
-                tracks: &tracks,
-                albums: &albums,
-                playlists: &playlists,
-            },
-            &kept,
-            &stations,
-            catalog,
-            &self.portraits.urls,
-            self.matching.trim(),
-        )
+        let mut tracks = Vec::with_capacity(shelves.len());
+        let mut albums = Vec::with_capacity(shelves.len());
+        let mut playlists = Vec::with_capacity(shelves.len());
+        for &shelf in shelves {
+            if let Some(ready) = held.state(shelf).ready() {
+                tracks.push(ready.tracks.share());
+                albums.push(ready.albums.share());
+                playlists.push(ready.playlists.share());
+            }
+        }
+        let stations = self
+            .stations
+            .read(cx)
+            .stations()
+            .iter()
+            .map(|listed| listed.station.clone())
+            .collect();
+        Some(RankJob {
+            tracks,
+            albums,
+            playlists,
+            stations,
+            catalog: catalog.clone(),
+            asked: asked.to_owned(),
+        })
     }
 }
 
@@ -1422,6 +1623,50 @@ fn same_hit(left: &Hit, right: &Hit) -> bool {
     }
 }
 
+/// Keeps a resolved link hit at the front of `hits` without duplicating it.
+fn pin_linked(hits: &mut Vec<Hit>, linked: Option<&Hit>) {
+    if let Some(linked) = linked {
+        hits.retain(|hit| !same_hit(hit, linked));
+        hits.insert(0, linked.clone());
+    }
+}
+
+/// Checks the cooperative cancellation flag every `CANCEL_STRIDE` rows.
+fn cancelled(stop: Option<&AtomicBool>, step: usize) -> bool {
+    step.is_multiple_of(CANCEL_STRIDE) && stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Finds which catalog track ids already appear in `library` in a single pass, avoiding
+/// per-catalog scans and O(library) index allocations on background ranks.
+fn kept_catalog_ids<'a>(
+    library: &[&'a [Track]],
+    catalog: &'a [Track],
+    stop: Option<&AtomicBool>,
+) -> Option<HashSet<&'a TrackId>> {
+    let mut wanted: HashSet<&'a TrackId> = catalog
+        .iter()
+        .filter_map(|track| track.id.as_ref())
+        .collect();
+    if wanted.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut found = HashSet::with_capacity(wanted.len());
+    for (step, track) in library.iter().copied().flatten().enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
+        if let Some(id) = track.id.as_ref()
+            && wanted.remove(id)
+        {
+            found.insert(id);
+            if wanted.is_empty() {
+                break;
+            }
+        }
+    }
+    Some(found)
+}
+
 /// The hits for `asked`, best first: the provider's `catalog`, what the library holds that fits
 /// and the listener's radio `stations`, artists drawn from the first two. The library comes as
 /// one list per shelf. The command line ranks with this too, so it finds what the search page
@@ -1435,7 +1680,7 @@ pub(crate) fn rank(
     portraits: &HashMap<String, String>,
     asked: &str,
 ) -> Vec<Hit> {
-    rank_kept(
+    let mut hits = rank_kept(
         SearchRows {
             tracks: library,
             albums,
@@ -1444,52 +1689,68 @@ pub(crate) fn rank(
         &|id| kept(library, id),
         stations,
         catalog,
-        portraits,
         asked,
+        None,
     )
+    .unwrap_or_default();
+    fill_portraits(&mut hits, portraits);
+    hits
 }
 
-/// Ranks search hits using `kept` to skip provider songs the library already holds.
+/// Ranks search hits using `kept` to skip provider songs the library already holds, stopping
+/// early if `stop` is raised.
 fn rank_kept(
     rows: SearchRows<'_>,
     kept: &dyn Fn(&TrackId) -> bool,
     stations: &[&RadioStation],
     catalog: &Catalog,
-    portraits: &HashMap<String, String>,
     asked: &str,
-) -> Vec<Hit> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Hit>> {
     let query = Query::new(asked);
     if query.terms.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let mut folded = Folded::default();
-    let mut all = songs(rows.tracks, kept, &catalog.tracks, &query, &mut folded);
+    let mut all = songs(
+        rows.tracks,
+        kept,
+        &catalog.tracks,
+        &query,
+        &mut folded,
+        stop,
+    )?;
     all.extend(artists(
         rows.tracks,
         catalog,
         rows.albums,
-        portraits,
         &query,
         &mut folded,
-    ));
+        stop,
+    )?);
     all.extend(albums_of(
         rows.albums,
         rows.tracks,
         catalog,
         &query,
         &mut folded,
-    ));
+        stop,
+    )?);
     all.extend(playlists_of(
         rows.playlists,
         &catalog.playlists,
         &query,
         &mut folded,
-    ));
-    all.extend(stations_of(stations, &query, &mut folded));
+        stop,
+    )?);
+    all.extend(stations_of(stations, &query, &mut folded, stop)?);
+    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return None;
+    }
     order(&mut all, &query);
 
-    all.into_iter().map(|scored| scored.hit).collect()
+    Some(all.into_iter().map(|scored| scored.hit).collect())
 }
 
 /// The hits of `kind` for `asked` in the local library alone, best first and at most `take` of
@@ -1524,11 +1785,15 @@ fn songs(
     catalog: &[Track],
     query: &Query,
     folded: &mut Folded,
-) -> Vec<Scored> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
     let mut scored = Vec::new();
     let mut artist = CachedField::new(ARTIST);
     let mut album = CachedField::new(ALBUM);
-    for (track, rank) in sources(library, catalog) {
+    for (step, (track, rank)) in sources(library, catalog).enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         if rank.is_some() && track.id.as_ref().is_some_and(kept) {
             continue;
         }
@@ -1564,10 +1829,12 @@ fn songs(
         });
     }
 
-    capped(scored)
-        .into_iter()
-        .map(|scored| scored.map(|track| Hit::Song(Box::new(track.clone()))))
-        .collect()
+    Some(
+        capped(scored)
+            .into_iter()
+            .map(|scored| scored.map(|track| Hit::Song(Box::new(track.clone()))))
+            .collect(),
+    )
 }
 
 /// Caches the last raw field value and weighted single-term score (including `0` misses) so
@@ -1634,7 +1901,8 @@ fn albums_of(
     catalog: &Catalog,
     query: &Query,
     folded: &mut Folded,
-) -> Vec<Scored> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
     let saved = albums.iter().copied().flatten().map(|album| AlbumRow {
         id: &album.id,
         name: &album.name,
@@ -1675,7 +1943,10 @@ fn albums_of(
 
     let mut scored = Vec::new();
     let mut seen: HashSet<&ItemId> = HashSet::new();
-    for row in saved.chain(found).chain(derived) {
+    for (step, row) in saved.chain(found).chain(derived).enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         // an album already listed stays as it was first found, however this row fits
         if !seen.is_empty() && seen.contains(row.id) {
             continue;
@@ -1694,10 +1965,12 @@ fn albums_of(
         });
     }
 
-    capped(scored)
-        .into_iter()
-        .map(|scored| scored.map(|row| row.hit()))
-        .collect()
+    Some(
+        capped(scored)
+            .into_iter()
+            .map(|scored| scored.map(|row| row.hit()))
+            .collect(),
+    )
 }
 
 fn playlists_of(
@@ -1705,7 +1978,8 @@ fn playlists_of(
     catalog: &[Playlist],
     query: &Query,
     folded: &mut Folded,
-) -> Vec<Scored> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
     let total = catalog.len();
     let saved = playlists
         .iter()
@@ -1719,7 +1993,10 @@ fn playlists_of(
 
     let mut scored = Vec::new();
     let mut seen: HashSet<&ItemId> = HashSet::new();
-    for (playlist, rank) in saved.chain(found) {
+    for (step, (playlist, rank)) in saved.chain(found).enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         if !seen.is_empty() && seen.contains(&playlist.id) {
             continue;
         }
@@ -1739,26 +2016,36 @@ fn playlists_of(
         });
     }
 
-    capped(scored)
-        .into_iter()
-        .map(|scored| {
-            scored.map(|playlist| {
-                Hit::Playlist(PlaylistHit {
-                    id: playlist.id.clone(),
-                    name: playlist.name.clone(),
-                    owner: playlist.owner.clone(),
-                    cover: playlist.cover.clone(),
+    Some(
+        capped(scored)
+            .into_iter()
+            .map(|scored| {
+                scored.map(|playlist| {
+                    Hit::Playlist(PlaylistHit {
+                        id: playlist.id.clone(),
+                        name: playlist.name.clone(),
+                        owner: playlist.owner.clone(),
+                        cover: playlist.cover.clone(),
+                    })
                 })
             })
-        })
-        .collect()
+            .collect(),
+    )
 }
 
 /// The `stations` that fit `query` by name, or by the host of their website or stream. They are
 /// the listener's own, so they rank as the library does.
-fn stations_of(stations: &[&RadioStation], query: &Query, folded: &mut Folded) -> Vec<Scored> {
+fn stations_of(
+    stations: &[&RadioStation],
+    query: &Query,
+    folded: &mut Folded,
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
     let mut scored = Vec::new();
-    for &station in stations {
+    for (step, &station) in stations.iter().enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         let fields = [
             (TITLE, station.name.as_str()),
             (ALBUM, station.caption().unwrap_or_default()),
@@ -1773,10 +2060,12 @@ fn stations_of(stations: &[&RadioStation], query: &Query, folded: &mut Folded) -
         });
     }
 
-    capped(scored)
-        .into_iter()
-        .map(|scored| scored.map(|station| Hit::Station(Box::new(station.clone()))))
-        .collect()
+    Some(
+        capped(scored)
+            .into_iter()
+            .map(|scored| scored.map(|station| Hit::Station(Box::new(station.clone()))))
+            .collect(),
+    )
 }
 
 /// One artist `artists` has gathered so far, borrowed from the rows that credit it until it
@@ -1894,12 +2183,14 @@ fn artists(
     library: &[&[Track]],
     catalog: &Catalog,
     albums: &[&[Album]],
-    portraits: &HashMap<String, String>,
     query: &Query,
     folded: &mut Folded,
-) -> Vec<Scored> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return None;
+    }
     let mut tallies = Tallies::default();
-    let face = |face, id| pictured(face, id, portraits);
     let mut scores: HashMap<&str, Option<u32>> = HashMap::new();
     let mut score_name = |name| {
         *scores
@@ -1914,10 +2205,13 @@ fn artists(
             continue;
         };
         let id = Some(&found.id);
-        let cover = face(found.cover.as_ref(), id);
+        let cover = found.cover.as_deref().filter(|url| !url.is_empty());
         tallies.record(&found.name, id, cover, score, 0, 0);
     }
-    for (track, rank) in sources(library, &catalog.tracks) {
+    for (step, (track, rank)) in sources(library, &catalog.tracks).enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         for artist in track.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(score_name(artist.name.as_str()), rank).max(inherited(rank))
             else {
@@ -1925,42 +2219,28 @@ fn artists(
             };
             let id = artist.id.as_ref();
             let mine = usize::from(rank.is_none());
-            tallies.record(
-                &artist.name,
-                id,
-                face(None, id),
-                score,
-                track.popularity,
-                mine,
-            );
+            tallies.record(&artist.name, id, None, score, track.popularity, mine);
         }
     }
-    for album in albums.iter().copied().flatten() {
+    for (step, album) in albums.iter().copied().flatten().enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         for artist in album.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(score_name(artist.name.as_str()), None) else {
                 continue;
             };
             let id = artist.id.as_ref();
-            tallies.record(&artist.name, id, face(None, id), score, 0, 0);
+            tallies.record(&artist.name, id, None, score, 0, 0);
         }
     }
 
-    capped(tallies.rows)
-        .into_iter()
-        .map(|scored| scored.map(|tally| tally.hit()))
-        .collect()
-}
-
-/// The picture of an artist credit: the one it came with, else the portrait fetched for its id.
-/// An empty address counts as none.
-fn pictured<'a>(
-    face: Option<&'a String>,
-    id: Option<&ItemId>,
-    portraits: &'a HashMap<String, String>,
-) -> Option<&'a str> {
-    face.or_else(|| id.and_then(|id| portraits.get(id.as_str())))
-        .filter(|url| !url.is_empty())
-        .map(String::as_str)
+    Some(
+        capped(tallies.rows)
+            .into_iter()
+            .map(|scored| scored.map(|tally| tally.hit()))
+            .collect(),
+    )
 }
 
 fn sources<'a>(
@@ -2411,6 +2691,71 @@ fn is_ignored_char(ch: char) -> bool {
 
 fn named(value: &str, query: &Query, folded: &mut Folded) -> Option<u32> {
     fit(&[(NAME, value)], query, folded)
+}
+
+/// Fills missing `Hit::Artist` covers from non-empty cached portrait URLs, keeping any
+/// existing provider cover. Returns whether any hit was updated.
+fn fill_portraits(hits: &mut [Hit], portraits: &HashMap<String, String>) -> bool {
+    let mut changed = false;
+    for hit in hits {
+        if let Hit::Artist(artist) = hit
+            && artist.cover.is_none()
+            && let Some(id) = &artist.id
+            && let Some(url) = portraits.get(id.as_str()).filter(|url| !url.is_empty())
+        {
+            artist.cover = Some(url.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Records fetched portrait answers and fills missing `Hit::Artist` covers in `hits` and
+/// `preview_hits` in place, returning whether any visible cover changed.
+fn apply_portraits(
+    portraits: &mut Portraits,
+    answered: Vec<(Vec<String>, HashMap<String, String>)>,
+    hits: &mut [Hit],
+    preview_hits: Option<&mut [Hit]>,
+) -> bool {
+    for (asked, found) in answered {
+        for id in asked {
+            if !found.contains_key(&id) && !portraits.urls.contains_key(&id) {
+                portraits.remember(id, String::new());
+            }
+        }
+        for (id, url) in found {
+            if !url.is_empty() || !portraits.urls.contains_key(&id) {
+                portraits.remember(id, url);
+            }
+        }
+    }
+    let mut changed = portraits.fill(hits);
+    if let Some(preview) = preview_hits {
+        changed |= portraits.fill(preview);
+    }
+    changed
+}
+
+/// Copies cached portrait entries for artist hits from `src` into `dst` and fills missing
+/// covers in `hits` from the merged cache, skipping unrelated cached artists and keeping any
+/// known portrait URL in `dst` over an empty miss.
+fn adopt_portraits(dst: &mut Portraits, src: &Portraits, hits: &mut [Hit]) {
+    for hit in hits.iter() {
+        if let Hit::Artist(artist) = hit
+            && let Some(id) = &artist.id
+            && let Some(url) = src.urls.get(id.as_str())
+        {
+            let keep = match url.is_empty() {
+                true => !dst.urls.contains_key(id.as_str()),
+                false => dst.urls.get(id.as_str()) != Some(url),
+            };
+            if keep {
+                dst.remember(id.as_str().to_owned(), url.clone());
+            }
+        }
+    }
+    dst.fill(hits);
 }
 
 #[cfg(test)]
@@ -3016,12 +3361,28 @@ mod tests {
             albums: vec![local_album("a", "A Night at the Opera", "Queen")],
             ..Catalog::default()
         };
+        let mut hits = vec![Hit::Song(Box::new(rhapsody()))];
 
-        let same = Search::begin_query(&mut current, &mut served, &mut catalog, false, "  queen  ");
+        let same = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "  queen  ",
+        );
         assert!(same.is_none());
-        let next = Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody"]);
+        let next = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "дора",
+        );
         assert_eq!(next.as_deref(), Some("дора"));
-        assert!(served.is_none() && catalog.is_empty());
+        assert!(served.is_none() && catalog.is_empty() && hits.is_empty());
         let local = super::rank(
             &[&[dora()]],
             &[],
@@ -3032,13 +3393,30 @@ mod tests {
             &current,
         );
         assert_eq!(titles(&local), ["Дорога"]);
+        hits = local;
 
         // rapid A -> B -> A resets served, and an unfinished A stays retryable
-        let back = Search::begin_query(&mut current, &mut served, &mut catalog, true, "queen");
+        let back = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            true,
+            "queen",
+        );
         assert_eq!(back.as_deref(), Some("queen"));
-        assert!(served.is_none());
-        let retry = Search::begin_query(&mut current, &mut served, &mut catalog, false, "queen");
+        assert!(served.is_none() && hits.is_empty());
+        hits = vec![Hit::Song(Box::new(rhapsody()))];
+        let retry = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "queen",
+        );
         assert_eq!(retry.as_deref(), Some("queen"));
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody"]);
     }
 
     #[test]
@@ -3067,8 +3445,16 @@ mod tests {
             albums: vec![local_album("a", "A Night at the Opera", "Queen")],
             ..Catalog::default()
         };
+        let mut hits = Vec::new();
 
-        Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
+        Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "дора",
+        );
         let mut pending = catalog.clone();
         pending.apply_part(SearchPart::Tracks(vec![dora()]));
         let preview = super::rank(&[], &[], &[], &[], &pending, &HashMap::new(), &current);
@@ -3082,7 +3468,14 @@ mod tests {
         assert_eq!((trouble.len(), catalog.tracks.len()), (3, 1));
         assert!(catalog.albums.is_empty());
 
-        Search::begin_query(&mut current, &mut served, &mut catalog, false, "radiohead");
+        Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "radiohead",
+        );
         let failed = catalog.merge(Found::failed(anyhow::anyhow!("offline")));
         assert!(!failed.is_empty() && catalog.is_empty());
     }
@@ -3092,12 +3485,20 @@ mod tests {
         let mut current = "дора".to_owned();
         let mut served = None;
         let mut catalog = Catalog::default();
+        let mut hits = Vec::new();
 
         catalog.merge(Found {
             tracks: Ok(vec![dora()]),
             ..Found::failed(anyhow::anyhow!("failed"))
         });
-        let retry = Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
+        let retry = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "дора",
+        );
         assert_eq!(retry.as_deref(), Some("дора"));
 
         let mut pending = catalog.clone();
@@ -3127,7 +3528,7 @@ mod tests {
         for asked in ["live", "beyonce", "acdc", "black", "a", "missing"] {
             let query = Query::new(asked);
             let mut folded = Folded::default();
-            let hits = songs(&[&tracks], &|_| false, &[], &query, &mut folded);
+            let hits = songs(&[&tracks], &|_| false, &[], &query, &mut folded, None).unwrap();
             for track in &tracks {
                 let fields = [
                     (TITLE, track.name.as_str()),
@@ -3210,5 +3611,109 @@ mod tests {
         ] {
             assert!(!same_recording(&left, &right));
         }
+    }
+
+    #[test]
+    fn quick_results_keep_cached_portraits_and_accept_late_artwork_in_place() {
+        fn cover(hit: &Hit) -> Option<&str> {
+            let Hit::Artist(artist) = hit else {
+                panic!("expected artist")
+            };
+            artist.cover.as_deref()
+        }
+
+        let mut quick = Portraits::default();
+        quick.remember("queen".into(), "quick".into());
+        quick.remember("muse".into(), String::new());
+        let mut page = Portraits::default();
+        page.remember("muse".into(), "cached".into());
+        let artist = |name: &str| artist_hit(name, Some(ItemId::provider(name)));
+        let mut hits = [artist("queen"), artist("muse"), artist("blur")];
+        let mut preview = [artist("blur")];
+        let keys = hit_keys(&hits);
+
+        adopt_portraits(&mut page, &quick, &mut hits);
+        assert_eq!(
+            hits.each_ref().map(cover),
+            [Some("quick"), Some("cached"), None]
+        );
+
+        let found = HashMap::from([
+            ("blur".into(), "late".into()),
+            ("queen".into(), "other".into()),
+        ]);
+        let answers = vec![(vec!["blur".into(), "queen".into()], found)];
+        assert!(apply_portraits(
+            &mut page,
+            answers,
+            &mut hits,
+            Some(&mut preview)
+        ));
+        assert_eq!(
+            hits.each_ref().map(cover),
+            [Some("quick"), Some("cached"), Some("late")]
+        );
+        assert_eq!(cover(&preview[0]), Some("late"));
+        assert_eq!(hit_keys(&hits), keys);
+    }
+
+    #[test]
+    fn rank_job_matches_sync_rank_and_deduplicates_catalog_tracks() {
+        let saved = rhapsody();
+        let other = track("Another One Bites the Dust", "Queen", "The Game");
+        let library = vec![saved.clone()];
+        let albums = vec![local_album("opera", "A Night at the Opera", "Queen")];
+        let catalog = Catalog {
+            tracks: vec![saved, other],
+            ..Catalog::default()
+        };
+        let portraits = HashMap::new();
+
+        let job = RankJob {
+            tracks: vec![Arc::new(library.clone())],
+            albums: vec![Arc::new(albums.clone())],
+            playlists: Vec::new(),
+            stations: Vec::new(),
+            catalog: catalog.clone(),
+            asked: "queen".to_owned(),
+        };
+        let expected = super::rank(
+            &[&library],
+            &[&albums],
+            &[],
+            &[],
+            &catalog,
+            &portraits,
+            "queen",
+        );
+        let actual = job.run(None).expect("uncancelled job should finish");
+        assert_eq!(hit_keys(&actual), hit_keys(&expected));
+        assert_eq!(
+            titles(&actual),
+            ["Bohemian Rhapsody", "Another One Bites the Dust"]
+        );
+    }
+
+    #[test]
+    fn rank_job_stops_when_cancelled() {
+        let stop = AtomicBool::new(true);
+        let job = RankJob {
+            tracks: vec![Arc::new(vec![rhapsody()])],
+            albums: Vec::new(),
+            playlists: Vec::new(),
+            stations: Vec::new(),
+            catalog: Catalog {
+                tracks: vec![dora()],
+                ..Catalog::default()
+            },
+            asked: "queen".to_owned(),
+        };
+        assert!(job.run(Some(&stop)).is_none());
+
+        let library_only = RankJob {
+            catalog: Catalog::default(),
+            ..job
+        };
+        assert!(library_only.run(Some(&stop)).is_none());
     }
 }

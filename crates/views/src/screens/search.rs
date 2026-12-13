@@ -391,16 +391,24 @@ impl SearchView {
         self.search.read(cx).query()
     }
 
-    /// Runs the full search for `query`. A new query resets the filter back to All and scrolls
-    /// back to the top; an empty query clears results and returns to Browse.
-    pub(crate) fn search_for(&mut self, query: &str, cx: &mut Context<Self>) {
+    /// Runs the full search for `query`, adopting completed results from `quick` when available
+    /// and otherwise querying immediately without typing debounce. A new query resets the filter
+    /// back to All and scrolls back to the top; an empty query clears results and returns to
+    /// Browse.
+    pub(crate) fn search_for(
+        &mut self,
+        query: &str,
+        quick: Option<&Entity<Search>>,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = query.trim();
         if self.search.read(cx).query() != trimmed {
             self.filter = Filter::All;
             self.cursor = None;
             self.reset_scroll(cx);
         }
-        self.search.update(cx, |search, cx| search.ask(trimmed, cx));
+        self.search
+            .update(cx, |search, cx| search.submit(trimmed, quick, cx));
         cx.notify();
     }
 
