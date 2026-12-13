@@ -1307,6 +1307,7 @@ impl Playback {
         queue: Entity<Queue>,
         settings: Entity<AppSettings>,
         equalizer: &Entity<Equalizer>,
+        database: storage::Database,
         cx: &mut Context<Self>,
     ) -> Self {
         // An engine can run a program of its own, as Soloist does. Letting go of the engine
@@ -1468,7 +1469,7 @@ impl Playback {
         let unlock = cx.spawn({
             let vault = vault.clone();
             async move |this, cx| {
-                crate::vault::unlock(vault, cx).await;
+                crate::vault::unlock(vault, database, cx).await;
                 this.update(cx, |this, cx| {
                     // Once the vault key settles, cached Musicat songs can play offline and any
                     // pending scoped storage measurement can read its account folders.
@@ -5937,28 +5938,6 @@ impl Playback {
 
     /// Measures what the cache and the downloads take on disk, off the main thread.
     pub fn measure_storage(&mut self, cx: &mut Context<Self>) {
-        self.measure(cx);
-    }
-
-    /// Removes every download of every provider and measures the vault again after. The lists
-    /// of what was downloaded are [`Downloads`](crate::Downloads)' to clear.
-    pub(crate) fn remove_downloads(&mut self, cx: &mut Context<Self>) {
-        let vault = self.vault.clone();
-        self.remove(cx, move || vault.forget_downloads());
-    }
-
-    /// Removes every download of `provider`'s `account` and measures the vault again after.
-    /// The lists of what was downloaded are [`Downloads`](crate::Downloads)' to clear.
-    pub(crate) fn remove_account_downloads(
-        &mut self,
-        provider: &'static str,
-        account: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.vault
-            .shelf(provider)
-            .within(account)
-            .forget_downloads();
         self.measure(cx);
     }
 

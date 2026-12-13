@@ -12,6 +12,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use gpui::{AppContext as _, AsyncApp};
@@ -40,11 +41,30 @@ pub(crate) fn bytes(gb: u32) -> u64 {
 /// Finds the master key, or makes and stores one on a first run, and unlocks `vault` with it.
 /// Until this finishes the vault keeps nothing, and a keychain that refuses leaves it locked for
 /// the session, with every kept track and download out of reach.
-pub(crate) async fn unlock(vault: Arc<Vault>, cx: &mut AsyncApp) {
+pub(crate) async fn unlock(vault: Arc<Vault>, database: storage::Database, cx: &mut AsyncApp) {
     match master(&vault, cx).await {
         Ok(master) => {
-            cx.background_spawn(async move { vault.unlock(&master) })
-                .await;
+            let mut delay = Duration::from_secs(1);
+            loop {
+                let vault = vault.clone();
+                let database = database.clone();
+                let master = master.clone();
+                let ready = cx
+                    .background_spawn(async move {
+                        // Hand off interrupted audio clears before any shelf can use the key.
+                        if let Err(error) = crate::downloads::recover_audio(&database, &vault) {
+                            log::warn!("vault: cannot recover download clears: {error:#}");
+                            return false;
+                        }
+                        vault.unlock(&master)
+                    })
+                    .await;
+                if ready {
+                    break;
+                }
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
         }
         Err(error) => {
             vault.stay_locked();

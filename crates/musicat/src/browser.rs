@@ -325,8 +325,8 @@ impl MusicProvider for BrowserProvider {
                 let Some(shelf) = vault.shelf(MUSICAT_ACCOUNT).for_account(account) else {
                     continue;
                 };
-                shelf.forget_cache();
-                shelf.forget_downloads();
+                shelf.try_forget_cache()?;
+                shelf.try_forget_downloads()?;
             }
         }
         self.purge_covers();

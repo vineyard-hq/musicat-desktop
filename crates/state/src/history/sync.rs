@@ -219,7 +219,10 @@ async fn reconcile_snapshot_if_active(
         if cancelled_check.load(Ordering::Acquire) {
             return Ok(false);
         }
-        store.reconcile_snapshot(scope, &snapshot)
+        // A concurrent clear may have advanced the generation. In that case the newer
+        // local snapshot is still a valid result and queued refreshes must run normally.
+        store.reconcile_snapshot(scope, &snapshot)?;
+        Ok(!cancelled_check.load(Ordering::Acquire))
     })
     .await
 }
@@ -1211,6 +1214,34 @@ mod tests {
         assert!(local_same_ms.matches_key(&key_same_ms));
         assert!(!local_same_ms.matches_key(&key_a));
         assert_eq!(unaddressable.key(), None);
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_returns_the_newer_cache_without_cancelling() {
+        let (_dir, store) = temp_store();
+        let scope = "musicat-account:acc-1";
+        let current = synced_entry(&new_uuid().unwrap(), "newtrack111", "Current", 2_000);
+        store
+            .reconcile_snapshot(
+                scope,
+                &HistorySnapshot {
+                    generation: 5,
+                    items: vec![current.clone()],
+                },
+            )
+            .unwrap();
+        let outcome = sync_scope(
+            store,
+            scope.to_owned(),
+            MockHistorySync::new(4, Vec::new()),
+            true,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].sync_id(), Some(current.id.as_str()));
     }
 
     /// A sync cancelled while `history()` is in flight skips `reconcile_snapshot` so stale remote

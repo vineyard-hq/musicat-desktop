@@ -237,6 +237,7 @@ pub struct Session {
     /// it was made at, does nothing once a newer credential may have taken the old one's place.
     sign_ins: u64,
     signing_out: Option<Task<()>>,
+    restore_after_sign_out: bool,
     /// The sign-out retry toast up now, withdrawn when a sign-in or restore begins.
     retry_toast: Option<usize>,
 }
@@ -323,6 +324,7 @@ impl Session {
             reopened: false,
             sign_ins: 0,
             signing_out: None,
+            restore_after_sign_out: false,
             retry_toast: None,
         };
         session.keep_spares();
@@ -1127,6 +1129,10 @@ impl Session {
     /// next provider with an account stored, so the sign-in page comes up only when there is no
     /// account at all to carry on with.
     pub fn restore(&mut self, cx: &mut Context<Self>) {
+        if self.signing_out.is_some() && matches!(self.state, SessionState::Offline(_)) {
+            self.restore_after_sign_out = true;
+            return;
+        }
         if self.is_pending() {
             return;
         }
@@ -1537,17 +1543,17 @@ impl Session {
             self.finish_sign_out(index, accounts, leave, cx);
             return;
         }
-        let slug = provider.slug();
-        let scopes = accounts.iter().map(|id| format!("{slug}/{id}")).collect();
+        let owners = accounts.clone();
         let database = self.database.clone();
         let sign_ins = self.sign_ins;
         let request = self
             .io
-            .spawn_blocking(move || crate::downloads::arm_accounts(&database, scopes));
+            .spawn_blocking(move || crate::downloads::arm_accounts(&database, owners));
         self.signing_out = Some(cx.spawn(async move |this, cx| {
             let result = join(request).await;
             this.update(cx, |this, cx| {
                 this.signing_out = None;
+                let restore = std::mem::take(&mut this.restore_after_sign_out);
                 cx.notify();
                 if let Err(error) = result {
                     log::warn!("session: cannot record download cleanup: {error:#}");
@@ -1555,11 +1561,19 @@ impl Session {
                         Toast::new(Outcome::Failed, "toast-sign-out-storage-failed"),
                         cx,
                     );
+                    if restore && !Network::lost(cx) && !this.settings.read(cx).offline_mode() {
+                        this.restore_if_offline(cx);
+                    }
                     return;
                 }
                 crate::downloads::schedule_purges(&this.io, this.database.clone());
+                // A second keychain read can transiently return no credential. Only a new
+                // session or an actual change of the live owner can supersede this sign-out.
                 if this.sign_ins != sign_ins
-                    || this.purge_accounts(index) != accounts
+                    || (this.active == Some(index)
+                        && this
+                            .account_id()
+                            .is_some_and(|id| !accounts.iter().any(|owner| owner == id)))
                     || (leave && this.active.or(this.awaiting) != Some(index))
                 {
                     return;

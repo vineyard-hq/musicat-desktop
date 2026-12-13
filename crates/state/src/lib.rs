@@ -720,6 +720,7 @@ pub fn init(
             queue.clone(),
             settings.clone(),
             &equalizer,
+            database.clone(),
             cx,
         )
     });

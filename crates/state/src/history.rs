@@ -537,6 +537,9 @@ impl History {
                     Err(error) => {
                         log::warn!("history: cannot sync listening history: {error:#}");
                         crate::noted(&error, cx);
+                        // The retry owns the queued pull now, even if offline mode delays it.
+                        this.sync_again = false;
+                        this.pull_again |= pull_remote;
                         this.settle_loading(cx);
                         this.schedule_retry(cx);
                     }

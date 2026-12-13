@@ -105,6 +105,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- History stops loading when a refresh fails during an outage.
 - Musicat warns you if it cannot save a download cleanup request before signing out.
 - Removing a play again after Undo keeps it out of synced history.
 - Download list cleanup resumes after a restart, and switching accounts no longer waits for it.
@@ -113,7 +114,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Removing a play from history now removes the selected entry even when the same song played twice in one second.
 - Playback sync keeps a newly started song when an older progress update conflicts with another device.
 - Editing a playlist while it downloads no longer leaves the offline copy behind.
-- Signing out while downloads are locked clears the previous account’s files before they can be played again.
+- Musicat retries recorded download clears before unlocking offline audio.
 - Musicat keeps your local queue and listening history when a sync response contains a broken entry.
 - Resizing search results keeps the keyboard on the same match or clears the selection if it disappears.
 - Cancelling sign-in now stops the account lookup even after the browser returns.

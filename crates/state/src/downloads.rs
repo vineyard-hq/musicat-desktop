@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use gpui::{App, Context, Entity, EventEmitter, SharedString, Task};
 use music::features::{DownloadGap, PlainDownloads};
+use music::vault::Vault;
 use music::{Album, AlbumDetail, Fraction, ItemId, Playlist, PlaylistDetail, Track};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -84,23 +85,50 @@ impl Fences {
 enum PurgeScope {
     Provider(String),
     Providers(Vec<String>),
+    /// Only new, explicitly scoped requests carry enough information to remove sealed audio.
+    Musicat {
+        accounts: Vec<String>,
+        sign_out: bool,
+    },
     All,
 }
 
 impl PurgeScope {
     fn covers(&self, provider: &str) -> bool {
+        matches!(self, Self::All) || self.providers().iter().any(|own| own == provider)
+    }
+
+    fn providers(&self) -> Vec<String> {
         match self {
-            Self::Provider(own) => own == provider,
-            Self::Providers(owners) => owners.iter().any(|own| own == provider),
-            Self::All => true,
+            Self::All => Vec::new(),
+            Self::Provider(provider) => vec![provider.clone()],
+            Self::Providers(providers) => providers.clone(),
+            Self::Musicat { accounts, .. } => accounts
+                .iter()
+                .map(|account| format!("{}/{account}", music::MUSICAT_ACCOUNT))
+                .collect(),
         }
     }
 
-    fn providers(&self) -> &[String] {
+    /// Complete the audio phase before a list-only retry can run. A locked vault persists
+    /// the obligation itself before acknowledging it. Never infer owners from old list keys.
+    fn hand_off_audio(&self, vault: &Arc<Vault>) -> Result<()> {
         match self {
-            Self::All => &[],
-            Self::Provider(provider) => std::slice::from_ref(provider),
-            Self::Providers(providers) => providers,
+            Self::Musicat { accounts, sign_out } => {
+                for account in accounts {
+                    let shelf = vault
+                        .shelf(music::MUSICAT_ACCOUNT)
+                        .for_account(account)
+                        .context("missing account for a download clear")?;
+                    if *sign_out {
+                        shelf.try_forget_cache()?;
+                    }
+                    shelf.try_forget_downloads()?;
+                }
+                Ok(())
+            }
+            Self::All => vault.try_forget_downloads(),
+            Self::Provider(_) | Self::Providers(_) => anyhow::bail!("missing audio clear scope"),
         }
     }
 
@@ -111,7 +139,7 @@ impl PurgeScope {
             connection.pragma_update(None, "synchronous", "FULL")?;
             let transaction = connection.transaction()?;
             match self {
-                Self::Providers(_) | Self::Provider(_) => {
+                Self::Providers(_) | Self::Provider(_) | Self::Musicat { .. } => {
                     for provider in self.providers() {
                         transaction.execute(
                             "DELETE FROM downloads WHERE provider = ?",
@@ -1059,12 +1087,14 @@ impl Downloads {
         let scope = self.session.read(cx).storage_scope();
         let purge = match &scope {
             StorageScope::None => return,
-            StorageScope::Account { provider, account } => {
-                PurgeScope::Provider(format!("{provider}/{account}"))
-            }
+            StorageScope::Account { account, .. } => PurgeScope::Musicat {
+                accounts: vec![account.clone()],
+                sign_out: false,
+            },
             StorageScope::All => PurgeScope::All,
         };
         let database = self.store.database.clone();
+        let target = purge.clone();
         let request = self.io.spawn_blocking(move || arm_purge(&database, purge));
         self.clearing = Some(cx.spawn(async move |this, cx| {
             let result = join(request).await;
@@ -1079,19 +1109,19 @@ impl Downloads {
                     return;
                 }
                 schedule_purges(&this.io, this.store.database.clone());
-                if this.session.read(cx).storage_scope() == scope {
+                // Authorizing temporarily hides the account even though its list stays selected.
+                if this
+                    .provider
+                    .as_deref()
+                    .is_some_and(|owner| target.covers(owner))
+                {
                     this.clear_active();
                     if let Some(provider) = &this.provider {
                         this.stamp = stamp_of(&this.store.database, provider);
                     }
                 }
-                this.playback.update(cx, |playback, cx| match scope {
-                    StorageScope::Account { provider, account } => {
-                        playback.remove_account_downloads(provider, account, cx)
-                    }
-                    StorageScope::All => playback.remove_downloads(cx),
-                    StorageScope::None => {}
-                });
+                this.playback
+                    .update(cx, |playback, cx| playback.measure_storage(cx));
                 cx.emit(DownloadsChanged);
                 cx.notify();
             })
@@ -1470,6 +1500,15 @@ impl Downloads {
         if Network::lost(cx) || self.provider.is_none() || !self.session.read(cx).downloads() {
             return;
         }
+        // A failed audio handoff can still replay against the original folder. Hold new
+        // downloads until recovery has detached it or the locked vault owns the clear.
+        if !self.queue.is_empty()
+            && !fences()
+                .get(&self.store.database.download_purges())
+                .is_some_and(|state| state.recovered)
+        {
+            return self.wake_at(Instant::now() + Duration::from_secs(1), cx);
+        }
         if let Some(until) = self.resting.filter(|until| *until > Instant::now()) {
             return self.wake_at(until, cx);
         }
@@ -1791,7 +1830,11 @@ impl Downloads {
 
     /// Reads the lists named `provider` from disk, unless they are the ones already up.
     fn adopt(&mut self, provider: Option<Arc<str>>, cx: &mut Context<Self>) {
-        if self.provider == provider {
+        if self.provider == provider
+            && provider
+                .as_deref()
+                .is_none_or(|owner| stamp_of(&self.store.database, owner) == self.stamp)
+        {
             return;
         }
         self.clear(cx);
@@ -1993,30 +2036,96 @@ enum Removal {
 
 /// A sign-out can cover both the stored credential and a different live account.
 /// Publish them together so a failed write cannot leave a partially armed sign-out.
-pub(crate) fn arm_accounts(database: &Database, providers: Vec<String>) -> Result<()> {
-    arm_purge(database, PurgeScope::Providers(providers))
+pub(crate) fn arm_accounts(database: &Database, accounts: Vec<String>) -> Result<()> {
+    arm_purge(
+        database,
+        PurgeScope::Musicat {
+            accounts,
+            sign_out: true,
+        },
+    )
 }
 
-/// Called on a blocking worker. Failed publication leaves stamps and existing downloads intact.
+/// Publication and retirement both require durable directory entries. Windows provides
+/// write-through moves, while Unix syncs the containing directory after each rename.
+fn move_marker(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        use windows::core::HSTRING;
+        // SAFETY: both paths are owned, nul-terminated strings for this synchronous call.
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(from),
+                &HSTRING::from(to),
+                MOVEFILE_WRITE_THROUGH,
+            )?;
+        }
+    }
+    #[cfg(not(windows))]
+    fs::rename(from, to)?;
+    #[cfg(unix)]
+    fs::File::open(to.parent().context("missing journal directory")?)?.sync_all()?;
+    Ok(())
+}
+
+/// A completed marker can be discarded lazily. It must never look pending after a crash.
+fn retire_marker(path: &Path) -> Result<()> {
+    let retired = path.with_extension("done");
+    if path.try_exists()? {
+        move_marker(path, &retired)?;
+    } else {
+        // A prior rename could have succeeded while the directory sync failed.
+        #[cfg(unix)]
+        fs::File::open(path.parent().context("missing journal directory")?)?.sync_all()?;
+    }
+    let _ = fs::remove_file(retired);
+    Ok(())
+}
+
+/// Publish before touching audio. Recovery can finish either phase without a running session.
 fn arm_purge(database: &Database, scope: PurgeScope) -> Result<()> {
     let dir = database.download_purges();
-    let path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
+    let audio = matches!(scope, PurgeScope::Musicat { .. } | PurgeScope::All);
+    let extension = match audio {
+        true => "audio",
+        false => "json",
+    };
+    let path = dir
+        .join(uuid::Uuid::new_v4().to_string())
+        .with_extension(extension);
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    fs::File::open(dir.parent().context("missing journal parent")?)?.sync_all()?;
     let file = tempfile::NamedTempFile::new_in(&dir)?;
     serde_json::to_writer(file.as_file(), &scope)?;
     file.as_file().sync_all()?;
+    let staged = file.into_temp_path();
     let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
-    file.persist(&path)?;
+    move_marker(&staged, &path)?;
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
     if matches!(scope, PurgeScope::All) {
         state.global_epoch += 1;
     }
     for provider in scope.providers() {
-        *state.provider_epochs.entry(provider.clone()).or_default() += 1;
+        *state.provider_epochs.entry(provider).or_default() += 1;
     }
-    state.pending.insert(path, scope);
+    state.recovered = false;
+    drop(guard);
+    if audio && let Err(error) = advance_audio(&path, &scope, Vault::shared().as_ref()) {
+        log::warn!("downloads: audio clear scheduled for retry: {error:#}");
+    }
     Ok(())
+}
+
+/// Only the audio phase can remove files. The durable rename prevents a later list retry
+/// from clearing fresh audio after a successful handoff.
+fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) -> Result<PathBuf> {
+    scope.hand_off_audio(vault.context("vault is not available")?)?;
+    let list = path.with_extension("json");
+    move_marker(path, &list)?;
+    Ok(list)
 }
 
 /// Keep a single recovery worker per database, even when several accounts sign out in a row.
@@ -2033,7 +2142,8 @@ pub(crate) fn schedule_purges(io: &Io, database: Database) {
             }
             let mut guard = fences();
             let state = guard.entry(dir.clone()).or_default();
-            if !state.pending.is_empty() {
+            // A new marker may have been published since run_pending scanned the directory.
+            if !state.recovered || !state.pending.is_empty() {
                 return false;
             }
             state.retrying = false;
@@ -2059,27 +2169,60 @@ async fn retry_storage(work: impl Fn() -> bool + Send + Sync + 'static) {
     }
 }
 
+/// Before publishing the key, replay only outstanding audio requests. An unreadable list-only
+/// marker must not keep unrelated audio locked. Serialize with publication and other scans.
+pub(crate) fn recover_audio(database: &Database, vault: &Arc<Vault>) -> Result<()> {
+    let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
+    let entries = match fs::read_dir(database.download_purges()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "audio") {
+            let scope = serde_json::from_reader(fs::File::open(&path)?)?;
+            advance_audio(&path, &scope, Some(vault))?;
+        }
+    }
+    Ok(())
+}
+
 /// Merge requests left by an earlier process with any already armed in this run. A failed
 /// scan blocks access and is retried, since the unread scope might cover the requested list.
-fn recover(database: &Database) -> Result<()> {
+fn recover(database: &Database, vault: Option<&Arc<Vault>>) -> Result<()> {
     let dir = database.download_purges();
     if fences().get(&dir).is_some_and(|state| state.recovered) {
         return Ok(());
     }
     let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
+    if fences().get(&dir).is_some_and(|state| state.recovered) {
+        return Ok(());
+    }
     let mut found = HashMap::new();
     match fs::read_dir(&dir) {
         Ok(entries) => {
             for entry in entries {
                 let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "json") {
-                    let scope = serde_json::from_reader(fs::File::open(&path)?)?;
-                    found.insert(path, scope);
-                }
+                let audio = match path.extension().and_then(|ext| ext.to_str()) {
+                    Some("audio") => true,
+                    Some("json") => false,
+                    _ => continue,
+                };
+                let scope = serde_json::from_reader(fs::File::open(&path)?)?;
+                let path = match audio {
+                    true => advance_audio(&path, &scope, vault)?,
+                    false => path,
+                };
+                found.insert(path, scope);
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    if dir.try_exists()? {
+        fs::File::open(&dir)?.sync_all()?;
     }
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
@@ -2091,7 +2234,7 @@ fn recover(database: &Database) -> Result<()> {
 /// Called under the worker lock. Only acknowledge the exact requests that committed. Until the
 /// marker is gone, replay is safe because no newer write to its scope can pass this gate.
 fn run_pending(database: &Database, provider: Option<&str>) -> bool {
-    if let Err(error) = recover(database) {
+    if let Err(error) = recover(database, Vault::shared().as_ref()) {
         log::warn!("downloads: cannot recover pending clears: {error:#}");
         return false;
     }
@@ -2106,9 +2249,7 @@ fn run_pending(database: &Database, provider: Option<&str>) -> bool {
             ready = false;
             continue;
         }
-        if let Err(error) = fs::remove_file(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(error) = retire_marker(&path) {
             log::warn!("downloads: cannot retire pending clear: {error}");
             ready = false;
             continue;
@@ -2546,6 +2687,43 @@ mod tests {
         assert_eq!(store.restore("owner").unwrap().tracks.len(), 1);
     }
 
+    /// Simulate interruption after publication, then again after handing a locked vault
+    /// its clear. A failed handoff must not advance the journal or remove another list.
+    #[test]
+    fn interrupted_clear_recovers_audio_before_retiring_the_list() {
+        let (dir, db, store) = test_store();
+        let owner = format!("{}/a", music::MUSICAT_ACCOUNT);
+        for list in [&*owner, "youtube"] {
+            store.enlist(list, &[("old".into(), true, None)]).unwrap();
+        }
+        let scope = PurgeScope::Musicat {
+            accounts: vec!["a".into()],
+            sign_out: false,
+        };
+        fs::create_dir_all(db.download_purges()).unwrap();
+        let intent = db.download_purges().join("interrupted.audio");
+        fs::write(&intent, serde_json::to_vec(&scope).unwrap()).unwrap();
+        let pinned = dir.path().join("pinned");
+        let vault = Arc::new(Vault::new(dir.path().join("cache"), pinned.clone(), 0));
+        fs::write(&pinned, b"unavailable").unwrap();
+        assert!(recover_audio(&db, &vault).is_err());
+        assert!(intent.exists());
+        fs::remove_file(&pinned).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert!(!intent.exists());
+        assert!(intent.with_extension("json").exists());
+        assert_eq!(fs::read_dir(&pinned).unwrap().count(), 1);
+        let master = Vault::new_master().unwrap();
+        assert!(vault.unlock(&master));
+        assert_eq!(fs::read_dir(&pinned).unwrap().count(), 0);
+        let relocked = Arc::new(Vault::new(dir.path().join("cache"), pinned.clone(), 0));
+        recover_audio(&db, &relocked).unwrap();
+        assert_eq!(fs::read_dir(&pinned).unwrap().count(), 0);
+        assert!(store.restore(&owner).unwrap().tracks.is_empty());
+        assert_eq!(store.restore("youtube").unwrap().tracks.len(), 1);
+        assert!(!intent.with_extension("json").exists());
+    }
+
     /// Clearing can finish without another sign-in or edit after the database becomes writable.
     #[tokio::test]
     async fn recovery_retries_without_a_new_request() {
@@ -2560,7 +2738,7 @@ mod tests {
             BEGIN SELECT RAISE(ABORT, 'busy'); END;",
             )
             .unwrap();
-        arm_accounts(&db, vec!["a".into(), "b".into()]).unwrap();
+        arm_purge(&db, PurgeScope::Providers(vec!["a".into(), "b".into()])).unwrap();
         fences().remove(&db.download_purges());
         let (sent, mut attempted) = tokio::sync::mpsc::unbounded_channel();
         let worker = tokio::spawn(retry_storage(move || {
