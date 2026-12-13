@@ -140,6 +140,7 @@ fn listed(found: PublicPlaylist) -> Option<Playlist> {
         revision: None,
         id: ItemId::provider(id),
         name: found.name,
+        description: None,
         owner: if found.owner_name.is_empty() {
             owner_id.to_owned()
         } else {

@@ -174,8 +174,7 @@ fn origin(library: &Library, has_downloads: bool) -> Origin {
 /// Whether the active Musicat account has persisted completed downloads.
 fn has_musicat_downloads(cx: &App) -> bool {
     let sonora = Sonora::global(cx);
-    sonora.session.read(cx).on_musicat()
-        && !sonora.downloads.read(cx).completed_tracks().is_empty()
+    sonora.session.read(cx).on_musicat() && !sonora.downloads.read(cx).completed_tracks().is_empty()
 }
 
 /// Whether persisted Musicat downloads currently supply streaming rows on Library Songs.

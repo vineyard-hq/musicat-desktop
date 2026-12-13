@@ -2011,7 +2011,10 @@ fn forget_folder(place: Place, provider: &str, folder: &Path) {
     for attempt in 0..FORGET_ATTEMPTS {
         match remove(folder) {
             Ok(()) => {
-                log::info!("vault: forgot the {} of a {provider} account", place.label());
+                log::info!(
+                    "vault: forgot the {} of a {provider} account",
+                    place.label()
+                );
                 return;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -2024,7 +2027,10 @@ fn forget_folder(place: Place, provider: &str, folder: &Path) {
         }
     }
     if let Some(error) = last {
-        log::warn!("vault: cannot forget the {} of {provider}: {error}", place.label());
+        log::warn!(
+            "vault: cannot forget the {} of {provider}: {error}",
+            place.label()
+        );
     }
 }
 
@@ -2206,7 +2212,10 @@ mod tests {
         let usage_b = b.usage();
         assert!(usage_a.0 > 0 && usage_a.1 > 0);
         assert!(usage_b.0 > 0 && usage_b.1 > 0);
-        assert_eq!(vault.usage(), (usage_a.0 + usage_b.0, usage_a.1 + usage_b.1));
+        assert_eq!(
+            vault.usage(),
+            (usage_a.0 + usage_b.0, usage_a.1 + usage_b.1)
+        );
         assert!(vault.holds_downloads());
         assert_eq!(
             read_kept(a.find("trk1", "other").await.expect("a download")).await,

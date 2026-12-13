@@ -103,6 +103,8 @@ use crate::{
     Session, SessionEvent, SessionState, Shelf, Sonora, Target, Toast, Toasts,
 };
 
+mod sync;
+
 const POSITION_INTERVAL: Duration = Duration::from_millis(500);
 const CLOCK_SETTLE: Duration = Duration::from_secs(1);
 /// How far a position report may be from the clock and still be eased in. A report further off
@@ -868,6 +870,8 @@ pub struct Playback {
     /// Where the music of the track with this id starts after a section SponsorBlock skips from
     /// its opening. The previous button counts its restart window from there.
     lead_in: Option<(String, Duration)>,
+    /// Cross-device playback state sync over [`music::features::PlaybackSync`].
+    sync: sync::SyncState,
 }
 
 impl EventEmitter<PlaybackEvent> for Playback {}
@@ -883,6 +887,7 @@ impl Playback {
         // An engine can run a program of its own, as Soloist does. Letting go of the engine
         // stops it, and the app waits for that before it is gone.
         cx.on_app_quit(|this, _| {
+            this.sync.stop_tasks();
             this.task = None;
             this.engine = None;
             soloist::stopped()
@@ -894,6 +899,7 @@ impl Playback {
                     if session.read(cx).local_only() {
                         this.adopt(cx);
                     }
+                    this.clear_sync(cx);
                     return;
                 };
                 // an engine left from playing offline hands its track over where it stands
@@ -906,22 +912,28 @@ impl Playback {
                 if this.usage.take().is_some() || this.measuring.take().is_some() {
                     this.measure(cx);
                 }
+                this.on_sync_session_change(cx);
             }
             SessionEvent::Reconnected => {
                 let Some(playback) = session.read(cx).playback() else {
+                    this.clear_sync(cx);
                     return;
                 };
                 this.rebind(playback, cx);
                 this.vet(cx);
+                this.on_sync_reconnected(cx);
             }
             SessionEvent::SignedOut => this.teardown(cx),
             // The online engine gives way to the one that plays downloads, picking the current
             // track up where it was. A provider with none stops streaming altogether.
-            SessionEvent::WentOffline => match session.read(cx).playback() {
-                Some(playback) if !this.on_account() => this.start_engine(playback, cx),
-                Some(playback) => this.rebind(playback, cx),
-                None => this.teardown(cx),
-            },
+            SessionEvent::WentOffline => {
+                this.clear_sync(cx);
+                match session.read(cx).playback() {
+                    Some(playback) if !this.on_account() => this.start_engine(playback, cx),
+                    Some(playback) => this.rebind(playback, cx),
+                    None => this.teardown(cx),
+                }
+            }
             SessionEvent::LocalChanged => {
                 if this.local_engine.is_none()
                     && let Some(playback) = session.read(cx).local_playback()
@@ -952,6 +964,7 @@ impl Playback {
             if let Some(engine) = this.active_engine() {
                 this.line_up(engine, cx);
             }
+            this.on_sync_queue_changed(cx);
         })
         .detach();
 
@@ -975,9 +988,7 @@ impl Playback {
                     if !this.resume_ready && this.resume_at.is_some() {
                         this.prepare_resume(cx);
                     }
-                    if this.measure_after_unlock
-                        || this.usage.is_some()
-                        || this.measuring.is_some()
+                    if this.measure_after_unlock || this.usage.is_some() || this.measuring.is_some()
                     {
                         this.measure(cx);
                     }
@@ -991,13 +1002,30 @@ impl Playback {
         let repeat = settings.read(cx).repeat();
         let radio = settings.read(cx).radio();
         let outside_allowed = settings.read(cx).outside_search();
+        let playback_sync = settings.read(cx).playback_sync();
         cx.observe(&settings, |this, settings, cx| {
             let allowed = settings.read(cx).outside_search();
             if allowed != this.outside_allowed {
                 this.allow_outside(allowed, cx);
             }
+            let sync_enabled = settings.read(cx).playback_sync();
+            if sync_enabled != this.sync.enabled() {
+                this.set_playback_sync_enabled(sync_enabled, cx);
+            }
         })
         .detach();
+        let playback_entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(network) = cx
+                .try_global::<Sonora>()
+                .map(|sonora| sonora.network.clone())
+            else {
+                return;
+            };
+            playback_entity
+                .update(cx, |this, cx| this.watch_sync_network(&network, cx))
+                .ok();
+        });
 
         let mut playback = Self {
             state: PlaybackState::Idle,
@@ -1079,6 +1107,7 @@ impl Playback {
             starts: 0,
             ends: 0,
             lead_in: None,
+            sync: sync::SyncState::new(playback_sync),
         };
         // Start the local engine at startup so files can play before the first scan.
         if let Some(factory) = playback.session.read(cx).local_playback() {
@@ -2686,7 +2715,11 @@ impl Playback {
             self.preloaded = None;
             return;
         };
-        if next.id.as_ref().is_some_and(|id| self.reason(id, cx).is_some()) {
+        if next
+            .id
+            .as_ref()
+            .is_some_and(|id| self.reason(id, cx).is_some())
+        {
             self.preloaded = None;
             return;
         }
@@ -3739,6 +3772,7 @@ impl Playback {
             self.position = position;
             self.clock.reset(position, false);
             self.remember(true, cx);
+            self.on_sync_seeked(cx);
             cx.notify();
             return;
         }
@@ -4120,7 +4154,10 @@ impl Playback {
         account: String,
         cx: &mut Context<Self>,
     ) {
-        self.vault.shelf(provider).within(account).forget_downloads();
+        self.vault
+            .shelf(provider)
+            .within(account)
+            .forget_downloads();
         self.measure(cx);
     }
 
@@ -4800,6 +4837,7 @@ impl Playback {
                 if started {
                     cx.emit(PlaybackEvent::StartedPlayback);
                 }
+                self.on_sync_playing(cx);
                 self.follow_up_seek(cx);
             }
             BackendEvent::Paused { at, .. } => {
@@ -4811,6 +4849,7 @@ impl Playback {
                 self.clock.reset(at, false);
                 self.remember(true, cx);
                 cx.emit(PlaybackEvent::Paused);
+                self.on_sync_paused(cx);
                 self.follow_up_seek(cx);
             }
             BackendEvent::Seeked { at, .. } => {
@@ -4819,6 +4858,7 @@ impl Playback {
                 self.clock.reset(at, self.state == PlaybackState::Playing);
                 self.remember(true, cx);
                 cx.emit(PlaybackEvent::Seeked);
+                self.on_sync_seeked(cx);
                 self.follow_up_seek(cx);
             }
             BackendEvent::Position { at, .. } => {
@@ -4875,6 +4915,7 @@ impl Playback {
                 self.state = PlaybackState::Idle;
                 self.position = Duration::ZERO;
                 self.clock.reset(Duration::ZERO, false);
+                self.on_sync_stopped();
                 cx.emit(PlaybackEvent::EndedPlayback);
                 match self.sleep == Some(Sleep::EndOfTrack) {
                     true => self.doze(cx),
@@ -4886,6 +4927,7 @@ impl Playback {
                 self.state = PlaybackState::Idle;
                 self.position = Duration::ZERO;
                 self.clock.reset(Duration::ZERO, false);
+                self.on_sync_stopped();
                 cx.emit(PlaybackEvent::EndedPlayback);
                 if let Some(track) = self.queue.update(cx, |queue, cx| queue.previous(cx)) {
                     self.load_after(&track, Start::Segue, cx);
@@ -4914,6 +4956,7 @@ impl Playback {
                 self.state = PlaybackState::Idle;
                 self.position = Duration::ZERO;
                 self.clock.reset(Duration::ZERO, false);
+                self.on_sync_stopped();
                 let exhausted = self.failures >= FAILURE_LIMIT;
                 if let Some(id) = self.failed_toast.take() {
                     Toasts::close(id, cx);
@@ -4967,14 +5010,17 @@ impl Playback {
             }
             BackendEvent::Refused => {
                 self.refuse(cx);
+                self.on_sync_stopped();
                 cx.emit(PlaybackEvent::EndedPlayback);
             }
             BackendEvent::Gated => {
                 self.gate(cx);
+                self.on_sync_stopped();
                 cx.emit(PlaybackEvent::EndedPlayback);
             }
             BackendEvent::Unsubscribed { upgrade } => {
                 self.unsubscribed(upgrade, cx);
+                self.on_sync_stopped();
                 cx.emit(PlaybackEvent::EndedPlayback);
             }
             BackendEvent::Blocked => self.network_blocked(cx),
@@ -4994,6 +5040,7 @@ impl Playback {
     /// Drops the streaming engine and everything derived from its session on sign-out. A local
     /// track keeps playing.
     fn teardown(&mut self, cx: &mut Context<Self>) {
+        self.clear_sync(cx);
         self.task = None;
         // the queue an outside song plays in is the account's, and it goes with the account
         self.outside_task = None;

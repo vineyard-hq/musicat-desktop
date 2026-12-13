@@ -406,6 +406,7 @@ fn playlist_from(stored: Stored, tracks: &[impl Borrow<Track>]) -> Playlist {
         revision: None,
         id: ItemId::local(stored.id),
         name: stored.name,
+        description: None,
         owner: String::new(),
         owner_id: String::new(),
         owned: true,

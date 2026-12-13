@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Sign in to Musicat in your browser and stay signed in between launches.
+- Sync recent listening history and resume playback across Musicat devices.
+- Turn Sync playback and history on or off per device in Settings → Account.
 - Album and playlist pages show their blurred cover behind the header.
 - Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
 - Open Profile from the account menu to edit your details and arrange listening cards. Changes last until you quit. Friends and requests are a demo.
@@ -26,6 +28,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Home Quick picks, search and playback work with YouTube Music without a Google account.
 - Like songs, save albums and follow artists across devices with your Musicat account. Your YouTube library stays unchanged.
 - Right-click a YouTube Music song to add it to a Musicat playlist. You can reorder or remove songs later.
+- Edit the name, description and optional private cover of your own Musicat playlists, or delete playlists you own.
+- Each Musicat account keeps its own sidebar pins on this computer.
 - Saved songs, albums and playlist songs keep links to their credited YouTube Music artists when available.
 - Put a `banner.jpg`, `banner.jpeg`, `banner.png` or `banner.webp` file in a local artist's folder to set the banner on their artist page.
 - With Apple Music and Spotify, an Editors' Picks shelf on Home opens a page of what the service's editors picked as new: fresh albums, new songs and updated playlists, with Apple's featured picks in a larger row at the top. Add the page to the sidebar from Customize panels.

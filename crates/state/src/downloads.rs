@@ -56,7 +56,7 @@ struct Fences {
 
 /// The purge counts for one provider list when a session adopted it, checked under [`FENCES`]
 /// before any write lands.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Stamp {
     global: u64,
     provider: u64,
@@ -408,6 +408,9 @@ impl Downloads {
             | LibraryEvent::PlaylistChanged(playlist)
             | LibraryEvent::PlaylistChangedRemotely(playlist, _) => {
                 this.sync_soon([playlist.clone()], cx)
+            }
+            LibraryEvent::PlaylistUpdated(detail) => {
+                this.sync_soon([detail.playlist.id.clone()], cx)
             }
             // A like can land in a playlist, as YouTube Music's Liked Music, under an id
             // nothing here can tell apart, so every downloaded playlist is listed again.

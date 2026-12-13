@@ -88,6 +88,8 @@ pub struct Header {
     /// What kind of release an album is, `None` for a playlist.
     pub release: Option<ReleaseType>,
     pub title: String,
+    /// A playlist's description when it has one; `None` for albums and undescribed playlists.
+    pub description: Option<String>,
     pub artist: Option<String>,
     pub artist_refs: Vec<ArtistRef>,
     pub owner: Option<Contributor>,
@@ -232,6 +234,21 @@ impl Detail {
                 this.clear();
                 cx.notify();
             }
+            LibraryEvent::PlaylistUpdated(detail)
+                if this.id.as_ref() == Some(&detail.playlist.id) =>
+            {
+                this.task = None;
+                if let Some(request) = this.request.take() {
+                    request.abort();
+                }
+                this.loading = false;
+                this.stale = false;
+                this.restored = false;
+                this.loading_kept = Kept::playlist(this.session.read(cx), &detail.playlist.id);
+                this.adopt(Loaded::Playlist(detail.clone()), cx);
+                this.keep_complete(cx);
+                cx.notify();
+            }
             LibraryEvent::TrackAdded { playlist }
             | LibraryEvent::PlaylistChanged(playlist)
             | LibraryEvent::PlaylistChangedRemotely(playlist, _)
@@ -314,8 +331,20 @@ impl Detail {
             {
                 playlist.owner.clone_from(&shown.owner);
             }
+            // A listing summary at the same revision that omits description keeps what the page
+            // loaded from the full playlist endpoint.
+            if playlist.description.is_none()
+                && let Some(shown) = this.playlist.as_ref()
+                && playlist.revision.is_some()
+                && playlist.revision == shown.revision
+            {
+                playlist.description.clone_from(&shown.description);
+            }
             if this.playlist.as_ref() == Some(&playlist) {
                 return;
+            }
+            if playlist.revision.is_some() {
+                this.playlist_revision.clone_from(&playlist.revision);
             }
             this.header = Some(playlist_header(&playlist));
             this.playlist = Some(playlist);
@@ -1017,7 +1046,15 @@ impl Detail {
                 match crate::settled(loaded, cx) {
                     Ok(Some(detail)) => {
                         this.stale = false;
+                        let synced = match &detail {
+                            Loaded::Playlist(playlist) => Some(playlist.playlist.clone()),
+                            Loaded::Album(_) => None,
+                        };
                         this.adopt(detail, cx);
+                        if let Some(fresh) = synced {
+                            this.library
+                                .update(cx, |library, cx| library.sync_playlist(&fresh, cx));
+                        }
                         this.keep_complete(cx);
                     }
                     Ok(None) => {
@@ -1272,6 +1309,7 @@ fn album_header(album: &Album) -> Header {
         kind: Collection::Album,
         release: Some(album.release_type),
         title: album.name.clone(),
+        description: None,
         artist: Some(album.artists.clone()),
         artist_refs: album.artist_refs.clone(),
         owner: None,
@@ -1309,6 +1347,10 @@ fn playlist_header(playlist: &Playlist) -> Header {
         kind: Collection::Playlist,
         release: None,
         title: playlist.name.clone(),
+        description: playlist
+            .description
+            .clone()
+            .filter(|text| !text.trim().is_empty()),
         artist: None,
         artist_refs: Vec::new(),
         owner,
@@ -1330,6 +1372,7 @@ pub(crate) fn edited(event: &LibraryEvent) -> Option<&ItemId> {
         | LibraryEvent::PlaylistReordered(id)
         | LibraryEvent::TrackAdded { playlist: id }
         | LibraryEvent::TracksDropped { playlist: id, .. } => Some(id),
+        LibraryEvent::PlaylistUpdated(detail) => Some(&detail.playlist.id),
         _ => None,
     }
 }
@@ -1357,6 +1400,7 @@ mod tests {
             revision: None,
             id: ItemId::provider("p"),
             name: "Mix".into(),
+            description: None,
             owner: String::new(),
             owner_id: String::new(),
             owned,

@@ -7,11 +7,11 @@ use std::time::Duration;
 use anyhow::Error;
 use gpui::{Context, Entity, EventEmitter, Task};
 use i18n::t;
-use music::features::{Downloads, Qualities, WholeAnswers};
+use music::features::{Downloads, PlaylistManagement, Qualities, WholeAnswers};
 use music::link::Linked;
 use music::{
     Catalog, Features, ItemId, Libraries, Library, MediaKind, MusicApi, MusicProvider, Offer,
-    PlaybackFactory, PromptSink, ProviderSession, ScanDepth, ScanReport, Shape, SignIn,
+    PlaybackFactory, Playlist, PromptSink, ProviderSession, ScanDepth, ScanReport, Shape, SignIn,
     SignInFailure, SignInProblem, SignInPrompt, Track, TrackId, UserProfile,
 };
 use storage::Database;
@@ -498,16 +498,32 @@ impl Session {
         }
     }
 
-    /// Whether the provider holding `shelf` can rename and delete its playlists, so their edit
-    /// and delete entries show only where they work. The browser-signed Musicat account makes
-    /// playlists and fills them but cannot yet rename or remove one.
-    pub fn edits_playlists(&self, shelf: Shelf) -> bool {
-        match shelf {
-            Shelf::Streaming => self
-                .active
-                .is_some_and(|index| !self.providers[index].is_musicat_account()),
-            Shelf::Local => true,
+    /// Whether `playlist` can be edited or deleted on its shelf. Every non-Musicat provider edits
+    /// its owned playlists through `MusicApi`; a browser-signed Musicat account edits and deletes
+    /// only its own playlists and only when the API advertises `playlist_management`.
+    pub fn edits_playlist(&self, playlist: &Playlist) -> bool {
+        let shelf = Shelf::of(&playlist.id);
+        let musicat_account = match shelf {
+            Shelf::Local => false,
+            Shelf::Streaming => {
+                let Some(index) = self.active else {
+                    return false;
+                };
+                self.providers[index].is_musicat_account()
+            }
+        };
+        can_edit_playlist(playlist, musicat_account, self.features_of(shelf))
+    }
+
+    /// The playlist management capability for `playlist`, when its provider offers it and manages
+    /// this playlist.
+    pub fn playlist_management(&self, playlist: &Playlist) -> Option<Arc<dyn PlaylistManagement>> {
+        if !playlist.owned {
+            return None;
         }
+        self.features_of(Shelf::of(&playlist.id))
+            .get::<dyn PlaylistManagement>()
+            .filter(|management| management.manages(playlist.id.as_str()))
     }
 
     /// What a shelf's library is made of. The local shelf is always a fixed catalog.
@@ -2248,6 +2264,20 @@ fn storage_scope_for(
     }
 }
 
+/// Whether `playlist` may be edited or deleted given its shelf's `features` and whether its
+/// streaming provider is a browser-signed Musicat account.
+fn can_edit_playlist(playlist: &Playlist, musicat_account: bool, features: &Features) -> bool {
+    if !playlist.owned {
+        return false;
+    }
+    if !musicat_account {
+        return true;
+    }
+    features
+        .get::<dyn PlaylistManagement>()
+        .is_some_and(|management| management.manages(playlist.id.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2332,7 +2362,12 @@ mod tests {
     #[test]
     fn storage_scope_never_falls_back_to_all_on_musicat_build() {
         assert_eq!(
-            storage_scope_for(true, true, Some("musicat-account"), Some("acc-1".to_owned())),
+            storage_scope_for(
+                true,
+                true,
+                Some("musicat-account"),
+                Some("acc-1".to_owned())
+            ),
             StorageScope::Account {
                 provider: "musicat-account",
                 account: "acc-1".to_owned(),
@@ -2354,5 +2389,68 @@ mod tests {
             storage_scope_for(false, false, Some("youtube"), Some("prof-1".to_owned())),
             StorageScope::All
         );
+    }
+
+    struct ManagedUuidsOnly;
+
+    #[async_trait::async_trait]
+    impl PlaylistManagement for ManagedUuidsOnly {
+        fn manages(&self, playlist_id: &str) -> bool {
+            playlist_id == "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11"
+        }
+
+        async fn update_playlist(
+            &self,
+            _playlist_id: &str,
+            _base_revision: Option<&[u8]>,
+            _patch: &music::features::PlaylistPatch,
+        ) -> anyhow::Result<music::PlaylistDetail> {
+            anyhow::bail!("unused in capability gate test")
+        }
+
+        async fn delete_playlist(
+            &self,
+            _playlist_id: &str,
+            _base_revision: Option<&[u8]>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unused in capability gate test")
+        }
+    }
+
+    /// Musicat edit/delete controls appear only when `PlaylistManagement` is offered and manages
+    /// the playlist's id, while non-Musicat providers keep their existing owned-playlist editing.
+    #[test]
+    fn playlist_editing_gates_on_capability_and_ownership() {
+        let own = Playlist {
+            id: ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11"),
+            owned: true,
+            ..Playlist::default()
+        };
+        let foreign = Playlist {
+            id: ItemId::provider("VLPLpublic"),
+            owned: true,
+            ..Playlist::default()
+        };
+        let unowned = Playlist {
+            owned: false,
+            ..own.clone()
+        };
+        let local = Playlist {
+            id: ItemId::local("mix"),
+            owned: true,
+            ..Playlist::default()
+        };
+
+        let none = Features::default();
+        let capable =
+            Features::default().with::<dyn PlaylistManagement>(Arc::new(ManagedUuidsOnly));
+
+        assert!(!can_edit_playlist(&own, true, &none));
+        assert!(can_edit_playlist(&own, true, &capable));
+        assert!(!can_edit_playlist(&foreign, true, &capable));
+        assert!(!can_edit_playlist(&unowned, true, &capable));
+        assert!(can_edit_playlist(&own, false, &none));
+        assert!(can_edit_playlist(&local, false, &none));
+        assert!(!can_edit_playlist(&unowned, false, &none));
     }
 }

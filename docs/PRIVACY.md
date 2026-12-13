@@ -34,6 +34,9 @@ the app removes the saved sign-in. A network failure leaves it available for ano
 | Create a playlist | The name and a new playlist ID generated on your device. |
 | Add, remove or reorder songs | The playlist ID, its revision and the complete ordered track list. |
 | Open a playlist | Its ID. |
+| Edit a playlist’s name or description | The playlist ID, its revision and only the fields you changed (or null to clear a description). |
+| Set or remove a playlist cover | The playlist ID, its revision and WebP byte size to request an upload, the cropped square WebP image to a signed temporary Cloudflare R2 URL without account credentials, then the upload ID to attach it. Removing sends the playlist ID and revision. |
+| Delete a playlist | The playlist ID and its revision. |
 | Like a song, save an album or follow an artist | The item’s YouTube Music ID and details. Removing it sends its ID. |
 
 Track details include the service, track ID, title, artists, album, duration and cover
@@ -43,8 +46,47 @@ The app may ask YouTube Music for an item’s details before saving it.
 The app reads your library when you sign in or refresh it. If library sync is unavailable,
 like, save and follow controls stay hidden. Playlists still work.
 
+Playlist editing, deletion and optional private covers appear only on playlists your Musicat
+account owns when your account reports support for them. Before uploading a cover, the app
+centre-crops the chosen image locally to a square WebP (200–1024 px, at most 2 MiB) and
+strips embedded metadata. Private covers are downloaded from the Musicat API with your
+session token; playlists without a custom cover, or whose cover cannot be fetched, fall
+back to a track mosaic.
+
 Musicat does not send your private playlists, their IDs or your Musicat credentials to
 YouTube Music. Likes, saves and follows apply only to your Musicat account.
+
+## Playback and history sync
+
+When your Musicat account supports playback sync, **Sync playback and history** in
+**Settings → Account** is on by default. Turning it off applies to this device only: the
+app stops reading and sending synced history and playback state, keeps listening history
+local to this computer without deleting remote data, and leaves other devices, playlists
+and library sync unchanged.
+
+| Event | What the app sends to Musicat |
+| --- | --- |
+| Play a YouTube Music song | A play ID generated on your device, UTC timestamp and song details (batched up to 100 plays; up to 5,000 recent plays kept). |
+| Remove a play or clear synced history | The play ID to remove, or a clear request for synced history. Undo re-adds a removed play if needed. |
+| Start playing, switch tracks or edit the queue while playing | A random device ID stored on this computer, revision, current song, up to 20 past and 200 chosen upcoming songs, and playback position. |
+| Play continuously, seek or pause after active playback | The device ID, revision and updated playback position (about every 25 seconds while playing, and on seek or pause). |
+| Sign in, reconnect or turn sync on | Requests your synced history and latest playback checkpoint. |
+
+Song details carry the catalog track ID, title, artists (with artist IDs when available),
+album, duration and public HTTPS cover address only. Failed history uploads, removals and
+clears wait in a per-account local queue on this computer and retry on backoff, reconnect
+or restart.
+
+If another device saved a checkpoint within the last 24 hours while this device is idle,
+Musicat offers **Continue on this device** instead of changing your queue automatically.
+Accepting loads that queue and position paused without overwriting the checkpoint until
+you start playing here.
+
+The app never sends local files, internet radio stations, live streams, songs from other
+services (such as SoundCloud), radio or autoplay suggestions, playlist origins, pre-sync
+local plays, private or credentialed cover URLs, or your computer’s hostname to Musicat
+sync. Playback controlled by another device is not reported, and none of this data is sent
+to YouTube Music.
 
 ## Browsing and search
 
@@ -227,6 +269,12 @@ after you last open them. Each group has a 32 MB limit. Pages larger than 4 MB a
 skipped. Copies contain no pictures or audio. Editing, deleting or leaving a playlist removes its copy. Signing out removes
 that account’s copies. **Clear** in **Settings → Storage** removes them for the active scope
 (the signed-in Musicat account alone, or all providers otherwise).
+
+Private playlist covers are cached only for the active session in a private temporary
+folder under the app’s cache directory (or the system temporary folder if unavailable),
+keyed by playlist ID and revision. Signing out, switching sessions or quitting deletes
+those files and blocks late writes. Sidebar pins for Musicat accounts are stored per
+account on this computer so one account’s pins and covers never appear under another.
 
 ## Logs
 

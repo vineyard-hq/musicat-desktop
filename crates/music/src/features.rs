@@ -18,6 +18,9 @@ use async_trait::async_trait;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::sync::{
+    HistoryEntry, HistorySnapshot, PlaybackPosition, PlaybackSnapshot, PlaybackWrite,
+};
 use crate::uploads::{
     Committed, LibrarySong, SendFailure, UploadCommit, UploadFile, UploadGrant, UploadPart,
 };
@@ -215,10 +218,128 @@ pub trait SongFavorites: Send + Sync {
     async fn save_song(&self, track: &Track) -> Result<()>;
 }
 
+/// The account keeps listening history across devices, separate from any local play log.
+/// Only catalog songs the provider agrees to sync travel through it; local files, radio
+/// stations, foreign tracks and playlist origins never do.
+#[async_trait]
+pub trait HistorySync: Send + Sync {
+    /// Whether `track` is eligible to be synced to this provider's history.
+    fn syncs_track(&self, track: &Track) -> bool;
+
+    /// Reads the account's synced listening history, newest first, up to
+    /// [`crate::sync::HISTORY_LIMIT`] entries, along with the current server generation.
+    async fn history(&self) -> Result<HistorySnapshot>;
+
+    /// Appends `items` (1 to [`crate::sync::HISTORY_BATCH_LIMIT`]) against `generation`,
+    /// returning the server's resulting generation. Fails with [`crate::sync::StaleHistory`]
+    /// in the error chain when `generation` is stale.
+    async fn push_history(&self, generation: u64, items: &[HistoryEntry]) -> Result<u64>;
+
+    /// Removes the history entry identified by `id`, returning the server's resulting generation.
+    async fn delete_history_entry(&self, id: &str) -> Result<u64>;
+
+    /// Clears the account's synced listening history, returning the server's new generation.
+    async fn clear_history(&self) -> Result<u64>;
+}
+
+/// The account keeps active playback state and queue window across devices. Only catalog songs
+/// the provider agrees to sync travel through it; local files, radio stations, foreign tracks
+/// and playlist origins never do.
+#[async_trait]
+pub trait PlaybackSync: Send + Sync {
+    /// Whether `track` is eligible to be synced to this provider's playback state.
+    fn syncs_track(&self, track: &Track) -> bool;
+
+    /// Reads the account's current synced playback state, or `None` when none has been saved.
+    async fn playback(&self) -> Result<Option<PlaybackSnapshot>>;
+
+    /// Replaces the account's synced playback state against `update.base_revision`, returning
+    /// the new positive revision. Fails with [`crate::sync::StalePlayback`] in the error chain
+    /// when `base_revision` is stale.
+    async fn put_playback(&self, update: &PlaybackWrite) -> Result<u64>;
+
+    /// Updates only the playback position against `update.base_revision` for `update.device_id`,
+    /// returning the new positive revision. Fails with [`crate::sync::StalePlayback`] in the
+    /// error chain when `base_revision` is stale or another device owns the playback state.
+    async fn patch_playback(&self, update: &PlaybackPosition) -> Result<u64>;
+}
+
 /// A playlist can be made public or private.
 #[async_trait]
 pub trait PlaylistVisibility: Send + Sync {
     async fn set_playlist_public(&self, playlist_id: &str, public: bool) -> Result<()>;
+}
+
+/// What a listener asks to change about an owned playlist's details. Fields left as `None` stay
+/// as the provider holds them; `Some(None)` on `description` clears it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaylistPatch {
+    pub name: Option<String>,
+    /// `None` leaves the description unchanged, `Some(None)` clears it, and `Some(Some(text))`
+    /// sets it.
+    pub description: Option<Option<String>>,
+}
+
+impl PlaylistPatch {
+    /// Whether the patch leaves every field unchanged.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.description.is_none()
+    }
+}
+
+/// The listener can edit an owned playlist's name and description and delete it against the
+/// revision they last saw, so a change made elsewhere is refused rather than overwritten.
+#[async_trait]
+pub trait PlaylistManagement: Send + Sync {
+    /// Whether this account owns and can edit or delete `playlist_id`. A provider that also
+    /// browses an outside catalogue returns `false` for that catalogue's playlist ids.
+    fn manages(&self, playlist_id: &str) -> bool {
+        let _ = playlist_id;
+        true
+    }
+
+    /// The longest playlist name this provider keeps, counted in UTF-16 units.
+    fn name_limit(&self) -> usize {
+        200
+    }
+
+    /// The longest playlist description this provider keeps, counted in UTF-16 units.
+    fn description_limit(&self) -> usize {
+        500
+    }
+
+    /// Changes the fields `patch` names on `playlist_id` against `base_revision`, the revision
+    /// the listener saw when they started editing, and answers the full playlist afterwards.
+    /// Returns an error carrying [`crate::Conflict`] when the revision is stale, or
+    /// [`crate::Gone`] when the playlist no longer exists.
+    async fn update_playlist(
+        &self,
+        playlist_id: &str,
+        base_revision: Option<&[u8]>,
+        patch: &PlaylistPatch,
+    ) -> Result<crate::PlaylistDetail>;
+
+    /// Deletes `playlist_id` against `base_revision`, the revision the listener saw when they
+    /// opened the confirmation. Returns an error carrying [`crate::Conflict`] when the revision
+    /// is stale, or [`crate::Gone`] when the playlist no longer exists.
+    async fn delete_playlist(&self, playlist_id: &str, base_revision: Option<&[u8]>) -> Result<()>;
+}
+
+/// The listener can give an owned managed playlist a cover of their own and take it off again
+/// against the revision they last saw, so a change made elsewhere is refused rather than
+/// overwritten.
+#[async_trait]
+pub trait ManagedPlaylistCovers: Send + Sync {
+    /// Replaces the cover of `playlist_id` with `image` against `base_revision`, or removes the
+    /// custom cover when `image` is `None`, and answers the full playlist afterwards. Returns an
+    /// error carrying [`crate::Conflict`] when the revision is stale, or [`crate::Gone`] when the
+    /// playlist no longer exists.
+    async fn change_cover(
+        &self,
+        playlist_id: &str,
+        base_revision: Option<&[u8]>,
+        image: Option<&[u8]>,
+    ) -> Result<crate::PlaylistDetail>;
 }
 
 /// The listener files playlists into folders, which may nest, as on Spotify.
@@ -613,7 +734,11 @@ impl Feature for dyn PlaylistCovers {}
 impl Feature for dyn PlaylistOrder {}
 impl Feature for dyn OutsideInPlaylists {}
 impl Feature for dyn SongFavorites {}
+impl Feature for dyn HistorySync {}
+impl Feature for dyn PlaybackSync {}
 impl Feature for dyn PlaylistVisibility {}
+impl Feature for dyn PlaylistManagement {}
+impl Feature for dyn ManagedPlaylistCovers {}
 impl Feature for dyn PlaylistFolders {}
 impl Feature for dyn FolderEdits {}
 impl Feature for dyn SmartPlaylists {}

@@ -450,8 +450,9 @@ pub fn init(
         History::new(
             session.clone(),
             playback.clone(),
+            settings.clone(),
+            &network,
             database.clone(),
-            io.clone(),
             cx,
         )
     });

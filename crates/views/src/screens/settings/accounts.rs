@@ -16,7 +16,7 @@ use state::{
 };
 use ui::{
     ActiveTheme as _, Avatar, Button, Checkbox, ClippedText, HoverFade, Initials, LEADING, Label,
-    MenuItem, Modal, Picker, Radio, Room, Skeleton, Text, Theme, mix,
+    MenuItem, Modal, Picker, Radio, Room, Skeleton, Switch, Text, Theme, mix,
 };
 
 use super::rows::{DashedOutline, Row};
@@ -122,13 +122,10 @@ impl SettingsView {
     }
 
     /// The Account category, under the profile card: the way to the Musicat account's own
-    /// settings while the session runs on it, then the log out.
+    /// settings, playback sync while the session runs on Musicat, then the log out.
     pub(super) fn account_groups(&self, cx: &App) -> Vec<Group> {
-        let musicat = self.session.read(cx).on_identity();
-        let rows = musicat
-            .then_some(Slot::ManageAccount)
-            .into_iter()
-            .chain([Slot::SignOut]);
+        let session = self.session.read(cx);
+        let rows = account_slots(session.on_identity(), session.on_musicat());
         vec![Group::new("settings-group-account").rows(rows)]
     }
 
@@ -167,6 +164,22 @@ impl SettingsView {
                 .on_click(|_, _, cx| cx.open_url(ACCOUNT_SETTINGS_URL)),
         )
         .detail(t!("settings-account-manage-detail"))
+        .into_any_element()
+    }
+
+    /// Turns Musicat playback history and queue continuation sync on or off for this device.
+    pub(super) fn playback_sync_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.settings.read(cx).playback_sync();
+        Row::switch(
+            t!("settings-account-playback-sync"),
+            Switch::new("account-playback-sync", on).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.settings
+                        .update(cx, |settings, cx| settings.set_playback_sync(!on, cx));
+                },
+            )),
+        )
+        .detail(t!("settings-account-playback-sync-detail"))
         .into_any_element()
     }
 
@@ -1983,4 +1996,33 @@ pub(super) fn account_error(error: &Failure, cx: &App) -> impl IntoElement {
                     crate::shared::trouble::short(error),
                 )),
         )
+}
+
+/// The rows under Your account: Manage account on an identity session, playback sync only while
+/// running on Musicat, and log out.
+fn account_slots(on_identity: bool, on_musicat: bool) -> Vec<Slot> {
+    on_identity
+        .then_some(Slot::ManageAccount)
+        .into_iter()
+        .chain(on_musicat.then_some(Slot::PlaybackSync))
+        .chain([Slot::SignOut])
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_sync_row_shows_only_for_musicat() {
+        assert_eq!(
+            account_slots(true, true),
+            vec![Slot::ManageAccount, Slot::PlaybackSync, Slot::SignOut]
+        );
+        assert_eq!(
+            account_slots(true, false),
+            vec![Slot::ManageAccount, Slot::SignOut]
+        );
+        assert_eq!(account_slots(false, false), vec![Slot::SignOut]);
+    }
 }

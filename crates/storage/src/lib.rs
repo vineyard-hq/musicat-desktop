@@ -42,6 +42,30 @@ const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS plays_scope_time
         ON plays (scope, played_at DESC);
+    CREATE TABLE IF NOT EXISTS history_sync_state (
+        scope TEXT PRIMARY KEY,
+        supported INTEGER NOT NULL DEFAULT 0,
+        generation INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS history_sync_entries (
+        scope TEXT NOT NULL,
+        id TEXT NOT NULL,
+        played_at INTEGER NOT NULL,
+        track TEXT NOT NULL,
+        PRIMARY KEY (scope, id)
+    );
+    CREATE INDEX IF NOT EXISTS history_sync_entries_scope_time
+        ON history_sync_entries (scope, played_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS history_sync_pending (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        entry_id TEXT,
+        played_at INTEGER,
+        track TEXT
+    );
+    CREATE INDEX IF NOT EXISTS history_sync_pending_scope_seq
+        ON history_sync_pending (scope, seq);
     CREATE TABLE IF NOT EXISTS flags (
         key TEXT PRIMARY KEY,
         value INTEGER NOT NULL

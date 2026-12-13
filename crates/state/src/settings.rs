@@ -35,6 +35,7 @@ use storage::Database;
 use ui::{
     Layout, Look, Mode, Pace, Pin, Rounding, RowSize, Sorting, Stillness, ThemeKind, ThemeOverrides,
 };
+use uuid::Uuid;
 
 use self::equalizer::Profile;
 use crate::equalizer::DeviceRule;
@@ -435,11 +436,49 @@ pub const LYRICS_SOURCES: [&str; 11] = [
     "NetEase",
 ];
 
-/// A pin together with the provider it belongs to. The pin is flattened so the stored JSON
-/// reads as a pin with one extra `slug` key.
+/// Whose pin a sidebar entry belongs to: its provider slug, and the account id within that
+/// provider when pins are isolated per account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinScope {
+    slug: &'static str,
+    account: Option<String>,
+}
+
+impl PinScope {
+    /// A provider whose pins are shared by slug alone.
+    pub(crate) fn provider(slug: &'static str) -> Self {
+        Self {
+            slug,
+            account: None,
+        }
+    }
+
+    /// A provider account whose pins stay apart from every other sign-in to the same provider.
+    pub(crate) fn account(slug: &'static str, account: impl Into<String>) -> Self {
+        Self {
+            slug,
+            account: Some(account.into()),
+        }
+    }
+
+    /// The provider slug this scope belongs to.
+    pub(crate) fn slug(&self) -> &'static str {
+        self.slug
+    }
+
+    fn matches(&self, held: &Held) -> bool {
+        held.slug == self.slug && held.account == self.account
+    }
+}
+
+/// A pin together with the provider it belongs to, and the account id when that provider scopes
+/// pins per account. The pin is flattened so the stored JSON reads as a pin with `slug` and an
+/// optional `account` key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Held {
     slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     #[serde(flatten)]
     pin: Pin,
 }
@@ -459,6 +498,8 @@ struct Values {
     /// The provider to select on startup. Omit to restore the last-used provider.
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
+    /// Whether listening history and queue continuation sync across devices through Musicat.
+    playback_sync: bool,
     normalisation: bool,
     gapless: bool,
     sponsorblock: bool,
@@ -892,6 +933,7 @@ impl Default for Values {
     fn default() -> Self {
         Self {
             provider: None,
+            playback_sync: true,
             normalisation: false,
             gapless: true,
             sponsorblock: false,
@@ -1038,6 +1080,9 @@ struct StateValues {
     theme_variants: HashMap<String, String>,
     /// The search results the listener chose, newest first, without repeats.
     picks: Vec<Picked>,
+    /// Stable random anonymous UUID v4 retained per installation for Musicat playback sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_device_id: Option<String>,
 }
 
 impl Default for StateValues {
@@ -1071,6 +1116,7 @@ impl Default for StateValues {
             system_theme: ThemeKind::Dark.id().to_owned(),
             theme_variants: HashMap::new(),
             picks: Vec::new(),
+            sync_device_id: None,
         }
     }
 }
@@ -1422,6 +1468,21 @@ impl AppSettings {
 
     pub fn offline_mode(&self) -> bool {
         self.values.offline_mode
+    }
+
+    /// Whether playback history and queue continuation sync across devices through Musicat.
+    pub fn playback_sync(&self) -> bool {
+        self.values.playback_sync
+    }
+
+    /// The installation's stable random anonymous UUID for Musicat playback sync.
+    /// Generates and persists a random UUID v4 the first time it is requested.
+    pub fn sync_device_id(&mut self, cx: &mut Context<Self>) -> String {
+        let (id, created) = ensure_sync_device_id(&mut self.state.sync_device_id);
+        if created {
+            self.save_state_quietly(cx);
+        }
+        id
     }
 
     /// Whether Sonora shows up as a Spotify Connect device while a Spotify account is signed in.
@@ -2161,6 +2222,15 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    /// Enables or disables Musicat playback history and queue sync and persists the preference.
+    pub fn set_playback_sync(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.values.playback_sync == enabled {
+            return;
+        }
+        self.values.playback_sync = enabled;
+        self.schedule_save(cx);
+    }
+
     pub fn set_cache_gb(&mut self, cache_gb: u32, cx: &mut Context<Self>) {
         self.values.cache_gb = cache_gb;
         self.schedule_save(cx);
@@ -2558,8 +2628,8 @@ impl AppSettings {
         self.schedule_state_save(cx);
     }
 
-    pub fn pinned(&self, slugs: &[&str]) -> Vec<Pin> {
-        gather(&self.state.pinned, slugs)
+    pub(crate) fn pinned(&self, scopes: &[PinScope]) -> Vec<Pin> {
+        gather(&self.state.pinned, scopes)
     }
 
     pub fn resume(&self) -> Option<&Resume> {
@@ -2664,24 +2734,24 @@ impl AppSettings {
         }));
     }
 
-    /// Pins at `gap`, a slot counted among the pins of the providers in `slugs`. An existing pin
-    /// moves instead of duplicating, and nothing is saved when it already sits there.
-    pub fn pin(
+    /// Pins at `gap`, a slot counted among the pins of `scopes`. An existing pin in the same
+    /// scope moves instead of duplicating, and nothing is saved when it already sits there.
+    pub(crate) fn pin(
         &mut self,
-        slug: &str,
+        scope: &PinScope,
         pin: Pin,
         gap: Option<usize>,
-        slugs: &[&str],
+        scopes: &[PinScope],
         cx: &mut Context<Self>,
     ) {
-        if !place(&mut self.state.pinned, slug, pin, gap, slugs) {
+        if !place(&mut self.state.pinned, scope, pin, gap, scopes) {
             return;
         }
         self.schedule_state_save(cx);
     }
 
-    pub fn unpin(&mut self, slug: &str, pin: &Pin, cx: &mut Context<Self>) {
-        if !take(&mut self.state.pinned, slug, pin) {
+    pub(crate) fn unpin(&mut self, scope: &PinScope, pin: &Pin, cx: &mut Context<Self>) {
+        if !take(&mut self.state.pinned, scope, pin) {
             return;
         }
         self.schedule_state_save(cx);
@@ -2841,27 +2911,11 @@ impl AppSettings {
         }
     }
 
-    /// Rewrites the pins of `slugs` into `order`, leaving another provider's pins in their slots.
-    /// Nothing happens unless `order` holds exactly the pins already there.
-    pub fn rearrange(&mut self, order: &[Pin], slugs: &[&str], cx: &mut Context<Self>) {
-        let slots: Vec<usize> = shown(&self.state.pinned, slugs)
-            .map(|(index, _)| index)
-            .collect();
-        let moved: Vec<Held> = order
-            .iter()
-            .filter_map(|pin| {
-                self.state
-                    .pinned
-                    .iter()
-                    .find(|held| held.pin.same(pin))
-                    .cloned()
-            })
-            .collect();
-        if moved.len() != slots.len() {
+    /// Rewrites the pins of `scopes` into `order`, leaving another provider's or account's pins
+    /// in their slots. Nothing happens unless `order` holds exactly the pins already there.
+    pub(crate) fn rearrange(&mut self, order: &[Pin], scopes: &[PinScope], cx: &mut Context<Self>) {
+        if !rearrange(&mut self.state.pinned, order, scopes) {
             return;
-        }
-        for (slot, held) in slots.into_iter().zip(moved) {
-            self.state.pinned[slot] = held;
         }
         self.schedule_state_save(cx);
     }
@@ -3811,30 +3865,30 @@ fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
-/// The pins of the given providers, in stored order.
-fn gather(pinned: &[Held], slugs: &[&str]) -> Vec<Pin> {
-    shown(pinned, slugs)
+/// The pins of the given scopes, in stored order.
+fn gather(pinned: &[Held], scopes: &[PinScope]) -> Vec<Pin> {
+    shown(pinned, scopes)
         .map(|(_, held)| held.pin.clone())
         .collect()
 }
 
-/// The pins of `slugs` with their index in the full list. Other providers' pins are skipped, not
-/// removed, so they keep their place.
+/// The pins matching any scope in `scopes` with their index in the full list. Other providers'
+/// and other accounts' pins are skipped, not removed, so they keep their place.
 fn shown<'a>(
     pinned: &'a [Held],
-    slugs: &'a [&str],
+    scopes: &'a [PinScope],
 ) -> impl Iterator<Item = (usize, &'a Held)> + 'a {
     pinned
         .iter()
         .enumerate()
-        .filter(move |(_, held)| slugs.contains(&held.slug.as_str()))
+        .filter(move |(_, held)| scopes.iter().any(|scope| scope.matches(held)))
 }
 
-/// Removes one pin and reports whether it was there.
-fn take(pinned: &mut Vec<Held>, slug: &str, pin: &Pin) -> bool {
+/// Removes one pin from `scope` and reports whether it was there.
+fn take(pinned: &mut Vec<Held>, scope: &PinScope, pin: &Pin) -> bool {
     let Some(index) = pinned
         .iter()
-        .position(|held| held.slug == slug && held.pin.same(pin))
+        .position(|held| scope.matches(held) && held.pin.same(pin))
     else {
         return false;
     };
@@ -3889,21 +3943,31 @@ fn carry(previous: Option<&Resume>, next: &mut Resume) {
         .map_or(0., |old| old.position);
 }
 
-/// Inserts or moves `pin` into the `gap`th slot among the pins of `slugs`. `None` or a gap past
-/// the end means the end. Returns false when nothing moved.
-fn place(pinned: &mut Vec<Held>, slug: &str, pin: Pin, gap: Option<usize>, slugs: &[&str]) -> bool {
-    let visible: Vec<usize> = shown(pinned, slugs).map(|(index, _)| index).collect();
+/// Inserts or moves `pin` in `scope` into the `gap`th slot among the pins of `scopes`. `None` or
+/// a gap past the end means the end. Returns false when nothing moved.
+fn place(
+    pinned: &mut Vec<Held>,
+    scope: &PinScope,
+    pin: Pin,
+    gap: Option<usize>,
+    scopes: &[PinScope],
+) -> bool {
+    let visible: Vec<usize> = shown(pinned, scopes).map(|(index, _)| index).collect();
     let gap = gap.unwrap_or(visible.len()).min(visible.len());
     let target = match gap {
         0 => visible.first().copied().unwrap_or(pinned.len()),
         gap => visible[gap - 1] + 1,
     };
 
-    let Some(from) = pinned.iter().position(|held| held.pin.same(&pin)) else {
+    let Some(from) = pinned
+        .iter()
+        .position(|held| scope.matches(held) && held.pin.same(&pin))
+    else {
         pinned.insert(
             target,
             Held {
-                slug: slug.to_owned(),
+                slug: scope.slug.to_owned(),
+                account: scope.account.clone(),
                 pin,
             },
         );
@@ -3917,6 +3981,33 @@ fn place(pinned: &mut Vec<Held>, slug: &str, pin: Pin, gap: Option<usize>, slugs
 
     let moved = pinned.remove(from);
     pinned.insert(to, moved);
+    true
+}
+
+/// Rewrites the pins of `scopes` into `order`, leaving hidden entries in their slots. Returns
+/// false unless `order` holds the exact set of visible pins.
+fn rearrange(pinned: &mut [Held], order: &[Pin], scopes: &[PinScope]) -> bool {
+    let slots: Vec<usize> = shown(pinned, scopes).map(|(index, _)| index).collect();
+    if order.len() != slots.len() {
+        return false;
+    }
+    let mut moved = Vec::with_capacity(slots.len());
+    let mut used = vec![false; slots.len()];
+    for pin in order {
+        let Some(at) = slots
+            .iter()
+            .copied()
+            .enumerate()
+            .position(|(offset, slot)| !used[offset] && pinned[slot].pin.same(pin))
+        else {
+            return false;
+        };
+        used[at] = true;
+        moved.push(pinned[slots[at]].clone());
+    }
+    for (slot, held) in slots.into_iter().zip(moved) {
+        pinned[slot] = held;
+    }
     true
 }
 
@@ -4039,6 +4130,20 @@ fn place_lyrics_provider(
         order[index] = name;
     }
     true
+}
+
+/// Returns the installation's retained anonymous sync device UUID, generating a random UUID v4
+/// when missing or invalid and reporting whether a new id was created.
+fn ensure_sync_device_id(slot: &mut Option<String>) -> (String, bool) {
+    if let Some(existing) = slot.as_deref()
+        && let Ok(parsed) = Uuid::parse_str(existing)
+        && parsed.get_version() == Some(uuid::Version::Random)
+    {
+        return (existing.to_owned(), false);
+    }
+    let generated = Uuid::new_v4().to_string();
+    *slot = Some(generated.clone());
+    (generated, true)
 }
 
 #[cfg(test)]
@@ -4361,7 +4466,9 @@ mod tests {
         assert_eq!(next.position, 0.);
     }
 
-    const SLUGS: [&str; 2] = ["spotify", "local"];
+    fn spotify_scopes() -> [PinScope; 2] {
+        [PinScope::provider("spotify"), PinScope::provider("local")]
+    }
 
     fn pin(id: &str) -> Pin {
         Pin::new(PinKind::Album, id, id)
@@ -4370,6 +4477,7 @@ mod tests {
     fn held(slug: &str, id: &str) -> Held {
         Held {
             slug: slug.to_owned(),
+            account: None,
             pin: pin(id),
         }
     }
@@ -4402,77 +4510,313 @@ mod tests {
 
     #[test]
     fn a_fresh_pin_lands_at_the_gap() {
+        let scopes = spotify_scopes();
+        let spotify = PinScope::provider("spotify");
         let mut pinned = vec![held("spotify", "a"), held("spotify", "b")];
 
-        assert!(place(&mut pinned, "spotify", pin("c"), Some(1), &SLUGS));
+        assert!(place(&mut pinned, &spotify, pin("c"), Some(1), &scopes));
         assert_eq!(ids(&pinned), ["a", "c", "b"]);
     }
 
     #[test]
     fn no_gap_appends() {
+        let scopes = spotify_scopes();
+        let spotify = PinScope::provider("spotify");
         let mut pinned = vec![held("spotify", "a")];
 
-        assert!(place(&mut pinned, "spotify", pin("b"), None, &SLUGS));
+        assert!(place(&mut pinned, &spotify, pin("b"), None, &scopes));
         assert_eq!(ids(&pinned), ["a", "b"]);
     }
 
     #[test]
     fn a_gap_past_the_end_still_appends() {
+        let scopes = spotify_scopes();
+        let spotify = PinScope::provider("spotify");
         let mut pinned = vec![held("spotify", "a")];
 
-        assert!(place(&mut pinned, "spotify", pin("b"), Some(9), &SLUGS));
+        assert!(place(&mut pinned, &spotify, pin("b"), Some(9), &scopes));
         assert_eq!(ids(&pinned), ["a", "b"]);
     }
 
     #[test]
     fn pinning_twice_moves_instead_of_duplicating() {
+        let scopes = spotify_scopes();
+        let spotify = PinScope::provider("spotify");
         let mut pinned = vec![
             held("spotify", "a"),
             held("spotify", "b"),
             held("spotify", "c"),
         ];
 
-        assert!(place(&mut pinned, "spotify", pin("a"), Some(3), &SLUGS));
+        assert!(place(&mut pinned, &spotify, pin("a"), Some(3), &scopes));
         assert_eq!(ids(&pinned), ["b", "c", "a"]);
     }
 
     #[test]
     fn a_move_backwards_keeps_the_gap() {
+        let scopes = spotify_scopes();
+        let spotify = PinScope::provider("spotify");
         let mut pinned = vec![
             held("spotify", "a"),
             held("spotify", "b"),
             held("spotify", "c"),
         ];
 
-        assert!(place(&mut pinned, "spotify", pin("c"), Some(0), &SLUGS));
+        assert!(place(&mut pinned, &spotify, pin("c"), Some(0), &scopes));
         assert_eq!(ids(&pinned), ["c", "a", "b"]);
     }
 
     #[test]
     fn the_gaps_around_an_item_are_no_ops() {
+        let scopes = spotify_scopes();
+        let spotify = PinScope::provider("spotify");
         let mut pinned = vec![
             held("spotify", "a"),
             held("spotify", "b"),
             held("spotify", "c"),
         ];
 
-        assert!(!place(&mut pinned, "spotify", pin("b"), Some(1), &SLUGS));
-        assert!(!place(&mut pinned, "spotify", pin("b"), Some(2), &SLUGS));
+        assert!(!place(&mut pinned, &spotify, pin("b"), Some(1), &scopes));
+        assert!(!place(&mut pinned, &spotify, pin("b"), Some(2), &scopes));
         assert_eq!(ids(&pinned), ["a", "b", "c"]);
     }
 
     #[test]
     fn kinds_with_the_same_id_stay_apart() {
+        let scopes = spotify_scopes();
+        let spotify = PinScope::provider("spotify");
         let mut pinned = vec![held("spotify", "x")];
 
         assert!(place(
             &mut pinned,
-            "spotify",
+            &spotify,
             Pin::new(PinKind::Song, "x", "x"),
             None,
-            &SLUGS
+            &scopes
         ));
         assert_eq!(pinned.len(), 2);
+    }
+
+    #[test]
+    fn musicat_accounts_never_see_each_others_pins_or_legacy_ownerless_pins() {
+        let acct_a = PinScope::account(music::MUSICAT_ACCOUNT, "acct-a");
+        let acct_b = PinScope::account(music::MUSICAT_ACCOUNT, "acct-b");
+        let local = PinScope::provider("local");
+        let radio = PinScope::provider("radio");
+        let scopes_a = [acct_a.clone(), local.clone(), radio.clone()];
+        let scopes_b = [acct_b.clone(), local.clone(), radio.clone()];
+
+        let legacy = Held {
+            slug: music::MUSICAT_ACCOUNT.to_owned(),
+            account: None,
+            pin: Pin::new(PinKind::Playlist, "legacy-pl", "Legacy Private")
+                .cover(Some("https://private.example/legacy.jpg".to_owned())),
+        };
+        let secret_a = Pin::new(PinKind::Playlist, "pl-a", "Secret A")
+            .cover(Some("https://private.example/a.jpg".to_owned()));
+        let secret_b = Pin::new(PinKind::Playlist, "pl-b", "Secret B")
+            .cover(Some("https://private.example/b.jpg".to_owned()));
+        let local_pin = Pin::new(PinKind::Playlist, "local-playlist:1", "Local Mix");
+        let radio_pin = Pin::new(PinKind::Station, "station:https://radio.example", "FM");
+
+        let mut pinned = vec![legacy];
+        assert!(place(
+            &mut pinned,
+            &acct_a,
+            secret_a.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &local,
+            local_pin.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &radio,
+            radio_pin.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            secret_b.clone(),
+            None,
+            &scopes_b
+        ));
+
+        assert_eq!(
+            gather(&pinned, &scopes_a),
+            vec![secret_a, local_pin.clone(), radio_pin.clone()]
+        );
+        assert_eq!(
+            gather(&pinned, &scopes_b),
+            vec![local_pin, radio_pin, secret_b]
+        );
+    }
+
+    #[test]
+    fn account_scoped_pins_keep_drag_order_rearrange_unpin_and_undo_isolated() {
+        let acct_a = PinScope::account(music::MUSICAT_ACCOUNT, "acct-a");
+        let acct_b = PinScope::account(music::MUSICAT_ACCOUNT, "acct-b");
+        let local = PinScope::provider("local");
+        let scopes_a = [acct_a.clone(), local.clone()];
+        let scopes_b = [acct_b.clone(), local.clone()];
+
+        let legacy_shared = Held {
+            slug: music::MUSICAT_ACCOUNT.to_owned(),
+            account: None,
+            pin: Pin::new(PinKind::Playlist, "shared", "Legacy Title")
+                .cover(Some("https://private.example/legacy.jpg".to_owned())),
+        };
+        let a_shared = Pin::new(PinKind::Playlist, "shared", "Account A Title")
+            .cover(Some("https://private.example/a.jpg".to_owned()));
+        let b_shared = Pin::new(PinKind::Playlist, "shared", "Account B Title")
+            .cover(Some("https://private.example/b.jpg".to_owned()));
+        let a_liked = Pin::liked();
+        let b_liked = Pin::liked();
+        let local_pin = Pin::new(PinKind::Album, "local-album:1", "Local");
+
+        let mut pinned = vec![legacy_shared];
+        assert!(place(
+            &mut pinned,
+            &acct_a,
+            a_shared.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &local,
+            local_pin.clone(),
+            None,
+            &scopes_a
+        ));
+        assert!(place(
+            &mut pinned,
+            &acct_a,
+            a_liked.clone(),
+            None,
+            &scopes_a
+        ));
+
+        // Account B pins items with the same kind/id without touching legacy or Account A.
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            b_shared.clone(),
+            None,
+            &scopes_b
+        ));
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            b_liked.clone(),
+            None,
+            &scopes_b
+        ));
+
+        // Drag Account B's pin ahead of the local pin.
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            b_shared.clone(),
+            Some(0),
+            &scopes_b
+        ));
+        assert_eq!(
+            gather(&pinned, &scopes_b),
+            vec![b_shared.clone(), local_pin.clone(), b_liked.clone()]
+        );
+
+        // Settling a sorted order rearranges only Account B's visible slots and never pulls
+        // Account A's or legacy's same-id entry into them.
+        let sorted_b = vec![b_liked.clone(), b_shared.clone(), local_pin.clone()];
+        assert!(rearrange(&mut pinned, &sorted_b, &scopes_b));
+        assert_eq!(gather(&pinned, &scopes_b), sorted_b);
+
+        // Unpinning and undoing in Account B leaves Account A's matching pin intact.
+        assert!(take(&mut pinned, &acct_b, &b_shared));
+        assert_eq!(
+            gather(&pinned, &scopes_b),
+            vec![b_liked.clone(), local_pin.clone()]
+        );
+        assert_eq!(
+            gather(&pinned, &scopes_a),
+            vec![a_shared.clone(), local_pin.clone(), a_liked.clone()]
+        );
+        assert!(place(
+            &mut pinned,
+            &acct_b,
+            b_shared.clone(),
+            Some(1),
+            &scopes_b
+        ));
+        assert_eq!(
+            gather(&pinned, &scopes_b),
+            vec![b_liked, b_shared, local_pin.clone()]
+        );
+        assert_eq!(
+            gather(&pinned, &scopes_a),
+            vec![a_shared, local_pin, a_liked]
+        );
+    }
+
+    #[test]
+    fn account_scoped_pins_round_trip_and_legacy_json_reads_as_ownerless() {
+        let legacy: Held = serde_json::from_str(
+            r#"{"slug":"musicat-account","kind":"playlist","id":"p1","title":"Old","cover":"https://private.example/old.jpg"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.account, None);
+
+        let spotify_legacy: Held =
+            serde_json::from_str(r#"{"slug":"spotify","kind":"album","id":"a1","title":"Album"}"#)
+                .unwrap();
+        assert_eq!(spotify_legacy.account, None);
+        assert!(
+            !serde_json::to_string(&spotify_legacy)
+                .unwrap()
+                .contains("\"account\"")
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let owned = Held {
+            slug: music::MUSICAT_ACCOUNT.to_owned(),
+            account: Some("acct-a".to_owned()),
+            pin: Pin::new(PinKind::Playlist, "p2", "Mine")
+                .cover(Some("https://private.example/mine.jpg".to_owned())),
+        };
+        let state = StateValues {
+            pinned: vec![legacy, spotify_legacy, owned.clone()],
+            ..StateValues::default()
+        };
+        store.save(&state).expect("state saves");
+        let loaded = store.load().expect("state loads").expect("state exists");
+
+        assert_eq!(
+            gather(
+                &loaded.pinned,
+                &[PinScope::account(music::MUSICAT_ACCOUNT, "acct-a")]
+            ),
+            vec![owned.pin]
+        );
+        assert!(
+            gather(
+                &loaded.pinned,
+                &[PinScope::account(music::MUSICAT_ACCOUNT, "acct-b")]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            gather(&loaded.pinned, &[PinScope::provider("spotify")]).len(),
+            1
+        );
     }
 
     #[test]
@@ -4525,5 +4869,78 @@ mod tests {
         assert!(source_on(&loaded.sources, "spotify"));
         assert!(!source_on(&loaded.sources, "tidal"));
         assert!(!source_on(&loaded.sources, "apple"));
+    }
+
+    #[test]
+    fn playback_sync_defaults_on_and_persists_off_across_restarts() {
+        let values: Values = serde_json::from_str("{}").unwrap();
+        assert!(values.playback_sync);
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let fresh = AppSettings::load_from(path.clone(), store);
+        assert!(fresh.playback_sync());
+
+        fs::write(&path, r#"{"playback_sync": false}"#).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let before = AppSettings::load_from(path.clone(), store);
+        assert!(!before.playback_sync());
+
+        let saved = serde_json::to_vec(&before.values).unwrap();
+        fs::write(&path, saved).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let after = AppSettings::load_from(path, store);
+        assert!(!after.playback_sync());
+    }
+
+    #[test]
+    fn sync_device_id_generates_random_uuid_v4_and_persists_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let settings_path = root.path().join("settings.json");
+        let db_path = root.path().join("state.sqlite");
+
+        let store = StateStore::new(Database::at(db_path.clone()));
+        let mut before = AppSettings::load_from(settings_path.clone(), store);
+        assert!(before.state.sync_device_id.is_none());
+
+        let (id, created) = ensure_sync_device_id(&mut before.state.sync_device_id);
+        assert!(created);
+        let parsed = Uuid::parse_str(&id).expect("sync device id is a valid UUID");
+        assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+
+        let (again, created_again) = ensure_sync_device_id(&mut before.state.sync_device_id);
+        assert!(!created_again);
+        assert_eq!(again, id);
+
+        before.store.save(&before.state).expect("state saves");
+
+        let store = StateStore::new(Database::at(db_path));
+        let mut after = AppSettings::load_from(settings_path, store);
+        assert_eq!(after.state.sync_device_id.as_deref(), Some(id.as_str()));
+        let (reloaded, created_after) = ensure_sync_device_id(&mut after.state.sync_device_id);
+        assert!(!created_after);
+        assert_eq!(reloaded, id);
+
+        let mut other = None;
+        let (other_id, other_created) = ensure_sync_device_id(&mut other);
+        assert!(other_created);
+        assert_ne!(other_id, id);
+    }
+
+    #[test]
+    fn sync_device_id_replaces_blank_or_invalid_stored_values() {
+        for stored in [
+            Some(String::new()),
+            Some("not-a-uuid".to_owned()),
+            Some(Uuid::nil().to_string()),
+        ] {
+            let mut slot = stored;
+            let (id, created) = ensure_sync_device_id(&mut slot);
+            assert!(created);
+            let parsed = Uuid::parse_str(&id).expect("replacement is a valid UUID");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+            assert_eq!(slot.as_deref(), Some(id.as_str()));
+        }
     }
 }

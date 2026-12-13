@@ -89,6 +89,8 @@ enum Slot {
     SubsonicLibrary,
     /// Opens the Musicat account's own settings in the browser.
     ManageAccount,
+    /// Toggles syncing playback history and queue continuation across Musicat devices.
+    PlaybackSync,
     /// Logs the Musicat account out, as the account button's menu does.
     SignOut,
     Folders,
@@ -1091,6 +1093,10 @@ impl SettingsView {
                 t!("settings-account-manage"),
                 t!("settings-account-manage-detail"),
             ),
+            Slot::PlaybackSync => (
+                t!("settings-account-playback-sync"),
+                t!("settings-account-playback-sync-detail"),
+            ),
             Slot::SignOut => (
                 t!("settings-account-log-out"),
                 match self.session.read(cx).on_musicat() {
@@ -1428,6 +1434,7 @@ impl SettingsView {
             Slot::LocalFolder => self.local_folder_row(cx),
             Slot::SubsonicLibrary => self.subsonic_library_row(cx),
             Slot::ManageAccount => self.manage_account_row(),
+            Slot::PlaybackSync => self.playback_sync_row(cx),
             Slot::SignOut => self.sign_out_row(cx),
             Slot::Folders => self.folders(cx),
             Slot::RadioLink => self.radio_link_row(cx),

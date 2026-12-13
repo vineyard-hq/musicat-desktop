@@ -4636,6 +4636,7 @@ dependencies = [
  "sound",
  "tempfile",
  "tokio",
+ "uuid 1.29.3",
  "widevine",
 ]
 
@@ -4645,13 +4646,16 @@ version = "0.52.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "dirs 7.0.0",
  "identity",
+ "instance",
  "log",
  "logic",
  "music",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid 1.29.3",
 ]
@@ -7694,6 +7698,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ui",
+ "uuid 1.29.3",
  "webview",
  "windows 0.62.2",
  "windows-sys 0.61.2",

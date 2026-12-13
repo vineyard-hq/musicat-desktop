@@ -9,8 +9,8 @@ use music::{ItemId, PinTarget, PinTargetKind, Track, TrackId};
 use ui::{Pin, PinKind};
 
 use crate::library::{Library, LibraryEvent, Shelf};
-use crate::session::{Session, SessionEvent};
-use crate::settings::AppSettings;
+use crate::session::{Session, SessionEvent, SessionState};
+use crate::settings::{AppSettings, PinScope};
 use crate::{Outcome, Target, Toast, Toasts};
 
 /// The slug radio station pins are kept under. Sonora keeps its own stations whichever account
@@ -60,6 +60,9 @@ pub struct Pins {
     settings: Entity<AppSettings>,
     library: Entity<Library>,
     session: Entity<Session>,
+    /// The Musicat account last reported by `session`, cached so render-time reads (`entries`,
+    /// `holds`, `slug_of`) never touch the keychain while the session is restoring or offline.
+    account: Option<String>,
     /// What the provider last reported as pinned, by kind and id, so only a change since then
     /// is followed.
     mirrored: HashMap<(PinTargetKind, ItemId), Pin>,
@@ -78,10 +81,10 @@ pub struct Pins {
     unpinned: Option<(usize, Pin)>,
 }
 
-/// A pin as it was stored, with its provider and its slot in the dragged order.
+/// A pin as it was stored, with its scope and its slot in the dragged order.
 #[derive(Clone)]
 struct Parted {
-    slug: &'static str,
+    scope: PinScope,
     pin: Pin,
     gap: usize,
 }
@@ -96,24 +99,24 @@ impl Pins {
         cx.subscribe(&library, |this, _, event, cx| match event {
             LibraryEvent::PlaylistGone(id) => {
                 let pin = Pin::new(PinKind::Playlist, id.to_string(), "");
-                if let Some(slug) = this.session.read(cx).slug_for(id) {
-                    if let Some(parted) = this.part(slug, &pin, cx) {
+                if let Some(scope) = this.item_scope(id, cx) {
+                    if let Some(parted) = this.part(&scope, &pin, cx) {
                         if this.parted.len() >= KEPT_PARTED {
                             this.parted.clear();
                         }
                         this.parted.insert(id.clone(), parted);
                     }
                     this.settings
-                        .update(cx, |settings, cx| settings.unpin(slug, &pin, cx));
+                        .update(cx, |settings, cx| settings.unpin(&scope, &pin, cx));
                 }
                 this.mirrored.retain(|_, held| !held.same(&pin));
                 this.changed(cx);
             }
             LibraryEvent::FolderGone(id) => {
                 let pin = Pin::new(PinKind::Folder, id.to_string(), "");
-                if let Some(slug) = this.session.read(cx).slug_for(id) {
+                if let Some(scope) = this.item_scope(id, cx) {
                     this.settings
-                        .update(cx, |settings, cx| settings.unpin(slug, &pin, cx));
+                        .update(cx, |settings, cx| settings.unpin(&scope, &pin, cx));
                 }
                 this.mirrored.retain(|_, held| !held.same(&pin));
                 this.changed(cx);
@@ -137,19 +140,25 @@ impl Pins {
         .detach();
         cx.observe(&settings, |this, _, cx| this.changed(cx))
             .detach();
-        cx.observe(&session, |this, _, cx| this.changed(cx))
-            .detach();
+        cx.observe(&session, |this, session, cx| {
+            this.sync_account(session.read(cx));
+            this.changed(cx);
+        })
+        .detach();
         cx.subscribe(&session, |this, _, event, _| {
             if let SessionEvent::SignedOut = event {
                 this.parted.clear();
+                this.unpinned = None;
             }
         })
         .detach();
 
+        let account = read_musicat_account(session.read(cx));
         Self {
             settings,
             library,
             session,
+            account,
             mirrored: HashMap::new(),
             laid: OnceCell::new(),
             rest: OnceCell::new(),
@@ -164,8 +173,7 @@ impl Pins {
     pub fn entries(&self, cx: &App) -> Rc<Vec<Pin>> {
         self.laid
             .get_or_init(|| {
-                let slugs = self.slugs(cx);
-                let mut pinned = self.settings.read(cx).pinned(&slugs);
+                let mut pinned = self.dragged(cx);
                 let shelved = self.shelved(true, cx);
                 for pin in &mut pinned {
                     refresh(pin, &shelved);
@@ -281,28 +289,66 @@ impl Pins {
 
     /// The pins in the order they are stored in, whatever the current sort shows.
     fn dragged(&self, cx: &App) -> Vec<Pin> {
-        let slugs = self.slugs(cx);
-        self.settings.read(cx).pinned(&slugs)
+        let scopes = self.scopes(cx);
+        self.settings.read(cx).pinned(&scopes)
     }
 
-    /// The slugs whose pins are shown: the accounts in use and the radio stations.
-    fn slugs(&self, cx: &App) -> Vec<&'static str> {
-        let mut slugs = self.session.read(cx).active_slugs();
-        slugs.push(STATIONS);
-        slugs
+    /// The scopes whose pins are shown: the accounts in use and the radio stations.
+    fn scopes(&self, cx: &App) -> Vec<PinScope> {
+        let session = self.session.read(cx);
+        let streaming = session
+            .shelf_in_use(Shelf::Streaming)
+            .then(|| self.streaming_scope(session))
+            .flatten();
+        let local = session
+            .shelf_in_use(Shelf::Local)
+            .then(|| session.local_slug());
+        active_scopes(streaming, local)
+    }
+
+    /// The scope `pin` is kept under, or `None` when no account in use holds it.
+    fn scope_of(&self, pin: &Pin, cx: &App) -> Option<PinScope> {
+        let session = self.session.read(cx);
+        pin_scope(pin, self.streaming_scope(session), session.local_slug())
+    }
+
+    /// The scope of the provider or account that owns `id`.
+    fn item_scope(&self, id: &ItemId, cx: &App) -> Option<PinScope> {
+        let session = self.session.read(cx);
+        item_scope(id, self.streaming_scope(session), session.local_slug())
+    }
+
+    /// The scope of the active streaming provider, or `None` when none is selected or a Musicat
+    /// account cannot be established.
+    fn streaming_scope(&self, session: &Session) -> Option<PinScope> {
+        let account = self.musicat_account(session);
+        streaming_scope(
+            session.streaming_slug(),
+            session.on_musicat(),
+            account.as_deref(),
+        )
+    }
+
+    /// The active Musicat account, using the cached value while restoring or offline so
+    /// render-time reads never touch the keychain.
+    fn musicat_account(&self, session: &Session) -> Option<String> {
+        if !session.on_musicat() {
+            return None;
+        }
+        match uses_cached_account(session.state()) {
+            true => self.account.clone(),
+            false => read_musicat_account(session),
+        }
+    }
+
+    /// Refreshes the cached Musicat account when the session changes.
+    fn sync_account(&mut self, session: &Session) {
+        self.account = read_musicat_account(session);
     }
 
     /// The slug `pin` is kept under, or `None` when no account in use holds it.
     pub fn slug_of(&self, pin: &Pin, cx: &App) -> Option<&'static str> {
-        let session = self.session.read(cx);
-        match pin.kind {
-            PinKind::Station => Some(STATIONS),
-            PinKind::Song => session.track_slug(&pinned_track(pin)),
-            PinKind::Liked => session.streaming_slug(),
-            PinKind::Playlist | PinKind::Folder | PinKind::Album | PinKind::Artist => {
-                session.slug_for(&pinned_item(pin))
-            }
-        }
+        self.scope_of(pin, cx).map(|scope| scope.slug())
     }
 
     /// The automatic order in effect, or `None` for the order the user dragged.
@@ -365,7 +411,7 @@ impl Pins {
     /// Pins at `gap`, a slot counted among the pins already shown, or moves an existing pin there.
     /// `None` appends, and never moves a pin that is already in the list.
     pub fn place(&mut self, pin: Pin, gap: Option<usize>, cx: &mut Context<Self>) {
-        let Some(slug) = self.slug_of(&pin, cx) else {
+        let Some(scope) = self.scope_of(&pin, cx) else {
             return;
         };
         let pin = listed_station(pin, cx);
@@ -375,9 +421,9 @@ impl Pins {
             None if known => return,
             None => {}
         }
-        let slugs = self.slugs(cx);
+        let scopes = self.scopes(cx);
         self.settings.update(cx, |settings, cx| {
-            settings.pin(slug, pin.clone(), gap, &slugs, cx)
+            settings.pin(&scope, pin.clone(), gap, &scopes, cx)
         });
         if !known {
             self.tell(&pin, true, cx);
@@ -387,12 +433,12 @@ impl Pins {
 
     /// Unpins and reports it in a toast whose Undo pins it back into the same slot.
     pub fn unpin(&mut self, pin: Pin, cx: &mut Context<Self>) {
-        let Some(slug) = self.slug_of(&pin, cx) else {
+        let Some(scope) = self.scope_of(&pin, cx) else {
             return;
         };
-        let parted = self.part(slug, &pin, cx);
+        let parted = self.part(&scope, &pin, cx);
         self.settings
-            .update(cx, |settings, cx| settings.unpin(slug, &pin, cx));
+            .update(cx, |settings, cx| settings.unpin(&scope, &pin, cx));
         self.tell(&pin, false, cx);
         self.changed(cx);
 
@@ -412,11 +458,11 @@ impl Pins {
     }
 
     /// The stored pin matching `pin` with the slot it holds, or `None` when it is not pinned.
-    fn part(&self, slug: &'static str, pin: &Pin, cx: &App) -> Option<Parted> {
+    fn part(&self, scope: &PinScope, pin: &Pin, cx: &App) -> Option<Parted> {
         let dragged = self.dragged(cx);
         let gap = dragged.iter().position(|held| held.same(pin))?;
         Some(Parted {
-            slug,
+            scope: scope.clone(),
             pin: dragged[gap].clone(),
             gap,
         })
@@ -425,34 +471,35 @@ impl Pins {
     /// Carries the pin of the station `was`, an id, over to the station as it is `now`, in the
     /// same slot, or takes it down when `now` is `None`. Nothing happens when it is not pinned.
     pub fn restation(&mut self, was: &str, now: Option<&Track>, cx: &mut Context<Self>) {
+        let station = PinScope::provider(STATIONS);
         let old = Pin::new(PinKind::Station, was, "");
-        let Some(parted) = self.part(STATIONS, &old, cx) else {
+        let Some(parted) = self.part(&station, &old, cx) else {
             return;
         };
         let now = now.and_then(station_pin);
-        let slugs = self.slugs(cx);
+        let scopes = self.scopes(cx);
         self.settings.update(cx, |settings, cx| {
-            settings.unpin(STATIONS, &old, cx);
+            settings.unpin(&station, &old, cx);
             if let Some(now) = now {
-                settings.pin(STATIONS, now, Some(parted.gap), &slugs, cx);
+                settings.pin(&station, now, Some(parted.gap), &scopes, cx);
             }
         });
         self.changed(cx);
     }
 
     /// Pins a parted pin back into its slot, as an Undo does. Nothing happens when it is pinned
-    /// already or its provider is no longer the live one.
+    /// already or its provider or account is no longer the live one.
     fn restore(&mut self, parted: Parted, cx: &mut Context<Self>) {
-        let Parted { slug, pin, gap } = parted;
+        let Parted { scope, pin, gap } = parted;
         if self.holds(&pin, cx) {
             return;
         }
-        let slugs = self.slugs(cx);
-        if self.slug_of(&pin, cx) != Some(slug) || !slugs.contains(&slug) {
+        let scopes = self.scopes(cx);
+        if self.scope_of(&pin, cx).as_ref() != Some(&scope) || !scopes.contains(&scope) {
             return;
         }
         self.settings.update(cx, |settings, cx| {
-            settings.pin(slug, pin.clone(), Some(gap), &slugs, cx)
+            settings.pin(&scope, pin.clone(), Some(gap), &scopes, cx)
         });
         self.tell(&pin, true, cx);
         self.changed(cx);
@@ -489,9 +536,9 @@ impl Pins {
             return;
         }
         let shown = self.entries(cx);
-        let slugs = self.slugs(cx);
+        let scopes = self.scopes(cx);
         self.settings.update(cx, |settings, cx| {
-            settings.rearrange(&shown, &slugs, cx);
+            settings.rearrange(&shown, &scopes, cx);
             settings.set_sidebar_pin_sort(None, false, cx);
         });
         self.forget();
@@ -500,7 +547,7 @@ impl Pins {
     /// Puts the local list back after the provider refused the change, and takes down the
     /// toast that reported an unpin the provider turned away.
     fn revert(&mut self, pin: Pin, attempted: bool, cx: &mut Context<Self>) {
-        let Some(slug) = self.slug_of(&pin, cx) else {
+        let Some(scope) = self.scope_of(&pin, cx) else {
             return;
         };
         if !attempted && let Some((toast, unpinned)) = self.unpinned.take() {
@@ -509,10 +556,10 @@ impl Pins {
                 false => self.unpinned = Some((toast, unpinned)),
             }
         }
-        let slugs = self.slugs(cx);
+        let scopes = self.scopes(cx);
         self.settings.update(cx, |settings, cx| match attempted {
-            true => settings.unpin(slug, &pin, cx),
-            false => settings.pin(slug, pin, None, &slugs, cx),
+            true => settings.unpin(&scope, &pin, cx),
+            false => settings.pin(&scope, pin, None, &scopes, cx),
         });
         self.changed(cx);
     }
@@ -566,31 +613,30 @@ impl Pins {
         {
             return;
         }
-        let slugs = self.slugs(cx);
-        let session = self.session.read(cx);
-        let held = self.settings.read(cx).pinned(&slugs);
+        let scopes = self.scopes(cx);
+        let held = self.settings.read(cx).pinned(&scopes);
         let known = |pin: &Pin| held.iter().any(|known| known.same(pin));
         let arrived: Vec<_> = now
             .iter()
             .filter(|(key, pin)| !self.mirrored.contains_key(key) && !known(pin))
-            .filter_map(|((_, id), pin)| Some((session.slug_for(id)?, pin.clone())))
+            .filter_map(|((_, id), pin)| Some((self.item_scope(id, cx)?, pin.clone())))
             .collect();
         let left: Vec<_> = self
             .mirrored
             .iter()
             .filter(|(key, pin)| !now.iter().any(|(held, _)| held == *key) && known(pin))
-            .filter_map(|((_, id), pin)| Some((session.slug_for(id)?, pin.clone())))
+            .filter_map(|((_, id), pin)| Some((self.item_scope(id, cx)?, pin.clone())))
             .collect();
         self.mirrored = now.into_iter().collect();
         if arrived.is_empty() && left.is_empty() {
             return;
         }
         self.settings.update(cx, |settings, cx| {
-            for (slug, pin) in left {
-                settings.unpin(slug, &pin, cx);
+            for (scope, pin) in left {
+                settings.unpin(&scope, &pin, cx);
             }
-            for (slug, pin) in arrived {
-                settings.pin(slug, pin, None, &slugs, cx);
+            for (scope, pin) in arrived {
+                settings.pin(&scope, pin, None, &scopes, cx);
             }
         });
         self.changed(cx);
@@ -709,11 +755,86 @@ fn target_kind(kind: PinKind) -> Option<PinTargetKind> {
     }
 }
 
+/// Reads the active Musicat account from `session`, ignoring blank ids.
+fn read_musicat_account(session: &Session) -> Option<String> {
+    session
+        .on_musicat()
+        .then(|| session.saved_account())
+        .flatten()
+        .filter(|account| !account.trim().is_empty())
+}
+
+/// Whether `Session::saved_account` would touch the keychain for `state`.
+fn uses_cached_account(state: &SessionState) -> bool {
+    matches!(state, SessionState::Restoring | SessionState::Offline(_))
+}
+
+/// The scope for the active streaming provider: account-scoped for Musicat so two sign-ins never
+/// see each other's pins, and slug-scoped for every other provider.
+fn streaming_scope(
+    slug: Option<&'static str>,
+    on_musicat: bool,
+    account: Option<&str>,
+) -> Option<PinScope> {
+    let slug = slug?;
+    match on_musicat {
+        true => account
+            .filter(|account| !account.trim().is_empty())
+            .map(|account| PinScope::account(slug, account)),
+        false => Some(PinScope::provider(slug)),
+    }
+}
+
+/// The scopes whose pins are shown: the active streaming and local shelves, plus radio stations.
+fn active_scopes(streaming: Option<PinScope>, local: Option<&'static str>) -> Vec<PinScope> {
+    let mut scopes = Vec::with_capacity(3);
+    if let Some(streaming) = streaming {
+        scopes.push(streaming);
+    }
+    if let Some(local) = local {
+        scopes.push(PinScope::provider(local));
+    }
+    scopes.push(PinScope::provider(STATIONS));
+    scopes
+}
+
+/// The scope `pin` belongs to, or `None` when no active provider or Musicat account owns it.
+fn pin_scope(pin: &Pin, streaming: Option<PinScope>, local: &'static str) -> Option<PinScope> {
+    match pin.kind {
+        PinKind::Station => Some(PinScope::provider(STATIONS)),
+        PinKind::Song => match pinned_track(pin) {
+            TrackId::Local(_) => Some(PinScope::provider(local)),
+            TrackId::Provider(_) => streaming,
+            TrackId::Station(_) | TrackId::Outside(_) => None,
+        },
+        PinKind::Liked => streaming,
+        PinKind::Playlist | PinKind::Folder | PinKind::Album | PinKind::Artist => {
+            item_scope(&pinned_item(pin), streaming, local)
+        }
+    }
+}
+
+/// The scope of the provider or account that owns `id`.
+fn item_scope(id: &ItemId, streaming: Option<PinScope>, local: &'static str) -> Option<PinScope> {
+    match Shelf::of(id) {
+        Shelf::Local => Some(PinScope::provider(local)),
+        Shelf::Streaming => streaming,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::pin_of;
-    use music::{ItemId, PinTarget, PinTargetKind};
-    use ui::PinKind;
+    use std::path::PathBuf;
+
+    use music::{
+        ItemId, LOCAL_PLAYLIST_PREFIX, MUSICAT_ACCOUNT, PinTarget, PinTargetKind, SignInProblem,
+        TrackId, UserProfile,
+    };
+    use ui::{Pin, PinKind};
+
+    use super::{STATIONS, active_scopes, pin_of, pin_scope, streaming_scope, uses_cached_account};
+    use crate::session::{Failure, SessionState};
+    use crate::settings::PinScope;
 
     fn item(id: &str, kind: PinTargetKind) -> PinTarget {
         PinTarget {
@@ -732,5 +853,110 @@ mod tests {
         assert_eq!(pin.kind, PinKind::Album);
         assert_eq!(pin.id, "4aB");
         assert!(pin_of(&item("4aB", PinTargetKind::Show)).is_none());
+    }
+
+    #[test]
+    fn musicat_pins_require_an_established_account_while_other_providers_keep_slug_scope() {
+        assert_eq!(
+            streaming_scope(Some(MUSICAT_ACCOUNT), true, Some("acct-a")),
+            Some(PinScope::account(MUSICAT_ACCOUNT, "acct-a"))
+        );
+        assert_eq!(streaming_scope(Some(MUSICAT_ACCOUNT), true, None), None);
+        assert_eq!(streaming_scope(Some(MUSICAT_ACCOUNT), true, Some("")), None);
+        assert_eq!(
+            streaming_scope(Some(MUSICAT_ACCOUNT), true, Some("   ")),
+            None
+        );
+        assert_eq!(
+            streaming_scope(Some("spotify"), false, None),
+            Some(PinScope::provider("spotify"))
+        );
+    }
+
+    #[test]
+    fn pin_scope_isolates_musicat_items_and_keeps_local_and_station_pins() {
+        let acct_a = PinScope::account(MUSICAT_ACCOUNT, "acct-a");
+        let local = PinScope::provider("local");
+        let radio = PinScope::provider(STATIONS);
+
+        let streaming_playlist = Pin::new(PinKind::Playlist, "pl-1", "Private");
+        let streaming_song = Pin::new(PinKind::Song, "track-1", "Song");
+        let liked = Pin::liked();
+        let local_playlist = Pin::new(
+            PinKind::Playlist,
+            format!("{LOCAL_PLAYLIST_PREFIX}1"),
+            "Local Mix",
+        );
+        let local_song = Pin::new(
+            PinKind::Song,
+            TrackId::Local(PathBuf::from("/music/track.flac")).to_string(),
+            "Local Song",
+        );
+        let station = Pin::new(
+            PinKind::Station,
+            TrackId::Station("https://radio.example/stream".into()).to_string(),
+            "Radio",
+        );
+        let outside = Pin::new(
+            PinKind::Song,
+            TrackId::outside("youtube", "yt-1").to_string(),
+            "Outside",
+        );
+
+        assert_eq!(
+            pin_scope(&streaming_playlist, Some(acct_a.clone()), "local"),
+            Some(acct_a.clone())
+        );
+        assert_eq!(
+            pin_scope(&streaming_song, Some(acct_a.clone()), "local"),
+            Some(acct_a.clone())
+        );
+        assert_eq!(
+            pin_scope(&liked, Some(acct_a.clone()), "local"),
+            Some(acct_a.clone())
+        );
+        assert_eq!(
+            pin_scope(&local_playlist, Some(acct_a.clone()), "local"),
+            Some(local.clone())
+        );
+        assert_eq!(
+            pin_scope(&local_song, Some(acct_a.clone()), "local"),
+            Some(local.clone())
+        );
+        assert_eq!(
+            pin_scope(&station, Some(acct_a.clone()), "local"),
+            Some(radio.clone())
+        );
+        assert_eq!(pin_scope(&outside, Some(acct_a), "local"), None);
+
+        // When no Musicat account can be established, Musicat pins have no scope while local
+        // and radio pins keep theirs.
+        assert_eq!(pin_scope(&streaming_playlist, None, "local"), None);
+        assert_eq!(pin_scope(&streaming_song, None, "local"), None);
+        assert_eq!(pin_scope(&liked, None, "local"), None);
+        assert_eq!(
+            pin_scope(&local_playlist, None, "local"),
+            Some(local.clone())
+        );
+        assert_eq!(pin_scope(&local_song, None, "local"), Some(local.clone()));
+        assert_eq!(pin_scope(&station, None, "local"), Some(radio.clone()));
+        assert_eq!(active_scopes(None, Some("local")), vec![local, radio]);
+    }
+
+    #[test]
+    fn offline_and_restoring_sessions_use_cached_account_instead_of_re_reading_keychain() {
+        let offline = Failure {
+            problem: Some(SignInProblem::Network),
+            summary: "offline".to_owned(),
+            detail: None,
+        };
+        assert!(uses_cached_account(&SessionState::Restoring));
+        assert!(uses_cached_account(&SessionState::Offline(offline.clone())));
+        assert!(!uses_cached_account(&SessionState::SignedOut));
+        assert!(!uses_cached_account(&SessionState::Authorizing(None)));
+        assert!(!uses_cached_account(&SessionState::SignedIn(
+            UserProfile::default()
+        )));
+        assert!(!uses_cached_account(&SessionState::Failed(offline)));
     }
 }

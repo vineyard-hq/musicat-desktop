@@ -696,13 +696,7 @@ mod tests {
             "vid1",
             "160000",
             false,
-            facts_json(
-                Some(-2.0),
-                Some(123_000),
-                "mp4a.40.2",
-                128,
-                Some("160000"),
-            ),
+            facts_json(Some(-2.0), Some(123_000), "mp4a.40.2", 128, Some("160000")),
             b"acct-a-cached",
         )
         .await;
@@ -742,7 +736,10 @@ mod tests {
             .expect("variant miss");
         assert!(miss.to_string().contains("while offline"));
         let missing = yt_a
-            .load(&TrackId::Provider("missing".to_owned()), ask(Quality::Normal))
+            .load(
+                &TrackId::Provider("missing".to_owned()),
+                ask(Quality::Normal),
+            )
             .await
             .err()
             .expect("missing track");

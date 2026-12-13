@@ -93,6 +93,18 @@ pub struct Account {
     /// Whether the Musicat API keeps this account's library, as `GET /me` said at sign-in or
     /// restore. It is `false` for an API that does not report it, and is not kept in the keychain.
     pub library_sync: bool,
+    /// Whether the Musicat API keeps this account's listening history and playback state across
+    /// devices, as `GET /me` said at sign-in or restore. It is `false` for an API that does not
+    /// report it, and is not kept in the keychain.
+    pub playback_sync: bool,
+    /// Whether the Musicat API lets this account edit and delete its playlists, as `GET /me` said
+    /// at sign-in or restore. It is `false` for an API that does not report it, and is not kept in
+    /// the keychain.
+    pub playlist_management: bool,
+    /// Whether the Musicat API lets this account set and remove custom playlist covers, as
+    /// `GET /me` said at sign-in or restore. It is `false` for an API that does not report it,
+    /// and is not kept in the keychain.
+    pub playlist_covers: bool,
     /// The account's subject at the issuer.
     pub subject: String,
     pub name: Option<String>,
@@ -206,7 +218,7 @@ impl Attempt {
         let epoch = config.store.epoch();
         let refresh_token = tokens.refresh_token.clone();
         let grant = Grant::new(config, provider, tokens, refresh_token, epoch, false);
-        Ok(Account::new(me.id, me.library_sync, claims, grant))
+        Ok(Account::new(me, claims, grant))
     }
 }
 
@@ -254,6 +266,12 @@ mod tests {
         slow: Duration,
         /// What `/me` says about library sync; `None` leaves the field out, like an older API.
         library_sync: Option<bool>,
+        /// What `/me` says about playback sync; `None` leaves the field out, like an older API.
+        playback_sync: Option<bool>,
+        /// What `/me` says about playlist management; `None` leaves the field out, like an older API.
+        playlist_management: Option<bool>,
+        /// What `/me` says about playlist covers; `None` leaves the field out, like an older API.
+        playlist_covers: Option<bool>,
     }
 
     /// An issuer and a Musicat API on one loopback port: discovery, token, userinfo and `/me`.
@@ -324,8 +342,26 @@ mod tests {
                                 "subject": "subject-1",
                                 "created_at": "2026-12-11T00:00:00Z",
                             });
-                            if let Some(sync) = seen.lock().unwrap().library_sync {
+                            let (library_sync, playback_sync, playlist_management, playlist_covers) = {
+                                let seen = seen.lock().unwrap();
+                                (
+                                    seen.library_sync,
+                                    seen.playback_sync,
+                                    seen.playlist_management,
+                                    seen.playlist_covers,
+                                )
+                            };
+                            if let Some(sync) = library_sync {
                                 me["library_sync"] = sync.into();
+                            }
+                            if let Some(sync) = playback_sync {
+                                me["playback_sync"] = sync.into();
+                            }
+                            if let Some(management) = playlist_management {
+                                me["playlist_management"] = management.into();
+                            }
+                            if let Some(covers) = playlist_covers {
+                                me["playlist_covers"] = covers.into();
                             }
                             ("200 OK", me)
                         }
@@ -572,6 +608,131 @@ mod tests {
         }));
         let (_, account) = kept(&seen).await;
         assert!(account.library_sync);
+    }
+
+    /// `playback_sync` comes from `/me` on sign-in and on restore, reads `false` when an older
+    /// API leaves it out, and follows the API's latest answer rather than anything kept.
+    #[tokio::test]
+    async fn playback_sync_follows_the_api_at_sign_in_and_restore() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (config, account) = kept(&seen).await;
+        assert!(!account.playback_sync, "an older API sends no field");
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playback_sync
+        );
+
+        seen.lock().unwrap().playback_sync = Some(true);
+        let restored = Account::restore(&config).await.unwrap().unwrap();
+        assert!(restored.playback_sync);
+        assert!(!restored.library_sync);
+
+        seen.lock().unwrap().playback_sync = Some(false);
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playback_sync
+        );
+
+        let seen = Arc::new(Mutex::new(Seen {
+            playback_sync: Some(true),
+            ..Seen::default()
+        }));
+        let (_, account) = kept(&seen).await;
+        assert!(account.playback_sync);
+    }
+
+    /// `playlist_management` comes from `/me` on sign-in and on restore, reads `false` when an
+    /// older API leaves it out, and follows the API's latest answer rather than anything kept.
+    #[tokio::test]
+    async fn playlist_management_follows_the_api_at_sign_in_and_restore() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (config, account) = kept(&seen).await;
+        assert!(
+            !account.playlist_management,
+            "an older API sends no playlist_management field"
+        );
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playlist_management
+        );
+
+        seen.lock().unwrap().playlist_management = Some(true);
+        assert!(
+            Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playlist_management
+        );
+
+        seen.lock().unwrap().playlist_management = Some(false);
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playlist_management
+        );
+
+        let seen = Arc::new(Mutex::new(Seen {
+            playlist_management: Some(true),
+            ..Seen::default()
+        }));
+        let (_, account) = kept(&seen).await;
+        assert!(account.playlist_management);
+    }
+
+    /// `playlist_covers` comes from `/me` on sign-in and on restore, reads `false` when an older
+    /// API leaves it out, and follows the API's latest answer rather than anything kept.
+    #[tokio::test]
+    async fn playlist_covers_follows_the_api_at_sign_in_and_restore() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (config, account) = kept(&seen).await;
+        assert!(
+            !account.playlist_covers,
+            "an older API sends no playlist_covers field"
+        );
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playlist_covers
+        );
+
+        seen.lock().unwrap().playlist_covers = Some(true);
+        assert!(
+            Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playlist_covers
+        );
+
+        seen.lock().unwrap().playlist_covers = Some(false);
+        assert!(
+            !Account::restore(&config)
+                .await
+                .unwrap()
+                .unwrap()
+                .playlist_covers
+        );
+
+        let seen = Arc::new(Mutex::new(Seen {
+            playlist_covers: Some(true),
+            ..Seen::default()
+        }));
+        let (_, account) = kept(&seen).await;
+        assert!(account.playlist_covers);
     }
 
     /// An outage keeps the sign-in for a later try. The issuer refusing the refresh token

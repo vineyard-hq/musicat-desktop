@@ -113,7 +113,14 @@ smart-rules-problem-boolean = A boolean field takes a truth value
 smart-rules-problem-bad-order = The order is asc or desc
 
 # playlist editor
+playlist-name-label = Name
 playlist-name-placeholder = Playlist name
+playlist-name-empty = Enter a name
+playlist-name-too-long = Keep the name to { $max } characters
+playlist-description-label = Description
+playlist-description-placeholder = Add an optional description
+playlist-description-too-long = Keep the description to { $max } characters
+playlist-description-count = { $count }/{ $max }
 playlist-create-title = Create playlist
 playlist-queue-repeats = { $count ->
     [one] A song is in the queue twice. Playlists here hold each song once, so its later place will be left out.
