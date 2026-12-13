@@ -46,7 +46,7 @@ enum Removal {
     Synced {
         scope: String,
         entry: Box<HistoryEntry>,
-        cancelled_pending_push: bool,
+        removed: RemovedSynced,
     },
 }
 
@@ -645,16 +645,14 @@ impl History {
                     entry,
                     outcome: Ok(outcome),
                 } => {
-                    if outcome == RemovedSynced::QueuedRemoteDelete
-                        && active_scope.as_deref() == Some(scope.as_str())
-                    {
+                    if outcome.queued_delete() && active_scope.as_deref() == Some(scope.as_str()) {
                         needs_sync = true;
                     }
                     if current {
                         removed.push(Removal::Synced {
                             scope,
                             entry,
-                            cancelled_pending_push: outcome == RemovedSynced::CancelledPendingPush,
+                            removed: outcome,
                         });
                     }
                 }
@@ -778,7 +776,7 @@ impl History {
                 Removal::Synced {
                     scope: row_scope,
                     entry,
-                    cancelled_pending_push,
+                    removed,
                 } => {
                     if scope.as_deref() == Some(row_scope.as_str()) {
                         self.put_back(Entry::from_synced(entry.as_ref().clone()));
@@ -786,7 +784,7 @@ impl History {
                     synced_edits.push(Edit::RestoreSynced {
                         scope: row_scope,
                         entry,
-                        cancelled_pending_push,
+                        removed,
                     });
                 }
             }

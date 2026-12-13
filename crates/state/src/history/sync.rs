@@ -720,7 +720,12 @@ mod tests {
         );
         assert!(!store.has_pending(scope).unwrap());
         let restored = store
-            .restore_synced(scope, Box::new(unsent.clone()), true, &in_flight)
+            .restore_synced(
+                scope,
+                Box::new(unsent.clone()),
+                RemovedSynced::CancelledPendingPush,
+                &in_flight,
+            )
             .unwrap();
         assert!(restored.needs_sync);
         assert_eq!(restored.entry.id, unsent.id);
@@ -746,7 +751,12 @@ mod tests {
             RemovedSynced::QueuedRemoteDelete
         );
         let cancelled = store
-            .restore_synced(scope, Box::new(unsent.clone()), false, &in_flight)
+            .restore_synced(
+                scope,
+                Box::new(unsent.clone()),
+                RemovedSynced::QueuedRemoteDelete,
+                &in_flight,
+            )
             .unwrap();
         assert!(!cancelled.needs_sync);
         assert_eq!(cancelled.entry.id, unsent.id);
@@ -771,7 +781,12 @@ mod tests {
         assert!(api.calls().contains(&Call::Delete(unsent.id.clone())));
 
         let repushed = store
-            .restore_synced(scope, Box::new(unsent.clone()), false, &in_flight)
+            .restore_synced(
+                scope,
+                Box::new(unsent.clone()),
+                RemovedSynced::QueuedRemoteDelete,
+                &in_flight,
+            )
             .unwrap();
         assert!(repushed.needs_sync);
         assert_ne!(repushed.entry.id, unsent.id);
@@ -796,17 +811,113 @@ mod tests {
         let push_guard = in_flight.push_guard(vec![racing.id.clone()]);
         assert_eq!(
             store.take_synced(scope, &racing.id, &in_flight).unwrap(),
-            RemovedSynced::QueuedRemoteDelete
+            RemovedSynced::QueuedRemoteDeleteDuringPush
         );
         drop(push_guard);
 
         let delete_guard = in_flight.delete_guard(racing.id.clone());
         let after_in_flight = store
-            .restore_synced(scope, Box::new(racing.clone()), false, &in_flight)
+            .restore_synced(
+                scope,
+                Box::new(racing.clone()),
+                RemovedSynced::QueuedRemoteDeleteDuringPush,
+                &in_flight,
+            )
             .unwrap();
         drop(delete_guard);
         assert!(after_in_flight.needs_sync);
         assert_ne!(after_in_flight.entry.id, racing.id);
+    }
+
+    /// Removing a play while its push is in flight and undoing before the queued delete starts
+    /// re-queues an idempotent push with the same UUID even if the push already failed, and
+    /// deduplicates cleanly if the original push had succeeded on the server.
+    #[tokio::test]
+    async fn undo_after_in_flight_push_removal_requeues_same_uuid_idempotently() {
+        let (_dir, store) = temp_store();
+        let scope = "musicat-account:acc-1";
+        let in_flight = InFlight::default();
+        store
+            .reconcile_snapshot(
+                scope,
+                &HistorySnapshot {
+                    generation: 1,
+                    items: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // 1. Push fails before Undo arrives: cancelling the unsent delete still re-queues the push
+        //    with the same UUID so the play is not lost on the next sync pass.
+        let failed = synced_entry(&new_uuid().unwrap(), "aaaaaaaaaaa", "Failed Push", 1_000);
+        store.save_synced(scope, &failed).unwrap();
+        let push_guard = in_flight.push_guard(vec![failed.id.clone()]);
+        let removed = store.take_synced(scope, &failed.id, &in_flight).unwrap();
+        assert_eq!(removed, RemovedSynced::QueuedRemoteDeleteDuringPush);
+        drop(push_guard);
+
+        let restored = store
+            .restore_synced(scope, Box::new(failed.clone()), removed, &in_flight)
+            .unwrap();
+        assert!(restored.needs_sync);
+        assert_eq!(restored.entry.id, failed.id);
+
+        let api = MockHistorySync::new(1, Vec::new());
+        let outcome = sync_scope(
+            store.clone(),
+            scope.to_owned(),
+            api.clone(),
+            true,
+            in_flight.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.has_pending);
+        assert_eq!(api.server_items().len(), 1);
+        assert_eq!(api.server_items()[0].id, failed.id);
+        assert!(!api.calls().contains(&Call::Delete(failed.id.clone())));
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].sync_id(), Some(failed.id.as_str()));
+
+        // 2. Push had already committed on the server: re-queuing the same UUID on Undo is
+        //    idempotent and leaves a single entry on the server with no delete sent.
+        let committed = synced_entry(&new_uuid().unwrap(), "bbbbbbbbbbb", "Committed", 2_000);
+        store.save_synced(scope, &committed).unwrap();
+        let push_guard = in_flight.push_guard(vec![committed.id.clone()]);
+        let removed = store.take_synced(scope, &committed.id, &in_flight).unwrap();
+        assert_eq!(removed, RemovedSynced::QueuedRemoteDeleteDuringPush);
+        let restored = store
+            .restore_synced(scope, Box::new(committed.clone()), removed, &in_flight)
+            .unwrap();
+        drop(push_guard);
+        assert!(restored.needs_sync);
+        assert_eq!(restored.entry.id, committed.id);
+
+        let committed_api = MockHistorySync::new(1, vec![failed.clone(), committed.clone()]);
+        let outcome = sync_scope(
+            store.clone(),
+            scope.to_owned(),
+            committed_api.clone(),
+            true,
+            in_flight,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.has_pending);
+        assert_eq!(committed_api.server_items().len(), 2);
+        assert!(
+            committed_api
+                .server_items()
+                .iter()
+                .any(|item| item.id == committed.id)
+        );
+        assert!(
+            !committed_api
+                .calls()
+                .contains(&Call::Delete(committed.id.clone()))
+        );
     }
 
     /// Synced history keeps only the latest 5000 entries, and disabled/local-only mode reads only
