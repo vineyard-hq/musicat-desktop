@@ -12,9 +12,10 @@ use ui::WindowControls;
 use ui::WindowDrag as _;
 use ui::{ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popup, Slots, Spin};
 
-use crate::chrome::SidebarRight;
 use crate::chrome::downloads::DownloadsButton;
 use crate::chrome::panels;
+use crate::chrome::{Chrome, SidebarRight};
+use crate::shared::powerbar::Powerbar;
 use crate::shared::profile::ProfileDialog;
 use i18n::t;
 use input::Refresh;
@@ -85,6 +86,7 @@ pub(crate) enum TitleBarEvent {
 }
 
 pub(crate) struct TitleBar {
+    powerbar: Entity<Powerbar>,
     navigation: Entity<Navigation>,
     settings: Entity<AppSettings>,
     options: TitleBarOptions,
@@ -105,7 +107,7 @@ pub(crate) struct TitleBar {
 impl EventEmitter<TitleBarEvent> for TitleBar {}
 
 impl TitleBar {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(powerbar: Entity<Powerbar>, cx: &mut Context<Self>) -> Self {
         let navigation = router::trail(cx);
         let settings = Sonora::global(cx).settings.clone();
 
@@ -122,7 +124,11 @@ impl TitleBar {
             cx.notify()
         })
         .detach();
+        cx.observe(&powerbar, |_, _, cx| cx.notify()).detach();
+        let chrome = Chrome::entity(cx);
+        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         Self {
+            powerbar,
             navigation,
             settings,
             options: TitleBarOptions::default(),
@@ -376,12 +382,15 @@ impl Render for TitleBar {
         let menu = self.menu(window, cx);
         let theme = *cx.theme();
         let height = ui::snapped(theme.metrics.title_bar, window);
-        let navigation = self.options.navigation;
+        // On a narrow window the field borrows the space of the page tools while editing.
+        let editing = self.powerbar.read(cx).is_open();
+        let expanded = editing && !Chrome::room(window, cx).fits(ui::Room::Roomy);
+        let navigation = self.options.navigation && !expanded;
         let sidebar_right = self
             .options
             .sidebar_right
-            .filter(|_| SidebarRight::available(window));
-        let content = self.options.content.clone();
+            .filter(|_| !expanded && SidebarRight::available(window));
+        let content = self.options.content.clone().filter(|_| !expanded);
         let window_fullscreen = window.is_fullscreen();
         let settings = self.settings.read(cx);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -474,7 +483,7 @@ impl Render for TitleBar {
                     .gap(panels::spacing(window))
                     .items_center()
                     .when(navigation, |this| this.child(start))
-                    .when(dev_badge_shown(), |this| {
+                    .when(!expanded && dev_badge_shown(), |this| {
                         let shift = panels::carry(Slot::TitleStart, cx);
                         this.child(
                             div()
@@ -485,7 +494,17 @@ impl Render for TitleBar {
                                 .child(dev_badge()),
                         )
                     })
-                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .justify_center()
+                            .items_center()
+                            .when(navigation || editing, |this| {
+                                this.child(self.powerbar.clone())
+                            }),
+                    )
                     .when(navigation, |this| {
                         this.child(
                             div()

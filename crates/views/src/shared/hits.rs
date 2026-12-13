@@ -73,7 +73,7 @@ impl HitCard for Hit {
         let local = self.marks_local(cx);
         let meta = subtitle(self, place, compact, compact, theme);
         let card = match self {
-            Hit::Song(track) => Card::new(("song", place), track.name.clone())
+            Hit::Song(track) => Card::new(SharedString::from(self.key()), track.name.clone())
                 .cover(track.cover.as_deref().map(str::to_owned))
                 .fallback("icons/music.svg")
                 .when(current, |card| card.tint(theme.primary))
@@ -87,24 +87,26 @@ impl HitCard for Hit {
                         .font_features(tabular())
                         .child(clock(track.duration)),
                 ),
-            Hit::Artist(artist) => Card::new(("artist", place), artist.name.clone())
+            Hit::Artist(artist) => Card::new(SharedString::from(self.key()), artist.name.clone())
                 .cover(artist.cover.clone())
                 .fallback(ui::PinKind::Artist.icon())
                 .circle()
                 .underline(),
-            Hit::Album(album) => Card::new(("album", place), album.name.clone())
+            Hit::Album(album) => Card::new(SharedString::from(self.key()), album.name.clone())
                 .cover(album.cover.clone())
                 .fallback("icons/disc-3.svg")
                 .underline(),
-            Hit::Playlist(list) => Card::new(("playlist", place), list.name.clone())
+            Hit::Playlist(list) => Card::new(SharedString::from(self.key()), list.name.clone())
                 .cover(list.cover.clone())
                 .fallback("icons/list.svg")
                 .underline(),
-            Hit::Station(station) => Card::new(("station", place), station.name.clone())
-                .cover(station.cover.clone())
-                .fallback("icons/radio.svg")
-                .stops()
-                .when(current, |card| card.tint(theme.primary)),
+            Hit::Station(station) => {
+                Card::new(SharedString::from(self.key()), station.name.clone())
+                    .cover(station.cover.clone())
+                    .fallback("icons/radio.svg")
+                    .stops()
+                    .when(current, |card| card.tint(theme.primary))
+            }
         };
 
         cards::marked_local(card, local)

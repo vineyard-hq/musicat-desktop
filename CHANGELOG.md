@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Search from the title bar and press Enter to browse results by song, artist, album or playlist.
 - Sign in to Musicat in your browser and stay signed in between launches.
 - Album and playlist pages show their blurred cover behind the header.
 - Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
