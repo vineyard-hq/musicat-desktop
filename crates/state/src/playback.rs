@@ -2695,10 +2695,18 @@ impl Playback {
 
     /// Local navigation supersedes both the collection fetch and any classification
     /// still needed before its first track can start.
-    fn cancel_collection_start(&mut self) {
+    fn cancel_collection_start(&mut self, cx: &mut Context<Self>) {
+        let loading_collection = self.sought.is_some()
+            && self.fetch.is_some()
+            && self.track.is_none()
+            && self.is_loading();
         self.fetch = None;
         self.sought = None;
         self.start_classification = None;
+        if loading_collection {
+            self.state = PlaybackState::Idle;
+            cx.notify();
+        }
     }
 
     /// Skips to the next playable track.
@@ -2709,7 +2717,7 @@ impl Playback {
         ) {
             return;
         }
-        self.cancel_collection_start();
+        self.cancel_collection_start(cx);
         let start = self.burst();
         // Next on the last song of a repeating queue wraps like the end of the song does
         if self.repeat_in_effect() == Repeat::All && self.queue.read(cx).ahead() == 0 {
@@ -3626,7 +3634,7 @@ impl Playback {
         ) {
             return;
         }
-        self.cancel_collection_start();
+        self.cancel_collection_start(cx);
         if self.listen_mode().wraps_back() && !self.queue.read(cx).has_previous() {
             return self.last_station(cx);
         }
