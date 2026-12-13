@@ -1,8 +1,6 @@
 name: ci
 
-# Musicat's checks, on Sonora's workflow. Pull requests run the Linux lint and tests and the
-# Windows lint. The Windows executable builds when the workflow is run by hand. The macOS lint
-# and every other build target stay off until the repository variables below turn them on:
+# Pull requests run tests and lint checks. Pushes to main and manual runs also build the configured targets.
 #   MUSICAT_MACOS_LINT     "true" lints the macOS code as Sonora does, on GitHub's macOS runners
 #   MUSICAT_BUILD_TARGETS  a JSON list of {target, os, arch, setup} to build, Sonora's list below
 #   MUSICAT_INSTALLER      "true" packages the Windows installer (Musicat-Setup, with Musicat's own AppId)
@@ -320,11 +318,11 @@ jobs:
             esac
           done
 
-  # Musicat builds the Windows executable by hand only, for trying a commit.
+  # Keep full builds off pull requests. The artifacts are for testing only.
   build:
     name: ${{ matrix.target }}
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       !contains(github.event.head_commit.message, 'from vincentt-cmd/release/')
     runs-on: ${{ matrix.os }}
     env:
