@@ -476,6 +476,12 @@ impl Search {
         &self.hits
     }
 
+    /// The title bar's suggestions. Playlists in the library compete for a place as usual.
+    pub fn quick_hits(&self, limit: usize, cx: &App) -> Vec<Hit> {
+        let library = self.library.read(cx);
+        shortlist(&self.hits, limit, |id| library.playlist(id).is_some())
+    }
+
     /// Gives wide-layout columns their early results, excluding a leading hit already shown above.
     pub fn column_hits(&self) -> &[Hit] {
         let hits = self.preview_hits.as_deref().unwrap_or(&self.hits);
@@ -971,6 +977,29 @@ pub(crate) fn outside_song(
         })
         .collect();
     Some(track)
+}
+
+/// Let one unsaved playlist compete for a row. Take more in rank order only when
+/// music and saved playlists would otherwise leave the dropdown short.
+fn shortlist(hits: &[Hit], limit: usize, saved: impl Fn(&ItemId) -> bool) -> Vec<Hit> {
+    let unsaved = |hit: &Hit| matches!(hit, Hit::Playlist(list) if !saved(&list.id));
+    let others = hits.iter().filter(|hit| !unsaved(hit)).take(limit).count();
+    let slots = (limit - others).max(1);
+    let mut seen = 0;
+    let mut picks: Vec<_> = hits
+        .iter()
+        .filter(|hit| {
+            if !unsaved(hit) {
+                return true;
+            }
+            seen += 1;
+            seen <= slots
+        })
+        .take(limit)
+        .cloned()
+        .collect();
+    picks.sort_by_key(|hit| matches!(hit, Hit::Playlist(_)));
+    picks
 }
 
 fn hit_name(hit: &Hit) -> &str {
@@ -1722,6 +1751,58 @@ mod tests {
 
     fn count(hits: &[Hit], kind: Kind) -> usize {
         hits.iter().filter(|hit| hit.kind() == kind).count()
+    }
+
+    fn playlist(id: &str) -> Hit {
+        Hit::Playlist(PlaylistHit {
+            id: ItemId::provider(id),
+            name: "Daft Punk".to_owned(),
+            owner: String::new(),
+            cover: None,
+        })
+    }
+
+    #[test]
+    fn quick_search_reaches_past_matching_playlists_for_music() {
+        let playlists = ["a", "b", "c", "d", "e"];
+        let songs = ["One", "Two", "Three", "Four", "Five", "Six", "Seven"];
+        let mut hits = Vec::from(playlists.map(playlist));
+        hits.extend(songs.map(|name| Hit::Song(Box::new(track(name, "Daft Punk", "Discovery")))));
+
+        let picks = shortlist(&hits, 7, |_| false);
+        assert_eq!(picks.len(), 7);
+        assert_eq!(titles(&picks), songs[..6]);
+        assert!(same_hit(&picks[6], &hits[0]));
+
+        hits.rotate_left(playlists.len());
+        let picks = shortlist(&hits, 7, |_| false);
+        assert_eq!(picks.len(), 7);
+        assert_eq!(titles(&picks), songs);
+    }
+
+    #[test]
+    fn quick_search_exempts_saved_playlists_and_fills_spare_rows_in_order() {
+        let hits = [
+            playlist("a"),
+            playlist("b"),
+            playlist("c"),
+            playlist("d"),
+            Hit::Song(Box::new(rhapsody())),
+        ];
+        let saved = [ItemId::provider("c"), ItemId::provider("d")];
+        let keys = |picks: Vec<Hit>| picks.iter().map(Hit::key).collect::<Vec<_>>();
+        assert_eq!(
+            keys(shortlist(&hits, 4, |id| saved.contains(id))),
+            [4, 0, 2, 3].map(|i| hits[i].key())
+        );
+        assert_eq!(
+            keys(shortlist(&hits, 4, |_| false)),
+            [4, 0, 1, 2].map(|i| hits[i].key())
+        );
+        assert_eq!(
+            keys(shortlist(&hits[..4], 7, |_| false)),
+            [0, 1, 2, 3].map(|i| hits[i].key())
+        );
     }
 
     #[test]
