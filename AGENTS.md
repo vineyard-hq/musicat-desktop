@@ -98,6 +98,9 @@ sonora → views → state → logic → lyrics → music → sound
 - **Never call the Spotify Web API.** No `reqwest` to `api.spotify.com`, no client secret, no
   `rspotify`. Spotify data comes from spclient through `spotifyapis`, and auth uses Spotify's own
   client id in `crates/spotify/src/auth.rs`.
+- **Preserve lyrics timing and credits.** Verify each source’s endpoint and access terms before
+  relying on it. Match the exact recording and preserve native timing, source attribution and
+  owner corrections. Never commit credentials or raw copyrighted lyrics.
 - **Never hardcode a color, radius or size.** Read them from `cx.theme()` and `theme.metrics`. A
   literal `px(…)` is allowed only for a local, non-scaling detail declared as a module `const`. A
   new color token goes into `Theme`, every `Theme::*()` constructor, `ThemeOverrides` and
@@ -267,25 +270,3 @@ nobody can see needs none.
 `## [Unreleased]` as features land, under `Added`, `Changed` or `Fixed`. Each entry is one short
 line saying what someone using Musicat can now do. Leave out implementation details and any work
 no user can observe.
-
-## Desktop documentation
-
-- [Architecture](docs/ARCHITECTURE.md) maps the client code and how it uses the Musicat API.
-- [Privacy](docs/PRIVACY.md) explains what leaves the device, who receives it and when.
-- [Roadmap](docs/ROADMAP.md) lists the release priorities and checks.
-
-Document behaviour visible to the desktop client. Leave service internals and operational
-instructions out of these pages. Verify behaviour against the current code. A proposal becomes
-a requirement only when the owner adopts it. Name the repository when citing a pull request.
-
-## Lyrics
-
-For lyrics work, recheck any endpoint, access term or source contract you rely on before building
-on it. Preserve native timing, exact-recording validation, provenance and owner corrections. Do
-not commit credentials or raw copyrighted lyrics payloads.
-
-## Experiments and production
-
-Keep experiments on their own branch or in their own folder. Get the owner’s explicit approval
-for each merge, deployment, production migration, production setting change or optional
-production job. Routine reviews, rebases, documentation edits and checks need no new approval.
