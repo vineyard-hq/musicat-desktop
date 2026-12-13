@@ -1017,4 +1017,34 @@ mod tests {
             Some("New Order, Arthur Baker - Blue Monday")
         );
     }
+
+    #[test]
+    fn the_status_links_its_title_artist_and_cover_only_to_pages_discord_takes() {
+        assert!(linkable("https://music.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!linkable("http://music.youtube.com/watch?v=dQw4w9WgXcQ"));
+        let long = format!("https://example.org/{}", "a".repeat(MAX_LINK_UTF16_UNITS));
+        assert!(!linkable(&long));
+
+        let presence = Presence {
+            listening: None,
+            badge: None,
+            details: "Blue Monday".to_owned(),
+            state: Some("New Order".to_owned()),
+            image: Some("https://example.org/cover.jpg".to_owned()),
+            image_text: None,
+            started_at: None,
+            ends_at: None,
+            buttons: None,
+            links: Links {
+                track: Some("https://example.org/track".to_owned()),
+                artist: Some("https://example.org/artist".to_owned()),
+                album: Some("https://example.org/album".to_owned()),
+            },
+        };
+        let shown = Shown::On(Box::new(presence));
+        let sent = serde_json::to_value(activity(&shown).expect("a status")).expect("json");
+        assert_eq!(sent["details_url"], "https://example.org/track");
+        assert_eq!(sent["state_url"], "https://example.org/artist");
+        assert_eq!(sent["assets"]["large_url"], "https://example.org/album");
+    }
 }
