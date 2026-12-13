@@ -808,7 +808,7 @@ impl Session {
             return;
         };
         if !self.admits(index) {
-            log::warn!("session: {slug} cannot carry the app, switch refused");
+            log::warn!("session: switch refused because the identity provider is required");
             return;
         }
         if self.active == Some(index) && matches!(self.state, SessionState::SignedIn(_)) {
@@ -1183,7 +1183,7 @@ impl Session {
             return;
         };
         if !self.admits(index) {
-            log::warn!("session: {slug} cannot carry the app, sign-in refused");
+            log::warn!("session: sign-in refused because the identity provider is required");
             return;
         }
         self.supersede_retry(cx);
