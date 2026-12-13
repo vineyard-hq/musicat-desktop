@@ -97,6 +97,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The window, taskbar, tray and system media controls say Musicat, and so do the app's messages.
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
 - Musicat now requires browser sign-in. Invite codes, uploads and the old shared song library have been retired.
+- Musicat now uses Vineyard. You need an invitation and a new online sign-in before you can use offline playback. Accounts, playlists, history and downloads from earlier previews do not carry over.
 - Throttle inactive window moved out of Settings into settings.json, where `battery_saver` now takes a frame rate, such as `"battery_saver": 30`.
 - Clearing the search in a song list scrolls back to the song you picked.
 - Local artist pages and the More by row of local albums list releases newest first instead of by name.

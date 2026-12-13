@@ -1,4 +1,4 @@
-//! Authentik as an OpenID provider: its discovery document, the authorization request with PKCE,
+//! ZITADEL as an OpenID provider: its discovery document, the authorization request with PKCE,
 //! the code exchange and the account's own claims.
 
 use std::time::{Duration, SystemTime};

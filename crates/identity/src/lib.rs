@@ -2,8 +2,8 @@
 //! in.
 //!
 //! The sign-in is OpenID Connect's authorization code flow with PKCE (S256) against the Musicat
-//! application in Authentik, as a public client: no secret ships in the app. Each attempt listens
-//! on 127.0.0.1 on a free port, sends the browser to Authentik with a fresh `state` and verifier,
+//! application in ZITADEL, as a public client: no secret ships in the app. Each attempt listens
+//! on 127.0.0.1 on a free port, sends the browser to ZITADEL with a fresh `state` and verifier,
 //! and takes the code only from the callback that carries that `state`. The access token is then
 //! shown to the Musicat API's `GET /me`, which answers with the account.
 //!
@@ -31,7 +31,7 @@ use grant::Grant;
 use loopback::Listener;
 use provider::{Provider, Secrets};
 
-/// How long one request to Authentik or the API may take.
+/// How long one request to ZITADEL or the API may take.
 const REQUEST_WAIT: Duration = Duration::from_secs(15);
 
 /// Why a browser sign-in did not finish. It is found in the error's chain, so a caller can say
@@ -44,9 +44,9 @@ pub enum Problem {
     Declined,
     /// The browser did not come back in time.
     TimedOut,
-    /// Authentik answered with an error of its own, or refused the code.
+    /// ZITADEL answered with an error of its own, or refused the code.
     Refused,
-    /// Authentik or the Musicat API could not be reached, or could not answer.
+    /// ZITADEL or the Musicat API could not be reached, or could not answer.
     Unreachable,
     /// The Musicat API did not accept the access token, or answered for another account.
     Rejected,
@@ -80,11 +80,11 @@ impl Problem {
 pub struct Pages {
     /// Shown when the browser brought a code back.
     pub done: String,
-    /// Shown when Authentik sent the browser back with an error.
+    /// Shown when ZITADEL sent the browser back with an error.
     pub failed: String,
 }
 
-/// A signed-in Musicat account, as the API and Authentik describe it. Its clones share one set
+/// A signed-in Musicat account, as the API and ZITADEL describe it. Its clones share one set
 /// of tokens, and [`Account::bearer`] hands out a fresh access token.
 #[derive(Clone)]
 pub struct Account {
@@ -283,6 +283,8 @@ mod tests {
         playlist_covers: Option<bool>,
         /// What `/me` says about track classification; `None` leaves the field out, like an older API.
         track_classification: Option<bool>,
+        /// Count all requests, including discovery.
+        requests: usize,
     }
 
     /// An issuer and a Musicat API on one loopback port: discovery, token, userinfo and `/me`.
@@ -320,6 +322,7 @@ mod tests {
                         .get("authorization")
                         .is_some_and(|said| said.starts_with("Bearer access-"));
                     let path = first.split_whitespace().nth(1).unwrap().to_owned();
+                    seen.lock().unwrap().requests += 1;
                     let form: HashMap<String, String> = Url::parse(&format!("http://x/?{body}"))
                         .unwrap()
                         .query_pairs()
@@ -827,6 +830,50 @@ mod tests {
         assert_eq!(Problem::of(&error), Some(Problem::Refused));
         assert_eq!(Account::stored_id(&config), None);
         assert!(Account::restore(&config).await.unwrap().is_none());
+    }
+
+    /// A sign-in kept from the retired Authentik issuer is never offered for offline use, never
+    /// sent to the new issuer or the API, and left untouched for rollback even when its
+    /// client, API, account and subject all match. Only a new sign-in brings an account back.
+    #[tokio::test]
+    async fn a_sign_in_from_the_retired_issuer_is_never_used() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let base = fake(seen.clone()).await;
+        let config = config(&base, Duration::from_secs(10));
+        let legacy = keep::Record {
+            issuer: "https://account.vinn.network/application/o/musicat/".to_owned(),
+            client_id: config.client_id.clone(),
+            api: config.api.clone(),
+            id: "account-1".to_owned(),
+            subject: "subject-1".to_owned(),
+            refresh_token: "refresh-1".to_owned(),
+            signing_out: false,
+        };
+        seen.lock().unwrap().refresh = Some("refresh-1".to_owned());
+        config.store.replace(&legacy, config.store.epoch()).unwrap();
+
+        // the offline start and sign-out read this, and must not find an account
+        assert_eq!(Account::stored_id(&config), None);
+        assert!(Account::restore(&config).await.unwrap().is_none());
+        assert_eq!(seen.lock().unwrap().requests, 0);
+        assert_eq!(kept_token(&config).as_deref(), Some("refresh-1"));
+        assert!(Account::cleanup_owner(&config).is_err());
+    }
+
+    /// A sign-in kept for this issuer with another client or API, as a development override
+    /// leaves it, is ignored but kept.
+    #[tokio::test]
+    async fn a_sign_in_for_another_client_of_this_issuer_is_kept() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (config, _) = kept(&seen).await;
+        let other = Config {
+            client_id: "client-2".to_owned(),
+            ..config.clone()
+        };
+        let before = seen.lock().unwrap().requests;
+        assert!(Account::restore(&other).await.unwrap().is_none());
+        assert_eq!(seen.lock().unwrap().requests, before);
+        assert_eq!(kept_token(&config).as_deref(), Some("refresh-1"));
     }
 
     /// A refresh still out when the person signs out lands after it, and neither keeps its

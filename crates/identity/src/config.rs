@@ -7,11 +7,11 @@ use reqwest::Url;
 
 use crate::keep::Store;
 
-/// The official Musicat application in Authentik, which every Musicat account signs in through.
-pub const ISSUER: &str = "https://account.vinn.network/application/o/musicat/";
+/// The official Musicat application in ZITADEL, which every Musicat account signs in through.
+pub const ISSUER: &str = "https://account.vinn.network";
 
-/// The official Musicat application's public client id in Authentik. It is not a secret.
-pub const CLIENT_ID: &str = "TwGUPPTkuCh3n54JfEWbYwLbWOQTYr4jzMgyNnkd";
+/// The official Musicat application's public client id in ZITADEL. It is not a secret.
+pub const CLIENT_ID: &str = "403830027201871877";
 /// The hosted Musicat API every release asks who signed in.
 pub const API: &str = "https://musicat-api.vinn.network";
 
@@ -27,7 +27,7 @@ const WAIT: Duration = Duration::from_secs(5 * 60);
 /// kept.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The application's issuer, with its trailing slash, exactly as its discovery document
+    /// The application's issuer, exactly as its discovery document
     /// spells it.
     pub issuer: String,
     /// The application's public client id. It is not a secret.
