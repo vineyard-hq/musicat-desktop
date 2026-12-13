@@ -442,6 +442,9 @@ impl Draft {
         // else may open the copy while this handle holds it, and it takes the file's own DACL
         // before any audio reaches it, so the folder's inherited entries never widen who reads
         // it. On macOS and the BSDs an ACL entry the folder hands new files still reaches it.
+        // The copy also takes the file's extended attributes, the user ones on Linux and all of
+        // them on macOS, so the move keeps what other programs noted on the file. The BSDs and
+        // the alternate data streams of a Windows file are not carried.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         #[cfg(windows)]
@@ -475,6 +478,8 @@ impl Draft {
                     #[cfg(windows)]
                     carry_dacl(&original, &copy)?;
                     std::io::copy(&mut original, &mut copy)?;
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    carry_attributes(&original, &copy)?;
                     #[cfg(target_os = "linux")]
                     mirror_acl(&original, &copy)?;
                     copy.set_permissions(original.metadata()?.permissions())
@@ -501,6 +506,77 @@ pub(super) fn is_draft(path: &Path) -> bool {
 impl Drop for Draft {
     fn drop(&mut self) {
         std::fs::remove_file(&self.path).ok();
+    }
+}
+
+/// Gives `copy` the `user.` extended attributes of `original`, which a file manager or tagger
+/// may have kept on it. A file system without them has none to carry; any other failure refuses
+/// the copy rather than lose them.
+#[cfg(target_os = "linux")]
+fn carry_attributes(original: &File, copy: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let (from, to) = (original.as_raw_fd(), copy.as_raw_fd());
+    let last = std::io::Error::last_os_error;
+    // SAFETY: both descriptors are open for the duration of the calls, every name is a C string,
+    // and every buffer passed is valid for the length given with it.
+    unsafe {
+        let size = libc::flistxattr(from, std::ptr::null_mut(), 0);
+        if size < 0 {
+            let error = last();
+            return match error.raw_os_error() {
+                Some(libc::EOPNOTSUPP) => Ok(()),
+                _ => Err(error),
+            };
+        }
+        let mut names = vec![0_u8; size as usize];
+        let size = libc::flistxattr(from, names.as_mut_ptr().cast(), names.len());
+        if size < 0 {
+            return Err(last());
+        }
+        names.truncate(size as usize);
+        for name in names.split(|&byte| byte == 0) {
+            if !name.starts_with(b"user.") {
+                continue;
+            }
+            let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
+            let size = libc::fgetxattr(from, name.as_ptr(), std::ptr::null_mut(), 0);
+            if size < 0 {
+                let error = last();
+                match error.raw_os_error() {
+                    Some(libc::ENODATA) => continue,
+                    _ => return Err(error),
+                }
+            }
+            let mut value = vec![0_u8; size as usize];
+            let size = libc::fgetxattr(from, name.as_ptr(), value.as_mut_ptr().cast(), value.len());
+            if size < 0 {
+                return Err(last());
+            }
+            if libc::fsetxattr(to, name.as_ptr(), value.as_ptr().cast(), size as usize, 0) != 0 {
+                return Err(last());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Gives `copy` every extended attribute of `original`, Finder tags and comments included.
+#[cfg(target_os = "macos")]
+fn carry_attributes(original: &File, copy: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: both descriptors are open for the duration of the call, and a null state is one
+    // `fcopyfile` makes for itself.
+    let copied = unsafe {
+        libc::fcopyfile(
+            original.as_raw_fd(),
+            copy.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_XATTR,
+        )
+    };
+    match copied {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 
@@ -969,6 +1045,44 @@ pub(super) mod tests {
         write(&path, &tags, false).unwrap();
 
         assert_eq!(std::fs::read(&other).unwrap(), b"not ours");
+        assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
+    }
+
+    /// Regression: the copy that replaces the file left behind the attributes other programs
+    /// keep on it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saving_keeps_the_files_user_attributes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("song.flac");
+        flac(&path, &["TITLE=Song"]);
+        let file = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name = c"user.musicat.test";
+        // SAFETY: the path and name are C strings and the value is valid for its length.
+        let set =
+            unsafe { libc::setxattr(file.as_ptr(), name.as_ptr(), b"keep".as_ptr().cast(), 4, 0) };
+        if set != 0 {
+            // a file system without user attributes has nothing to lose
+            return;
+        }
+
+        let mut tags = read(&path).unwrap();
+        tags.title = "Renamed".to_owned();
+        write(&path, &tags, false).unwrap();
+
+        let mut value = [0_u8; 16];
+        // SAFETY: as above, with a buffer valid for its length.
+        let size = unsafe {
+            libc::getxattr(
+                file.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        assert_eq!(size, 4);
+        assert_eq!(&value[..4], b"keep");
         assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
     }
 

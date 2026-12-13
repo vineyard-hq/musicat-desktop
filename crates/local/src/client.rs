@@ -1471,9 +1471,17 @@ impl TagEditing for LocalClient {
         // The album's other files take the date before this one is saved, so a save that fails
         // part way leaves this file's date as it was, and trying the same save again still sees
         // the date change and carries it to every file.
+        // A sibling that is a link to this file would save it early through the link, so it is
+        // left to the save of the file itself.
+        let target = std::fs::canonicalize(path).ok();
         let mut written = Vec::new();
         let mut saved = Ok(());
-        for sibling in album_tracks.into_iter().filter(|sibling| sibling != path) {
+        for sibling in album_tracks.into_iter().filter(|sibling| {
+            sibling != path
+                && target.as_ref().is_none_or(|target| {
+                    std::fs::canonicalize(sibling).ok().as_ref() != Some(target)
+                })
+        }) {
             if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
                 saved = Err(error);
                 break;
