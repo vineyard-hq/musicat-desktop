@@ -2100,6 +2100,17 @@ impl Playback {
         self.enqueue_tracks(vec![track], None, QueuePlacement::Last, cx);
     }
 
+    /// A remote batch represents independent requests. Only the opener must
+    /// be playable now, and an unavailable opener must not discard later requests.
+    pub(crate) fn enqueue_remote(&mut self, mut tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if self.queue.read(cx).current().is_none() {
+            skip_rejected_openers(&mut tracks, |track| {
+                self.accept_start(std::slice::from_ref(track), 0, false, cx)
+            });
+        }
+        self.enqueue_tracks(tracks, None, QueuePlacement::End, cx);
+    }
+
     /// Places tracks the user picked and says where they went, naming one track and counting
     /// several. Nothing is said when they start playback instead, since playing is the answer.
     pub fn enqueue_tracks(
@@ -4193,9 +4204,23 @@ impl Playback {
     }
 
     /// Moves the queue on to the upcoming track at `index` and plays it from `at`, as a Sonora
-    /// Session does when it moves to a track this queue already has, so the rest of it stays.
-    pub(crate) fn play_upcoming_at(&mut self, index: usize, at: Duration, cx: &mut Context<Self>) {
+    /// Session does when it moves to a track this queue already has, so the rest of it stays. An
+    /// unplayable or offline-unreachable track is rejected before changing shuffle or moving the
+    /// queue cursor, returning whether playback started.
+    pub(crate) fn play_upcoming_at(
+        &mut self,
+        index: usize,
+        at: Duration,
+        shuffle: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use crate::QueuePosition;
+        let Some(candidate) = self.queue.read(cx).upcoming().nth(index).cloned() else {
+            return false;
+        };
+        if !self.accept_start(std::slice::from_ref(&candidate), 0, false, cx) {
+            return false;
+        }
         let position = QueuePosition::Upcoming(index);
         self.fetch = None;
         self.start_classification = None;
@@ -4204,11 +4229,18 @@ impl Playback {
         let track = self
             .queue
             .update(cx, |queue, cx| queue.select(position, cx));
-        let Some(track) = track else { return };
+        let Some(track) = track else {
+            return false;
+        };
+        if let Some(shuffle) = shuffle {
+            self.queue
+                .update(cx, |queue, cx| queue.set_shuffle(shuffle, cx));
+        }
         if suggested {
             self.leave_station();
         }
         self.load_from(&track, at, Start::Pick, cx);
+        true
     }
 
     /// Plays on. A restored track the engine does not hold yet, or one paused for longer than
@@ -6621,6 +6653,12 @@ fn check_start(
     Ok(())
 }
 
+/// Test requests only up to the first accepted start, preserving the rest of the queue verbatim.
+fn skip_rejected_openers(tracks: &mut Vec<Track>, accept: impl FnMut(&Track) -> bool) {
+    let skipped = tracks.iter().position(accept).unwrap_or(tracks.len());
+    tracks.drain(..skipped);
+}
+
 /// Picks the index a collection opens on: a playable, reachable track (random when `shuffle` is
 /// on, first otherwise), falling back to the first playable track so the caller can report why it
 /// cannot be reached offline, or `None` when nothing in `tracks` is playable.
@@ -6968,6 +7006,36 @@ mod tests {
             PlaylistInvalidation::DroppedWarm
         );
         assert!(warm.is_none());
+    }
+
+    #[test]
+    fn idle_remote_batch_keeps_every_request_after_the_first_playable_song() {
+        let song = |name: &str, playable| Track {
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let mut tracks = vec![
+            song("B", false),
+            song("C", true),
+            song("D", false),
+            song("C", true),
+        ];
+        let mut checked = Vec::new();
+        super::skip_rejected_openers(&mut tracks, |track| {
+            checked.push(track.name.clone());
+            super::check_start(std::slice::from_ref(track), 0, |_| None).is_ok()
+        });
+        assert_eq!(checked, ["B", "C"]);
+        assert_eq!(
+            tracks
+                .iter()
+                .map(|track| track.name.as_str())
+                .collect::<Vec<_>>(),
+            ["C", "D", "C"]
+        );
+        super::skip_rejected_openers(&mut tracks, |_| false);
+        assert!(tracks.is_empty());
     }
 
     #[test]

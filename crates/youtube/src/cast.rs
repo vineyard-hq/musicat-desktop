@@ -165,6 +165,18 @@ impl Cast {
     }
 }
 
+/// Sends one video to a bound YouTube screen, abstracted so batch queuing can be tested without
+/// binding a live Lounge session.
+trait Enqueue: Sync {
+    fn enqueue(&self, video: &str) -> impl Future<Output = Result<()>> + Send;
+}
+
+impl Enqueue for Lounge {
+    async fn enqueue(&self, video: &str) -> Result<()> {
+        Lounge::enqueue(self, video).await
+    }
+}
+
 struct Worker {
     shared: Arc<Shared>,
     /// Browses for Cast devices while the device list is on. Dropping it does not stop it.
@@ -689,12 +701,9 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
             let level = ((level * 100.).round() as u32).to_string();
             lounge.send("setVolume", vec![("volume", level)]).await
         }
-        Command::Enqueue { id, .. } => enqueue_one(shared, device, &lounge, id).await,
+        Command::Enqueue { id, .. } => enqueue_one(shared, device, lounge.as_ref(), id).await,
         Command::EnqueueBatch { ids, .. } => {
-            for id in ids {
-                enqueue_one(shared, device, &lounge, id).await?;
-            }
-            Ok(())
+            enqueue_batch(shared, device, lounge.as_ref(), ids).await
         }
         Command::Shuffle(_)
         | Command::Repeat(_)
@@ -704,11 +713,31 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
     }
 }
 
+/// Adds videos to the screen's queue in arrival order, preserving repeats. A video that fails is
+/// left out of `handed` while later videos are still attempted, and the first error is returned.
+async fn enqueue_batch(
+    shared: &Arc<Shared>,
+    device: &str,
+    lounge: &impl Enqueue,
+    ids: Vec<String>,
+) -> Result<()> {
+    let mut failed = None;
+    for id in ids {
+        if let Err(error) = enqueue_one(shared, device, lounge, id).await {
+            failed.get_or_insert(error);
+        }
+    }
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 /// Adds one video to the screen's queue in arrival order, preserving repeats.
 async fn enqueue_one(
     shared: &Arc<Shared>,
     device: &str,
-    lounge: &Lounge,
+    lounge: &impl Enqueue,
     id: String,
 ) -> Result<()> {
     let queued = lock(&shared.casts).get_mut(device).is_some_and(|cast| {
@@ -822,4 +851,78 @@ fn coalesce(pending: Vec<Request>) -> Vec<Request> {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use music::connect::DeviceKind;
+
+    use super::*;
+
+    struct FakeLounge {
+        seen: Mutex<Vec<String>>,
+        failures: HashMap<String, &'static str>,
+    }
+
+    impl Enqueue for FakeLounge {
+        async fn enqueue(&self, video: &str) -> Result<()> {
+            lock(&self.seen).push(video.to_owned());
+            match self.failures.get(video) {
+                Some(error) => anyhow::bail!("{error}"),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_batch_continues_after_middle_failure_and_keeps_successful_handed() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let (out, _events) = unbounded_channel();
+        let mut cast = Cast::new(
+            Found {
+                id: "tv-1".to_owned(),
+                name: "Living Room TV".to_owned(),
+                kind: DeviceKind::Tv,
+                address: SocketAddr::from(([127, 0, 0, 1], 8009)),
+            },
+            RECEIVERS[0],
+        );
+        cast.handed.push("seed".to_owned());
+        let shared = Arc::new(Shared {
+            out,
+            http: reqwest::Client::new(),
+            account: None,
+            remote: "remote-1".to_owned(),
+            now: Mutex::new(None),
+            casts: Mutex::new(HashMap::from([("tv-1".to_owned(), cast)])),
+            asked: Mutex::new(HashMap::new()),
+            probes: AtomicU64::new(0),
+        });
+        let lounge = FakeLounge {
+            seen: Mutex::new(Vec::new()),
+            failures: HashMap::from([
+                ("b".to_owned(), "the youtube screen answered 500"),
+                ("c".to_owned(), "the youtube screen answered 503"),
+            ]),
+        };
+
+        let error = enqueue_batch(
+            &shared,
+            "tv-1",
+            &lounge,
+            Vec::from(["a", "b", "c", "d"].map(str::to_owned)),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(*lock(&lounge.seen), ["a", "b", "c", "d"]);
+        assert_eq!(lock(&shared.casts)["tv-1"].handed, ["seed", "a", "d"]);
+        let message = format!("{error:#}");
+        assert!(message.contains("500"));
+        assert!(!message.contains("503"));
+    }
 }

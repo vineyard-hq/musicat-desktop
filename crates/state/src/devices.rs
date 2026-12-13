@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::queue::Reach;
 use crate::{
     AppSettings, ConnectName, Io, Library, Origin, Outcome, Playback, Queue, QueueKind,
-    QueuePlacement, QueuePosition, QueueSections, Session, SessionEvent, Shelf, Toasts, Whence,
+    QueuePosition, QueueSections, Session, SessionEvent, Shelf, Toasts, Whence,
 };
 
 /// How many upcoming tracks Connect reports, few enough not to overload Spotify's web player.
@@ -1607,9 +1607,7 @@ impl Devices {
                     this.meet(people);
                     let ready = resolve_enqueued(tracks, |id| this.known(id));
                     if !ready.is_empty() {
-                        this.here(cx, |playback, cx| {
-                            playback.enqueue_tracks(ready, None, QueuePlacement::End, cx)
-                        });
+                        this.here(cx, |playback, cx| playback.enqueue_remote(ready, cx));
                     }
                 }
                 this.drain_enqueues(cx);

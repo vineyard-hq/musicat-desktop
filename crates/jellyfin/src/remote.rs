@@ -706,17 +706,11 @@ async fn control(client: &JellyfinClient, session: &str, command: Command) -> Re
             None,
         ),
         Command::EnqueueBatch { ids, .. } => {
-            for chunk in ids.chunks(CARRIED) {
-                let path = format!(
-                    "/Sessions/{session}/Playing?playCommand=PlayLast&itemIds={}",
-                    chunk.join(",")
-                );
-                client
-                    .request(Method::POST, &path, None)
-                    .await
-                    .with_context(|| format!("cannot control the jellyfin session {session}"))?;
-            }
-            return Ok(());
+            return enqueue_chunks(session, &ids, |path| async move {
+                client.request(Method::POST, &path, None).await
+            })
+            .await
+            .with_context(|| format!("cannot control the jellyfin session {session}"));
         }
         Command::Start(start) => {
             return play_on(client, session, &start.state, start.state.position).await;
@@ -801,5 +795,56 @@ fn repeat(mode: &str) -> Repeat {
         "RepeatAll" => Repeat::All,
         "RepeatOne" => Repeat::One,
         _ => Repeat::Off,
+    }
+}
+
+/// Each PlayLast request appends independently. Keep the first error for
+/// reporting, and never retry a chunk that may already have landed.
+async fn enqueue_chunks<F: Future<Output = Result<()>>>(
+    session: &str,
+    ids: &[String],
+    mut send: impl FnMut(String) -> F,
+) -> Result<()> {
+    let mut result = Ok(());
+    for chunk in ids.chunks(CARRIED) {
+        let path = format!(
+            "/Sessions/{session}/Playing?playCommand=PlayLast&itemIds={}",
+            chunk.join(",")
+        );
+        let sent = send(path).await;
+        result = result.and(sent);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn enqueue_batch_continues_after_middle_chunk_failure() {
+        let ids: Vec<_> = (0..3 * CARRIED + 1).map(|n| n.to_string()).collect();
+        let mut seen = Vec::new();
+        let error = enqueue_chunks("session", &ids, |path| {
+            seen.push(path);
+            std::future::ready(match seen.len() {
+                2 => Err(anyhow::anyhow!("first failure")),
+                3 => Err(anyhow::anyhow!("later failure")),
+                _ => Ok(()),
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "first failure");
+        assert_eq!(seen.len(), 4);
+        let sent: Vec<_> = seen
+            .iter()
+            .flat_map(|path| {
+                path.strip_prefix("/Sessions/session/Playing?playCommand=PlayLast&itemIds=")
+                    .unwrap()
+                    .split(',')
+            })
+            .collect();
+        assert_eq!(sent, ids);
     }
 }

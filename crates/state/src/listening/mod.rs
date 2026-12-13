@@ -722,7 +722,6 @@ impl Listening {
             self.waiting = Some(state);
             return;
         }
-        self.deferred = None;
         let at = self.expected(&state);
         let queue = self.queue.clone();
         let current = queue.read(cx).current().and_then(|track| track.id.clone());
@@ -730,24 +729,31 @@ impl Listening {
         let upcoming = ids(&next);
         let shown = upcoming_ids(queue.read(cx));
         let playing = state.playing;
+        let mut applied = true;
         self.playback.update(cx, |playback, cx| {
             playback.locally(cx, |playback, cx| {
                 if current.as_ref() != Some(&id) {
-                    log::info!("listening: playing {id} from {at:?} for the session");
-                    if queue.read(cx).shuffle() {
-                        queue.update(cx, |queue, cx| queue.set_shuffle(false, cx));
-                    }
                     // a track this queue already has is moved on to, so the rest of it stays
-                    match queue.read(cx).upcoming_index(&id) {
-                        Some(index) => playback.play_upcoming_at(index, at, cx),
-                        None => {
-                            playback.start_at(vec![track], 0, None, at, None, cx);
-                        }
+                    let upcoming_index = queue.read(cx).upcoming_index(&id);
+                    let share = |cx: &mut Context<Playback>| {
+                        queue.update(cx, |queue, cx| queue.share_upcoming(next, cx));
+                    };
+                    applied = apply_track_switch(
+                        &mut (&mut *playback, &mut *cx),
+                        upcoming_index,
+                        playing,
+                        |(playback, cx), index| {
+                            playback.play_upcoming_at(index, at, Some(false), cx)
+                        },
+                        |(playback, cx)| {
+                            playback.start_at(vec![track], 0, None, at, Some(false), cx)
+                        },
+                        |(playback, cx)| playback.pause(cx),
+                        |(_, cx)| share(cx),
+                    );
+                    if applied {
+                        log::info!("listening: playing {id} from {at:?} for the session");
                     }
-                    if !playing {
-                        playback.pause(cx);
-                    }
-                    queue.update(cx, |queue, cx| queue.share_upcoming(next, cx));
                     return;
                 }
                 if upcoming != shown {
@@ -769,6 +775,10 @@ impl Listening {
                 }
             })
         });
+        if !applied {
+            return;
+        }
+        self.deferred = None;
         self.baseline = Some(self.mark(cx));
         self.seeks = self.playback.read(cx).seeks();
         self.ends = self.playback.read(cx).ends();
@@ -1078,6 +1088,67 @@ fn ids(tracks: &[(Track, bool)]) -> Vec<(TrackId, bool)> {
         .collect()
 }
 
+/// Applies a session track switch: moves on to an existing upcoming entry or starts the new track,
+/// and pauses or installs the session's upcoming tracks only when playback accepted the switch.
+fn apply_track_switch<C>(
+    ctx: &mut C,
+    upcoming_index: Option<usize>,
+    playing: bool,
+    play_upcoming: impl FnOnce(&mut C, usize) -> bool,
+    start: impl FnOnce(&mut C) -> bool,
+    pause: impl FnOnce(&mut C),
+    share_upcoming: impl FnOnce(&mut C),
+) -> bool {
+    let started = match upcoming_index {
+        Some(index) => play_upcoming(ctx, index),
+        None => start(ctx),
+    };
+    if !started {
+        return false;
+    }
+    if !playing {
+        pause(ctx);
+    }
+    share_upcoming(ctx);
+    true
+}
+
 fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_track_switch;
+
+    #[test]
+    fn session_switch_only_pauses_and_replaces_the_queue_after_acceptance() {
+        for index in [None, Some(2)] {
+            for accepted in [false, true] {
+                let mut events = Vec::new();
+                let applied = apply_track_switch(
+                    &mut events,
+                    index,
+                    false,
+                    |events, row| {
+                        assert_eq!(row, 2);
+                        events.push("upcoming");
+                        accepted
+                    },
+                    |events| {
+                        events.push("start");
+                        accepted
+                    },
+                    |events| events.push("pause"),
+                    |events| events.push("share"),
+                );
+                assert_eq!(applied, accepted);
+                let mut expected = vec![if index.is_some() { "upcoming" } else { "start" }];
+                if accepted {
+                    expected.extend(["pause", "share"]);
+                }
+                assert_eq!(events, expected);
+            }
+        }
+    }
 }
