@@ -746,45 +746,43 @@ impl MusicApi for LocalClient {
         let mut seen = HashSet::new();
         for id in track_ids {
             let direct = self.track_by_id(id).is_some();
+            // A later scan may now have a different file at a reused path, so skip reused raw IDs
+            // and aliases while still keeping a destination SQLite confirmed this row migrated to.
+            let mut push = |candidate: String, allow_reused: bool| {
+                if (allow_reused || !state.reused.contains(&candidate))
+                    && seen.insert(candidate.clone())
+                {
+                    ids.push(candidate);
+                }
+            };
             match direct {
                 true => {
                     for alias in self.aliases(id, false) {
-                        if seen.insert(alias.clone()) {
-                            ids.push(alias);
-                        }
+                        push(alias, false);
                     }
                 }
-                false => {
-                    if seen.insert(id.clone()) {
-                        ids.push(id.clone());
-                    }
-                }
+                false => push(id.clone(), false),
             }
             if let Some(target) = state
                 .playlists
                 .get(playlist_id)
                 .and_then(|playlist| playlist.get(id))
+                .cloned()
             {
-                match !direct && self.track_by_id(target).is_some() {
+                match !direct && self.track_by_id(&target).is_some() {
                     true => {
-                        for alias in self.aliases(target, false) {
-                            if seen.insert(alias.clone()) {
-                                ids.push(alias);
-                            }
+                        for alias in self.aliases(&target, false) {
+                            let confirmed = alias == target;
+                            push(alias, confirmed);
                         }
                     }
-                    false => {
-                        if seen.insert(target.clone()) {
-                            ids.push(target.clone());
-                        }
-                    }
+                    false => push(target, true),
                 }
             }
         }
-        // A later scan may now have a different file at the original path.
-        // Its playlist row belongs to the new file even before that file moves again.
-        ids.retain(|id| !state.reused.contains(id));
-        self.store.remove(playlist_id, &ids)?;
+        if !ids.is_empty() {
+            self.store.remove(playlist_id, &ids)?;
+        }
         let empty = state
             .playlists
             .get_mut(playlist_id)
@@ -1182,12 +1180,59 @@ impl MusicApi for LocalClient {
     }
 }
 
+#[cfg(test)]
+impl LocalClient {
+    fn durable_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId> {
+        self.durable_playlist_tracks(playlist_id, &mut std::iter::once(track))
+            .remove(track)
+    }
+}
+
 impl PlaylistMigrations for LocalClient {
     fn migrated_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId> {
         let id = track.to_string();
         let state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
         let target = state.playlists.get(playlist_id)?.get(&id)?;
         (target.as_str() != id.as_str()).then(|| TrackId::from(target.as_str()))
+    }
+
+    fn durable_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        tracks: &mut dyn Iterator<Item = &TrackId>,
+    ) -> HashMap<TrackId, TrackId> {
+        let state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = match self.store.tracks(playlist_id) {
+            Ok(rows) => Some(rows.into_iter().collect::<HashSet<_>>()),
+            Err(error) => {
+                log::warn!("local: cannot verify stored tracks in {playlist_id}: {error:#}");
+                None
+            }
+        };
+        tracks
+            .filter_map(|track| {
+                let id = track.to_string();
+                let candidate = if let Some(target) = state
+                    .playlists
+                    .get(playlist_id)
+                    .and_then(|playlist| playlist.get(&id))
+                {
+                    target
+                } else if state.moved_away.contains(&id) || state.reused.contains(&id) {
+                    return None;
+                } else {
+                    &id
+                };
+                stored
+                    .as_ref()
+                    .is_none_or(|rows| rows.contains(candidate))
+                    .then(|| (track.clone(), TrackId::from(candidate.as_str())))
+            })
+            .collect()
+    }
+
+    fn indexes_track(&self, track: &TrackId) -> bool {
+        self.lookup.tracks.contains_key(track)
     }
 }
 
@@ -1800,6 +1845,170 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(playlist_track_ids(&fourth, &mix).await, ["local:b"]);
+
+        // Moving the same file back A -> B -> A must still let the original client delete the
+        // confirmed round-tripped row, without deleting a collided playlist's row that moved back.
+        let round_base = scan_tracks(&db, &index, &["local:r1", "local:r2"], vec![]);
+        let round_trip = round_base.create_playlist("Round Trip").await.unwrap();
+        let round_collided = round_base.create_playlist("Round Collided").await.unwrap();
+        round_base
+            .add_tracks_to_playlist(&round_trip, &["local:r1".into()])
+            .await
+            .unwrap();
+        round_base
+            .add_tracks_to_playlist(&round_collided, &["local:r1".into(), "local:r2".into()])
+            .await
+            .unwrap();
+
+        let moved_out = scan_tracks(
+            &db,
+            &index,
+            &["local:r2"],
+            vec![("local:r1".into(), "local:r2".into())],
+        );
+        moved_out
+            .reconcile(std::slice::from_ref(&round_base))
+            .unwrap();
+
+        let moved_back = scan_tracks(
+            &db,
+            &index,
+            &["local:r1"],
+            vec![("local:r2".into(), "local:r1".into())],
+        );
+        moved_back
+            .reconcile(&[round_base.clone(), moved_out.clone()])
+            .unwrap();
+
+        assert_eq!(
+            round_base.durable_playlist_track(&round_trip, &TrackId::from("local:r1")),
+            Some(TrackId::from("local:r1"))
+        );
+        assert_eq!(
+            round_base.durable_playlist_track(&round_collided, &TrackId::from("local:r1")),
+            None
+        );
+
+        round_base
+            .remove_tracks_from_playlist(&round_collided, &["local:r1".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            playlist_track_ids(&moved_back, &round_collided).await,
+            ["local:r1"]
+        );
+
+        round_base
+            .remove_tracks_from_playlist(&round_trip, &["local:r1".into()])
+            .await
+            .unwrap();
+        assert!(
+            playlist_track_ids(&moved_back, &round_trip)
+                .await
+                .is_empty()
+        );
+
+        // The collided playlist's original `local:r2` row still migrated to `local:r1` and stays
+        // removable through its own original track ID.
+        round_base
+            .remove_tracks_from_playlist(&round_collided, &["local:r2".into()])
+            .await
+            .unwrap();
+        assert!(
+            playlist_track_ids(&moved_back, &round_collided)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_playlist_track_distinguishes_omitted_files_from_collisions_and_reused_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::at(dir.path().join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.path().join("cache.sqlite")));
+
+        let first = scan_tracks(&db, &index, &["local:a", "local:b", "local:c"], vec![]);
+        let omitted = first.create_playlist("Omitted").await.unwrap();
+        let collided = first.create_playlist("Collided").await.unwrap();
+        first
+            .add_tracks_to_playlist(&omitted, &["local:a".into(), "local:b".into()])
+            .await
+            .unwrap();
+        first
+            .add_tracks_to_playlist(
+                &collided,
+                &["local:a".into(), "local:b".into(), "local:c".into()],
+            )
+            .await
+            .unwrap();
+
+        // Rescan omits `local:a` without moving it: SQLite still holds the row.
+        let without_a = scan_tracks(&db, &index, &["local:b", "local:c"], vec![]);
+        without_a.reconcile(std::slice::from_ref(&first)).unwrap();
+        assert!(!without_a.indexes_track(&TrackId::from("local:a")));
+        assert!(without_a.indexes_track(&TrackId::from("local:b")));
+        assert_eq!(
+            first.durable_playlist_track(&omitted, &TrackId::from("local:a")),
+            Some(TrackId::from("local:a"))
+        );
+
+        // Removing `local:a` through `first` deletes the durable row even while `without_a` omits it.
+        first
+            .remove_tracks_from_playlist(&omitted, &["local:a".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            first.durable_playlist_track(&omitted, &TrackId::from("local:a")),
+            None
+        );
+        let returned = scan_tracks(&db, &index, &["local:a", "local:b", "local:c"], vec![]);
+        returned
+            .reconcile(&[first.clone(), without_a.clone()])
+            .unwrap();
+        assert_eq!(playlist_track_ids(&returned, &omitted).await, ["local:b"]);
+
+        // Now collide `local:a -> local:b` in `collided`, then move `local:c` into `local:a`.
+        // The original client must treat `local:a` as gone and never target `local:c`'s new row.
+        let after_collision = scan_tracks(
+            &db,
+            &index,
+            &["local:b", "local:c"],
+            vec![("local:a".into(), "local:b".into())],
+        );
+        after_collision
+            .reconcile(&[first.clone(), without_a.clone(), returned.clone()])
+            .unwrap();
+        assert_eq!(
+            returned.durable_playlist_track(&collided, &TrackId::from("local:a")),
+            None
+        );
+
+        let after_reuse = scan_tracks(
+            &db,
+            &index,
+            &["local:a", "local:b"],
+            vec![("local:c".into(), "local:a".into())],
+        );
+        after_reuse
+            .reconcile(&[
+                first.clone(),
+                without_a.clone(),
+                returned.clone(),
+                after_collision.clone(),
+            ])
+            .unwrap();
+        assert_eq!(
+            returned.durable_playlist_track(&collided, &TrackId::from("local:a")),
+            None
+        );
+        returned
+            .remove_tracks_from_playlist(&collided, &["local:a".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            playlist_track_ids(&after_reuse, &collided).await,
+            ["local:b", "local:a"]
+        );
     }
 
     /// Adding tracks to or reordering a local playlist with a custom cover updates the fallback

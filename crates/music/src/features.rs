@@ -184,6 +184,17 @@ pub trait PlaylistMigrations: Send + Sync {
     /// The track id `track` actually migrated to in `playlist_id`, or `None` when `playlist_id`
     /// kept a pre-existing target row or did not migrate `track`.
     fn migrated_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId>;
+
+    /// Maps original ids to surviving stored rows, including files omitted from this scan.
+    /// A rename collision never transfers ownership to the pre-existing row.
+    fn durable_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        tracks: &mut dyn Iterator<Item = &TrackId>,
+    ) -> HashMap<TrackId, TrackId>;
+
+    /// Whether this scan currently indexes `track` as a visible track.
+    fn indexes_track(&self, track: &TrackId) -> bool;
 }
 
 /// The listener can move tracks within an owned playlist, and the provider keeps the order.
