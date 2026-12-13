@@ -1339,17 +1339,34 @@ fn songs(
     folded: &mut Folded,
 ) -> Vec<Scored> {
     let mut scored = Vec::new();
+    let mut artist = CachedField::new(ARTIST);
+    let mut album = CachedField::new(ALBUM);
     for (track, rank) in sources(library, catalog) {
         if rank.is_some() && track.id.as_ref().is_some_and(kept) {
             continue;
         }
 
-        let fields = [
-            (TITLE, track.name.as_str()),
-            (ARTIST, &*track.artists),
-            (ALBUM, &*track.album),
-        ];
-        let Some(score) = favored(fit(&fields, query, folded), rank).max(rank) else {
+        let matched = match query.terms.as_slice() {
+            [term] => {
+                let mut best = score_weighted(TITLE, &track.name, term, folded);
+                if best < ARTIST * EXACT {
+                    best = best.max(artist.score(&track.artists, term, folded));
+                }
+                if best < ALBUM * EXACT {
+                    best = best.max(album.score(&track.album, term, folded));
+                }
+                (best > 0).then_some((best * 100 / (TITLE * EXACT)).min(100))
+            }
+            _ => {
+                let fields = [
+                    (TITLE, track.name.as_str()),
+                    (ARTIST, &*track.artists),
+                    (ALBUM, &*track.album),
+                ];
+                fit(&fields, query, folded)
+            }
+        };
+        let Some(score) = favored(matched, rank).max(rank) else {
             continue;
         };
 
@@ -1364,6 +1381,39 @@ fn songs(
         .into_iter()
         .map(|scored| scored.map(|track| Hit::Song(Box::new(track.clone()))))
         .collect()
+}
+
+/// Caches the last raw field value and weighted single-term score (including `0` misses) so
+/// consecutive tracks with the same artist or album skip re-checking.
+struct CachedField<'a> {
+    weight: u32,
+    last: Option<(&'a str, u32)>,
+}
+
+impl<'a> CachedField<'a> {
+    fn new(weight: u32) -> Self {
+        Self { weight, last: None }
+    }
+
+    fn score(&mut self, value: &'a str, term: &Term, folded: &mut Folded) -> u32 {
+        if let Some((last, score)) = self.last
+            && (std::ptr::eq(last, value) || last == value)
+        {
+            return score;
+        }
+        let score = score_weighted(self.weight, value, term, folded);
+        self.last = Some((value, score));
+        score
+    }
+}
+
+/// Weighted single-term score for one raw field, skipping folding when `may_hold` rules it out.
+fn score_weighted(weight: u32, value: &str, term: &Term, folded: &mut Folded) -> u32 {
+    if !may_hold(value, term) {
+        return 0;
+    }
+    let value = &folded.fold(std::iter::once(value))[0];
+    weight * score_field(value, term)
 }
 
 /// An album as one of the lists `albums_of` draws from holds it, borrowed until it makes the cut.
@@ -1663,11 +1713,17 @@ fn artists(
 ) -> Vec<Scored> {
     let mut tallies = Tallies::default();
     let face = |face, id| pictured(face, id, portraits);
+    let mut scores: HashMap<&str, Option<u32>> = HashMap::new();
+    let mut score_name = |name| {
+        *scores
+            .entry(name)
+            .or_insert_with(|| named(name, query, folded))
+    };
 
     let total = catalog.artists.len();
     for (at, found) in catalog.artists.iter().enumerate() {
         let rank = Some(placed(at, total));
-        let Some(score) = favored(named(&found.name, query, folded), rank).max(rank) else {
+        let Some(score) = favored(score_name(found.name.as_str()), rank).max(rank) else {
             continue;
         };
         let id = Some(&found.id);
@@ -1676,8 +1732,7 @@ fn artists(
     }
     for (track, rank) in sources(library, &catalog.tracks) {
         for artist in track.artist_refs.iter().filter(|artist| !artist.channel) {
-            let Some(score) =
-                favored(named(&artist.name, query, folded), rank).max(inherited(rank))
+            let Some(score) = favored(score_name(artist.name.as_str()), rank).max(inherited(rank))
             else {
                 continue;
             };
@@ -1695,7 +1750,7 @@ fn artists(
     }
     for album in albums.iter().copied().flatten() {
         for artist in album.artist_refs.iter().filter(|artist| !artist.channel) {
-            let Some(score) = favored(named(&artist.name, query, folded), None) else {
+            let Some(score) = favored(score_name(artist.name.as_str()), None) else {
                 continue;
             };
             let id = artist.id.as_ref();
@@ -2176,6 +2231,9 @@ mod tests {
     use music::TrackId;
 
     use super::*;
+
+    mod replay;
+    mod timing;
 
     fn rank(library: &[Track], albums: &[Album], catalog: &[Track], asked: &str) -> Vec<Hit> {
         let catalog = Catalog {
@@ -2869,5 +2927,33 @@ mod tests {
         });
         assert_eq!((trouble.len(), catalog.albums.len()), (3, 1));
         assert_eq!(catalog.tracks[0].name, "Дорога");
+    }
+
+    #[test]
+    fn repeated_song_fields_keep_the_same_scores_as_full_matching() {
+        let tracks = [
+            track("Halo", "Beyoncé", "Live"),
+            track("Live", "Beyoncé", "Live"),
+            track("Intro", "AC/DC", "Live"),
+            track("Outro", "AC/DC", "Back in Black"),
+        ];
+        for asked in ["live", "beyonce", "acdc", "black", "a", "missing"] {
+            let query = Query::new(asked);
+            let mut folded = Folded::default();
+            let hits = songs(&[&tracks], &|_| false, &[], &query, &mut folded);
+            for track in &tracks {
+                let fields = [
+                    (TITLE, track.name.as_str()),
+                    (ARTIST, &*track.artists),
+                    (ALBUM, &*track.album),
+                ];
+                let expected = favored(fit(&fields, &query, &mut folded), None);
+                let actual = hits
+                    .iter()
+                    .find(|row| hit_name(&row.hit) == track.name)
+                    .map(|row| row.score);
+                assert_eq!(actual, expected, "{asked} on {}", track.name);
+            }
+        }
     }
 }

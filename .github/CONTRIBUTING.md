@@ -32,6 +32,20 @@ that gpui pins, currently 0.7.10.
 Run `cargo fmt`, `cargo test --workspace` and `cargo clippy --workspace --all-targets` before you
 open a pull request.
 
+### Search benchmarks
+
+The first command replays fixed search cases offline and prints the rankings. The second
+measures median and 95th-percentile ranking time after warmup on synthetic libraries of
+10,000 and 50,000 tracks.
+
+```sh
+cargo test --locked -p state --lib search::tests::replay -- --nocapture --test-threads=1
+cargo test --locked -p state --lib --config 'profile.test.package.state.opt-level=2' search::tests::timing -- --ignored --nocapture --test-threads=1
+```
+
+Compare the same queries on the same machine under similar load. Timings exclude network
+and UI work. They are informational and have no pass threshold.
+
 ## Pull requests
 
 Open them against `main`. Commits follow [Conventional Commits](https://www.conventionalcommits.org/)
