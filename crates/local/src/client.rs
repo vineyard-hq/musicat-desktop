@@ -1499,6 +1499,8 @@ impl TagEditing for LocalClient {
             saved = tags::write_planned(path, &updated, plan);
             if saved.is_ok() {
                 written.push(path.to_path_buf());
+                // the file a link names may sit in the index under another album
+                written.extend(std::fs::canonicalize(path).ok().filter(|real| real != path));
                 written.extend(aliases);
             }
         }
