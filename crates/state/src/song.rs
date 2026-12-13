@@ -38,7 +38,17 @@ impl SongDetail {
                 this.clear();
                 Self::page_changed(cx);
             }
-            SessionEvent::Reconnected | SessionEvent::WentOffline => {}
+            SessionEvent::WentOffline => {
+                if this.loading && this.id.as_ref().is_some_and(|id| !id.is_local()) {
+                    this.cancel_load();
+                    Self::page_changed(cx);
+                }
+            }
+            SessionEvent::Reconnected => {
+                if let Some(id) = this.id.clone().filter(|id| !id.is_local()) {
+                    this.open(&id, cx);
+                }
+            }
             SessionEvent::LocalChanged => {
                 if let Some(id) = this.id.clone().filter(TrackId::is_local) {
                     this.clear();
@@ -217,15 +227,19 @@ impl SongDetail {
         cx.notify();
     }
 
-    fn clear(&mut self) {
+    fn cancel_load(&mut self) {
         self.task = None;
-        self.lyrics_task = None;
+        self.loading = false;
         if let Some(request) = self.request.take() {
             request.abort();
         }
+    }
+
+    fn clear(&mut self) {
+        self.cancel_load();
+        self.lyrics_task = None;
         self.id = None;
         self.page = None;
-        self.loading = false;
         self.error = None;
     }
 }

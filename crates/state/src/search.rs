@@ -1055,8 +1055,10 @@ impl Search {
                 }
                 let guest = matches!(linked, Linked::Guest(_));
                 let api = client.clone();
-                let found =
-                    join(io.spawn(async move { linked_hit(api.as_ref(), linked).await })).await;
+                let request = io.spawn(async move { linked_hit(api.as_ref(), linked).await });
+                let _abort =
+                    DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
+                let found = join(request).await;
                 let Ok(Some(hit)) = found else {
                     this.update(cx, |this, cx| {
                         if this.query != query {
@@ -1064,11 +1066,8 @@ impl Search {
                         }
                         this.loading = false;
                         if guest && let Err(error) = found {
-                            let reason = format!("{error:#}");
-                            if !local {
-                                Network::failed(&reason, cx);
-                            }
-                            this.error = Some(reason);
+                            // The guest endpoint can be down while account playback still works.
+                            this.error = Some(format!("{error:#}"));
                             this.served = None;
                         }
                         cx.notify();

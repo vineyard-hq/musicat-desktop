@@ -48,6 +48,26 @@ struct CachedApplication {
     last_failure: Option<String>,
 }
 
+/// If the caller's request deadline interrupts a refresh, the next search must
+/// rediscover the rejected id with the full discovery budget before querying.
+struct Refresh<'a> {
+    cache: &'a ApplicationCache,
+    generation: u64,
+}
+
+impl Drop for Refresh<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .cache
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == self.generation {
+            state.id = None;
+        }
+    }
+}
+
 impl ApplicationCache {
     /// Returns a usable cached application id without waiting on the refresh mutex, or
     /// coordinates a single-flight discovery when no usable id is cached.
@@ -90,7 +110,14 @@ impl ApplicationCache {
             }
         }
 
-        match discover().await {
+        let _refreshing = rejected.map(|_| Refresh {
+            cache: self,
+            generation: seen,
+        });
+        match tokio::time::timeout(DISCOVERY_TIMEOUT, discover())
+            .await
+            .context("timed out identifying the soundcloud guest application")?
+        {
             Ok(id) => {
                 let mut state = self
                     .cached
@@ -106,6 +133,7 @@ impl ApplicationCache {
                     .cached
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.id = None;
                 state.last_failure = Some(format!("{error:#}"));
                 state.generation = state.generation.wrapping_add(1);
                 Err(error)
@@ -301,7 +329,11 @@ fn trusted(url: &Url, host: &str) -> bool {
 
 /// Extract the public identifier without evaluating any script.
 fn identifier(script: &str) -> Option<&str> {
-    script.split("client_id").skip(1).find_map(|tail| {
+    script.match_indices("client_id").find_map(|(index, key)| {
+        if script[..index].ends_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$')) {
+            return None;
+        }
+        let tail = &script[index + key.len()..];
         let value = tail
             .trim_start()
             .strip_prefix([':', '='])?
@@ -409,7 +441,9 @@ mod tests {
     #[test]
     fn public_identifier_ignores_decoys() {
         let id = "a".repeat(32);
-        let script = format!(r#"client_id:"stub",client_id:"{id}""#);
+        let script = format!(
+            r#"old_client_id:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",client_id:"stub",client_id:"{id}""#
+        );
         assert_eq!(identifier(&script), Some(id.as_str()));
         assert_eq!(identifier(&format!(r#"client_id:"{id}1""#)), None);
     }
@@ -440,6 +474,25 @@ mod tests {
             assert_eq!(refusal.await.unwrap(), fresh);
         }
         assert_eq!(cache.resolve(None, discover).await.unwrap(), "updated");
+    }
+
+    #[tokio::test]
+    async fn cancelled_refusal_refresh_forces_discovery_before_the_next_search() {
+        let cache = ApplicationCache::default();
+        cache
+            .resolve(None, || async { Ok("expired".to_owned()) })
+            .await
+            .unwrap();
+        let mut refresh = Box::pin(cache.resolve(Some("expired"), std::future::pending));
+        assert!(futures::poll!(&mut refresh).is_pending());
+        drop(refresh);
+        assert_eq!(
+            cache
+                .resolve(None, || async { Ok("fresh".to_owned()) })
+                .await
+                .unwrap(),
+            "fresh"
+        );
     }
 
     #[tokio::test]

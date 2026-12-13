@@ -40,6 +40,11 @@ fn ranked<T, K: Ord>(
 ) -> Result<Vec<T>> {
     let (left, right) = match (left, right) {
         (Ok(a), Ok(b)) => (a, b),
+        // An empty page from one service cannot prove that the other has no
+        // matches. Keep the query retryable without marking both services offline.
+        (Ok(rows), Err(_)) | (Err(_), Ok(rows)) if rows.is_empty() => {
+            anyhow::bail!("incomplete catalogue search")
+        }
         (other, Err(_)) | (Err(_), other) => return other,
     };
     let mut rows: Vec<_> = [left, right]
@@ -538,7 +543,24 @@ mod tests {
     }
 
     #[test]
-    fn preserves_partial_successes_and_errors_only_when_both_fail() {
+    fn preserves_partial_successes_and_retries_empty_incomplete_results() {
+        let incomplete = merge(
+            "song",
+            tracks_only(Vec::new()),
+            Found::failed(anyhow!("timed out")),
+        );
+        assert!(incomplete.is_failed());
+        assert!(!music::trouble::offline(
+            &incomplete.tracks.unwrap_err().to_string()
+        ));
+        assert!(
+            merge(
+                "song",
+                Found::failed(anyhow!("unavailable")),
+                tracks_only(Vec::new())
+            )
+            .is_failed()
+        );
         let primary = found(
             Ok(vec![yt_track("yt-1", "Song", "Artist", 200)]),
             Err(anyhow!("yt albums failed")),
