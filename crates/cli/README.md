@@ -257,16 +257,17 @@ One line of JSON each way: the request, then the reply. A watch is the one excep
 comes again on every change, on the same connection, until the command line hangs up.
 
 ```
-→ {"v":3,"body":{"playback":"next"}}
-→ {"v":3,"body":{"playback":{"volume":{"by":5}}}}
-→ {"v":3,"body":{"queue":"snapshot"}}
-→ {"v":3,"body":{"queue":{"add":[{"search":{"text":"one more time","kind":"song"}}]}}}
-→ {"v":3,"body":{"watch":{"position":false}}}
-← {"v":3,"body":"done"}
-← {"v":3,"body":{"value":{"volume":80}}}
-← {"v":3,"body":{"failed":{"no-account":"YouTube Music"}}}
-→ {"v":3,"body":"quit"}
-← {"v":3,"body":{"failed":"quit-cancelled"}}
+→ {"v":4,"body":{"playback":"next"}}
+→ {"v":4,"body":{"playback":{"volume":{"by":5}}}}
+→ {"v":4,"body":{"queue":"snapshot"}}
+→ {"v":4,"body":{"queue":{"add":[{"search":{"text":"one more time","kind":"song"}}]}}}
+→ {"v":4,"body":{"watch":{"position":false}}}
+← {"v":4,"body":"done"}
+← {"v":4,"body":{"value":{"volume":80}}}
+← {"v":4,"body":{"failed":{"no-account":"YouTube Music"}}}
+→ {"v":4,"body":"quit"}
+← {"v":4,"body":{"failed":"quit-cancelled"}}
+← {"v":4,"body":{"failed":"timed-out"}}
 ```
 
 The `quit` command waits for pending playlist removals. If a write fails or times out,

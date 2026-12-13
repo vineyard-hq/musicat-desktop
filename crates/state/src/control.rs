@@ -231,7 +231,7 @@ impl Control {
                 .playback
                 .update(cx, |playback, cx| play(playback, command, cx)),
             Request::Queue(command) => return self.queue(command, deadline, reply, cx),
-            Request::Playlists(command) => return self.playlists(command, reply, cx),
+            Request::Playlists(command) => return self.playlists(command, deadline, reply, cx),
             Request::Provider(command) => return self.provider(command, reply, cx),
             Request::Search(query) => return self.search(query, deadline, reply, cx),
             Request::Session(command) => session(command, cx),
@@ -390,6 +390,7 @@ impl Control {
     fn playlists(
         &mut self,
         command: PlaylistCommand,
+        deadline: Deadline,
         reply: oneshot::Sender<Reply>,
         cx: &mut Context<Self>,
     ) {
@@ -463,47 +464,44 @@ impl Control {
                     let fetch_id = id.clone();
                     // `playlist_tracks` walks every page; `playlist` only returns the first one
                     // on providers that paginate, which would leave later copies behind.
-                    let fetch = Io::global(cx)
-                        .spawn(async move { client.playlist_tracks(&fetch_id).await });
+                    let fetch = Io::global(cx).spawn(async move {
+                        anyhow::Ok(
+                            run_before_deadline(deadline, client.playlist_tracks(&fetch_id)).await,
+                        )
+                    });
                     let key = self.issued;
                     self.issued += 1;
                     let task = cx.spawn(async move |this, cx| {
                         let fetched = join(fetch).await;
                         this.update(cx, |this, cx| {
                             let rows = match fetched {
-                                Ok(rows) => Some(removal_rows(&tracks, rows)),
-                                Err(error) => {
+                                Ok(Ok(Ok(rows))) => Ok(removal_rows(&tracks, rows)),
+                                Ok(Err(timeout)) => Err(timeout),
+                                Ok(Ok(Err(error))) | Err(error) => {
                                     log::warn!(
                                         "control: cannot read a playlist before removing tracks: {error:#}"
                                     );
-                                    None
+                                    Err(Failure::Unfetched(failure_label(id)))
                                 }
                             };
-                            // The provider that answered the fetch may not be the one on duty
-                            // now, and the library writes with the account active at write time.
-                            let changed_account =
-                                this.library.read(cx).shelf_epoch(shelf) != epoch;
-                            // Without the exact rows the library would miscount repeated tracks
-                            // and undo only one copy, so refuse the edit instead.
-                            let answer = if changed_account {
-                                Reply::Failed(Failure::AccountChanged)
-                            } else {
-                                match rows {
-                                    Some(rows) if rows.is_empty() => {
-                                        Reply::Failed(Failure::NothingFound(tracks.into_iter().map(failure_label).collect::<Vec<_>>().join(" ")))
-                                    }
-                                    Some(rows) => {
-                                        let started = this.library.update(cx, |library, cx| {
-                                            library
-                                                .remove_songs_from_playlist(item.clone(), rows, cx)
-                                        });
-                                        match started {
-                                            true => Reply::Done,
-                                            false => Reply::Failed(Failure::Busy),
-                                        }
-                                    }
-                                    None => Reply::Failed(Failure::Unfetched(failure_label(id))),
-                                }
+                            let session = match this.library.read(cx).shelf_epoch(shelf) == epoch {
+                                true => Ok(()),
+                                false => Err(Failure::AccountChanged),
+                            };
+                            // Count every stored copy for Undo, but never begin a late removal.
+                            let answer = match verify_before_mutation(
+                                deadline, Instant::now(), reply.is_closed(), session,
+                            ).and(rows) {
+                                Err(failure) => Reply::Failed(failure),
+                                Ok(rows) if rows.is_empty() => Reply::Failed(Failure::NothingFound(
+                                    tracks.into_iter().map(failure_label).collect::<Vec<_>>().join(" "),
+                                )),
+                                Ok(rows) => match this.library.update(cx, |library, cx| {
+                                    library.remove_songs_from_playlist(item, rows, cx)
+                                }) {
+                                    true => Reply::Done,
+                                    false => Reply::Failed(Failure::Busy),
+                                },
                             };
                             reply.send(answer).ok();
                             this.pending.remove(&key);
@@ -685,7 +683,7 @@ impl Control {
                             Some(started) => this.verify_streaming(started, cx),
                             None => Ok(()),
                         };
-                        match verify_before_place(
+                        match verify_before_mutation(
                             target.deadline,
                             Instant::now(),
                             reply.is_closed(),
@@ -1225,9 +1223,9 @@ fn verify_streaming_session(
     Ok(())
 }
 
-/// Checks immediately before mutating playback that `deadline` has not passed, the caller is
+/// Checks immediately before a queue or playlist change that `deadline` has not passed, the caller is
 /// still waiting on its reply channel, and any streaming session guard still holds.
-fn verify_before_place(
+fn verify_before_mutation(
     deadline: Deadline,
     now: Instant,
     reply_closed: bool,
@@ -1944,21 +1942,21 @@ mod tests {
     }
 
     #[test]
-    fn placement_is_refused_immediately_once_deadline_expires_or_caller_closes() {
+    fn queue_and_playlist_changes_refuse_expired_or_closed_requests() {
         let now = Instant::now();
         let deadline = Deadline::start(now);
         assert!(deadline.0 < now + wire::CLIENT_TIMEOUT);
 
         assert_eq!(
-            verify_before_place(deadline, now + Duration::from_secs(1), false, Ok(())),
+            verify_before_mutation(deadline, now + Duration::from_secs(1), false, Ok(())),
             Ok(())
         );
         assert_eq!(
-            verify_before_place(deadline, now + wire::SERVER_TIMEOUT, false, Ok(())),
+            verify_before_mutation(deadline, now + wire::SERVER_TIMEOUT, false, Ok(())),
             Err(Failure::TimedOut)
         );
         assert_eq!(
-            verify_before_place(
+            verify_before_mutation(
                 deadline,
                 now + wire::SERVER_TIMEOUT + Duration::from_millis(1),
                 false,
@@ -1967,11 +1965,11 @@ mod tests {
             Err(Failure::TimedOut)
         );
         assert_eq!(
-            verify_before_place(deadline, now + Duration::from_secs(1), true, Ok(())),
+            verify_before_mutation(deadline, now + Duration::from_secs(1), true, Ok(())),
             Err(Failure::TimedOut)
         );
         assert_eq!(
-            verify_before_place(
+            verify_before_mutation(
                 deadline,
                 now + Duration::from_secs(1),
                 false,

@@ -9,15 +9,15 @@ use serde_json::value::RawValue;
 use crate::commands::{Kind, Repeat, Request};
 
 /// The protocol both ends speak. Bump it on any change an older Sonora would misread.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// How long a non-streaming CLI client waits for a reply on sockets that support receive
 /// timeouts.
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Headroom ahead of [`CLIENT_TIMEOUT`] so the running Sonora stops and reports a timeout before
 /// a Unix client gives up and disconnects.
 const SERVER_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
-/// Maximum time the running Sonora spends preparing a command before failing with
-/// [`Failure::TimedOut`] instead of mutating state after the client may have timed out.
+/// Deadline for dispatch, search, queue preparation and the read before playlist removal.
+/// A playlist edit already accepted by the library can finish after the CLI has returned.
 pub const SERVER_TIMEOUT: Duration = CLIENT_TIMEOUT.saturating_sub(SERVER_DEADLINE_MARGIN);
 
 /// One line on the socket: the protocol version and the request or reply it carries. The body
@@ -399,7 +399,7 @@ pub enum Failure {
     UnknownQueueEntry(String),
     /// Pending playlist changes kept the app open instead of quitting.
     QuitCancelled,
-    /// The command exceeded the server deadline and was stopped before mutating playback.
+    /// The deadline expired before the command could be applied.
     TimedOut,
 }
 
@@ -692,40 +692,40 @@ mod tests {
             .unwrap()
         };
         let playback = |command| line(Request::Playback(command));
-        assert_eq!(VERSION, 3);
+        assert_eq!(VERSION, 4);
         assert_eq!(
             playback(PlaybackCommand::CurrentTrack),
-            r#"{"v":3,"body":{"playback":"current-track"}}"#
+            r#"{"v":4,"body":{"playback":"current-track"}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Previous),
-            r#"{"v":3,"body":{"playback":"previous"}}"#
+            r#"{"v":4,"body":{"playback":"previous"}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Seek(50)),
-            r#"{"v":3,"body":{"playback":{"seek":50}}}"#
+            r#"{"v":4,"body":{"playback":{"seek":50}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Volume(None)),
-            r#"{"v":3,"body":{"playback":{"volume":null}}}"#
+            r#"{"v":4,"body":{"playback":{"volume":null}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Volume(Some(Level::To(33)))),
-            r#"{"v":3,"body":{"playback":{"volume":{"to":33}}}}"#
+            r#"{"v":4,"body":{"playback":{"volume":{"to":33}}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Volume(Some(Level::By(-5)))),
-            r#"{"v":3,"body":{"playback":{"volume":{"by":-5}}}}"#
+            r#"{"v":4,"body":{"playback":{"volume":{"by":-5}}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Shuffle(Some(Switch::Toggle))),
-            r#"{"v":3,"body":{"playback":{"shuffle":"toggle"}}}"#
+            r#"{"v":4,"body":{"playback":{"shuffle":"toggle"}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Repeat(Some(Repeat::One))),
-            r#"{"v":3,"body":{"playback":{"repeat":"one"}}}"#
+            r#"{"v":4,"body":{"playback":{"repeat":"one"}}}"#
         );
-        assert_eq!(line(Request::Quit), r#"{"v":3,"body":"quit"}"#);
+        assert_eq!(line(Request::Quit), r#"{"v":4,"body":"quit"}"#);
         assert_eq!(serde_json::to_string(&Reply::Done).unwrap(), r#""done""#);
         assert_eq!(
             serde_json::to_string(&Reply::Value(Value::Volume(33))).unwrap(),
@@ -748,8 +748,8 @@ mod tests {
 
     #[test]
     fn previous_protocol_version_is_rejected_before_decoding_body() {
-        let legacy = receive::<Request>(&mut r#"{"v":2,"body":"quit"}"#.as_bytes());
-        assert!(matches!(legacy, Err(Error::Version(2))), "{legacy:?}");
+        let legacy = receive::<Request>(&mut r#"{"v":3,"body":"quit"}"#.as_bytes());
+        assert!(matches!(legacy, Err(Error::Version(3))), "{legacy:?}");
     }
 
     #[test]

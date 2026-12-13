@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn older_protocol_quit_receives_version_failure_without_dispatching() {
         let (commands, mut received) = mpsc::unbounded_channel();
-        let mut reader = Cursor::new(br#"{"v":2,"body":"quit"}"#.to_vec());
+        let mut reader = Cursor::new(br#"{"v":3,"body":"quit"}"#.to_vec());
         let mut writer = Vec::new();
         serve_command(&mut reader, &mut writer, &commands, Instant::now());
 
