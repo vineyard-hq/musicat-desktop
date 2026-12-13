@@ -349,6 +349,14 @@ pub struct Sonora {
 impl Global for Sonora {}
 
 impl Sonora {
+    /// Finish deferred playlist removals before the platform shuts down.
+    pub fn quit(cx: &mut App) {
+        Self::global(cx)
+            .library
+            .clone()
+            .update(cx, |library, cx| library.quit(cx));
+    }
+
     pub fn global(cx: &App) -> &Self {
         cx.global()
     }

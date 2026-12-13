@@ -371,9 +371,13 @@ pub trait MusicApi: Send + Sync {
         playlist_id: &str,
         track_ids: &[String],
     ) -> Result<()> {
-        for track_id in track_ids {
-            self.remove_track_from_playlist(playlist_id, track_id)
-                .await?;
+        for (removed, track_id) in track_ids.iter().enumerate() {
+            if let Err(error) = self.remove_track_from_playlist(playlist_id, track_id).await {
+                return Err(match removed {
+                    0 => error,
+                    _ => error.context(PartialRemoval(removed)),
+                });
+            }
         }
         Ok(())
     }
@@ -1185,6 +1189,20 @@ impl std::fmt::Display for Gone {
 }
 
 impl std::error::Error for Gone {}
+
+/// How many leading track IDs a sequential playlist removal committed before failing.
+#[derive(Clone, Copy, Debug)]
+pub struct PartialRemoval(pub usize);
+
+impl std::fmt::Display for PartialRemoval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "removed {} tracks before the playlist write failed",
+            self.0
+        )
+    }
+}
 
 /// A provider refusing a write because what it acts on changed somewhere else since the listener
 /// read it. Whoever finds this in the error's chain refreshes what is shown and tells the

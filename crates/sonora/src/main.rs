@@ -249,9 +249,8 @@ fn main() -> ExitCode {
         ui::set_artwork_variants(thumbnail_at, cx);
 
         let lingers = tray::install(show_window, toggle_window, cx);
-        if lingers {
-            cx.set_quit_mode(QuitMode::Explicit);
-        }
+        // The last-window handler drains pending playlist removals before quitting.
+        cx.set_quit_mode(QuitMode::Explicit);
         actions::register(lingers, cx);
         #[cfg(target_os = "macos")]
         gestures::install(cx);
@@ -284,7 +283,7 @@ fn main() -> ExitCode {
                     single::Asked::Once(request, reply) => control.answer(request, reply, cx),
                     single::Asked::Watch(watch, sink) => control.watch(watch, sink, cx),
                     // as the Quit action does, so the app saves its state on the way out
-                    single::Asked::Quit => cx.quit(),
+                    single::Asked::Quit => state::Sonora::quit(cx),
                 });
             }
         })

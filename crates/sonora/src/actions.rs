@@ -37,7 +37,7 @@ pub fn hide_to_tray(cx: &mut App) {
 pub fn register(lingers: bool, cx: &mut App) {
     bind_keys(cx);
 
-    cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+    cx.on_action(|_: &Quit, cx: &mut App| state::Sonora::quit(cx));
     cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
     cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
@@ -57,7 +57,7 @@ pub fn register(lingers: bool, cx: &mut App) {
                 ui::clear_artwork_cache(cx);
                 crate::dock::show(false);
             }
-            false => cx.quit(),
+            false => state::Sonora::quit(cx),
         }
     })
     .detach();

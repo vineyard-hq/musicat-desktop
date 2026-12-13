@@ -5,6 +5,7 @@ use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -522,12 +523,56 @@ async fn put_songs(
     }
 }
 
+/// Check the current destination before trusting an unwritten removal. A failed read
+/// must abort a move before its source copy is removed.
+async fn destination_has(
+    client: &dyn MusicApi,
+    playlist: &ItemId,
+    track: &TrackId,
+) -> anyhow::Result<bool> {
+    let membership = client
+        .playlist_memberships(&[(playlist.to_string(), 0)])
+        .await
+        .into_iter()
+        .next()
+        .context("missing destination playlist membership")??;
+    Ok(membership.tracks.contains(track))
+}
+
+/// Only a verified destination copy can replace a successful add. The caller may
+/// remove the source after this succeeds. The result tells Undo to keep an existing copy.
+async fn ensure_destination(
+    pending: bool,
+    membership: impl Future<Output = anyhow::Result<bool>>,
+    add: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<bool> {
+    if pending && membership.await? {
+        return Ok(true);
+    }
+    add.await?;
+    Ok(false)
+}
+
+/// Separate album songs already present behind an Undo toast from new additions.
+fn album_restorations(songs: &mut Vec<Track>, held: &HashSet<TrackId>) -> Vec<TrackId> {
+    let mut restored = Vec::new();
+    songs.retain(|song| {
+        if let Some(id) = song.id.as_ref().filter(|id| held.contains(*id)) {
+            restored.push(id.clone());
+            return false;
+        }
+        true
+    });
+    restored
+}
+
 /// A confirmed write. Local storage ignores duplicates, so only a fresh read can give its count.
 enum PlaylistAddition {
     Streaming(Vec<TrackId>),
     Local {
         track_count: u32,
         cover: Option<String>,
+        cover_origin: music::CoverOrigin,
         modified_at: Option<i64>,
         membership: Membership,
         tracks: Vec<Track>,
@@ -554,6 +599,7 @@ async fn reconcile_addition(
             PlaylistAddition::Local {
                 track_count: detail.playlist.track_count,
                 cover: detail.playlist.cover,
+                cover_origin: detail.playlist.cover_origin,
                 modified_at: detail.playlist.modified_at,
                 membership,
                 tracks,
@@ -562,6 +608,40 @@ async fn reconcile_addition(
         Err(error) => {
             log::warn!("library: cannot read the changed local playlist: {error:#}");
             PlaylistAddition::Refresh
+        }
+    }
+}
+
+/// Cover state read back after reordering a local playlist, since its cover or custom-cover
+/// fallback comes from the first song that has artwork.
+enum ReorderedCover {
+    Unchanged,
+    Updated {
+        cover: Option<String>,
+        cover_origin: music::CoverOrigin,
+        modified_at: Option<i64>,
+    },
+    Refresh,
+}
+
+/// Reads a local playlist's refreshed cover and fallback after a reorder; streaming playlists
+/// skip the extra read.
+async fn reconcile_reorder_cover(
+    id: &ItemId,
+    read: impl Future<Output = anyhow::Result<PlaylistDetail>>,
+) -> ReorderedCover {
+    if !id.is_local() {
+        return ReorderedCover::Unchanged;
+    }
+    match read.await {
+        Ok(detail) => ReorderedCover::Updated {
+            cover: detail.playlist.cover,
+            cover_origin: detail.playlist.cover_origin,
+            modified_at: detail.playlist.modified_at,
+        },
+        Err(error) => {
+            log::warn!("library: cannot read the reordered local playlist: {error:#}");
+            ReorderedCover::Refresh
         }
     }
 }
@@ -691,8 +771,9 @@ impl ManagedEdit {
     /// Runs the managed playlist mutation: reads any replacement image within `max_cover_bytes`
     /// before writing, sends metadata updates against `base_revision`, and sends cover changes
     /// against the updated revision returned by the metadata write (or `base_revision` when only
-    /// the cover changed).
-    async fn run(&self) -> anyhow::Result<ManagedPlaylistOutcome> {
+    /// the cover changed). Sets `upload_attempted` immediately before uploading a replacement
+    /// cover to the provider.
+    async fn run(&self, upload_attempted: &AtomicBool) -> anyhow::Result<ManagedPlaylistOutcome> {
         let management = match self.patch.is_empty() {
             true => None,
             false => Some(
@@ -736,6 +817,9 @@ impl ManagedEdit {
             Some(detail) => detail.playlist.revision.as_deref(),
             None => self.base_revision.as_deref(),
         };
+        if image.is_some() {
+            upload_attempted.store(true, Ordering::Release);
+        }
         match covers
             .change_cover(&self.playlist_id, cover_revision, image.as_deref())
             .await
@@ -750,6 +834,51 @@ impl ManagedEdit {
                 None => Err(error),
             },
         }
+    }
+}
+
+/// Runs a non-managed playlist cover/name edit, reading any replacement picture from disk before
+/// marking `upload_attempted` immediately prior to calling the provider.
+async fn run_playlist_cover_edit(
+    covers: Option<Arc<dyn PlaylistCovers>>,
+    playlist_id: &str,
+    name: Option<&str>,
+    picture: Option<&Path>,
+    before: Option<&str>,
+    upload_attempted: &AtomicBool,
+) -> anyhow::Result<(Option<String>, bool)> {
+    let covers = covers.context("this provider cannot change a playlist's cover")?;
+    let image = match picture {
+        Some(path) => Some(tokio::fs::read(path).await.map_err(|error| {
+            anyhow::Error::new(music::cover::Unusable::Unopenable)
+                .context(format!("cannot read {}: {error}", path.display()))
+        })?),
+        None => None,
+    };
+    if image.is_some() {
+        upload_attempted.store(true, Ordering::Release);
+    }
+    let reported = covers
+        .edit_playlist_appearance(playlist_id, name, image.as_deref())
+        .await?;
+    Ok(match picture {
+        Some(path) if reported.is_none() || reported.as_deref() == before => {
+            (Some(format!("file://{}", path.display())), true)
+        }
+        Some(_) => (reported, false),
+        None => (reported, true),
+    })
+}
+
+/// Downgrades a known provider cover to `Unknown` only when a replacement upload may have reached
+/// the provider, keeping `Provider` intact for preflight, validation and local file-read failures.
+fn downgrade_provider_cover_if_attempted(
+    cover_origin: &mut music::CoverOrigin,
+    replacing: bool,
+    upload_attempted: bool,
+) {
+    if replacing && upload_attempted && *cover_origin == music::CoverOrigin::Provider {
+        *cover_origin = music::CoverOrigin::Unknown;
     }
 }
 
@@ -966,6 +1095,9 @@ struct TakenBack {
 struct HeldQueue {
     items: Vec<HeldRows>,
     next: usize,
+    /// Listing requests started before a removal finished cannot replace its visible count.
+    generation: u64,
+    last_removal: HashMap<ItemId, u64>,
 }
 
 impl HeldQueue {
@@ -1105,6 +1237,20 @@ impl HeldQueue {
         }
     }
 
+    /// Dismiss all undo offers on quit. Rows already undone or being written stay untouched.
+    fn release_all(&mut self) -> Vec<usize> {
+        self.items
+            .iter_mut()
+            .filter_map(|held| {
+                let Stage::Shown(toast) = held.stage else {
+                    return None;
+                };
+                held.stage = Stage::Waiting;
+                Some(toast)
+            })
+            .collect()
+    }
+
     /// Releases every shown removal for `playlist_id` immediately and returns their toast ids.
     fn release_playlist(&mut self, playlist_id: &ItemId) -> Vec<usize> {
         let mut closed = Vec::new();
@@ -1187,6 +1333,20 @@ impl HeldQueue {
         });
     }
 
+    /// Split off the confirmed prefix of a sequential batch. A provider removes
+    /// every copy of each ID, even when the page had several copies.
+    fn confirm_prefix(&mut self, count: usize) -> Option<(ItemId, Vec<TrackId>)> {
+        let held = self
+            .items
+            .iter_mut()
+            .find(|held| held.stage == Stage::Writing)?;
+        let mut removed = distinct(&held.rows);
+        removed.truncate(count);
+        let ids: HashSet<_> = removed.iter().collect();
+        held.rows.retain(|row| !ids.contains(row));
+        Some((held.playlist.clone(), removed))
+    }
+
     /// Marks the oldest waiting removal as writing and returns its index.
     fn start_next_waiting(&mut self) -> Option<usize> {
         let at = self
@@ -1200,11 +1360,27 @@ impl HeldQueue {
     /// Removes the finished removal `hold`.
     fn finish(&mut self, hold: usize) -> Option<HeldRows> {
         let at = self.items.iter().position(|held| held.id == hold)?;
-        Some(self.items.remove(at))
+        let held = self.items.remove(at);
+        self.generation += 1;
+        self.last_removal
+            .insert(held.playlist.clone(), self.generation);
+        Some(held)
+    }
+
+    /// A summary has no track IDs to tell us which side of a write it observed.
+    fn overlaps_write(&self, id: &ItemId, started: u64) -> bool {
+        self.last_removal
+            .get(id)
+            .is_some_and(|generation| *generation > started)
+            || self
+                .items
+                .iter()
+                .any(|held| held.playlist == *id && held.stage == Stage::Writing)
     }
 
     /// Drops streaming removals and re-queues interrupted local ones, returning toasts to close.
     fn forget_streaming(&mut self, signed_out: bool) -> Vec<usize> {
+        self.last_removal.retain(|id, _| id.is_local());
         let mut closed = Vec::new();
         self.items
             .retain(|held| match Shelf::of(&held.playlist).local() {
@@ -1231,6 +1407,7 @@ impl HeldQueue {
 
     /// Drops unwritten local removals from an earlier folder set and returns their toasts to close.
     fn forget_stale_local(&mut self, local_epoch: u64) -> Vec<usize> {
+        self.last_removal.retain(|id, _| !id.is_local());
         let mut closed = Vec::new();
         self.items.retain(|held| {
             if !Shelf::of(&held.playlist).local()
@@ -1249,6 +1426,7 @@ impl HeldQueue {
 
     /// Drops unwritten removals for a deleted playlist and returns their toasts to close.
     fn forget_playlist(&mut self, id: &ItemId) -> Vec<usize> {
+        self.last_removal.remove(id);
         let mut closed = Vec::new();
         self.items.retain(|held| match held.stage {
             _ if held.playlist != *id => true,
@@ -2487,6 +2665,8 @@ pub struct Library {
     raised: HashMap<Family, Raised>,
     /// Row removals the provider has not been asked for yet or has not answered, oldest first.
     held_rows: HeldQueue,
+    /// Normal quits allow accepted removals to finish before GPUI's short shutdown window.
+    quitting: Option<Task<()>>,
     /// Waits for the change running now before the next held row removal is written.
     rows_timer: Option<Task<()>>,
     /// The smart playlist the rules editor has open, once `open_smart_playlist` answers.
@@ -2663,6 +2843,7 @@ impl Library {
             next_sweep: 0,
             raised: HashMap::new(),
             held_rows: HeldQueue::default(),
+            quitting: None,
             rows_timer: None,
             smart_editing: None,
             smart_opening: 0,
@@ -4280,6 +4461,8 @@ impl Library {
             covers,
             max_cover_bytes: MAX_COVER_BYTES,
         };
+        let upload_attempted = Arc::new(AtomicBool::new(false));
+        let attempted = upload_attempted.clone();
         self.mutate_playlist_result(
             PlaylistMutation {
                 action: "update playlist",
@@ -4289,14 +4472,17 @@ impl Library {
                 shelf,
                 invalidated: vec![id],
             },
-            move |_| async move { edit.run().await },
+            move |_| async move { edit.run(&attempted).await },
             move |this, result, cx| {
                 let Ok(outcome) = result else {
-                    if replacing {
+                    let attempted = upload_attempted.load(Ordering::Acquire);
+                    if replacing && attempted {
                         this.amend_playlist_quietly(&changed, |playlist| {
-                            if playlist.cover_origin == music::CoverOrigin::Provider {
-                                playlist.cover_origin = music::CoverOrigin::Unknown;
-                            }
+                            downgrade_provider_cover_if_attempted(
+                                &mut playlist.cover_origin,
+                                replacing,
+                                attempted,
+                            );
                         });
                     }
                     return;
@@ -4327,11 +4513,14 @@ impl Library {
                             return;
                         }
                         this.sync_playlist(&saved.playlist, cx);
-                        if !removing_cover {
+                        let attempted = upload_attempted.load(Ordering::Acquire);
+                        if !removing_cover && attempted {
                             this.amend_playlist_quietly(&saved.playlist.id, |playlist| {
-                                if playlist.cover_origin == music::CoverOrigin::Provider {
-                                    playlist.cover_origin = music::CoverOrigin::Unknown;
-                                }
+                                downgrade_provider_cover_if_attempted(
+                                    &mut playlist.cover_origin,
+                                    !removing_cover,
+                                    attempted,
+                                );
                             });
                         }
                         Toasts::post(partial_cover_toast(removing_cover, &error), cx);
@@ -4405,6 +4594,8 @@ impl Library {
             (false, false) => "toast-playlist-cover-removed",
         };
         let covers = self.feature::<dyn PlaylistCovers>(Shelf::of(&id), cx);
+        let upload_attempted = Arc::new(AtomicBool::new(false));
+        let attempted = upload_attempted.clone();
         self.mutate_playlist_result(
             PlaylistMutation {
                 action: "edit playlist",
@@ -4415,35 +4606,29 @@ impl Library {
                 invalidated: vec![id.clone()],
             },
             move |_| async move {
-                let image = match &picture {
-                    Some(path) => Some(tokio::fs::read(path).await.map_err(|error| {
-                        anyhow::Error::new(music::cover::Unusable::Unopenable)
-                            .context(format!("cannot read {}: {error}", path.display()))
-                    })?),
-                    None => None,
-                };
-                let reported = covers
-                    .context("this provider cannot change a playlist's cover")?
-                    .edit_playlist_appearance(id.as_str(), name.as_deref(), image.as_deref())
-                    .await?;
-                Ok(match picture {
-                    Some(path) if reported.is_none() || reported == before => {
-                        (Some(format!("file://{}", path.display())), true)
-                    }
-                    Some(_) => (reported, false),
-                    None => (reported, true),
-                })
+                run_playlist_cover_edit(
+                    covers,
+                    id.as_str(),
+                    name.as_deref(),
+                    picture.as_deref(),
+                    before.as_deref(),
+                    &attempted,
+                )
+                .await
             },
             move |this, result, cx| {
                 let Ok((cover, refresh)) = result else {
                     // A replace can fail after the picture landed, as when Deezer attaches it
                     // and then refuses the rename, so the cover is no longer known to be the
                     // provider's own.
-                    if replacing {
+                    let attempted = upload_attempted.load(Ordering::Acquire);
+                    if replacing && attempted {
                         this.amend_playlist_quietly(&changed, |playlist| {
-                            if playlist.cover_origin == music::CoverOrigin::Provider {
-                                playlist.cover_origin = music::CoverOrigin::Unknown;
-                            }
+                            downgrade_provider_cover_if_attempted(
+                                &mut playlist.cover_origin,
+                                replacing,
+                                attempted,
+                            );
                         });
                     }
                     return;
@@ -4514,6 +4699,11 @@ impl Library {
         }
         let added = playlist_id.clone();
         let shelf = Shelf::of(&playlist_id);
+        // No held write can start while the album is being resolved by playlist_task.
+        let pending = match addition {
+            Addition::Album(_) => self.withheld(&playlist_id),
+            _ => HashSet::new(),
+        };
         let known = match addition {
             Addition::Album(_) if !shelf.local() => self
                 .contents
@@ -4539,16 +4729,29 @@ impl Library {
             },
             move |client| async move {
                 let mut songs = addition.resolve(&client).await?;
+                let back = album_restorations(&mut songs, &pending);
                 songs.retain(|song| song.id.as_ref().is_some_and(|id| !known.contains(id)));
+                if songs.is_empty() {
+                    return Ok((back, None));
+                }
                 put_songs(&client, outside.as_ref(), playlist_id.as_str(), &songs).await?;
-                Ok(reconcile_addition(
+                let addition = reconcile_addition(
                     &playlist_id,
                     song_ids(&songs),
                     client.playlist(playlist_id.as_str()),
                 )
-                .await)
+                .await;
+                Ok((back, Some(addition)))
             },
-            move |this, addition, cx| this.note_added(&added, addition, epoch, cx),
+            move |this, (back, addition), cx| {
+                if !back.is_empty() {
+                    this.take_back_tracks(&added, &back, cx);
+                }
+                if let Some(addition) = addition {
+                    this.note_added(&added, addition, epoch, cx);
+                }
+                this.write_held_rows(cx);
+            },
             cx,
         );
         self.write_held_rows(cx);
@@ -4571,7 +4774,7 @@ impl Library {
             &track_id,
         );
         // The provider takes out every copy, so an Undo must not touch a track already there.
-        let held = restore || self.holds(&playlist_id, &track_id) == Some(true);
+        let held = self.holds(&playlist_id, &track_id) == Some(true);
         let (origin, liked) = match leaving {
             Leaving::Playlist(origin) => (Some(origin), None),
             Leaving::Liked => (None, self.favorite(&track_id)),
@@ -4597,11 +4800,13 @@ impl Library {
             },
             move |client| async move {
                 let track_text = track.to_string();
-                if !restore {
+                let present = ensure_destination(
+                    restore,
+                    destination_has(client.as_ref(), &target, &track),
                     client
-                        .add_tracks_to_playlist(target.as_str(), std::slice::from_ref(&track_text))
-                        .await?;
-                }
+                        .add_tracks_to_playlist(target.as_str(), std::slice::from_ref(&track_text)),
+                )
+                .await?;
                 if let Some(from) = &from {
                     client
                         .remove_track_from_playlist(from.as_str(), &track_text)
@@ -4610,7 +4815,7 @@ impl Library {
                 if unlike {
                     client.set_track_saved(&track_text, false).await?;
                 }
-                Ok(match restore {
+                Ok(match present {
                     true => None,
                     false => Some(
                         reconcile_addition(&target, vec![track], client.playlist(target.as_str()))
@@ -4619,11 +4824,28 @@ impl Library {
                 })
             },
             move |this, addition, cx| {
-                if let Some(addition) = addition {
-                    this.note_added(&playlist_id, addition, epoch, cx);
-                } else {
-                    this.take_back_tracks(&playlist_id, std::slice::from_ref(&track_id), cx);
-                }
+                let already_present = match addition {
+                    None => {
+                        this.take_back_tracks(&playlist_id, std::slice::from_ref(&track_id), cx);
+                        true
+                    }
+                    Some(addition) => {
+                        // The original copy disappeared remotely. Forget its old position before
+                        // counting the newly appended copy, which Undo may now remove.
+                        if restore
+                            && !this
+                                .cancel_removal(&playlist_id, std::slice::from_ref(&track_id), cx)
+                                .is_empty()
+                        {
+                            cx.emit(LibraryEvent::TracksDropped {
+                                playlist: playlist_id.clone(),
+                                tracks: vec![track_id.clone()],
+                            });
+                        }
+                        this.note_added(&playlist_id, addition, epoch, cx);
+                        !restore && held
+                    }
+                };
                 let left = match (origin, liked) {
                     (Some(origin), _) => {
                         this.note_removed(&origin, vec![track_id.clone()], 1, cx);
@@ -4636,7 +4858,7 @@ impl Library {
                     }
                     (None, None) => None,
                 };
-                this.raise_move(playlist_id, track_id, left, held, cx);
+                this.raise_move(playlist_id, track_id, left, already_present, cx);
                 this.write_held_rows(cx);
             },
             cx,
@@ -4805,6 +5027,7 @@ impl Library {
             PlaylistAddition::Local {
                 track_count,
                 cover,
+                cover_origin,
                 modified_at,
                 mut membership,
                 tracks,
@@ -4823,10 +5046,14 @@ impl Library {
                 let found = self.amend_playlist_quietly(playlist_id, |row| {
                     row.track_count = track_count;
                     row.cover = cover;
+                    row.cover_origin = cover_origin;
                     row.modified_at = modified_at;
                     row.revision.clone_from(&membership.revision);
                 });
                 self.contents.insert(playlist_id.clone(), membership);
+                if found {
+                    cx.notify();
+                }
                 if !found || self.loading(Shelf::Local, LibraryPart::Playlists) {
                     self.refresh(Shelf::Local, cx);
                 }
@@ -4982,10 +5209,15 @@ impl Library {
     }
 
     /// Subtracts rows currently withheld from the provider from each freshly loaded playlist.
-    fn adjust_playlists(&self, playlists: &mut [Playlist]) {
+    fn adjust_playlists(&self, playlists: &mut [Playlist], started: u64) {
         for playlist in playlists {
-            playlist.track_count =
-                self.adjusted_playlist_count(&playlist.id, playlist.track_count, None);
+            let id = &playlist.id;
+            let overlaps = self.held_rows.overlaps_write(id, started);
+            playlist.track_count = if overlaps && let Some(current) = self.playlist(id) {
+                current.track_count
+            } else {
+                self.adjusted_playlist_count(id, playlist.track_count, None)
+            };
         }
     }
 
@@ -5091,16 +5323,26 @@ impl Library {
         tracks: &[TrackId],
         cx: &mut Context<Self>,
     ) -> HashSet<TrackId> {
+        let rows = self.cancel_removal(playlist_id, tracks, cx);
+        if !rows.is_empty() {
+            self.restore_rows(playlist_id.clone(), &rows, cx);
+        }
+        rows.into_iter().collect()
+    }
+
+    /// Cancel unwritten removals without assuming the provider still has these rows.
+    fn cancel_removal(
+        &mut self,
+        playlist_id: &ItemId,
+        tracks: &[TrackId],
+        cx: &mut Context<Self>,
+    ) -> Vec<TrackId> {
         let epoch = self.epochs[Shelf::of(playlist_id).slot()];
         let taken = self
             .held_rows
             .take_back_tracks(playlist_id, epoch, tracks, |toast| showing(toast, cx));
-        if taken.rows.is_empty() {
-            return HashSet::new();
-        }
         self.update_hold_toasts(&taken, cx);
-        self.restore_rows(playlist_id.clone(), &taken.rows, cx);
-        taken.rows.into_iter().collect()
+        taken.rows
     }
 
     fn update_hold_toasts(&self, taken: &TakenBack, cx: &mut Context<Self>) {
@@ -5128,14 +5370,44 @@ impl Library {
         }
     }
 
+    /// Drain pending removals through the normal serialized writer. A stalled provider
+    /// must not keep the application open indefinitely.
+    pub(crate) fn quit(&mut self, cx: &mut Context<Self>) {
+        if self.held_rows.items.is_empty() {
+            cx.quit();
+            return;
+        }
+        if self.quitting.is_some() {
+            return;
+        }
+        self.quitting = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(10))
+                .await;
+            log::warn!("library: timed out waiting for playlist removals at quit");
+            cx.update(|cx| cx.quit());
+        }));
+        self.write_held_rows(cx);
+    }
+
     /// Writes the oldest held row removal whose toast has gone, one at a time and after the
     /// playlist change running now. One made under an account or folder set that has gone
     /// since is dropped unwritten.
     fn write_held_rows(&mut self, cx: &mut Context<Self>) {
+        if self.quitting.is_some() {
+            for toast in self.held_rows.release_all() {
+                Toasts::close(toast, cx);
+            }
+        }
         if self.held_rows.is_writing() {
             return;
         }
         self.held_rows.drop_stale_waiting(self.epochs);
+        if self.quitting.is_some() && self.held_rows.items.is_empty() {
+            self.quitting = None;
+            cx.quit();
+            return;
+        }
         if !self.held_rows.has_waiting() {
             return;
         }
@@ -5303,8 +5575,9 @@ impl Library {
         let Some(PendingOrder { base, wanted }) = self.reorders.remove(&id) else {
             return;
         };
+        let epoch = self.epochs[Shelf::Local.slot()];
         if base == wanted {
-            self.reordered(id, Ok(wanted), cx);
+            self.reordered(id, Ok((wanted, ReorderedCover::Unchanged)), epoch, cx);
             return;
         }
         let changed = id.clone();
@@ -5319,7 +5592,7 @@ impl Library {
                 shelf: Shelf::of(&id),
                 invalidated: vec![id.clone()],
             },
-            move |_| async move {
+            move |client| async move {
                 let written = match order {
                     Some(order) => {
                         order
@@ -5328,9 +5601,17 @@ impl Library {
                     }
                     None => Err(anyhow::anyhow!("this provider cannot reorder a playlist")),
                 };
-                Ok(written.map(|()| wanted))
+                let outcome = match written {
+                    Ok(()) => {
+                        let cover =
+                            reconcile_reorder_cover(&id, client.playlist(id.as_str())).await;
+                        Ok((wanted, cover))
+                    }
+                    Err(error) => Err(error),
+                };
+                Ok(outcome)
             },
-            move |this, written, cx| this.reordered(changed, written, cx),
+            move |this, written, cx| this.reordered(changed, written, epoch, cx),
             cx,
         );
         if !started && let Some(id) = self.writing_order.take() {
@@ -5347,14 +5628,38 @@ impl Library {
     fn reordered(
         &mut self,
         id: ItemId,
-        written: anyhow::Result<Vec<TrackId>>,
+        written: anyhow::Result<(Vec<TrackId>, ReorderedCover)>,
+        epoch: u64,
         cx: &mut Context<Self>,
     ) {
         self.writing_order = None;
         match written {
-            Ok(order) => {
+            Ok((order, cover)) => {
                 if let Some(next) = self.reorders.get_mut(&id) {
                     next.base = order;
+                }
+                match cover {
+                    ReorderedCover::Unchanged => {}
+                    ReorderedCover::Updated {
+                        cover,
+                        cover_origin,
+                        modified_at,
+                    } if self.epochs[Shelf::Local.slot()] == epoch => {
+                        let found = self.amend_playlist_quietly(&id, |row| {
+                            row.cover = cover;
+                            row.cover_origin = cover_origin;
+                            row.modified_at = modified_at;
+                        });
+                        if found {
+                            cx.notify();
+                        }
+                        if !found || self.loading(Shelf::Local, LibraryPart::Playlists) {
+                            self.refresh(Shelf::Local, cx);
+                        }
+                    }
+                    ReorderedCover::Updated { .. } | ReorderedCover::Refresh => {
+                        self.refresh(Shelf::Local, cx);
+                    }
                 }
                 self.refresh_managed_revision(&id, cx);
                 cx.emit(LibraryEvent::PlaylistReordered(id));
@@ -5921,7 +6226,19 @@ impl Library {
                             Toasts::show(Outcome::Failed, key, cx);
                             // A deferred removal restores its rows in place on failure.
                             // Reloading here would invalidate the offline page.
-                            if !this.held_rows.is_writing() || music::Conflict::of(&error) {
+                            let partial = error.downcast_ref::<music::PartialRemoval>();
+                            if let Some(partial) = partial
+                                && let Some((id, removed)) =
+                                    this.held_rows.confirm_prefix(partial.0)
+                            {
+                                this.note_removed(&id, removed, 0, cx);
+                                this.contents.remove(&id);
+                                this.read_playlists(shelf, cx);
+                            }
+                            if !this.held_rows.is_writing()
+                                || music::Conflict::of(&error)
+                                || partial.is_some()
+                            {
                                 for id in invalidated {
                                     cx.emit(LibraryEvent::PlaylistChanged(id));
                                 }
@@ -6345,6 +6662,7 @@ impl Library {
             return;
         }
         held.stale.insert(LibraryPart::Playlists);
+        let started = self.held_rows.generation;
         self.relisting = Some(self.io.load(
             async move {
                 let texts: Vec<String> = ids.iter().map(ItemId::to_string).collect();
@@ -6356,14 +6674,14 @@ impl Library {
                 }
                 client.playlists().await.map(|playlists| (false, playlists))
             },
-            |this, loaded, cx| {
+            move |this, loaded, cx| {
                 this.relisting = None;
                 // a failed read leaves the playlists on screen as they were, with no problem
                 // noted that only a full refresh would clear
                 match loaded {
-                    Ok((true, snapshots)) => this.land_playlist_snapshots(snapshots, cx),
+                    Ok((true, snapshots)) => this.land_playlist_snapshots(snapshots, started, cx),
                     Ok((false, mut playlists)) => {
-                        this.adjust_playlists(&mut playlists);
+                        this.adjust_playlists(&mut playlists, started);
                         this.land(Shelf::Streaming, Landed::Playlists(Ok(playlists)), cx);
                     }
                     Err(error) => {
@@ -6382,14 +6700,19 @@ impl Library {
     }
 
     /// Updates only rows that arrived and keeps root-list visibility on each row.
-    fn land_playlist_snapshots(&mut self, mut snapshots: Vec<Playlist>, cx: &mut Context<Self>) {
+    fn land_playlist_snapshots(
+        &mut self,
+        mut snapshots: Vec<Playlist>,
+        started: u64,
+        cx: &mut Context<Self>,
+    ) {
         if snapshots.is_empty() {
             self.held_mut(Shelf::Streaming)
                 .stale
                 .remove(&LibraryPart::Playlists);
             return;
         }
-        self.adjust_playlists(&mut snapshots);
+        self.adjust_playlists(&mut snapshots, started);
         let mut snapshots: HashMap<_, _> = snapshots
             .into_iter()
             .map(|playlist| (playlist.id.clone(), playlist))
@@ -6449,6 +6772,7 @@ impl Library {
     /// filter shows what it showed before rather than nothing. Edits in flight carry on through a
     /// load; only a new sign-in drops them.
     fn load(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
+        let listing_generation = self.held_rows.generation;
         // a full load lands the playlists too, and two of them would list each one twice
         if shelf == Shelf::Streaming {
             self.relisting = None;
@@ -6521,7 +6845,7 @@ impl Library {
                 async move { playlists.playlists().await },
                 move |this, mut loaded, cx| {
                     if let Ok(playlists) = &mut loaded {
-                        this.adjust_playlists(playlists);
+                        this.adjust_playlists(playlists, listing_generation);
                     }
                     this.land(shelf, Landed::Playlists(loaded), cx);
                 },
@@ -6847,18 +7171,23 @@ fn merged_playlist(listed: &Playlist, fresh: &Playlist, replace_cover: bool) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use music::features::{ManagedPlaylistCovers, PlaylistManagement, PlaylistPatch};
+    use music::features::{
+        ManagedPlaylistCovers, PlaylistCovers, PlaylistManagement, PlaylistPatch,
+    };
     use music::{
         Conflict, CoverOrigin, Features, ItemId, Playlist, PlaylistDetail, Track, TrackId,
     };
 
     use super::{
-        Addition, CoverEdit, HeldQueue, ManagedEdit, ManagedPlaylistOutcome, Outcome, QueuePlan,
-        Stage, adjusted_track_count, bare, distinct, keeps_shown, managed_edit_done_toast,
-        merged_playlist, partial_cover_toast, song_ids, whole,
+        Addition, CoverEdit, HeldQueue, ManagedEdit, ManagedPlaylistOutcome, Outcome,
+        PlaylistAddition, QueuePlan, ReorderedCover, Stage, adjusted_track_count, bare, distinct,
+        downgrade_provider_cover_if_attempted, keeps_shown, managed_edit_done_toast,
+        merged_playlist, partial_cover_toast, reconcile_addition, reconcile_reorder_cover,
+        run_playlist_cover_edit, song_ids, whole,
     };
 
     type CoverCall = (Option<Vec<u8>>, Option<Vec<u8>>);
@@ -7089,9 +7418,11 @@ mod tests {
             max_cover_bytes: 1024,
         };
 
-        let ManagedPlaylistOutcome::Saved(detail) = edit.run().await.unwrap() else {
+        let attempted = AtomicBool::new(false);
+        let ManagedPlaylistOutcome::Saved(detail) = edit.run(&attempted).await.unwrap() else {
             panic!("combined edit should succeed");
         };
+        assert!(attempted.load(Ordering::Acquire));
         assert_eq!(detail.playlist.revision, Some(rev3));
         assert_eq!(
             detail.playlist.cover.as_deref(),
@@ -7131,9 +7462,13 @@ mod tests {
             covers: Some(replace_provider.clone()),
             max_cover_bytes: 1024,
         };
-        let ManagedPlaylistOutcome::Saved(replaced) = replace.run().await.unwrap() else {
+        let replace_attempted = AtomicBool::new(false);
+        let ManagedPlaylistOutcome::Saved(replaced) =
+            replace.run(&replace_attempted).await.unwrap()
+        else {
             panic!("cover replace should succeed");
         };
+        assert!(replace_attempted.load(Ordering::Acquire));
         assert_eq!(
             replaced.playlist.cover.as_deref(),
             Some("https://cdn.example/new.webp")
@@ -7155,9 +7490,12 @@ mod tests {
             covers: Some(remove_provider.clone()),
             max_cover_bytes: 1024,
         };
-        let ManagedPlaylistOutcome::Saved(removed) = remove.run().await.unwrap() else {
+        let remove_attempted = AtomicBool::new(false);
+        let ManagedPlaylistOutcome::Saved(removed) = remove.run(&remove_attempted).await.unwrap()
+        else {
             panic!("cover remove should succeed");
         };
+        assert!(!remove_attempted.load(Ordering::Acquire));
         assert_eq!(removed.playlist.cover, None);
         assert!(remove_provider.metadata_calls.lock().unwrap().is_empty());
         assert_eq!(
@@ -7186,7 +7524,13 @@ mod tests {
             covers: Some(provider.clone()),
             max_cover_bytes: 8,
         };
-        let error = oversized.run().await.err().expect("oversized file fails");
+        let oversized_attempted = AtomicBool::new(false);
+        let error = oversized
+            .run(&oversized_attempted)
+            .await
+            .err()
+            .expect("oversized file fails");
+        assert!(!oversized_attempted.load(Ordering::Acquire));
         assert_eq!(
             music::cover::unusable(&error),
             Some(music::cover::Unusable::TooLarge)
@@ -7202,7 +7546,13 @@ mod tests {
             covers: Some(provider.clone()),
             max_cover_bytes: 1024,
         };
-        let error = missing.run().await.err().expect("missing file fails");
+        let missing_attempted = AtomicBool::new(false);
+        let error = missing
+            .run(&missing_attempted)
+            .await
+            .err()
+            .expect("missing file fails");
+        assert!(!missing_attempted.load(Ordering::Acquire));
         assert_eq!(
             music::cover::unusable(&error),
             Some(music::cover::Unusable::Unopenable)
@@ -7235,14 +7585,16 @@ mod tests {
             max_cover_bytes: 1024,
         };
 
+        let attempted = AtomicBool::new(false);
         let ManagedPlaylistOutcome::MetadataOnly {
             saved,
             removing_cover,
             error,
-        } = edit.run().await.unwrap()
+        } = edit.run(&attempted).await.unwrap()
         else {
             panic!("cover failure after metadata save must report partial success");
         };
+        assert!(!attempted.load(Ordering::Acquire));
         assert!(removing_cover);
         assert_eq!(saved.playlist.revision, Some(rev2.clone()));
         assert!(Conflict::of(&error));
@@ -7333,19 +7685,237 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_cover_origin_downgrades_only_when_upload_was_attempted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cover.png");
+        std::fs::write(&file, b"image-bytes").unwrap();
+
+        let mut preflight_rejected = CoverOrigin::Provider;
+        downgrade_provider_cover_if_attempted(&mut preflight_rejected, true, false);
+        assert_eq!(preflight_rejected, CoverOrigin::Provider);
+
+        let mut own = CoverOrigin::Own {
+            fallback: Some("file:///art/a.jpg".to_owned()),
+        };
+        downgrade_provider_cover_if_attempted(&mut own, true, true);
+        assert_eq!(
+            own,
+            CoverOrigin::Own {
+                fallback: Some("file:///art/a.jpg".to_owned()),
+            }
+        );
+
+        let missing_covers = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: None,
+            patch: PlaylistPatch::default(),
+            cover: CoverEdit::Replace(file.clone()),
+            management: None,
+            covers: None,
+            max_cover_bytes: 1024,
+        };
+        let attempted = AtomicBool::new(false);
+        assert!(missing_covers.run(&attempted).await.is_err());
+        assert!(!attempted.load(Ordering::Acquire));
+        let mut origin = CoverOrigin::Provider;
+        downgrade_provider_cover_if_attempted(&mut origin, true, attempted.load(Ordering::Acquire));
+        assert_eq!(origin, CoverOrigin::Provider);
+
+        let metadata_fails =
+            FakeManagedProvider::new(Some(Err(anyhow::anyhow!("metadata failed"))), None);
+        let before_upload = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: None,
+            patch: PlaylistPatch {
+                name: Some("Renamed".to_owned()),
+                description: None,
+            },
+            cover: CoverEdit::Replace(file.clone()),
+            management: Some(metadata_fails.clone()),
+            covers: Some(metadata_fails),
+            max_cover_bytes: 1024,
+        };
+        let attempted = AtomicBool::new(false);
+        assert!(before_upload.run(&attempted).await.is_err());
+        assert!(!attempted.load(Ordering::Acquire));
+        downgrade_provider_cover_if_attempted(&mut origin, true, attempted.load(Ordering::Acquire));
+        assert_eq!(origin, CoverOrigin::Provider);
+
+        let upload_fails =
+            FakeManagedProvider::new(None, Some(Err(anyhow::anyhow!("upload failed"))));
+        let during_upload = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: None,
+            patch: PlaylistPatch::default(),
+            cover: CoverEdit::Replace(file),
+            management: Some(upload_fails.clone()),
+            covers: Some(upload_fails),
+            max_cover_bytes: 1024,
+        };
+        let attempted = AtomicBool::new(false);
+        assert!(during_upload.run(&attempted).await.is_err());
+        assert!(attempted.load(Ordering::Acquire));
+        downgrade_provider_cover_if_attempted(&mut origin, true, attempted.load(Ordering::Acquire));
+        assert_eq!(origin, CoverOrigin::Unknown);
+    }
+
+    #[tokio::test]
+    async fn regular_cover_edit_retains_provider_origin_until_provider_call() {
+        struct FakeCovers(Mutex<Option<anyhow::Result<Option<String>>>>);
+
+        #[async_trait]
+        impl PlaylistCovers for FakeCovers {
+            async fn edit_playlist_appearance(
+                &self,
+                _playlist_id: &str,
+                _name: Option<&str>,
+                _image: Option<&[u8]>,
+            ) -> anyhow::Result<Option<String>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("unexpected cover edit call")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cover.png");
+        std::fs::write(&file, b"image-bytes").unwrap();
+
+        let attempted = AtomicBool::new(false);
+        assert!(
+            run_playlist_cover_edit(None, "mix", None, Some(&file), None, &attempted)
+                .await
+                .is_err()
+        );
+        assert!(!attempted.load(Ordering::Acquire));
+        let mut origin = CoverOrigin::Provider;
+        downgrade_provider_cover_if_attempted(&mut origin, true, attempted.load(Ordering::Acquire));
+        assert_eq!(origin, CoverOrigin::Provider);
+
+        let missing = dir.path().join("missing.png");
+        let covers: Arc<dyn PlaylistCovers> = Arc::new(FakeCovers(Mutex::new(None)));
+        let attempted = AtomicBool::new(false);
+        let error =
+            run_playlist_cover_edit(Some(covers), "mix", None, Some(&missing), None, &attempted)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            music::cover::unusable(&error),
+            Some(music::cover::Unusable::Unopenable)
+        );
+        assert!(!attempted.load(Ordering::Acquire));
+        downgrade_provider_cover_if_attempted(&mut origin, true, attempted.load(Ordering::Acquire));
+        assert_eq!(origin, CoverOrigin::Provider);
+
+        let remove_fails: Arc<dyn PlaylistCovers> =
+            Arc::new(FakeCovers(Mutex::new(Some(Err(anyhow::anyhow!("failed"))))));
+        let attempted = AtomicBool::new(false);
+        assert!(
+            run_playlist_cover_edit(Some(remove_fails), "mix", None, None, None, &attempted)
+                .await
+                .is_err()
+        );
+        assert!(!attempted.load(Ordering::Acquire));
+        downgrade_provider_cover_if_attempted(
+            &mut origin,
+            false,
+            attempted.load(Ordering::Acquire),
+        );
+        assert_eq!(origin, CoverOrigin::Provider);
+
+        let replace_fails: Arc<dyn PlaylistCovers> =
+            Arc::new(FakeCovers(Mutex::new(Some(Err(anyhow::anyhow!("failed"))))));
+        let attempted = AtomicBool::new(false);
+        assert!(
+            run_playlist_cover_edit(
+                Some(replace_fails),
+                "mix",
+                Some("Renamed"),
+                Some(&file),
+                None,
+                &attempted,
+            )
+            .await
+            .is_err()
+        );
+        assert!(attempted.load(Ordering::Acquire));
+        downgrade_provider_cover_if_attempted(&mut origin, true, attempted.load(Ordering::Acquire));
+        assert_eq!(origin, CoverOrigin::Unknown);
+    }
+
+    #[tokio::test]
     async fn only_local_additions_need_a_read_after_the_write() {
         let song = TrackId::outside("youtube", "video");
-        let streaming =
-            super::reconcile_addition(&ItemId::provider("mix"), vec![song.clone()], async {
-                panic!("unexpected read")
-            })
-            .await;
-        assert!(matches!(streaming, super::PlaylistAddition::Streaming(ids) if ids == [song]));
-        let local = super::reconcile_addition(&ItemId::local("mix"), vec![], async {
+        let streaming = reconcile_addition(&ItemId::provider("mix"), vec![song.clone()], async {
+            panic!("unexpected read")
+        })
+        .await;
+        assert!(matches!(streaming, PlaylistAddition::Streaming(ids) if ids == [song]));
+        let local = reconcile_addition(&ItemId::local("mix"), vec![], async {
             anyhow::bail!("read failed")
         })
         .await;
-        assert!(matches!(local, super::PlaylistAddition::Refresh));
+        assert!(matches!(local, PlaylistAddition::Refresh));
+    }
+
+    #[tokio::test]
+    async fn local_addition_and_reorder_refresh_cover_origin_fallback() {
+        let mut detail = PlaylistDetail {
+            playlist: Playlist {
+                id: ItemId::local("mix"),
+                name: "Mix".to_owned(),
+                cover: Some("file:///covers/mix.jpg".to_owned()),
+                cover_origin: CoverOrigin::Own {
+                    fallback: Some("file:///art/a.jpg".to_owned()),
+                },
+                track_count: 1,
+                modified_at: Some(42),
+                ..Playlist::default()
+            },
+            tracks: vec![],
+            continuation: None,
+        };
+        let added =
+            reconcile_addition(&ItemId::local("mix"), vec![], async { Ok(detail.clone()) }).await;
+        assert!(matches!(
+            added,
+            PlaylistAddition::Local {
+                cover: Some(ref cover),
+                cover_origin: CoverOrigin::Own {
+                    fallback: Some(ref fallback),
+                },
+                ..
+            } if cover == "file:///covers/mix.jpg" && fallback == "file:///art/a.jpg"
+        ));
+
+        let streaming = reconcile_reorder_cover(&ItemId::provider("mix"), async {
+            panic!("unexpected read")
+        })
+        .await;
+        assert!(matches!(streaming, ReorderedCover::Unchanged));
+
+        detail.playlist.cover_origin = CoverOrigin::Own {
+            fallback: Some("file:///art/b.jpg".to_owned()),
+        };
+        let reordered = reconcile_reorder_cover(&ItemId::local("mix"), async { Ok(detail) }).await;
+        assert!(matches!(
+            reordered,
+            ReorderedCover::Updated {
+                cover: Some(ref cover),
+                cover_origin: CoverOrigin::Own {
+                    fallback: Some(ref fallback),
+                },
+                modified_at: Some(42),
+            } if cover == "file:///covers/mix.jpg" && fallback == "file:///art/b.jpg"
+        ));
+
+        let failed = reconcile_reorder_cover(&ItemId::local("mix"), async {
+            anyhow::bail!("read failed")
+        })
+        .await;
+        assert!(matches!(failed, ReorderedCover::Refresh));
     }
 
     #[test]
@@ -7368,6 +7938,96 @@ mod tests {
             adjusted_track_count(2, &withheld, 2, Some(&already_gone)),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn a_move_checks_an_unwritten_destination_before_removing_the_source() {
+        let added = std::cell::Cell::new(false);
+        let add = || async {
+            added.set(true);
+            Ok(())
+        };
+        assert!(
+            super::ensure_destination(true, async { Ok(true) }, add())
+                .await
+                .unwrap()
+        );
+        assert!(!added.get());
+        assert!(
+            super::ensure_destination(true, async { anyhow::bail!("read failed") }, add())
+                .await
+                .is_err()
+        );
+        assert!(!added.get());
+        assert!(
+            !super::ensure_destination(true, async { Ok(false) }, add())
+                .await
+                .unwrap()
+        );
+        assert!(added.get());
+        assert!(
+            super::ensure_destination(true, async { Ok(false) }, async {
+                anyhow::bail!("add failed")
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn summaries_overlapping_a_write_keep_the_already_adjusted_count() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::provider("mix");
+        let before = queue.generation;
+        let at = queue.hold(id.clone(), None, 1, vec![TrackId::from("a")], |_| false);
+        assert!(!queue.overlaps_write(&id, before));
+        let hold = queue.items[at].id;
+        queue.start_next_waiting();
+        let during = queue.generation;
+        assert!(queue.overlaps_write(&id, during));
+        assert!(!queue.overlaps_write(&ItemId::provider("other"), during));
+        queue.finish(hold).unwrap();
+        assert!(queue.overlaps_write(&id, before));
+        assert!(queue.overlaps_write(&id, during));
+        assert!(!queue.overlaps_write(&id, queue.generation));
+    }
+
+    #[test]
+    fn failed_sequential_removal_only_restores_unconfirmed_rows() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::provider("mix");
+        let [a, b] = ["a", "b"].map(TrackId::from);
+        queue.hold(
+            id.clone(),
+            None,
+            1,
+            vec![a.clone(), b.clone(), a.clone()],
+            |_| false,
+        );
+        let at = queue.start_next_waiting().unwrap();
+        assert_eq!(queue.confirm_prefix(1), Some((id, vec![a])));
+        assert_eq!(queue.items[at].rows, vec![b]);
+    }
+
+    #[test]
+    fn an_album_cancels_only_overlapping_removals_before_adding_new_songs() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::provider("mix");
+        let [a, b, c] = ["a", "b", "c"].map(TrackId::from);
+        let at = queue.hold(id.clone(), None, 1, vec![a.clone(), c.clone()], |_| false);
+        queue.items[at].stage = Stage::Shown(12);
+        let mut songs = vec![bare(a.clone()), bare(b.clone())];
+        let back = super::album_restorations(&mut songs, &queue.withheld(&id, 1));
+        assert_eq!(super::song_ids(&songs), vec![b]);
+        assert_eq!(
+            queue.take_back_tracks(&id, 1, &back, |_| true).rows,
+            vec![a]
+        );
+        assert_eq!(queue.release_all(), vec![12]);
+        assert!(queue.release_all().is_empty());
+        let writing = queue.start_next_waiting().unwrap();
+        assert_eq!(queue.items[writing].rows, vec![c]);
+        assert!(queue.start_next_waiting().is_none());
     }
 
     #[test]

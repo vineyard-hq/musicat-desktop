@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,7 +85,9 @@ impl Reorder {
 }
 
 /// The rows a playlist page leaves out while their removal waits for its toast to go, each
-/// with the place it had among the rows still shown when it left.
+/// paired with the index in `shown` before which it belongs. Entries stay ordered by that index
+/// (and by original playlist order on ties) so holds, restores, drops and full-list snapshots
+/// merge in linear time.
 #[derive(Default)]
 struct Withheld(Vec<(usize, Track)>);
 
@@ -101,6 +104,11 @@ impl Withheld {
         rows: impl IntoIterator<Item = Track>,
         hidden: &HashSet<TrackId>,
     ) {
+        if self.0.last().is_some_and(|(place, _)| *place > shown.len()) {
+            for (place, _) in &mut self.0 {
+                *place = (*place).min(shown.len());
+            }
+        }
         for row in rows {
             match row.id.as_ref().is_some_and(|id| hidden.contains(id)) {
                 true => self.0.push((shown.len(), row)),
@@ -109,17 +117,49 @@ impl Withheld {
         }
     }
 
-    /// Puts the kept-back rows of `tracks` into `shown` where they were. Every row goes back,
-    /// the last one kept back first so each place counts the rows it was counted with, and the
-    /// rows of other tracks are then kept back again from the whole list. A place past the end
-    /// of `shown`, left by rows that went since, lands at the end.
+    /// Moves rows in `shown` whose track `hidden` names into the withheld list, shifting existing
+    /// withheld positions to match the remaining rows in one linear pass.
+    fn hold(&mut self, shown: &mut Vec<Track>, hidden: &HashSet<TrackId>) {
+        if hidden.is_empty() {
+            return;
+        }
+        let old_shown = std::mem::take(shown);
+        let old_withheld = std::mem::take(&mut self.0);
+        shown.reserve(old_shown.len());
+        self.0.reserve(old_withheld.len());
+        let mut held_iter = old_withheld.into_iter().peekable();
+        for (index, row) in old_shown.into_iter().enumerate() {
+            while let Some((_, withheld_row)) = held_iter.next_if(|(place, _)| *place <= index) {
+                self.0.push((shown.len(), withheld_row));
+            }
+            match row.id.as_ref().is_some_and(|id| hidden.contains(id)) {
+                true => self.0.push((shown.len(), row)),
+                false => shown.push(row),
+            }
+        }
+        for (_, withheld_row) in held_iter {
+            self.0.push((shown.len(), withheld_row));
+        }
+    }
+
+    /// Puts the kept-back rows of `tracks` back into `shown` in their original places via a
+    /// linear merge, updating the places of any rows that remain held back.
     fn restore(&mut self, shown: &mut Vec<Track>, tracks: &HashSet<TrackId>) {
         self.settle(shown, tracks, false);
     }
 
-    /// Rebuild positions before dropping rows. A later removal may have hidden a row
-    /// before an earlier one, changing the index where Undo should put it back.
+    /// Restores or drops `tracks` in one linear pass over `shown` and the withheld list, keeping
+    /// the relative order and updated positions of any rows that remain held back.
     fn settle(&mut self, shown: &mut Vec<Track>, tracks: &HashSet<TrackId>, dropped: bool) {
+        if tracks.is_empty() {
+            return;
+        }
+        if self.0.is_empty() {
+            if dropped {
+                shown.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
+            }
+            return;
+        }
         if dropped
             && self
                 .0
@@ -130,18 +170,54 @@ impl Withheld {
             shown.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
             return;
         }
-        let mut still = HashSet::new();
-        for (place, row) in self.0.drain(..).rev() {
-            if let Some(id) = row.id.as_ref().filter(|id| !tracks.contains(*id)) {
-                still.insert(id.clone());
+        let old_shown = std::mem::take(shown);
+        let old_withheld = std::mem::take(&mut self.0);
+        let extra = match dropped {
+            true => 0,
+            false => old_withheld.len(),
+        };
+        shown.reserve(old_shown.len() + extra);
+        let mut held_iter = old_withheld.into_iter().peekable();
+        let place_withheld =
+            |row: Track, shown: &mut Vec<Track>, withheld: &mut Vec<(usize, Track)>| {
+                let matches = row.id.as_ref().is_some_and(|id| tracks.contains(id));
+                match (matches, dropped) {
+                    (true, true) => {}
+                    (true, false) => shown.push(row),
+                    (false, _) => withheld.push((shown.len(), row)),
+                }
+            };
+        for (index, row) in old_shown.into_iter().enumerate() {
+            while let Some((_, withheld_row)) = held_iter.next_if(|(place, _)| *place <= index) {
+                place_withheld(withheld_row, shown, &mut self.0);
             }
-            shown.insert(place.min(shown.len()), row);
+            if !dropped || !row.id.as_ref().is_some_and(|id| tracks.contains(id)) {
+                shown.push(row);
+            }
         }
-        let mut rows = std::mem::take(shown);
-        if dropped {
-            rows.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
+        for (_, withheld_row) in held_iter {
+            place_withheld(withheld_row, shown, &mut self.0);
         }
-        self.keep_back(shown, rows, &still);
+    }
+
+    /// Reconstructs the full track list as the provider listed it, interleaving every held-back
+    /// row into `shown` in linear time without mutating either.
+    fn complete<'a>(&self, shown: &'a [Track]) -> Cow<'a, [Track]> {
+        if self.0.is_empty() {
+            return Cow::Borrowed(shown);
+        }
+        let mut all = Vec::with_capacity(shown.len() + self.0.len());
+        let mut held_iter = self.0.iter().peekable();
+        for (index, row) in shown.iter().enumerate() {
+            while let Some((_, withheld_row)) = held_iter.next_if(|(place, _)| *place <= index) {
+                all.push(withheld_row.clone());
+            }
+            all.push(row.clone());
+        }
+        for (_, withheld_row) in held_iter {
+            all.push(withheld_row.clone());
+        }
+        Cow::Owned(all)
     }
 }
 
@@ -347,8 +423,7 @@ impl Detail {
             }
             LibraryEvent::TracksHeld { playlist, tracks } if this.id.as_ref() == Some(playlist) => {
                 let held: HashSet<TrackId> = tracks.iter().cloned().collect();
-                let rows = std::mem::take(&mut this.tracks);
-                this.withheld.keep_back(&mut this.tracks, rows, &held);
+                this.withheld.hold(&mut this.tracks, &held);
                 this.sync_unlisted_count(playlist, cx);
                 cx.notify();
             }
@@ -592,6 +667,9 @@ impl Detail {
                         {
                             playlist.track_count = this.tracks.len() as u32;
                             this.header = Some(playlist_header(playlist));
+                        }
+                        if this.continuation.is_none() {
+                            this.reconcile_complete_playlist(cx);
                         }
                         this.load_more(cx);
                         this.keep_complete(cx);
@@ -1227,6 +1305,19 @@ impl Detail {
         }
     }
 
+    /// Reconciles held removals and the library's track count once the final continuation page
+    /// completes the playlist, using the full list including rows still withheld on the page.
+    fn reconcile_complete_playlist(&mut self, cx: &mut Context<Self>) {
+        let Some(playlist) = self.playlist.as_ref() else {
+            return;
+        };
+        let (fresh, complete) = complete_playlist_snapshot(playlist, &self.tracks, &self.withheld);
+        self.library.update(cx, |library, cx| {
+            library.sync_playlist_tracks(&fresh, Some(&complete), cx);
+        });
+        self.sync_unlisted_count(&fresh.id, cx);
+    }
+
     /// Reuses a library cover or disk mosaic when the provider's playlist has no usable cover.
     /// Each cover is checked on its own, so a mosaic deleted from disk gives way to the next.
     fn playlist_cover(&self, playlist: &Playlist, cx: &Context<Self>) -> Option<String> {
@@ -1519,6 +1610,19 @@ pub(crate) fn edited(event: &LibraryEvent) -> Option<&ItemId> {
     }
 }
 
+/// Builds the unadjusted playlist snapshot and full track list for syncing once the final
+/// continuation page arrives, including rows still held back on the page.
+fn complete_playlist_snapshot<'a>(
+    playlist: &Playlist,
+    shown: &'a [Track],
+    withheld: &Withheld,
+) -> (Playlist, Cow<'a, [Track]>) {
+    let complete = withheld.complete(shown);
+    let mut fresh = playlist.clone();
+    fresh.track_count = complete.len() as u32;
+    (fresh, complete)
+}
+
 /// The downloaded copy of an album or playlist, which stands in for its page while the provider
 /// is out of reach.
 fn kept(kind: Collection, id: &ItemId, cx: &App) -> Option<Loaded> {
@@ -1555,6 +1659,10 @@ mod tests {
             modified_at: None,
             read_only: false,
         }
+    }
+
+    fn names(rows: &[Track]) -> Vec<&str> {
+        rows.iter().map(|row| row.name.as_str()).collect()
     }
 
     #[test]
@@ -1594,9 +1702,6 @@ mod tests {
             name: name.into(),
             ..Default::default()
         };
-        fn names(rows: &[Track]) -> Vec<&str> {
-            rows.iter().map(|row| row.name.as_str()).collect()
-        }
         let set = |ids: &[TrackId]| ids.iter().cloned().collect();
         let mut withheld = Withheld::default();
         let mut shown = Vec::new();
@@ -1613,12 +1718,7 @@ mod tests {
         assert!(!withheld.is_empty());
 
         // a second removal while the toast is up, counted from the rows left by the first
-        let rows = std::mem::take(&mut shown);
-        withheld.keep_back(
-            &mut shown,
-            rows,
-            &set(&[TrackId::from("a"), TrackId::from("e")]),
-        );
+        withheld.hold(&mut shown, &set(&[TrackId::from("a"), TrackId::from("e")]));
         assert_eq!(names(&shown), ["B", "D"]);
 
         // re-adding the first removed track alone puts both copies back with their metadata
@@ -1648,12 +1748,7 @@ mod tests {
             listed,
             &[TrackId::from("c")].into_iter().collect(),
         );
-        let remaining = std::mem::take(&mut shown);
-        withheld.keep_back(
-            &mut shown,
-            remaining,
-            &[TrackId::from("a")].into_iter().collect(),
-        );
+        withheld.hold(&mut shown, &[TrackId::from("a")].into_iter().collect());
         assert_eq!(shown.len(), 1);
 
         withheld.settle(
@@ -1698,6 +1793,137 @@ mod tests {
                 tracks: vec![track],
             }),
             Some(&playlist)
+        );
+    }
+
+    #[test]
+    fn linear_merge_keeps_order_across_holds_confirmations_partial_undo_and_duplicates() {
+        let row = |id: &str, label: &str| Track {
+            id: Some(TrackId::from(id)),
+            name: label.into(),
+            ..Default::default()
+        };
+        let set = |ids: &[&str]| -> HashSet<TrackId> {
+            ids.iter().map(|id| TrackId::from(*id)).collect()
+        };
+
+        let mut withheld = Withheld::default();
+        let mut shown = vec![
+            row("x", "X1"),
+            row("a", "A"),
+            row("x", "X2"),
+            row("b", "B"),
+            row("y", "Y1"),
+            row("c", "C"),
+            row("y", "Y2"),
+            row("x", "X3"),
+        ];
+
+        // First hold takes three duplicate copies of `x` across start, middle and end.
+        withheld.hold(&mut shown, &set(&["x"]));
+        assert_eq!(names(&shown), ["A", "B", "Y1", "C", "Y2"]);
+
+        // Second hold takes `b` (adjacent to `X2` and `Y1`) and both copies of `y`.
+        withheld.hold(&mut shown, &set(&["b", "y"]));
+        assert_eq!(names(&shown), ["A", "C"]);
+
+        // Confirm `b` as dropped while `x` and `y` remain held.
+        withheld.settle(&mut shown, &set(&["b"]), true);
+        assert_eq!(names(&shown), ["A", "C"]);
+        assert!(!withheld.is_empty());
+
+        // Partial undo of `y` restores both copies around `C` while `x` stays held.
+        withheld.restore(&mut shown, &set(&["y"]));
+        assert_eq!(names(&shown), ["A", "Y1", "C", "Y2"]);
+        assert!(!withheld.is_empty());
+
+        // Restoring `x` puts all three copies back around `A`, `Y1` and `Y2`.
+        withheld.restore(&mut shown, &set(&["x"]));
+        assert_eq!(names(&shown), ["X1", "A", "X2", "Y1", "C", "Y2", "X3"]);
+        assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn bulk_undo_restores_every_copy_in_original_order() {
+        let mut shown: Vec<Track> = (0..1_000usize)
+            .map(|i| Track {
+                id: Some(TrackId::from(format!("t-{}", i % 250))),
+                name: format!("row-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let expected: Vec<String> = shown.iter().map(|row| row.name.clone()).collect();
+        let held: HashSet<TrackId> = (0..200usize)
+            .map(|i| TrackId::from(format!("t-{i}")))
+            .collect();
+
+        let mut withheld = Withheld::default();
+        withheld.hold(&mut shown, &held);
+        assert_eq!(shown.len(), 200);
+        assert!(!withheld.is_empty());
+
+        withheld.restore(&mut shown, &held);
+        let restored: Vec<String> = shown.iter().map(|row| row.name.clone()).collect();
+        assert_eq!(restored, expected);
+        assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn complete_playlist_snapshot_includes_withheld_rows_across_continuation_pages() {
+        let row = |id: &str, label: &str| Track {
+            id: Some(TrackId::from(id)),
+            name: label.into(),
+            ..Default::default()
+        };
+        let set = |ids: &[&str]| -> HashSet<TrackId> {
+            ids.iter().map(|id| TrackId::from(*id)).collect()
+        };
+
+        let mut withheld = Withheld::default();
+        let mut shown = Vec::new();
+        // Page 1 arrives with `h1` already withheld.
+        withheld.keep_back(
+            &mut shown,
+            vec![row("a", "A"), row("h1", "H1"), row("b", "B")],
+            &set(&["h1", "h2"]),
+        );
+        // An interleaved hold hides `b` before page 2 lands.
+        withheld.hold(&mut shown, &set(&["b"]));
+        // Final continuation page arrives with another copy of `h1` and `h2`.
+        withheld.keep_back(
+            &mut shown,
+            vec![
+                row("c", "C"),
+                row("h2", "H2"),
+                row("d", "D"),
+                row("h1", "H1-copy"),
+            ],
+            &set(&["h1", "h2", "b"]),
+        );
+        assert_eq!(names(&shown), ["A", "C", "D"]);
+
+        // Playlist track_count on the page was already adjusted down during page 1.
+        let mut page = playlist(true);
+        page.track_count = 3;
+
+        let (fresh, complete) = complete_playlist_snapshot(&page, &shown, &withheld);
+        assert_eq!(fresh.track_count, 7);
+        assert_eq!(
+            names(&complete),
+            ["A", "H1", "B", "C", "H2", "D", "H1-copy"]
+        );
+        // Building the snapshot leaves `shown` and `withheld` untouched.
+        assert_eq!(names(&shown), ["A", "C", "D"]);
+        assert!(!withheld.is_empty());
+
+        // Once nothing is withheld, `complete` borrows `shown` directly.
+        withheld.restore(&mut shown, &set(&["h1", "h2", "b"]));
+        let (fresh, complete) = complete_playlist_snapshot(&page, &shown, &withheld);
+        assert!(matches!(complete, Cow::Borrowed(_)));
+        assert_eq!(fresh.track_count, 7);
+        assert_eq!(
+            names(&complete),
+            ["A", "H1", "B", "C", "H2", "D", "H1-copy"]
         );
     }
 }

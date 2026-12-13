@@ -1327,6 +1327,65 @@ mod tests {
         );
     }
 
+    /// Adding tracks to or reordering a local playlist with a custom cover updates the fallback
+    /// shown if the custom picture is later removed.
+    #[tokio::test]
+    async fn custom_cover_fallback_updates_after_add_and_reorder() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let db = Database::at(dir.join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.join("cache.sqlite")));
+        let mut a = test_track("local:a", "A", "Artist", "Album");
+        a.cover = Some("file:///art/a.jpg".into());
+        let mut b = test_track("local:b", "B", "Artist", "Album");
+        b.cover = Some("file:///art/b.jpg".into());
+        let scanned = Scanned {
+            tracks: vec![a, b],
+            albums: vec![],
+            portraits: HashMap::new(),
+            banners: HashMap::new(),
+            artists: vec![],
+            report: Default::default(),
+        };
+        let client = LocalClient::new(scanned, db, index);
+        let id = client.create_playlist("Mix").await.unwrap();
+        let custom = dir.join("custom.jpg");
+        let expected_cover = format!("file://{}", custom.display());
+        client.store.set_cover(&id, Some(custom.as_path())).unwrap();
+
+        let empty = client.playlist(&id).await.unwrap().playlist;
+        assert_eq!(empty.cover.as_deref(), Some(expected_cover.as_str()));
+        assert_eq!(empty.cover_origin, CoverOrigin::Own { fallback: None });
+
+        let initial = ["local:a".to_owned(), "local:b".to_owned()];
+        client.add_tracks_to_playlist(&id, &initial).await.unwrap();
+        let after_add = client.playlist(&id).await.unwrap().playlist;
+        assert_eq!(after_add.cover.as_deref(), Some(expected_cover.as_str()));
+        assert_eq!(
+            after_add.cover_origin,
+            CoverOrigin::Own {
+                fallback: Some("file:///art/a.jpg".to_owned()),
+            }
+        );
+
+        let reordered = ["local:b".to_owned(), "local:a".to_owned()];
+        client
+            .reorder_playlist(&id, &initial, &reordered)
+            .await
+            .unwrap();
+        let after_reorder = client.playlist(&id).await.unwrap().playlist;
+        assert_eq!(
+            after_reorder.cover.as_deref(),
+            Some(expected_cover.as_str())
+        );
+        assert_eq!(
+            after_reorder.cover_origin,
+            CoverOrigin::Own {
+                fallback: Some("file:///art/b.jpg".to_owned()),
+            }
+        );
+    }
+
     #[tokio::test]
     async fn home_feed_quick_picks_mixes_starred_played_and_random() {
         let root = tempfile::tempdir().unwrap();
