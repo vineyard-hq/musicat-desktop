@@ -300,11 +300,8 @@ impl YouTubeProvider {
         let profile = wire::profile(account.identity.profile.clone());
         credentials::remove(&self.cookies);
         let api = self.cookie_client(&cookies, account.index, page_id.as_deref());
-        self.store_cookies(&cookies, account.index, page_id.clone())?;
-        log::debug!(
-            "youtube: cookie sign-in succeeded for authuser {} page {page_id:?}",
-            account.index
-        );
+        self.store_cookies(&cookies, account.index, page_id)?;
+        log::debug!("youtube: cookie sign-in succeeded");
         Ok(self.authenticated_session(api, profile, &cookies))
     }
 
@@ -331,13 +328,14 @@ impl YouTubeProvider {
             .rotated_at()
             .is_some_and(|at| at.elapsed().is_ok_and(|elapsed| elapsed < ROTATION));
         if !fresh && let Err(error) = api.rotate_cookies().await {
-            log::warn!("youtube: cannot rotate the stored cookies: {error:#}");
+            log::warn!(
+                "youtube: cannot rotate the stored cookies: {}",
+                music::trouble::log_category(error)
+            );
         }
         match api.profile().await {
             Ok(profile) => {
-                log::debug!(
-                    "youtube: restored the session for authuser {authuser} page {page_id:?}"
-                );
+                log::debug!("youtube: restored the session");
                 Ok(Some(self.authenticated_session(
                     api,
                     wire::profile(profile),
@@ -349,7 +347,10 @@ impl YouTubeProvider {
                 Err(error.context(SignInFailure(SignInProblem::Blocked)))
             }
             Err(error) => {
-                log::warn!("youtube: the cached cookies are no longer usable: {error:#}");
+                log::warn!(
+                    "youtube: the cached cookies are no longer usable: {}",
+                    music::trouble::log_category(error)
+                );
                 Ok(None)
             }
         }
@@ -390,7 +391,10 @@ impl YouTubeProvider {
     fn store_guest(&self) {
         credentials::remove(&self.cookies);
         if let Err(error) = self.save(&Saved::Guest) {
-            log::warn!("youtube: cannot remember the guest session: {error:#}");
+            log::warn!(
+                "youtube: cannot remember the guest session: {}",
+                music::trouble::log_category(error)
+            );
         }
     }
 }
@@ -431,7 +435,10 @@ fn keep_fresh(api: Weak<YtMusic>, since: SystemTime) {
             }
             match api.rotate_cookies().await {
                 Ok(()) => log::debug!("youtube: rotated the session cookies"),
-                Err(error) => log::warn!("youtube: cannot rotate the session cookies: {error:#}"),
+                Err(error) => log::warn!(
+                    "youtube: cannot rotate the session cookies: {}",
+                    music::trouble::log_category(error)
+                ),
             }
             rotated = SystemTime::now();
         }

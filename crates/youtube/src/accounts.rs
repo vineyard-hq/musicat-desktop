@@ -38,7 +38,10 @@ pub async fn list(cookies: &str) -> Vec<Account> {
         {
             Ok(identities) => identities,
             Err(error) => {
-                log::debug!("youtube: authuser {index} names no account: {error:#}");
+                log::debug!(
+                    "youtube: account discovery stopped: {}",
+                    music::trouble::log_category(error)
+                );
                 break;
             }
         };
