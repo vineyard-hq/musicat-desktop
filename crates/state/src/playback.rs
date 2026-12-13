@@ -1989,27 +1989,13 @@ impl Playback {
         self.start_any(tracks, origin, cx);
     }
 
-    /// Which of `tracks` a collection opens with.
-    fn opener(&self, tracks: &[Track], cx: &Context<Self>) -> Option<usize> {
-        let playable = tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, track)| track.playable && self.unreachable_reason(track, cx).is_none())
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        match self.queue.read(cx).shuffle() {
-            true => fastrand::choice(&playable).copied(),
-            false => playable.first().copied(),
-        }
-    }
-
     /// Unlike preloading, an explicit play request explains why nothing can start.
     /// Prefer the offline reason for a song that would normally play.
     fn pick_opener(&mut self, tracks: &[Track], cx: &mut Context<Self>) -> Option<usize> {
-        if let Some(index) = self.opener(tracks, cx) {
-            return Some(index);
-        }
-        if let Some(index) = tracks.iter().position(|track| track.playable) {
+        let shuffle = self.queue.read(cx).shuffle();
+        if let Some(index) =
+            collection_opener(tracks, shuffle, |track| self.unreachable_reason(track, cx))
+        {
             return Some(index);
         }
         let track = match tracks {
@@ -2225,9 +2211,11 @@ impl Playback {
         }
         if !playing {
             match origin {
-                None => self.begin_ordered(tracks, cx),
-                Some(origin) => self.begin(tracks, 0, Some(origin), cx),
-            };
+                Some(origin) => self.start_any(tracks, Some(origin), cx),
+                None => {
+                    self.begin_ordered(tracks, cx);
+                }
+            }
             return None;
         }
         // In a Jam a song the listener queues names them, as it does for everyone else. A song
@@ -3073,6 +3061,8 @@ impl Playback {
         if !self.accept_start(&tracks, index, true, cx) {
             return false;
         }
+        self.fetch = None;
+        self.sought = None;
         let Some(track) = self
             .queue
             .update(cx, |queue, cx| queue.start(tracks, index, origin, cx))
@@ -6626,6 +6616,31 @@ fn check_start(
     Ok(())
 }
 
+/// Picks the index a collection opens on: a playable, reachable track (random when `shuffle` is
+/// on, first otherwise), falling back to the first playable track so the caller can report why it
+/// cannot be reached offline, or `None` when nothing in `tracks` is playable.
+fn collection_opener(
+    tracks: &[Track],
+    shuffle: bool,
+    mut unreachable_reason: impl FnMut(&Track) -> Option<Unreachable>,
+) -> Option<usize> {
+    let chosen = match shuffle {
+        true => {
+            let playable: Vec<usize> = tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| track.playable && unreachable_reason(track).is_none())
+                .map(|(index, _)| index)
+                .collect();
+            fastrand::choice(&playable).copied()
+        }
+        false => tracks
+            .iter()
+            .position(|track| track.playable && unreachable_reason(track).is_none()),
+    };
+    chosen.or_else(|| tracks.iter().position(|track| track.playable))
+}
+
 /// The playlist's committed-removal generation from `Library`, or `0` when no `Sonora` global is
 /// installed.
 fn playlist_removal_generation(playlist: &ItemId, cx: &App) -> u64 {
@@ -6726,7 +6741,7 @@ mod tests {
     use super::{
         DEFAULT_UNMUTE_VOLUME, Lane, LibraryEvent, LiveClock, MuteMemory, Origin,
         PlaylistInvalidation, QueuePick, QueuePosition, Sought, StartRejection, SwitchedOff,
-        Unreachable, VOLUME_STEP, Warm, check_start, drop_withheld, gain,
+        Unreachable, VOLUME_STEP, Warm, check_start, collection_opener, drop_withheld, gain,
         invalidate_playlist_reads, is_withheld, may_request, partition_dropped_songs,
         playlist_enqueue_stale, queue_pick, reloads_after_retune, reloads_without, seek_target,
         switched_off, unavailable_toast, volume_after,
@@ -6803,6 +6818,28 @@ mod tests {
         let mut tracks = vec![video("seed"), video("recommended")];
         assert!(origin.filter_station(&mut tracks, false).is_empty());
         assert_eq!(tracks, [video("seed")]);
+    }
+
+    #[test]
+    fn idle_collection_placement_picks_playable_reachable_opener() {
+        let playlist = ["unavailable", "online", "downloaded"].map(|name| Track {
+            id: Some(TrackId::Provider(name.into())),
+            name: name.into(),
+            playable: name != "unavailable",
+            ..Default::default()
+        });
+        let offline = |song: &Track| (song.name == "online").then_some(Unreachable::Offline);
+        assert_eq!(collection_opener(&playlist, false, |_| None), Some(1));
+        for shuffle in [false, true] {
+            assert_eq!(collection_opener(&playlist, shuffle, offline), Some(2));
+        }
+        assert_eq!(collection_opener(&playlist[..1], false, |_| None), None);
+        // When everything is offline, preserve the reason for the first playable song.
+        let at = collection_opener(&playlist[..2], false, offline).unwrap();
+        assert_eq!(
+            check_start(&playlist, at, offline),
+            Err(StartRejection::Unreachable(Unreachable::Offline))
+        );
     }
 
     #[test]

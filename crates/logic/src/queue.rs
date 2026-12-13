@@ -140,11 +140,14 @@ impl<O> Default for Resume<O> {
 
 /// One occurrence with identity, collection and provenance independent of position.
 /// Source and active orders share its immutable song metadata.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct Entry<O> {
     uid: String,
     /// A restored replay has its own row identity but belongs to an earlier source occurrence.
     replay_of: Option<String>,
+    /// The rebuild generation that materialized this row from `source`, or `0` for rows that
+    /// were not regenerated from `source`.
+    regenerated: u64,
     track: Arc<Track>,
     origin: Option<O>,
     kind: QueueKind,
@@ -165,6 +168,17 @@ pub struct QueueEntry<'a, O> {
     /// Whether the listener added or promoted this entry by hand, even if its section later
     /// changed (for example after shuffle mixes hand-queued entries into context).
     pub manual: bool,
+}
+
+impl<O: PartialEq> PartialEq for Entry<O> {
+    fn eq(&self, other: &Self) -> bool {
+        self.uid == other.uid
+            && self.replay_of == other.replay_of
+            && self.track == other.track
+            && self.origin == other.origin
+            && self.kind == other.kind
+            && self.recommended == other.recommended
+    }
 }
 
 /// Where fetched tracks go in the queue.
@@ -246,6 +260,7 @@ impl<O> Entry<O> {
         Self {
             uid,
             replay_of: None,
+            regenerated: 0,
             track: Arc::new(track),
             origin,
             kind,
@@ -427,13 +442,18 @@ fn scramble<O: Clone>(
     upcoming: &mut VecDeque<Entry<O>>,
     source: &[Entry<O>],
     current: Option<&Entry<O>>,
+    generation: u64,
 ) {
     let mut entries = unknown(upcoming, source);
     entries.extend(
         source
             .iter()
             .filter(|entry| current.is_none_or(|playing| entry.uid != playing.source_uid()))
-            .cloned(),
+            .cloned()
+            .map(|entry| Entry {
+                regenerated: generation,
+                ..entry
+            }),
     );
 
     fastrand::shuffle(&mut entries);
@@ -444,6 +464,7 @@ fn restore<O: Clone>(
     upcoming: &mut VecDeque<Entry<O>>,
     source: &[Entry<O>],
     current: Option<&Entry<O>>,
+    generation: u64,
 ) {
     let extra = unknown(upcoming, source);
     let at = current.and_then(|playing| {
@@ -456,7 +477,15 @@ fn restore<O: Clone>(
         None => source,
     };
 
-    *upcoming = tail.iter().cloned().chain(extra).collect();
+    *upcoming = tail
+        .iter()
+        .cloned()
+        .map(|entry| Entry {
+            regenerated: generation,
+            ..entry
+        })
+        .chain(extra)
+        .collect();
 }
 
 fn move_item<T>(items: &mut VecDeque<T>, from: usize, to: usize) -> bool {
@@ -659,12 +688,22 @@ impl<O: Clone + PartialEq> Order<O> {
         });
         match shuffle {
             true => {
-                scramble(&mut self.upcoming, &self.source, self.current.as_ref());
+                scramble(
+                    &mut self.upcoming,
+                    &self.source,
+                    self.current.as_ref(),
+                    self.generation,
+                );
                 for entry in &mut self.upcoming {
                     entry.kind = QueueKind::Context;
                 }
             }
-            false => restore(&mut self.upcoming, &self.source, self.current.as_ref()),
+            false => restore(
+                &mut self.upcoming,
+                &self.source,
+                self.current.as_ref(),
+                self.generation,
+            ),
         }
         manual.append(&mut self.upcoming);
         self.upcoming = manual;
@@ -1205,6 +1244,9 @@ impl<O: Clone + PartialEq> Order<O> {
         self.upcoming = past.split_off(index + 1).into();
         self.suggested += 1;
         self.generation += 1;
+        for entry in &mut self.upcoming {
+            entry.regenerated = self.generation;
+        }
         self.current = past.pop();
         let listening =
             crate::live::ListenMode::of(self.current.as_ref().map(|entry| entry.track.as_ref()));
@@ -1230,6 +1272,9 @@ impl<O: Clone + PartialEq> Order<O> {
         self.upcoming = past.split_off(split).into();
         self.suggested += 1;
         self.generation += 1;
+        for entry in &mut self.upcoming {
+            entry.regenerated = self.generation;
+        }
         if self.shuffle {
             self.reorder();
             past.clear();
@@ -1318,12 +1363,13 @@ impl<O: Clone + PartialEq> Order<O> {
                 };
                 let manual = kind == QueueKind::Queued
                     || before.as_ref().is_some_and(|before| before.manual);
-                let (uid, replay_of) = match before {
-                    Some(before) => (before.uid, before.replay_of),
-                    None => (queue_uid(), None),
+                let (uid, replay_of, regenerated) = match before {
+                    Some(before) => (before.uid, before.replay_of, before.regenerated),
+                    None => (queue_uid(), None, 0),
                 };
                 Entry {
                     replay_of,
+                    regenerated,
                     manual,
                     recommended: listed.recommended,
                     ..Entry::with_uid(uid, track, from, kind)
@@ -1604,26 +1650,41 @@ impl<O: Clone + PartialEq> Order<O> {
             .chain(&self.current)
             .map(|entry| entry.uid.as_str())
             .collect();
-        // Prefer the newest rebuild for each source, keeping every distinct row that
-        // coexisted there. A history selection can line up both an original and its replay.
-        let mut sources = HashMap::with_capacity(removed.len());
+        // Prefer a later regeneration for each source, keeping distinct rows that already
+        // coexisted. A history selection can line up both an original and its replay.
+        let mut sources: HashMap<&str, (u64, u64)> = HashMap::with_capacity(removed.len());
         let mut restoring = HashSet::with_capacity(removed.len());
         let mut eligible = vec![false; removed.len()];
         for (taken, ok) in removed.iter().zip(&mut eligible).rev() {
             if exclude(taken.entry.view()) || !self.can_restore_upcoming(taken, &heard) {
                 continue;
             }
-            let newest = sources
-                .entry(taken.entry.source_uid())
-                .or_insert(taken.generation);
-            *ok = *newest == taken.generation && restoring.insert(taken.entry.uid.as_str());
+            let source_uid = taken.entry.source_uid();
+            if sources
+                .get(source_uid)
+                .is_some_and(|&(rebuilt, _)| rebuilt > taken.generation)
+            {
+                continue;
+            }
+            if !restoring.insert(taken.entry.uid.as_str()) {
+                continue;
+            }
+            *ok = true;
+            sources
+                .entry(source_uid)
+                .and_modify(|(rebuilt, removed_at)| {
+                    *rebuilt = (*rebuilt).max(taken.entry.regenerated);
+                    *removed_at = (*removed_at).min(taken.generation);
+                })
+                .or_insert((taken.entry.regenerated, taken.generation));
         }
-        // Only a rebuild can recreate a removed occurrence under a fresh row UID.
+        // Only a later rebuild of that source row can recreate a removed occurrence under a fresh
+        // row UID; surviving coexisting rows keep their own UID alongside the restored entry.
         self.upcoming.retain(|entry| {
             !restoring.contains(entry.uid.as_str())
                 && sources
                     .get(entry.source_uid())
-                    .is_none_or(|&generation| generation == self.generation)
+                    .is_none_or(|&(_, removed_at)| entry.regenerated <= removed_at)
         });
         self.upcoming.reserve(restoring.len());
         let mut changed = self.upcoming.len() != before_upcoming;
@@ -1900,6 +1961,7 @@ mod tests {
         Entry {
             uid: format!("test-{id}"),
             replay_of: None,
+            regenerated: 0,
             track: Arc::new(track(id)),
             origin: None,
             kind: super::QueueKind::Context,
@@ -1925,7 +1987,7 @@ mod tests {
         let source = listing(20);
         let mut upcoming = VecDeque::new();
 
-        scramble(&mut upcoming, &source, None);
+        scramble(&mut upcoming, &source, None, 1);
 
         let mut seen = ids(&upcoming);
         let mut expected = ids(&source.iter().cloned().collect());
@@ -1939,8 +2001,8 @@ mod tests {
         let source = listing(20);
         let mut upcoming: VecDeque<Entry<()>> = source.iter().cloned().collect();
 
-        scramble(&mut upcoming, &source, None);
-        restore(&mut upcoming, &source, None);
+        scramble(&mut upcoming, &source, None, 1);
+        restore(&mut upcoming, &source, None, 2);
 
         assert_eq!(ids(&upcoming), ids(&source.iter().cloned().collect()));
     }
@@ -1955,7 +2017,7 @@ mod tests {
             entry("a"),
         ]);
 
-        restore(&mut upcoming, &source, None);
+        restore(&mut upcoming, &source, None, 1);
 
         assert_eq!(ids(&upcoming), ["a", "b", "c", "queued-one", "queued-two"]);
     }
@@ -1969,7 +2031,7 @@ mod tests {
         let source = vec![copy("first"), entry("b"), copy("second")];
         let mut upcoming = VecDeque::from(vec![copy("second"), copy("first"), entry("b")]);
 
-        restore(&mut upcoming, &source, None);
+        restore(&mut upcoming, &source, None, 1);
 
         let uids: Vec<_> = upcoming.iter().map(|entry| entry.uid.as_str()).collect();
         assert_eq!(uids, ["first", "test-b", "second"]);
@@ -1980,8 +2042,8 @@ mod tests {
         let source = listing(12);
         let mut upcoming: VecDeque<Entry<()>> = source.iter().cloned().collect();
 
-        scramble(&mut upcoming, &source, Some(&source[8]));
-        restore(&mut upcoming, &source, Some(&source[8]));
+        scramble(&mut upcoming, &source, Some(&source[8]), 1);
+        restore(&mut upcoming, &source, Some(&source[8]), 2);
 
         assert_eq!(ids(&upcoming), ids(&source[9..].iter().cloned().collect()));
     }
@@ -2904,6 +2966,49 @@ mod tests {
 
         order.set_shuffle(false);
         assert_eq!(ids(&order.upcoming), ["c"]);
+    }
+
+    #[test]
+    fn undo_keeps_surviving_original_when_unshuffle_does_not_regenerate_it() {
+        let mut order = super::Order::new(false);
+        order.start(["x", "a", "b"].map(track).to_vec(), 2, Some(()));
+        order.set_shuffle(true);
+        order.select(super::QueuePosition::Past(0));
+
+        assert_eq!(order.current().unwrap().name, "x");
+        let original_a_uid = order
+            .upcoming
+            .iter()
+            .find(|entry| entry.track.name == "a" && entry.replay_of.is_none())
+            .unwrap()
+            .uid
+            .clone();
+        let replay_a = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.track.name == "a" && entry.replay_of.is_some())
+            .unwrap();
+        let replay_a_uid = order.upcoming[replay_a].uid.clone();
+        assert_ne!(original_a_uid, replay_a_uid);
+
+        order.move_upcoming_to_gap(replay_a, 0);
+        assert_eq!(order.upcoming[0].uid, replay_a_uid);
+        assert_eq!(order.upcoming[0].kind, super::QueueKind::Queued);
+
+        let removed = order.remove(super::QueuePosition::Upcoming(0)).unwrap();
+        order.set_shuffle(false);
+        assert_eq!(ids(&order.upcoming), ["a", "b"]);
+        assert_eq!(order.upcoming[0].uid, original_a_uid);
+
+        order.put_back(vec![removed]);
+
+        assert_eq!(ids(&order.upcoming), ["a", "a", "b"]);
+        assert_eq!(order.upcoming[0].uid, replay_a_uid);
+        assert_eq!(order.upcoming[1].uid, original_a_uid);
+        assert_eq!(
+            order.upcoming[0].source_uid(),
+            order.upcoming[1].source_uid()
+        );
     }
 
     #[test]
