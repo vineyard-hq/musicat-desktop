@@ -390,13 +390,9 @@ impl<I: Source> Trimmed<I> {
 
     /// A paused progressive seek needs proof that the target contains audio.
     /// Retain that first sample so the next pull still starts on a frame boundary.
-    pub(crate) fn prime(
-        &mut self,
-        require_audio: bool,
-        cancelled: impl Fn() -> bool,
-    ) -> Option<()> {
+    pub(crate) fn prime(&mut self, cancelled: impl Fn() -> bool) -> Option<()> {
         self.skip_head(cancelled)?;
-        if require_audio && self.first.is_none() {
+        if self.first.is_none() {
             self.first = Some(self.input.next()?);
         }
         Some(())

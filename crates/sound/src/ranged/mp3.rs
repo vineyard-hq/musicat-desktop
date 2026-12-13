@@ -1,10 +1,9 @@
 //! MP3 files entered part way.
 //!
 //! An MPEG frame carries no time of its own, so a decoder entered part way counts from zero and
-//! relies on a verified byte-to-time mapping. A VBR file with a Xing or Info seek table maps
-//! through that table, and a constant-bitrate file with a verified Info header maps linearly. Any
-//! other MP3 — including VBR without a seek table — yields no [`Layout`] so the caller counts
-//! decoded samples from the top instead of guessing.
+//! relies on a verified byte-to-time mapping. A file with a verified Xing or Info seek table maps
+//! through that table; any other MP3 — including an Info header without a seek table — yields no
+//! [`Layout`] so the caller counts decoded samples from the top instead of guessing.
 //!
 //! A graft lands on the first frame [`sync`] can vouch for, since the decoder would otherwise scan
 //! stray bytes for any format's marker.
@@ -42,7 +41,6 @@ pub struct Header {
     /// The two version bits, [`MPEG1`] for MPEG-1.
     version: u8,
     rate: u32,
-    bitrate: u32,
     mono: bool,
     /// The whole frame in bytes, header included.
     pub(crate) length: usize,
@@ -57,27 +55,7 @@ pub struct Layout {
     pub head: usize,
     /// Where the first frame of audio starts, past a Xing or Info frame.
     start: u64,
-    mapping: Mapping,
-}
-
-/// How time maps to bytes for a file whose frame layout has been verified.
-#[derive(Clone, Copy, Debug)]
-enum Mapping {
-    Toc(Toc),
-    Linear { end: u64 },
-}
-
-/// What a leading Xing or Info header frame declares about the stream.
-enum Tag {
-    Xing {
-        bytes: Option<u64>,
-        toc: Option<[u8; 100]>,
-    },
-    Info {
-        frames: Option<u64>,
-        bytes: Option<u64>,
-        toc: Option<[u8; 100]>,
-    },
+    toc: Toc,
 }
 
 /// A Xing table. Entry `i` is where `i` percent of the track starts, in 256ths of `bytes`
@@ -122,7 +100,6 @@ impl Header {
         Some(Self {
             version,
             rate,
-            bitrate,
             mono: fourth >> 6 == 0x03,
             length: (per_frame * bitrate / rate) as usize + usize::from((third >> 1) & 0x01),
         })
@@ -161,7 +138,7 @@ impl Layout {
     /// The layout of an MP3 file that `main` is downloading, once it knows the file's size and
     /// the start of the file has arrived. This waits for the start, bounded by the patience of
     /// a read. `None` for a track of no known length, a file that is not MP3, or an MP3 without a
-    /// verified byte-to-time mapping.
+    /// verified seek table.
     pub fn measure<B: Body>(main: &Stream<B>, length: Duration) -> Option<Self> {
         if length.is_zero() {
             return None;
@@ -174,25 +151,12 @@ impl Layout {
     /// The byte `at` is taken to fall on.
     pub fn byte(&self, at: Duration) -> u64 {
         let share = (at.as_secs_f64() / self.length.as_secs_f64()).clamp(0.0, 1.0);
-        let byte = match &self.mapping {
-            Mapping::Toc(toc) => toc.byte(share),
-            Mapping::Linear { end } => {
-                self.start + (end.saturating_sub(self.start) as f64 * share) as u64
-            }
-        };
-        byte.clamp(self.start, self.size)
+        self.toc.byte(share).clamp(self.start, self.size)
     }
 
     /// The time byte `from` is taken to fall on, the other way round from [`byte`](Self::byte).
     pub fn time(&self, from: u64) -> Duration {
-        let share = match &self.mapping {
-            Mapping::Toc(toc) => toc.share(from),
-            Mapping::Linear { end } if *end > self.start => {
-                from.saturating_sub(self.start) as f64 / (*end - self.start) as f64
-            }
-            Mapping::Linear { .. } => 0.0,
-        };
-        self.length.mul_f64(share.clamp(0.0, 1.0))
+        self.length.mul_f64(self.toc.share(from).clamp(0.0, 1.0))
     }
 }
 
@@ -252,8 +216,8 @@ pub fn sync(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Reads the start of an MP3 file of `size` bytes and `length`: the ID3 tags, the first frame
-/// after them, and a verified Xing/Info seek table or verified constant-bitrate Info tag. `None`
-/// while too little has arrived to say, and `Some(None)` when no verified mapping is present.
+/// after them, and a verified Xing or Info seek table. `None` while too little has arrived to
+/// say, and `Some(None)` when no verified seek table is present.
 fn scan(spool: &Spool, length: Duration, size: u64, complete: bool) -> Option<Option<Layout>> {
     let head = tags(spool)?;
     let wanted = head + SCAN_WINDOW;
@@ -265,46 +229,7 @@ fn scan(spool: &Spool, length: Duration, size: u64, complete: bool) -> Option<Op
     let frame = Header::parse(&window[skip..])?;
     let first = (head + skip) as u64;
     let start = (first + frame.length as u64).min(size);
-    let Some(found) = tag(&frame, window.get(skip..skip + frame.length)?) else {
-        return Some(None);
-    };
-    let (bytes, entries) = match found {
-        Tag::Xing { bytes, toc }
-        | Tag::Info {
-            bytes,
-            toc: toc @ Some(_),
-            ..
-        } => (bytes, toc),
-        Tag::Info {
-            frames,
-            bytes,
-            toc: None,
-        } => {
-            if !full {
-                return None;
-            }
-            if let (Some(frames), Some(bytes)) = (frames, bytes)
-                && first.checked_add(bytes).is_some_and(|end| end <= size)
-                && verified_cbr(
-                    &window[skip + frame.length..],
-                    &frame,
-                    frames,
-                    bytes,
-                    length,
-                )
-            {
-                return Some(Some(Layout {
-                    length,
-                    size,
-                    head,
-                    start,
-                    mapping: Mapping::Linear { end: first + bytes },
-                }));
-            }
-            return Some(None);
-        }
-    };
-    let Some(entries) = entries else {
+    let Some((bytes, entries)) = toc(&frame, window.get(skip..skip + frame.length)?) else {
         return Some(None);
     };
     let stream_bytes = bytes
@@ -318,53 +243,12 @@ fn scan(spool: &Spool, length: Duration, size: u64, complete: bool) -> Option<Op
         size,
         head,
         start,
-        mapping: Mapping::Toc(Toc {
+        toc: Toc {
             first,
             bytes: stream_bytes,
             entries,
-        }),
+        },
     }))
-}
-
-/// Verifies that an Info-tagged file's scanned audio frames, frame count, byte count, and
-/// declared duration all agree with a single constant bitrate.
-fn verified_cbr(audio: &[u8], info: &Header, frames: u64, bytes: u64, length: Duration) -> bool {
-    if frames == 0 || bytes <= info.length as u64 {
-        return false;
-    }
-    let Some(first_audio) = Header::parse(audio) else {
-        return false;
-    };
-    if !info.similar(&first_audio) {
-        return false;
-    }
-    let mut offset = first_audio.length;
-    while offset + 4 <= audio.len() {
-        if audio[offset..].starts_with(b"TAG") && audio.len() - offset == 128 {
-            break;
-        }
-        let Some(next) = Header::parse(&audio[offset..]) else {
-            return false;
-        };
-        if !first_audio.similar(&next) || next.bitrate != first_audio.bitrate {
-            return false;
-        }
-        offset = match offset.checked_add(next.length) {
-            Some(end) if end <= audio.len() => end,
-            _ => break,
-        };
-    }
-    let samples_per_frame = f64::from(first_audio.samples_per_frame());
-    let expected_duration = frames as f64 * samples_per_frame / f64::from(first_audio.rate);
-    let duration_slack = (length.as_secs_f64() * 0.02).max(2.0);
-    if (expected_duration - length.as_secs_f64()).abs() > duration_slack {
-        return false;
-    }
-    let expected_bytes = frames as f64 * (samples_per_frame / 8.0) * f64::from(first_audio.bitrate)
-        / f64::from(first_audio.rate);
-    let audio_bytes = (bytes - info.length as u64) as f64;
-    let byte_slack = (expected_bytes * 0.01).max((first_audio.length * 4) as f64);
-    (audio_bytes - expected_bytes).abs() <= byte_slack
 }
 
 /// Where the ID3v2 tags at the start of the file end, or zero without one. `None` while a tag
@@ -389,24 +273,22 @@ fn tags(spool: &Spool) -> Option<usize> {
     }
 }
 
-/// Parses a leading Xing or Info header frame, keeping any frame count, byte count, and monotonic
-/// seek table it carries.
-fn tag(frame: &Header, body: &[u8]) -> Option<Tag> {
+/// Parses a leading Xing or Info header frame's monotonic seek table and optional byte count.
+fn toc(frame: &Header, body: &[u8]) -> Option<(Option<u64>, [u8; 100])> {
     let at = 4 + frame.side_info();
     let kind = body.get(at..at + 4)?;
     if kind != b"Xing" && kind != b"Info" {
         return None;
     }
     let flags = u32::from_be_bytes(*body.get(at + 4..)?.first_chunk::<4>()?);
+    if flags & 0x04 == 0 {
+        return None;
+    }
     let mut field = at + 8;
-    let frames = match flags & 0x01 {
-        0 => None,
-        _ => {
-            let count = u32::from_be_bytes(*body.get(field..)?.first_chunk::<4>()?);
-            field += 4;
-            Some(u64::from(count))
-        }
-    };
+    if flags & 0x01 != 0 {
+        body.get(field..field + 4)?;
+        field += 4;
+    }
     let bytes = match flags & 0x02 {
         0 => None,
         _ => {
@@ -415,14 +297,9 @@ fn tag(frame: &Header, body: &[u8]) -> Option<Tag> {
             Some(u64::from(count))
         }
     };
-    let toc = (flags & 0x04 != 0)
-        .then(|| body.get(field..)?.first_chunk::<100>().copied())
-        .flatten()
-        .filter(|toc| toc.windows(2).all(|pair| pair[0] <= pair[1]) && toc[99] > toc[0]);
-    Some(match kind {
-        b"Xing" => Tag::Xing { bytes, toc },
-        _ => Tag::Info { frames, bytes, toc },
-    })
+    let entries = *body.get(field..)?.first_chunk::<100>()?;
+    (entries.windows(2).all(|pair| pair[0] <= pair[1]) && entries[99] > entries[0])
+        .then_some((bytes, entries))
 }
 
 #[cfg(test)]
@@ -504,7 +381,6 @@ mod tests {
         let header = Header::parse(&FRAME).unwrap();
         assert_eq!(header.length, LENGTH);
         assert_eq!(header.rate, 44100);
-        assert_eq!(header.bitrate, 128_000);
         let padded = Header::parse(&[0xff, 0xfb, 0x92, 0x00]).unwrap();
         assert_eq!(padded.length, LENGTH + 1);
         let mpeg2 = Header::parse(&[0xff, 0xf3, 0x80, 0xc0]).unwrap();
@@ -563,27 +439,53 @@ mod tests {
     }
 
     #[test]
-    fn a_verified_cbr_info_file_places_time_by_its_bytes() {
+    fn an_info_tag_without_toc_does_not_assume_linear_mapping() {
         let count = 100usize;
         let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
         let stream_bytes = ((count + 1) * LENGTH) as u32;
-        let mut file = id3(90);
-        file.extend(tag_frame(b"Info", count as u32, stream_bytes, false));
-        file.extend(frames(count));
-        let layout = scan(&spool(&file), duration, file.len() as u64, false)
-            .flatten()
-            .unwrap();
-        let start = 100 + LENGTH as u64;
-        assert_eq!(layout.start, start);
-        assert_eq!(layout.byte(Duration::ZERO), start);
-        assert_eq!(layout.byte(duration / 2), start + 50 * LENGTH as u64);
+        let mut cbr = id3(90);
+        cbr.extend(tag_frame(b"Info", count as u32, stream_bytes, false));
+        cbr.extend(frames(count));
         assert!(
-            layout
-                .time(start + 25 * LENGTH as u64)
-                .abs_diff(duration / 4)
-                < Duration::from_millis(2)
+            matches!(
+                scan(&spool(&cbr), duration, cbr.len() as u64, false),
+                Some(None)
+            ),
+            "Info without TOC must not assume linear mapping from a constant prefix"
         );
-        assert_eq!(layout.byte(Duration::from_secs(500)), file.len() as u64);
+
+        // Constant 128 kbit/s prefix past SCAN_WINDOW followed by balanced 64/192 kbit/s halves:
+        // the average bitrate and total byte count match 128 kbit/s, yet the bitrate changes late.
+        let prefix = 100usize;
+        let each = 900usize;
+        let total_frames = prefix + each * 2;
+        let late_duration = Duration::from_secs_f64(total_frames as f64 * 1152.0 / 44_100.0);
+        let late_bytes = ((1 + prefix) * LENGTH + each * (LENGTH_64 + LENGTH_192)) as u32;
+        let mut late = tag_frame(b"Info", total_frames as u32, late_bytes, false);
+        late.extend(frames(prefix));
+        let prefix_len = late.len();
+        assert!(prefix_len > SCAN_WINDOW);
+        late.extend(frames_of(FRAME_64, LENGTH_64, each));
+        late.extend(frames_of(FRAME_192, LENGTH_192, each));
+        assert!(
+            matches!(
+                scan(
+                    &spool(&late[..prefix_len]),
+                    late_duration,
+                    late.len() as u64,
+                    false
+                ),
+                Some(None)
+            ),
+            "partial Info file with constant prefix and no TOC must not assume linear mapping"
+        );
+        assert!(
+            matches!(
+                scan(&spool(&late), late_duration, late.len() as u64, true),
+                Some(None)
+            ),
+            "Info file with late bitrate change after scan window must not assume linear mapping"
+        );
     }
 
     #[test]

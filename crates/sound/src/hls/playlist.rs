@@ -64,30 +64,18 @@ impl Playlist {
     /// Refuses multivariant/master playlists, live or incomplete playlists missing
     /// `#EXT-X-ENDLIST`, low-latency partial segments, encrypted streams, byte-range playlists,
     /// discontinuities, invalid or misplaced `#EXT-X-MEDIA-SEQUENCE` tags, multiple or misplaced
-    /// initialization segments, missing `#EXTINF` durations, and empty playlists. Partial VOD
-    /// responses cut off before `#EXT-X-ENDLIST` classify as [`PlaylistError::Incomplete`].
+    /// initialization segments, missing `#EXTINF` durations, and empty playlists. Partial VOD or
+    /// untyped responses cut off before `#EXT-X-ENDLIST` (including mid-`#EXTINF`) classify as
+    /// [`PlaylistError::Incomplete`].
     pub(crate) fn parse(base_url: &Url, text: &str) -> std::result::Result<Self, PlaylistError> {
-        Self::parse_inner(base_url, text, false)
-    }
-
-    /// Parses a renewed playlist for an already-loaded VOD stream, classifying a missing
-    /// `#EXT-X-ENDLIST` (unless explicitly marked `EVENT`) as [`PlaylistError::Incomplete`].
-    pub(crate) fn parse_renewal(
-        base_url: &Url,
-        text: &str,
-    ) -> std::result::Result<Self, PlaylistError> {
-        Self::parse_inner(base_url, text, true)
-    }
-
-    fn parse_inner(
-        base_url: &Url,
-        text: &str,
-        known_vod: bool,
-    ) -> std::result::Result<Self, PlaylistError> {
         use PlaylistError::{Incomplete, Permanent};
 
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let mut lines = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .peekable();
 
         match lines.next() {
             Some("#EXTM3U") => {}
@@ -107,7 +95,7 @@ impl Playlist {
         let mut cursor = Duration::ZERO;
         let mut has_endlist = false;
 
-        for line in lines {
+        while let Some(line) = lines.next() {
             if let Some(tag) = line.strip_prefix('#') {
                 if !tag.starts_with("EXT") {
                     continue;
@@ -212,7 +200,18 @@ impl Playlist {
                             "hls playlist has consecutive EXTINF tags without a segment uri"
                         )));
                     }
-                    pending_duration = Some(parse_extinf(rest).map_err(Permanent)?);
+                    match parse_extinf(rest) {
+                        Ok(duration) => pending_duration = Some(duration),
+                        Err(error)
+                            if lines.peek().is_none()
+                                && !has_endlist
+                                && playlist_type != Some(PlaylistType::Event)
+                                && is_truncated_extinf(rest) =>
+                        {
+                            return Err(Incomplete(error));
+                        }
+                        Err(error) => return Err(Permanent(error)),
+                    }
                     continue;
                 }
                 continue;
@@ -240,15 +239,10 @@ impl Playlist {
         }
 
         if !has_endlist {
-            let retryable = match playlist_type {
-                Some(PlaylistType::Event) => false,
-                Some(PlaylistType::Vod) => true,
-                None => known_vod || pending_duration.is_some() || segments.is_empty(),
-            };
             let error = anyhow!("live or incomplete hls playlists are unsupported");
-            return Err(match retryable {
-                true => Incomplete(error),
-                false => Permanent(error),
+            return Err(match playlist_type {
+                Some(PlaylistType::Event) => Permanent(error),
+                Some(PlaylistType::Vod) | None => Incomplete(error),
             });
         }
         if pending_duration.is_some() {
@@ -356,6 +350,26 @@ fn parse_extinf(rest: &str) -> Result<Duration> {
         bail!("EXTINF segment duration is zero");
     }
     Ok(duration)
+}
+
+/// Whether `rest` after `#EXTINF:` can still be a truncated prefix of a valid positive duration.
+fn is_truncated_extinf(rest: &str) -> bool {
+    let raw = rest.trim();
+    if raw.is_empty() {
+        return true;
+    }
+    if raw.contains(',') || !raw.starts_with('0') {
+        return false;
+    }
+    let mut dots = 0usize;
+    raw.bytes().all(|byte| match byte {
+        b'0' => true,
+        b'.' => {
+            dots += 1;
+            dots <= 1
+        }
+        _ => false,
+    })
 }
 
 /// Validates `#EXT-X-KEY` attributes and refuses every method other than `METHOD=NONE`.
@@ -638,12 +652,28 @@ mod tests {
             ("#EXTM3U\n#EXT-X-VERSION:3\n", "header only"),
             ("#EXTM3U\n#EXTINF:4.0,\n", "truncated after extinf"),
             (
+                "#EXTM3U\n#EXTINF:4.0,\nseg0.mp3\n",
+                "untyped missing endlist",
+            ),
+            (
+                "#EXTM3U\n#EXTINF:4.0,\nseg0.mp3\n#EXTINF:",
+                "untyped cut inside final extinf",
+            ),
+            (
                 "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nseg0.mp3\n",
                 "vod missing endlist",
             ),
             (
                 "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n",
                 "vod truncated mid-entry",
+            ),
+            (
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nseg0.mp3\n#EXTINF:",
+                "vod cut inside final extinf",
+            ),
+            (
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nseg0.mp3\n#EXTINF:0.",
+                "vod cut inside fractional extinf",
             ),
         ];
         for (playlist, label) in incomplete_cases {
@@ -656,22 +686,32 @@ mod tests {
             );
         }
 
-        let untyped_no_endlist = "#EXTM3U\n#EXTINF:4.0,\nseg0.mp3\n";
-        assert!(matches!(
-            Playlist::parse(&base(), untyped_no_endlist),
-            Err(PlaylistError::Permanent(_))
-        ));
-        assert!(matches!(
-            Playlist::parse_renewal(&base(), untyped_no_endlist),
-            Err(PlaylistError::Incomplete(_))
-        ));
-
         let permanent_cases = [
             ("not a playlist", "missing header"),
             ("#EXTM3U\n#EXT-X-ENDLIST\n", "empty completed"),
             (
                 "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4.0,\nseg0.mp3\n",
                 "unfinished event",
+            ),
+            (
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:",
+                "event cut inside extinf",
+            ),
+            (
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:\nseg0.mp3\n#EXT-X-ENDLIST\n",
+                "malformed extinf in completed vod",
+            ),
+            (
+                "#EXTM3U\n#EXT-X-ENDLIST\n#EXTINF:",
+                "malformed extinf after leading endlist",
+            ),
+            (
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:abc",
+                "non-numeric final extinf",
+            ),
+            (
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:0.0,",
+                "zero extinf with comma",
             ),
             (
                 "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:4.0,\nseg0.mp3\n",
@@ -692,14 +732,7 @@ mod tests {
                     Playlist::parse(&base(), playlist),
                     Err(PlaylistError::Permanent(_))
                 ),
-                "expected Permanent on initial load for {label}"
-            );
-            assert!(
-                matches!(
-                    Playlist::parse_renewal(&base(), playlist),
-                    Err(PlaylistError::Permanent(_))
-                ),
-                "expected Permanent on renewal for {label}"
+                "expected Permanent for {label}"
             );
         }
     }

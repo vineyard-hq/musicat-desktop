@@ -311,6 +311,7 @@ pub(crate) struct HlsDecoder {
     channels: u16,
     sample_rate: u32,
     decoder: Option<rodio::Decoder<'static, Media>>,
+    first: Option<f32>,
     session: Option<SessionGuard>,
     epoch: u64,
     interrupted: bool,
@@ -347,18 +348,19 @@ impl Stream {
 
     fn open_in_epoch(&self, at: Duration, epoch: u64) -> Result<Decoded> {
         self.shared.check_open(epoch)?;
-        let (decoder, session) = match self.shared.locate(at) {
+        let (decoder, first, session) = match self.shared.locate(at) {
             Some((index, offset)) => {
-                let (decoder, session) = self.shared.open_at(index, offset, epoch)?;
-                (Some(decoder), session)
+                let (decoder, first, session) = self.shared.open_at(index, offset, epoch)?;
+                (Some(decoder), Some(first), session)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         Ok(Decoded::hls(HlsDecoder {
             shared: self.shared.clone(),
             channels: self.shared.channels,
             sample_rate: self.shared.sample_rate,
             decoder,
+            first,
             session,
             epoch,
             interrupted: false,
@@ -403,8 +405,11 @@ impl Stream {
             )
             .await?;
         let (probe_reader, _) = SegmentReader::new(init_bytes, first_segment, None);
-        let probe = build_decoder(shared.format, probe_reader)
+        let mut probe = build_decoder(shared.format, probe_reader)
             .context("hls stream could not be decoded from its initial segment")?;
+        probe
+            .next()
+            .context("hls initial segment contains no decoded audio")?;
         shared.channels = probe.channels().get();
         shared.sample_rate = probe.sample_rate().get();
 
@@ -795,7 +800,7 @@ impl Shared {
         };
 
         let (base_url, text) = manifest_res.map_err(RenewError::Source)?;
-        let fresh = match Playlist::parse_renewal(&base_url, &text) {
+        let fresh = match Playlist::parse(&base_url, &text) {
             Ok(playlist) => playlist,
             Err(PlaylistError::Incomplete(error)) => return Err(RenewError::Source(error)),
             Err(PlaylistError::Permanent(error)) => return Err(RenewError::Incompatible(error)),
@@ -888,7 +893,7 @@ impl Shared {
         index: usize,
         offset: Duration,
         open_epoch: u64,
-    ) -> Result<(rodio::Decoder<'static, Media>, Option<SessionGuard>)> {
+    ) -> Result<(rodio::Decoder<'static, Media>, f32, Option<SessionGuard>)> {
         let first = self.segment_blocking(index, open_epoch)?;
         let has_more = index + 1 < self.segment_count();
         let session = match has_more {
@@ -920,8 +925,8 @@ impl Shared {
         }
 
         self.check_open(open_epoch)?;
-        // Limit the trim to the selected segment. A truncated segment must
-        // never borrow audio from its successor to reach the requested time.
+        // Limit the trim and first-sample check to the selected segment. A truncated
+        // segment must never borrow audio from its successor to reach the requested time.
         if !offset.is_zero() {
             let frames = (offset.as_secs_f64() * f64::from(self.sample_rate)).round() as u64;
             let skip_samples = frames.saturating_mul(u64::from(self.channels));
@@ -935,13 +940,18 @@ impl Shared {
                 }
             }
         }
+        self.check_open(open_epoch)?;
+        let Some(first_sample) = decoder.next() else {
+            self.check_open(open_epoch)?;
+            bail!("hls audio ended before the seek target");
+        };
 
         self.check_open(open_epoch)?;
         streaming.store(true, Ordering::Release);
         if let Some(session) = &session {
             spawn_prefetch(self.clone(), session.queue.clone(), index + 1);
         }
-        Ok((decoder, session))
+        Ok((decoder, first_sample, session))
     }
 }
 
@@ -972,6 +982,7 @@ impl HlsDecoder {
     /// continuous decoder at the target segment and trimming the intra-segment offset.
     pub(crate) fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
         self.session = None;
+        self.first = None;
         self.interrupted = false;
         self.error = None;
         if self.shared.is_cancelled() {
@@ -987,8 +998,9 @@ impl HlsDecoder {
         };
 
         match self.shared.open_at(index, offset, open_epoch) {
-            Ok((decoder, session)) => {
+            Ok((decoder, first, session)) => {
                 self.decoder = Some(decoder);
+                self.first = Some(first);
                 self.session = session;
                 self.epoch = open_epoch;
                 Ok(())
@@ -1011,20 +1023,29 @@ impl HlsDecoder {
     pub(crate) fn take(&mut self, wanted: usize, gain: f32, mut samples: Vec<f32>) -> Vec<f32> {
         if self.shared.is_cancelled() {
             self.decoder = None;
+            self.first = None;
             self.session = None;
             return samples;
         }
         if self.shared.interrupt_epoch() != self.epoch {
             self.interrupted = true;
             self.decoder = None;
+            self.first = None;
             self.session = None;
+            return samples;
+        }
+        if wanted == 0 {
             return samples;
         }
         let Some(decoder) = &mut self.decoder else {
             return samples;
         };
         let before = samples.len();
-        for sample in decoder.by_ref().take(wanted) {
+        if let Some(first) = self.first.take() {
+            samples.push(first * gain);
+        }
+        let remaining = wanted - (samples.len() - before);
+        for sample in decoder.by_ref().take(remaining) {
             samples.push(sample * gain);
         }
         if samples.len() - before < wanted {
@@ -1045,6 +1066,7 @@ impl HlsDecoder {
                 }
             }
             self.decoder = None;
+            self.first = None;
             self.session = None;
         }
         samples
@@ -1412,8 +1434,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn truncated_segments_cannot_satisfy_an_in_range_seek() {
-        // 148 frames (~3.866 s) is within codec-padding tolerance of 4.0 s EXTINF,
-        // so it loads cleanly, yet seeking to 3.95 s must not borrow samples from segment 1.
+        // 147 frames (exactly 3.840 s at 44.1 kHz) is within codec-padding tolerance of 4.0 s
+        // EXTINF, so it loads cleanly. Seeking to 3.840 s (exact exhaustion) or 3.950 s (mid-skip)
+        // must fail instead of borrowing from segment 1 or confirming an immediate EOF.
         let base = Url::parse("https://cdn.test/truncated/playlist.m3u8").unwrap();
         let source = Arc::new(MockSource {
             base_url: base.clone(),
@@ -1422,19 +1445,60 @@ mod tests {
             manifest_fn: Box::new(move |_| {
                 Ok((base.clone(), synthetic_mp3_playlist(2, 4.0, "v1")))
             }),
-            segment_fn: Box::new(|_| Ok(synthetic_mp3_segment(148, 1))),
+            segment_fn: Box::new(|_| Ok(synthetic_mp3_segment(147, 1))),
         });
         let stream = Stream::load(source).await.unwrap();
-        assert!(stream.open_at(Duration::from_millis(3_950)).is_err());
-        assert!(
-            stream
-                .open()
-                .unwrap()
-                .try_seek(Duration::from_millis(3_950))
-                .is_err()
-        );
-        assert!(stream.open_at(Duration::from_millis(7_950)).is_err());
-        assert!(stream.open_at(stream.duration()).is_ok());
+        tokio::task::spawn_blocking(move || {
+            for target in [
+                Duration::from_millis(3_840),
+                Duration::from_millis(3_950),
+                Duration::from_millis(7_840),
+                Duration::from_millis(7_950),
+            ] {
+                assert!(stream.open_at(target).is_err(), "open_at({target:?})");
+                assert!(
+                    stream.open().unwrap().try_seek(target).is_err(),
+                    "try_seek({target:?})"
+                );
+            }
+
+            // Seeking one stereo frame (2 samples) before the end of the final segment confirms
+            // and retains that first sample without losing it.
+            let mut tail = stream.open_at(Duration::from_micros(7_839_977)).unwrap();
+            assert!(tail.take(0, 1.0, Vec::new()).is_empty());
+            let mut tail_samples = 0usize;
+            loop {
+                let batch = tail.take(16, 1.0, Vec::new());
+                if batch.is_empty() {
+                    break;
+                }
+                tail_samples += batch.len();
+            }
+            assert_eq!(tail_samples, 2);
+            assert!(tail.error().is_none());
+
+            // Seeking one stereo frame before the end of segment 0 retains both samples and
+            // continues decoding seamlessly into segment 1.
+            let mut seam = stream.open_at(Duration::from_micros(3_839_977)).unwrap();
+            assert_eq!(seam.take(1, 1.0, Vec::new()).len(), 1);
+            assert_eq!(seam.take(1, 1.0, Vec::new()).len(), 1);
+            let mut rest = 0usize;
+            loop {
+                let batch = seam.take(4096, 1.0, Vec::new());
+                if batch.is_empty() {
+                    break;
+                }
+                rest += batch.len();
+            }
+            assert_eq!(rest, 147 * 1152 * 2);
+            assert!(seam.error().is_none());
+
+            // Explicit end-of-playlist seek stays valid and ends cleanly.
+            let mut end = stream.open_at(stream.duration()).unwrap();
+            assert!(end.take(16, 1.0, Vec::new()).is_empty());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1559,10 +1623,11 @@ mod tests {
             let _ = fetches_before;
 
             // Force LRU eviction across 12 distinct segments and verify cache limits stay bounded.
+            // Seek to the timestamps in the six-decimal EXTINF entries. Rounding
+            // the exact frame duration after multiplication lands in the previous segment.
+            let segment = Duration::from_micros((seg_secs * 1e6).round() as u64);
             for idx in 10..22 {
-                decoded
-                    .try_seek(Duration::from_secs_f64(idx as f64 * seg_secs))
-                    .unwrap();
+                decoded.try_seek(segment * idx).unwrap();
                 let chunk = decoded.take(1024, 1.0, Vec::new());
                 assert_eq!(chunk.len(), 1024);
             }
@@ -1988,7 +2053,7 @@ mod tests {
         let target_stream = stream.clone();
         tokio::task::spawn_blocking(move || {
             let mut target = target_stream
-                .open_at(Duration::from_secs_f64(7.0 * seg_secs))
+                .open_at(7 * Duration::from_micros((seg_secs * 1e6).round() as u64))
                 .unwrap();
             assert_eq!(target.take(4096, 1.0, Vec::new()).len(), 4096);
             assert!(!target.is_interrupted());
@@ -2070,7 +2135,7 @@ mod tests {
         let base = Url::parse("https://cdn.test/bad/playlist.m3u8").unwrap();
         for playlist in [
             "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:4.0,\nseg_0.mp3\n#EXT-X-ENDLIST\n",
-            "#EXTM3U\n#EXTINF:4.0,\nseg_0.mp3\n",
+            "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4.0,\nseg_0.mp3\n",
             "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nvar.m3u8\n#EXT-X-ENDLIST\n",
         ] {
             let base = base.clone();
@@ -2455,6 +2520,69 @@ mod tests {
                 .is_err()
         );
         assert_eq!(event_source.manifest_count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn truncated_extinf_and_untyped_missing_endlist_retry_within_budget() {
+        let seg_secs = 20.0 * 1152.0 / 44_100.0;
+        let seg_bytes = synthetic_mp3_segment(20, 15);
+        let base = Url::parse("https://cdn.test/partial-retry/playlist.m3u8").unwrap();
+        let config = fast_config(4, 1024 * 1024, 1);
+
+        // Both a VOD manifest cut inside its final `#EXTINF:` and an untyped manifest missing
+        // `#EXT-X-ENDLIST` recover when a bounded retry returns the complete manifest.
+        for partial in [
+            format!(
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{seg_secs:.6},\nseg_0.mp3?sig=v1\n#EXTINF:"
+            ),
+            format!("#EXTM3U\n#EXTINF:{seg_secs:.6},\nseg_0.mp3?sig=v1\n"),
+        ] {
+            let source_base = base.clone();
+            let seg_ok = seg_bytes.clone();
+            let source = Arc::new(MockSource {
+                base_url: source_base.clone(),
+                manifest_calls: AtomicUsize::new(0),
+                segment_calls: Mutex::new(Vec::new()),
+                manifest_fn: Box::new(move |call| match call {
+                    0 => Ok((source_base.clone(), partial.clone())),
+                    _ => Ok((
+                        source_base.clone(),
+                        synthetic_mp3_playlist(2, seg_secs, "v1"),
+                    )),
+                }),
+                segment_fn: Box::new(move |_| Ok(seg_ok.clone())),
+            });
+            let stream = Stream::load_with_config(source.clone(), config)
+                .await
+                .unwrap();
+            assert_eq!(source.manifest_count(), 2);
+            assert_eq!(stream.shared.segment_count(), 2);
+        }
+
+        // If every retry stays incomplete or untyped without `#EXT-X-ENDLIST`, loading fails at
+        // the configured retry budget without fetching or playing any segment.
+        for incomplete in [
+            format!(
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{seg_secs:.6},\nseg_0.mp3\n#EXTINF:"
+            ),
+            format!("#EXTM3U\n#EXTINF:{seg_secs:.6},\nseg_0.mp3\n"),
+        ] {
+            let source_base = base.clone();
+            let source = Arc::new(MockSource {
+                base_url: source_base.clone(),
+                manifest_calls: AtomicUsize::new(0),
+                segment_calls: Mutex::new(Vec::new()),
+                manifest_fn: Box::new(move |_| Ok((source_base.clone(), incomplete.clone()))),
+                segment_fn: Box::new(|_| Ok(Bytes::new())),
+            });
+            assert!(
+                Stream::load_with_config(source.clone(), config)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(source.manifest_count(), 1 + config.initial_manifest_retries);
+            assert!(source.fetched_paths().is_empty());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

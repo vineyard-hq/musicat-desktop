@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use sealed::Sealed;
 
@@ -407,6 +407,9 @@ struct Buffered<B> {
 struct Shared<B> {
     state: Mutex<Buffered<B>>,
     filled: Condvar,
+    /// Dropping the last strong handle closes this channel so [`pump`] aborts any pending
+    /// `Source::chunk` read or retry immediately.
+    _stop: Option<oneshot::Sender<()>>,
 }
 
 impl<B: Body> Shared<B> {
@@ -537,6 +540,13 @@ impl<B: Body> Stream<B> {
                 .map(|error| format!("cannot keep the track: {error}")),
         };
         let complete = failed.is_some();
+        let (stop, stopped) = match complete {
+            true => (None, None),
+            false => {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some(rx))
+            }
+        };
         let shared = Arc::new(Shared {
             state: Mutex::new(Buffered {
                 spool,
@@ -546,10 +556,11 @@ impl<B: Body> Stream<B> {
                 body,
             }),
             filled: Condvar::new(),
+            _stop: stop,
         });
         let (progress, arrived) = watch::channel(head.len());
-        if !complete {
-            tokio::spawn(pump(source, Arc::downgrade(&shared), progress));
+        if let Some(stopped) = stopped {
+            tokio::spawn(pump(source, Arc::downgrade(&shared), progress, stopped));
         }
         Self {
             shared,
@@ -722,6 +733,7 @@ impl<B: Body> Stream<B> {
                 body,
             }),
             filled: Condvar::new(),
+            _stop: None,
         });
         let (_, arrived) = watch::channel(0usize);
         Self {
@@ -780,10 +792,16 @@ async fn pump<S: Source, B: Body>(
     mut source: S,
     weak: Weak<Shared<B>>,
     progress: watch::Sender<usize>,
+    mut stopped: oneshot::Receiver<()>,
 ) {
     let mut staged = Vec::new();
     loop {
-        let chunk = match source.chunk().await {
+        let chunk = tokio::select! {
+            biased;
+            _ = &mut stopped => return,
+            chunk = source.chunk() => chunk,
+        };
+        let chunk = match chunk {
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
                 if let Some(shared) = weak.upgrade() {
@@ -1115,6 +1133,102 @@ mod tests {
         assert!(handle.prepare_seek().open(position(frames)).is_err());
         let mut last = handle.prepare_seek().open(position(frames - 1)).unwrap();
         assert_eq!(last.take(8, 1.0, Vec::new()).len(), 2);
+    }
+
+    #[test]
+    fn progressive_explicit_end_seek_finishes_cleanly_without_waiting_and_preserves_errors() {
+        use crate::decode::{Interrupter, Progressive};
+
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
+        frame.resize(417, 0);
+
+        // 1. Fully downloaded track shorter than its declared duration: explicit seeks at or past
+        //    the declared end finish cleanly at EOF, while in-range exhaustion still fails.
+        let complete = stream(Plain, None);
+        feed(&complete, &frame.repeat(40));
+        finish(&complete, None);
+        let handle = Interrupter::Progressive(Arc::new(Progressive::new(
+            "test",
+            "end-complete".to_owned(),
+            Duration::from_secs(4),
+            complete,
+            None,
+        )));
+        for target in [Duration::from_secs(4), Duration::from_secs(5)] {
+            let mut decoder = handle.prepare_seek().open(target).unwrap();
+            assert_eq!(decoder.channels(), 2);
+            assert_eq!(decoder.sample_rate(), 44_100);
+            assert!(decoder.take(4096, 1.0, Vec::new()).is_empty());
+            assert!(!decoder.is_interrupted());
+            assert!(decoder.error().is_none());
+        }
+        assert!(handle.prepare_seek().open(Duration::from_secs(2)).is_err());
+
+        // 2. Incomplete download: an explicit end seek finishes immediately without waiting for
+        //    the rest of the track, and later in-range seeks still play.
+        let incomplete = stream(Plain, Some(200_000));
+        feed(&incomplete, &frame.repeat(40));
+        let handle = Interrupter::Progressive(Arc::new(Progressive::new(
+            "test",
+            "end-incomplete".to_owned(),
+            Duration::from_secs(10),
+            incomplete,
+            None,
+        )));
+        let mut at_end = handle.prepare_seek().open(Duration::from_secs(10)).unwrap();
+        assert!(at_end.take(4096, 1.0, Vec::new()).is_empty());
+        assert!(!at_end.is_interrupted());
+        assert!(at_end.error().is_none());
+        let mut start = handle.prepare_seek().open(Duration::ZERO).unwrap();
+        assert_eq!(start.take(4096, 1.0, Vec::new()).len(), 4096);
+
+        // 3. Failed download: an explicit end seek surfaces the download error rather than clean
+        //    EOF.
+        let broken = stream(Plain, Some(200_000));
+        feed(&broken, &frame.repeat(40));
+        finish(&broken, Some("connection reset by peer".to_owned()));
+        let handle = Interrupter::Progressive(Arc::new(Progressive::new(
+            "test",
+            "end-broken".to_owned(),
+            Duration::from_secs(10),
+            broken,
+            None,
+        )));
+        let error = handle
+            .prepare_seek()
+            .open(Duration::from_secs(10))
+            .err()
+            .expect("broken download must not turn into clean EOF");
+        assert!(
+            format!("{error:#}").contains("connection reset by peer"),
+            "expected download error, got: {error:#}"
+        );
+
+        // 4. Unknown duration (zero): does not treat seeks as past-end.
+        let unknown = stream(Plain, None);
+        feed(&unknown, &frame.repeat(40));
+        finish(&unknown, None);
+        let handle = Interrupter::Progressive(Arc::new(Progressive::new(
+            "test",
+            "end-unknown".to_owned(),
+            Duration::ZERO,
+            unknown,
+            None,
+        )));
+        let mut decoder = handle.prepare_seek().open(Duration::ZERO).unwrap();
+        let mut drained = 0usize;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        assert!(
+            drained > 80_000,
+            "unknown-duration start must play: {drained}"
+        );
+        assert!(handle.prepare_seek().open(Duration::from_secs(2)).is_err());
     }
 
     #[test]
@@ -1628,5 +1742,132 @@ mod tests {
         go.send(()).unwrap();
         let read = reading.join().unwrap();
         assert_eq!(read, [&b"opened"[..], &[0; 10]].concat());
+    }
+
+    #[tokio::test]
+    async fn dropping_unprimed_stream_aborts_pending_read_without_stopping_shared_clones() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropSignal(Option<oneshot::Sender<()>>);
+
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        struct Stalled {
+            first: Option<Bytes>,
+            stalled: Option<oneshot::Sender<()>>,
+            read_dropped: Option<oneshot::Sender<()>>,
+            _source_dropped: DropSignal,
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl Source for Stalled {
+            async fn chunk(&mut self) -> Result<Option<Bytes>> {
+                if let Some(first) = self.first.take() {
+                    return Ok(Some(first));
+                }
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                let _guard = DropSignal(self.read_dropped.take());
+                if let Some(tx) = self.stalled.take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending().await
+            }
+        }
+
+        // 1. Dropping the only unprimed stream aborts the in-flight chunk read and drops the
+        //    source immediately.
+        let (stalled_tx, stalled_rx) = oneshot::channel();
+        let (read_dropped_tx, read_dropped_rx) = oneshot::channel();
+        let (source_dropped_tx, source_dropped_rx) = oneshot::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let source = Stalled {
+            first: Some(Bytes::from_static(b"head")),
+            stalled: Some(stalled_tx),
+            read_dropped: Some(read_dropped_tx),
+            _source_dropped: DropSignal(Some(source_dropped_tx)),
+            attempts: attempts.clone(),
+        };
+        let stream = Stream::pulling(source, Some(PREROLL as u64 * 2), Plain);
+        let mut weak = stream.downgrade();
+        tokio::time::timeout(Duration::from_secs(2), stalled_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stream.primed())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(2), read_dropped_rx)
+            .await
+            .expect("pending source read must abort when unprimed spool drops")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), source_dropped_rx)
+            .await
+            .expect("source must drop when unprimed spool drops")
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(weak.upgrade().is_none());
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), weak.finished())
+                .await
+                .unwrap()
+        );
+
+        // 2. Dropping an unprimed handle while a shared clone remains alive keeps the download
+        //    running to completion.
+        struct TrackedChunks {
+            chunks: tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for TrackedChunks {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Source for TrackedChunks {
+            async fn chunk(&mut self) -> Result<Option<Bytes>> {
+                Ok(self.chunks.recv().await)
+            }
+        }
+
+        let (respond, chunks) = tokio::sync::mpsc::unbounded_channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = Stream::pulling(
+            TrackedChunks {
+                chunks,
+                dropped: dropped.clone(),
+            },
+            Some(PREROLL as u64 * 2),
+            Plain,
+        );
+        let kept = stream.clone();
+        respond.send(Bytes::from_static(b"part1-")).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stream.primed())
+                .await
+                .is_err()
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "kept clone must prevent download cancellation"
+        );
+        respond.send(Bytes::from_static(b"part2")).unwrap();
+        drop(respond);
+        tokio::time::timeout(Duration::from_secs(2), kept.finished())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        kept.reader().read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"part1-part2");
     }
 }

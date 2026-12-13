@@ -61,7 +61,7 @@ impl SegmentQueue {
     /// Publishes the active segment recovery deadline so a blocked reader waits on the same bound.
     pub(crate) fn set_deadline(&self, deadline: Option<Instant>) {
         let mut state = lock(&self.state);
-        if state.cancelled {
+        if state.cancelled || state.error.is_some() || state.eof {
             return;
         }
         state.deadline = deadline;
@@ -101,7 +101,7 @@ impl SegmentQueue {
             let notified = self.space_ready.notified();
             {
                 let state = lock(&self.state);
-                if state.cancelled {
+                if state.cancelled || state.error.is_some() || state.eof {
                     return false;
                 }
                 if state.ready.len() < self.capacity {
@@ -125,10 +125,10 @@ impl SegmentQueue {
         }
     }
 
-    /// Pushes one prefetched segment onto the queue, returning `false` if already cancelled.
+    /// Pushes one prefetched segment onto the queue, returning `false` if closed or failed.
     pub(crate) fn push(&self, segment: Bytes) -> bool {
         let mut state = lock(&self.state);
-        if state.cancelled {
+        if state.cancelled || state.error.is_some() || state.eof {
             return false;
         }
         state.deadline = None;
@@ -433,5 +433,45 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(queue.error().is_some());
         assert!(*cancel_rx.borrow());
+    }
+
+    #[test]
+    fn rejects_late_push_after_timeout_while_draining_buffered_data_before_error() {
+        // After a terminal reader timeout, late pushes are rejected and cannot mask the timeout.
+        let queue = Arc::new(SegmentQueue::new(2, Duration::from_millis(20)));
+        let (mut reader, streaming) =
+            SegmentReader::new(None, Bytes::from_static(b"a"), Some(queue.clone()));
+        let mut buf = [0u8; 4];
+        assert_eq!(reader.read(&mut buf).unwrap(), 1);
+        streaming.store(true, Ordering::Release);
+
+        let err = reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let timeout = queue.error();
+        assert!(timeout.as_deref().is_some_and(|e| e.contains("timed out")));
+
+        assert!(!queue.push(Bytes::from_static(b"late")));
+        assert_eq!(queue.error(), timeout);
+        assert!(reader.read(&mut buf).is_err());
+        assert_eq!(queue.error(), timeout);
+
+        // Segments buffered before a producer fetch error still drain, while later pushes fail.
+        let buffered = Arc::new(SegmentQueue::new(2, TEST_PATIENCE));
+        let (mut reader, streaming) =
+            SegmentReader::new(None, Bytes::from_static(b"a"), Some(buffered.clone()));
+        assert_eq!(reader.read(&mut buf).unwrap(), 1);
+        streaming.store(true, Ordering::Release);
+
+        assert!(buffered.push(Bytes::from_static(b"bc")));
+        buffered.finish_error("502 bad gateway".to_owned());
+        assert!(!buffered.push(Bytes::from_static(b"de")));
+
+        assert_eq!(reader.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"bc");
+        assert!(buffered.error().is_none());
+
+        let err = reader.read(&mut buf).unwrap_err();
+        assert!(err.to_string().contains("502 bad gateway"));
+        assert_eq!(buffered.error().as_deref(), Some("502 bad gateway"));
     }
 }

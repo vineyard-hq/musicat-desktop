@@ -92,6 +92,39 @@ impl Progressive {
         ensure!(!cancel.cancelled(), "progressive seek interrupted");
         let mut stream = self.stream.clone();
         stream.cancel = Some(cancel.clone());
+        if !self.duration.is_zero() && at >= self.duration {
+            if let Some(reason) = stream.failed() {
+                bail!("{reason}");
+            }
+            let error = ReadError::default();
+            let tracked = TrackedReader {
+                reader: stream.reader(),
+                cancel: cancel.clone(),
+                error: error.clone(),
+            };
+            let Some(decoder) = ranged::forward(self.name, &self.id, tracked) else {
+                ensure!(!cancel.cancelled(), "progressive seek interrupted");
+                bail!(
+                    "{}",
+                    error
+                        .get()
+                        .map_or("cannot open progressive audio", String::as_str)
+                );
+            };
+            ensure!(!cancel.cancelled(), "progressive seek interrupted");
+            if let Some(reason) = error.get().cloned().or_else(|| stream.failed()) {
+                bail!("{reason}");
+            }
+            return Ok(Decoded {
+                inner: Inner::Trimmed(Trimmed::new(decoder, Duration::ZERO, Some(Duration::ZERO))),
+                progressive: Some(ProgressiveState {
+                    file: self,
+                    cancel,
+                    reader_error: error,
+                    error: None,
+                }),
+            });
+        }
         // A range probe can be discarded and retried. Only the last reader
         // opened by the selected path owns the decoder's terminal error.
         let mut error = ReadError::default();
@@ -125,7 +158,7 @@ impl Progressive {
             }
         };
         let mut trimmed = Trimmed::new(decoder, skip, None);
-        let reached = trimmed.prime(at < self.duration, || cancel.cancelled());
+        let reached = trimmed.prime(|| cancel.cancelled());
         ensure!(!cancel.cancelled(), "progressive seek interrupted");
         if reached.is_none() {
             if let Some(reason) = error.get() {

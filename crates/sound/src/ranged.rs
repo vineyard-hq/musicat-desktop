@@ -655,9 +655,9 @@ impl<B: Body> File<B> {
     /// Opens a decoder with `open` at `at` in a track of `length` that `main` is still
     /// downloading, and says where it starts. FLAC and Ogg frames carry their time, so the
     /// decoder lands on `at` exactly. An MP3 frame does not, so it takes the range shortcut only
-    /// when a verified seek table or verified constant-bitrate Info header maps `at` to a byte;
-    /// any other MP3, or a position the download has nearly reached, returns `None` so the caller
-    /// counts decoded samples from the top.
+    /// when a verified Xing or Info seek table maps `at` to a byte; any other MP3, or a position
+    /// the download has nearly reached, returns `None` so the caller counts decoded samples from
+    /// the top.
     ///
     /// `None` leaves the caller to open the file the way it would without a reach, as it does
     /// for a seek to the top or into a track already whole.
@@ -1220,5 +1220,175 @@ mod tests {
             "healthy active ranged reader must not inherit main failure: {:?}",
             decoder.error()
         );
+    }
+
+    /// An Info header frame without a seek table carrying `frames` and `bytes`.
+    fn info_frame_without_toc(frames: u32, bytes: u32) -> Vec<u8> {
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
+        frame.resize(4 + 32, 0);
+        frame.extend(b"Info");
+        frame.extend(0x03u32.to_be_bytes());
+        frame.extend(frames.to_be_bytes());
+        frame.extend(bytes.to_be_bytes());
+        frame.resize(417, 0);
+        frame
+    }
+
+    #[test]
+    fn info_header_without_toc_with_late_bitrate_change_counts_samples() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let prefix_frames = 50usize;
+        let each_half = 150usize;
+        let total_frames = prefix_frames + each_half * 2;
+        let duration = Duration::from_secs_f64(total_frames as f64 * 1152.0 / 44_100.0);
+        let prefix_audio = mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, prefix_frames);
+        let slow_half = mp3_frames([0xff, 0xfb, 0x50, 0x00], 208, each_half);
+        let fast_half = mp3_frames([0xff, 0xfb, 0xb0, 0x00], 626, each_half);
+        let total_bytes = (417 + prefix_audio.len() + slow_half.len() + fast_half.len()) as u64;
+
+        let mut prefix = info_frame_without_toc(total_frames as u32, total_bytes as u32);
+        prefix.extend(&prefix_audio);
+        assert!(prefix.len() > 16 * 1024);
+
+        let range_starts = Arc::new(AtomicUsize::new(0));
+        let download = Stream::manual(Plain, Some(total_bytes));
+        download.push(&prefix);
+        let file = {
+            let _entered = runtime.enter();
+            let starts = range_starts.clone();
+            let reach = Reach::new("test", "info-late-vbr", move |_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                (
+                    Address::new(
+                        "test",
+                        reqwest::Client::new(),
+                        "http://127.0.0.1:1/unused".to_owned(),
+                    ),
+                    Plain,
+                )
+            })
+            .nearby(1024);
+            File::detect(&download, reach)
+        };
+        assert!(file.is_some());
+
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            "info-late-vbr".to_owned(),
+            duration,
+            download.clone(),
+            file,
+        ));
+        let handle = Interrupter::Progressive(progressive);
+        let seek = handle.prepare_seek();
+        let opener = std::thread::spawn(move || seek.open(duration / 2));
+        download.push(&slow_half);
+        download.push(&fast_half);
+        download.finish_test(None);
+
+        let mut decoder = opener.join().unwrap().unwrap();
+        assert_eq!(range_starts.load(Ordering::SeqCst), 0);
+        let mut drained = 0usize;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        // True midpoint leaves ~175 frames (~403,200 samples); a linear byte shortcut over the
+        // constant 128 kbit/s prefix would jump into the 192 kbit/s tail and leave ~117 frames
+        // (~270,000 samples).
+        assert!(
+            (385_000..408_000).contains(&drained),
+            "unexpected remaining sample count: {drained}"
+        );
+        assert!(!decoder.is_interrupted());
+        assert!(decoder.error().is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_unprimed_stream_cancels_retrying_source_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::sync::oneshot;
+
+        struct DropSignal(Option<oneshot::Sender<()>>);
+
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        struct Retrying {
+            first: Option<Bytes>,
+            attempts: Arc<AtomicUsize>,
+            entered_wait: Option<oneshot::Sender<()>>,
+            wait_aborted: Option<oneshot::Sender<()>>,
+            _source_dropped: DropSignal,
+        }
+
+        impl stream::Source for Retrying {
+            async fn chunk(&mut self) -> Result<Option<Bytes>> {
+                if let Some(first) = self.first.take() {
+                    return Ok(Some(first));
+                }
+                let mut backoff = Backoff::new("test");
+                let _aborted = DropSignal(self.wait_aborted.take());
+                loop {
+                    self.attempts.fetch_add(1, Ordering::SeqCst);
+                    if let Some(tx) = self.entered_wait.take() {
+                        let _ = tx.send(());
+                    }
+                    backoff.wait(anyhow!("connection reset")).await?;
+                }
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (aborted_tx, aborted_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let source = Retrying {
+            first: Some(Bytes::from_static(b"head")),
+            attempts: attempts.clone(),
+            entered_wait: Some(entered_tx),
+            wait_aborted: Some(aborted_tx),
+            _source_dropped: DropSignal(Some(dropped_tx)),
+        };
+        let stream = Stream::pulling(source, Some(stream::PREROLL as u64 * 2), Plain);
+        let mut weak = stream.downgrade();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stream.primed())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(2), aborted_rx)
+            .await
+            .expect("dropping unprimed stream must cancel in-flight Backoff::wait")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("dropping unprimed stream must drop retrying source")
+            .unwrap();
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), weak.finished())
+                .await
+                .unwrap()
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

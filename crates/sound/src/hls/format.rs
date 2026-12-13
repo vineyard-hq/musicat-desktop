@@ -20,6 +20,20 @@ const MP3_PADDING_FRAMES: u32 = 4;
 const MP3_MIN_DURATION_TOLERANCE: Duration = Duration::from_millis(150);
 /// Maximum relative duration shortfall tolerated in long packed MP3 segments.
 const MP3_MAX_RELATIVE_TOLERANCE: Duration = Duration::from_millis(500);
+/// Bitmask of defined Xing/Info header flags (frames, bytes, TOC, quality).
+const XING_FLAGS_MASK: u32 = 0x0f;
+/// Xing/Info flag indicating a 4-byte frame count.
+const XING_FLAG_FRAMES: u32 = 0x01;
+/// Xing/Info flag indicating a 4-byte stream byte count.
+const XING_FLAG_BYTES: u32 = 0x02;
+/// Xing/Info flag indicating a 100-byte monotonic seek table.
+const XING_FLAG_TOC: u32 = 0x04;
+/// Xing/Info flag indicating a 4-byte quality value (`0..=100`).
+const XING_FLAG_QUALITY: u32 = 0x08;
+/// Byte offset of a Fraunhofer VBRI header from the start of its MPEG frame.
+const VBRI_OFFSET: usize = 36;
+/// Fixed length of a Fraunhofer VBRI header before its TOC table.
+const VBRI_HEADER_LEN: usize = 26;
 /// Maximum nesting depth inspected inside an fMP4 `moov` box.
 const MAX_MP4_DEPTH: usize = 10;
 /// Standard MPEG-TS packet length in bytes.
@@ -251,7 +265,8 @@ fn validate_mp3_frames(audio: &[u8], expected_duration: Duration) -> Result<(), 
     Ok(())
 }
 
-/// Drop a segment's silent Xing/Info/VBRI frame only when audio follows.
+/// Drop a segment's silent Xing/Info/VBRI metadata frame only when its tag is structurally valid
+/// and audio follows.
 fn strip_leading_vbr_tag_frame(bytes: Bytes) -> Bytes {
     let Some(header) = mp3::Header::parse(&bytes) else {
         return bytes;
@@ -260,16 +275,101 @@ fn strip_leading_vbr_tag_frame(bytes: Bytes) -> Bytes {
     if frame_len >= bytes.len() {
         return bytes;
     }
-    let side_info = header.side_info();
-    let is_xing_or_info = matches!(
-        bytes.get(4 + side_info..8 + side_info),
-        Some(b"Xing" | b"Info")
-    );
-    let is_vbri = bytes.get(36..40) == Some(b"VBRI");
-    match is_xing_or_info || is_vbri {
+    let frame = &bytes[..frame_len];
+    match is_xing_or_info_frame(frame, &header) || is_vbri_frame(frame, &header) {
         true => bytes.slice(frame_len..),
         false => bytes,
     }
+}
+
+/// Whether `frame` is a silent MPEG Layer III frame carrying a structurally valid Xing/Info tag.
+fn is_xing_or_info_frame(frame: &[u8], header: &mp3::Header) -> bool {
+    let crc = usize::from(frame[1] & 0x01 == 0) * 2;
+    let side_start = 4 + crc;
+    let at = side_start + header.side_info();
+    let Some(side_info) = frame.get(side_start..at) else {
+        return false;
+    };
+    if side_info.iter().any(|&byte| byte != 0) {
+        return false;
+    }
+    if !matches!(frame.get(at..at + 4), Some(b"Xing" | b"Info")) {
+        return false;
+    }
+    let Some(flags_bytes) = frame.get(at + 4..).and_then(<[u8]>::first_chunk::<4>) else {
+        return false;
+    };
+    let flags = u32::from_be_bytes(*flags_bytes);
+    if flags == 0 || flags & !XING_FLAGS_MASK != 0 {
+        return false;
+    }
+    let mut cursor = at + 8;
+    if flags & XING_FLAG_FRAMES != 0 {
+        if cursor + 4 > frame.len() {
+            return false;
+        }
+        cursor += 4;
+    }
+    if flags & XING_FLAG_BYTES != 0 {
+        if cursor + 4 > frame.len() {
+            return false;
+        }
+        cursor += 4;
+    }
+    if flags & XING_FLAG_TOC != 0 {
+        let Some(toc) = frame.get(cursor..cursor + 100) else {
+            return false;
+        };
+        if !toc.is_sorted() {
+            return false;
+        }
+        cursor += 100;
+    }
+    if flags & XING_FLAG_QUALITY != 0 {
+        let Some(quality_bytes) = frame.get(cursor..).and_then(<[u8]>::first_chunk::<4>) else {
+            return false;
+        };
+        if u32::from_be_bytes(*quality_bytes) > 100 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `frame` is a silent MPEG Layer III frame carrying a structurally valid VBRI tag.
+fn is_vbri_frame(frame: &[u8], header: &mp3::Header) -> bool {
+    let crc = usize::from(frame[1] & 0x01 == 0) * 2;
+    let side_start = 4 + crc;
+    if side_start + header.side_info() > VBRI_OFFSET {
+        return false;
+    }
+    let Some(prefix) = frame.get(side_start..VBRI_OFFSET) else {
+        return false;
+    };
+    if prefix.iter().any(|&byte| byte != 0) {
+        return false;
+    }
+    let Some(vbri) = frame.get(VBRI_OFFSET..VBRI_OFFSET + VBRI_HEADER_LEN) else {
+        return false;
+    };
+    if &vbri[..4] != b"VBRI" {
+        return false;
+    }
+    let version = u16::from_be_bytes([vbri[4], vbri[5]]);
+    let stream_bytes = u32::from_be_bytes([vbri[10], vbri[11], vbri[12], vbri[13]]);
+    let frames = u32::from_be_bytes([vbri[14], vbri[15], vbri[16], vbri[17]]);
+    let toc_entries = u16::from_be_bytes([vbri[18], vbri[19]]);
+    let toc_scale = u16::from_be_bytes([vbri[20], vbri[21]]);
+    let entry_bytes = u16::from_be_bytes([vbri[22], vbri[23]]);
+    let frames_per_entry = u16::from_be_bytes([vbri[24], vbri[25]]);
+    if version != 1 || stream_bytes == 0 || frames == 0 || entry_bytes > 4 {
+        return false;
+    }
+    if toc_entries > 0 && (entry_bytes == 0 || toc_scale == 0 || frames_per_entry == 0) {
+        return false;
+    }
+    let toc_len = usize::from(toc_entries) * usize::from(entry_bytes);
+    VBRI_OFFSET + VBRI_HEADER_LEN + toc_len <= frame.len()
 }
 
 /// Zero-copy removes one or more leading ID3v2 tags (such as HLS packed-audio timestamp tags),
@@ -802,10 +902,13 @@ mod tests {
         assert_eq!(prepared.len(), 834);
         assert_eq!(&prepared[..4], &[0xff, 0xfb, 0x90, 0x00]);
 
-        // Leading LAME Info/Xing header frame is stripped when audio frames follow.
+        // Leading LAME Info/Xing header frame is stripped when structurally valid and audio follows.
         let mut xing_frame = vec![0xff, 0xfb, 0x90, 0x00];
         xing_frame.resize(4 + 32, 0);
         xing_frame.extend_from_slice(b"Info");
+        xing_frame.extend_from_slice(&(XING_FLAG_FRAMES | XING_FLAG_BYTES).to_be_bytes());
+        xing_frame.extend_from_slice(&1u32.to_be_bytes());
+        xing_frame.extend_from_slice(&834u32.to_be_bytes());
         xing_frame.resize(417, 0);
         let mut with_xing = xing_frame;
         with_xing.extend_from_slice(&frame);
@@ -818,6 +921,153 @@ mod tests {
             prepare_segment(Format::PackedMp3, adts),
             Err(SegmentError::Permanent(_))
         ));
+    }
+
+    #[test]
+    fn verifies_mp3_vbr_tags_before_stripping_first_frame() {
+        let mut audio = vec![0xff, 0xfb, 0x90, 0x00];
+        audio.resize(417, 0);
+        let with_audio = |first: Vec<u8>| {
+            let mut out = first;
+            out.extend_from_slice(&audio);
+            Bytes::from(out)
+        };
+
+        // Valid Xing tag with frames, bytes, monotonic TOC, and quality is stripped.
+        let mut valid_xing = vec![0xff, 0xfb, 0x90, 0x00];
+        valid_xing.resize(4 + 32, 0);
+        valid_xing.extend_from_slice(b"Xing");
+        valid_xing.extend_from_slice(&XING_FLAGS_MASK.to_be_bytes());
+        valid_xing.extend_from_slice(&10u32.to_be_bytes());
+        valid_xing.extend_from_slice(&4170u32.to_be_bytes());
+        valid_xing.extend((0..100u8).map(|i| i * 2));
+        valid_xing.extend_from_slice(&75u32.to_be_bytes());
+        valid_xing.resize(417, 0);
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(valid_xing.clone()))
+                .unwrap()
+                .len(),
+            417
+        );
+
+        // Non-zero side info, zero/unknown flags, non-monotonic TOC, and quality > 100 are kept.
+        let mut nonzero_side = valid_xing.clone();
+        nonzero_side[4] = 1;
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(nonzero_side))
+                .unwrap()
+                .len(),
+            834
+        );
+
+        let mut bare_info = vec![0xff, 0xfb, 0x90, 0x00];
+        bare_info.resize(4 + 32, 0);
+        bare_info.extend_from_slice(b"Info");
+        bare_info.resize(417, 0);
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(bare_info))
+                .unwrap()
+                .len(),
+            834
+        );
+
+        let mut bad_flags = valid_xing.clone();
+        bad_flags[40..44].copy_from_slice(&0x13u32.to_be_bytes());
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(bad_flags))
+                .unwrap()
+                .len(),
+            834
+        );
+
+        let mut bad_toc = valid_xing.clone();
+        bad_toc[52 + 10] = 0;
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(bad_toc))
+                .unwrap()
+                .len(),
+            834
+        );
+
+        let mut bad_quality = valid_xing;
+        bad_quality[152..156].copy_from_slice(&101u32.to_be_bytes());
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(bad_quality))
+                .unwrap()
+                .len(),
+            834
+        );
+
+        // A Xing tag whose flagged TOC overflows its own 96-byte frame (32 kbps @ 48 kHz) is kept.
+        let mut short_xing = vec![0xff, 0xfb, 0x14, 0x00];
+        short_xing.resize(4 + 32, 0);
+        short_xing.extend_from_slice(b"Xing");
+        short_xing.extend_from_slice(&XING_FLAG_TOC.to_be_bytes());
+        short_xing.resize(96, 0);
+        let mut short_xing_pair = short_xing;
+        short_xing_pair.extend_from_slice(&[0xff, 0xfb, 0x14, 0x00]);
+        short_xing_pair.resize(192, 0);
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, Bytes::from(short_xing_pair))
+                .unwrap()
+                .len(),
+            192
+        );
+
+        // Valid Fraunhofer VBRI frame is stripped; bad version, zero counts, or overflowing TOC stay.
+        let mut valid_vbri = vec![0xff, 0xfb, 0x90, 0x00];
+        valid_vbri.resize(VBRI_OFFSET, 0);
+        valid_vbri.extend_from_slice(b"VBRI");
+        valid_vbri.extend_from_slice(&1u16.to_be_bytes()); // version
+        valid_vbri.extend_from_slice(&0u16.to_be_bytes()); // delay
+        valid_vbri.extend_from_slice(&75u16.to_be_bytes()); // quality
+        valid_vbri.extend_from_slice(&4170u32.to_be_bytes()); // bytes
+        valid_vbri.extend_from_slice(&10u32.to_be_bytes()); // frames
+        valid_vbri.extend_from_slice(&4u16.to_be_bytes()); // toc_entries
+        valid_vbri.extend_from_slice(&1u16.to_be_bytes()); // toc_scale
+        valid_vbri.extend_from_slice(&2u16.to_be_bytes()); // entry_bytes
+        valid_vbri.extend_from_slice(&2u16.to_be_bytes()); // frames_per_entry
+        valid_vbri.extend_from_slice(&[0u8; 8]); // toc
+        valid_vbri.resize(417, 0);
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(valid_vbri.clone()))
+                .unwrap()
+                .len(),
+            417
+        );
+
+        let mut bad_vbri_ver = valid_vbri.clone();
+        bad_vbri_ver[VBRI_OFFSET + 4..VBRI_OFFSET + 6].copy_from_slice(&2u16.to_be_bytes());
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(bad_vbri_ver))
+                .unwrap()
+                .len(),
+            834
+        );
+
+        let mut overflowing_vbri = valid_vbri;
+        overflowing_vbri[VBRI_OFFSET + 18..VBRI_OFFSET + 20].copy_from_slice(&200u16.to_be_bytes());
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, with_audio(overflowing_vbri))
+                .unwrap()
+                .len(),
+            834
+        );
+
+        // A marker at byte 36 that falls inside the second frame (MPEG-2 8 kbps @ 24 kHz = 24B)
+        // must never drop the first frame.
+        let mut tiny = vec![0xff, 0xf3, 0x14, 0x00];
+        tiny.resize(24, 0);
+        tiny.extend_from_slice(&[0xff, 0xf3, 0x14, 0x00]);
+        tiny.resize(36, 0);
+        tiny.extend_from_slice(b"VBRI");
+        tiny.resize(48, 0);
+        assert_eq!(
+            prepare_segment(Format::PackedMp3, Bytes::from(tiny))
+                .unwrap()
+                .len(),
+            48
+        );
     }
 
     #[test]
