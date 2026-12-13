@@ -14,6 +14,8 @@ use music::{
 };
 use tokio::sync::oneshot;
 
+use crate::api::CoverStore;
+
 /// Makes the public catalog session the Musicat account browses and plays through.
 type Catalog = Arc<dyn Fn() -> ProviderSession + Send + Sync>;
 
@@ -29,6 +31,9 @@ pub struct BrowserProvider {
     /// Whether the newest account to restore or sign in has its library kept by the API. It is
     /// set before that account's session is returned and cleared on sign-out.
     library_sync: AtomicBool,
+    /// The active session's cover cache, purged and fenced on sign-out or replacement so private
+    /// playlist covers never outlive the signed-in account.
+    covers: Mutex<Option<CoverStore>>,
 }
 
 /// Where the newest sign-in stands, as far as cancelling it is concerned.
@@ -54,6 +59,7 @@ impl BrowserProvider {
             catalog,
             pending: Mutex::default(),
             library_sync: AtomicBool::new(false),
+            covers: Mutex::default(),
         }
     }
 
@@ -61,6 +67,37 @@ impl BrowserProvider {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn covers(&self) -> MutexGuard<'_, Option<CoverStore>> {
+        self.covers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Purges and fences any prior session's cover cache, then opens a signed-in session bound
+    /// to a fresh [`CoverStore`].
+    fn start_session(&self, account: Account) -> ProviderSession {
+        let covers = {
+            let mut slot = self.covers();
+            if let Some(previous) = slot.take() {
+                previous.purge();
+            }
+            let covers = CoverStore::new();
+            *slot = Some(covers.clone());
+            covers
+        };
+        crate::api::session(account, self.config.clone(), (self.catalog)(), covers)
+    }
+
+    /// Purges and fences the active session's cover cache, or clears any leftover disk cache when
+    /// no session is active in memory.
+    fn purge_covers(&self) {
+        let mut slot = self.covers();
+        match slot.take() {
+            Some(covers) => covers.purge(),
+            None => CoverStore::new().purge(),
+        }
     }
 }
 
@@ -107,8 +144,13 @@ impl MusicProvider for BrowserProvider {
             account.as_ref().is_some_and(|account| account.library_sync),
             Ordering::Release,
         );
-        Ok(account
-            .map(|account| crate::api::session(account, self.config.clone(), (self.catalog)())))
+        match account {
+            Some(account) => Ok(Some(self.start_session(account))),
+            None => {
+                self.purge_covers();
+                Ok(None)
+            }
+        }
     }
 
     /// Opens the Musicat sign-in in the browser and waits for it to come back. The app closing
@@ -155,11 +197,7 @@ impl MusicProvider for BrowserProvider {
         self.library_sync
             .store(account.library_sync, Ordering::Release);
         drop(pending);
-        Ok(crate::api::session(
-            account,
-            self.config.clone(),
-            (self.catalog)(),
-        ))
+        Ok(self.start_session(account))
     }
 
     /// Cancels the sign-in under way. One that already kept its account, because the app
@@ -171,7 +209,10 @@ impl MusicProvider for BrowserProvider {
         if !std::mem::take(&mut pending.kept) {
             return;
         }
-        if let Err(error) = Account::forget(&self.config) {
+        self.library_sync.store(false, Ordering::Release);
+        let forgotten = Account::forget(&self.config);
+        self.purge_covers();
+        if let Err(error) = forgotten {
             log::warn!("musicat: cannot forget the cancelled browser sign-in: {error:#}");
         }
     }
@@ -186,7 +227,9 @@ impl MusicProvider for BrowserProvider {
     /// reports. Trying again removes the entry once the keychain lets it.
     fn try_sign_out(&self) -> Result<()> {
         self.library_sync.store(false, Ordering::Release);
-        Account::forget(&self.config)
+        let forgotten = Account::forget(&self.config);
+        self.purge_covers();
+        forgotten
     }
 }
 

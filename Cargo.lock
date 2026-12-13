@@ -4645,13 +4645,16 @@ version = "0.52.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "dirs 7.0.0",
  "identity",
+ "instance",
  "log",
  "logic",
  "music",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid 1.29.3",
 ]

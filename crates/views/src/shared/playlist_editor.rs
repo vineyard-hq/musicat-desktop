@@ -4,7 +4,9 @@ use gpui::{
     Task, Window, div,
 };
 use i18n::t;
-use music::features::{FolderEdits, OutsideInPlaylists, PlaylistCovers, PlaylistPatch};
+use music::features::{
+    FolderEdits, ManagedPlaylistCovers, OutsideInPlaylists, PlaylistCovers, PlaylistPatch,
+};
 use music::{Filed, ItemId, Playlist, Track, TrackId};
 use state::{
     Addition, CoverEdit, Leaving, Outcome, QueuePlan, Shelf, Sonora, Toasts, cover_problem,
@@ -330,6 +332,7 @@ impl PlaylistEditor {
         let Some(edit) = self.edit.take() else {
             return;
         };
+        self.picking = None;
         self.focus.release(window, cx);
         let name = self.name.read(cx).text().trim().to_owned();
         let raw_description = self.description.read(cx).text().to_owned();
@@ -345,11 +348,19 @@ impl PlaylistEditor {
                 library.update(cx, |library, cx| library.save_queue(name, tracks, cx))
             }
             Edit::Details(playlist) => {
-                let managed = Sonora::global(cx)
-                    .session
-                    .read(cx)
-                    .playlist_management(&playlist)
-                    .is_some();
+                let (managed, managed_covers) = {
+                    let session = Sonora::global(cx).session.read(cx);
+                    let managed = session.playlist_management(&playlist).is_some();
+                    let features = session.features_of(Shelf::of(&playlist.id));
+                    let covers = offers_cover_controls(
+                        playlist.owned,
+                        managed,
+                        features.has::<dyn ManagedPlaylistCovers>(),
+                        features.has::<dyn PlaylistCovers>(),
+                    );
+                    (managed, managed && covers)
+                };
+                let cover = std::mem::replace(&mut self.cover, CoverEdit::Keep);
                 match managed {
                     true => {
                         let patch = details_patch(
@@ -358,12 +369,17 @@ impl PlaylistEditor {
                             &self.initial_description,
                             &raw_description,
                         );
-                        if !patch.is_empty() {
+                        let cover = match managed_covers {
+                            true => cover,
+                            false => CoverEdit::Keep,
+                        };
+                        if !patch.is_empty() || cover != CoverEdit::Keep {
                             library.update(cx, |library, cx| {
-                                library.edit_playlist_details(
+                                library.edit_managed_playlist(
                                     playlist.id,
                                     playlist.revision,
                                     patch,
+                                    cover,
                                     cx,
                                 );
                             });
@@ -371,7 +387,6 @@ impl PlaylistEditor {
                     }
                     false => {
                         let renamed = (!name.is_empty() && name != playlist.name).then_some(name);
-                        let cover = std::mem::replace(&mut self.cover, CoverEdit::Keep);
                         library.update(cx, |library, cx| {
                             library.edit_playlist(playlist.id, renamed, cover, cx);
                         });
@@ -527,11 +542,16 @@ impl PlaylistEditor {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = *cx.theme();
-        let covers = Sonora::global(cx)
-            .session
-            .read(cx)
-            .features_of(Shelf::of(&playlist.id))
-            .has::<dyn PlaylistCovers>();
+        let covers = {
+            let session = Sonora::global(cx).session.read(cx);
+            let features = session.features_of(Shelf::of(&playlist.id));
+            offers_cover_controls(
+                playlist.owned,
+                validation.is_some(),
+                features.has::<dyn ManagedPlaylistCovers>(),
+                features.has::<dyn PlaylistCovers>(),
+            )
+        };
         let removable = self.cover != CoverEdit::Remove;
         let form = match validation {
             Some(validation) => {
@@ -744,6 +764,20 @@ fn details_patch(
     PlaylistPatch { name, description }
 }
 
+/// Whether the playlist editor shows cover choose/remove controls for a playlist. Managed owned
+/// playlists require [`ManagedPlaylistCovers`]; other providers use [`PlaylistCovers`].
+fn offers_cover_controls(
+    owned: bool,
+    managed: bool,
+    has_managed_covers: bool,
+    has_playlist_covers: bool,
+) -> bool {
+    match managed {
+        true => owned && has_managed_covers,
+        false => has_playlist_covers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,5 +853,14 @@ mod tests {
         let long_name = validate_details(&"a".repeat(201), "", 200, 500);
         assert_eq!(long_name.name_problem, Some(NameProblem::TooLong));
         assert!(long_name.has_error());
+    }
+
+    #[test]
+    fn cover_controls_require_managed_covers_for_managed_playlists_and_keep_legacy_path() {
+        assert!(offers_cover_controls(true, true, true, false));
+        assert!(!offers_cover_controls(true, true, false, true));
+        assert!(!offers_cover_controls(false, true, true, true));
+        assert!(offers_cover_controls(true, false, false, true));
+        assert!(!offers_cover_controls(true, false, true, false));
     }
 }

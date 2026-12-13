@@ -35,8 +35,24 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
 
 A playlist stores each song once, identified by its service and track ID. Saving the queue
 keeps the current song and upcoming tracks in order, skips suggestions and takes the first
-occurrence of each song. Edits send the ordered list with the revision the client read.
-If another device changed the playlist, the edit fails to avoid overwriting that change.
+occurrence of each song. Track edits, metadata updates, deletions and cover changes send
+the revision the client read. If another device changed the playlist (`409`), the write
+fails without overwriting and refreshes the list; if it was deleted elsewhere (`404`), the
+client removes it locally along with its pin and cached copy.
+
+Owner-only playlist editing and deletion (`PATCH`/`DELETE /playlists/:id`) appear only on
+owned Musicat playlists when `GET /me` reports `playlist_management` (names up to 200 and
+descriptions up to 500 UTF-16 units). Optional private covers require both
+`playlist_management` and `playlist_covers` (see [`covers.rs`](../crates/musicat/src/api/covers.rs)):
+the client centre-crops a local image (up to 40 MiB) to a 200–1024 px square WebP within
+2 MiB with metadata stripped, requests a single-use upload grant from the API, uploads the
+WebP directly to the validated HTTPS `*.r2.cloudflarestorage.com` URL (or loopback with a
+loopback API) without account credentials or redirects, and commits it against the current
+revision. When saving details and a cover together, details patch first and the cover step
+uses the returned revision. Private covers are fetched from `GET /playlists/:id/cover`
+into a private per-session temporary cache that purges on sign-out, session replacement or
+exit; missing or failed covers fall back to the track mosaic. Musicat sidebar pins are
+scoped by account ID in [`pins.rs`](../crates/state/src/pins.rs) and [`settings.rs`](../crates/state/src/settings.rs).
 
 The client shows like, save and follow controls when the account reports `library_sync`.
 Playlists still work without it. Saved items retain display metadata and artist credits,

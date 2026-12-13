@@ -276,6 +276,23 @@ pub trait PlaylistManagement: Send + Sync {
     async fn delete_playlist(&self, playlist_id: &str, base_revision: Option<&[u8]>) -> Result<()>;
 }
 
+/// The listener can give an owned managed playlist a cover of their own and take it off again
+/// against the revision they last saw, so a change made elsewhere is refused rather than
+/// overwritten.
+#[async_trait]
+pub trait ManagedPlaylistCovers: Send + Sync {
+    /// Replaces the cover of `playlist_id` with `image` against `base_revision`, or removes the
+    /// custom cover when `image` is `None`, and answers the full playlist afterwards. Returns an
+    /// error carrying [`crate::Conflict`] when the revision is stale, or [`crate::Gone`] when the
+    /// playlist no longer exists.
+    async fn change_cover(
+        &self,
+        playlist_id: &str,
+        base_revision: Option<&[u8]>,
+        image: Option<&[u8]>,
+    ) -> Result<crate::PlaylistDetail>;
+}
+
 /// The listener files playlists into folders, which may nest, as on Spotify.
 #[async_trait]
 pub trait PlaylistFolders: Send + Sync {
@@ -670,6 +687,7 @@ impl Feature for dyn OutsideInPlaylists {}
 impl Feature for dyn SongFavorites {}
 impl Feature for dyn PlaylistVisibility {}
 impl Feature for dyn PlaylistManagement {}
+impl Feature for dyn ManagedPlaylistCovers {}
 impl Feature for dyn PlaylistFolders {}
 impl Feature for dyn FolderEdits {}
 impl Feature for dyn SmartPlaylists {}
