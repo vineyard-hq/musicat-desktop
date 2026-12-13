@@ -31,34 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = { $time } kaldı
 devices-this-computer = Bu bilgisayar
 devices-connecting = Bağlanılıyor…
-devices-jam-join = Jam'e katıl…
-devices-jam-join-title = Jam'e katıl
-devices-jam-join-detail = Bir arkadaşının paylaştığı bağlantıyı yapıştır
-devices-jam-link-hint = Jam bağlantısı
-devices-jam-start = Jam başlat
-devices-jam-copy = Jam bağlantısını kopyala
-devices-jam-code-menu = QR kodunu göster
-devices-jam-code-title = { $host } ile Jam'e katılmak için tara
-devices-jam-code-title-anonymous = Jam'e katılmak için tara
-devices-jam-code-close = Kapat
-devices-jam-leave = Jam'den ayrıl
-devices-jam-end = Jam'i bitir
 devices-jam-host = Ev sahibi
 devices-jam-you = Sen
 devices-jam-remove = Çıkar
-devices-jam-people = { $count ->
-    [one] Bu Jam'de { $count } kişi var
-   *[other] Bu Jam'de { $count } kişi var
-    }
 devices-jam-remove-member = { $name } adlı üyeyi çıkar
-devices-jam-invite-title = { $host } ile Jam'e katılmak ister misin?
-devices-jam-invite-title-anonymous = Bu Jam'e katılmak ister misin?
-devices-jam-invite-detail = { $count ->
-   *[other] Bu Jam'de zaten { $count } kişi var.
-}
-devices-jam-invite-join = Katıl
 player-sessions = Oturumlar
-devices-spotify-jams = Spotify Jam'leri
 devices-session-start = Oturum başlat
 devices-session-join = Oturuma katıl…
 devices-session-join-title = Oturuma katıl

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,15 @@ use crate::commands::{Kind, Repeat, Request};
 
 /// The protocol both ends speak. Bump it on any change an older Sonora would misread.
 pub const VERSION: u32 = 3;
+/// How long a non-streaming CLI client waits for a reply on sockets that support receive
+/// timeouts.
+pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Headroom ahead of [`CLIENT_TIMEOUT`] so the running Sonora stops and reports a timeout before
+/// a Unix client gives up and disconnects.
+const SERVER_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
+/// Maximum time the running Sonora spends preparing a command before failing with
+/// [`Failure::TimedOut`] instead of mutating state after the client may have timed out.
+pub const SERVER_TIMEOUT: Duration = CLIENT_TIMEOUT.saturating_sub(SERVER_DEADLINE_MARGIN);
 
 /// One line on the socket: the protocol version and the request or reply it carries. The body
 /// is decoded only once the version matches, so a newer request never half-parses into a wrong
@@ -249,7 +259,8 @@ pub struct Hit {
     pub by: String,
     /// In whole seconds, for a song.
     pub duration: Option<u64>,
-    /// What `sonora add` and `sonora play-next` take.
+    /// What `sonora add` and `sonora play-next` take, empty when no public link is cached.
+    #[serde(default)]
     pub link: String,
 }
 
@@ -388,6 +399,8 @@ pub enum Failure {
     UnknownQueueEntry(String),
     /// Pending playlist changes kept the app open instead of quitting.
     QuitCancelled,
+    /// The command exceeded the server deadline and was stopped before mutating playback.
+    TimedOut,
 }
 
 /// Why a line could not be read off the socket.
@@ -396,6 +409,8 @@ pub enum Error {
     Io(io::Error),
     /// The other end closed without a line. An older Sonora that never answers looks like this.
     Closed,
+    /// Waiting for the reply exceeded the socket receive timeout.
+    TimedOut,
     /// The line spoke this protocol version instead of ours.
     Version(u32),
     Malformed(serde_json::Error),
@@ -406,6 +421,7 @@ impl fmt::Display for Error {
         match self {
             Self::Io(error) => write!(f, "cannot use the socket: {error}"),
             Self::Closed => write!(f, "the other end closed without answering"),
+            Self::TimedOut => write!(f, "timed out waiting for the running Sonora to answer"),
             Self::Version(v) => write!(f, "the other end speaks protocol {v}, not {VERSION}"),
             Self::Malformed(error) => write!(f, "cannot decode the line: {error}"),
         }
@@ -448,6 +464,9 @@ pub fn exchange<S: Read + Write>(stream: &mut S, request: &Request) -> Result<Re
     send(stream, request)?;
     receive(&mut BufReader::new(stream)).map_err(|error| match error {
         Error::Io(error) if error.kind() == ErrorKind::UnexpectedEof => Error::Closed,
+        Error::Io(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+            Error::TimedOut
+        }
         error => error,
     })
 }
@@ -731,5 +750,71 @@ mod tests {
     fn previous_protocol_version_is_rejected_before_decoding_body() {
         let legacy = receive::<Request>(&mut r#"{"v":2,"body":"quit"}"#.as_bytes());
         assert!(matches!(legacy, Err(Error::Version(2))), "{legacy:?}");
+    }
+
+    #[test]
+    fn search_hit_without_a_link_round_trips() {
+        let reply = Reply::Value(Value::Hits(vec![Hit {
+            kind: Kind::Song,
+            id: "outside:soundcloud:42".to_owned(),
+            title: "Live set".to_owned(),
+            by: "Artist".to_owned(),
+            duration: Some(180),
+            link: String::new(),
+        }]));
+        let mut line = Vec::new();
+        send(&mut line, &reply).unwrap();
+        let text = std::str::from_utf8(&line).unwrap();
+        assert!(text.contains("\"link\":\"\""), "{text}");
+        let read: Reply = receive(&mut BufReader::new(line.as_slice())).unwrap();
+        assert_eq!(read, reply);
+
+        let omitted: Hit = serde_json::from_str(
+            r#"{"kind":"song","id":"outside:soundcloud:42","title":"Live set","by":"Artist","duration":180}"#,
+        )
+        .unwrap();
+        assert_eq!(omitted.link, "");
+    }
+
+    struct TimeoutStream {
+        kind: ErrorKind,
+    }
+
+    impl Read for TimeoutStream {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.kind, "timed out"))
+        }
+    }
+
+    impl Write for TimeoutStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn timeout_failure_and_socket_timeouts_report_cleanly() {
+        let (server, client) = (SERVER_TIMEOUT, CLIENT_TIMEOUT);
+        assert!(server > Duration::ZERO);
+        assert!(server < client);
+
+        let reply = Reply::Failed(Failure::TimedOut);
+        let mut line = Vec::new();
+        send(&mut line, &reply).unwrap();
+        let text = std::str::from_utf8(&line).unwrap();
+        assert!(text.contains(r#""failed":"timed-out""#), "{text}");
+        let read: Reply = receive(&mut BufReader::new(line.as_slice())).unwrap();
+        assert_eq!(read, reply);
+
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let mut stream = TimeoutStream { kind };
+            let error = exchange(&mut stream, &Request::Lyrics).unwrap_err();
+            assert!(matches!(error, Error::TimedOut), "{error:?}");
+            assert!(error.to_string().contains("timed out"), "{error}");
+        }
     }
 }

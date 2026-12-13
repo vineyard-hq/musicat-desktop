@@ -1137,7 +1137,7 @@ fn moved_files(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::io::Write as _;
     use std::sync::{Mutex, MutexGuard};
@@ -1156,7 +1156,7 @@ mod tests {
     static SCANNING: Mutex<()> = Mutex::new(());
 
     /// The lock without the poisoning, so one failing test does not take the rest with it.
-    fn alone() -> MutexGuard<'static, ()> {
+    pub(crate) fn alone() -> MutexGuard<'static, ()> {
         SCANNING.lock().unwrap_or_else(|held| held.into_inner())
     }
 

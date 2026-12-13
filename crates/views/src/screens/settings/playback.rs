@@ -4,15 +4,13 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, MouseUpEvent, SharedString, Window, div};
 use i18n::t;
-use music::drm::Origin;
 use music::features::{AiMarks, SkipSegments, Transcodes};
 use music::{Codec, Encoding, Offer, Quality, Transcode};
-use state::{CdmState, Shelf, Sleep, SoloistState};
-use ui::{ActiveTheme as _, Button, Label, MenuItem, Picker, Scrubber, Switch, Text};
+use state::{Shelf, Sleep};
+use ui::{ActiveTheme as _, Label, MenuItem, Picker, Scrubber, Switch, Text};
 
 use super::Row;
 use super::{Group, SettingsView, Slot};
-use crate::shared::confirm::{Confirm, Kind};
 
 const STREAM_QUALITY: &str = "stream-quality";
 const STREAM_BITRATES: &str = "stream-bitrates";
@@ -64,20 +62,8 @@ impl SettingsView {
                     .rows([Slot::StreamFormat, Slot::StreamBitrate]),
             );
         }
-        if self.drm.read(cx).shown(cx) {
-            groups.push(Group::new("settings-group-protected").rows([Slot::Widevine]));
-        }
-        if self.soloist.read(cx).shown(cx) {
-            groups.push(Group::new("settings-group-soloist").rows([Slot::Soloist]));
-        }
         groups.extend(self.connect_groups(cx));
         groups
-    }
-
-    /// The detail of the Widevine row for its state, which a search reads.
-    pub(super) fn widevine_detail(&self, cx: &App) -> SharedString {
-        let (detail, _) = widevine_copy(self.drm.read(cx).state());
-        i18n::lookup(detail, None)
     }
 
     pub(super) fn playback_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -157,22 +143,17 @@ impl SettingsView {
         .into_any_element()
     }
 
-    /// The switch that keeps played tracks on disk. Soloist streams every track and keeps its
-    /// own cache, so the switch is out of use while it plays.
+    /// The switch that keeps played tracks on disk.
     pub(super) fn keep_tracks_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = self.playback.read(cx).keep_tracks();
-        let unavailable = self.soloist_plays(cx);
 
         Row::switch(
             t!("settings-keep-tracks"),
-            Switch::new("keep-tracks", on)
-                .disabled(unavailable)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.playback
-                        .update(cx, |playback, cx| playback.set_keep_tracks(!on, cx));
-                })),
+            Switch::new("keep-tracks", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.playback
+                    .update(cx, |playback, cx| playback.set_keep_tracks(!on, cx));
+            })),
         )
-        .taken_by_soloist(unavailable)
         .into_any_element()
     }
 
@@ -427,171 +408,6 @@ impl SettingsView {
             );
 
         Row::new(t!("settings-sleep"), control).into_any_element()
-    }
-
-    /// The Widevine module row, which only appears while the current provider is one whose
-    /// tracks need the module and this build has a host for one. Sonora uses a browser's copy
-    /// when one is here and otherwise offers Google's download, so the row says where that
-    /// stands. The download is offered by hand whenever Google's copy is not the one in use,
-    /// because a browser's copy can be one this host cannot open. While the download is on
-    /// offer the explanation wraps below the row, the one description the settings keep, since
-    /// pressing Download is the consent to fetching Google's module.
-    pub(super) fn widevine_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
-        let state = self.drm.read(cx).state().clone();
-        let (detail, note) = widevine_copy(&state);
-        let offerable = matches!(
-            state,
-            CdmState::Declined | CdmState::Missing | CdmState::Ready(Origin::Installed)
-        );
-        let removable = matches!(state, CdmState::Ready(Origin::Fetched));
-        let detail = i18n::lookup(detail, None);
-
-        let action = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .text_color(theme.muted_foreground)
-            .text_size(theme.text(Text::Label))
-            .child(Label::new(i18n::lookup(note, None)).spoken("settings-widevine-note"))
-            .when(offerable, |row| {
-                row.child(
-                    Button::new("fetch-widevine")
-                        .label(t!("settings-widevine-fetch"))
-                        .small()
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.drm.update(cx, |drm, cx| drm.download(cx));
-                        })),
-                )
-            })
-            .when(removable, |row| {
-                row.child(
-                    Button::new("uninstall-widevine")
-                        .label(t!("settings-widevine-uninstall"))
-                        .small()
-                        .ghost()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let drm = this.drm.clone();
-                            Confirm::ask(
-                                Kind::Widevine,
-                                move |cx| drm.update(cx, |drm, cx| drm.uninstall(cx)),
-                                cx,
-                            );
-                        })),
-                )
-            });
-
-        let row = super::Row::new(t!("settings-widevine"), action.into_any_element());
-        match offerable {
-            true => row.detail(detail),
-            false => row,
-        }
-        .into_any_element()
-    }
-}
-
-impl SettingsView {
-    /// The Soloist row, which only appears while the current provider can play through
-    /// Soloist on this computer. Not set up, it offers the setup. Set up, it names the build and
-    /// carries the switch that turns Soloist on and off without undoing the setup. Remove is
-    /// offered whenever the program is on disk, a setup left halfway included. The explanation
-    /// waits behind the row's info mark either way, since it is where the listener learns what
-    /// Soloist changes before they turn it on and after.
-    pub(super) fn soloist_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
-        let state = self.soloist.read(cx).state().clone();
-        let removable = self.soloist.read(cx).installed()
-            && matches!(state, SoloistState::Off | SoloistState::Ready(_));
-        let note = match &state {
-            SoloistState::Looking => t!("settings-looking"),
-            SoloistState::Off => t!("settings-soloist-off"),
-            SoloistState::Setup(_) => t!("settings-soloist-setting-up"),
-            SoloistState::Ready(build) => {
-                t!("settings-soloist-ready", version = build.version.as_str())
-            }
-        };
-        let on = self.soloist.read(cx).in_use();
-        let detail = match on {
-            true => t!("settings-soloist-on-detail"),
-            false => t!("settings-soloist-detail"),
-        };
-
-        let action = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .text_color(theme.muted_foreground)
-            .text_size(theme.text(Text::Label))
-            .child(Label::new(note).spoken("settings-soloist-note"))
-            .when(state == SoloistState::Off, |row| {
-                row.child(
-                    Button::new("setup-soloist")
-                        .label(t!("settings-soloist-setup"))
-                        .small()
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.soloist.update(cx, |soloist, cx| soloist.begin(cx));
-                        })),
-                )
-            })
-            .when(removable, |row| {
-                row.child(
-                    Button::new("remove-soloist")
-                        .label(t!("settings-soloist-remove"))
-                        .small()
-                        .ghost()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let soloist = this.soloist.clone();
-                            Confirm::ask(
-                                Kind::Soloist,
-                                move |cx| soloist.update(cx, |soloist, cx| soloist.remove(cx)),
-                                cx,
-                            );
-                        })),
-                )
-            })
-            .when(matches!(state, SoloistState::Ready(_)), |row| {
-                row.child(
-                    Switch::new("use-soloist", on)
-                        .name(t!("settings-soloist"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.soloist
-                                .update(cx, |soloist, cx| soloist.set_used(!on, cx));
-                        })),
-                )
-            });
-
-        super::Row::new(t!("settings-soloist"), action.into_any_element())
-            .detail(detail)
-            .into_any_element()
-    }
-}
-
-/// What the Widevine row says: the detail key for its state, and the note beside it.
-/// Shared by the row and its search entry.
-pub(super) fn widevine_copy(state: &CdmState) -> (&'static str, &'static str) {
-    match state {
-        CdmState::Looking => ("settings-widevine-detail", "settings-looking"),
-        CdmState::Ready(Origin::Configured) => {
-            ("settings-widevine-detail", "settings-widevine-configured")
-        }
-        CdmState::Ready(Origin::Installed) => {
-            ("settings-widevine-detail", "settings-widevine-installed")
-        }
-        CdmState::Ready(Origin::Fetched) => {
-            ("settings-widevine-detail", "settings-widevine-fetched")
-        }
-        CdmState::Wanted | CdmState::Offered(_) => {
-            ("settings-widevine-none", "settings-widevine-asking")
-        }
-        CdmState::Offering => ("settings-widevine-none", "settings-downloading"),
-        CdmState::Installing => ("settings-widevine-none", "settings-installing"),
-        CdmState::Declined | CdmState::Missing => {
-            ("settings-widevine-none", "settings-widevine-missing")
-        }
     }
 }
 

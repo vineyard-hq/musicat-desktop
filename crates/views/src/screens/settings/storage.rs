@@ -26,11 +26,14 @@ impl SettingsView {
         let mut cache = Vec::new();
         if features.has::<Keeps>() {
             cache.push(Slot::KeepTracks);
-            if self.playback.read(cx).keep_tracks() && !self.soloist_plays(cx) {
+            if self.playback.read(cx).keep_tracks() {
                 cache.push(Slot::CacheSize);
             }
         }
         cache.push(Slot::CacheUsage);
+        if !self.retired_player.is_empty() {
+            cache.push(Slot::RetiredPlayer);
+        }
         let mut downloads = vec![Slot::OfflineMode];
         if session.downloads() && features.has::<PlainDownloads>() {
             downloads.push(Slot::OpenDownloads);
@@ -69,6 +72,22 @@ impl SettingsView {
                     })),
             );
         Row::new(t!("settings-space-used"), control).into_any_element()
+    }
+
+    /// Select the old player folders in the file manager so the owner can remove them.
+    pub(super) fn retired_player_row(&self, cx: &App) -> AnyElement {
+        let folders = self.retired_player.clone();
+        let reveal = Button::new("show-retired-player")
+            .label(t!("settings-retired-player-show"))
+            .outward(cx)
+            .on_click(move |_, _, cx| {
+                for folder in &folders {
+                    cx.reveal_path(folder);
+                }
+            });
+        Row::new(t!("settings-retired-player"), reveal)
+            .detail(t!("settings-retired-player-detail"))
+            .into_any_element()
     }
 
     /// Offline mode, which keeps Sonora to what was downloaded until it is turned off again.

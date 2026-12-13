@@ -14,8 +14,8 @@ use state::{
     Progress, Reorder, Shelf, Sonora, Toasts,
 };
 use ui::{
-    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, Picker, Popovers,
-    Popup, SortAxis,
+    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, Picker,
+    Popovers, Popup, SortAxis,
 };
 use ui::{
     ColumnSpec, FilterChange, Listing as _, MIN_CONTENT, Pending, Pin, PinKind, Scrollbar,
@@ -36,6 +36,7 @@ use crate::shared::hero::{
     ACTION_GAP, HeroMetaStrip, HeroPlayButton, PageHero, copyright_notices, release_date_label,
 };
 use crate::shared::page::Page;
+use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 use crate::shared::shelved::Shelved;
 use crate::shared::shelves::CardRail;
 use crate::shared::stage::Stage;
@@ -523,12 +524,25 @@ impl DetailView {
         };
         let library = self.library_button(cx).filter(|_| fits());
         let download = self.download_button(cx).filter(|_| fits());
+        let import = (library.is_none()
+            && self
+                .detail
+                .read(cx)
+                .id()
+                .is_some_and(|id| id.soundcloud_id().is_some())
+            && !self.detail.read(cx).tracks().is_empty())
+        .then(|| {
+            let detail = self.detail.clone();
+            MenuItem::new("import-soundcloud", t!("playlist-create-title"))
+                .icon("icons/square-plus.svg")
+                .on_click(move |_, window, cx| Self::import(&detail, window, cx))
+        });
         let overflow = menu.map(|menu| {
             Picker::icon("detail-overflow", &self.popovers, "icons/ellipsis.svg")
                 .tooltip("common-more")
                 .large()
                 .left()
-                .menu(menu.lead(folded))
+                .menu(menu.lead(folded.into_iter().chain(import)))
         });
         let actions = div()
             .flex()
@@ -596,6 +610,19 @@ impl DetailView {
         });
     }
 
+    /// Copy the loaded public collection into a new Musicat playlist.
+    fn import(detail: &Entity<Detail>, window: &mut Window, cx: &mut App) {
+        let songs = detail.read(cx).tracks().to_vec();
+        PlaylistEditor::open(
+            Edit::Create {
+                addition: state::Addition::Songs(songs),
+                shelf: Shelf::Streaming,
+            },
+            window,
+            cx,
+        );
+    }
+
     fn library_button(&self, cx: &App) -> Option<Button> {
         let theme = *cx.theme();
         let library = Sonora::global(cx).library.clone();
@@ -603,6 +630,18 @@ impl DetailView {
         let id = detail.id()?.to_owned();
 
         let session = Sonora::global(cx).session.read(cx);
+        if id.soundcloud_id().is_some() {
+            let detail = self.detail.clone();
+            let empty = detail.read(cx).tracks().is_empty();
+            return Some(
+                Button::new("import-soundcloud")
+                    .outline()
+                    .icon("icons/square-plus.svg")
+                    .tooltip("playlist-create-title")
+                    .disabled(empty)
+                    .on_click(move |_, window, cx| Self::import(&detail, window, cx)),
+            );
+        }
         let (target, saved, busy) = match detail.header()?.kind {
             Collection::Album => {
                 let album = detail.album()?.clone();
@@ -670,7 +709,7 @@ impl DetailView {
         let downloads = sonora.downloads.clone();
         let detail = self.detail.read(cx);
         let id = detail.id()?.clone();
-        if id.is_local() {
+        if id.is_local() || id.soundcloud_id().is_some() {
             return None;
         }
         let kind = detail.header()?.kind;

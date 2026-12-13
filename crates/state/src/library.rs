@@ -449,15 +449,13 @@ impl Landed {
     }
 }
 
-/// What a playlist change puts in: tracks already named, songs whose details are at hand, or
-/// every track of an album, which the provider is asked for only once the change runs. An
-/// outside song goes in only as one of `Songs`, since the account keeps what the listener saw
-/// of it and cannot look it up.
+/// Tracks supplied by id or with metadata, or a collection resolved before the write.
 #[derive(Clone, Debug)]
 pub enum Addition {
     Tracks(Vec<TrackId>),
     Songs(Vec<Track>),
     Album(ItemId),
+    Artist(ItemId),
 }
 
 impl Addition {
@@ -467,7 +465,7 @@ impl Addition {
         match self {
             Self::Tracks(ids) => ids.is_empty(),
             Self::Songs(songs) => songs.is_empty(),
-            Self::Album(_) => false,
+            Self::Album(_) | Self::Artist(_) => false,
         }
     }
 
@@ -476,7 +474,7 @@ impl Addition {
         match self {
             Self::Tracks(ids) => ids.clone(),
             Self::Songs(songs) => songs.iter().filter_map(|song| song.id.clone()).collect(),
-            Self::Album(_) => Vec::new(),
+            Self::Album(_) | Self::Artist(_) => Vec::new(),
         }
     }
 
@@ -490,24 +488,33 @@ impl Addition {
                     .filter(|song| song.id.as_ref().is_some_and(&keep))
                     .collect(),
             ),
-            Self::Album(id) => Self::Album(id),
+            Self::Album(_) | Self::Artist(_) => self,
         }
     }
 
     /// The songs to add, reading an album's tracks from `client` first. A named id stands as a
     /// song with nothing but its id.
     async fn resolve(self, client: &Arc<dyn MusicApi>) -> anyhow::Result<Vec<Track>> {
-        match self {
+        let tracks = match self {
             Self::Tracks(ids) => Ok(ids.into_iter().map(bare).collect()),
             Self::Songs(songs) => Ok(songs.into_iter().filter(|song| song.id.is_some()).collect()),
-            Self::Album(id) => Ok(client
-                .album_tracks(id.as_str())
-                .await?
-                .into_iter()
-                .filter(|track| track.id.is_some())
-                .collect()),
-        }
+            Self::Album(id) => client.album_tracks(id.as_str()).await,
+            Self::Artist(id) => client
+                .artist_tracks(id.as_str())
+                .await
+                .map(playable_uploads),
+        }?;
+        Ok(tracks
+            .into_iter()
+            .filter(|track| track.id.is_some())
+            .collect())
     }
+}
+
+/// Artist imports only include public recordings available for playback.
+fn playable_uploads(mut tracks: Vec<Track>) -> Vec<Track> {
+    tracks.retain(|track| track.playable && track.id.is_some());
+    tracks
 }
 
 /// A song with nothing known but its id.
@@ -518,30 +525,28 @@ fn bare(id: TrackId) -> Track {
     }
 }
 
-/// Adds `songs` to the end of a playlist in order. A provider that keeps songs of other
-/// services takes every song through [`OutsideInPlaylists::add_songs`] once each one is whole,
-/// native or outside, so the playlist keeps the text the listener saw without asking for it
-/// again. Otherwise songs of the account alone go in through the provider's own add, and an
-/// outside song needs a provider that keeps them.
+/// Returns the ids actually inserted. Mixed-source accounts reconcile membership
+/// against the revision they write. Other providers can keep intentional repeats.
 async fn put_songs(
     client: &Arc<dyn MusicApi>,
     outside: Option<&Arc<dyn OutsideInPlaylists>>,
     playlist_id: &str,
     songs: &[Track],
-) -> anyhow::Result<()> {
-    let holds_outside = songs.iter().any(is_outside);
+) -> anyhow::Result<Vec<TrackId>> {
+    if songs.is_empty() {
+        return Ok(Vec::new());
+    }
     match outside {
-        Some(outside) if holds_outside || whole(songs) => {
-            outside.add_songs(playlist_id, songs).await
-        }
-        None if holds_outside => {
+        Some(outside) => outside.add_songs(playlist_id, songs).await,
+        None if songs.iter().any(is_outside) => {
             anyhow::bail!("this provider's playlists cannot hold songs of other services")
         }
         _ => {
             let ids: Vec<TrackId> = songs.iter().filter_map(|song| song.id.clone()).collect();
             client
                 .add_tracks_to_playlist(playlist_id, &texts(&ids))
-                .await
+                .await?;
+            Ok(ids)
         }
     }
 }
@@ -558,7 +563,7 @@ async fn destination_membership(
         .into_iter()
         .next()
         .context("missing destination playlist membership")??;
-    Ok(membership.tracks)
+    Ok(membership_keys(membership.tracks))
 }
 
 /// Only a verified destination copy can replace a successful add. The caller may
@@ -624,9 +629,10 @@ async fn transfer_song(
     if let Err(error) = remove_source.await {
         // A lost source reply can mean the destination is now the only copy.
         // Only a definite rejection may leave a pre-existing copy queued for deletion.
-        return Err(DestinationWrite::reconcile(
-            error, playlist, track, !present,
-        ));
+        return Err(
+            DestinationWrite::reconcile(error, playlist, track, !present)
+                .context(PartialPlaylistMove),
+        );
     }
     Ok(present)
 }
@@ -656,8 +662,12 @@ async fn restore_playlist_song(
     membership: impl Future<Output = anyhow::Result<HashSet<TrackId>>>,
 ) -> anyhow::Result<()> {
     add.await?;
+    let key = track.membership_key();
     anyhow::ensure!(
-        membership.await?.contains(track),
+        membership
+            .await?
+            .iter()
+            .any(|id| id.membership_key().as_ref() == key.as_ref()),
         "source playlist did not restore the song"
     );
     Ok(())
@@ -714,8 +724,9 @@ impl Readds {
     /// of attempted appends too, without claiming that those songs were saved.
     fn failed(mut self, error: anyhow::Error) -> anyhow::Error {
         if let Some(attempt) = error.downcast_ref::<music::UnconfirmedAddition>() {
-            let sent: HashSet<_> = attempt.0.iter().collect();
-            self.append.retain(|track| sent.contains(track));
+            let sent: HashSet<_> = attempt.0.iter().map(TrackId::membership_key).collect();
+            self.append
+                .retain(|track| sent.contains(track.membership_key().as_ref()));
         } else if !error.is::<music::UnconfirmedPlaylistWrite>() {
             self.append.clear();
         }
@@ -732,18 +743,24 @@ impl Readds {
         membership: impl Future<Output = anyhow::Result<HashSet<TrackId>>>,
     ) -> anyhow::Result<Self> {
         let mut result = Self::default();
-        if !songs
-            .iter()
-            .any(|song| song.id.as_ref().is_some_and(|id| pending.contains(id)))
-        {
+        let pending_keys: HashSet<_> = pending.iter().map(TrackId::membership_key).collect();
+        if !songs.iter().any(|song| {
+            song.id
+                .as_ref()
+                .is_some_and(|id| pending_keys.contains(id.membership_key().as_ref()))
+        }) {
             return Ok(result);
         }
-        let present = membership.await?;
+        let present = membership_keys(membership.await?);
         songs.retain(|song| {
-            let Some(id) = song.id.as_ref().filter(|id| pending.contains(*id)) else {
+            let Some(id) = song
+                .id
+                .as_ref()
+                .filter(|id| pending_keys.contains(id.membership_key().as_ref()))
+            else {
                 return true;
             };
-            if present.contains(id) {
+            if present.contains(id.membership_key().as_ref()) {
                 result.restore.push(id.clone());
                 return false;
             }
@@ -781,7 +798,7 @@ async fn reconcile_addition(
         Ok(detail) => {
             let tracks = detail.tracks;
             let membership = Membership {
-                tracks: tracks.iter().filter_map(|track| track.id.clone()).collect(),
+                tracks: membership_keys(tracks.iter().filter_map(|track| track.id.clone())),
                 revision: detail.playlist.revision,
             };
             PlaylistAddition::Local {
@@ -867,6 +884,29 @@ async fn send_favorite(
 fn keeps_shown(track: &Track, saved: bool) -> bool {
     saved && track.provider_id().is_some() && whole(std::slice::from_ref(track))
 }
+
+/// Whether removing `track_ids` from `playlist_id` needs an authoritative playlist summary
+/// refresh even on accounts without [`PlaylistManagement`], because normalized SoundCloud
+/// removals can drop both legacy URN and numeric rows in one write.
+fn needs_removal_count_refresh(playlist_id: &ItemId, track_ids: &[TrackId]) -> bool {
+    Shelf::of(playlist_id) == Shelf::Streaming
+        && track_ids
+            .iter()
+            .any(|id| id.service() == Some(music::SOUNDCLOUD))
+}
+
+/// A move or its Undo wrote the first playlist change, then failed on the follow-up removal
+/// or unlike. Reconcile affected membership and summaries rather than keeping stale cache.
+#[derive(Debug)]
+struct PartialPlaylistMove;
+
+impl std::fmt::Display for PartialPlaylistMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the move saved the first change before failing")
+    }
+}
+
+impl std::error::Error for PartialPlaylistMove {}
 
 fn is_outside(song: &Track) -> bool {
     song.id.as_ref().is_some_and(TrackId::is_outside)
@@ -1445,11 +1485,15 @@ struct HeldQueue {
 impl HeldQueue {
     /// Only unwritten removals can stand in for adding a song to a move destination.
     fn can_restore(&self, playlist: &ItemId, epoch: u64, track: &TrackId) -> bool {
+        let key = track.membership_key();
         self.items.iter().any(|held| {
             held.playlist == *playlist
                 && held.epoch == epoch
                 && held.stage != Stage::Writing
-                && held.rows.contains(track)
+                && held
+                    .rows
+                    .iter()
+                    .any(|row| row.membership_key().as_ref() == key.as_ref())
         })
     }
 
@@ -1535,9 +1579,13 @@ impl HeldQueue {
         if !self.has_pending(playlist) {
             return changes;
         }
-        let mut copies = HashMap::new();
+        let mut copies_by_key: HashMap<std::borrow::Cow<'_, TrackId>, Vec<&TrackId>> =
+            HashMap::new();
         for id in track_ids {
-            *copies.entry(id).or_insert(0usize) += 1;
+            copies_by_key
+                .entry(id.membership_key())
+                .or_default()
+                .push(id);
         }
         self.items.retain_mut(|held| {
             if held.playlist != *playlist || held.epoch != epoch {
@@ -1559,7 +1607,7 @@ impl HeldQueue {
                     &held.playlist,
                     local,
                     expected_scan,
-                    |id| copies.contains_key(id),
+                    |id| copies_by_key.contains_key(id.membership_key().as_ref()),
                     answer,
                 ) {
                     LocalReconcile::Applied {
@@ -1576,22 +1624,28 @@ impl HeldQueue {
                 }
                 held.sync_visible_rows();
             } else {
-                held.rows = distinct(&held.rows)
-                    .into_iter()
-                    .flat_map(|id| {
-                        let count = copies.get(&id).copied().unwrap_or_default();
-                        if count == 0 {
-                            changes.rows.push(id.clone());
+                let mut seen_keys = HashSet::new();
+                let mut next_rows = Vec::new();
+                for id in distinct(&held.rows) {
+                    let key = id.membership_key().into_owned();
+                    if seen_keys.contains(&key) {
+                        if !copies_by_key.contains_key(&key) {
+                            changes.rows.push(id);
                         }
-                        std::iter::repeat_n(id, count)
-                    })
-                    .collect();
+                        continue;
+                    }
+                    match copies_by_key.get(&key) {
+                        Some(present) => next_rows.extend(present.iter().copied().cloned()),
+                        None => changes.rows.push(id),
+                    }
+                    seen_keys.insert(key);
+                }
+                held.rows = next_rows;
                 if let Some(local) = &mut held.local {
                     local.entries.retain(|entry| {
-                        entry
-                            .shown
-                            .as_ref()
-                            .is_some_and(|id| copies.contains_key(id))
+                        entry.shown.as_ref().is_some_and(|id| {
+                            copies_by_key.contains_key(id.membership_key().as_ref())
+                        })
                     });
                 }
             }
@@ -1698,9 +1752,10 @@ impl HeldQueue {
         self.next += 1;
         match joined {
             Some(at) => {
-                self.items[at]
-                    .joined
-                    .extend(rows.iter().cloned().map(|row| (row, id)));
+                self.items[at].joined.extend(
+                    rows.iter()
+                        .map(|row| (row.membership_key().into_owned(), id)),
+                );
                 self.items[at].rows.extend(rows);
                 if let Some(held_local) = &mut self.items[at].local {
                     held_local.entries.extend(entries);
@@ -1841,7 +1896,7 @@ impl HeldQueue {
         before: usize,
         mut is_showing: impl FnMut(usize) -> bool,
     ) -> TakenBack {
-        let wanted: HashSet<&TrackId> = tracks.iter().collect();
+        let wanted: HashSet<_> = tracks.iter().map(TrackId::membership_key).collect();
         let wanted_tokens: HashSet<u64> = tracks
             .iter()
             .filter_map(|track| targets.local.get(track))
@@ -1881,8 +1936,9 @@ impl HeldQueue {
                     let held = &mut self.items[index];
                     let (back, kept): (Vec<TrackId>, Vec<TrackId>) =
                         std::mem::take(&mut held.rows).into_iter().partition(|row| {
-                            wanted.contains(row)
-                                && held.joined.get(row).is_none_or(|at| *at < before)
+                            let key = row.membership_key();
+                            wanted.contains(key.as_ref())
+                                && held.joined.get(key.as_ref()).is_none_or(|at| *at < before)
                         });
                     let changed = !back.is_empty();
                     self.items[index].rows = kept;
@@ -1940,10 +1996,14 @@ impl HeldQueue {
             .iter_mut()
             .find(|held| held.stage == Stage::Writing)?;
         let removed: Vec<_> = self.requested.iter().take(count).cloned().collect();
-        let ids: HashSet<_> = removed.iter().collect();
+        let ids: HashSet<_> = removed.iter().map(TrackId::membership_key).collect();
         match &mut held.local {
-            Some(local) => local.entries.retain(|entry| !ids.contains(&entry.original)),
-            None => held.rows.retain(|row| !ids.contains(row)),
+            Some(local) => local
+                .entries
+                .retain(|entry| !ids.contains(entry.original.membership_key().as_ref())),
+            None => held
+                .rows
+                .retain(|row| !ids.contains(row.membership_key().as_ref())),
         }
         held.sync_visible_rows();
         Some((held.playlist.clone(), removed))
@@ -2278,10 +2338,16 @@ fn adjusted_track_count(
     if withheld.is_empty() {
         return provider_count;
     }
+    let withheld_keys: HashSet<_> = withheld.iter().map(TrackId::membership_key).collect();
     let drop = match complete_tracks {
         Some(tracks) => tracks
             .iter()
-            .filter(|track| track.id.as_ref().is_some_and(|id| withheld.contains(id)))
+            .filter(|track| {
+                track
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| withheld_keys.contains(id.membership_key().as_ref()))
+            })
             .count() as u32,
         None => withheld_rows,
     };
@@ -2297,7 +2363,11 @@ fn adjusted_track_count_ids(
     if withheld.is_empty() {
         return provider_count;
     }
-    let drop = track_ids.iter().filter(|id| withheld.contains(*id)).count() as u32;
+    let withheld_keys: HashSet<_> = withheld.iter().map(TrackId::membership_key).collect();
+    let drop = track_ids
+        .iter()
+        .filter(|id| withheld_keys.contains(id.membership_key().as_ref()))
+        .count() as u32;
     provider_count.saturating_sub(drop)
 }
 
@@ -2515,11 +2585,12 @@ impl QueuePlan {
                 plan.unsupported += 1;
                 continue;
             }
-            if !repeats && let Some(&at) = places.get(&id) {
+            let key = id.membership_key().into_owned();
+            if !repeats && let Some(&at) = places.get(&key) {
                 plan.songs[at].1 += 1;
                 continue;
             }
-            places.insert(id, plan.songs.len());
+            places.insert(key, plan.songs.len());
             plan.songs.push((track, 0));
         }
         plan
@@ -3479,10 +3550,41 @@ impl LibraryState {
     }
 }
 
+/// Normalize only the membership index. Playlist order and edits need the stored ids.
+fn membership_keys(tracks: impl IntoIterator<Item = TrackId>) -> HashSet<TrackId> {
+    tracks
+        .into_iter()
+        .map(|id| match id.membership_key() {
+            std::borrow::Cow::Owned(key) => key,
+            std::borrow::Cow::Borrowed(_) => id,
+        })
+        .collect()
+}
+
 /// The applied track membership and its provider revision.
 struct Membership {
     tracks: HashSet<TrackId>,
     revision: Option<Vec<u8>>,
+}
+
+/// An empty acknowledgement can mean the song was added on another device.
+/// Drop the old membership and reload the page without claiming an insertion.
+fn record_insertions(
+    contents: &mut HashMap<ItemId, Membership>,
+    playlist: &ItemId,
+    inserted: Vec<TrackId>,
+) -> LibraryEvent {
+    if inserted.is_empty() {
+        contents.remove(playlist);
+        return LibraryEvent::PlaylistChanged(playlist.clone());
+    }
+    if let Some(membership) = contents.get_mut(playlist) {
+        membership.revision = None;
+        membership.tracks.extend(membership_keys(inserted));
+    }
+    LibraryEvent::TrackAdded {
+        playlist: playlist.clone(),
+    }
 }
 
 impl gpui::EventEmitter<LibraryEvent> for Library {}
@@ -4887,7 +4989,8 @@ impl Library {
                         put_songs(&client, outside.as_ref(), &id, std::slice::from_ref(track))
                             .await;
                     match added {
-                        Ok(()) => folded += later,
+                        Ok(added) if !added.is_empty() => folded += later,
+                        Ok(_) => {},
                         Err(error) => {
                             log::warn!("library: a song of the queue did not go in: {error:#}")
                         }
@@ -4953,16 +5056,23 @@ impl Library {
                 shelf,
             },
             move |client| async move {
+                let artist = matches!(addition, Addition::Artist(_));
                 let songs = addition.resolve(&client).await?;
+                if artist && songs.is_empty() {
+                    return Ok(None);
+                }
+                if let Some(provider) = &outside {
+                    provider.validate_new_playlist(&songs)?;
+                }
                 let id = client.create_playlist(&name).await?;
-                let short = match put_songs(&client, outside.as_ref(), &id, &songs).await {
-                    Ok(()) => false,
+                let (tracks, short) = match put_songs(&client, outside.as_ref(), &id, &songs).await
+                {
+                    Ok(inserted) => (inserted, false),
                     Err(error) => {
                         log::warn!("library: a new playlist did not take every song: {error:#}");
-                        true
+                        (song_ids(&songs), true)
                     }
                 };
-                let tracks = song_ids(&songs);
                 let (playlist, contents) = match client.playlist(&id).await {
                     Ok(detail) => {
                         let contents = if tracks.is_empty() {
@@ -5002,9 +5112,12 @@ impl Library {
                         (playlist, contents)
                     }
                 };
-                Ok((playlist, contents, short))
+                Ok(Some((playlist, contents, short)))
             },
-            move |this, (playlist, contents, short), cx| {
+            move |this, result, cx| {
+                let Some((playlist, contents, short)) = result else {
+                    return Toasts::show(Outcome::Info, "toast-playlist-no-uploads", cx);
+                };
                 match short {
                     true => {
                         let toast = Toast::new(Outcome::Warning, "toast-playlist-created-partly")
@@ -5019,7 +5132,7 @@ impl Library {
                     this.contents.insert(
                         playlist.id.clone(),
                         Membership {
-                            tracks,
+                            tracks: membership_keys(tracks),
                             revision: None,
                         },
                     );
@@ -5626,7 +5739,7 @@ impl Library {
         let pending = self.withheld(&playlist_id);
         let targets = self.held_targets(&playlist_id);
         let known = match addition {
-            Addition::Album(_) if !shelf.local() => self
+            Addition::Album(_) | Addition::Artist(_) if !shelf.local() => self
                 .contents
                 .get(&playlist_id)
                 .map(|membership| membership.tracks.clone())
@@ -5643,9 +5756,9 @@ impl Library {
         self.mutate_playlist(
             PlaylistMutation {
                 action: "add track to playlist",
-                done: Some("toast-track-added"),
-                name,
-                target,
+                done: None,
+                name: None,
+                target: None,
                 shelf,
                 invalidated: vec![playlist_id.clone()],
             },
@@ -5657,28 +5770,44 @@ impl Library {
                     destination_membership(client.as_ref(), &playlist_id),
                 )
                 .await?;
+                let pending_keys: HashSet<_> =
+                    pending.iter().map(TrackId::membership_key).collect();
                 songs.retain(|song| {
-                    song.id
-                        .as_ref()
-                        .is_some_and(|id| pending.contains(id) || !known.contains(id))
+                    song.id.as_ref().is_some_and(|id| {
+                        let key = id.membership_key();
+                        pending_keys.contains(key.as_ref()) || !known.contains(key.as_ref())
+                    })
                 });
                 if songs.is_empty() {
                     return Ok((back, None));
                 }
-                if let Err(error) =
-                    put_songs(&client, outside.as_ref(), playlist_id.as_str(), &songs).await
+                let inserted = match put_songs(
+                    &client,
+                    outside.as_ref(),
+                    playlist_id.as_str(),
+                    &songs,
+                )
+                .await
                 {
-                    return Err(back.failed(error));
-                }
+                    Ok(inserted) => inserted,
+                    Err(error) => return Err(back.failed(error)),
+                };
                 let addition = reconcile_addition(
                     &playlist_id,
-                    song_ids(&songs),
+                    inserted,
                     client.playlist(playlist_id.as_str()),
                 )
                 .await;
                 Ok((back, Some(addition)))
             },
             move |this, (back, addition), cx| {
+                let restored = !back.restore.is_empty();
+                let unchanged = !restored
+                    && match &addition {
+                        None => true,
+                        Some(PlaylistAddition::Streaming(ids)) => ids.is_empty(),
+                        Some(PlaylistAddition::Local { .. } | PlaylistAddition::Refresh) => false,
+                    };
                 if shelf.local() && this.epochs[shelf.slot()] != epoch {
                     if !back.restore.is_empty() {
                         this.cancel_stale_targets(&added, &back.restore, &targets, before, cx);
@@ -5688,6 +5817,14 @@ impl Library {
                     }
                     this.refresh(shelf, cx);
                     this.write_held_rows(cx);
+                    if !unchanged {
+                        match name {
+                            Some(name) => {
+                                Toasts::linked(Outcome::Done, "toast-track-added", name, target, cx)
+                            }
+                            None => Toasts::show(Outcome::Done, "toast-playlist-added-tracks", cx),
+                        }
+                    }
                     return;
                 }
                 if !back.restore.is_empty() {
@@ -5700,6 +5837,16 @@ impl Library {
                     this.note_added(&added, addition, scan, cx);
                 }
                 this.write_held_rows(cx);
+                if unchanged {
+                    Toasts::show(Outcome::Info, "toast-playlist-no-new-songs", cx);
+                } else {
+                    match name {
+                        Some(name) => {
+                            Toasts::linked(Outcome::Done, "toast-track-added", name, target, cx)
+                        }
+                        None => Toasts::show(Outcome::Done, "toast-playlist-added-tracks", cx),
+                    }
+                }
             },
             cx,
         );
@@ -5731,6 +5878,8 @@ impl Library {
         };
         let mut invalidated = vec![playlist_id.clone()];
         invalidated.extend(origin.clone());
+        let outside = self.feature::<dyn OutsideInPlaylists>(Shelf::of(&playlist_id), cx);
+        let reports_insertions = outside.is_some();
         let (target, track, from, unlike) = (
             playlist_id.clone(),
             track_id.clone(),
@@ -5758,17 +5907,33 @@ impl Library {
                     if restore && let Some(insert) = insert.as_ref() {
                         return Ok(!insert.insert_track(target.as_str(), &track).await?);
                     }
+                    if !restore && reports_insertions {
+                        let inserted = put_songs(
+                            &client,
+                            outside.as_ref(),
+                            target.as_str(),
+                            std::slice::from_ref(&bare(track.clone())),
+                        )
+                        .await?;
+                        return Ok(inserted.is_empty());
+                    }
                     ensure_destination(
                         restore,
                         async {
                             Ok(destination_membership(client.as_ref(), &target)
                                 .await?
-                                .contains(&track))
+                                .contains(track.membership_key().as_ref()))
                         },
-                        client.add_tracks_to_playlist(
-                            target.as_str(),
-                            std::slice::from_ref(&track_text),
-                        ),
+                        async {
+                            put_songs(
+                                &client,
+                                outside.as_ref(),
+                                target.as_str(),
+                                std::slice::from_ref(&bare(track.clone())),
+                            )
+                            .await
+                            .map(drop)
+                        },
                     )
                     .await
                 };
@@ -5780,18 +5945,18 @@ impl Library {
                         check_source_removal(removed, restore, async {
                             Ok(destination_membership(client.as_ref(), from)
                                 .await?
-                                .contains(&track))
+                                .contains(track.membership_key().as_ref()))
                         })
                         .await?;
                     }
                     if unlike {
                         let removed = client.set_track_saved(&track_text, false).await;
                         check_source_removal(removed, restore, async {
-                            Ok(client
-                                .saved_tracks()
-                                .await?
-                                .iter()
-                                .any(|song| song.id.as_ref() == Some(&track)))
+                            Ok(client.saved_tracks().await?.iter().any(|song| {
+                                song.id
+                                    .as_ref()
+                                    .is_some_and(|id| id.membership_key() == track.membership_key())
+                            }))
                         })
                         .await?;
                     }
@@ -5804,10 +5969,16 @@ impl Library {
                             Some(id) => {
                                 restore_playlist_song(
                                     &track,
-                                    client.add_tracks_to_playlist(
-                                        id.as_str(),
-                                        std::slice::from_ref(&track_text),
-                                    ),
+                                    async {
+                                        put_songs(
+                                            &client,
+                                            outside.as_ref(),
+                                            id.as_str(),
+                                            std::slice::from_ref(&bare(track.clone())),
+                                        )
+                                        .await
+                                        .map(drop)
+                                    },
                                     destination_membership(client.as_ref(), id),
                                 )
                                 .await
@@ -5841,13 +6012,23 @@ impl Library {
                 }
                 let already_present = match addition {
                     None => {
-                        this.take_back_targets(
-                            &playlist_id,
-                            std::slice::from_ref(&track_id),
-                            &targets,
-                            before,
-                            cx,
-                        );
+                        if restore {
+                            this.take_back_targets(
+                                &playlist_id,
+                                std::slice::from_ref(&track_id),
+                                &targets,
+                                before,
+                                cx,
+                            );
+                        } else {
+                            // Destination already held the song remotely; refresh stale membership.
+                            this.note_added(
+                                &playlist_id,
+                                PlaylistAddition::Streaming(Vec::new()),
+                                scan,
+                                cx,
+                            );
+                        }
                         true
                     }
                     Some(addition) => {
@@ -5861,7 +6042,10 @@ impl Library {
                             );
                         }
                         this.note_added(&playlist_id, addition, scan, cx);
-                        !restore && held
+                        match reports_insertions {
+                            true => false,
+                            false => !restore && held,
+                        }
                     }
                 };
                 let left = match (origin, liked) {
@@ -5964,6 +6148,7 @@ impl Library {
         invalidated.extend(origin.clone());
         // the favorite goes back as it was shown, so it keeps its album where the account can
         let keeper = self.feature::<dyn SongFavorites>(Shelf::of(&playlist_id), cx);
+        let outside = self.feature::<dyn OutsideInPlaylists>(Shelf::of(&playlist_id), cx);
         let (target, track, back, relike) = (
             playlist_id.clone(),
             track_id.clone(),
@@ -5981,23 +6166,37 @@ impl Library {
                 invalidated,
             },
             move |client| async move {
+                let wrote_back = back.is_some();
+                let inserted = match &back {
+                    Some(back) => {
+                        put_songs(
+                            &client,
+                            outside.as_ref(),
+                            back.as_str(),
+                            std::slice::from_ref(&bare(track.clone())),
+                        )
+                        .await?
+                    }
+                    None => Vec::new(),
+                };
                 let track_text = track.to_string();
-                if let Some(back) = &back {
-                    client
-                        .add_tracks_to_playlist(back.as_str(), std::slice::from_ref(&track_text))
-                        .await?;
-                }
                 if let Some(relike) = relike {
                     send_favorite(client.clone(), keeper, relike, true).await?;
                 }
                 if !held {
-                    client
+                    let removed = client
                         .remove_track_from_playlist(target.as_str(), &track_text)
-                        .await?;
+                        .await;
+                    if let Err(error) = removed {
+                        return Err(match wrote_back {
+                            true => error.context(PartialPlaylistMove),
+                            false => error,
+                        });
+                    }
                 }
                 let restored = match &back {
                     Some(back) => Some(
-                        reconcile_addition(back, vec![track], client.playlist(back.as_str())).await,
+                        reconcile_addition(back, inserted, client.playlist(back.as_str())).await,
                     ),
                     None => None,
                 };
@@ -6029,22 +6228,40 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         self.reading.remove(playlist_id);
-        match addition {
+        let mut relist_streaming = false;
+        let event = match addition {
             PlaylistAddition::Streaming(mut track_ids) => {
-                // A removal created while this write ran still hides the appended song.
-                let withheld = self.withheld(playlist_id);
-                track_ids.retain(|id| !withheld.contains(id));
-                let added_count = track_ids.len() as u32;
-                self.amend_playlist(
-                    playlist_id,
-                    |playlist| playlist.track_count += added_count,
-                    cx,
-                );
-                if let Some(membership) = self.contents.get_mut(playlist_id) {
-                    membership.revision = None;
-                    membership.tracks.extend(track_ids);
+                if track_ids.is_empty() {
+                    relist_streaming = true;
+                    let event = record_insertions(&mut self.contents, playlist_id, track_ids);
+                    if !self.contents.contains_key(playlist_id) {
+                        self.read_playlists(Shelf::of(playlist_id), cx);
+                    }
+                    event
                 } else {
-                    self.read_playlists(Shelf::of(playlist_id), cx);
+                    // A removal created while this write ran still hides the appended song.
+                    let withheld = membership_keys(self.withheld(playlist_id));
+                    track_ids.retain(|id| !withheld.contains(id.membership_key().as_ref()));
+                    let added_count = track_ids.len() as u32;
+                    if added_count > 0 {
+                        self.amend_playlist(
+                            playlist_id,
+                            |playlist| playlist.track_count += added_count,
+                            cx,
+                        );
+                        let event = record_insertions(&mut self.contents, playlist_id, track_ids);
+                        if !self.contents.contains_key(playlist_id) {
+                            self.read_playlists(Shelf::of(playlist_id), cx);
+                        }
+                        event
+                    } else {
+                        if !self.contents.contains_key(playlist_id) {
+                            self.read_playlists(Shelf::of(playlist_id), cx);
+                        }
+                        LibraryEvent::TrackAdded {
+                            playlist: playlist_id.to_owned(),
+                        }
+                    }
                 }
             }
             PlaylistAddition::Local {
@@ -6070,7 +6287,7 @@ impl Library {
                     Some(&tracks),
                 );
                 for held in &withheld {
-                    membership.tracks.remove(held);
+                    membership.tracks.remove(held.membership_key().as_ref());
                 }
                 let found = self.amend_playlist_quietly(playlist_id, |row| {
                     row.track_count = track_count;
@@ -6086,17 +6303,27 @@ impl Library {
                 if !found || self.loading(Shelf::Local, LibraryPart::Playlists) {
                     self.refresh(Shelf::Local, cx);
                 }
+                LibraryEvent::TrackAdded {
+                    playlist: playlist_id.to_owned(),
+                }
             }
             // A rescan replaced the client while the write was running.
             PlaylistAddition::Local { .. } | PlaylistAddition::Refresh => {
                 self.contents.remove(playlist_id);
                 self.refresh(Shelf::Local, cx);
+                LibraryEvent::TrackAdded {
+                    playlist: playlist_id.to_owned(),
+                }
             }
+        };
+        // The count can change remotely even when playlist editing features
+        // are unavailable. A zero delta tells us nothing about the new count.
+        if relist_streaming && Shelf::of(playlist_id) == Shelf::Streaming {
+            self.relist(HashMap::from([(playlist_id.clone(), None)]), cx);
+        } else {
+            self.refresh_managed_revision(playlist_id, cx);
         }
-        cx.emit(LibraryEvent::TrackAdded {
-            playlist: playlist_id.to_owned(),
-        });
-        self.refresh_managed_revision(playlist_id, cx);
+        cx.emit(event);
     }
 
     /// Records tracks a provider took out of a playlist, `dropped_count` rows in all.
@@ -6109,6 +6336,7 @@ impl Library {
     ) {
         // Moves and their Undo bypass the held-row writer but invalidate in-flight reads too.
         self.held_rows.record_removal(playlist_id);
+        let refresh_count = needs_removal_count_refresh(playlist_id, &track_ids);
         self.reading.remove(playlist_id);
         self.amend_playlist(
             playlist_id,
@@ -6118,7 +6346,7 @@ impl Library {
         if let Some(membership) = self.contents.get_mut(playlist_id) {
             membership.revision = None;
             for track in &track_ids {
-                membership.tracks.remove(track);
+                membership.tracks.remove(track.membership_key().as_ref());
             }
         } else {
             self.read_playlists(Shelf::of(playlist_id), cx);
@@ -6127,7 +6355,11 @@ impl Library {
             playlist: playlist_id.to_owned(),
             tracks: track_ids,
         });
-        self.refresh_managed_revision(playlist_id, cx);
+        if refresh_count {
+            self.relist(HashMap::from([(playlist_id.clone(), None)]), cx);
+        } else {
+            self.refresh_managed_revision(playlist_id, cx);
+        }
     }
 
     pub fn remove_from_playlist(
@@ -6154,8 +6386,11 @@ impl Library {
             log::warn!("library: cannot remove tracks while quitting");
             return false;
         }
-        let hidden = self.withheld(&playlist_id);
-        let rows: Vec<_> = rows.into_iter().filter(|id| !hidden.contains(id)).collect();
+        let hidden = membership_keys(self.withheld(&playlist_id));
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|id| !hidden.contains(id.membership_key().as_ref()))
+            .collect();
         if rows.is_empty() {
             return true;
         }
@@ -6194,7 +6429,7 @@ impl Library {
         }
         if let Some(membership) = self.contents.get_mut(&playlist_id) {
             for track in &tracks {
-                membership.tracks.remove(track);
+                membership.tracks.remove(track.membership_key().as_ref());
             }
         }
         cx.emit(LibraryEvent::TracksHeld {
@@ -6424,7 +6659,9 @@ impl Library {
             cx.notify();
         }
         if let Some(membership) = self.contents.get_mut(&playlist_id) {
-            membership.tracks.extend(tracks.iter().cloned());
+            membership
+                .tracks
+                .extend(membership_keys(tracks.iter().cloned()));
         }
         cx.emit(LibraryEvent::TracksRestored {
             playlist: playlist_id,
@@ -6587,7 +6824,7 @@ impl Library {
                 for (playlist, tracks) in sync.held {
                     if let Some(membership) = this.contents.get_mut(&playlist) {
                         for track in &tracks {
-                            membership.tracks.remove(track);
+                            membership.tracks.remove(track.membership_key().as_ref());
                         }
                     }
                     cx.emit(LibraryEvent::TracksHeld { playlist, tracks });
@@ -6728,7 +6965,7 @@ impl Library {
         if !changes.held.is_empty() {
             if let Some(membership) = self.contents.get_mut(playlist) {
                 for track in &changes.held {
-                    membership.tracks.remove(track);
+                    membership.tracks.remove(track.membership_key().as_ref());
                 }
             }
             cx.emit(LibraryEvent::TracksHeld {
@@ -7459,7 +7696,12 @@ impl Library {
     }
 
     pub fn holds(&self, playlist_id: &ItemId, track_id: &TrackId) -> Option<bool> {
-        Some(self.contents.get(playlist_id)?.tracks.contains(track_id))
+        Some(
+            self.contents
+                .get(playlist_id)?
+                .tracks
+                .contains(track_id.membership_key().as_ref()),
+        )
     }
 
     /// Gives each coverless streaming playlist the mosaic already on disk for it, and answers
@@ -7639,9 +7881,9 @@ impl Library {
                                     this.paint_mosaic(id.clone(), stamp, membership.covers, cx);
                                 }
                                 // the provider still lists rows held back from it
-                                let mut tracks = membership.tracks;
+                                let mut tracks = membership_keys(membership.tracks);
                                 for held in this.withheld(&id) {
-                                    tracks.remove(&held);
+                                    tracks.remove(held.membership_key().as_ref());
                                 }
                                 this.contents.insert(
                                     id,
@@ -7793,9 +8035,12 @@ impl Library {
                     }
                     Err(error) => {
                         log::warn!("library: cannot {action}: {error:#}");
+                        let partial_add = error.is::<music::PartialAddition>();
+                        let partial_move = error.is::<PartialPlaylistMove>();
+                        let partial = partial_add || partial_move;
                         if music::Gone::of(&error)
                             && invalidated.len() == 1
-                            && !error.is::<music::PartialAddition>()
+                            && !partial
                             && !error.is::<MoveRecovery>()
                             && !error.is::<DestinationWrite>()
                         {
@@ -7804,32 +8049,27 @@ impl Library {
                                 this.forget_playlist(&id, cx);
                             }
                         } else {
-                            let key = if let Some(recovery) = error.downcast_ref::<MoveRecovery>() {
-                                if recovery.restored {
-                                    "toast-move-restored"
-                                } else {
-                                    "toast-move-unconfirmed"
-                                }
-                            } else if music::Conflict::of(&error) {
-                                if shelf == Shelf::Streaming && !invalidated.is_empty() {
-                                    let changed =
-                                        invalidated.iter().cloned().map(|id| (id, None)).collect();
-                                    this.relist(changed, cx);
-                                }
-                                "toast-playlist-conflict"
-                            } else {
-                                match music::cover::unusable(&error) {
-                                    Some(unusable) => cover_problem(unusable),
-                                    None => "toast-playlist-failed",
-                                }
-                            };
+                            let conflict = music::Conflict::of(&error);
                             let moved = error.downcast_ref::<DestinationWrite>();
-                            let key = if moved.is_some() && !error.is::<MoveRecovery>() {
-                                "toast-move-unconfirmed"
-                            } else {
-                                key
-                            };
-                            Toasts::show(Outcome::Failed, key, cx);
+                            let (outcome, key) =
+                                if let Some(recovery) = error.downcast_ref::<MoveRecovery>() {
+                                    let key = match recovery.restored {
+                                        true => "toast-move-restored",
+                                        false => "toast-move-unconfirmed",
+                                    };
+                                    (Outcome::Failed, key)
+                                } else if moved.is_some() {
+                                    (Outcome::Failed, "toast-move-unconfirmed")
+                                } else if partial_add {
+                                    (Outcome::Warning, "toast-playlist-add-partly")
+                                } else if conflict {
+                                    (Outcome::Failed, "toast-playlist-conflict")
+                                } else {
+                                    let key = music::cover::unusable(&error)
+                                        .map_or("toast-playlist-failed", cover_problem);
+                                    (Outcome::Failed, key)
+                                };
+                            Toasts::show(outcome, key, cx);
                             let stale_local = shelf.local() && this.epochs[shelf.slot()] != epoch;
                             let recover =
                                 |this: &mut Self,
@@ -7876,11 +8116,22 @@ impl Library {
                             // Keep known failures in place. An interrupted response may
                             // follow a committed write, so read again without replaying it.
                             let uncertain = error.is::<music::UnconfirmedPlaylistWrite>();
-                            if uncertain {
+                            if partial || uncertain {
                                 for id in &invalidated {
                                     this.contents.remove(id);
                                     this.reading.remove(id);
                                 }
+                            }
+                            if partial {
+                                this.read_playlists(shelf, cx);
+                            }
+                            if (partial || conflict)
+                                && shelf == Shelf::Streaming
+                                && !invalidated.is_empty()
+                            {
+                                let changed =
+                                    invalidated.iter().cloned().map(|id| (id, None)).collect();
+                                this.relist(changed, cx);
                             }
                             if uncertain
                                 || protected.is_some()
@@ -7888,10 +8139,10 @@ impl Library {
                             {
                                 this.retry_playlists(shelf, cx);
                             }
-                            let partial = error.downcast_ref::<music::PartialRemoval>();
-                            if let Some(partial) = partial
+                            let partial_removal = error.downcast_ref::<music::PartialRemoval>();
+                            if let Some(partial_removal) = partial_removal
                                 && let Some((id, removed)) =
-                                    this.held_rows.confirm_prefix(partial.0)
+                                    this.held_rows.confirm_prefix(partial_removal.0)
                             {
                                 this.note_removed(&id, removed, 0, cx);
                                 this.contents.remove(&id);
@@ -7899,8 +8150,8 @@ impl Library {
                             }
                             if !this.held_rows.is_writing()
                                 || uncertain
-                                || music::Conflict::of(&error)
-                                || partial.is_some()
+                                || conflict
+                                || partial_removal.is_some()
                             {
                                 for id in invalidated {
                                     cx.emit(LibraryEvent::PlaylistChanged(id));
@@ -8904,11 +9155,13 @@ mod tests {
     };
 
     use super::{
-        Addition, CoverEdit, Held, HeldQueue, Landed, LibraryPart, LibraryState, LocalCoverUpdate,
-        LocalHold, ManagedEdit, ManagedPlaylistOutcome, Outcome, PlaylistAddition, QueuePlan,
-        Stage, adjusted_track_count, bare, distinct, downgrade_provider_cover_if_attempted, extend,
-        keeps_shown, managed_edit_done_toast, merged_playlist, partial_cover_toast,
-        read_local_cover, reconcile_addition, run_playlist_cover_edit, shed, song_ids, star, whole,
+        Addition, CoverEdit, Held, HeldQueue, Landed, LibraryEvent, LibraryPart, LibraryState,
+        LocalCoverUpdate, LocalHold, ManagedEdit, ManagedPlaylistOutcome, Membership, Outcome,
+        PartialPlaylistMove, PlaylistAddition, QueuePlan, Stage, adjusted_track_count, bare,
+        distinct, downgrade_provider_cover_if_attempted, extend, keeps_shown,
+        managed_edit_done_toast, merged_playlist, needs_removal_count_refresh, partial_cover_toast,
+        read_local_cover, reconcile_addition, record_insertions, run_playlist_cover_edit, shed,
+        song_ids, star, whole,
     };
 
     type CoverCall = (Option<Vec<u8>>, Option<Vec<u8>>);
@@ -9014,6 +9267,21 @@ mod tests {
     const VIDEO: &str = "dQw4w9WgXcQ";
 
     #[test]
+    fn no_insertions_discard_stale_membership_and_reload_the_page() {
+        let playlist = ItemId::provider("list");
+        let mut contents = HashMap::from([(
+            playlist.clone(),
+            Membership {
+                tracks: HashSet::new(),
+                revision: Some(vec![1]),
+            },
+        )]);
+        let event = record_insertions(&mut contents, &playlist, Vec::new());
+        assert!(!contents.contains_key(&playlist));
+        assert!(matches!(event, LibraryEvent::PlaylistChanged(id) if id == playlist));
+    }
+
+    #[test]
     fn a_repeated_song_keeps_its_first_place_and_the_order_holds() {
         let plan = QueuePlan::of(songs(&["a", "b", "a", "c", "b"]), |_| true, false);
 
@@ -9072,6 +9340,19 @@ mod tests {
             };
             assert!(!keeps_shown(&song, true));
         }
+    }
+
+    #[test]
+    fn artist_import_ignores_unavailable_uploads_and_missing_ids() {
+        let mut upload = bare(TrackId::outside(music::SOUNDCLOUD, "42"));
+        upload.playable = false;
+        let unnamed = music::Track {
+            playable: true,
+            ..Default::default()
+        };
+        assert!(super::playable_uploads(vec![upload.clone(), unnamed]).is_empty());
+        upload.playable = true;
+        assert_eq!(super::playable_uploads(vec![upload.clone()]), [upload]);
     }
 
     #[test]
@@ -11037,5 +11318,99 @@ mod tests {
         assert!(queue.has_pending(&local));
         let writing = queue.start_next_waiting().expect("queued for write");
         assert_eq!(queue.items[writing].rows, vec![b]);
+    }
+
+    #[test]
+    fn soundcloud_holds_reconcile_dual_spellings_and_request_authoritative_refresh() {
+        let legacy = TrackId::outside(music::SOUNDCLOUD, "soundcloud:tracks:42");
+        let numeric = TrackId::outside(music::SOUNDCLOUD, "42");
+        let native = TrackId::from(VIDEO);
+        let streaming = ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11");
+        let local = ItemId::local("mix");
+
+        assert!(needs_removal_count_refresh(
+            &streaming,
+            std::slice::from_ref(&numeric)
+        ));
+        assert!(!needs_removal_count_refresh(
+            &local,
+            std::slice::from_ref(&numeric)
+        ));
+        assert!(!needs_removal_count_refresh(
+            &streaming,
+            std::slice::from_ref(&native)
+        ));
+
+        // Reconciling a numeric hold against a playlist containing both legacy URN and numeric
+        // copies expands the hold to both stored rows without double-counting either spelling.
+        let mut queue = HeldQueue::default();
+        let at = queue.hold(streaming.clone(), None, 1, vec![numeric.clone()], |_| false);
+        queue.items[at].stage = Stage::Shown(70);
+        let saved = [bare(legacy.clone()), bare(numeric.clone()), bare(native)];
+        let changes = queue.reconcile(&streaming, 1, &saved, None);
+        assert!(changes.rows.is_empty());
+        assert_eq!(queue.items[at].rows, [legacy.clone(), numeric.clone()]);
+        assert_eq!(queue.withheld_count(&streaming, 1), 2);
+        assert!(queue.can_restore(&streaming, 1, &legacy));
+        assert!(queue.can_restore(&streaming, 1, &numeric));
+
+        let withheld = HashSet::from([numeric.clone()]);
+        assert_eq!(adjusted_track_count(3, &withheld, 2, Some(&saved)), 1);
+
+        // Re-adding by numeric id cancels both stored spellings of the same recording.
+        let taken = queue.take_back_tracks(
+            &streaming,
+            1,
+            std::slice::from_ref(&numeric),
+            queue.next,
+            |toast| toast == 70,
+        );
+        assert_eq!(taken.rows, [legacy, numeric]);
+        assert_eq!(taken.closed, [70]);
+        assert!(!queue.has_pending(&streaming));
+    }
+
+    #[tokio::test]
+    async fn only_failures_after_the_destination_write_are_partial_moves() {
+        let playlist = ItemId::provider("target");
+        let track = TrackId::outside(music::SOUNDCLOUD, "42");
+
+        // Destination add failure does not run the source removal or trigger partial reconciliation.
+        let mut removed_called = false;
+        let err = super::transfer_song(
+            &playlist,
+            &track,
+            async { anyhow::bail!("add refused") },
+            async {
+                removed_called = true;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!removed_called);
+        assert!(!err.is::<PartialPlaylistMove>());
+
+        // A missing source must never be mistaken for a deleted destination.
+        let err = super::transfer_song(&playlist, &track, async { Ok(false) }, async {
+            Err(anyhow::Error::new(music::Gone))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.is::<PartialPlaylistMove>());
+        assert!(err.is::<super::DestinationWrite>());
+        assert!(music::Gone::of(&err));
+
+        // Normal success preserves whether the destination already held the song for Undo.
+        assert!(
+            !super::transfer_song(&playlist, &track, async { Ok(false) }, async { Ok(()) })
+                .await
+                .unwrap()
+        );
+        assert!(
+            super::transfer_song(&playlist, &track, async { Ok(true) }, async { Ok(()) })
+                .await
+                .unwrap()
+        );
     }
 }

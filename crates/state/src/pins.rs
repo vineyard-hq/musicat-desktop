@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::{App, Context, Entity};
 use music::features::Pins as ProviderPins;
-use music::{ItemId, PinTarget, PinTargetKind, Track, TrackId};
+use music::{ItemId, PinTarget, PinTargetKind, TrackId};
 use ui::{Pin, PinKind};
 
 use crate::library::{Library, LibraryEvent, LibraryPart, Shelf};
@@ -13,9 +13,6 @@ use crate::session::{Session, SessionEvent, SessionState};
 use crate::settings::{AppSettings, PinScope};
 use crate::{Outcome, Target, Toast, Toasts};
 
-/// The slug radio station pins are kept under. Sonora keeps its own stations whichever account
-/// is signed in, and a station plays from its address alone, so its pin never leaves with one.
-const STATIONS: &str = "radio";
 /// How many pins that left with their playlist are held for an Undo. The toast that offers it
 /// goes long before this many playlists are taken out.
 const KEPT_PARTED: usize = 32;
@@ -305,7 +302,7 @@ impl Pins {
         self.settings.read(cx).pinned(&scopes)
     }
 
-    /// The scopes whose pins are shown: the accounts in use and the radio stations.
+    /// The scopes whose pins are shown: the accounts in use.
     fn scopes(&self, cx: &App) -> Vec<PinScope> {
         let session = self.session.read(cx);
         let streaming = session
@@ -426,7 +423,7 @@ impl Pins {
         let Some(scope) = self.scope_of(&pin, cx) else {
             return;
         };
-        let pin = listed_station(pin, cx).origin(None).payload(None);
+        let pin = pin.origin(None).payload(None);
         let known = self.holds(&pin, cx);
         match gap {
             Some(_) => self.settle(cx),
@@ -478,25 +475,6 @@ impl Pins {
             pin: dragged[gap].clone(),
             gap,
         })
-    }
-
-    /// Carries the pin of the station `was`, an id, over to the station as it is `now`, in the
-    /// same slot, or takes it down when `now` is `None`. Nothing happens when it is not pinned.
-    pub fn restation(&mut self, was: &str, now: Option<&Track>, cx: &mut Context<Self>) {
-        let station = PinScope::provider(STATIONS);
-        let old = Pin::new(PinKind::Station, was, "");
-        let Some(parted) = self.part(&station, &old, cx) else {
-            return;
-        };
-        let now = now.and_then(station_pin);
-        let scopes = self.scopes(cx);
-        self.settings.update(cx, |settings, cx| {
-            settings.unpin(&station, &old, cx);
-            if let Some(now) = now {
-                settings.pin(&station, now, Some(parted.gap), &scopes, cx);
-            }
-        });
-        self.changed(cx);
     }
 
     /// Pins a parted pin back into its slot, as an Undo does. Nothing happens when it is pinned
@@ -655,40 +633,6 @@ impl Pins {
     }
 }
 
-/// A station's pin named and pictured as the station list has it, or as it played before any
-/// song was laid over it, since a pin taken from the player carries the song the station played
-/// then. Any other pin comes back as it was.
-fn listed_station(pin: Pin, cx: &App) -> Pin {
-    if pin.kind != PinKind::Station {
-        return pin;
-    }
-    let sonora = crate::Sonora::global(cx);
-    let id = pinned_track(&pin);
-    let track = Track {
-        id: Some(id.clone()),
-        ..Track::default()
-    };
-    let listed = sonora
-        .radio_stations
-        .read(cx)
-        .of(&track)
-        .map(|listed| listed.station.track());
-    listed
-        .or_else(|| sonora.playback.read(cx).bare_station(&id))
-        .and_then(|station| station_pin(&station))
-        .map(|bare| bare.origin(pin.origin.clone()))
-        .unwrap_or(pin)
-}
-
-/// The pin of a radio station's track, or `None` for any other track.
-pub fn station_pin(track: &Track) -> Option<Pin> {
-    let id = track.id.as_ref().filter(|id| id.is_station())?.to_string();
-    Some(
-        Pin::new(PinKind::Station, id, track.name.clone())
-            .cover(track.cover.as_deref().map(str::to_owned)),
-    )
-}
-
 /// Brings a stored pin's title and cover up to date with the library row it stands for, so a
 /// cover changed since it was pinned shows. A pin the library does not list, such as a station
 /// or a row not loaded yet, keeps what was stored. So does a row with no title, or with no cover
@@ -801,7 +745,7 @@ fn streaming_scope(
     }
 }
 
-/// The scopes whose pins are shown: the active streaming and local shelves, plus radio stations.
+/// The scopes whose pins are shown: the active streaming and local shelves.
 fn active_scopes(streaming: Option<PinScope>, local: Option<&'static str>) -> Vec<PinScope> {
     let mut scopes = Vec::with_capacity(3);
     if let Some(streaming) = streaming {
@@ -810,17 +754,17 @@ fn active_scopes(streaming: Option<PinScope>, local: Option<&'static str>) -> Ve
     if let Some(local) = local {
         scopes.push(PinScope::provider(local));
     }
-    scopes.push(PinScope::provider(STATIONS));
     scopes
 }
 
 /// The scope `pin` belongs to, or `None` when no active provider or Musicat account owns it.
 fn pin_scope(pin: &Pin, streaming: Option<PinScope>, local: &'static str) -> Option<PinScope> {
     match pin.kind {
-        PinKind::Station => Some(PinScope::provider(STATIONS)),
+        PinKind::Station => None,
         PinKind::Song => match pinned_track(pin) {
             TrackId::Local(_) => Some(PinScope::provider(local)),
             TrackId::Provider(_) => streaming,
+            TrackId::Outside(song) if song.service == music::SOUNDCLOUD => streaming,
             TrackId::Station(_) | TrackId::Outside(_) => None,
         },
         PinKind::Liked => streaming,
@@ -848,9 +792,7 @@ mod tests {
     };
     use ui::{Pin, PinKind};
 
-    use super::{
-        STATIONS, active_scopes, pin_of, pin_scope, refresh, streaming_scope, uses_cached_account,
-    };
+    use super::{active_scopes, pin_of, pin_scope, refresh, streaming_scope, uses_cached_account};
     use crate::session::{Failure, SessionState};
     use crate::settings::PinScope;
 
@@ -892,10 +834,9 @@ mod tests {
     }
 
     #[test]
-    fn pin_scope_isolates_musicat_items_and_keeps_local_and_station_pins() {
+    fn pin_scope_isolates_musicat_items_and_ignores_retired_station_pins() {
         let acct_a = PinScope::account(MUSICAT_ACCOUNT, "acct-a");
         let local = PinScope::provider("local");
-        let radio = PinScope::provider(STATIONS);
 
         let streaming_playlist = Pin::new(PinKind::Playlist, "pl-1", "Private");
         let streaming_song = Pin::new(PinKind::Song, "track-1", "Song");
@@ -914,6 +855,15 @@ mod tests {
             PinKind::Station,
             TrackId::Station("https://radio.example/stream".into()).to_string(),
             "Radio",
+        );
+        let guest = Pin::new(
+            PinKind::Song,
+            TrackId::outside(music::SOUNDCLOUD, "123").to_string(),
+            "Guest",
+        );
+        assert_eq!(
+            pin_scope(&guest, Some(acct_a.clone()), "local"),
+            Some(acct_a.clone())
         );
         let outside = Pin::new(
             PinKind::Song,
@@ -941,14 +891,11 @@ mod tests {
             pin_scope(&local_song, Some(acct_a.clone()), "local"),
             Some(local.clone())
         );
-        assert_eq!(
-            pin_scope(&station, Some(acct_a.clone()), "local"),
-            Some(radio.clone())
-        );
+        assert_eq!(pin_scope(&station, Some(acct_a.clone()), "local"), None);
         assert_eq!(pin_scope(&outside, Some(acct_a), "local"), None);
 
         // When no Musicat account can be established, Musicat pins have no scope while local
-        // and radio pins keep theirs.
+        // pins keep theirs.
         assert_eq!(pin_scope(&streaming_playlist, None, "local"), None);
         assert_eq!(pin_scope(&streaming_song, None, "local"), None);
         assert_eq!(pin_scope(&liked, None, "local"), None);
@@ -957,8 +904,8 @@ mod tests {
             Some(local.clone())
         );
         assert_eq!(pin_scope(&local_song, None, "local"), Some(local.clone()));
-        assert_eq!(pin_scope(&station, None, "local"), Some(radio.clone()));
-        assert_eq!(active_scopes(None, Some("local")), vec![local, radio]);
+        assert_eq!(pin_scope(&station, None, "local"), None);
+        assert_eq!(active_scopes(None, Some("local")), vec![local]);
     }
 
     #[test]

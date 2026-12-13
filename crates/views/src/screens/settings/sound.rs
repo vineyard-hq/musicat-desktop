@@ -35,19 +35,12 @@ impl SettingsView {
         ]
     }
 
-    /// The device picker, whose "System default" follows whatever the system plays on. Soloist
-    /// plays on the picked device too, unless it is one played on directly, and only then a red
-    /// mark by the picker says the pick reaches local files only.
-    pub(super) fn output_device_row(&self, cx: &App) -> AnyElement {
-        let row = Row::new(
+    /// The device picker, whose "System default" follows whatever the system plays on.
+    pub(super) fn output_device_row(&self, _cx: &App) -> AnyElement {
+        Row::new(
             t!("settings-output-device"),
             self.output_picker.clone().into_any_element(),
-        );
-        let shared = self.outputs.read(cx).others_follow();
-        match self.local_only(cx).filter(|_| !shared) {
-            Some(note) => row.warning(note),
-            None => row,
-        }
+        )
         .into_any_element()
     }
 
@@ -235,12 +228,9 @@ impl SettingsView {
 
     /// The way into the equalizer: its name, a picker of every sound it can play, its switch and
     /// a chevron. The row opens the equalizer page, while the picker and the switch work in place.
-    /// While Soloist plays Spotify a line under the name says the equalizer reaches local files
-    /// only.
     pub(super) fn equalizer_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let on = self.equalizer.read(cx).enabled();
-        let note = self.local_only(cx);
         let sound = sound_picker(SOUND, &self.popovers, &self.equalizer, &self.settings, cx)
             .width(Picker::REGULAR)
             .name(t!("equalizer-sound"));
@@ -258,7 +248,6 @@ impl SettingsView {
             .rounded(theme.radius)
             .cursor_pointer()
             .on_click(|_, _, cx| navigate(Destination::Equalizer, cx))
-            .when_some(note.clone(), |row, note| row.aria_description(note))
             .child(
                 div()
                     .flex_1()
@@ -266,7 +255,6 @@ impl SettingsView {
                     .truncate()
                     .child(t!("settings-equalizer")),
             )
-            .children(note.map(|note| ui::Hint::new("settings-equalizer-soloist", note).warning()))
             .child(
                 div()
                     .flex_none()

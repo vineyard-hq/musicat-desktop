@@ -1,13 +1,11 @@
 //! The Musicat account as a signed-in session: its playlists, kept by the self-hosted Musicat
 //! API, with its saved songs, albums and artists in [`library`]. Everything else, such as
-//! search, home, albums, artists and playback, goes to the public YouTube Music guest catalogue,
-//! which never sees the account.
+//! search, home, albums, artists and playback, uses anonymous guest catalogues.
 //!
 //! A playlist is an ordered list of songs of other services, every one named by its service and
 //! that service's own id, with the text the listener saw when adding it, and holding each song
 //! once. A YouTube Music song is a song of the catalogue by its own id and a SoundCloud song an
-//! outside song of that service, so either can be named to remove or move it. Only a YouTube Music
-//! video plays, through the guest engine, and a SoundCloud song is listed but does not play.
+//! outside song of that service. Each plays through its own guest engine.
 //! Every write sends back each song it does not change as it was. A write replaces the whole
 //! list against the revision it was read at, so a change made elsewhere in between is refused
 //! rather than overwritten.
@@ -20,15 +18,15 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
-    DownloadGap, Downloads, HistorySync, Keeps, ManagedPlaylistCovers, OutsideInPlaylists,
-    PlaybackSync, PlaylistManagement, PlaylistOrder, PlaylistPatch, SongFavorites,
-    TrackClassification,
+    DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps, ManagedPlaylistCovers,
+    OutsideInPlaylists, PlaybackSync, PlaylistManagement, PlaylistOrder, PlaylistPatch, Radio,
+    ServerShares, SongFavorites, TrackClassification,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Conflict, CoverOrigin, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail,
     GenreSection, Gone, HomeFeed, ItemId, MediaKind, MusicApi, PlaybackFactory, Playlist,
-    PlaylistDetail, PlaylistPreview, ProviderSession, SavedArtist, SearchPart, Shape,
+    PlaylistDetail, PlaylistPreview, ProviderSession, SOUNDCLOUD, SavedArtist, SearchPart, Shape,
     SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
 };
 use reqwest::header::ACCEPT;
@@ -39,6 +37,7 @@ use tokio::sync::{Semaphore, mpsc::Sender};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+mod blend;
 mod classification;
 mod covers;
 mod library;
@@ -50,8 +49,6 @@ const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// The API's source for a YouTube Music song, and the app's kind for the service it plays from.
 const YOUTUBE_MUSIC: &str = "youtube_music";
 const YOUTUBE: &str = "youtube";
-/// The API's source for a SoundCloud song, and the app's kind for that service.
-const SOUNDCLOUD: &str = "soundcloud";
 /// The longest text the API keeps, counted in UTF-16 units as it counts them.
 const NAME_LENGTH: usize = 200;
 const DESCRIPTION_LENGTH: usize = 500;
@@ -124,6 +121,8 @@ pub(crate) fn session(
     let client = ApiClient::new(account, config.api);
     let api = Arc::new(AccountApi(Arc::new(Inner {
         client: client.clone(),
+        guest: catalog.features.get::<dyn GuestCatalog>(),
+        radio: catalog.features.get::<dyn Radio>(),
         catalog: catalog.api,
         removed: Mutex::default(),
         covers,
@@ -133,6 +132,8 @@ pub(crate) fn session(
             catalog
                 .features
                 .with::<dyn music::features::PlaylistInsert>(api.clone())
+                .with_if::<dyn Radio>(api.0.guest.is_some(), || api.clone())
+                .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
                 .with::<dyn OutsideInPlaylists>(api.clone())
                 .with::<dyn PlaylistOrder>(api.clone())
                 .with::<dyn SongFavorites>(api.clone())
@@ -218,6 +219,8 @@ struct AccountApi(Arc<Inner>);
 
 struct Inner {
     client: ApiClient,
+    guest: Option<Arc<dyn GuestCatalog>>,
+    radio: Option<Arc<dyn Radio>>,
     /// The public catalogue every read beyond the account's own playlists goes to. It is a guest
     /// client, so it is never handed the account's token or a Musicat playlist id.
     catalog: Arc<dyn MusicApi>,
@@ -566,6 +569,38 @@ impl ApiClient {
 }
 
 impl AccountApi {
+    fn guest(&self) -> Result<&dyn GuestCatalog> {
+        self.0
+            .guest
+            .as_deref()
+            .context("guest catalogue unavailable")
+    }
+
+    /// Keep the primary provider's incremental results while both queries are in flight.
+    /// A link must never be sent as a text search to a different service.
+    async fn combined(&self, query: &str, preview: Option<Sender<SearchPart>>) -> Found {
+        let primary = async {
+            match preview {
+                Some(tx) => self.0.catalog.search_with_preview(query, tx).await,
+                None => self.0.catalog.search_all(query).await,
+            }
+        };
+        if music::link::soundcloud(query) {
+            return match self.guest() {
+                Ok(guest) => guest.search(query).await,
+                Err(error) => Found::failed(error),
+            };
+        }
+        let Some(guest) = &self.0.guest else {
+            return primary.await;
+        };
+        if music::link::address(query).is_some() {
+            return primary.await;
+        }
+        let (primary, extra) = tokio::join!(primary, guest.search(query));
+        blend::merge(query, primary, extra)
+    }
+
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.0.client.get(path).await
     }
@@ -723,12 +758,12 @@ impl AccountApi {
                 .iter()
                 .map(|song| {
                     let kept = self.removed().named(playlist, song);
-                    let catalog = self.0.catalog.clone();
+                    let catalog = self.clone();
                     let song = song.clone();
                     tokio::spawn(async move {
                         match kept {
                             Some(row) => Ok(row),
-                            None => catalogued(catalog.as_ref(), &song).await,
+                            None => catalogued(&catalog, &song).await,
                         }
                     })
                 })
@@ -747,6 +782,23 @@ impl AccountApi {
         (rows, None)
     }
 
+    /// Resolve bare ids on behalf of both the ordinary and mixed-source playlist paths.
+    async fn add_ids(
+        &self,
+        playlist_id: &str,
+        ids: impl Iterator<Item = TrackId>,
+    ) -> Result<Vec<TrackId>> {
+        let id = playlist_uuid(playlist_id)?;
+        let songs = distinct_songs(ids)?;
+        if songs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sheet = self.sheet(id).await?;
+        let songs = missing_songs(&sheet.tracks, &songs);
+        let (rows, refused) = self.catalogued(id, &songs).await;
+        self.append(id, sheet, rows, refused).await
+    }
+
     /// Appends `rows` to the playlist in one write against the revision it read, then forgets
     /// the removed rows that went back in. Answers `refused`, the error that cut the list short,
     /// once the rows before it are in.
@@ -756,24 +808,25 @@ impl AccountApi {
         sheet: Sheet,
         rows: Vec<Row>,
         refused: Option<anyhow::Error>,
-    ) -> Result<bool> {
-        if !rows.is_empty() {
-            let back = rows.clone();
-            let inserted = if let Some(tracks) = appended(sheet.tracks, rows) {
-                self.replace_tracks(playlist, sheet.revision, &tracks)
-                    .await
-                    .map_err(|error| append_error(error, &back))?
-            } else {
-                false
-            };
-            self.removed().forget(playlist, &back);
-            if let Some(error) = refused {
-                let confirmed = back.iter().filter_map(Row::track_id).collect();
-                return Err(error.context(music::PartialAddition(confirmed)));
-            }
-            return Ok(inserted);
+    ) -> Result<Vec<TrackId>> {
+        if rows.is_empty() {
+            return refused.map_or(Ok(Vec::new()), Err);
         }
-        refused.map_or(Ok(false), Err)
+        let (updated, inserted) = append_change(sheet.tracks, rows);
+        if let Some(tracks) = updated {
+            self.replace_tracks(playlist, sheet.revision, &tracks)
+                .await
+                .map_err(|error| append_error(error, &inserted))?;
+        }
+        if inserted.is_empty() {
+            return refused.map_or(Ok(Vec::new()), Err);
+        }
+        self.removed().forget(playlist, &inserted);
+        let confirmed = inserted.iter().filter_map(Row::track_id).collect();
+        match refused {
+            Some(error) => Err(error.context(music::PartialAddition(confirmed))),
+            None => Ok(confirmed),
+        }
     }
 }
 
@@ -785,7 +838,9 @@ impl music::features::PlaylistInsert for AccountApi {
         let sheet = self.sheet(id).await?;
         insert_missing(sheet, &song, async |sheet| {
             let (rows, refused) = self.catalogued(id, std::slice::from_ref(&song)).await;
-            self.append(id, sheet, rows, refused).await
+            self.append(id, sheet, rows, refused)
+                .await
+                .map(|ids| !ids.is_empty())
         })
         .await
     }
@@ -809,6 +864,17 @@ impl MusicApi for AccountApi {
 
     /// The catalogue's link, and none for one of the account's own playlists, which is private.
     fn share_url(&self, kind: MediaKind, id: &str) -> Option<String> {
+        if let Some(raw) = ItemId::read(id).soundcloud_id() {
+            return self.guest().ok()?.share_url(kind, raw);
+        }
+        if let TrackId::Outside(song) = TrackId::from(id) {
+            let guest = self.guest().ok()?;
+            if song.service != guest.service() {
+                return None;
+            }
+            let number = music::soundcloud_track(&song.id)?;
+            return guest.share_url(kind, &number.to_string());
+        }
         match (kind, Held::read(id)) {
             (MediaKind::Playlist, Held::Account(_)) => None,
             _ => self.0.catalog.share_url(kind, id),
@@ -824,10 +890,16 @@ impl MusicApi for AccountApi {
     }
 
     async fn artist(&self, artist_id: &str) -> Result<Artist> {
+        if let Some(id) = ItemId::read(artist_id).soundcloud_id() {
+            return self.guest()?.artist(id).await;
+        }
         self.0.catalog.artist(artist_id).await
     }
 
     async fn artist_catalogue(&self, artist_id: &str, known: &[Track]) -> Result<ArtistCatalogue> {
+        if ItemId::read(artist_id).soundcloud_id().is_some() {
+            return Ok(ArtistCatalogue::default());
+        }
         self.0.catalog.artist_catalogue(artist_id, known).await
     }
 
@@ -837,6 +909,9 @@ impl MusicApi for AccountApi {
         known: &[Track],
         preview: Sender<ArtistCatalogue>,
     ) -> Result<ArtistCatalogue> {
+        if ItemId::read(artist_id).soundcloud_id().is_some() {
+            return Ok(ArtistCatalogue::default());
+        }
         self.0
             .catalog
             .artist_catalogue_with_preview(artist_id, known, preview)
@@ -844,14 +919,29 @@ impl MusicApi for AccountApi {
     }
 
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        if let Some(id) = ItemId::read(artist_id).soundcloud_id() {
+            return self.guest()?.artist_tracks(id).await;
+        }
         self.0.catalog.artist_tracks(artist_id).await
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
+        if ItemId::read(artist_id).soundcloud_id().is_some() {
+            let artist = self.artist(artist_id).await?;
+            return Ok(ArtistProfile {
+                name: artist.name,
+                cover_large: artist.cover_large,
+                biography: artist.biography,
+            });
+        }
         self.0.catalog.artist_profile(artist_id).await
     }
 
-    async fn artist_images(&self, ids: Vec<String>) -> Result<HashMap<String, String>> {
+    async fn artist_images(&self, mut ids: Vec<String>) -> Result<HashMap<String, String>> {
+        ids.retain(|id| ItemId::read(id).soundcloud_id().is_none());
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
         self.0.catalog.artist_images(ids).await
     }
 
@@ -865,10 +955,25 @@ impl MusicApi for AccountApi {
     }
 
     async fn track(&self, track_id: &str) -> Result<Track> {
+        if let TrackId::Outside(song) = TrackId::from(track_id) {
+            anyhow::ensure!(song.service == SOUNDCLOUD, "unknown guest recording");
+            let id = music::soundcloud_track(&song.id).context("invalid soundcloud recording")?;
+            let mut track = self.guest()?.track(&id.to_string()).await?;
+            anyhow::ensure!(
+                track.id.as_ref() == Some(&TrackId::outside(SOUNDCLOUD, id.to_string())),
+                "guest answered for a different recording"
+            );
+            // Keep the spelling the playlist used, including older canonical URNs.
+            track.id = Some(TrackId::Outside(song));
+            return Ok(track);
+        }
         self.0.catalog.track(track_id).await
     }
 
     async fn credits(&self, track_id: &str) -> Result<Vec<Credit>> {
+        if TrackId::from(track_id).is_outside() {
+            return Ok(Vec::new());
+        }
         self.0.catalog.credits(track_id).await
     }
 
@@ -940,18 +1045,9 @@ impl MusicApi for AccountApi {
     /// is how an Undo returns it whole. The first song that cannot be looked up or is refused
     /// stops the list there, with the ones before it still going in.
     async fn add_tracks_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
-        let id = playlist_uuid(playlist_id)?;
-        anyhow::ensure!(
-            track_ids.len() <= SONGS,
-            "a musicat playlist holds at most {SONGS} songs"
-        );
-        if track_ids.is_empty() {
-            return Ok(());
-        }
-        let sheet = self.sheet(id).await?;
-        let songs = missing_songs(&sheet.tracks, track_ids);
-        let (rows, refused) = self.catalogued(id, &songs).await;
-        self.append(id, sheet, rows, refused).await.map(|_| ())
+        self.add_ids(playlist_id, track_ids.iter().map(TrackId::from))
+            .await
+            .map(drop)
     }
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
@@ -966,13 +1062,17 @@ impl MusicApi for AccountApi {
     ) -> Result<()> {
         let gone: Vec<TrackId> = track_ids
             .iter()
-            .map(|id| native(TrackId::from(id.as_str())))
+            .map(|id| {
+                native(TrackId::from(id.as_str()))
+                    .membership_key()
+                    .into_owned()
+            })
             .collect();
         let mut taken = Vec::new();
         self.rewrite(playlist_id, |rows| {
             taken = rows
                 .iter()
-                .filter(|row| row.track_id().is_some_and(|id| gone.contains(&id)))
+                .filter(|row| removed_row(row, &gone))
                 .cloned()
                 .collect();
             Ok(without(rows, &gone))
@@ -1000,14 +1100,23 @@ impl MusicApi for AccountApi {
     }
 
     async fn album(&self, album_id: &str) -> Result<AlbumDetail> {
+        if let Some(id) = ItemId::read(album_id).soundcloud_id() {
+            return self.guest()?.album(id).await;
+        }
         self.0.catalog.album(album_id).await
     }
 
     async fn song_album(&self, album_id: &str) -> Result<Option<Album>> {
+        if ItemId::read(album_id).soundcloud_id().is_some() {
+            return Ok(Some(self.album(album_id).await?.album));
+        }
         self.0.catalog.song_album(album_id).await
     }
 
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
+        if ItemId::read(album_id).soundcloud_id().is_some() {
+            return Ok(self.album(album_id).await?.tracks);
+        }
         self.0.catalog.album_tracks(album_id).await
     }
 
@@ -1016,10 +1125,16 @@ impl MusicApi for AccountApi {
         album_id: &str,
         artist_id: Option<&str>,
     ) -> Result<AlbumCatalogue> {
+        if ItemId::read(album_id).soundcloud_id().is_some() {
+            return Ok(AlbumCatalogue::default());
+        }
         self.0.catalog.album_catalogue(album_id, artist_id).await
     }
 
     async fn playlist(&self, playlist_id: &str) -> Result<PlaylistDetail> {
+        if let Some(id) = ItemId::read(playlist_id).soundcloud_id() {
+            return self.guest()?.playlist(id).await;
+        }
         match Held::read(playlist_id) {
             Held::Account(id) => Ok(self.detail(self.sheet(id).await?).await),
             Held::Catalog(id) => self.0.catalog.playlist(id).await,
@@ -1031,6 +1146,9 @@ impl MusicApi for AccountApi {
         playlist_id: &str,
         preview: Sender<PlaylistPreview>,
     ) -> Result<PlaylistDetail> {
+        if ItemId::read(playlist_id).soundcloud_id().is_some() {
+            return self.playlist(playlist_id).await;
+        }
         match Held::read(playlist_id) {
             Held::Account(_) => self.playlist(playlist_id).await,
             Held::Catalog(id) => self.0.catalog.playlist_with_preview(id, preview).await,
@@ -1046,6 +1164,9 @@ impl MusicApi for AccountApi {
     }
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
+        if ItemId::read(playlist_id).soundcloud_id().is_some() {
+            return Ok(self.playlist(playlist_id).await?.tracks);
+        }
         match Held::read(playlist_id) {
             Held::Account(id) => Ok(self
                 .sheet(id)
@@ -1059,6 +1180,12 @@ impl MusicApi for AccountApi {
     }
 
     async fn playlist_covers(&self, playlist_id: &str, wanted: usize) -> Result<Vec<String>> {
+        if ItemId::read(playlist_id).soundcloud_id().is_some() {
+            return Ok(music::distinct_covers(
+                &self.playlist_tracks(playlist_id).await?,
+                wanted,
+            ));
+        }
         match Held::read(playlist_id) {
             Held::Account(_) => {
                 let tracks = self.playlist_tracks(playlist_id).await?;
@@ -1069,27 +1196,27 @@ impl MusicApi for AccountApi {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        self.0.catalog.search(query).await
+        self.search_all(query).await.tracks
     }
 
     async fn search_albums(&self, query: &str) -> Result<Vec<Album>> {
-        self.0.catalog.search_albums(query).await
+        self.search_all(query).await.albums
     }
 
     async fn search_playlists(&self, query: &str) -> Result<Vec<Playlist>> {
-        self.0.catalog.search_playlists(query).await
+        self.search_all(query).await.playlists
     }
 
     async fn search_artists(&self, query: &str) -> Result<Vec<SavedArtist>> {
-        self.0.catalog.search_artists(query).await
+        self.search_all(query).await.artists
     }
 
     async fn search_all(&self, query: &str) -> Found {
-        self.0.catalog.search_all(query).await
+        self.combined(query, None).await
     }
 
     async fn search_with_preview(&self, query: &str, preview: Sender<SearchPart>) -> Found {
-        self.0.catalog.search_with_preview(query, preview).await
+        self.combined(query, Some(preview)).await
     }
 
     async fn home(&self) -> Result<HomeFeed> {
@@ -1137,9 +1264,69 @@ impl SongFavorites for AccountApi {
 }
 
 #[async_trait]
+impl Radio for AccountApi {
+    async fn track_radio(
+        &self,
+        track_id: &str,
+        from: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>)> {
+        match TrackId::from(track_id) {
+            TrackId::Outside(song) if song.service == SOUNDCLOUD => {
+                let id = music::soundcloud_track(&song.id).context("invalid soundcloud seed")?;
+                Ok((self.guest()?.related(&id.to_string()).await?, None))
+            }
+            TrackId::Provider(_) => {
+                self.0
+                    .radio
+                    .as_ref()
+                    .context("radio unavailable")?
+                    .track_radio(track_id, from)
+                    .await
+            }
+            _ => anyhow::bail!("unrecognized song for musicat radio"),
+        }
+    }
+}
+
+/// Only public guest recordings have a remote fallback for a missing link.
+fn public_recording(kind: MediaKind, id: &str) -> bool {
+    kind == MediaKind::Track
+        && matches!(
+            TrackId::from(id),
+            TrackId::Outside(song)
+                if song.service == SOUNDCLOUD && music::soundcloud_track(&song.id).is_some()
+        )
+}
+
+/// A restored track may predate this session's permalink cache. Resolve it only
+/// on explicit request, through the same public lookup used by its detail page.
+#[async_trait]
+impl ServerShares for AccountApi {
+    fn can_share(&self, kind: MediaKind, id: &str) -> bool {
+        public_recording(kind, id)
+    }
+
+    async fn server_share(&self, kind: MediaKind, id: &str) -> Result<String> {
+        anyhow::ensure!(self.can_share(kind, id), "no public link for this item");
+        self.track(id).await?;
+        self.share_url(kind, id)
+            .context("missing public soundcloud permalink")
+    }
+}
+
+#[async_trait]
 impl OutsideInPlaylists for AccountApi {
     fn takes(&self, service: &str) -> bool {
         service == YOUTUBE
+            || self
+                .0
+                .guest
+                .as_ref()
+                .is_some_and(|catalog| service == catalog.service())
+    }
+
+    fn validate_new_playlist(&self, tracks: &[Track]) -> Result<()> {
+        distinct_songs(tracks.iter().filter_map(|track| track.id.clone())).map(drop)
     }
 
     /// Adds the songs in one write, songs of the catalogue and outside YouTube songs alike, each
@@ -1147,13 +1334,40 @@ impl OutsideInPlaylists for AccountApi {
     /// first song refused stops the list there, with the ones before it still going in.
     /// A song shown exactly as a row this session removed from the playlist goes back as that
     /// row, which is how an Undo returns it whole.
-    async fn add_songs(&self, playlist_id: &str, tracks: &[Track]) -> Result<()> {
+    async fn add_songs(&self, playlist_id: &str, tracks: &[Track]) -> Result<Vec<TrackId>> {
+        // The CLI supplies bare ids. Ask the owning catalogue for their metadata
+        // before writing the playlist, just as for a bare video id.
+        if !tracks.is_empty()
+            && tracks
+                .iter()
+                .all(|track| track.name.is_empty() && track.id.is_some())
+        {
+            return self
+                .add_ids(
+                    playlist_id,
+                    tracks.iter().filter_map(|track| track.id.clone()),
+                )
+                .await;
+        }
         let id = playlist_uuid(playlist_id)?;
         let mut rows = Vec::with_capacity(tracks.len());
         let mut refused = None;
         for track in tracks {
-            let kept = self.removed().find(id, track);
-            match kept.map_or_else(|| Row::of(track), Ok) {
+            let made = if track.name.is_empty()
+                && let Some(song) = track.id.clone()
+            {
+                let song = native(song);
+                let kept = self.removed().named(id, &song);
+                match kept {
+                    Some(row) => Ok(row),
+                    None => catalogued(self, &song).await,
+                }
+            } else {
+                self.removed()
+                    .find(id, track)
+                    .map_or_else(|| Row::of(track), Ok)
+            };
+            match made {
                 Ok(row) => rows.push(row),
                 Err(error) => {
                     refused = Some(error);
@@ -1162,11 +1376,9 @@ impl OutsideInPlaylists for AccountApi {
             }
         }
         if rows.is_empty() {
-            return refused.map_or(Ok(()), Err);
+            return refused.map_or(Ok(Vec::new()), Err);
         }
-        self.append(id, self.sheet(id).await?, rows, refused)
-            .await
-            .map(|_| ())
+        self.append(id, self.sheet(id).await?, rows, refused).await
     }
 }
 
@@ -1340,14 +1552,17 @@ impl Row {
         }
     }
 
-    /// Whether the song plays: only a YouTube Music song by its exact video id does.
+    /// Only a recognized id in its own service's format can play.
     fn plays(&self) -> bool {
-        self.source == YOUTUBE_MUSIC && video_id(&self.provider_id)
+        match self.source.as_str() {
+            YOUTUBE_MUSIC => video_id(&self.provider_id),
+            SOUNDCLOUD => music::soundcloud_track(&self.provider_id).is_some(),
+            _ => false,
+        }
     }
 
     fn track(&self) -> Track {
         let id = self.track_id();
-        // only a YouTube Music row links its artists, and a SoundCloud row lists names alone
         let artists: Vec<ArtistRef> = match self.source == YOUTUBE_MUSIC {
             true => artist_refs(&self.artists),
             false => self
@@ -1355,6 +1570,12 @@ impl Row {
                 .iter()
                 .map(|artist| ArtistRef {
                     name: artist.name.clone(),
+                    id: artist
+                        .provider_id
+                        .as_deref()
+                        .filter(|_| self.source == SOUNDCLOUD)
+                        .and_then(soundcloud_artist)
+                        .map(|id| ItemId::soundcloud(&id)),
                     ..ArtistRef::default()
                 })
                 .collect(),
@@ -1378,11 +1599,7 @@ impl Row {
         }
     }
 
-    /// The row the API takes for a YouTube Music song, a song of the catalogue or an outside
-    /// YouTube song alike, with the text `track` carries cut to what the API keeps and nothing
-    /// made up. A cover the API would refuse is left out rather than the song. A SoundCloud song
-    /// goes back as the row it was read from, so an Undo can return one, but
-    /// [`OutsideInPlaylists::takes`] never offers SoundCloud for a new add.
+    /// Preserve the source and credits shown at add time. Undo also accepts opaque legacy ids.
     fn of(track: &Track) -> Result<Self> {
         let (source, id) = match &track.id {
             Some(TrackId::Provider(id)) if video_id(id) => (YOUTUBE_MUSIC, id),
@@ -1393,7 +1610,7 @@ impl Row {
                 (SOUNDCLOUD, &song.id)
             }
             _ => {
-                anyhow::bail!("a musicat playlist takes only youtube music songs by their video id")
+                anyhow::bail!("unsupported song for a musicat playlist")
             }
         };
         let title = fit(&track.name, TITLE_LENGTH);
@@ -1401,12 +1618,12 @@ impl Row {
             !title.is_empty(),
             "a song needs its title to go in a musicat playlist"
         );
-        let mut artists = credits(&track.artist_refs);
-        if source == SOUNDCLOUD {
-            for artist in &mut artists {
-                artist.provider_id = None;
-            }
-        }
+        let mut artists = match source {
+            SOUNDCLOUD => normalized_credits(&track.artist_refs, |artist| {
+                soundcloud_artist(artist.id.as_ref()?.soundcloud_id()?)
+            }),
+            _ => credits(&track.artist_refs),
+        };
         let line = fit(&track.artists, ARTIST_LENGTH);
         if artists.is_empty() && !line.is_empty() {
             artists.push(Credited {
@@ -1445,7 +1662,12 @@ impl Row {
 
     /// Whether two rows are the same song, which a playlist holds once.
     fn same(&self, other: &Self) -> bool {
-        self.source == other.source && self.provider_id == other.provider_id
+        self.source == other.source
+            && (self.provider_id == other.provider_id
+                || (self.source == SOUNDCLOUD
+                    && music::soundcloud_track(&self.provider_id).is_some_and(|number| {
+                        Some(number) == music::soundcloud_track(&other.provider_id)
+                    })))
     }
 }
 
@@ -1469,7 +1691,7 @@ impl Removed {
     }
 
     /// The row removed from `playlist` that `track` shows exactly, as the page listed it. A
-    /// SoundCloud row is never added any other way, so it is matched by its id alone: a page that
+    /// SoundCloud row is matched by its id alone so a page that
     /// went stale after a failed read of the library still names the song the listener removed.
     fn find(&self, playlist: Uuid, track: &Track) -> Option<Row> {
         self.0
@@ -1484,12 +1706,18 @@ impl Removed {
             .map(|(_, row)| row.clone())
     }
 
-    /// The row removed from `playlist` for `song`, by its id alone. A song added by id carries
-    /// no text of its own, so the row it left is the truest text there is for it.
+    /// The row removed from `playlist` for `song`, by its normalized membership key. A song added
+    /// by id carries no text of its own, so the row it left is the truest text there is for it.
     fn named(&self, playlist: Uuid, song: &TrackId) -> Option<Row> {
+        let key = song.membership_key();
         self.0
             .iter()
-            .find(|(held, row)| *held == playlist && row.track_id().as_ref() == Some(song))
+            .find(|(held, row)| {
+                *held == playlist
+                    && row
+                        .track_id()
+                        .is_some_and(|id| id.membership_key().as_ref() == key.as_ref())
+            })
             .map(|(_, row)| row.clone())
     }
 
@@ -1663,10 +1891,12 @@ async fn insert_missing(
     song: &TrackId,
     insert: impl AsyncFnOnce(Sheet) -> Result<bool>,
 ) -> Result<bool> {
+    let key = song.membership_key();
     if sheet
         .tracks
         .iter()
-        .any(|row| row.track_id().as_ref() == Some(song))
+        .filter_map(Row::track_id)
+        .any(|id| id.membership_key() == key)
     {
         return Ok(false);
     }
@@ -1674,12 +1904,44 @@ async fn insert_missing(
 }
 
 /// Skip existing songs before a failed catalogue lookup can block a later addition.
-fn missing_songs(rows: &[Row], ids: &[String]) -> Vec<TrackId> {
-    let mut seen: HashSet<_> = rows.iter().filter_map(Row::track_id).map(native).collect();
+fn missing_songs(rows: &[Row], ids: &[TrackId]) -> Vec<TrackId> {
+    let mut seen: HashSet<_> = rows
+        .iter()
+        .filter_map(Row::track_id)
+        .map(native)
+        .map(|id| id.membership_key().into_owned())
+        .collect();
     ids.iter()
-        .map(|id| native(TrackId::from(id)))
-        .filter(|song| seen.insert(song.clone()))
+        .filter(|song| seen.insert(song.membership_key().into_owned()))
+        .cloned()
         .collect()
+}
+
+/// Count the same recording only once, retaining its first spelling for lookup
+/// and Undo. Apply the server limit before creating a destination or fetching ids.
+fn distinct_songs(ids: impl Iterator<Item = TrackId>) -> Result<Vec<TrackId>> {
+    let mut seen = HashSet::new();
+    let mut songs = Vec::new();
+    for id in ids.map(native) {
+        if seen.insert(id.membership_key().into_owned()) {
+            anyhow::ensure!(
+                songs.len() < SONGS,
+                "a musicat playlist holds at most {SONGS} songs"
+            );
+            songs.push(id);
+        }
+    }
+    Ok(songs)
+}
+
+/// Derive the acknowledgement from the same revision and normalized rows as the write.
+fn append_change(held: Vec<Row>, rows: Vec<Row>) -> (Option<Vec<Row>>, Vec<Row>) {
+    let start = held.len();
+    let Some(updated) = appended(held, rows) else {
+        return (None, Vec::new());
+    };
+    let inserted = updated[start..].to_vec();
+    (Some(updated), inserted)
 }
 
 /// `rows` with `added` at the end, each song the list holds already left where it is. `None`
@@ -1697,8 +1959,14 @@ fn appended(mut rows: Vec<Row>, added: Vec<Row>) -> Option<Vec<Row>> {
 /// `rows` without the songs `gone` names. `None` when it names none of them.
 fn without(mut rows: Vec<Row>, gone: &[TrackId]) -> Option<Vec<Row>> {
     let held = rows.len();
-    rows.retain(|row| row.track_id().is_none_or(|id| !gone.contains(&id)));
+    rows.retain(|row| !removed_row(row, gone));
     (rows.len() < held).then_some(rows)
+}
+
+/// Compare membership keys while keeping the exact row for Undo.
+fn removed_row(row: &Row, gone: &[TrackId]) -> bool {
+    row.track_id()
+        .is_some_and(|id| gone.contains(id.membership_key().as_ref()))
 }
 
 /// `rows` in the order `wanted` names them. It refuses when the playlist no longer lists exactly
@@ -1771,15 +2039,16 @@ fn native(song: TrackId) -> TrackId {
     }
 }
 
-/// The row for a YouTube video of `catalog` by its id, with the text the catalogue answers for
+/// The row for a song by its exact source id, with the text the catalogue answers for
 /// it. A song the catalogue cannot find, or answers for under another id, is refused rather than
 /// written with text made up for it.
 async fn catalogued(catalog: &dyn MusicApi, song: &TrackId) -> Result<Row> {
-    let Some(video) = song.provider().filter(|id| video_id(id)) else {
-        anyhow::bail!("a musicat playlist takes only youtube music songs by their video id");
-    };
+    anyhow::ensure!(
+        song.provider().is_some_and(video_id) || song.service() == Some(SOUNDCLOUD),
+        "unsupported playlist recording"
+    );
     let track = catalog
-        .track(video)
+        .track(&song.to_string())
         .await
         .context("cannot look up the song to add to the musicat playlist")?;
     anyhow::ensure!(
@@ -1792,6 +2061,17 @@ async fn catalogued(catalog: &dyn MusicApi, song: &TrackId) -> Result<Row> {
 /// Whether `id` has the form of a YouTube video id.
 fn video_id(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(id_byte)
+}
+
+/// Older clients also stored SoundCloud user URNs in credits; return the canonical positive
+/// numeric spelling so artist links never carry leading zeroes the catalogue rejects.
+fn soundcloud_artist(id: &str) -> Option<String> {
+    let raw = id.strip_prefix("soundcloud:users:").unwrap_or(id);
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number = raw.parse::<u64>().ok().filter(|number| *number > 0)?;
+    Some(number.to_string())
 }
 
 /// Whether `id` has the form of a YouTube channel id, the id of an artist's page: `UC` and 22
@@ -1811,15 +2091,27 @@ fn id_byte(b: u8) -> bool {
 /// it, whole: a local, empty or malformed id, or the id of a plain video channel that is not an
 /// artist, leaves the name without one.
 fn credits(refs: &[ArtistRef]) -> Vec<Credited> {
+    normalized_credits(refs, |artist| {
+        artist
+            .id
+            .as_ref()
+            .filter(|id| !artist.channel && !id.is_local() && channel_id(id.as_str()))
+            .map(|id| id.as_str().to_owned())
+    })
+}
+
+/// Normalize each credit together with its own provider id before applying the limit.
+fn normalized_credits(
+    refs: &[ArtistRef],
+    id: impl Fn(&ArtistRef) -> Option<String>,
+) -> Vec<Credited> {
     refs.iter()
         .filter_map(|artist| {
             let name = fit(&artist.name, ARTIST_LENGTH);
-            let provider_id = artist
-                .id
-                .as_ref()
-                .filter(|id| !artist.channel && !id.is_local() && channel_id(id.as_str()))
-                .map(|id| id.as_str().to_owned());
-            (!name.is_empty()).then_some(Credited { name, provider_id })
+            (!name.is_empty()).then(|| Credited {
+                name,
+                provider_id: id(artist),
+            })
         })
         .take(ARTISTS)
         .collect()
@@ -1882,10 +2174,18 @@ mod tests {
         rows.iter().map(|row| row.provider_id.as_str()).collect()
     }
 
-    /// Only a YouTube Music video id plays, through the YouTube guest engine. A SoundCloud song
-    /// keeps its own service's id, never passed off as a YouTube song, and does not play.
+    /// A video id in a SoundCloud row never falls through to the video catalogue.
     #[test]
-    fn only_a_youtube_music_video_plays() {
+    fn recordings_play_only_under_their_own_service() {
+        for raw in ["123", "soundcloud:tracks:123"] {
+            let song = row(SOUNDCLOUD, raw).track();
+            assert!(song.playable);
+            assert_eq!(song.id, Some(TrackId::outside(SOUNDCLOUD, raw)));
+            let target = song.id.as_ref().unwrap().to_string();
+            assert!(public_recording(MediaKind::Track, &target));
+            assert!(!public_recording(MediaKind::Playlist, &target));
+            assert_eq!(Row::of(&song).unwrap().provider_id, raw);
+        }
         let youtube = row(YOUTUBE_MUSIC, "dQw4w9WgXcQ").track();
         assert_eq!(
             youtube.id,
@@ -1898,10 +2198,65 @@ mod tests {
             Some(TrackId::outside(SOUNDCLOUD, "dQw4w9WgXcQ"))
         );
         assert!(!soundcloud.playable);
+        assert!(!public_recording(
+            MediaKind::Track,
+            &soundcloud.id.unwrap().to_string()
+        ));
+        assert!(!public_recording(MediaKind::Track, "dQw4w9WgXcQ"));
         let odd = row(YOUTUBE_MUSIC, "not a video").track();
         assert_eq!(odd.id, Some(TrackId::Provider("not a video".to_owned())));
         assert!(!odd.playable);
-        assert_eq!(row("bandcamp", "1").track().id, None);
+        let mut unknown = row("bandcamp", "1");
+        unknown.artists.push(Credited {
+            name: "Artist".into(),
+            provider_id: Some("42".into()),
+        });
+        let track = unknown.track();
+        assert_eq!(track.id, None);
+        assert!(!track.playable);
+        assert_eq!(track.artist_refs.last().unwrap().name, "Artist");
+        assert_eq!(track.artist_refs.last().unwrap().id, None);
+    }
+
+    /// The same raw id can name different recordings. The source must survive both
+    /// a Musicat playlist round trip and restoring a queue across launches.
+    #[test]
+    fn a_mixed_queue_resumes_on_the_original_recording() {
+        let raw = "12345678901";
+        let mut guest = row(SOUNDCLOUD, raw);
+        guest.artists.push(Credited {
+            name: "Artist".into(),
+            provider_id: Some("42".into()),
+        });
+        let tracks = [
+            row(YOUTUBE_MUSIC, raw),
+            guest,
+            row(YOUTUBE_MUSIC, "abcdefghijk"),
+        ]
+        .iter()
+        .map(Row::track)
+        .collect();
+        let mut order = logic::queue::Order::<()>::new(false);
+        assert_eq!(
+            order.start(tracks, 0, None).unwrap().id,
+            Some(TrackId::from(raw))
+        );
+        let current = order.advance().unwrap();
+        assert!(current.playable);
+        let saved = serde_json::to_vec(&order.record("musicat").unwrap()).unwrap();
+        let mut restored = logic::queue::Order::<()>::new(false);
+        let current = restored
+            .revive(serde_json::from_slice(&saved).unwrap())
+            .unwrap();
+        assert_eq!(current.id, Some(TrackId::outside(SOUNDCLOUD, raw)));
+        let written = Row::of(&current).unwrap();
+        assert_eq!(written.source, SOUNDCLOUD);
+        assert_eq!(written.artists[0].provider_id.as_deref(), Some("42"));
+        assert_eq!(
+            restored.advance().unwrap().id,
+            Some(TrackId::from("abcdefghijk"))
+        );
+        assert_eq!(restored.previous().unwrap().id, current.id);
     }
 
     /// A playlist mixing both sources is named whole by the ids its page shows, so a SoundCloud
@@ -1937,6 +2292,16 @@ mod tests {
         assert!(sent.get("added_at").is_none());
     }
 
+    #[test]
+    fn import_capacity_counts_distinct_recordings_before_creation() {
+        let ids = || (1..=SONGS).map(|id| TrackId::outside(SOUNDCLOUD, id.to_string()));
+        let legacy = TrackId::outside(SOUNDCLOUD, "soundcloud:tracks:1");
+        let songs = distinct_songs(std::iter::once(legacy.clone()).chain(ids())).unwrap();
+        assert_eq!(songs.len(), SONGS);
+        assert_eq!(songs[0], legacy);
+        assert!(distinct_songs(ids().chain([TrackId::from("another")])).is_err());
+    }
+
     /// The API holds each song once, so a song already in keeps its place and a write that
     /// changes nothing is not sent.
     #[tokio::test]
@@ -1959,6 +2324,18 @@ mod tests {
                 .unwrap()
         );
         assert!(insert_missing(sheet(vec![]), &song, missing).await.is_err());
+        let legacy = vec![row(SOUNDCLOUD, "soundcloud:tracks:42")];
+        let numeric = TrackId::outside(SOUNDCLOUD, "42");
+        assert!(
+            !insert_missing(sheet(legacy.clone()), &numeric, missing)
+                .await
+                .unwrap()
+        );
+        assert!(
+            insert_missing(sheet(legacy), &TrackId::Provider("42".into()), missing)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -2030,7 +2407,22 @@ mod tests {
         assert_eq!(fit(&"x".repeat(250), NAME_LENGTH).len(), NAME_LENGTH);
     }
 
-    /// An Undo puts a removed SoundCloud song back as the row it was, still not playing.
+    #[test]
+    fn empty_normalized_soundcloud_credit_does_not_shift_artist_ids() {
+        let track = Track {
+            id: Some(TrackId::outside(music::SOUNDCLOUD, "42")),
+            ..song(vec![
+                credit("\x01", Some(ItemId::soundcloud("1"))),
+                credit("Real", Some(ItemId::soundcloud("2"))),
+            ])
+        };
+        let artists = Row::of(&track).unwrap().artists;
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "Real");
+        assert_eq!(artists[0].provider_id.as_deref(), Some("2"));
+    }
+
+    /// Undo preserves even a legacy opaque id that cannot be played.
     #[test]
     fn an_undo_puts_a_soundcloud_song_back_as_it_was() {
         let mut kept = row(SOUNDCLOUD, "293:track/1");
@@ -2065,7 +2457,7 @@ mod tests {
             provider_id: Some("soundcloud:users:42".to_owned()),
         }];
         let shown = kept.track();
-        assert_eq!(shown.artist_refs[0].id, None);
+        assert_eq!(shown.artist_refs[0].id, Some(ItemId::soundcloud("42")));
         let mut removed = Removed::default();
         removed.keep(playlist, vec![kept.clone()]);
 
@@ -2107,7 +2499,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_youtube_song_with_a_title_goes_in() {
+    fn playlist_writes_require_a_title_and_supported_source() {
         let mut track = Track {
             id: Some(TrackId::outside(YOUTUBE, "aaaaaaaaaaa")),
             name: "Song".to_owned(),
@@ -2128,6 +2520,33 @@ mod tests {
         assert!(Row::of(&track).is_err());
         track.id = Some(TrackId::from("upload"));
         assert!(Row::of(&track).is_err());
+    }
+
+    #[test]
+    fn append_acknowledges_only_recordings_missing_from_the_saved_revision() {
+        let legacy = row(SOUNDCLOUD, "soundcloud:tracks:42");
+        let same = row(SOUNDCLOUD, "42");
+        let new = row(SOUNDCLOUD, "43");
+        assert_eq!(
+            append_change(vec![legacy.clone()], vec![same.clone()]),
+            (None, vec![])
+        );
+        let (written, confirmed) =
+            append_change(vec![legacy.clone()], vec![same, new.clone(), new.clone()]);
+        assert_eq!(written.unwrap(), [legacy, new.clone()]);
+        assert_eq!(confirmed, [new]);
+    }
+
+    #[test]
+    fn legacy_soundcloud_urn_prevents_duplicate_append_without_rewriting_the_row() {
+        let legacy = row(SOUNDCLOUD, "soundcloud:tracks:1234");
+        let numeric = row(SOUNDCLOUD, "1234");
+        assert!(appended(vec![legacy.clone()], vec![numeric]).is_none());
+        let other = row(SOUNDCLOUD, "1235");
+        let result = appended(vec![legacy.clone()], vec![other.clone()]).unwrap();
+        assert_eq!(result, [legacy, other.clone()]);
+        let gone = [TrackId::outside(SOUNDCLOUD, "1234")];
+        assert_eq!(without(result, &gone).unwrap(), [other]);
     }
 
     /// A song of the catalogue and the outside YouTube song of the same video are one row, which
@@ -2263,6 +2682,99 @@ mod tests {
                 .named(playlist, &TrackId::outside(SOUNDCLOUD, "bbbbbbbbbbb"))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn bare_id_add_restores_removed_soundcloud_row_across_equivalent_spellings() {
+        let playlist = Uuid::from_u128(1);
+        let mut legacy = row(SOUNDCLOUD, "soundcloud:tracks:42");
+        legacy.title = "Saved Title".to_owned();
+        legacy.artists = vec![Credited {
+            name: "Someone".to_owned(),
+            provider_id: Some("soundcloud:users:00042".to_owned()),
+        }];
+        let mut removed = Removed::default();
+        removed.keep(playlist, vec![legacy.clone()]);
+
+        let restored = removed
+            .named(playlist, &TrackId::outside(SOUNDCLOUD, "42"))
+            .unwrap();
+        assert_eq!(
+            restored,
+            Row {
+                added_at: None,
+                ..legacy
+            }
+        );
+        assert_eq!(
+            removed.named(Uuid::from_u128(2), &TrackId::outside(SOUNDCLOUD, "42")),
+            None
+        );
+        assert_eq!(
+            removed.named(playlist, &TrackId::Provider("42".to_owned())),
+            None
+        );
+        removed.forget(playlist, &[restored]);
+        assert_eq!(
+            removed.named(playlist, &TrackId::outside(SOUNDCLOUD, "42")),
+            None
+        );
+
+        let numeric = row(SOUNDCLOUD, "99");
+        removed.keep(playlist, vec![numeric.clone()]);
+        assert_eq!(
+            removed.named(
+                playlist,
+                &TrackId::outside(SOUNDCLOUD, "soundcloud:tracks:99")
+            ),
+            Some(Row {
+                added_at: None,
+                ..numeric
+            })
+        );
+    }
+
+    #[test]
+    fn soundcloud_artist_links_use_canonical_numeric_ids_while_undo_preserves_stored_row() {
+        let playlist = Uuid::from_u128(1);
+        let mut kept = row(SOUNDCLOUD, "42");
+        kept.artists = vec![
+            Credited {
+                name: "Padded URN".to_owned(),
+                provider_id: Some("soundcloud:users:00042".to_owned()),
+            },
+            Credited {
+                name: "Padded Numeric".to_owned(),
+                provider_id: Some("0007".to_owned()),
+            },
+            Credited {
+                name: "Zero".to_owned(),
+                provider_id: Some("soundcloud:users:0".to_owned()),
+            },
+        ];
+        let shown = kept.track();
+        assert_eq!(shown.artist_refs[0].id, Some(ItemId::soundcloud("42")));
+        assert_eq!(shown.artist_refs[1].id, Some(ItemId::soundcloud("7")));
+        assert_eq!(shown.artist_refs[2].id, None);
+
+        let mut removed = Removed::default();
+        removed.keep(playlist, vec![kept]);
+        let back = removed.find(playlist, &shown).unwrap();
+        assert_eq!(
+            back.artists[0].provider_id.as_deref(),
+            Some("soundcloud:users:00042")
+        );
+
+        let rewritten = Track {
+            id: Some(TrackId::outside(SOUNDCLOUD, "42")),
+            ..song(vec![
+                credit("Padded", Some(ItemId::soundcloud("00042"))),
+                credit("Zero", Some(ItemId::soundcloud("0"))),
+            ])
+        };
+        let credits = Row::of(&rewritten).unwrap().artists;
+        assert_eq!(credits[0].provider_id.as_deref(), Some("42"));
+        assert_eq!(credits[1].provider_id, None);
     }
 
     /// An artist page's channel id, shared with the library tests.

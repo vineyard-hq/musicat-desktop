@@ -29,8 +29,6 @@ pub enum Target {
     Album(SharedString),
     Artist(SharedString),
     Playlist(SharedString),
-    /// The Playback tab of settings, where the Widevine module and Soloist are managed.
-    PlaybackSettings,
     /// The streaming services page of settings, where a provider is signed in again.
     ProviderSettings,
     /// The music folders page of settings, where local folders are added and rescanned.
@@ -558,8 +556,8 @@ mod tests {
     #[test]
     fn repeated_playback_warnings_with_settings_actions_coalesce() {
         let warning = || {
-            Toast::new(Outcome::Failed, "toast-widevine-failed")
-                .open("nav-settings", Target::PlaybackSettings)
+            Toast::new(Outcome::Failed, "toast-track-outside-off")
+                .open("nav-settings", Target::ProviderSettings)
                 .lasting()
         };
         assert!(warning().same(&warning()));

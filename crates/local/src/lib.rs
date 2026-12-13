@@ -264,6 +264,7 @@ mod tests {
             .unwrap()
             .push(Arc::downgrade(&installed));
 
+        let _scanning = scan::tests::alone();
         let stale = music::progress::reserve();
         let _newer = music::progress::reserve();
         assert!(provider.install_client(&superseded, stale).is_err());

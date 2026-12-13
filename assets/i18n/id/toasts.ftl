@@ -57,11 +57,7 @@ toast-open-unsupported = { $name } bukan file audio yang dapat diputar Musicat
 toast-open-all-failed = { $count } file tidak dapat dibuka
 toast-open-some-failed = Beberapa file tidak dapat dibuka
 toast-keys-error = Kunci putar gagal
-toast-keys-refused = Spotify mungkin gagal
 toast-why = Kenapa?
-toast-soloist-refused = Soloist tidak dapat lagi masuk
-toast-soloist-ready = Spotify kini diputar melalui Soloist
-toast-soloist-remove-failed = Soloist tidak dapat dihapus
 toast-sign-in-to-play = { $name } hanya dapat diputar untuk pendengar yang sudah masuk akun
 toast-restore-failed = { $name } gagal masuk kembali, jadi Musicat berjalan tanpanya
 toast-session-invalidated = Sesi { $name } Anda telah dinonaktifkan
@@ -70,12 +66,9 @@ toast-track-unplayable = { $name } tidak dapat diputar
 toast-playback-stopped = Pemutaran dihentikan karena beberapa lagu berturut-turut tidak dapat diputar
 toast-track-timed-out = { $name } kehabisan waktu. Periksa koneksi Anda
 toast-playback-timed-out = Pemutaran dihentikan karena beberapa lagu berturut-turut tidak dapat diputar. Lagu terakhir kehabisan waktu, jadi periksa koneksi Anda
-toast-widevine-failed = Pemutaran gagal
-toast-widevine-borrowed = Coba perbarui Widevine
 toast-throttled = { $name } sedang membatasi pemutaran. Mencoba lagi sebentar lagi
 toast-still-throttled = { $name } masih membatasi pemutaran. Tekan putar untuk mencoba lagi
 toast-network-blocked = { $name } menolak koneksi dari jaringan Anda. Jika Anda memakai VPN, coba server lain atau matikan VPN
-toast-subsonic-library-failed = Pilihan perpustakaan tidak dapat disimpan
 toast-library-add-failed = { $name } tidak dapat ditambahkan ke koleksi Anda
 toast-library-remove-failed = { $name } tidak dapat dihapus dari koleksi Anda
 toast-library-added = Ditambahkan ke koleksi Anda
@@ -121,12 +114,6 @@ toast-output-default-failed = Tidak dapat memilih perangkat bawaan sistem
 toast-output-direct-failed = Tidak dapat memutar langsung di perangkat
 toast-output-rate-failed = Tidak dapat mengganti sample rate perangkat
 toast-library-pin-failed = Gagal memperbarui sematan.
-toast-jam-unreadable = Tautan itu tidak mengarah ke Jam yang bisa Anda ikuti.
-toast-jam-needs-connect = Aktifkan “Tampilkan sebagai perangkat Spotify” di pengaturan untuk bergabung ke Jam
-toast-jam-failed = Jam tidak dapat dimulai atau diikuti.
-toast-jam-ended = Jam berakhir
-toast-jam-left = Anda keluar dari Jam
-toast-jam-leave-failed = Jam tidak dapat diakhiri atau ditinggalkan.
 toast-session-needs-provider = Masuk ke layanan streaming untuk memulai Sesi.
 toast-session-not-found = Tidak ada Sesi yang mengikuti kode tersebut.
 toast-session-provider = Sesi ini diputar dari { $name }. Masuk ke { $name } untuk bergabung.
@@ -178,9 +165,6 @@ toast-theme-delete-failed = Tidak dapat menghapus { $name }
 toast-code-copied = Kode disalin
 toast-settings-save-failed = Pengaturan tidak dapat disimpan
 toast-settings-overwritten = settings.json berubah di disk, jadi perubahan terakhir Anda tidak disimpan
-toast-widevine-download-failed = Widevine tidak dapat diunduh
-toast-widevine-install-failed = Widevine tidak dapat dipasang
-toast-widevine-remove-failed = Widevine tidak dapat dihapus
 toast-library-scanned = { $count ->
     [one] Koleksi dipindai, satu lagu ditemukan
    *[other] Koleksi dipindai, { $count } lagu ditemukan
@@ -223,16 +207,6 @@ toast-scrobble-key-refused = { $name } menolak API key Anda
 toast-scrobble-key-refused-note = Sejak 1 Desember 2026, Last.fm hanya menerima akun Last.fm Pro.
 
 toast-playlist-folder-unscanned = { $name } bukan salah satu folder musik Anda
-toast-station-not-saved = Stasiun radio tidak dapat disimpan
-toast-station-not-removed = Stasiun radio tidak dapat dihapus
-toast-stations-imported = { $count ->
-   *[other] Berhasil mengimpor { $count } stasiun radio
-}
-toast-stations-none-found = Tidak ada stasiun radio yang ditemukan di file ini
-toast-stations-not-imported = Stasiun radio tidak dapat diimpor
-toast-stations-exported = Stasiun radio berhasil diekspor
-toast-stations-not-exported = Stasiun radio tidak dapat diekspor
-
 toast-folder-created = Folder dibuat
 toast-folder-renamed = Nama folder diubah
 toast-folder-deleted = Folder dihapus

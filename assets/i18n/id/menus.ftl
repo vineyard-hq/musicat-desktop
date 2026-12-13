@@ -126,10 +126,6 @@ confirm-delete-track-files-title = Hapus file lagu?
 confirm-delete-track-files = { $count ->
    *[other] { $count } file akan dihapus permanen dari disk. Tindakan ini tidak dapat dibatalkan.
     }
-confirm-uninstall-widevine-title = Copot modul Widevine?
-confirm-uninstall-widevine = Musicat akan menghapus salinan yang diunduhnya dari Google. Lagu Apple Music tidak dapat diputar sampai modul diunduh lagi.
-confirm-remove-soloist-title = Hapus Soloist?
-confirm-remove-soloist = Musicat akan menghapus program Soloist, kunci API Anda, dan data masuknya. Spotify akan kembali ke pemutar bawaan.
 confirm-remove-downloads-title = Hapus semua unduhan?
 confirm-remove-downloads = Semua lagu yang Anda unduh dari semua layanan akan dihapus dari komputer ini. Lagu-lagu itu akan di-stream lagi sampai Anda mengunduhnya kembali.
 confirm-delete-named = Hapus “{ $name }”? Tindakan ini tidak dapat dibatalkan.
@@ -138,31 +134,6 @@ confirm-open-website = { $url } akan dibuka di browser Anda.
 confirm-continue = Lanjutkan
 
 menu-playlist-from-folder = Playlist dari folder…
-station-create = Stasiun baru
-station-create-title = Stasiun radio baru
-station-edit-title = Edit stasiun radio
-station-delete-title = Hapus stasiun radio
-station-name = Nama
-station-name-placeholder = Nama stasiun
-station-name-missing = Beri nama stasiun
-station-address = Alamat streaming
-station-address-placeholder = https://example.com/stream.mp3
-station-address-wrong = Masukkan alamat yang dimulai dengan http:// atau https://
-station-homepage = Situs web
-station-homepage-placeholder = Opsional
-station-cover = Logo
-station-cover-placeholder = Alamat gambar, opsional
-station-cover-choose = Pilih gambar
-station-play = Putar
-station-website = Buka situs web
-station-copy-address = Salin alamat streaming
-station-edit = Edit
-station-remove = Hapus
-stations-import = Impor stasiun
-stations-export = Ekspor stasiun
-menu-import-stations = Impor stasiun…
-menu-export-stations = Ekspor stasiun…
-
 menu-new-folder = Folder baru
 menu-search-folders = Cari folder
 menu-go-to-folder = Buka folder

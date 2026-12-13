@@ -11,7 +11,6 @@ mod detail;
 mod devices;
 mod discord;
 mod downloads;
-mod drm;
 mod equalizer;
 mod folder;
 mod genre;
@@ -25,7 +24,6 @@ mod logging;
 mod lyrics;
 mod mosaic;
 mod network;
-mod on_air;
 mod outline;
 mod outputs;
 mod overload;
@@ -36,7 +34,6 @@ mod portraits;
 mod potoken;
 mod profile;
 mod queue;
-mod radio_stations;
 mod releases;
 mod remote;
 mod requirements;
@@ -48,7 +45,6 @@ mod settings;
 mod sheets;
 mod signal;
 mod snapshot;
-mod soloist;
 mod song;
 mod sponsorblock;
 mod tags;
@@ -72,7 +68,6 @@ pub use devices::Devices;
 pub use downloads::{
     Active, Downloads, DownloadsChanged, Pending, Progress, Remaining, Subject, downloaded,
 };
-pub use drm::{CdmState, Drm};
 pub use equalizer::{DeviceRule, Equalizer, RuleDevice, Sound};
 pub use folder::FolderShuffle;
 pub use genre::{BrowsePage, GenreDetails, Genres};
@@ -93,7 +88,7 @@ pub use outline::{Filed, Folder, Outline};
 pub use outputs::Outputs;
 pub use overload::OutputLevel;
 pub use panels::{Item, Panels, Slot, Variant};
-pub use pins::{PinSort, Pins, pinned_item, pinned_track, station_pin};
+pub use pins::{PinSort, Pins, pinned_item, pinned_track};
 pub use playback::{
     DeletionOwner, Origin, Playback, PlaybackState, PositionTick, Sleep, Unreachable, VOLUME_STEP,
     Whence,
@@ -104,7 +99,6 @@ pub use queue::{
     Queue, QueueKind, QueuePlacement, QueuePosition, QueueSections, QueueSlot, QueueView,
     RemoteQueuePick, Resume, Stub,
 };
-pub use radio_stations::{Keeper, Listed, RadioStations};
 pub use releases::{
     NewRelease, ReleaseGroup, ReleaseKind, ReleasePeriod, Releases, ReleasesState,
     groups as release_groups,
@@ -116,13 +110,12 @@ pub use scrobble::{ScrobbleRow, ScrobbleState, Scrobbling};
 pub use search::{AlbumHit, Answer, ArtistHit, Hit, Kind, PlaylistHit, Search, Section};
 pub use session::{Failure, Outside, ProviderInfo, Session, SessionEvent, SessionState, Source};
 pub use settings::{
-    AppSettings, ConnectName, DiscordBadge, DiscordName, FilterValue, FullscreenControlsAutohide,
+    AppSettings, DiscordBadge, DiscordName, FilterValue, FullscreenControlsAutohide,
     LYRICS_SOURCES, MUSICAT_SOURCE, PageWidth, PlayerBarIsland, PlayerBarLayout, Reloaded,
     RomanizationScripts, SYSTEM_FONT, SideTab, ThemeFamily, ThemeOffer, ThemeVariant,
     VisualizerScreens, YOUTUBE_SOURCE, equalizer_profile_label, remember_window, window_placement,
 };
 pub use signal::{Change, Equalizing, FLOAT_BITS, Following, Signal, SignalPath};
-pub use soloist::{Soloist, SoloistProblem, SoloistState, SoloistStep, SoloistSwitched};
 pub use song::{SongDetail, SongPageChanged};
 pub use sponsorblock::SponsorBlock;
 pub use tags::{TagState, Tags};
@@ -567,8 +560,6 @@ pub struct Sonora {
     pub cover: Entity<Cover>,
     pub devices: Entity<Devices>,
     pub downloads: Entity<Downloads>,
-    pub drm: Entity<Drm>,
-    pub soloist: Entity<Soloist>,
     pub equalizer: Entity<Equalizer>,
     pub library: Entity<Library>,
     pub links: Entity<Links>,
@@ -588,8 +579,6 @@ pub struct Sonora {
     /// that it keeps ticking.
     pub potoken: Entity<potoken::PoToken>,
     pub queue: Entity<Queue>,
-    /// The internet radio stations of the Radio page.
-    pub radio_stations: Entity<RadioStations>,
     /// The new releases of the followed artists.
     pub releases: Entity<Releases>,
     pub requirements: Entity<Requirements>,
@@ -794,8 +783,6 @@ pub fn init(
     });
     let cover = cx.new(|cx| Cover::new(session.clone(), playback.clone(), io.clone(), cx));
     let portraits = cx.new(|cx| Portraits::new(session.clone(), io.clone(), cx));
-    let drm = cx.new(|cx| Drm::new(session.clone(), io.clone(), cx));
-    let soloist = cx.new(|cx| Soloist::new(session.clone(), io.clone(), cx));
     let updates = cx.new(|cx| Updates::new(settings.clone(), io.clone(), cx));
     let requirements = cx.new(|cx| {
         Requirements::new(
@@ -806,8 +793,6 @@ pub fn init(
             cx,
         )
     });
-    let radio_stations =
-        cx.new(|cx| RadioStations::new(session.clone(), database.clone(), io.clone(), cx));
     let uploads = cx.new(|cx| {
         Uploads::new(
             session.clone(),
@@ -843,18 +828,7 @@ pub fn init(
             cx,
         )
     });
-    // Soloist is the account's device on this computer while it plays, so the app only observes
-    // the others then, and the track moves to whichever engine plays now.
-    cx.subscribe(&soloist, {
-        let playback = playback.clone();
-        let devices = devices.clone();
-        move |_, _: &SoloistSwitched, cx| {
-            devices.update(cx, |devices, cx| devices.apply(cx));
-            playback.update(cx, |playback, cx| playback.switch_engine(cx));
-        }
-    })
-    .detach();
-    let links = cx.new(|cx| Links::new(session.clone(), devices.clone(), settings.clone(), cx));
+    let links = cx.new(|cx| Links::new(session.clone(), settings.clone(), cx));
     let ahead = cx.new(|cx| Ahead::new(session.clone(), library.clone(), settings.clone(), cx));
     let control = cx.new(|cx| Control::new(session.clone(), playback.clone(), library.clone(), cx));
     discord::attach(
@@ -863,7 +837,6 @@ pub fn init(
         session.clone(),
         cover.clone(),
         portraits.clone(),
-        devices.clone(),
         cx,
     );
 
@@ -876,8 +849,6 @@ pub fn init(
         cover,
         devices,
         downloads,
-        drm,
-        soloist,
         equalizer,
         library,
         links,
@@ -891,7 +862,6 @@ pub fn init(
         portraits,
         potoken,
         queue,
-        radio_stations,
         releases,
         requirements,
         scan,

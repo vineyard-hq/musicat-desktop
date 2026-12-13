@@ -235,15 +235,8 @@ impl Outputs {
         self.chosen().is_some_and(output::is_direct)
     }
 
-    /// Whether a program that plays on its own, such as Soloist, plays on the saved device too. It
-    /// does on the system's default and on any device it can share, never on a direct one.
-    pub fn others_follow(&self) -> bool {
-        self.selected.is_none() || self.shared().is_some()
-    }
-
-    /// The saved device when a program that plays on its own can share it, or `None` when it
-    /// plays on the system's default.
-    pub fn shared(&self) -> Option<&str> {
+    /// The saved output, if it supports shared playback.
+    fn shared(&self) -> Option<&str> {
         self.selected
             .as_deref()
             .filter(|id| output::route(id).is_some())

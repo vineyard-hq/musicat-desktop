@@ -1,6 +1,5 @@
 mod accounts;
 mod cookie;
-mod credentials;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -14,7 +13,6 @@ use ui::{Input, Menu, Picker, Scrollbar, SelectNext, SelectPrevious, Submit};
 
 pub(crate) use accounts::AccountPicker;
 pub(crate) use cookie::CookiePrompt;
-pub(crate) use credentials::{Credentials, CredentialsPrompt};
 
 const SEARCH_HEIGHT: Pixels = px(320.);
 const SELECTED_LEAD: usize = 2;

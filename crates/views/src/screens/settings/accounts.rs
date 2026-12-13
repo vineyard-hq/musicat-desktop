@@ -10,13 +10,10 @@ use gpui::{
 use i18n::t;
 use music::{AccountChoices, ScanDepth, SignIn, SignInPrompt};
 use router::{Destination, SettingsPage, navigate};
-use state::{
-    Failure, MUSICAT_SOURCE, Outcome, Scan, SessionState, Sonora, Source, Toast, Toasts,
-    YOUTUBE_SOURCE,
-};
+use state::{Failure, MUSICAT_SOURCE, Scan, SessionState, Sonora, Source, YOUTUBE_SOURCE};
 use ui::{
-    ActiveTheme as _, Avatar, Button, Checkbox, ClippedText, HoverFade, Initials, LEADING, Label,
-    MenuItem, Modal, Picker, Radio, Room, Skeleton, Switch, Text, Theme, mix,
+    ActiveTheme as _, Avatar, Button, ClippedText, HoverFade, Initials, LEADING, Label, MenuItem,
+    Modal, Picker, Room, Skeleton, Switch, Text, Theme, mix,
 };
 
 use super::rows::{DashedOutline, Row};
@@ -25,7 +22,7 @@ use crate::shared::confirm::{Confirm, Kind};
 use crate::shared::device_code::device_code;
 use crate::shared::local;
 use crate::shared::marks::ProviderMark;
-use crate::shared::popups::{AccountPicker, CookiePrompt, CredentialsPrompt};
+use crate::shared::popups::{AccountPicker, CookiePrompt};
 use crate::shared::row_button::RowButton as _;
 use crate::shared::sign_in::SignInChoice as _;
 use crate::shared::text;
@@ -56,19 +53,10 @@ const OFFLINE: &str = "offline";
 /// What a row does when it is clicked.
 pub(super) type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// One provider's card. A provider that keeps an account per server still draws one card, which
-/// stands for the account in use, or else the first one kept, or else the empty slot.
+/// One provider's card on the streaming services page.
 pub(super) struct Account {
     slug: &'static str,
     name: &'static str,
-    /// What tells the card's account apart from the provider's others, for a provider that keeps
-    /// one account per server.
-    label: Option<SharedString>,
-    /// Every kept account of the provider, which the card's switch menu lists once there are two.
-    kept: Vec<Kept>,
-    /// The empty slot the card's plus button signs another server in to, for a provider that
-    /// keeps an account per server and already has one.
-    spare: Option<&'static str>,
     options: Vec<SignIn>,
     /// Whether this account is the browser-signed Musicat account.
     browser: bool,
@@ -84,7 +72,7 @@ pub(super) struct Account {
 /// One card of the streaming services page, in the order `Session::sources` lists them.
 pub(super) enum Card {
     Account(Box<Account>),
-    /// A selectable source with no connector or account yet.
+    /// The guest SoundCloud source.
     SoundCloud,
     /// The offline card, with whether it is in use or the one just picked while it loads.
     Offline {
@@ -92,33 +80,15 @@ pub(super) enum Card {
     },
 }
 
-/// One kept account of a provider, as the card's switch menu lists it.
-pub(super) struct Kept {
-    slug: &'static str,
-    label: SharedString,
-    active: bool,
-}
-
 impl SettingsView {
     pub(super) fn accounts_groups(&self) -> Vec<Group> {
-        vec![Group::new("settings-group-library").rows([
-            Slot::AccountsLink,
-            Slot::LocalFolder,
-            Slot::RadioLink,
-        ])]
+        vec![Group::new("settings-group-library").rows([Slot::AccountsLink, Slot::LocalFolder])]
     }
 
-    /// The streaming services page: a card per provider and guest mode, then the library
-    /// picker once an account that can be limited to a library is stored, since without one
-    /// there is no server to list libraries from. The Musicat account itself lives in the
-    /// Account category, apart from the services.
-    pub(super) fn accounts_page_groups(&self, cx: &App) -> Vec<Group> {
-        let scoped = self.session.read(cx).offers_libraries();
-        vec![
-            Group::untitled()
-                .cards(Slot::Accounts)
-                .rows(scoped.then_some(Slot::SubsonicLibrary)),
-        ]
+    /// The streaming services page: a card per provider and offline mode. The Musicat account
+    /// itself lives in the Account category, apart from the services.
+    pub(super) fn accounts_page_groups(&self) -> Vec<Group> {
+        vec![Group::untitled().cards(Slot::Accounts)]
     }
 
     /// The Account category, under the profile card: the way to the Musicat account's own
@@ -208,11 +178,11 @@ impl SettingsView {
                     || match card {
                         Card::Account(account) => account.active || account.stored,
                         Card::Offline { active } => *active,
-                        Card::SoundCloud => false,
+                        Card::SoundCloud => true,
                     }
             })
             .map(|card| match card {
-                Card::SoundCloud => (ProviderMark::Other.logo(), faint),
+                Card::SoundCloud => (ProviderMark::Other.logo(), theme.foreground),
                 Card::Account(account) => {
                     let color = match (account.active, account.stored) {
                         (true, _) => ProviderMark::of(account.slug).brand(cx),
@@ -336,344 +306,6 @@ impl SettingsView {
             .drill_with_status(t!("settings-music-folders"), value, cx)
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::MusicFolders), cx))
             .into_any_element()
-    }
-
-    /// The row that opens the Subsonic library picker, saying which library the account reads.
-    /// The stored choice names itself without asking the server, so the row is never blank
-    /// waiting on a network answer.
-    pub(super) fn subsonic_library_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let value: SharedString = match self.selected_libraries.as_slice() {
-            [] => t!("settings-subsonic-library-all"),
-            [library] => library_name(library),
-            several => t!("settings-subsonic-library-several", count = several.len()),
-        };
-
-        Button::new("subsonic-library")
-            .label(t!("settings-subsonic-library"))
-            .detail(value)
-            .drill(cx)
-            .on_click(cx.listener(|this, _, _, cx| this.open_library_picker(cx)))
-            .into_any_element()
-    }
-
-    /// Opens the library picker and has the session read the server's libraries. The cursor
-    /// starts on the first choice already in effect: All libraries when the account is unscoped.
-    fn open_library_picker(&mut self, cx: &mut Context<Self>) {
-        self.library_picker = true;
-        self.library_cursor = None;
-        self.selected_libraries = self.session.read(cx).chosen_libraries();
-        self.library_draft = self.selected_libraries.clone();
-        self.library_account = self.session.read(cx).library_slug();
-        self.session
-            .update(cx, |session, cx| session.load_libraries(cx));
-        cx.notify()
-    }
-
-    pub(super) fn close_library_picker(&mut self, cx: &mut Context<Self>) {
-        self.library_picker = false;
-        self.session
-            .update(cx, |session, cx| session.forget_libraries(cx));
-        cx.notify();
-    }
-
-    /// Keeps the libraries the account reads, the whole server when `choice` is empty. The
-    /// session rebuilds itself around it when that account is the one in use, and a failure to
-    /// keep it posts a toast.
-    fn keep_libraries(&mut self, choice: Vec<music::Library>, cx: &mut Context<Self>) {
-        if self.selected_libraries == choice {
-            self.close_library_picker(cx);
-            return;
-        }
-        let kept = self.session.update(cx, |session, cx| {
-            session.choose_libraries(choice.clone(), cx)
-        });
-        if let Err(error) = kept {
-            log::warn!("settings: cannot keep the library choice: {error:#}");
-            Toasts::post(
-                Toast::new(Outcome::Failed, "toast-subsonic-library-failed"),
-                cx,
-            );
-            return;
-        }
-        self.selected_libraries = choice;
-        self.close_library_picker(cx);
-    }
-
-    /// Answers a pick of one row. On a server that reads several libraries at once it ticks or
-    /// unticks the row, All libraries clearing the rest, and Save keeps the result. Any other
-    /// server keeps the row's choice at once.
-    fn pick_library(&mut self, choice: Option<music::Library>, cx: &mut Context<Self>) {
-        if !self.reads_several(cx) {
-            self.keep_libraries(choice.into_iter().collect(), cx);
-            return;
-        }
-        let Some(library) = choice else {
-            self.library_draft.clear();
-            cx.notify();
-            return;
-        };
-        match self
-            .library_draft
-            .iter()
-            .position(|ticked| ticked.id == library.id)
-        {
-            Some(at) => {
-                self.library_draft.remove(at);
-            }
-            None => {
-                self.library_draft.push(library);
-                self.library_draft.sort_by_key(|ticked| ticked.id);
-            }
-        }
-        cx.notify();
-    }
-
-    /// Keeps what is ticked in the open picker, the keyboard's Save. Called for the page's
-    /// Submit action, which only an open picker of a server that reads several libraries binds.
-    pub(super) fn library_save(&mut self, cx: &mut Context<Self>) {
-        if !self.library_picker || !self.reads_several(cx) {
-            cx.propagate();
-            return;
-        }
-        let choice = self.library_draft.clone();
-        self.keep_libraries(choice, cx);
-    }
-
-    /// Whether the server the picker lists reads several libraries at once.
-    pub(super) fn reads_several(&self, cx: &App) -> bool {
-        matches!(self.session.read(cx).libraries(), Some(Ok(libraries)) if libraries.several)
-    }
-
-    /// The picker's rows for the libraries the session holds, with the row the keyboard cursor
-    /// is on. `None` while the libraries are still being read or could not be.
-    fn library_choices(&self, cx: &App) -> Option<(Vec<LibraryRow>, usize)> {
-        let Some(Ok(libraries)) = self.session.read(cx).libraries() else {
-            return None;
-        };
-        let ticked = match libraries.several {
-            true => &self.library_draft,
-            false => &self.selected_libraries,
-        };
-        let rows = library_rows(&libraries.all, ticked);
-        let cursor = self
-            .library_cursor
-            .unwrap_or_else(|| rows.iter().position(|row| row.selected).unwrap_or(0))
-            // unticking a library the server no longer lists takes its row away
-            .min(rows.len().saturating_sub(1));
-        Some((rows, cursor))
-    }
-
-    /// One library choice in the picker, at `place`, its index and the length of the list. It is
-    /// a checkbox on a server that reads several libraries at once (`several`) and a radio
-    /// button elsewhere. The row reports the choice itself, so its mark stays silent, and it
-    /// places itself in the set so the whole list reads in order.
-    fn library_option(
-        &self,
-        row: LibraryRow,
-        (position, count): (usize, usize),
-        cursor: bool,
-        several: bool,
-        pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-        cx: &App,
-    ) -> AnyElement {
-        let theme = *cx.theme();
-        let id = match &row.choice {
-            Some(library) => format!("library-{}", library.id),
-            None => "library-all".to_owned(),
-        };
-        let (name, detail, selected) = (row.name, row.detail, row.selected);
-        div()
-            .id(id)
-            .role(match several {
-                true => Role::CheckBox,
-                false => Role::RadioButton,
-            })
-            .aria_label(name.clone())
-            .aria_toggled(Toggled::from(selected))
-            .aria_position_in_set(position + 1)
-            .aria_size_of_set(count)
-            .flex()
-            .items_center()
-            .gap_3()
-            .w_full()
-            .min_h(theme.metrics.control)
-            .px_2()
-            .rounded(theme.radius)
-            .cursor_pointer()
-            .when(cursor, |this| this.bg(theme.secondary_hover))
-            .hover(|this| this.bg(theme.secondary_hover))
-            .on_click(pick)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .line_height(relative(LEADING))
-                            .text_size(theme.text(Text::Body))
-                            .child(ClippedText::new("name", name)),
-                    )
-                    .children(detail.map(|detail| {
-                        div()
-                            .truncate()
-                            .line_height(relative(LEADING))
-                            .text_size(theme.text(Text::Small))
-                            .text_color(theme.muted_foreground)
-                            .child(ClippedText::new("detail", detail))
-                    })),
-            )
-            .child(match several {
-                true => Checkbox::new("library-mark", selected)
-                    .silent()
-                    .into_any_element(),
-                false => Radio::new("library-mark", selected)
-                    .silent()
-                    .into_any_element(),
-            })
-            .into_any_element()
-    }
-
-    /// Moves the picker's cursor one row. Called for the page's SelectNext and SelectPrevious
-    /// actions; other pages and a closed picker see the keys as they always did.
-    pub(super) fn library_walk(&mut self, step: isize, cx: &mut Context<Self>) {
-        if !self.library_picker {
-            cx.propagate();
-            return;
-        }
-        let Some((rows, cursor)) = self.library_choices(cx) else {
-            return;
-        };
-        if rows.is_empty() {
-            return;
-        }
-        let place = (cursor as isize + step).rem_euclid(rows.len() as isize) as usize;
-        self.library_cursor = Some(place);
-        self.library_scroll.scroll_to_item(place);
-        cx.notify();
-    }
-
-    /// Chooses the row under the cursor, the keyboard's click. Called for the page's Activate
-    /// action; anything but the open picker sees the key as it always did.
-    pub(super) fn library_activate(&mut self, cx: &mut Context<Self>) {
-        if !self.library_picker {
-            cx.propagate();
-            return;
-        }
-        let Some((rows, cursor)) = self.library_choices(cx) else {
-            return;
-        };
-        let Some(row) = rows.get(cursor) else {
-            return;
-        };
-        self.pick_library(row.choice.clone(), cx);
-    }
-
-    /// The library picker: every library the server lists, plus the account's stored choice
-    /// when the server no longer lists it, so a vanished library is reported by name and
-    /// changed deliberately rather than silently widened back to everything. A server that
-    /// reads several libraries at once ticks them and keeps them on Save.
-    pub(super) fn library_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.theme();
-        let several = self.reads_several(cx);
-        let failure = match self.session.read(cx).libraries() {
-            Some(Err(reason)) => Some(reason.clone()),
-            _ => None,
-        };
-        let body = match (self.library_choices(cx), failure) {
-            (None, None) => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .w_full()
-                .min_h(theme.metrics.control * 2.)
-                .children((0..2).map(|index| {
-                    div()
-                        .id(("library-loading", index as usize))
-                        .child(
-                            Skeleton::new()
-                                .w_full()
-                                .h(theme.metrics.control)
-                                .rounded(theme.radius),
-                        )
-                        .into_any_element()
-                }))
-                .into_any_element(),
-            (None, Some(reason)) => div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_3()
-                .w_full()
-                .min_h(theme.metrics.control * 2.)
-                .child(
-                    Label::new(reason)
-                        .spoken("library-error")
-                        .w_full()
-                        .text_color(theme.muted_foreground)
-                        .text_size(theme.text(Text::Small)),
-                )
-                .child(
-                    Button::new("library-retry")
-                        .label(t!("trouble-retry"))
-                        .small()
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| this.open_library_picker(cx))),
-                )
-                .into_any_element(),
-            (Some((options, under)), _) => {
-                let count = options.len();
-                let rows = options.into_iter().enumerate().map(|(position, row)| {
-                    let choice = row.choice.clone();
-                    let cursor = under == position;
-                    self.library_option(
-                        row,
-                        (position, count),
-                        cursor,
-                        several,
-                        cx.listener(move |this, _, _, cx| this.pick_library(choice.clone(), cx)),
-                        cx,
-                    )
-                });
-                div()
-                    .id("library-options")
-                    .role(match several {
-                        true => Role::Group,
-                        false => Role::RadioGroup,
-                    })
-                    .aria_label(t!("settings-subsonic-library"))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .max_h(theme.metrics.control * 6.)
-                    .overflow_y_scroll()
-                    .track_scroll(&self.library_scroll)
-                    .children(rows)
-                    .into_any_element()
-            }
-        };
-
-        let modal = Modal::new("settings-subsonic-library", t!("settings-subsonic-library"))
-            .w(px(420.))
-            .close_button()
-            .child(body);
-        match several {
-            true => modal.action(
-                Button::new("library-save")
-                    .primary()
-                    .label(t!("common-save"))
-                    .disabled(self.library_draft == self.selected_libraries)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let choice = this.library_draft.clone();
-                        this.keep_libraries(choice, cx);
-                    })),
-            ),
-            false => modal,
-        }
-        .on_dismiss(cx.listener(|this, _, _, cx| this.close_library_picker(cx)))
     }
 
     /// The music folders page's list: one row per watched folder with its remove button, then
@@ -862,8 +494,8 @@ impl SettingsView {
             });
     }
 
-    /// The cards as plain data, shared by the row, its height and its search entry, so the three
-    /// never disagree about what is shown. The accounts of one provider share a card.
+    /// The cards as plain data, shared by the row and its search entry, so the two never disagree
+    /// about what is shown.
     pub(super) fn account_cards(&self, cx: &App) -> Vec<Card> {
         let session = self.session.read(cx);
         let signed_out = matches!(session.state(), SessionState::SignedOut);
@@ -883,19 +515,11 @@ impl SettingsView {
             None if loading => info.active,
             None => info.active && !signed_out && !offline,
         };
-        let mut groups: Vec<Vec<state::ProviderInfo>> = Vec::new();
+        let mut accounts: Vec<state::ProviderInfo> = Vec::new();
         let mut local = None;
         for source in session.sources() {
             match source {
-                Source::Account(info) => {
-                    if matches!(info.kind, "jellyfin" | "plex") {
-                        continue;
-                    }
-                    match groups.iter_mut().find(|group| group[0].kind == info.kind) {
-                        Some(group) => group.push(info),
-                        None => groups.push(vec![info]),
-                    }
-                }
+                Source::Account(info) => accounts.push(info),
                 Source::Offline { active, .. } => {
                     local = Some(Card::Offline {
                         active: match chosen {
@@ -906,49 +530,29 @@ impl SettingsView {
                 }
             }
         }
-        // the two sources that work today lead the list, Musicat first
-        groups.sort_by_key(|group| match (group[0].browser, group[0].kind) {
+        // list Musicat first, followed by the guest sources
+        accounts.sort_by_key(|info| match (info.browser, info.kind) {
             (true, _) => 0,
             (_, YOUTUBE_SOURCE) => 1,
             _ => 2,
         });
-        groups
+        accounts
             .into_iter()
-            .filter_map(|group| {
-                let kept: Vec<Kept> = group
-                    .iter()
-                    .filter(|info| info.stored && !info.guest)
-                    .map(|info| Kept {
-                        slug: info.slug,
-                        label: crate::shared::account_label(info)
-                            .unwrap_or_else(|| SharedString::from(info.name)),
-                        active: active(info),
-                    })
-                    .collect();
-                let spare = group.iter().find(|info| info.spare).map(|info| info.slug);
-                let cancel = waiting && group.iter().any(|info| info.pending);
-                let error = group.iter().find_map(|info| info.error.clone());
-                let shown = group
-                    .iter()
-                    .position(&active)
-                    .or_else(|| group.iter().position(|info| info.stored))
-                    .unwrap_or(0);
-                let info = group.into_iter().nth(shown)?;
-                Some(Card::Account(Box::new(Account {
+            .map(|info| {
+                let is_active = active(&info);
+                let cancel = waiting && info.pending;
+                Card::Account(Box::new(Account {
                     slug: info.slug,
                     name: info.name,
-                    label: crate::shared::account_label(&info),
-                    kept,
-                    spare,
-                    active: active(&info),
+                    active: is_active,
                     options: info.options,
                     browser: info.browser,
                     web_sign_in: info.web_sign_in,
                     stored: info.stored,
                     guest: info.guest,
                     cancel,
-                    error,
-                })))
+                    error: info.error,
+                }))
             })
             .chain([Card::SoundCloud])
             .chain(local)
@@ -1013,9 +617,7 @@ impl SettingsView {
 
     /// A provider's card at `place`, its index and the length of the list. Clicking a provider
     /// that is signed in but not in use switches to it, clicking one signed out starts its
-    /// sign-in, and one being signed in offers to stop. A provider that keeps an account per
-    /// server adds a plus button for another server and, once it has two, a menu to switch
-    /// between them.
+    /// sign-in, and one being signed in offers to stop.
     pub(super) fn account_card(
         &self,
         account: Account,
@@ -1026,9 +628,6 @@ impl SettingsView {
         let Account {
             slug,
             name,
-            label,
-            kept,
-            spare,
             options,
             browser,
             web_sign_in,
@@ -1042,32 +641,28 @@ impl SettingsView {
         // every other service is only picked as a source here: no sign-in, no switch, nothing
         // fetched, unless the session already plays from it
         if kind != MUSICAT_SOURCE && !active {
-            let tools = (!kept.is_empty())
+            let tools = (stored && !guest)
                 .then(|| {
-                    let items = kept.into_iter().map(|account| {
-                        let slug = account.slug;
-                        MenuItem::new(
-                            SharedString::from(format!("forget-{slug}")),
-                            t!("settings-source-forget-account", account = &account.label),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.popovers.close();
-                            this.session
-                                .update(cx, |session, cx| session.forget(slug, cx));
-                        }))
-                    });
+                    let item = MenuItem::new(
+                        SharedString::from(format!("forget-{slug}")),
+                        t!("settings-source-forget-account", account = name),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.popovers.close();
+                        this.session
+                            .update(cx, |session, cx| session.forget(slug, cx));
+                    }));
                     Picker::icon(kind, &self.popovers, "icons/chevron-down.svg")
                         .tooltip("settings-provider-accounts")
                         .name(t!("settings-provider-accounts"))
                         .disabled(pending)
-                        .items(items)
+                        .items([item])
                         .into_any_element()
                 })
                 .into_iter()
                 .collect();
             return self.source_card(slug, name.into(), tools, place, cx);
         }
-        let several = kept.len() > 1;
         // the account in use whose plan streams nothing says so in red
         let unplayable = active && self.playback.read(cx).plan_refused();
         // Musicat in use is the default source, always on
@@ -1080,26 +675,12 @@ impl SettingsView {
             (false, true, false) => Some(t!("settings-provider-signed-in")),
             (false, false, _) => None,
         };
-        // the card of a provider with several accounts says which of them it stands for
-        let status = match (status, label.filter(|_| several)) {
-            (Some(status), Some(label)) => Some(t!(
-                "settings-provider-status-account",
-                status = &status,
-                account = &label
-            )),
-            (status, _) => status,
-        };
         let offer = match (cancel, stored) {
             (true, _) => Offer::Cancel(self.cancel_button(slug, cx)),
-            (false, true) => {
-                let accounts = spare
-                    .is_some()
-                    .then(|| self.accounts_picker(kind, kept, spare, pending, cx));
-                Offer::Choice {
-                    tools: accounts.into_iter().collect(),
-                    leave: Some(self.sign_out_button(slug, slug, browser, pending, cx)),
-                }
-            }
+            (false, true) => Offer::Choice {
+                tools: Vec::new(),
+                leave: Some(self.sign_out_button(slug, slug, browser, pending, cx)),
+            },
             (false, false) => Offer::SignIn(SignIn::offer(&options)),
         };
         // a guest already in use signs in to an account from its own card
@@ -1135,10 +716,7 @@ impl SettingsView {
         .into_any_element()
     }
 
-    /// The card of a service that is only picked as a source for now. YouTube Music is always
-    /// on and searched as a guest. Any other service toggles its pick and says it cannot connect
-    /// yet, so it never starts a sign-in, switches the account or reaches the network, and the
-    /// sign-in it may have kept stays as it was.
+    /// Guest sources need no account or configuration.
     fn source_card(
         &self,
         slug: &'static str,
@@ -1148,35 +726,19 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let kind = music::credentials::kind(slug);
-        let locked = kind == YOUTUBE_SOURCE;
-        let picked = self.settings.read(cx).source(kind);
-        let status = match (locked, picked) {
-            (true, _) => t!("settings-source-youtube"),
-            (false, true) => t!("settings-source-picked-soon"),
-            (false, false) => t!("settings-source-soon"),
-        };
-        let press = (!locked).then(|| -> Press {
-            Box::new(cx.listener(move |this, _, _, cx| {
-                this.settings
-                    .update(cx, |settings, cx| settings.set_source(kind, !picked, cx));
-            }))
-        });
-
         ProviderCard {
             id: SharedString::from(format!("account-{kind}")),
             logo: Some(ProviderMark::of(slug).logo()),
             brand: ProviderMark::of(slug).brand(cx),
-            active: picked,
-            // only YouTube Music plays today, as a guest; a picked service is outlined, never
-            // filled like one that works
-            stored: locked,
+            active: true,
+            stored: true,
             name,
-            status: (!locked).then_some(status),
+            status: Some(t!("settings-source-youtube")),
             alert: false,
             offer: Offer::Choice { tools, leave: None },
-            press,
+            press: None,
             error: None,
-            pick: Some(picked),
+            pick: None,
             place,
         }
         .into_any_element()
@@ -1233,71 +795,6 @@ impl SettingsView {
         .into_any_element()
     }
 
-    /// The chevron that opens the menu of provider `kind`'s kept accounts, to switch to another
-    /// of them or sign another server in to the empty slot `spare`.
-    fn accounts_picker(
-        &self,
-        kind: &'static str,
-        kept: Vec<Kept>,
-        spare: Option<&'static str>,
-        pending: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = *cx.theme();
-        let accounts = kept.into_iter().map(|account| {
-            let slug = account.slug;
-            MenuItem::new(SharedString::from(format!("switch-{slug}")), account.label)
-                .selected(account.active)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.popovers.close();
-                    this.chosen = Some(slug);
-                    this.session
-                        .update(cx, |session, cx| session.switch(slug, cx));
-                    cx.notify();
-                }))
-        });
-        let add = spare.map(|spare| {
-            MenuItem::new(
-                SharedString::from(format!("add-account-{kind}")),
-                t!("settings-provider-add-server"),
-            )
-            .icon("icons/plus.svg")
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.popovers.close();
-                this.add_account(spare, cx);
-            }))
-        });
-
-        // the provider's own slug keys the popover, which no other control in settings uses
-        Picker::icon(kind, &self.popovers, "icons/chevron-down.svg")
-            .tooltip("settings-provider-accounts")
-            .name(t!("settings-provider-accounts"))
-            .tint(theme.muted_foreground)
-            .disabled(pending)
-            .items(accounts)
-            .when(add.is_some(), |picker| {
-                picker.item(MenuItem::separator(SharedString::from(format!(
-                    "add-account-{kind}-rule"
-                ))))
-            })
-            .items(add)
-            .into_any_element()
-    }
-
-    /// Starts signing another server in to the empty slot `spare`, the way its provider asks.
-    fn add_account(&mut self, spare: &'static str, cx: &mut Context<Self>) {
-        let Some(info) = self
-            .session
-            .read(cx)
-            .providers()
-            .find(|info| info.slug == spare)
-        else {
-            return;
-        };
-        self.chosen = None;
-        self.start_sign_in(spare, info.name, &info.options, info.web_sign_in, false, cx);
-    }
-
     /// The button that stops a sign-in in flight.
     fn cancel_button(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
         Button::new(SharedString::from(format!("cancel-{id}")))
@@ -1352,8 +849,7 @@ impl SettingsView {
     }
 
     /// Starts a sign-in the way the provider asks for it. One method goes straight through,
-    /// a server asks for its address and credentials, and anything with a choice to make puts
-    /// the choice up in a dialog.
+    /// and anything with a choice to make puts the choice up in a dialog.
     pub(super) fn start_sign_in(
         &mut self,
         slug: &'static str,
@@ -1369,7 +865,6 @@ impl SettingsView {
             .map(|method| method.buttons(web_sign_in))
             .sum();
         match methods.as_slice() {
-            [SignIn::Credentials { .. }] => self.open_credentials(slug, cx),
             [SignIn::Secret] if buttons == 1 => self.start_manual(slug, provider, cx),
             [method] if buttons == 1 => {
                 let method = method.clone();
@@ -1388,16 +883,8 @@ impl SettingsView {
     /// prompt a sign-in raised takes the sign-in down with it. Returns false when no dialog
     /// was up.
     pub(super) fn close_dialog(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.library_picker {
-            self.close_library_picker(cx);
-            return true;
-        }
         if self.deleting_theme.is_some() {
             self.close_theme_delete(cx);
-            return true;
-        }
-        if self.credentials_for.is_some() {
-            self.abandon_credentials(cx);
             return true;
         }
         if self.scrobble_prompt.is_some() {
@@ -1470,52 +957,8 @@ impl SettingsView {
 
     pub(super) fn abandon(&mut self, cx: &mut Context<Self>) {
         self.clear_secret(cx);
-        self.clear_credentials(cx);
         self.session
             .update(cx, |session, cx| session.cancel_sign_in(cx));
-    }
-
-    pub(super) fn open_credentials(&mut self, slug: &'static str, cx: &mut Context<Self>) {
-        self.credentials_for = Some(slug);
-        cx.notify();
-    }
-
-    pub(super) fn clear_credentials(&mut self, cx: &mut Context<Self>) {
-        self.credentials_for = None;
-        self.credentials.clear(cx);
-    }
-
-    pub(super) fn abandon_credentials(&mut self, cx: &mut Context<Self>) {
-        self.clear_credentials(cx);
-        cx.notify();
-    }
-
-    pub(super) fn submit_credentials(&mut self, cx: &mut Context<Self>) {
-        let Some(slug) = self.credentials_for else {
-            return;
-        };
-        let Some((server, username, password)) = self.credentials.filled(slug, cx) else {
-            return;
-        };
-        self.clear_credentials(cx);
-        self.session.update(cx, |session, cx| {
-            session.sign_in(
-                slug,
-                SignIn::Credentials {
-                    server,
-                    username,
-                    password,
-                },
-                cx,
-            )
-        });
-    }
-
-    pub(super) fn credentials_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        CredentialsPrompt::new(&self.credentials)
-            .provider(self.credentials_for.unwrap_or("subsonic"))
-            .on_submit(cx.listener(|this, _, _, cx| this.submit_credentials(cx)))
-            .on_cancel(cx.listener(|this, _, _, cx| this.abandon_credentials(cx)))
     }
 
     pub(super) fn start_manual(
@@ -1622,10 +1065,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Button {
         let (id, label) = match &method {
-            SignIn::Default => (
-                format!("connect-{slug}"),
-                t!("login-sign-in", provider = provider),
-            ),
             SignIn::Anonymous => (format!("connect-{slug}-guest"), t!("login-guest-use")),
             SignIn::Secret => (
                 format!("connect-{slug}-cookies"),
@@ -1635,8 +1074,8 @@ impl SettingsView {
                 format!("connect-{slug}-path"),
                 t!("login-sign-in", provider = provider),
             ),
-            SignIn::Credentials { .. } => (
-                format!("connect-{slug}-server"),
+            _ => (
+                format!("connect-{slug}"),
                 t!("login-sign-in", provider = provider),
             ),
         };
@@ -1651,14 +1090,9 @@ impl SettingsView {
             .disabled(pending)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.sign_in_running = true;
-                match &method {
-                    SignIn::Credentials { .. } => this.open_credentials(slug, cx),
-                    method => {
-                        let method = method.clone();
-                        this.session
-                            .update(cx, |session, cx| session.sign_in(slug, method, cx));
-                    }
-                }
+                let method = method.clone();
+                this.session
+                    .update(cx, |session, cx| session.sign_in(slug, method, cx));
             }))
     }
 
@@ -1677,53 +1111,6 @@ impl SettingsView {
                 this.session
                     .update(cx, |session, cx| session.cancel_sign_in(cx));
             }))
-    }
-}
-
-/// One row of the library picker as plain data, so the modal's rows and the keyboard cursor
-/// can never disagree about what is offered or where.
-struct LibraryRow {
-    choice: Option<music::Library>,
-    name: SharedString,
-    detail: Option<SharedString>,
-    selected: bool,
-}
-
-/// All libraries first, then every ticked library the server no longer lists, named and still
-/// ticked so it is changed deliberately rather than silently widened, then every library the
-/// server lists.
-fn library_rows(libraries: &[music::Library], ticked: &[music::Library]) -> Vec<LibraryRow> {
-    let mut rows = vec![LibraryRow {
-        choice: None,
-        name: t!("settings-subsonic-library-all"),
-        detail: None,
-        selected: ticked.is_empty(),
-    }];
-    rows.extend(
-        ticked
-            .iter()
-            .filter(|chosen| !libraries.iter().any(|library| library.id == chosen.id))
-            .map(|chosen| LibraryRow {
-                choice: Some(chosen.clone()),
-                name: library_name(chosen),
-                detail: Some(t!("settings-subsonic-library-unavailable")),
-                selected: true,
-            }),
-    );
-    rows.extend(libraries.iter().map(|library| LibraryRow {
-        selected: ticked.iter().any(|chosen| chosen.id == library.id),
-        choice: Some(library.clone()),
-        name: library_name(library),
-        detail: None,
-    }));
-    rows
-}
-
-/// What a library is called in settings: the server's name for it, or its id when it has none.
-fn library_name(library: &music::Library) -> SharedString {
-    match library.name.clone().filter(|name| !name.is_empty()) {
-        Some(name) => SharedString::from(name),
-        None => t!("settings-subsonic-library-unnamed", id = library.id),
     }
 }
 
@@ -1800,6 +1187,7 @@ impl RenderOnce for ProviderCard {
         let theme = *cx.theme();
         let role = match (pick, &offer) {
             (Some(_), _) => Role::CheckBox,
+            (None, Offer::Choice { .. }) if press.is_none() => Role::Group,
             (None, Offer::Choice { .. }) => Role::RadioButton,
             (None, Offer::SignIn(_)) => Role::Button,
             (None, Offer::Cancel(_) | Offer::Control(_)) => Role::Group,
@@ -1955,12 +1343,6 @@ impl RenderOnce for ProviderCard {
                     .child(div().flex().flex_none().items_center().child(trailing)),
             )
             .when_some(error, |this, error| {
-                let notice = match error.problem {
-                    Some(music::SignInProblem::Subscription) => {
-                        crate::shared::trouble::trouble(error, false, cx)
-                    }
-                    _ => account_error(&error, cx).into_any_element(),
-                };
                 this.child(
                     div()
                         .flex()
@@ -1968,7 +1350,7 @@ impl RenderOnce for ProviderCard {
                         .pt_1()
                         .pb_2()
                         .child(div().flex_none().w(MARK))
-                        .child(div().flex_1().min_w_0().child(notice)),
+                        .child(div().flex_1().min_w_0().child(account_error(&error, cx))),
                 )
             })
     }

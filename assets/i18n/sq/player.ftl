@@ -31,35 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = { $time } të mbetura
 devices-this-computer = Ky kompjuter
 devices-connecting = Duke u lidhur…
-devices-jam-join = Bashkohu në një Jam…
-devices-jam-join-title = Bashkohu në një Jam
-devices-jam-join-detail = Ngjit lidhjen që të ndau një mik
-devices-jam-link-hint = Lidhja e Jam-it
-devices-jam-start = Nis një Jam
-devices-jam-copy = Kopjo lidhjen e Jam-it
-devices-jam-code-menu = Shfaq kodin QR
-devices-jam-code-title = Skano për t'u bashkuar në Jam-in e { $host }
-devices-jam-code-title-anonymous = Skano për t'u bashkuar në Jam
-devices-jam-code-close = Mbyll
-devices-jam-leave = Largohu nga Jam-i
-devices-jam-end = Përfundo Jam-in
 devices-jam-host = Organizatori
 devices-jam-you = Ti
 devices-jam-remove = Hiq
-devices-jam-people = { $count ->
-    [one] { $count } person në këtë Jam
-   *[other] { $count } persona në këtë Jam
-    }
 devices-jam-remove-member = Hiq { $name }
-devices-jam-invite-title = Të bashkohesh në Jam-in e { $host }?
-devices-jam-invite-title-anonymous = Të bashkohesh në këtë Jam?
-devices-jam-invite-detail = { $count ->
-    [one] { $count } person është tashmë në këtë Jam.
-   *[other] { $count } persona janë tashmë në këtë Jam.
-}
-devices-jam-invite-join = Bashkohu
 player-sessions = Seancat
-devices-spotify-jams = Spotify Jams
 devices-session-start = Nis një Seancë
 devices-session-join = Bashkohu në një Seancë…
 devices-session-join-title = Bashkohu në një Seancë

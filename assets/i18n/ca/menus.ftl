@@ -132,10 +132,6 @@ confirm-delete-track-files = { $count ->
     [one] El fitxer se suprimirà del disc definitivament. Aquesta acció no es pot desfer.
    *[other] Els { $count } fitxers se suprimiran del disc definitivament. Aquesta acció no es pot desfer.
 }
-confirm-uninstall-widevine-title = Vols desinstal·lar el mòdul Widevine?
-confirm-uninstall-widevine = Sonora suprimirà la còpia que ha baixat de Google. Les pistes d'Apple Music deixaran de reproduir-se fins que es torni a baixar.
-confirm-remove-soloist-title = Vols eliminar Soloist?
-confirm-remove-soloist = Sonora suprimirà el programa Soloist, la teva clau de l'API i la sessió iniciada a Soloist. Spotify tornarà a fer servir el reproductor integrat.
 confirm-remove-downloads-title = Vols suprimir totes les baixades?
 confirm-remove-downloads = Se suprimiran d'aquest ordinador totes les cançons que hagis baixat, de tots els serveis. Es tornaran a reproduir en línia fins que les tornis a baixar.
 confirm-delete-named = Vols suprimir «{ $name }»? Aquesta acció no es pot desfer.

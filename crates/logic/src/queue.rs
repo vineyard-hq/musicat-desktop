@@ -429,9 +429,9 @@ fn record<'a, O: Clone + PartialEq + 'a>(
     }
 }
 
-/// Whether `track` plays without the account: a file on this disk or a radio station.
+/// Only a file on this disk can stay in the queue without the streaming account.
 fn local(track: &Track) -> bool {
-    track.id.as_ref().is_some_and(TrackId::plays_locally)
+    track.id.as_ref().is_some_and(TrackId::is_local)
 }
 
 fn sift<T>(
@@ -834,10 +834,7 @@ impl<O: Clone + PartialEq> Order<O> {
         before != self.upcoming.len()
     }
 
-    /// Drops everything but the listener's own files and radio stations, as when the account
-    /// signs out.
-    /// Drops everything, local files and stations too, for a queue whose account is signing out:
-    /// the next account starts with none of it.
+    /// Clear the entire queue when switching accounts.
     pub fn empty(&mut self) {
         self.suggested += 1;
         self.bump_generation();
@@ -854,6 +851,7 @@ impl<O: Clone + PartialEq> Order<O> {
         }
     }
 
+    /// Keep only local files when the streaming account becomes unavailable.
     pub fn purge(&mut self) {
         let suggested = self.drop_suggested();
         self.suggested += 1;
@@ -2412,7 +2410,11 @@ mod tests {
     #[test]
     fn signing_out_leaves_only_imported_tracks() {
         let imported = format!("{}song.flac", music::LOCAL_TRACK_PREFIX);
-        let mut past = vec![track("streamed"), track(&imported)];
+        let station = Track {
+            id: Some(TrackId::Station("https://radio.example/old".into())),
+            ..track("legacy station")
+        };
+        let mut past = vec![track("streamed"), station, track(&imported)];
         let mut current = Some(track("playing"));
         let mut upcoming = VecDeque::from([track("next"), track(&imported)]);
         let mut source = vec![track("streamed"), track(&imported)];

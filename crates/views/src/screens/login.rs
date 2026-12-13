@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::shared::device_code::device_code;
 use crate::shared::marks::ProviderMark;
-use crate::shared::popups::{AccountPicker, CookiePrompt, Credentials, CredentialsPrompt};
+use crate::shared::popups::{AccountPicker, CookiePrompt};
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
@@ -18,8 +18,7 @@ use state::{ProviderInfo, Session, SessionState, Sonora, Usage};
 use ui::ActiveTheme as _;
 use ui::Label;
 use ui::{
-    Button, Checkbox, Hint, Input, LEADING, Lattice, Modal, Scrollbar, Scroller, Separator, Text,
-    mix,
+    Button, Checkbox, Input, LEADING, Lattice, Modal, Scrollbar, Scroller, Separator, Text, mix,
 };
 
 /// How wide the sign-in card stands.
@@ -61,8 +60,6 @@ pub struct LoginView {
     session: Entity<Session>,
     usage: Entity<Usage>,
     secret: Entity<Input>,
-    credentials: Credentials,
-    credentials_for: Option<&'static str>,
     manual_secret: Option<(&'static str, &'static str)>,
     /// The provider whose sign-in methods are up in a dialog, with its name.
     choosing: Option<(&'static str, &'static str)>,
@@ -89,8 +86,6 @@ impl LoginView {
             session,
             usage,
             secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
-            credentials: Credentials::new(cx),
-            credentials_for: None,
             manual_secret: None,
             choosing: None,
             choice_running: false,
@@ -123,50 +118,13 @@ impl LoginView {
     fn abandon(&mut self, cx: &mut Context<Self>) {
         self.acted(cx);
         self.clear_secret(cx);
-        self.clear_credentials(cx);
         self.session
             .update(cx, |session, cx| session.cancel_sign_in(cx));
-    }
-
-    fn open_credentials(&mut self, slug: &'static str, cx: &mut Context<Self>) {
-        self.acted(cx);
-        self.credentials_for = Some(slug);
-        cx.notify();
-    }
-
-    fn clear_credentials(&mut self, cx: &mut Context<Self>) {
-        self.credentials_for = None;
-        self.credentials.clear(cx);
     }
 
     fn clear_secret(&mut self, cx: &mut Context<Self>) {
         self.manual_secret = None;
         self.secret.update(cx, |input, cx| input.set_text("", cx));
-    }
-
-    fn abandon_credentials(&mut self, cx: &mut Context<Self>) {
-        self.acted(cx);
-        self.clear_credentials(cx);
-        cx.notify();
-    }
-
-    fn submit_credentials(&mut self, cx: &mut Context<Self>) {
-        let Some(slug) = self.credentials_for else {
-            return;
-        };
-        let Some((server, username, password)) = self.credentials.filled(slug, cx) else {
-            return;
-        };
-        self.clear_credentials(cx);
-        self.start(
-            slug,
-            SignIn::Credentials {
-                server,
-                username,
-                password,
-            },
-            cx,
-        );
     }
 
     fn start(&mut self, slug: &'static str, method: SignIn, cx: &mut Context<Self>) {
@@ -197,7 +155,7 @@ impl LoginView {
     }
 
     /// Starts a sign-in the way the provider asks for it, as the settings page does. One method
-    /// goes straight through, a server asks for its address and credentials, and anything with
+    /// goes straight through, and anything with
     /// a choice to make puts the choice up in a dialog.
     fn pick(&mut self, slug: &'static str, cx: &mut Context<Self>) {
         let Some(info) = self
@@ -214,7 +172,6 @@ impl LoginView {
             .map(|method| method.buttons(info.web_sign_in))
             .sum();
         match methods.as_slice() {
-            [SignIn::Credentials { .. }] => self.open_credentials(slug, cx),
             [SignIn::Secret] if buttons == 1 => self.start_manual(slug, info.name, cx),
             [method] if buttons == 1 => self.start(slug, method.clone(), cx),
             [] => {}
@@ -337,14 +294,10 @@ impl LoginView {
                 true => t!("common-cancel"),
                 false => SignIn::offer(&info.options),
             };
-            let hint = ProviderMark::of(slug)
-                .hint()
-                .map(|words| Hint::new(SharedString::from(format!("login-hint-{slug}")), words));
             Button::new(SharedString::from(format!("login-{slug}")))
                 .group(group)
                 .leading(mark)
                 .label(info.name)
-                .when_some(hint, |this, hint| this.beside(hint))
                 .detail(detail)
                 .drill(cx)
                 .disabled(pending && !busy)
@@ -495,7 +448,6 @@ impl LoginView {
         if !manual || web_sign_in {
             let id = match &method {
                 SignIn::Secret => format!("sign-in-{slug}-cookies"),
-                SignIn::Credentials { .. } => format!("sign-in-{slug}-server"),
                 _ => format!("sign-in-{slug}"),
             };
             buttons.push(
@@ -505,10 +457,7 @@ impl LoginView {
                     .disabled(pending)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.choice_running = true;
-                        match &method {
-                            SignIn::Credentials { .. } => this.open_credentials(slug, cx),
-                            method => this.start(slug, method.clone(), cx),
-                        }
+                        this.start(slug, method.clone(), cx);
                     }))
                     .into_any_element(),
             );
@@ -554,13 +503,6 @@ impl LoginView {
                     .update(cx, |session, cx| session.submit_input(id, cx));
             }))
             .on_cancel(cx.listener(|this, _, _, cx| this.abandon(cx)))
-    }
-
-    fn credentials_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        CredentialsPrompt::new(&self.credentials)
-            .provider(self.credentials_for.unwrap_or("subsonic"))
-            .on_submit(cx.listener(|this, _, _, cx| this.submit_credentials(cx)))
-            .on_cancel(cx.listener(|this, _, _, cx| this.abandon_credentials(cx)))
     }
 
     fn secret_prompt(
@@ -636,10 +578,7 @@ impl Render for LoginView {
         };
 
         // only one dialog is ever up: a prompt the sign-in raised hides the choice behind it
-        let taken = accounts.is_some()
-            || code.is_some()
-            || manual_secret.is_some()
-            || self.credentials_for.is_some();
+        let taken = accounts.is_some() || code.is_some() || manual_secret.is_some();
         let choosing = self.choosing.filter(|_| !taken);
         let failure = providers.iter().find_map(|info| info.error.clone());
 
@@ -738,9 +677,6 @@ impl Render for LoginView {
             )
             .when_some(manual_secret, |this, (slug, provider)| {
                 this.child(self.secret_prompt(slug, provider, cx).into_any_element())
-            })
-            .when(self.credentials_for.is_some(), |this| {
-                this.child(self.credentials_prompt(cx).into_any_element())
             })
             .when_some(accounts, |this, accounts| {
                 this.child(self.account_modal(accounts, cx).into_any_element())

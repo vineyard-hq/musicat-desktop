@@ -14,6 +14,8 @@ use crate::{
 const PROVIDER: char = 'p';
 /// The byte ahead of the text of an id the local provider minted.
 const LOCAL: char = 'l';
+/// Reserved namespace in the Musicat catalogue, disjoint from account UUIDs and video ids.
+const SOUNDCLOUD: &str = "soundcloud:";
 
 /// The empty provider id, shared so a default id allocates nothing.
 static EMPTY: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(PROVIDER.to_string()));
@@ -36,6 +38,16 @@ impl Default for ItemId {
 }
 
 impl ItemId {
+    /// A public SoundCloud artist or set, including a profile's list of likes.
+    pub fn soundcloud(id: &str) -> Self {
+        Self::provider(format!("{SOUNDCLOUD}{id}"))
+    }
+
+    /// Reads the guest service's opaque id at a MusicApi or storage boundary.
+    pub fn soundcloud_id(&self) -> Option<&str> {
+        self.as_str().strip_prefix(SOUNDCLOUD)
+    }
+
     /// Wraps an id the signed-in provider handed out.
     pub fn provider(id: impl AsRef<str>) -> Self {
         Self::tagged(PROVIDER, id.as_ref())
@@ -56,11 +68,14 @@ impl ItemId {
     }
 
     /// A track's id where a collection's is expected, as for the seed of a track's radio. A
-    /// station and an outside song, which no shelf keeps, have none.
+    /// station and a song of an unrelated service have none.
     pub fn of_track(id: &TrackId) -> Option<Self> {
         match id {
             TrackId::Provider(id) => Some(Self::provider(id)),
             TrackId::Local(_) => Some(Self::local(id.to_string())),
+            TrackId::Outside(song) if song.service == crate::SOUNDCLOUD => {
+                Some(Self::provider(id.membership_key().to_string()))
+            }
             TrackId::Station(_) | TrackId::Outside(_) => None,
         }
     }

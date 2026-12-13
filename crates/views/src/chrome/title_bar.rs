@@ -120,11 +120,6 @@ impl TitleBar {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         cx.observe(&Sonora::global(cx).session.clone(), |_, _, cx| cx.notify())
             .detach();
-        // Radio placed in the bar shows once there is a station.
-        cx.observe(&Sonora::global(cx).radio_stations.clone(), |_, _, cx| {
-            cx.notify()
-        })
-        .detach();
         cx.observe(&powerbar, |_, _, cx| cx.notify()).detach();
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();

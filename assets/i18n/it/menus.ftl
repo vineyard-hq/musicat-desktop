@@ -133,10 +133,6 @@ confirm-delete-track-files = { $count ->
     [one] Il file verrà eliminato definitivamente dal disco. Questa operazione non può essere annullata.
    *[other] I { $count } file verranno eliminati definitivamente dal disco. Questa operazione non può essere annullata.
     }
-confirm-uninstall-widevine-title = Disinstallare il modulo Widevine?
-confirm-uninstall-widevine = Sonora elimina la copia scaricata da Google. I brani di Apple Music non verranno riprodotti finché non lo scaricherai di nuovo.
-confirm-remove-soloist-title = Rimuovere Soloist?
-confirm-remove-soloist = Sonora elimina il programma Soloist, la tua chiave API e il suo accesso. Spotify tornerà al lettore integrato.
 confirm-remove-downloads-title = Rimuovere tutti i download?
 confirm-remove-downloads = Ogni brano scaricato verrà eliminato da questo computer, per tutti i servizi. Torneranno in streaming finché non li scaricherai di nuovo.
 confirm-delete-named = Eliminare “{ $name }”? Questa operazione non può essere annullata.

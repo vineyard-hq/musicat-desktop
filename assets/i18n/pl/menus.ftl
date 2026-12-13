@@ -142,10 +142,6 @@ confirm-delete-track-files = { $count ->
     [many] { $count } plików zostanie trwale usuniętych z dysku. Nie można tego cofnąć.
    *[other] { $count } plików zostanie trwale usuniętych z dysku. Nie można tego cofnąć.
     }
-confirm-uninstall-widevine-title = Odinstalować moduł Widevine?
-confirm-uninstall-widevine = Sonora usunie kopię pobraną od Google. Utwory Apple Music przestaną grać, dopóki moduł nie zostanie pobrany ponownie.
-confirm-remove-soloist-title = Usunąć Soloist?
-confirm-remove-soloist = Sonora usunie program Soloist, twój klucz API i jego logowanie. Spotify wróci do wbudowanego odtwarzacza.
 confirm-remove-downloads-title = Usunąć wszystkie pobrane?
 confirm-remove-downloads = Wszystkie pobrane utwory ze wszystkich serwisów zostaną usunięte z tego komputera. Będą znów streamowane, dopóki ich ponownie nie pobierzesz.
 confirm-delete-named = Usunąć „{ $name }”? Tej operacji nie można cofnąć.

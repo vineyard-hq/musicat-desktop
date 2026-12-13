@@ -6,7 +6,7 @@ use music::{AlbumDetail, ArtistProfile, Track, TrackId};
 use tokio::task::AbortHandle;
 
 use crate::catalog::SongPage;
-use crate::{Io, LyricsState, Session, SessionEvent, Shelf, Sonora, join};
+use crate::{Io, LyricsState, Session, SessionEvent, Sonora, join};
 
 /// Signals a change to the song page itself.
 pub struct SongPageChanged;
@@ -141,8 +141,11 @@ impl SongDetail {
         }
         self.clear();
         self.id = Some(id.clone());
-        let Some(catalog) =
-            Shelf::of_track(id).and_then(|shelf| self.session.read(cx).catalog(shelf))
+        let Some(catalog) = self
+            .session
+            .read(cx)
+            .catalog_shelf(id)
+            .and_then(|shelf| self.session.read(cx).catalog(shelf))
         else {
             Self::page_changed(cx);
             return;
@@ -169,8 +172,11 @@ impl SongDetail {
     /// Fetches the song page. A `fresh` load drops the cached page first, so the provider is
     /// asked again.
     fn load(&mut self, id: TrackId, fresh: bool, cx: &mut Context<Self>) {
-        let Some(catalog) =
-            Shelf::of_track(&id).and_then(|shelf| self.session.read(cx).catalog(shelf))
+        let Some(catalog) = self
+            .session
+            .read(cx)
+            .catalog_shelf(&id)
+            .and_then(|shelf| self.session.read(cx).catalog(shelf))
         else {
             Self::page_changed(cx);
             return;

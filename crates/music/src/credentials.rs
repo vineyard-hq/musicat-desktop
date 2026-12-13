@@ -44,6 +44,22 @@ pub fn dir(slug: &str) -> PathBuf {
     accounts().join(slug)
 }
 
+/// Existing private folders from the retired player. Reveal them only on request,
+/// without opening credentials or triggering the sign-in migration.
+pub fn retired_player_folders() -> Vec<PathBuf> {
+    player_folders(&accounts(), &root())
+}
+
+fn player_folders(accounts: &Path, cache: &Path) -> Vec<PathBuf> {
+    [
+        accounts.join("spotify").join("soloist"),
+        cache.join("soloist"),
+    ]
+    .into_iter()
+    .filter(|folder| folder.is_dir())
+    .collect()
+}
+
 /// The provider a slug belongs to. A provider's first account goes by the provider's own slug,
 /// and every further account by that slug with a suffix, so this strips the suffix.
 pub fn kind(slug: &str) -> &str {
@@ -219,4 +235,27 @@ fn sync_folder(folder: &Path) {
 /// them, one per account slot.
 fn leak(slug: String) -> &'static str {
     Box::leak(slug.into_boxed_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_offers_only_existing_player_folders_in_this_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        let cache = dir.path().join("cache");
+        let pairing = accounts.join("spotify/soloist");
+        let media = cache.join("soloist");
+        std::fs::create_dir_all(accounts.join("spotify")).unwrap();
+        assert!(player_folders(&accounts, &cache).is_empty());
+        std::fs::create_dir_all(&media).unwrap();
+        assert_eq!(
+            player_folders(&accounts, &cache),
+            std::slice::from_ref(&media)
+        );
+        std::fs::create_dir_all(&pairing).unwrap();
+        assert_eq!(player_folders(&accounts, &cache), [pairing, media]);
+    }
 }

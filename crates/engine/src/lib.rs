@@ -6,11 +6,9 @@
 //! same whoever the provider is: the queue of commands, the preload, the gapless join, where a
 //! position is reported from, and what a lost output device does.
 //!
-//! A provider supplies [`Fetch`]: how to get a track and how to open a decoder over it. Spotify
-//! decrypts its files as they arrive, Local reads a file from disk, YouTube asks for the file a
-//! range at a time, Subsonic hands over a plain response, Deezer decrypts Blowfish stripes as
-//! they arrive, Tidal fetches DASH segments one after another, and Apple Music indexes CENC
-//! fragments and decrypts each sample through a CDM as the decoder reaches it.
+//! A provider supplies [`Fetch`] to load a track and open its decoder. Local reads a file
+//! from disk, YouTube requests byte ranges and SoundCloud opens incremental HLS or
+//! progressive audio.
 //!
 //! Loudness normalisation lives here too. A provider only reports how loud a track is, and the
 //! engine decides what gain that earns.
@@ -30,7 +28,7 @@ use music::{
     PlaybackFactory, Player, TrackId, TrackSignal, Tuning,
 };
 use sound::audio::{Chain, Volume};
-use sound::decode::Decoded;
+use sound::decode::{Decoded, Interrupter, PreparedSeek};
 use sound::sink::{Cue, Paced, packet, watch_for_output};
 use sound::spectrum::Spectrum;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -46,8 +44,7 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How many frames the decoder hands over at a time. Small enough that a skip is heard at once,
 /// large enough that the queue is not rebuilt for every few samples.
 const CHUNK: usize = 4096;
-/// The level normalisation brings every track to, in LUFS. Spotify and YouTube both play at
-/// about this level, so a track sounds as loud here whichever service it came from.
+/// The common loudness target in LUFS.
 const TARGET_LUFS: f32 = -14.0;
 /// The level ReplayGain 2.0 measures its gain against, in LUFS.
 const REPLAYGAIN_LUFS: f32 = -18.0;
@@ -66,8 +63,7 @@ pub struct Loudness {
 }
 
 impl Loudness {
-    /// Reads a ReplayGain gain in dB and its peak, the form that file tags and Subsonic servers
-    /// carry.
+    /// Read the ReplayGain adjustment in dB and peak from file tags.
     pub fn replay_gain(gain_db: f32, peak: Option<f32>) -> Self {
         Self {
             lufs: REPLAYGAIN_LUFS - gain_db,
@@ -152,11 +148,6 @@ pub trait Fetch: Send + Sync + 'static {
         false
     }
 
-    /// Whether the account is signed in but Spotify refused the playback key.
-    fn refused(&self, _error: &anyhow::Error) -> bool {
-        false
-    }
-
     /// Whether a failed load means the provider refuses the network the app connects from. The
     /// engine reports that as blocked, since every other track would fail the same way.
     fn blocked(&self, _error: &anyhow::Error) -> bool {
@@ -187,18 +178,14 @@ pub trait Fetch: Send + Sync + 'static {
         false
     }
 
-    /// What a live stream says it plays now, as it changes, for a track that names it. Every
-    /// track but a radio station answers `None`.
-    fn titles(
-        &self,
-        _loaded: &Self::Loaded,
-    ) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
-        None
-    }
-
     /// How much of the track has arrived, from 0 to 1, when the fetch can tell. A download shows
     /// it as it goes.
     fn progress(&self, _loaded: &Self::Loaded) -> Option<f32> {
+        None
+    }
+
+    /// A handle for cancelling an initial decoder open that can block on a resume point.
+    fn interrupter(&self, _loaded: &Self::Loaded) -> Option<Interrupter> {
         None
     }
 
@@ -296,6 +283,7 @@ where
 
 enum Command {
     Load {
+        request: music::PlayRequest,
         id: TrackId,
         at: Option<Duration>,
         play: bool,
@@ -338,13 +326,16 @@ enum Command {
 enum Job<F: Fetch> {
     /// Decode this track from `at`, dropping whatever was playing.
     Play {
+        load: LoadId,
         id: TrackId,
         loaded: F::Loaded,
         at: Duration,
         playing: bool,
+        seq: u64,
     },
     /// Line this track up behind the current one, for a gapless join.
     Queue {
+        load: LoadId,
         id: TrackId,
         loaded: F::Loaded,
     },
@@ -356,7 +347,10 @@ enum Job<F: Fetch> {
     Resume,
     Pause,
     /// Move within the track being decoded. The bytes are already arriving, so this is local.
-    Seek(Duration),
+    Seek {
+        position: Duration,
+        seq: u64,
+    },
     Gain(f32),
     /// Turn normalisation on or off, for the track decoding now and every one after it.
     Normalise(bool),
@@ -381,26 +375,32 @@ struct Handle {
 }
 
 impl Player for Handle {
-    fn load(&self, track_id: &TrackId, at: Duration, seamless: bool) -> Result<()> {
+    fn load(&self, track_id: &TrackId, at: Duration, seamless: bool) -> Result<music::PlayRequest> {
+        let request = music::PlayRequest::fresh();
         self.commands
             .send(Command::Load {
+                request,
                 id: track_id.clone(),
                 at: (!at.is_zero()).then_some(at),
                 play: true,
                 seamless,
             })
-            .context("cannot reach the playback engine")
+            .context("cannot reach the playback engine")?;
+        Ok(request)
     }
 
-    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> Result<()> {
+    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> Result<music::PlayRequest> {
+        let request = music::PlayRequest::fresh();
         self.commands
             .send(Command::Load {
+                request,
                 id: track_id.clone(),
                 at: Some(at),
                 play: false,
                 seamless: false,
             })
-            .context("cannot reach the playback engine")
+            .context("cannot reach the playback engine")?;
+        Ok(request)
     }
 
     fn preload(&self, track_id: &TrackId, segue: bool) -> Result<()> {
@@ -614,21 +614,224 @@ struct Fetched<F: Fetch> {
     result: Result<F::Loaded>,
 }
 
-/// What the audio thread did when a track ran out: which one ended, and which one, if any, it
-/// went on to decode from the queue. It is sent once the last of the ended track has been
-/// heard, since until then a seek still moves within that track. The engine follows this rather
-/// than the queue it handed over, because a queued track can arrive after the end it was meant
-/// for, or fail to open.
-struct Joined {
-    ended: TrackId,
-    next: Option<TrackId>,
+/// Identifies one play or gapless-join load of a track, so stale joins or failures from an
+/// earlier load of the same track id never affect its replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadId(u64);
+
+/// Allocates monotonically increasing [`LoadId`] values within one engine loop.
+#[derive(Default)]
+struct LoadIds(u64);
+
+impl LoadIds {
+    /// Returns a fresh load identity distinct from every earlier load in this engine.
+    fn next(&mut self) -> LoadId {
+        self.0 += 1;
+        LoadId(self.0)
+    }
 }
 
-/// Moves `current` on to what the audio thread is decoding, as long as the track it reports
-/// ending is still the engine's current one. A load since then has already moved on.
-fn settle(current: &mut Option<TrackId>, join: Joined) {
-    if current.as_ref() == Some(&join.ended) {
-        *current = join.next;
+/// One loaded track slot identified by both its engine load identity and track id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Active {
+    load: LoadId,
+    id: TrackId,
+}
+
+/// Why opening a decoder for a track failed.
+enum OpenError {
+    /// The provider returned no decoder.
+    Unavailable,
+    /// A prepared open failed with an explicit cause, such as a segment timeout.
+    Failed(anyhow::Error),
+}
+
+impl OpenError {
+    /// Whether this failure reads as a network or segment fetch timeout.
+    fn timed_out(&self) -> bool {
+        match self {
+            Self::Unavailable => false,
+            Self::Failed(error) => music::trouble::timed_out(&format!("{error:#}")),
+        }
+    }
+}
+
+/// Coordinates seek and stop commands on the engine thread with blocking decoder reads and
+/// reopens on the audio thread, so a seek interrupts an in-flight read immediately without
+/// cancelling the target it is moving to.
+#[derive(Clone, Default)]
+struct SeekGate(Arc<Mutex<SeekState>>);
+
+#[derive(Default)]
+struct SeekState {
+    issued: u64,
+    interrupter: Option<Interrupter>,
+}
+
+/// A provider opens a fresh track. A seek on an interruptible decoder must use the
+/// generation captured before a newer command can supersede it.
+enum Opening {
+    Provider(Duration),
+    Seek(Duration, PreparedSeek),
+}
+
+impl SeekGate {
+    /// Bumps the sequence, enqueues the job from `make`, and interrupts any blocking read or
+    /// older seek on the audio thread while holding the gate lock.
+    fn issue<F: Fetch>(
+        &self,
+        cue: &Cue,
+        jobs: &std::sync::mpsc::Sender<Job<F>>,
+        make: impl FnOnce(u64) -> Job<F>,
+    ) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.issued = state.issued.wrapping_add(1);
+        let seq = state.issued;
+        let job = make(seq);
+        if matches!(job, Job::Stop | Job::Seek { .. }) {
+            cue.clear();
+        }
+        jobs.send(job).ok();
+        if let Some(interrupter) = &state.interrupter {
+            interrupter.interrupt();
+        }
+    }
+
+    /// Arm only the generation this job opened. An older decoder must never rearm a cue
+    /// between the next command clearing it and the audio thread receiving that command.
+    fn arm(&self, seq: u64, cue: &Cue, playing: bool) {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.issued == seq {
+            cue.arm();
+            if !playing {
+                cue.ready_while_paused();
+            }
+        }
+    }
+
+    /// Register the heard track and prepare its seek in the same critical section.
+    fn prepare(&self, seq: u64, at: Duration, interrupter: Option<Interrupter>) -> Option<Opening> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.issued != seq {
+            return None;
+        }
+        state.interrupter = interrupter;
+        Some(match &state.interrupter {
+            Some(handle) => Opening::Seek(at, handle.prepare_seek()),
+            None => Opening::Provider(at),
+        })
+    }
+
+    /// Commits a terminal open or seek failure only while `seq` is still the latest issued
+    /// command, serialized with [`issue`](Self::issue). Clears the active interrupter and runs
+    /// `commit` under the gate lock so a newer seek cannot land between checking ownership and
+    /// discarding the decoder.
+    fn commit_failure(&self, seq: u64, commit: impl FnOnce()) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.issued != seq {
+            return false;
+        }
+        state.interrupter = None;
+        commit();
+        true
+    }
+
+    /// Runs `acknowledge` only while no seek or stop has cleared `cue`, serialized with
+    /// [`issue`](Self::issue).
+    fn acknowledge_if_ready(&self, cue: &Cue, acknowledge: impl FnOnce()) -> bool {
+        let _state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if cue.cleared() {
+            return false;
+        }
+        acknowledge();
+        true
+    }
+
+    /// Waits for any in-flight [`issue`](Self::issue) to finish interrupting, then reports
+    /// whether a newer seek or stop has already superseded `seq`.
+    fn superseded(&self, seq: u64) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.issued != seq
+    }
+
+    /// Installs or clears the active decoder's interrupter.
+    fn set(&self, interrupter: Option<Interrupter>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .interrupter = interrupter;
+    }
+}
+
+/// What the audio thread did when a track ran out or failed: which load ended, which load, if any,
+/// it went on to decode from the queue, and whether a terminal failure should be reported. It is
+/// sent once the last of an ended track has been heard, since until then a seek still moves within
+/// that track. The engine follows this rather than the queue it handed over, because a queued track
+/// can arrive after the end it was meant for, or fail to open.
+struct Joined {
+    ended: Active,
+    next: Option<(Active, Option<Duration>)>,
+    /// Present when `ended` stopped with a terminal error; carries whether it timed out.
+    failure: Option<bool>,
+}
+
+/// Moves `current` on to what the audio thread is decoding, as long as the load it reports ending
+/// is still the engine's current one. A load since then has already moved on.
+fn settle(current: &mut Option<Active>, join: Joined) -> bool {
+    if current.as_ref() != Some(&join.ended) {
+        return false;
+    }
+    *current = join.next.map(|(active, _)| active);
+    true
+}
+
+/// Applies an audio-thread join or failure to the engine's active load, ignoring stale reports from
+/// an earlier load even when its replacement shares the same track id.
+fn apply_join(
+    current: &mut Option<Active>,
+    segued: &mut Option<Active>,
+    announcing: &mut Option<PlaybackEvent>,
+    events: &UnboundedSender<PlaybackEvent>,
+    request: music::PlayRequest,
+    join: Joined,
+) {
+    let ended = join.ended.id.clone();
+    let duration = join.next.as_ref().and_then(|(_, length)| *length);
+    let failure = join.failure;
+    if !settle(current, join) {
+        return;
+    }
+    // A segue that reached the audio thread after the end was heard never
+    // joined, so a seamless load of it has to start it rather than resume.
+    if *current != *segued {
+        *segued = None;
+    }
+    *announcing = None;
+    if let Some(timed_out) = failure {
+        events
+            .send(PlaybackEvent::Unavailable {
+                id: Some(ended),
+                request,
+                timed_out,
+            })
+            .ok();
+        return;
+    }
+    // Publish the handoff as one ordered sequence after accepting the load.
+    events
+        .send(PlaybackEvent::Ended {
+            id: Some(ended),
+            request,
+        })
+        .ok();
+    if let Some(next) = current {
+        announce_length(events, &next.id, duration);
+        events
+            .send(PlaybackEvent::Playing {
+                id: Some(next.id.clone()),
+                at: Duration::ZERO,
+            })
+            .ok();
     }
 }
 
@@ -663,6 +866,8 @@ async fn engine_loop<F: Fetch>(
     let (changed, mut gone) = unbounded_channel();
     let heard = Heard::default();
     let heard_audio = heard.clone();
+    let seek_gate = SeekGate::default();
+    let audio_seek_gate = seek_gate.clone();
     let chain = Chain {
         volume: Volume::new(config.gain),
         equalizer: config.equalizer.clone(),
@@ -693,6 +898,7 @@ async fn engine_loop<F: Fetch>(
                 interval,
                 normalisation,
                 heard_audio,
+                audio_seek_gate,
             )
         });
     if let Err(error) = spawned {
@@ -705,19 +911,21 @@ async fn engine_loop<F: Fetch>(
     let mut ask = config.tuning.ask;
     let mut normalise = config.tuning.normalisation;
     let mut epoch = 0u64;
+    let mut load_ids = LoadIds::default();
+    let mut request = music::PlayRequest::fresh();
     let mut inflight: Option<AbortOnDrop> = None;
     let mut ahead: Option<(TrackId, F::Loaded)> = None;
     let mut preloading: Option<Preload> = None;
     let mut preload_sequence = 0u64;
     // the track the audio thread is decoding, as far as the engine knows: set by a load, then
     // moved on by the audio thread's own word when a track runs out
-    let mut current: Option<TrackId> = None;
+    let mut current: Option<Active> = None;
     // handed to the audio thread for a gapless join, so a later seamless load knows it started
-    let mut segued: Option<TrackId> = None;
+    let mut segued: Option<Active> = None;
     // A segue that arrived before the track it follows had even started decoding. Its `Queue`
     // has to wait for that track's `Play`, which clears whatever was queued behind the last
     // one, or the join is dropped before it can happen.
-    let mut waiting: Option<(TrackId, F::Loaded)> = None;
+    let mut waiting: Option<(Active, F::Loaded)> = None;
     // whether the listener wants sound. A play or pause during a fetch has to survive it, or
     // pressing play while a track loads would be forgotten by the time it arrives.
     let mut wanted = false;
@@ -727,7 +935,7 @@ async fn engine_loop<F: Fetch>(
     let (fetched, mut arrivals) = unbounded_channel::<Fetched<F>>();
     // the wait on the current track's download, so the state hears when all of it is in
     let mut watching = None;
-    let (downloads, mut downloaded) = unbounded_channel::<TrackId>();
+    let (downloads, mut downloaded) = unbounded_channel::<Active>();
 
     loop {
         // A join comes first. The app answers the end it reports with a load, and that load has
@@ -749,22 +957,18 @@ async fn engine_loop<F: Fetch>(
                 let before = current.clone();
                 // A join heard while a load is fetching comes from the decoder that load stopped.
                 if inflight.is_none() {
-                    // A segue that reached the audio thread after the end was heard never
-                    // joined, so a seamless load of it has to start it rather than resume.
-                    if current.as_ref() == Some(&join.ended) && join.next != segued {
-                        segued = None;
-                    }
-                    settle(&mut current, join);
+                    apply_join(&mut current, &mut segued, &mut announcing, &events, request, join);
                 }
                 if current != before {
-                    watch_ahead(&fetch, &current, &mut ahead, &downloads, &events, &mut watching);
+                    watch_ahead(&fetch, &current, &mut ahead, &downloads, &mut watching);
                 }
             }
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    Command::Load { id, at, play, seamless } => {
-                        let joined = segued.as_ref() == Some(&id);
+                    Command::Load { id, at, play, seamless, request: issued } => {
+                        request = issued;
+                        let joined = segued.as_ref().is_some_and(|active| active.id == id);
                         // Only an engine that is still sounding can be carried on from. A
                         // silenced one holds a track paused where it stopped, and resuming it
                         // would play that track instead of this one. A join lined up while the
@@ -773,8 +977,8 @@ async fn engine_loop<F: Fetch>(
                         if seamless
                             && wanted
                             && at.is_none()
-                            && (current.as_ref() == Some(&id)
-                                || (joined && inflight.is_none()))
+                            && inflight.is_none()
+                            && (current.as_ref().is_some_and(|active| active.id == id) || joined)
                         {
                             // already decoding, either still or through a gapless join
                             // the join the audio thread reported already moved the watch on
@@ -782,7 +986,7 @@ async fn engine_loop<F: Fetch>(
                                 let before = current.clone();
                                 current = segued.take();
                                 if current != before {
-                                    watch_ahead(&fetch, &current, &mut ahead, &downloads, &events, &mut watching);
+                                    watch_ahead(&fetch, &current, &mut ahead, &downloads, &mut watching);
                                 }
                             }
                             jobs.send(Job::Resume).ok();
@@ -793,18 +997,22 @@ async fn engine_loop<F: Fetch>(
                         epoch += 1;
                         preloading = None;
                         inflight = None;
-                        cue.clear();
                         // The audio thread is still decoding the track this replaces. Clearing
                         // the queue only silences what is in it; without this the old decoder
                         // keeps running, and anything that arms the cue before the fetch lands
                         // puts it back on the output.
-                        jobs.send(Job::Stop).ok();
+                        seek_gate.issue(&cue, &jobs, |_| Job::Stop);
                         watching = None;
-                        current = Some(id.clone());
+                        let active = Active {
+                            load: load_ids.next(),
+                            id: id.clone(),
+                        };
+                        current = Some(active.clone());
                         let position = at.unwrap_or_default();
                         hold = position;
                         wanted = play;
                         events.send(PlaybackEvent::Loading {
+                            request,
                             id: Some(id.clone()),
                             at: position,
                         }).ok();
@@ -821,13 +1029,15 @@ async fn engine_loop<F: Fetch>(
                             // Fetched already, so this starts on the next read.
                             Some(loaded) => {
                                 announce_length(&events, &id, fetch.length(&loaded));
-                                watching = Some(watch(&fetch, &id, &loaded, &downloads, &events));
-                                jobs.send(Job::Play {
+                                watching = Some(watch(&fetch, &active, &loaded, &downloads));
+                                seek_gate.issue(&cue, &jobs, |seq| Job::Play {
+                                    load: active.load,
                                     id,
                                     loaded,
                                     at: position,
                                     playing: wanted,
-                                }).ok();
+                                    seq,
+                                });
                                 announce_paused(&events, wanted, &mut announcing);
                                 queue_segue(&jobs, &mut waiting);
                             }
@@ -838,7 +1048,7 @@ async fn engine_loop<F: Fetch>(
                         }
                     }
                     Command::Preload { id, segue } => {
-                        if current.is_none() || current.as_ref() == Some(&id) {
+                        if current.as_ref().is_none_or(|active| active.id == id) {
                             continue;
                         }
                         discard_spoiled(fetch.as_ref(), &mut ahead);
@@ -851,14 +1061,23 @@ async fn engine_loop<F: Fetch>(
                             // all in. A segue only has to line it up.
                             Some(loaded) => {
                                 preloading = None;
-                                if !segue || segued.as_ref() == Some(&id) {
+                                if !segue || segued.as_ref().is_some_and(|active| active.id == id) {
                                     continue;
                                 }
-                                segued = Some(id.clone());
+                                let active = Active {
+                                    load: load_ids.next(),
+                                    id,
+                                };
+                                segued = Some(active.clone());
                                 match inflight.is_some() {
-                                    true => waiting = Some((id, loaded)),
+                                    true => waiting = Some((active, loaded)),
                                     false => {
-                                        jobs.send(Job::Queue { id, loaded }).ok();
+                                        jobs.send(Job::Queue {
+                                            load: active.load,
+                                            id: active.id,
+                                            loaded,
+                                        })
+                                        .ok();
                                     }
                                 }
                             }
@@ -885,7 +1104,9 @@ async fn engine_loop<F: Fetch>(
                         // takes it, and that one plays on. Its first samples are already queued
                         // behind the end of the one heard, so no unfetch can take it back: an
                         // engine that must keep a next song from starting never lines one up.
-                        ahead.take_if(|(id, _)| Some(&*id) != current.as_ref());
+                        ahead.take_if(|(id, _)| {
+                            current.as_ref().is_none_or(|active| active.id != *id)
+                        });
                         jobs.send(Job::Unqueue).ok();
                     }
                     Command::Play => {
@@ -906,15 +1127,16 @@ async fn engine_loop<F: Fetch>(
                         inflight = None;
                         // what was fetched ahead goes with the track, or its download runs on
                         ahead = None;
-                        cue.clear();
                         wanted = false;
                         announcing = announcing.map(paused_now);
-                        jobs.send(Job::Stop).ok();
+                        seek_gate.issue(&cue, &jobs, |_| Job::Stop);
                         watching = None;
                         current = None;
                     }
                     Command::Seek(position) => {
-                        let Some(id) = current.clone() else { continue };
+                        let Some(id) = current.as_ref().map(|active| active.id.clone()) else {
+                            continue;
+                        };
                         // Nothing is decoding this track while its fetch is out, so there is
                         // nothing to move: what a seek changes is where it will open. Sending
                         // the audio thread a seek here would land on the track this load
@@ -924,12 +1146,13 @@ async fn engine_loop<F: Fetch>(
                             announcing = announcing.map(|event| moved(event, position));
                             continue;
                         }
-                        cue.clear();
-                        announcing = Some(PlaybackEvent::Seeked {
-                            id: Some(id),
-                            at: position,
+                        // A seek while the first decoder is opening still owes the app its
+                        // start announcement. Otherwise the UI would stay in Loading.
+                        announcing = Some(match announcing.take() {
+                            Some(start @ PlaybackEvent::Playing { .. }) => moved(start, position),
+                            _ => PlaybackEvent::Seeked { id: Some(id), at: position },
                         });
-                        jobs.send(Job::Seek(position)).ok();
+                        seek_gate.issue(&cue, &jobs, |seq| Job::Seek { position, seq });
                     }
                     Command::Gain(level) => {
                         jobs.send(Job::Gain(level)).ok();
@@ -973,7 +1196,9 @@ async fn engine_loop<F: Fetch>(
                 if at != epoch {
                     continue;
                 }
-                let current_load = preload.is_none() && inflight.is_some() && current.as_ref() == Some(&id);
+                let current_load = preload.is_none()
+                    && inflight.is_some()
+                    && current.as_ref().is_some_and(|active| active.id == id);
                 if current_load {
                     drop(inflight.take().map(DropGuard::dismiss));
                 }
@@ -995,11 +1220,11 @@ async fn engine_loop<F: Fetch>(
                             let plan = error.downcast_ref::<music::Unsubscribed>().copied();
                             let refusal = match plan {
                                 Some(plan) => PlaybackEvent::Unsubscribed { upgrade: plan.upgrade },
-                                None if fetch.refused(&error) => PlaybackEvent::Refused,
                                 _ if error.is::<music::Throttled>() => PlaybackEvent::Throttled { id: Some(id) },
                                 _ if fetch.gated(&error) => PlaybackEvent::Gated,
                                 _ if fetch.blocked(&error) => PlaybackEvent::Blocked,
                                 _ => PlaybackEvent::Unavailable {
+                                    request,
                                     id: Some(id),
                                     timed_out: music::trouble::timed_out(&format!("{error:#}")),
                                 },
@@ -1010,45 +1235,55 @@ async fn engine_loop<F: Fetch>(
                     }
                 };
                 if current_load {
+                    let Some(active) = current.as_ref() else { continue };
                     announce_length(&events, &id, fetch.length(&loaded));
-                    watching = Some(watch(&fetch, &id, &loaded, &downloads, &events));
-                    jobs.send(Job::Play {
+                    watching = Some(watch(&fetch, active, &loaded, &downloads));
+                    seek_gate.issue(&cue, &jobs, |seq| Job::Play {
+                        load: active.load,
                         id,
                         loaded,
                         at: hold,
                         playing: wanted,
-                    }).ok();
+                        seq,
+                    });
                     announce_paused(&events, wanted, &mut announcing);
                     queue_segue(&jobs, &mut waiting);
                     continue;
                 }
                 if segue {
-                    segued = Some(id.clone());
-                    let held = (id.clone(), loaded.clone());
+                    let active = Active {
+                        load: load_ids.next(),
+                        id: id.clone(),
+                    };
+                    segued = Some(active.clone());
+                    let held = (active, loaded.clone());
                     match inflight.is_some() {
                         // The track this follows has not started decoding yet, and its `Play`
                         // will clear the queue. Hold the join back until then.
                         true => waiting = Some(held),
                         false => {
-                            let (id, loaded) = held;
-                            jobs.send(Job::Queue { id, loaded }).ok();
+                            let (active, loaded) = held;
+                            jobs.send(Job::Queue {
+                                load: active.load,
+                                id: active.id,
+                                loaded,
+                            })
+                            .ok();
                         }
                     }
                 }
                 ahead = Some((id, loaded));
             }
             heard = written.recv() => {
-                if heard.is_none() {
-                    break;
-                }
-                if let Some(event) = announcing.take() {
+                let Some(generation) = heard else { break };
+                if generation == cue.generation() && let Some(event) = announcing.take() {
                     events.send(event).ok();
                 }
             }
             done = downloaded.recv() => {
-                let Some(id) = done else { break };
-                if current.as_ref() == Some(&id) {
-                    events.send(PlaybackEvent::Downloaded { id: Some(id) }).ok();
+                let Some(active) = done else { break };
+                if current.as_ref() == Some(&active) {
+                    events.send(PlaybackEvent::Downloaded { id: Some(active.id) }).ok();
                 }
             }
             lost = gone.recv() => {
@@ -1128,52 +1363,28 @@ fn logged(id: &TrackId) -> String {
     }
 }
 
-/// Waits on the download of `id` and reports it on `downloads` once all of it is in, and passes
-/// on what a live stream says it plays as that changes. The handle is aborted when the track
-/// stops being current, so a skipped track is not held open, and the fetch then abandons it.
+/// Waits on the download of `active` and reports it on `downloads` once all of it is in. The
+/// handle is aborted when the track stops being current, so a skipped track is not held open, and
+/// the fetch then abandons it.
 fn watch<F: Fetch>(
     fetch: &Arc<F>,
-    id: &TrackId,
+    active: &Active,
     loaded: &F::Loaded,
-    downloads: &UnboundedSender<TrackId>,
-    events: &UnboundedSender<PlaybackEvent>,
+    downloads: &UnboundedSender<Active>,
 ) -> AbortOnDrop {
-    let titles = fetch.titles(loaded);
-    let (fetch, id, loaded, downloads, events) = (
+    let (fetch, active, loaded, downloads) = (
         fetch.clone(),
-        id.clone(),
+        active.clone(),
         loaded.clone(),
         downloads.clone(),
-        events.clone(),
     );
     let abandoned = DropGuard::new((fetch.clone(), loaded.clone()), |(fetch, loaded)| {
         fetch.abandon(&loaded)
     });
     let task = tokio::spawn(async move {
         let _abandoned = abandoned;
-        let named = id.clone();
-        let arrived = async move {
-            fetch.downloaded(&loaded).await;
-            downloads.send(id).ok();
-        };
-        let heard = async move {
-            let Some(mut titles) = titles else {
-                return;
-            };
-            loop {
-                let title = titles.borrow_and_update().clone();
-                events
-                    .send(PlaybackEvent::Titled {
-                        id: Some(named.clone()),
-                        title,
-                    })
-                    .ok();
-                if titles.changed().await.is_err() {
-                    return;
-                }
-            }
-        };
-        tokio::join!(arrived, heard);
+        fetch.downloaded(&loaded).await;
+        downloads.send(active).ok();
     });
     abort_on_drop(task.abort_handle())
 }
@@ -1182,16 +1393,17 @@ fn watch<F: Fetch>(
 /// watch. If the matching fetch is absent, the state falls back to preloading near the end.
 fn watch_ahead<F: Fetch>(
     fetch: &Arc<F>,
-    current: &Option<TrackId>,
+    current: &Option<Active>,
     ahead: &mut Option<(TrackId, F::Loaded)>,
-    downloads: &UnboundedSender<TrackId>,
-    events: &UnboundedSender<PlaybackEvent>,
+    downloads: &UnboundedSender<Active>,
     watching: &mut Option<AbortOnDrop>,
 ) {
     drop(watching.take());
-    *watching = ahead
-        .take_if(|(id, _)| Some(&*id) == current.as_ref())
-        .map(|(id, loaded)| watch(fetch, &id, &loaded, downloads, events));
+    *watching = current.as_ref().and_then(|active| {
+        ahead
+            .take_if(|(id, _)| *id == active.id)
+            .map(|(_, loaded)| watch(fetch, active, &loaded, downloads))
+    });
 }
 
 /// Drops the track fetched ahead when it broke since it arrived, so the next load or preload of
@@ -1208,10 +1420,15 @@ fn discard_spoiled<F: Fetch>(fetch: &F, ahead: &mut Option<(TrackId, F::Loaded)>
 /// Hands the audio thread a join that was waiting for the track it follows to start.
 fn queue_segue<F: Fetch>(
     jobs: &std::sync::mpsc::Sender<Job<F>>,
-    waiting: &mut Option<(TrackId, F::Loaded)>,
+    waiting: &mut Option<(Active, F::Loaded)>,
 ) {
-    if let Some((id, loaded)) = waiting.take() {
-        jobs.send(Job::Queue { id, loaded }).ok();
+    if let Some((active, loaded)) = waiting.take() {
+        jobs.send(Job::Queue {
+            load: active.load,
+            id: active.id,
+            loaded,
+        })
+        .ok();
     }
 }
 
@@ -1242,6 +1459,9 @@ fn spawn<F: Fetch>(
 
 /// The track the audio thread is decoding, and where its samples land in real time.
 struct Playing<F: Fetch> {
+    /// Which load of the track this decoder belongs to.
+    load: LoadId,
+
     /// The track's id, as the provider knows it and the engine's events report it.
     id: TrackId,
 
@@ -1270,23 +1490,49 @@ struct Playing<F: Fetch> {
     gain: f32,
 }
 
+/// What one read from the active decoder produced.
+#[derive(Debug, PartialEq)]
+enum Read {
+    Samples(Vec<f32>),
+    Finished(Option<String>),
+    Interrupted,
+}
+
+impl Read {
+    /// The decoder retains its terminal error. Pass all decoded samples to the
+    /// normal output path first, then surface the error on the next empty pull.
+    fn classify(samples: Vec<f32>, interrupted: bool, error: Option<&str>) -> Self {
+        match (interrupted, samples.is_empty()) {
+            (true, _) => Self::Interrupted,
+            (false, false) => Self::Samples(samples),
+            (false, true) => Self::Finished(error.map(str::to_owned)),
+        }
+    }
+}
+
 impl<F: Fetch> Playing<F> {
     /// Opens a decoder for one track and reports what it decodes to as a `Signal` event, or
-    /// returns `None` when it cannot be played.
+    /// returns the reason it could not be opened.
     fn open(
         fetch: &F,
-        id: &TrackId,
+        active: &Active,
         loaded: F::Loaded,
-        at: Duration,
+        opening: Opening,
         offset: u64,
         normalise: bool,
         events: &UnboundedSender<PlaybackEvent>,
-    ) -> Option<Self> {
-        let (source, base) = fetch.open_near(id, &loaded, at)?;
+    ) -> Result<Self, OpenError> {
+        let (source, base) = match opening {
+            Opening::Provider(at) => fetch
+                .open_near(&active.id, &loaded, at)
+                .ok_or(OpenError::Unavailable)?,
+            Opening::Seek(at, seek) => (seek.open(at).map_err(OpenError::Failed)?, at),
+        };
         let gain = normalisation(normalise, fetch.loudness(&loaded));
         let (channels, rate) = (source.channels(), source.sample_rate());
         let playing = Self {
-            id: id.clone(),
+            load: active.load,
+            id: active.id.clone(),
             channels,
             rate,
             loaded,
@@ -1296,7 +1542,7 @@ impl<F: Fetch> Playing<F> {
             gain,
         };
         playing.announce(fetch, normalise, events);
-        Some(playing)
+        Ok(playing)
     }
 
     /// Reports what this track decodes to and the gain it plays at as a `Signal` event.
@@ -1337,11 +1583,10 @@ impl<F: Fetch> Playing<F> {
     }
 
     /// Pulls up to `frames` frames out of the decoder into `samples`, which starts empty.
-    /// `None` means the track ended.
-    fn take(&mut self, frames: usize, samples: Vec<f32>) -> Option<Vec<f32>> {
+    fn take(&mut self, frames: usize, samples: Vec<f32>) -> Read {
         let wanted = self.samples(frames);
         let samples = self.source.take(wanted, self.gain, samples);
-        (!samples.is_empty()).then_some(samples)
+        Read::classify(samples, self.source.is_interrupted(), self.source.error())
     }
 }
 
@@ -1390,13 +1635,24 @@ impl Heard {
 }
 
 /// A track whose last sample is queued but not yet heard. The events for the join wait for it,
-/// so one track's end and the next one's start land together, on the sample. The ended track's
+/// so one track's end and the next one's start land together, on the sample, and a late read
+/// failure waits until all good samples already queued have played out. The ended track's
 /// download is kept so a seek before then can reopen it.
 struct Join<F: Fetch> {
-    ended: TrackId,
+    ended: Active,
     loaded: F::Loaded,
-    next: Option<(TrackId, Option<Duration>)>,
+    interrupter: Option<Interrupter>,
+    next: Option<(Active, Option<Duration>)>,
     at: u64,
+    /// Present when `ended` stopped with a terminal read error; carries whether it timed out.
+    failure: Option<bool>,
+}
+
+impl<F: Fetch> Join<F> {
+    /// Whether a late `Job::Queue` can open and follow this draining track on the sample.
+    fn accepts_late_queue(&self, current_empty: bool, written: u64) -> bool {
+        current_empty && self.next.is_none() && self.failure.is_none() && written == self.at
+    }
 }
 
 /// Decodes and writes until told otherwise. Every wait here is on the queue draining or on a
@@ -1413,6 +1669,7 @@ fn audio_loop<F: Fetch>(
     interval: Duration,
     mut normalise: bool,
     heard: Heard,
+    seek_gate: SeekGate,
 ) {
     let mut paced = match Paced::open(cue.clone(), chain, changed.clone()) {
         Ok(paced) => paced,
@@ -1429,9 +1686,15 @@ fn audio_loop<F: Fetch>(
     };
 
     let mut current: Option<Playing<F>> = None;
+    // An interrupted first open has no decoder to seek yet. Keep its load until the
+    // replacement seek arrives, without fetching the recording a second time.
+    let mut pending_start: Option<(Active, F::Loaded, bool)> = None;
+    // A play or pause that overtakes an open or replacement seek still needs its normal
+    // acknowledgement once the new decoder is ready, before new samples go to the output.
+    let mut pending_control = None;
     let mut written = 0u64;
     let mut joining: Option<Join<F>> = None;
-    let mut queued: Option<(TrackId, F::Loaded)> = None;
+    let mut queued: Option<(Active, F::Loaded)> = None;
     let mut playing = false;
     let mut reported_at = Instant::now();
     // The job found behind a run of seeks, which goes next.
@@ -1441,8 +1704,15 @@ fn audio_loop<F: Fetch>(
         // anything but decoding means waiting for work rather than spinning: no
         // track, a paused one, or a full queue. A restored track sits paused
         // with an empty queue, which the old condition mistook for decoding.
-        let idle = current.is_none() || !playing || paced.full();
-        let job = match (stashed.take(), idle) {
+        let idle = current.is_none()
+            || !playing
+            || paced.full()
+            || current
+                .as_ref()
+                .is_some_and(|held| held.source.is_interrupted());
+        let has_track = current.is_some() || joining.is_some();
+        let deferred = ready_control(&mut pending_control, has_track, &cue);
+        let job = match (deferred.or_else(|| stashed.take()), idle) {
             (Some(job), _) => Some(job),
             (None, false) => match jobs.try_recv() {
                 Ok(job) => Some(job),
@@ -1466,36 +1736,55 @@ fn audio_loop<F: Fetch>(
             }
         };
         let job = job.map(|job| match job {
-            Job::Seek(position) => Job::Seek(latest_seek(&jobs, position, &mut stashed)),
+            Job::Seek { position, seq } => {
+                let (position, seq) = latest_seek(&jobs, position, seq, &mut stashed);
+                match pending_start.take() {
+                    Some((active, loaded, playing)) => Job::Play {
+                        load: active.load,
+                        id: active.id,
+                        loaded,
+                        at: position,
+                        playing,
+                        seq,
+                    },
+                    None => Job::Seek { position, seq },
+                }
+            }
             other => other,
         });
 
-        if let Some(join) = &joining
-            && cue.played() >= join.at
+        if settle_failed_join(&mut joining, cue.played(), &cue, &seek_gate, &heard, &joins) {
+            pending_control = None;
+            queued = None;
+            written = 0;
+            playing = false;
+            paced.pause();
+        } else if let Some(Join {
+            ended, next, at, ..
+        }) = take_clean_join(&mut joining, cue.played(), &cue, &seek_gate)
         {
-            let Join { ended, next, .. } = joining.take().unwrap_or_else(|| unreachable!());
+            let follows = next.is_some();
             joins
                 .send(Joined {
-                    ended: ended.clone(),
-                    next: next.as_ref().map(|(id, _)| id.clone()),
+                    ended,
+                    next,
+                    failure: None,
                 })
                 .ok();
-            events.send(PlaybackEvent::Ended { id: Some(ended) }).ok();
             heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
-            match next {
-                Some((id, duration)) => {
+            match follows {
+                true => {
                     if let Some(following) = &current {
                         paced.follow_rate(following.rate);
                     }
-                    announce_length(&events, &id, duration);
-                    events
-                        .send(PlaybackEvent::Playing {
-                            id: Some(id),
-                            at: Duration::ZERO,
-                        })
-                        .ok();
                 }
-                None => playing = false,
+                false => {
+                    playing = false;
+                    if written > at {
+                        cue.clear();
+                        paced.pause();
+                    }
+                }
             }
         }
 
@@ -1517,35 +1806,72 @@ fn audio_loop<F: Fetch>(
         if let Some(job) = job {
             match job {
                 Job::Play {
+                    load,
                     id,
                     loaded,
                     at,
                     playing: start,
+                    seq,
                 } => {
-                    queued = None;
                     joining = None;
                     written = 0;
-                    current = Playing::open(fetch.as_ref(), &id, loaded, at, 0, normalise, &events);
-                    heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
-                    if let Some(held) = &current {
-                        paced.follow_rate(held.rate);
-                    }
-                    playing = start && current.is_some();
-                    match playing {
-                        true if paced.play().is_err() => return,
-                        true => {}
-                        false => paced.pause(),
-                    }
-                    match current.is_some() {
-                        // the next write is the new track, so it is the one worth reporting
-                        true => cue.arm(),
-                        false => {
-                            events
-                                .send(PlaybackEvent::Unavailable {
-                                    id: Some(id),
-                                    timed_out: false,
-                                })
-                                .ok();
+                    let active = Active { load, id };
+                    let Some(opening) = seek_gate.prepare(seq, at, fetch.interrupter(&loaded))
+                    else {
+                        pending_start = Some((active, loaded, start));
+                        continue;
+                    };
+                    let opened = Playing::open(
+                        fetch.as_ref(),
+                        &active,
+                        loaded.clone(),
+                        opening,
+                        0,
+                        normalise,
+                        &events,
+                    );
+                    match opened {
+                        Ok(opened) => {
+                            if seek_gate.superseded(seq) {
+                                current = None;
+                                pending_start = Some((active, loaded, start));
+                                continue;
+                            }
+                            seek_gate.set(opened.source.interrupter());
+                            heard.set(Some(opened.mark(paced.rate())));
+                            paced.follow_rate(opened.rate);
+                            current = Some(opened);
+                            playing = start;
+                            match playing {
+                                true if paced.play().is_err() => return,
+                                true => {}
+                                false => paced.pause(),
+                            }
+                            // the next write is the new track, so it is the one worth reporting
+                            seek_gate.arm(seq, &cue, playing);
+                        }
+                        Err(error) => {
+                            let committed = seek_gate.commit_failure(seq, || {
+                                heard.set(None);
+                                joins
+                                    .send(Joined {
+                                        ended: active.clone(),
+                                        next: None,
+                                        failure: Some(error.timed_out()),
+                                    })
+                                    .ok();
+                            });
+                            if !committed {
+                                current = None;
+                                pending_start = Some((active, loaded, start));
+                                continue;
+                            }
+                            log_open_failure("open", &active.id, &error);
+                            current = None;
+                            pending_control = None;
+                            queued = None;
+                            playing = false;
+                            paced.pause();
                         }
                     }
                 }
@@ -1555,29 +1881,36 @@ fn audio_loop<F: Fetch>(
                 // The decoder ran out with nothing behind it while the end is still queued, as
                 // after a seek into the last seconds. The track lined up late still follows it on
                 // the sample, since the join has not been heard yet.
-                Job::Queue { id, loaded } => match &mut joining {
+                Job::Queue { load, id, loaded } => match &mut joining {
                     Some(join)
-                        if current.is_none() && join.next.is_none() && !fetch.spoiled(&loaded) =>
+                        if join.accepts_late_queue(current.is_none(), written)
+                            && !fetch.spoiled(&loaded) =>
                     {
                         let duration = fetch.length(&loaded);
+                        let active = Active { load, id };
                         current = Playing::open(
                             fetch.as_ref(),
-                            &id,
+                            &active,
                             loaded,
-                            Duration::ZERO,
+                            Opening::Provider(Duration::ZERO),
                             written,
                             normalise,
                             &events,
-                        );
+                        )
+                        .ok();
+                        seek_gate.set(current.as_ref().and_then(|held| held.source.interrupter()));
                         if current.is_some() {
-                            join.next = Some((id, duration));
+                            join.next = Some((active, duration));
                         }
                     }
-                    _ => queued = Some((id, loaded)),
+                    _ => queued = Some((Active { load, id }, loaded)),
                 },
                 Job::Unqueue => queued = None,
                 Job::Stop => {
+                    pending_start = None;
+                    pending_control = None;
                     current = None;
+                    seek_gate.set(None);
                     queued = None;
                     joining = None;
                     heard.set(None);
@@ -1586,108 +1919,199 @@ fn audio_loop<F: Fetch>(
                     paced.pause();
                 }
                 Job::Resume => {
+                    let has_track = current.is_some() || joining.is_some();
+                    if defer_control(pending_start.is_some(), has_track, &cue) {
+                        pending_control = Some(Job::Resume);
+                        continue;
+                    }
                     // A track whose decoder is done still has its end queued, which a pause in
                     // its last seconds holds, so it plays on until the join is heard.
-                    playing = current.is_some() || joining.is_some();
-                    if playing && paced.play().is_err() {
+                    if has_track && paced.play().is_err() {
                         return;
                     }
-                    if let Some(mark) = heard.get() {
-                        events
-                            .send(PlaybackEvent::Playing {
-                                id: Some(mark.id.clone()),
-                                at: mark.at(&cue),
-                            })
-                            .ok();
+                    if has_track
+                        && !seek_gate.acknowledge_if_ready(&cue, || {
+                            if let Some(mark) = heard.get() {
+                                events
+                                    .send(PlaybackEvent::Playing {
+                                        id: Some(mark.id.clone()),
+                                        at: mark.at(&cue),
+                                    })
+                                    .ok();
+                            }
+                        })
+                    {
+                        if !playing {
+                            paced.pause();
+                        }
+                        pending_control = Some(Job::Resume);
+                        continue;
                     }
+                    playing = has_track;
                 }
                 Job::Pause => {
+                    let has_track = current.is_some() || joining.is_some();
+                    if defer_control(pending_start.is_some(), has_track, &cue) {
+                        pending_control = Some(Job::Pause);
+                        continue;
+                    }
+                    if has_track
+                        && !seek_gate.acknowledge_if_ready(&cue, || {
+                            if let Some(mark) = heard.get() {
+                                events
+                                    .send(PlaybackEvent::Paused {
+                                        id: Some(mark.id.clone()),
+                                        at: mark.at(&cue),
+                                    })
+                                    .ok();
+                                cue.ready_while_paused();
+                            }
+                        })
+                    {
+                        pending_control = Some(Job::Pause);
+                        continue;
+                    }
                     playing = false;
                     paced.pause();
-                    if let Some(mark) = heard.get() {
-                        events
-                            .send(PlaybackEvent::Paused {
-                                id: Some(mark.id.clone()),
-                                at: mark.at(&cue),
-                            })
-                            .ok();
-                    }
                 }
-                Job::Seek(position) if joining.is_some() => {
+                Job::Seek { position, seq } if joining.is_some() => {
                     // The decoder has run past the end of the track still being heard, onto the
                     // one queued behind it or onto nothing. The seek is in the heard track, so
                     // that track reopens and the next one goes back in the queue.
                     let Some(join) = joining.take() else { continue };
+                    let Some(opening) = seek_gate.prepare(seq, position, join.interrupter.clone())
+                    else {
+                        joining = Some(join);
+                        continue;
+                    };
                     if let Some(next) = current.take() {
-                        queued = Some((next.id, next.loaded));
+                        queued = Some((
+                            Active {
+                                load: next.load,
+                                id: next.id,
+                            },
+                            next.loaded,
+                        ));
                     }
-                    current = Playing::open(
+                    match Playing::open(
                         fetch.as_ref(),
                         &join.ended,
-                        join.loaded,
-                        position,
+                        join.loaded.clone(),
+                        opening,
                         0,
                         normalise,
                         &events,
-                    );
-                    if current.is_none() {
-                        log::warn!("playback: cannot seek {}", join.ended);
-                        events
-                            .send(PlaybackEvent::Unavailable {
-                                id: Some(join.ended),
-                                timed_out: false,
-                            })
-                            .ok();
-                        continue;
+                    ) {
+                        Ok(opened) => {
+                            seek_gate.set(opened.source.interrupter());
+                            current = Some(opened);
+                            if seek_gate.superseded(seq) {
+                                continue;
+                            }
+                            written = 0;
+                            heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
+                            seek_gate.arm(seq, &cue, playing);
+                        }
+                        Err(error) => {
+                            let committed = seek_gate.commit_failure(seq, || {
+                                heard.set(None);
+                                joins
+                                    .send(Joined {
+                                        ended: join.ended.clone(),
+                                        next: None,
+                                        failure: Some(error.timed_out()),
+                                    })
+                                    .ok();
+                            });
+                            if !committed {
+                                joining = Some(join);
+                                continue;
+                            }
+                            log_open_failure("seek", &join.ended.id, &error);
+                            pending_control = None;
+                            queued = None;
+                            written = 0;
+                            playing = false;
+                            paced.pause();
+                            continue;
+                        }
                     }
-                    written = 0;
-                    heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
-                    cue.arm();
                 }
-                Job::Seek(position) => {
+                Job::Seek { position, seq } => {
                     let Some(held) = &mut current else { continue };
+                    let Some(opening) = seek_gate.prepare(seq, position, held.source.interrupter())
+                    else {
+                        continue;
+                    };
                     match fetch.reopen_to_seek() {
                         // A second decoder over the same download. Whatever is lined up behind
                         // this track is still what follows it; only the end it was waiting for
                         // has moved.
                         true => {
-                            let (id, loaded) = (held.id.clone(), held.loaded.clone());
+                            let active = Active {
+                                load: held.load,
+                                id: held.id.clone(),
+                            };
+                            let loaded = held.loaded.clone();
                             match Playing::open(
                                 fetch.as_ref(),
-                                &id,
+                                &active,
                                 loaded,
-                                position,
+                                opening,
                                 0,
                                 normalise,
                                 &events,
                             ) {
-                                Some(fresh) => current = Some(fresh),
+                                Ok(fresh) => {
+                                    seek_gate.set(fresh.source.interrupter());
+                                    current = Some(fresh);
+                                }
                                 // The seek has already cleared the queue, so the old decoder
                                 // would go on unheard. The app moves on as from a failed load.
-                                None => {
-                                    log::warn!("playback: cannot seek {id}");
-                                    events
-                                        .send(PlaybackEvent::Unavailable {
-                                            id: Some(id),
-                                            timed_out: false,
-                                        })
-                                        .ok();
+                                Err(error) => {
+                                    let committed = seek_gate.commit_failure(seq, || {
+                                        heard.set(None);
+                                        joins
+                                            .send(Joined {
+                                                ended: active.clone(),
+                                                next: None,
+                                                failure: Some(error.timed_out()),
+                                            })
+                                            .ok();
+                                    });
+                                    if !committed {
+                                        continue;
+                                    }
+                                    log_open_failure("seek", &active.id, &error);
+                                    current = None;
+                                    pending_control = None;
+                                    queued = None;
+                                    joining = None;
+                                    written = 0;
+                                    playing = false;
+                                    paced.pause();
                                     continue;
                                 }
                             }
                         }
                         false => {
                             if let Err(error) = held.source.try_seek(position) {
+                                if seek_gate.superseded(seq) {
+                                    continue;
+                                }
                                 log::warn!("playback: cannot seek {}: {error}", held.id);
                             }
                             held.base = position;
                             held.offset = 0;
                         }
                     }
+                    if seek_gate.superseded(seq) {
+                        continue;
+                    }
                     joining = None;
                     written = 0;
                     heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
-                    cue.arm();
+                    seek_gate.arm(seq, &cue, playing);
                 }
                 Job::Gain(level) => paced.set_volume(level),
                 Job::Normalise(on) => {
@@ -1707,52 +2131,89 @@ fn audio_loop<F: Fetch>(
         }
 
         let buffer = paced.buffer(held.samples(CHUNK));
-        let Some(samples) = held.take(CHUNK, buffer) else {
-            // the decoder is done, but its last samples are still queued
-            let Some(Playing {
-                id: ended, loaded, ..
-            }) = current.take()
-            else {
-                continue;
-            };
-            // A queued track that broke would only play the part it holds, so the track ahead
-            // ends without a join and the load that follows fetches it again.
-            let next = queued.take().filter(|(_, loaded)| !fetch.spoiled(loaded));
-            let next = next.and_then(|(id, loaded)| {
-                let duration = fetch.length(&loaded);
-                current = Playing::open(
-                    fetch.as_ref(),
-                    &id,
+        let samples = match held.take(CHUNK, buffer) {
+            Read::Samples(samples) => samples,
+            // A seek or stop interrupted this read; keep `current` intact and wait for its job
+            // rather than treating the interrupted read as the end of the track.
+            Read::Interrupted => continue,
+            Read::Finished(error) => {
+                if cue.cleared() {
+                    continue;
+                }
+                if let Some(reason) = &error {
+                    log::warn!("playback: {} stopped early: {reason}", logged(&held.id));
+                    if let Some(join) = &mut joining {
+                        // This was the preloaded follower. Keep the heard track's
+                        // original boundary and let the next load retry the follower.
+                        join.next = None;
+                        if written < join.at {
+                            written += paced.flush() as u64;
+                            join.at = join.at.min(written);
+                        }
+                        current = None;
+                        seek_gate.set(None);
+                        continue;
+                    }
+                }
+                // the decoder is done, but its last samples are still queued
+                let Some(Playing {
+                    load,
+                    id: ended,
                     loaded,
-                    Duration::ZERO,
-                    0,
-                    normalise,
-                    &events,
-                );
-                current.as_ref().map(|_| (id, duration))
-            });
-            // A track that follows is written straight in behind this one, so the resampler
-            // carries on across the join, as one signal at the same format or a new span at
-            // another, and says where it lands. With nothing to follow, what it holds is let out
-            // so the end is heard.
-            let at = match &mut current {
-                Some(following) => {
-                    following.offset = written + paced.held_back() as u64;
-                    following.offset
-                }
-                None => {
-                    written += paced.flush() as u64;
-                    written
-                }
-            };
-            // both events wait for the queue to reach here, so the join lands on the sample
-            joining = Some(Join {
-                ended,
-                loaded,
-                next,
-                at,
-            });
-            continue;
+                    source,
+                    ..
+                }) = current.take()
+                else {
+                    continue;
+                };
+                let interrupter = source.interrupter();
+                // A queued track that broke would only play the part it holds, so the track ahead
+                // ends without a join and the load that follows fetches it again.
+                // Keep the follow-up available if a seek rescues the failing track.
+                let next = match error {
+                    None => queued.take().filter(|(_, loaded)| !fetch.spoiled(loaded)),
+                    Some(_) => None,
+                };
+                let next = next.and_then(|(active, loaded)| {
+                    let duration = fetch.length(&loaded);
+                    current = Playing::open(
+                        fetch.as_ref(),
+                        &active,
+                        loaded,
+                        Opening::Provider(Duration::ZERO),
+                        0,
+                        normalise,
+                        &events,
+                    )
+                    .ok();
+                    current.as_ref().map(|_| (active, duration))
+                });
+                seek_gate.set(current.as_ref().and_then(|held| held.source.interrupter()));
+                // A track that follows is written straight in behind this one, so the resampler
+                // carries on across the join, as one signal at the same format or a new span at
+                // another, and says where it lands. With nothing to follow, what it holds is let out
+                // so the end is heard.
+                let at = match &mut current {
+                    Some(following) => {
+                        following.offset = written + paced.held_back() as u64;
+                        following.offset
+                    }
+                    None => {
+                        written += paced.flush() as u64;
+                        written
+                    }
+                };
+                // both events wait for the queue to reach here, so the join lands on the sample
+                joining = Some(Join {
+                    ended: Active { load, id: ended },
+                    loaded,
+                    interrupter,
+                    next,
+                    at,
+                    failure: error.as_deref().map(music::trouble::timed_out),
+                });
+                continue;
+            }
         };
 
         let Some(chunk) = packet(samples, held.channels, held.rate) else {
@@ -1761,6 +2222,88 @@ fn audio_loop<F: Fetch>(
         match paced.write(chunk) {
             Ok(queued) => written += queued as u64,
             Err(_) => return,
+        }
+    }
+}
+
+/// Claim a clean end under the command lock. A seek that cleared the cue
+/// first still needs the draining decoder so it can reopen that track.
+fn take_clean_join<F: Fetch>(
+    joining: &mut Option<Join<F>>,
+    played: u64,
+    cue: &Cue,
+    gate: &SeekGate,
+) -> Option<Join<F>> {
+    let join = joining.as_ref()?;
+    if join.failure.is_some() || played < join.at {
+        return None;
+    }
+    let mut finished = None;
+    gate.acknowledge_if_ready(cue, || finished = joining.take());
+    finished
+}
+
+/// Settles a failed [`Join`] once `played` reaches its sample mark, serialized with `seek_gate`.
+/// Returns `true` when the terminal failure was reported and `joining` cleared.
+fn settle_failed_join<F: Fetch>(
+    joining: &mut Option<Join<F>>,
+    played: u64,
+    cue: &Cue,
+    seek_gate: &SeekGate,
+    heard: &Heard,
+    joins: &UnboundedSender<Joined>,
+) -> bool {
+    let Some(join) = joining.as_ref() else {
+        return false;
+    };
+    let Some(timed_out) = join.failure else {
+        return false;
+    };
+    if cue.cleared() || played < join.at {
+        return false;
+    }
+    let ended = join.ended.clone();
+    if !seek_gate.acknowledge_if_ready(cue, || {
+        cue.clear();
+        heard.set(None);
+        joins
+            .send(Joined {
+                ended,
+                next: None,
+                failure: Some(timed_out),
+            })
+            .ok();
+    }) {
+        return false;
+    }
+    *joining = None;
+    true
+}
+
+/// Whether a transport change (`Resume` or `Pause`) must wait for an in-flight open or seek to
+/// arm `cue` before acknowledging the new state.
+fn defer_control(pending_start: bool, has_track: bool, cue: &Cue) -> bool {
+    pending_start || (has_track && cue.cleared())
+}
+
+/// Releases a deferred transport change once a track is active and `cue` is no longer cleared.
+fn ready_control<F: Fetch>(
+    pending_control: &mut Option<Job<F>>,
+    has_track: bool,
+    cue: &Cue,
+) -> Option<Job<F>> {
+    match has_track && !cue.cleared() {
+        true => pending_control.take(),
+        false => None,
+    }
+}
+
+/// Logs an audio-thread open or seek failure without exposing a radio station's stream address.
+fn log_open_failure(action: &str, id: &TrackId, error: &OpenError) {
+    match error {
+        OpenError::Unavailable => log::warn!("playback: cannot {action} {}", logged(id)),
+        OpenError::Failed(error) => {
+            log::warn!("playback: cannot {action} {}: {error:#}", logged(id));
         }
     }
 }
@@ -1778,20 +2321,25 @@ fn idle_wait(playing: bool, joining: bool, rate: u32, report_in: Duration) -> Op
     }
 }
 
-/// The position of the last seek queued straight behind one to `position`, so a run of seeks
-/// opens one decoder rather than one each. A reopen can take most of a second, and seeks asked
-/// for meanwhile would otherwise play out one by one after the listener stopped. The first job
-/// that is not a seek goes into `stashed`, to run next.
+/// The position and sequence of the last seek queued straight behind one to `position`, so a
+/// run of seeks opens one decoder rather than one each. A reopen can take most of a second, and
+/// seeks asked for meanwhile would otherwise play out one by one after the listener stopped. The
+/// first job that is not a seek goes into `stashed`, to run next.
 fn latest_seek<F: Fetch>(
     jobs: &Receiver<Job<F>>,
     mut position: Duration,
+    mut seq: u64,
     stashed: &mut Option<Job<F>>,
-) -> Duration {
+) -> (Duration, u64) {
     let mut merged = 0usize;
     while let Ok(job) = jobs.try_recv() {
         match job {
-            Job::Seek(later) => {
+            Job::Seek {
+                position: later,
+                seq: later_seq,
+            } => {
                 position = later;
+                seq = later_seq;
                 merged += 1;
             }
             other => {
@@ -1803,7 +2351,7 @@ fn latest_seek<F: Fetch>(
     if merged > 0 {
         log::debug!("playback: merged {merged} queued seek(s) into one to {position:?}");
     }
-    position
+    (position, seq)
 }
 
 /// The gain a track plays at: unity with normalisation off or no loudness known, and otherwise
@@ -1904,7 +2452,7 @@ mod tests {
     type Loads = Mutex<Vec<(TrackId, Arc<AtomicBool>)>>;
 
     /// A fetch whose tracks are silent clips, each numbered by which fetch of its track made it. A test can
-    /// spoil the last load of a track, as a refused key spoils a Spotify preload.
+    /// spoil the last load of a track before the gapless join.
     #[derive(Clone, Default)]
     struct Clips {
         loads: Arc<Loads>,
@@ -2088,14 +2636,14 @@ mod tests {
         let fetch = Clips::default();
         let (player, mut events) = start(fetch.clone(), config());
         let (one, two) = (TrackId::from("one"), TrackId::from("two"));
-        player.load_paused_at(&one, Duration::ZERO).unwrap();
+        let request = player.load_paused_at(&one, Duration::ZERO).unwrap();
         player.preload(&two, true).unwrap();
         fetch.fetched(&two, 1).await;
         fetch.spoil(&two);
         player.play();
         until(
             &mut events,
-            |event| matches!(event, PlaybackEvent::Ended { id } if id.as_ref() == Some(&one)),
+            |event| matches!(event, PlaybackEvent::Ended { id, request: ended } if id.as_ref() == Some(&one) && *ended == request),
         )
         .await;
         player.load(&two, Duration::ZERO, true).unwrap();
@@ -2232,44 +2780,258 @@ mod tests {
         assert_eq!(normalisation(true, None), 1.0);
     }
 
+    fn active(load: u64, id: &str) -> Active {
+        Active {
+            load: LoadId(load),
+            id: TrackId::from(id),
+        }
+    }
+
     #[test]
     fn a_join_moves_the_engines_current_track_on() {
-        let mut current = Some(TrackId::from("one"));
-        settle(
+        let mut current = Some(active(1, "one"));
+        assert!(settle(
             &mut current,
             Joined {
-                ended: TrackId::from("one"),
-                next: Some(TrackId::from("two")),
+                ended: active(1, "one"),
+                next: Some((active(2, "two"), None)),
+                failure: None,
             },
-        );
-        assert_eq!(current, Some(TrackId::from("two")));
+        ));
+        assert_eq!(current, Some(active(2, "two")));
     }
 
     /// A load since the join has already moved on, so a late report must not undo it.
     #[test]
     fn a_join_for_a_track_that_is_no_longer_current_is_ignored() {
-        let mut current = Some(TrackId::from("three"));
-        settle(
+        let mut current = Some(active(3, "three"));
+        assert!(!settle(
             &mut current,
             Joined {
-                ended: TrackId::from("one"),
-                next: Some(TrackId::from("two")),
+                ended: active(1, "one"),
+                next: Some((active(2, "two"), None)),
+                failure: None,
             },
-        );
-        assert_eq!(current, Some(TrackId::from("three")));
+        ));
+        assert_eq!(current, Some(active(3, "three")));
     }
 
     #[test]
     fn a_track_that_ends_with_nothing_queued_leaves_no_current() {
-        let mut current = Some(TrackId::from("one"));
-        settle(
+        let mut current = Some(active(1, "one"));
+        assert!(settle(
             &mut current,
             Joined {
-                ended: TrackId::from("one"),
+                ended: active(1, "one"),
                 next: None,
+                failure: None,
+            },
+        ));
+        assert_eq!(current, None);
+    }
+
+    #[test]
+    fn replay_ignores_a_stale_end_and_announces_the_accepted_join_in_order() {
+        let (events, mut rx) = unbounded_channel();
+        let mut current = Some(active(2, "same"));
+        let mut segued = Some(active(3, "next"));
+        let request = music::PlayRequest::fresh();
+        for load in [1, 2] {
+            apply_join(
+                &mut current,
+                &mut segued,
+                &mut None,
+                &events,
+                request,
+                Joined {
+                    ended: active(load, "same"),
+                    next: Some((active(3, "next"), None)),
+                    failure: None,
+                },
+            );
+            if load == 1 {
+                assert!(rx.try_recv().is_err());
+                assert_eq!(current, Some(active(2, "same")));
+            }
+        }
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            PlaybackEvent::Ended {
+                id: Some(TrackId::from("same")),
+                request
+            }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            PlaybackEvent::Playing {
+                id: Some(TrackId::from("next")),
+                at: Duration::ZERO
+            }
+        );
+    }
+
+    /// A late read failure from an older load of the same track id must neither clear the
+    /// replacement load nor leak an `Unavailable` event for it.
+    #[test]
+    fn stale_same_track_failure_does_not_clear_replacement_load() {
+        let (events, mut event_rx) = unbounded_channel();
+        let mut current = Some(active(2, "same"));
+        let mut segued = Some(active(3, "next"));
+        let mut announcing = Some(PlaybackEvent::Playing {
+            id: Some(TrackId::from("same")),
+            at: Duration::ZERO,
+        });
+
+        apply_join(
+            &mut current,
+            &mut segued,
+            &mut announcing,
+            &events,
+            music::PlayRequest::fresh(),
+            Joined {
+                ended: active(1, "same"),
+                next: None,
+                failure: Some(true),
+            },
+        );
+        assert_eq!(current, Some(active(2, "same")));
+        assert_eq!(segued, Some(active(3, "next")));
+        assert!(announcing.is_some());
+        assert!(event_rx.try_recv().is_err());
+
+        let replacement = music::PlayRequest::fresh();
+        apply_join(
+            &mut current,
+            &mut segued,
+            &mut announcing,
+            &events,
+            replacement,
+            Joined {
+                ended: active(2, "same"),
+                next: None,
+                failure: Some(true),
             },
         );
         assert_eq!(current, None);
+        assert_eq!(segued, None);
+        assert!(announcing.is_none());
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(PlaybackEvent::Unavailable {
+                id: Some(id),
+                timed_out: true,
+                request,
+            }) if id.provider() == Some("same") && request == replacement
+        ));
+    }
+
+    /// A failed seek must serialize its sequence check and failure cleanup with seek issuance so a
+    /// replacement seek arriving in between is never discarded.
+    #[test]
+    fn commit_failure_serializes_with_replacement_seeks() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        let (jobs, rx) = channel::<Job<Clips>>();
+
+        gate.issue(&cue, &jobs, |seq| Job::Seek {
+            position: Duration::from_secs(20),
+            seq,
+        });
+        let Job::Seek { seq: old_seq, .. } = rx.try_recv().unwrap() else {
+            panic!("expected first seek job");
+        };
+        gate.issue(&cue, &jobs, |seq| Job::Seek {
+            position: Duration::from_secs(5),
+            seq,
+        });
+        let Job::Seek { seq: new_seq, .. } = rx.try_recv().unwrap() else {
+            panic!("expected replacement seek job");
+        };
+
+        let mut discarded = false;
+        assert!(!gate.commit_failure(old_seq, || discarded = true));
+        assert!(!discarded);
+
+        assert!(gate.commit_failure(new_seq, || {
+            assert!(matches!(
+                gate.0.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            discarded = true;
+        }));
+        assert!(discarded);
+    }
+
+    /// A queued `Resume` before a replacement seek must not acknowledge the old decoder's position
+    /// (even when it matches the new target, such as `0:00`) until the replacement generation arms.
+    #[test]
+    fn resume_acknowledgement_defers_until_replacement_seek_arms() {
+        let gate = SeekGate::default();
+        let (cue, mut ready) = Cue::new();
+        let (jobs, rx) = channel::<Job<Clips>>();
+
+        // Track opened paused at 0:00, then seeked to an uncached position.
+        gate.issue(&cue, &jobs, |seq| Job::Seek {
+            position: Duration::from_secs(120),
+            seq,
+        });
+        let Job::Seek { seq: first_seq, .. } = rx.try_recv().unwrap() else {
+            panic!("expected first seek job");
+        };
+
+        // Play arrives while the seek is in flight, followed by a seek back to 0:00.
+        jobs.send(Job::Resume).unwrap();
+        gate.issue(&cue, &jobs, |seq| Job::Seek {
+            position: Duration::ZERO,
+            seq,
+        });
+
+        assert!(matches!(rx.try_recv(), Ok(Job::Resume)));
+        assert!(defer_control(false, true, &cue));
+        let mut emitted = false;
+        assert!(!gate.acknowledge_if_ready(&cue, || emitted = true));
+        assert!(!emitted);
+        let mut pending_control = Some(Job::<Clips>::Resume);
+
+        // Neither the superseded seek nor an unarmed cue may release the deferred resume.
+        gate.arm(first_seq, &cue, false);
+        assert!(ready_control(&mut pending_control, true, &cue).is_none());
+
+        let Job::Seek {
+            position,
+            seq: replacement_seq,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected replacement seek job");
+        };
+        assert_eq!(position, Duration::ZERO);
+        gate.arm(replacement_seq, &cue, false);
+        assert_eq!(ready.try_recv().unwrap(), cue.generation());
+
+        assert!(matches!(
+            ready_control(&mut pending_control, true, &cue),
+            Some(Job::Resume)
+        ));
+        assert!(gate.acknowledge_if_ready(&cue, || emitted = true));
+        assert!(emitted);
+
+        // A cleared cue with no active or pending track must not stash a stray control.
+        gate.issue(&cue, &jobs, |_| Job::Stop);
+        assert!(!defer_control(false, false, &cue));
+    }
+
+    /// Prepared HLS open errors keep their timeout classification instead of collapsing to generic
+    /// unavailability.
+    #[test]
+    fn open_error_preserves_timeout_classification() {
+        assert!(!OpenError::Unavailable.timed_out());
+        assert!(OpenError::Failed(anyhow!("timed out waiting for hls segment fetch")).timed_out());
+        assert!(
+            OpenError::Failed(anyhow!("segment request failed").context("operation timed out"))
+                .timed_out()
+        );
+        assert!(!OpenError::Failed(anyhow!("hls seek interrupted")).timed_out());
+        assert!(!OpenError::Failed(anyhow!("http 500 internal server error")).timed_out());
     }
 
     /// Where the sound is, counted from what the output has played rather than from a clock.
@@ -2285,5 +3047,225 @@ mod tests {
         let (cue, _written) = Cue::new();
         cue.arm();
         assert_eq!(mark.at(&cue), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn seek_gate_merges_and_supersedes_rapid_seeks() {
+        let gate = SeekGate::default();
+        let (cue, mut ready) = Cue::new();
+        let (jobs, rx) = channel::<Job<Clips>>();
+        for secs in [10, 20, 30] {
+            let position = Duration::from_secs(secs);
+            gate.issue(&cue, &jobs, |seq| Job::Seek { position, seq });
+        }
+        let Job::Seek { position, seq } = rx.try_recv().unwrap() else {
+            panic!("expected seek job");
+        };
+        assert!(gate.superseded(seq));
+        let mut stashed = None;
+        let (merged_pos, merged_seq) = latest_seek(&rx, position, seq, &mut stashed);
+        assert_eq!(merged_pos, Duration::from_secs(30));
+        assert!(!gate.superseded(merged_seq));
+        assert!(stashed.is_none());
+
+        gate.arm(seq, &cue, false);
+        assert!(cue.cleared());
+        gate.arm(merged_seq, &cue, false);
+        assert_eq!(ready.try_recv().unwrap(), cue.generation());
+        gate.issue(&cue, &jobs, |_| Job::Stop);
+        assert!(gate.superseded(merged_seq));
+    }
+
+    fn test_join(
+        ended: Active,
+        next: Option<(Active, Option<Duration>)>,
+        at: u64,
+        failure: Option<bool>,
+    ) -> Join<Clips> {
+        Join {
+            ended,
+            loaded: Clip {
+                load: 1,
+                spoiled: Arc::new(AtomicBool::new(false)),
+            },
+            interrupter: None,
+            next,
+            at,
+            failure,
+        }
+    }
+
+    #[test]
+    fn terminal_error_follows_the_last_decoded_samples_unless_interrupted() {
+        let error = Some("hls segment failed");
+        assert_eq!(
+            Read::classify(vec![0.25], false, error),
+            Read::Samples(vec![0.25])
+        );
+        assert_eq!(
+            Read::classify(Vec::new(), false, error),
+            Read::Finished(error.map(str::to_owned))
+        );
+        assert_eq!(Read::classify(vec![0.25], true, error), Read::Interrupted);
+    }
+
+    /// A late read failure drains all already queued audio and its valid suffix before reporting
+    /// `Unavailable`, without emitting `Ended` or starting a queued follow-up track.
+    #[test]
+    fn failed_join_waits_for_queued_samples_then_reports_unavailable_without_ended() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let heard = Heard::default();
+        heard.set(Some(Mark {
+            id: TrackId::from("one"),
+            channels: 2,
+            rate: 44_100,
+            base: Duration::ZERO,
+            offset: 0,
+        }));
+        let (joins, mut join_rx) = unbounded_channel();
+        let (events, mut event_rx) = unbounded_channel();
+        let mut joining = Some(test_join(active(1, "one"), None, 4096, Some(true)));
+
+        assert!(!settle_failed_join(
+            &mut joining,
+            4095,
+            &cue,
+            &gate,
+            &heard,
+            &joins
+        ));
+        assert!(joining.is_some());
+        assert!(!cue.cleared());
+        assert!(heard.get().is_some());
+        assert!(join_rx.try_recv().is_err());
+
+        assert!(settle_failed_join(
+            &mut joining,
+            4096,
+            &cue,
+            &gate,
+            &heard,
+            &joins
+        ));
+        assert!(joining.is_none());
+        assert!(cue.cleared());
+        assert!(heard.get().is_none());
+
+        let settled = join_rx.try_recv().expect("expected terminal failure join");
+        assert_eq!(settled.ended, active(1, "one"));
+        assert_eq!(settled.next, None);
+        assert_eq!(settled.failure, Some(true));
+
+        let mut current = Some(active(1, "one"));
+        let mut segued = Some(active(2, "two"));
+        let mut announcing = Some(PlaybackEvent::Playing {
+            id: Some(TrackId::from("one")),
+            at: Duration::ZERO,
+        });
+        apply_join(
+            &mut current,
+            &mut segued,
+            &mut announcing,
+            &events,
+            music::PlayRequest::fresh(),
+            settled,
+        );
+        assert_eq!(current, None);
+        assert_eq!(segued, None);
+        assert!(announcing.is_none());
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(PlaybackEvent::Unavailable {
+                id: Some(id),
+                timed_out: true,
+                ..
+            }) if id.provider() == Some("one")
+        ));
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_seek_can_claim_a_drained_track_before_its_clean_end() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        let (jobs, _rx) = channel::<Job<Clips>>();
+        cue.arm();
+        let mut joining = Some(test_join(active(1, "one"), None, 4096, None));
+        assert!(take_clean_join(&mut joining, 4095, &cue, &gate).is_none());
+        gate.issue(&cue, &jobs, |seq| Job::Seek {
+            position: Duration::ZERO,
+            seq,
+        });
+        assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_none());
+        assert!(joining.is_some());
+        cue.arm();
+        assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_some());
+        assert!(joining.is_none());
+    }
+
+    /// A newer seek or stop that clears `cue` while a failed track is draining keeps `joining`
+    /// intact for reopening instead of reporting `Unavailable`.
+    #[test]
+    fn failed_join_respects_newer_seek_and_stop() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        let (jobs, _rx) = channel::<Job<Clips>>();
+        let (joins, mut join_rx) = unbounded_channel();
+        let heard = Heard::default();
+        heard.set(Some(Mark {
+            id: TrackId::from("one"),
+            channels: 2,
+            rate: 44_100,
+            base: Duration::ZERO,
+            offset: 0,
+        }));
+        cue.arm();
+        let mut joining = Some(test_join(active(1, "one"), None, 4096, Some(false)));
+
+        gate.issue(&cue, &jobs, |seq| Job::Seek {
+            position: Duration::from_secs(10),
+            seq,
+        });
+        assert!(!settle_failed_join(
+            &mut joining,
+            4096,
+            &cue,
+            &gate,
+            &heard,
+            &joins
+        ));
+        assert!(joining.is_some());
+        assert!(heard.get().is_some());
+        assert!(join_rx.try_recv().is_err());
+
+        cue.arm();
+        gate.issue(&cue, &jobs, |_| Job::Stop);
+        assert!(!settle_failed_join(
+            &mut joining,
+            4096,
+            &cue,
+            &gate,
+            &heard,
+            &joins
+        ));
+        assert!(join_rx.try_recv().is_err());
+    }
+
+    /// A late `Job::Queue` may attach only to a clean draining end, never to a failed drain or
+    /// after an aborted follow-up track has already written samples.
+    #[test]
+    fn late_queue_is_accepted_only_for_clean_draining_end() {
+        let clean = test_join(active(1, "one"), None, 1000, None);
+        assert!(clean.accepts_late_queue(true, 1000));
+        assert!(!clean.accepts_late_queue(false, 1000));
+        assert!(!clean.accepts_late_queue(true, 1500));
+
+        let failed = test_join(active(1, "one"), None, 1000, Some(true));
+        assert!(!failed.accepts_late_queue(true, 1000));
+
+        let joined = test_join(active(1, "one"), Some((active(2, "two"), None)), 1000, None);
+        assert!(!joined.accepts_late_queue(true, 1000));
     }
 }

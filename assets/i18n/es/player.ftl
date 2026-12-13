@@ -31,35 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = Quedan { $time }
 devices-this-computer = Este equipo
 devices-connecting = Conectando…
-devices-jam-join = Unirse a una Jam…
-devices-jam-join-title = Unirse a una Jam
-devices-jam-join-detail = Pega el enlace que te compartió un amigo
-devices-jam-link-hint = Enlace de la Jam
-devices-jam-start = Iniciar una Jam
-devices-jam-copy = Copiar el enlace de la Jam
-devices-jam-code-menu = Mostrar el código QR
-devices-jam-code-title = Escanea para unirte a la Jam de { $host }
-devices-jam-code-title-anonymous = Escanea para unirte a la Jam
-devices-jam-code-close = Cerrar
-devices-jam-leave = Salir de la Jam
-devices-jam-end = Terminar la Jam
 devices-jam-host = Anfitrión
 devices-jam-you = Tú
 devices-jam-remove = Quitar
-devices-jam-people = { $count ->
-    [one] { $count } persona en esta Jam
-   *[other] { $count } personas en esta Jam
-    }
 devices-jam-remove-member = Quitar a { $name }
-devices-jam-invite-title = ¿Unirte a la Jam de { $host }?
-devices-jam-invite-title-anonymous = ¿Unirte a esta Jam?
-devices-jam-invite-detail = { $count ->
-    [one] { $count } persona ya está en esta Jam.
-   *[other] { $count } personas ya están en esta Jam.
-}
-devices-jam-invite-join = Unirse
 player-sessions = Sesiones
-devices-spotify-jams = Jams de Spotify
 devices-session-start = Iniciar una Sesión
 devices-session-join = Unirse a una Sesión…
 devices-session-join-title = Unirse a una Sesión

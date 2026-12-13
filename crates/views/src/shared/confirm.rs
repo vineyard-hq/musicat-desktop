@@ -22,8 +22,6 @@ use crate::shared::overlay::Overlay;
 #[derive(Clone)]
 pub(crate) enum Kind {
     DeleteTrackFiles(usize),
-    Widevine,
-    Soloist,
     /// Every download, of every provider.
     Downloads,
     /// Every download of the signed-in Musicat account.
@@ -41,8 +39,6 @@ impl Kind {
     fn title(&self) -> gpui::SharedString {
         match self {
             Self::DeleteTrackFiles(_) => t!("confirm-delete-track-files-title"),
-            Self::Widevine => t!("confirm-uninstall-widevine-title"),
-            Self::Soloist => t!("confirm-remove-soloist-title"),
             Self::Downloads | Self::AccountDownloads => t!("confirm-remove-downloads-title"),
             Self::SignOut => t!("confirm-sign-out-title"),
             Self::EqualizerProfile(_) => t!("equalizer-delete"),
@@ -53,8 +49,6 @@ impl Kind {
     fn detail(&self) -> gpui::SharedString {
         match *self {
             Self::DeleteTrackFiles(count) => t!("confirm-delete-track-files", count = count),
-            Self::Widevine => t!("confirm-uninstall-widevine"),
-            Self::Soloist => t!("confirm-remove-soloist"),
             Self::Downloads => t!("confirm-remove-downloads"),
             Self::AccountDownloads => t!("confirm-remove-account-downloads"),
             Self::SignOut => t!("confirm-sign-out"),
@@ -73,8 +67,6 @@ impl Kind {
 
     fn action(&self) -> gpui::SharedString {
         match self {
-            Self::Widevine => t!("settings-widevine-uninstall"),
-            Self::Soloist => t!("settings-soloist-remove"),
             Self::Downloads | Self::AccountDownloads => t!("settings-downloads-remove"),
             Self::SignOut => t!("account-log-out"),
             Self::DeleteTrackFiles(_) | Self::EqualizerProfile(_) => t!("common-delete"),

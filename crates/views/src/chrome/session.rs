@@ -6,8 +6,7 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Focusable as _, Render, SharedString, Window, div};
 use i18n::t;
-use music::connect::JamMember;
-use state::{Listening, Room, SESSION_CODE_LENGTH, Session, Sonora};
+use state::{Listening, Room, RoomMember, SESSION_CODE_LENGTH, Session, Sonora};
 use ui::{ActiveTheme as _, Button, Field, Form, Modal, ModalFocus, OtpInput, OtpSlots};
 
 use crate::shared::copy_text;
@@ -214,20 +213,9 @@ pub(crate) fn spaced(code: &str) -> SharedString {
         .into()
 }
 
-/// The people in `room` in the shape the Jam's faces are drawn from, the host first.
-pub(crate) fn people(room: &Room) -> Vec<JamMember> {
-    let mut people: Vec<JamMember> = room
-        .members
-        .iter()
-        .map(|member| JamMember {
-            id: member.id.clone(),
-            username: String::new(),
-            name: member.name.clone(),
-            image: member.image.clone(),
-            host: member.host,
-            you: room.is_you(member),
-        })
-        .collect();
+/// The people in `room`, the host first.
+pub(crate) fn people(room: &Room) -> Vec<RoomMember> {
+    let mut people = room.members.clone();
     people.sort_by_key(|member| !member.host);
     people
 }

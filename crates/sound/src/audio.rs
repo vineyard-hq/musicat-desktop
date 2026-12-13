@@ -366,6 +366,7 @@ pub struct Trimmed<I> {
     body: Option<u64>,
     emitted: u64,
     primed: bool,
+    first: Option<f32>,
     rate: u64,
     channels: u64,
 }
@@ -380,10 +381,38 @@ impl<I: Source> Trimmed<I> {
             body: take.map(|take| whole_frames(take, rate, channels)),
             emitted: 0,
             primed: false,
+            first: None,
             rate,
             channels,
             input,
         }
+    }
+
+    /// A paused progressive seek needs proof that the target contains audio.
+    /// Retain that first sample so the next pull still starts on a frame boundary.
+    pub(crate) fn prime(
+        &mut self,
+        require_audio: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<()> {
+        self.skip_head(cancelled)?;
+        if require_audio && self.first.is_none() {
+            self.first = Some(self.input.next()?);
+        }
+        Some(())
+    }
+
+    fn skip_head(&mut self, cancelled: impl Fn() -> bool) -> Option<()> {
+        if !self.primed {
+            for sample in 0..self.head {
+                if sample % 4096 == 0 && cancelled() {
+                    return None;
+                }
+                self.input.next()?;
+            }
+            self.primed = true;
+        }
+        Some(())
     }
 
     fn offset(&self) -> Duration {
@@ -400,17 +429,12 @@ impl<I: Source> Iterator for Trimmed<I> {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.primed {
-            self.primed = true;
-            for _ in 0..self.head {
-                self.input.next()?;
-            }
-        }
+        self.skip_head(|| false)?;
         if self.body.is_some_and(|body| self.emitted >= body) {
             return None;
         }
 
-        let sample = self.input.next()?;
+        let sample = self.first.take().or_else(|| self.input.next())?;
         self.emitted += 1;
         Some(sample)
     }
@@ -442,6 +466,7 @@ impl<I: Source> Source for Trimmed<I> {
     fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
         self.input.try_seek(position + self.offset())?;
         self.primed = true;
+        self.first = None;
         self.emitted = whole_frames(position, self.rate, self.channels);
         Ok(())
     }

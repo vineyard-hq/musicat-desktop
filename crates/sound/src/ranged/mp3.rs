@@ -1,11 +1,13 @@
 //! MP3 files entered part way.
 //!
 //! An MPEG frame carries no time of its own, so a decoder entered part way counts from zero and
-//! the position it starts at is an estimate. A VBR file usually opens with a Xing frame whose
-//! table says where each whole percent of the track starts in the file, and [`Layout`] reads
-//! the estimate from that. Any other file is taken to spread its frames evenly, which is exact
-//! for a constant bitrate. A graft lands on the first frame [`sync`] can vouch for, since the
-//! decoder would otherwise scan stray bytes for any format's marker.
+//! relies on a verified byte-to-time mapping. A VBR file with a Xing or Info seek table maps
+//! through that table, and a constant-bitrate file with a verified Info header maps linearly. Any
+//! other MP3 — including VBR without a seek table — yields no [`Layout`] so the caller counts
+//! decoded samples from the top instead of guessing.
+//!
+//! A graft lands on the first frame [`sync`] can vouch for, since the decoder would otherwise scan
+//! stray bytes for any format's marker.
 
 use std::time::Duration;
 
@@ -40,9 +42,10 @@ pub struct Header {
     /// The two version bits, [`MPEG1`] for MPEG-1.
     version: u8,
     rate: u32,
+    bitrate: u32,
     mono: bool,
     /// The whole frame in bytes, header included.
-    length: usize,
+    pub(crate) length: usize,
 }
 
 /// Where an MP3 file's frames sit, which is what placing a time in it by its bytes goes on.
@@ -54,7 +57,27 @@ pub struct Layout {
     pub head: usize,
     /// Where the first frame of audio starts, past a Xing or Info frame.
     start: u64,
-    toc: Option<Toc>,
+    mapping: Mapping,
+}
+
+/// How time maps to bytes for a file whose frame layout has been verified.
+#[derive(Clone, Copy, Debug)]
+enum Mapping {
+    Toc(Toc),
+    Linear { end: u64 },
+}
+
+/// What a leading Xing or Info header frame declares about the stream.
+enum Tag {
+    Xing {
+        bytes: Option<u64>,
+        toc: Option<[u8; 100]>,
+    },
+    Info {
+        frames: Option<u64>,
+        bytes: Option<u64>,
+        toc: Option<[u8; 100]>,
+    },
 }
 
 /// A Xing table. Entry `i` is where `i` percent of the track starts, in 256ths of `bytes`
@@ -99,6 +122,7 @@ impl Header {
         Some(Self {
             version,
             rate,
+            bitrate,
             mono: fourth >> 6 == 0x03,
             length: (per_frame * bitrate / rate) as usize + usize::from((third >> 1) & 0x01),
         })
@@ -109,8 +133,21 @@ impl Header {
         self.version == other.version && self.rate == other.rate && self.mono == other.mono
     }
 
+    /// Playback time of one frame at this header's sample rate.
+    pub(crate) fn duration(&self) -> Duration {
+        Duration::from_secs_f64(f64::from(self.samples_per_frame()) / f64::from(self.rate))
+    }
+
+    /// How many PCM samples per channel one frame decodes to.
+    fn samples_per_frame(&self) -> u32 {
+        match self.version {
+            MPEG1 => 1152,
+            _ => 576,
+        }
+    }
+
     /// How long the frame's side information is, which a Xing tag follows.
-    fn side_info(&self) -> usize {
+    pub(crate) fn side_info(&self) -> usize {
         match (self.version == MPEG1, self.mono) {
             (true, true) => 17,
             (true, false) => 32,
@@ -123,34 +160,37 @@ impl Header {
 impl Layout {
     /// The layout of an MP3 file that `main` is downloading, once it knows the file's size and
     /// the start of the file has arrived. This waits for the start, bounded by the patience of
-    /// a read. `None` for a track of no known length or a file that is not MP3.
+    /// a read. `None` for a track of no known length, a file that is not MP3, or an MP3 without a
+    /// verified byte-to-time mapping.
     pub fn measure<B: Body>(main: &Stream<B>, length: Duration) -> Option<Self> {
         if length.is_zero() {
             return None;
         }
         let size = main.total()?;
-        main.awaiting(|_, spool, _| scan(spool, length, size))
+        main.awaiting(|_, spool, complete| scan(spool, length, size, complete))
             .flatten()
     }
 
     /// The byte `at` is taken to fall on.
     pub fn byte(&self, at: Duration) -> u64 {
         let share = (at.as_secs_f64() / self.length.as_secs_f64()).clamp(0.0, 1.0);
-        let byte = match &self.toc {
-            Some(toc) => toc.byte(share),
-            None => self.start + ((self.size - self.start) as f64 * share) as u64,
+        let byte = match &self.mapping {
+            Mapping::Toc(toc) => toc.byte(share),
+            Mapping::Linear { end } => {
+                self.start + (end.saturating_sub(self.start) as f64 * share) as u64
+            }
         };
         byte.clamp(self.start, self.size)
     }
 
     /// The time byte `from` is taken to fall on, the other way round from [`byte`](Self::byte).
     pub fn time(&self, from: u64) -> Duration {
-        let share = match &self.toc {
-            Some(toc) => toc.share(from),
-            None if self.size > self.start => {
-                from.saturating_sub(self.start) as f64 / (self.size - self.start) as f64
+        let share = match &self.mapping {
+            Mapping::Toc(toc) => toc.share(from),
+            Mapping::Linear { end } if *end > self.start => {
+                from.saturating_sub(self.start) as f64 / (*end - self.start) as f64
             }
-            None => 0.0,
+            Mapping::Linear { .. } => 0.0,
         };
         self.length.mul_f64(share.clamp(0.0, 1.0))
     }
@@ -212,34 +252,119 @@ pub fn sync(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Reads the start of an MP3 file of `size` bytes and `length`: the ID3 tags, the first frame
-/// after them, and the Xing tag that frame may be. `None` while too little has arrived to say,
-/// and `Some(None)` when no frame turns up close enough behind the tags.
-fn scan(spool: &Spool, length: Duration, size: u64) -> Option<Option<Layout>> {
+/// after them, and a verified Xing/Info seek table or verified constant-bitrate Info tag. `None`
+/// while too little has arrived to say, and `Some(None)` when no verified mapping is present.
+fn scan(spool: &Spool, length: Duration, size: u64, complete: bool) -> Option<Option<Layout>> {
     let head = tags(spool)?;
     let wanted = head + SCAN_WINDOW;
-    let full = spool.len() >= wanted;
+    let full = complete || spool.len() >= wanted;
     let window = spool.view(head..spool.len().min(wanted)).ok()?;
     let Some(skip) = sync(&window).filter(|skip| *skip <= PADDING) else {
         return full.then_some(None);
     };
     let frame = Header::parse(&window[skip..])?;
-    let xing = xing(&frame, window.get(skip..skip + frame.length)?);
     let first = (head + skip) as u64;
-    let toc = xing.flatten().map(|(bytes, entries)| Toc {
-        first,
-        bytes: bytes
-            .filter(|bytes| *bytes > 0 && first + bytes <= size)
-            .unwrap_or_else(|| size.saturating_sub(first)),
-        entries,
-    });
-    let start = first + xing.map_or(0, |_| frame.length as u64);
+    let start = (first + frame.length as u64).min(size);
+    let Some(found) = tag(&frame, window.get(skip..skip + frame.length)?) else {
+        return Some(None);
+    };
+    let (bytes, entries) = match found {
+        Tag::Xing { bytes, toc }
+        | Tag::Info {
+            bytes,
+            toc: toc @ Some(_),
+            ..
+        } => (bytes, toc),
+        Tag::Info {
+            frames,
+            bytes,
+            toc: None,
+        } => {
+            if !full {
+                return None;
+            }
+            if let (Some(frames), Some(bytes)) = (frames, bytes)
+                && first.checked_add(bytes).is_some_and(|end| end <= size)
+                && verified_cbr(
+                    &window[skip + frame.length..],
+                    &frame,
+                    frames,
+                    bytes,
+                    length,
+                )
+            {
+                return Some(Some(Layout {
+                    length,
+                    size,
+                    head,
+                    start,
+                    mapping: Mapping::Linear { end: first + bytes },
+                }));
+            }
+            return Some(None);
+        }
+    };
+    let Some(entries) = entries else {
+        return Some(None);
+    };
+    let stream_bytes = bytes
+        .filter(|&bytes| bytes > 0 && first.checked_add(bytes).is_some_and(|end| end <= size))
+        .unwrap_or_else(|| size.saturating_sub(first));
+    if stream_bytes == 0 {
+        return Some(None);
+    }
     Some(Some(Layout {
         length,
         size,
         head,
-        start: start.min(size),
-        toc: toc.filter(|toc| toc.bytes > 0),
+        start,
+        mapping: Mapping::Toc(Toc {
+            first,
+            bytes: stream_bytes,
+            entries,
+        }),
     }))
+}
+
+/// Verifies that an Info-tagged file's scanned audio frames, frame count, byte count, and
+/// declared duration all agree with a single constant bitrate.
+fn verified_cbr(audio: &[u8], info: &Header, frames: u64, bytes: u64, length: Duration) -> bool {
+    if frames == 0 || bytes <= info.length as u64 {
+        return false;
+    }
+    let Some(first_audio) = Header::parse(audio) else {
+        return false;
+    };
+    if !info.similar(&first_audio) {
+        return false;
+    }
+    let mut offset = first_audio.length;
+    while offset + 4 <= audio.len() {
+        if audio[offset..].starts_with(b"TAG") && audio.len() - offset == 128 {
+            break;
+        }
+        let Some(next) = Header::parse(&audio[offset..]) else {
+            return false;
+        };
+        if !first_audio.similar(&next) || next.bitrate != first_audio.bitrate {
+            return false;
+        }
+        offset = match offset.checked_add(next.length) {
+            Some(end) if end <= audio.len() => end,
+            _ => break,
+        };
+    }
+    let samples_per_frame = f64::from(first_audio.samples_per_frame());
+    let expected_duration = frames as f64 * samples_per_frame / f64::from(first_audio.rate);
+    let duration_slack = (length.as_secs_f64() * 0.02).max(2.0);
+    if (expected_duration - length.as_secs_f64()).abs() > duration_slack {
+        return false;
+    }
+    let expected_bytes = frames as f64 * (samples_per_frame / 8.0) * f64::from(first_audio.bitrate)
+        / f64::from(first_audio.rate);
+    let audio_bytes = (bytes - info.length as u64) as f64;
+    let byte_slack = (expected_bytes * 0.01).max((first_audio.length * 4) as f64);
+    (audio_bytes - expected_bytes).abs() <= byte_slack
 }
 
 /// Where the ID3v2 tags at the start of the file end, or zero without one. `None` while a tag
@@ -264,34 +389,40 @@ fn tags(spool: &Spool) -> Option<usize> {
     }
 }
 
-/// What the Xing or Info tag in the first frame says: the stream's length in bytes from that
-/// frame when it gives one, and the table. `None` for a frame of audio, and `Some(None)` for a
-/// tag with no usable table, as an Info tag on a constant bitrate file is.
-fn xing(frame: &Header, body: &[u8]) -> Option<Option<(Option<u64>, [u8; 100])>> {
+/// Parses a leading Xing or Info header frame, keeping any frame count, byte count, and monotonic
+/// seek table it carries.
+fn tag(frame: &Header, body: &[u8]) -> Option<Tag> {
     let at = 4 + frame.side_info();
-    let table = match body.get(at..at + 4)? {
-        b"Xing" => true,
-        b"Info" => false,
-        _ => return None,
-    };
+    let kind = body.get(at..at + 4)?;
+    if kind != b"Xing" && kind != b"Info" {
+        return None;
+    }
     let flags = u32::from_be_bytes(*body.get(at + 4..)?.first_chunk::<4>()?);
     let mut field = at + 8;
-    if flags & 0x01 != 0 {
-        field += 4;
-    }
+    let frames = match flags & 0x01 {
+        0 => None,
+        _ => {
+            let count = u32::from_be_bytes(*body.get(field..)?.first_chunk::<4>()?);
+            field += 4;
+            Some(u64::from(count))
+        }
+    };
     let bytes = match flags & 0x02 {
         0 => None,
         _ => {
-            let bytes = u32::from_be_bytes(*body.get(field..)?.first_chunk::<4>()?);
+            let count = u32::from_be_bytes(*body.get(field..)?.first_chunk::<4>()?);
             field += 4;
-            Some(u64::from(bytes))
+            Some(u64::from(count))
         }
     };
-    let toc = (table && flags & 0x04 != 0)
+    let toc = (flags & 0x04 != 0)
         .then(|| body.get(field..)?.first_chunk::<100>().copied())
         .flatten()
         .filter(|toc| toc.windows(2).all(|pair| pair[0] <= pair[1]) && toc[99] > toc[0]);
-    Some(toc.map(|toc| (bytes, toc)))
+    Some(match kind {
+        b"Xing" => Tag::Xing { bytes, toc },
+        _ => Tag::Info { frames, bytes, toc },
+    })
 }
 
 #[cfg(test)]
@@ -305,27 +436,50 @@ mod tests {
     /// The length of a [`FRAME`].
     const LENGTH: usize = 417;
 
-    /// `count` silent frames.
-    fn frames(count: usize) -> Vec<u8> {
-        let mut frame = FRAME.to_vec();
-        frame.resize(LENGTH, 0);
+    /// MPEG-1 layer III headers at 64 and 192 kbit/s and 44.1 kHz, stereo, unpadded.
+    const FRAME_64: [u8; 4] = [0xff, 0xfb, 0x50, 0x00];
+    const LENGTH_64: usize = 208;
+    const FRAME_192: [u8; 4] = [0xff, 0xfb, 0xb0, 0x00];
+    const LENGTH_192: usize = 626;
+
+    /// `count` silent frames with `header` and byte `length`.
+    fn frames_of(header: [u8; 4], length: usize, count: usize) -> Vec<u8> {
+        let mut frame = header.to_vec();
+        frame.resize(length, 0);
         frame.repeat(count)
+    }
+
+    /// `count` silent 128 kbit/s frames.
+    fn frames(count: usize) -> Vec<u8> {
+        frames_of(FRAME, LENGTH, count)
+    }
+
+    /// A Xing or Info frame with optional frame count, byte count, and a table where the first
+    /// half of the track takes a quarter of the bytes.
+    fn tag_frame(kind: &[u8; 4], frame_count: u32, bytes: u32, with_toc: bool) -> Vec<u8> {
+        let mut frame = FRAME.to_vec();
+        frame.resize(4 + 32, 0);
+        frame.extend(kind);
+        let flags: u32 = match with_toc {
+            true => 0x07,
+            false => 0x03,
+        };
+        frame.extend(flags.to_be_bytes());
+        frame.extend(frame_count.to_be_bytes());
+        frame.extend(bytes.to_be_bytes());
+        if with_toc {
+            frame.extend((0..100u32).map(|percent| match percent < 50 {
+                true => (percent * 64 / 50) as u8,
+                false => (64 + (percent - 50) * 192 / 50) as u8,
+            }));
+        }
+        frame.resize(LENGTH, 0);
+        frame
     }
 
     /// A Xing frame with a table where the first half of the track takes a quarter of the bytes.
     fn xing_frame(bytes: u32) -> Vec<u8> {
-        let mut frame = FRAME.to_vec();
-        frame.resize(4 + 32, 0);
-        frame.extend(b"Xing");
-        frame.extend(0x07u32.to_be_bytes());
-        frame.extend(1000u32.to_be_bytes());
-        frame.extend(bytes.to_be_bytes());
-        frame.extend((0..100u32).map(|percent| match percent < 50 {
-            true => (percent * 64 / 50) as u8,
-            false => (64 + (percent - 50) * 192 / 50) as u8,
-        }));
-        frame.resize(LENGTH, 0);
-        frame
+        tag_frame(b"Xing", 1000, bytes, true)
     }
 
     /// An ID3v2 tag holding `size` bytes after its header.
@@ -341,6 +495,7 @@ mod tests {
             &spool(file),
             Duration::from_secs(seconds),
             file.len() as u64,
+            false,
         )
     }
 
@@ -349,6 +504,7 @@ mod tests {
         let header = Header::parse(&FRAME).unwrap();
         assert_eq!(header.length, LENGTH);
         assert_eq!(header.rate, 44100);
+        assert_eq!(header.bitrate, 128_000);
         let padded = Header::parse(&[0xff, 0xfb, 0x92, 0x00]).unwrap();
         assert_eq!(padded.length, LENGTH + 1);
         let mpeg2 = Header::parse(&[0xff, 0xf3, 0x80, 0xc0]).unwrap();
@@ -393,9 +549,12 @@ mod tests {
         let mut file = id3(20);
         file.extend(id3(5));
         file.extend([0u8; 3]);
+        file.extend(xing_frame(0));
         file.extend(frames(40));
         assert_eq!(head(&file), Some(Some(45)));
-        assert_eq!(head(&frames(40)), Some(Some(0)), "no tag");
+        let mut untagged = xing_frame(0);
+        untagged.extend(frames(40));
+        assert_eq!(head(&untagged), Some(Some(0)), "no tag");
         assert_eq!(head(&file[..20]), None, "tag still arriving");
         assert_eq!(head(&file[..300]), None, "frames still arriving");
         let mut other = b"fLaC".to_vec();
@@ -404,21 +563,153 @@ mod tests {
     }
 
     #[test]
-    fn a_constant_bitrate_file_places_time_by_its_bytes() {
+    fn a_verified_cbr_info_file_places_time_by_its_bytes() {
+        let count = 100usize;
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
+        let stream_bytes = ((count + 1) * LENGTH) as u32;
         let mut file = id3(90);
-        file.extend(frames(100));
-        let layout = laid_out(&file, 100).flatten().unwrap();
-        assert_eq!(layout.start, 100);
-        assert_eq!(layout.byte(Duration::ZERO), 100);
-        assert_eq!(
-            layout.byte(Duration::from_secs(50)),
-            100 + 50 * LENGTH as u64
-        );
-        assert_eq!(
-            layout.time(100 + 25 * LENGTH as u64),
-            Duration::from_secs(25)
+        file.extend(tag_frame(b"Info", count as u32, stream_bytes, false));
+        file.extend(frames(count));
+        let layout = scan(&spool(&file), duration, file.len() as u64, false)
+            .flatten()
+            .unwrap();
+        let start = 100 + LENGTH as u64;
+        assert_eq!(layout.start, start);
+        assert_eq!(layout.byte(Duration::ZERO), start);
+        assert_eq!(layout.byte(duration / 2), start + 50 * LENGTH as u64);
+        assert!(
+            layout
+                .time(start + 25 * LENGTH as u64)
+                .abs_diff(duration / 4)
+                < Duration::from_millis(2)
         );
         assert_eq!(layout.byte(Duration::from_secs(500)), file.len() as u64);
+    }
+
+    #[test]
+    fn a_vbr_file_without_seek_table_is_not_assumed_linear() {
+        let half_frames = 100usize;
+        let duration = Duration::from_secs_f64((half_frames * 2) as f64 * 1152.0 / 44_100.0);
+        let mut vbr = frames_of(FRAME_64, LENGTH_64, half_frames);
+        let first_half_bytes = vbr.len();
+        assert!(first_half_bytes > SCAN_WINDOW);
+        vbr.extend(frames_of(FRAME_192, LENGTH_192, half_frames));
+
+        assert!(
+            matches!(
+                scan(&spool(&vbr), duration, vbr.len() as u64, true),
+                Some(None)
+            ),
+            "raw half-64/half-192 VBR must not assume linear mapping"
+        );
+        assert!(
+            matches!(
+                scan(
+                    &spool(&vbr[..first_half_bytes]),
+                    duration,
+                    vbr.len() as u64,
+                    false
+                ),
+                Some(None)
+            ),
+            "partial raw VBR whose head is uniform 64kbps must not assume linear mapping"
+        );
+
+        let mut xing_no_toc = tag_frame(
+            b"Xing",
+            (half_frames * 2) as u32,
+            (LENGTH + vbr.len()) as u32,
+            false,
+        );
+        xing_no_toc.extend(&vbr);
+        assert!(
+            matches!(
+                scan(
+                    &spool(&xing_no_toc),
+                    duration,
+                    xing_no_toc.len() as u64,
+                    true
+                ),
+                Some(None)
+            ),
+            "Xing without TOC must not assume linear mapping"
+        );
+
+        let mut lying_info = tag_frame(
+            b"Info",
+            (half_frames * 2) as u32,
+            (LENGTH + vbr.len()) as u32,
+            false,
+        );
+        lying_info.extend(&vbr);
+        assert!(
+            matches!(
+                scan(&spool(&lying_info), duration, lying_info.len() as u64, true),
+                Some(None)
+            ),
+            "Info tag whose byte total disagrees with CBR bitrate must not assume linear mapping"
+        );
+
+        let raw_cbr = frames(100);
+        let cbr_duration = Duration::from_secs_f64(100.0 * 1152.0 / 44_100.0);
+        assert!(
+            matches!(
+                scan(&spool(&raw_cbr), cbr_duration, raw_cbr.len() as u64, true),
+                Some(None)
+            ),
+            "untagged MP3 cannot be verified as CBR from its head alone"
+        );
+    }
+
+    #[test]
+    fn an_info_tag_rejects_bitrate_change_in_scan_window_without_toc() {
+        let frames_64 = 20usize;
+        let frames_192 = 60usize;
+        let total_frames = frames_64 + frames_192;
+        let duration = Duration::from_secs_f64(total_frames as f64 * 1152.0 / 44_100.0);
+        let body_bytes = frames_64 * LENGTH_64 + frames_192 * LENGTH_192;
+        let mut file = tag_frame(
+            b"Info",
+            total_frames as u32,
+            (LENGTH + body_bytes) as u32,
+            false,
+        );
+        file.extend(frames_of(FRAME_64, LENGTH_64, frames_64));
+        file.extend(frames_of(FRAME_192, LENGTH_192, frames_192));
+        assert!(matches!(
+            scan(&spool(&file), duration, file.len() as u64, true),
+            Some(None)
+        ));
+    }
+
+    #[test]
+    fn an_info_table_wins_even_when_the_scanned_prefix_and_average_look_constant() {
+        let count = 1900;
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
+        let bytes = (101 * LENGTH + 900 * (LENGTH_64 + LENGTH_192)) as u32;
+        let mut file = tag_frame(b"Info", count, bytes, true);
+        file.extend(frames(100));
+        file.extend(frames_of(FRAME_64, LENGTH_64, 900));
+        file.extend(frames_of(FRAME_192, LENGTH_192, 900));
+        let layout = scan(&spool(&file), duration, file.len() as u64, true)
+            .flatten()
+            .unwrap();
+        assert_eq!(layout.byte(duration / 2), u64::from(bytes) / 4);
+    }
+
+    #[test]
+    fn an_info_tag_with_toc_uses_its_table_when_not_cbr() {
+        let half_frames = 100usize;
+        let duration = Duration::from_secs_f64((half_frames * 2) as f64 * 1152.0 / 44_100.0);
+        let body_bytes = half_frames * LENGTH_64 + half_frames * LENGTH_192;
+        let stream_bytes = (LENGTH + body_bytes) as u32;
+        let mut file = tag_frame(b"Info", (half_frames * 2) as u32, stream_bytes, true);
+        file.extend(frames_of(FRAME_64, LENGTH_64, half_frames));
+        file.extend(frames_of(FRAME_192, LENGTH_192, half_frames));
+        let layout = scan(&spool(&file), duration, file.len() as u64, true)
+            .flatten()
+            .unwrap();
+        assert_eq!(layout.byte(duration / 2), u64::from(stream_bytes) / 4);
     }
 
     #[test]

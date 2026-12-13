@@ -61,8 +61,8 @@ idempotent, and `toggle` flips the current track's favorite state. The same stat
 `mute` prints `on` or `off`; `--json` prints a boolean. Muting remembers the current volume for
 unmute, and a volume change while muted clears that remembered level.
 
-Playback commands go to the device that has playback, so while Sonora steers another device over
-Spotify Connect, that device is the one that pauses or skips.
+While YouTube Cast is active, playback commands control the Cast device. A selection that
+includes SoundCloud tracks or local files is rejected before any item is queued or skipped.
 
 ### Playlists
 
@@ -79,9 +79,8 @@ given. `play` puts them right after the current track and skips to them, as `pla
 
 - A relative path is taken from the folder the command runs in. A file that does not exist is
   refused before anything is sent.
-- A link has to belong to the current provider: a track, an album, a playlist or an artist, whose
-  top tracks are queued. A link of another provider is refused with both names, switch first with
-  `sonora provider`.
+- The Musicat account accepts YouTube Music links and public SoundCloud links for tracks,
+  albums, playlists, artists and likes. SoundCloud uses guest access automatically.
 - Everything is fetched before anything is queued. When one item fails, nothing is queued and the
   command says which item it was.
 - `add --at N` puts the items at a 1-based position in the upcoming queue: `1` is the same as
@@ -114,17 +113,19 @@ when they hold characters the shell reads first, such as `'`, `?`, `&` or `!`:
 sonora play -s "What's Up?"
 ```
 
-`search` ranks the provider's answers against your library the way the search page does. Each row
-ends in the link `add` and `play-next` take:
+`search` ranks the provider's answers against your library the way the search page does. When a public
+link is available, the row ends with it. Use `add --search` or `play-next --search` to queue
+the best match even when its link is missing.
 
 ```
 type    title          by         length  link
-song    One More Time  Daft Punk  5:20    https://open.spotify.com/track/…
-album   Discovery      Daft Punk          https://open.spotify.com/album/…
+song    One More Time  Daft Punk  5:20    https://music.youtube.com/watch?v=…
+album   Discovery      Daft Punk          https://music.youtube.com/browse/…
 ```
 
-Hits without a link to act on, such as an artist no provider id names, are left out. With
-`--json`, every hit also carries its provider `id`, which the `playlist` commands take.
+Hits without a link or playable id to act on, such as an artist no provider id names, are left out.
+With `--json`, every hit also carries its provider `id`, which the `playlist` commands take; `link`
+is empty when no public link is cached.
 
 ### Output
 
@@ -135,8 +136,8 @@ is JSON either way.
 
 ```sh
 sonora volume --json          # 80
-sonora providers --json       # [{"slug":"spotify","stored":true,"current":true},…]
-sonora search daft punk --json | jq -r '.[0].link'
+sonora providers --json       # [{"slug":"musicat-account","stored":true,"current":true},…]
+sonora search daft punk --json | jq -er '.[0].link | select(length > 0)'
 ```
 
 `current` answers:
@@ -156,7 +157,7 @@ sonora search daft punk --json | jq -r '.[0].link'
   "volume": 80,
   "shuffle": false,
   "repeat": "off",
-  "provider": "spotify",
+  "provider": "musicat-account",
   "liked": true,
   "origin": { "kind": "album", "id": "…", "name": "Discovery" }
 }
@@ -166,7 +167,7 @@ sonora search daft punk --json | jq -r '.[0].link'
 anything from a provider. Each track carries `id`, `title`, `artists`, `album`, `cover` and
 `duration`, and a `kind`: `context` for the collection being played, `queued` for a track added
 by hand, or `suggested` for a recommendation, when that is known. While another device is
-steered over Spotify Connect, only the tracks whose metadata Sonora has already read are
+steered over YouTube Cast, only the tracks whose metadata Sonora has already read are
 listed. At most 100 previous and 100 upcoming tracks are listed (`wire::QUEUE_LIMIT`), most
 recent previous and next upcoming first in play order, with `truncated` set when either was cut:
 
@@ -263,7 +264,7 @@ comes again on every change, on the same connection, until the command line hang
 → {"v":3,"body":{"watch":{"position":false}}}
 ← {"v":3,"body":"done"}
 ← {"v":3,"body":{"value":{"volume":80}}}
-← {"v":3,"body":{"failed":{"no-account":"Deezer"}}}
+← {"v":3,"body":{"failed":{"no-account":"YouTube Music"}}}
 → {"v":3,"body":"quit"}
 ← {"v":3,"body":{"failed":"quit-cancelled"}}
 ```
@@ -314,7 +315,7 @@ The crate knows nothing of GPUI or of the app's state, so it can be built and re
   Sonora uses or, for `--help` with none running, the system's.
 
 `lyrics` answers what Sonora already holds for the track shown, on the steered device while
-another is steered over Spotify Connect, and never looks anything up. Its `state` is `ready`,
+another is steered over YouTube Cast, and never looks anything up. Its `state` is `ready`,
 `loading`, `missing`, `instrumental`, `failed`, `disabled` when lyrics are off in the settings, or
 `idle` when nothing is loaded; only `ready` has `lines`. A synced text gives each line the time it
 starts at in milliseconds (`start_ms`, `null` for plain lyrics), and `current` and `next` are the

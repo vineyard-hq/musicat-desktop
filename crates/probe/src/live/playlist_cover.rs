@@ -3,67 +3,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use deezer::DeezerProvider;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use local::LocalProvider;
 use music::features::PlaylistCovers;
 use music::{MusicApi, MusicProvider, ProviderSession, SignIn};
-use spotify::SpotifyProvider;
 use storage::{Cache, Database};
-use subsonic::{SubsonicClient, auth};
-use tidal::TidalProvider;
 use youtube::YouTubeProvider;
 
 const NAME: &str = "Sonora live cover test - safe to delete";
 const VERIFY_ATTEMPTS: usize = 30;
 
 #[tokio::test]
-#[ignore = "creates, changes, and deletes a playlist on the connected Spotify account"]
-async fn spotify_can_change_a_playlist_cover() -> Result<()> {
-    exercise_session(connected(&SpotifyProvider::from_env()).await?).await
-}
-
-#[tokio::test]
 #[ignore = "creates, changes, and deletes a playlist on the connected YouTube Music account"]
 async fn youtube_can_change_a_playlist_cover() -> Result<()> {
     exercise_session(connected(&YouTubeProvider::new()).await?).await
-}
-
-#[tokio::test]
-#[ignore = "creates, changes, and deletes a playlist on the connected Deezer account"]
-async fn deezer_can_change_a_playlist_cover() -> Result<()> {
-    exercise_session(connected(&DeezerProvider::new()).await?).await
-}
-
-#[tokio::test]
-#[ignore = "creates, changes, and deletes a playlist on the connected Tidal account"]
-async fn tidal_can_change_a_playlist_cover() -> Result<()> {
-    exercise_session(connected(&TidalProvider::new()).await?).await
-}
-
-/// Runs against the Navidrome in `SONORA_SUBSONIC_SERVER`, signed in with
-/// `SONORA_SUBSONIC_USERNAME` and `SONORA_SUBSONIC_PASSWORD`.
-#[tokio::test]
-#[ignore = "creates, changes, and deletes a playlist on a Navidrome server"]
-async fn navidrome_can_change_a_playlist_cover() -> Result<()> {
-    let variable = |name: &str| std::env::var(name).with_context(|| format!("{name} is not set"));
-    let username = variable("SONORA_SUBSONIC_USERNAME")?;
-    let password = variable("SONORA_SUBSONIC_PASSWORD")?;
-    let signature = auth::sign(&username, &password);
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
-    let client = SubsonicClient::new(
-        variable("SONORA_SUBSONIC_SERVER")?,
-        username,
-        password,
-        &signature,
-        Vec::new(),
-    )?;
-    if !client.takes_playlist_covers().await {
-        bail!("the server is not a Navidrome that takes playlist covers");
-    }
-    exercise(&client, &client).await
 }
 
 #[tokio::test]

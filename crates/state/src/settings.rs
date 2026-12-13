@@ -45,40 +45,6 @@ use crate::queue::{QueueKind, Resume, Stub, gap_target};
 use crate::updates::{Channel, updates_itself};
 use crate::{Hit, Outcome, Repeat, Sonora, Toasts, Whence};
 
-/// How Sonora is named on the device list of the provider's apps. `Both` is the app's name with
-/// the computer's in brackets, so two machines on one account tell apart.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ConnectName {
-    Sonora,
-    #[default]
-    Both,
-    Computer,
-    Custom,
-}
-
-impl ConnectName {
-    pub const ALL: [Self; 4] = [Self::Sonora, Self::Both, Self::Computer, Self::Custom];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Sonora => "sonora",
-            Self::Both => "both",
-            Self::Computer => "computer",
-            Self::Custom => "custom",
-        }
-    }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Sonora => "common-sonora",
-            Self::Both => "settings-spotify-connect-name-both",
-            Self::Computer => "settings-spotify-connect-name-computer",
-            Self::Custom => "settings-spotify-connect-name-custom",
-        }
-    }
-}
-
 /// The small picture on the Discord status's cover. `Provider` is the service the track came
 /// from, `Artist` the track's first artist's picture and `Sonora` the app's icon. Settings saved
 /// before the choice existed read `true` as `Provider` and `false` as `Off`.
@@ -235,7 +201,7 @@ pub enum SideTab {
     #[default]
     Queue,
     Lyrics,
-    /// The people in the Sonora Session or Spotify Jam the listener is in.
+    /// The people in the Sonora Session the listener is in.
     Members,
 }
 
@@ -421,13 +387,9 @@ const DEFAULT_STARTUP: &str = "home";
 pub const SYSTEM_FONT: &str = "auto";
 /// Every lyrics source Sonora knows by the name its provider reports, in the order a fresh
 /// install prefers them.
-pub const LYRICS_SOURCES: [&str; 11] = [
+pub const LYRICS_SOURCES: [&str; 7] = [
     LOCAL,
-    "Subsonic",
-    "Jellyfin",
-    "Plex",
     "Musicat",
-    "Spotify",
     "YouTube Music",
     "Apple Music",
     "LrcLib",
@@ -489,6 +451,15 @@ struct Picked {
     hit: Hit,
 }
 
+/// Retired station hits must not prevent the rest of an older queue and settings from loading.
+fn read_picks<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Picked>, D::Error> {
+    Vec::<serde_json::Value>::deserialize(reader)?
+        .into_iter()
+        .filter(|row| row["hit"].get("Station").is_none())
+        .map(|row| serde_json::from_value(row).map_err(serde::de::Error::custom))
+        .collect()
+}
+
 /// Everything `settings.json` holds. Preferences a user sets on purpose, safe to edit by hand.
 /// Missing keys take their defaults, unknown keys are ignored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -541,9 +512,8 @@ struct Values {
     equalizer_bass: f64,
     #[serde(deserialize_with = "equalizer::read_tone")]
     equalizer_treble: f64,
-    spotify_connect: bool,
-    spotify_connect_name: ConnectName,
-    spotify_connect_custom_name: String,
+    #[serde(alias = "spotify_connect")]
+    youtube_cast: bool,
     discord_presence: bool,
     discord_name: DiscordName,
     discord_show_paused: bool,
@@ -551,7 +521,6 @@ struct Values {
     discord_without_details: bool,
     /// Whether the Discord status names the album on the line under the artist.
     discord_show_album: bool,
-    discord_hide_on_connect: bool,
     discord_sonora_button: bool,
     discord_provider_button: bool,
     artwork_for_local_files: bool,
@@ -586,17 +555,8 @@ struct Values {
     /// Set once Local has been added to a list saved before it existed, so a user who turns it
     /// off afterwards is not given it back.
     local_lyrics_offered: bool,
-    /// Set once Subsonic has been added to a list saved before it existed, so a user who turns it
-    /// off afterwards is not given it back.
-    subsonic_lyrics_offered: bool,
-    /// Set once Jellyfin has been added to a list saved before it existed, so a user who turns it
-    /// off afterwards is not given it back.
-    jellyfin_lyrics_offered: bool,
     /// Whether lyrics show anywhere and are looked up at all.
     lyrics_enabled: bool,
-    /// Set once Plex has been added to a list saved before it existed, so a user who turns it
-    /// off afterwards is not given it back.
-    plex_lyrics_offered: bool,
     /// Set once Musicat has been added to a list saved before it existed, so a user who turns it
     /// off afterwards is not given it back.
     musicat_lyrics_offered: bool,
@@ -953,16 +913,13 @@ impl Default for Values {
             equalizer_advanced: false,
             equalizer_bass: 0.,
             equalizer_treble: 0.,
-            spotify_connect: true,
-            spotify_connect_name: ConnectName::Both,
-            spotify_connect_custom_name: String::new(),
+            youtube_cast: true,
             discord_presence: false,
             discord_name: DiscordName::Provider,
             discord_show_paused: false,
             discord_badge: DiscordBadge::Off,
             discord_without_details: false,
             discord_show_album: true,
-            discord_hide_on_connect: false,
             discord_sonora_button: false,
             discord_provider_button: true,
             // finding a cover by name sends the track's title and artist to Deezer, iTunes and
@@ -981,15 +938,12 @@ impl Default for Values {
             subsonic_bitrate: None,
             stream_quality: Quality::default().id().to_owned(),
             local_lyrics_offered: false,
-            subsonic_lyrics_offered: false,
-            jellyfin_lyrics_offered: false,
             lyrics_enabled: true,
-            plex_lyrics_offered: false,
             musicat_lyrics_offered: false,
             musicat_levels_offered: false,
             lyrics_provider_priority: lyrics_priority(&[]),
             // Kugou and NetEase, the last two, start switched off.
-            lyrics_providers: LYRICS_SOURCES[..9]
+            lyrics_providers: LYRICS_SOURCES[..5]
                 .iter()
                 .map(|name| name.to_string())
                 .collect(),
@@ -1083,6 +1037,7 @@ struct StateValues {
     /// The variant last chosen in each theme family, by family id.
     theme_variants: HashMap<String, String>,
     /// The search results the listener chose, newest first, without repeats.
+    #[serde(deserialize_with = "read_picks")]
     picks: Vec<Picked>,
     /// Stable random anonymous UUID v4 retained per installation for Musicat playback sync.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1366,9 +1321,6 @@ impl AppSettings {
             Some((Ok(values), bytes)) => (values.settled(), writable, Some(bytes), None),
             Some((Err(_), bytes)) if empty_settings(&bytes) => {
                 let values = Values {
-                    subsonic_lyrics_offered: true,
-                    jellyfin_lyrics_offered: true,
-                    plex_lyrics_offered: true,
                     musicat_lyrics_offered: true,
                     musicat_levels_offered: true,
                     ..Values::default()
@@ -1379,13 +1331,8 @@ impl AppSettings {
                 log::warn!("settings: cannot parse {}: {error}", path.display());
                 (Values::default().settled(), false, None, Some(error.line()))
             }
-            // The default provider list already has Subsonic, Jellyfin and Plex, so a fresh install
-            // marks them offered and a user who turns one off does not get it back on the next launch.
             None => {
                 let values = Values {
-                    subsonic_lyrics_offered: true,
-                    jellyfin_lyrics_offered: true,
-                    plex_lyrics_offered: true,
                     musicat_lyrics_offered: true,
                     musicat_levels_offered: true,
                     ..Values::default()
@@ -1494,19 +1441,9 @@ impl AppSettings {
         id
     }
 
-    /// Whether Sonora shows up as a Spotify Connect device while a Spotify account is signed in.
-    pub fn spotify_connect(&self) -> bool {
-        self.values.spotify_connect
-    }
-
-    /// How Sonora is named in the device list of Spotify's apps.
-    pub fn spotify_connect_name(&self) -> ConnectName {
-        self.values.spotify_connect_name
-    }
-
-    /// The name Sonora goes by in that list when it is `ConnectName::Custom`.
-    pub fn spotify_connect_custom_name(&self) -> &str {
-        &self.values.spotify_connect_custom_name
+    /// Whether YouTube Music may connect to Cast devices.
+    pub fn youtube_cast(&self) -> bool {
+        self.values.youtube_cast
     }
 
     /// Whether the player bar holds the Sessions button.
@@ -1540,12 +1477,6 @@ impl AppSettings {
     /// Which small picture the Discord status carries on its cover.
     pub fn discord_badge(&self) -> DiscordBadge {
         self.values.discord_badge
-    }
-
-    /// Whether the Discord status steps aside while Spotify Connect has playback, here or on
-    /// another of the account's devices, for a listener who shows Spotify's own status instead.
-    pub fn discord_hide_on_connect(&self) -> bool {
-        self.values.discord_hide_on_connect
     }
 
     /// Whether the Discord status leaves the track out and only says that music is playing.
@@ -2264,21 +2195,8 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
-    pub fn set_spotify_connect(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.values.spotify_connect = enabled;
-        self.schedule_save(cx);
-    }
-
-    pub fn set_spotify_connect_name(&mut self, name: ConnectName, cx: &mut Context<Self>) {
-        self.values.spotify_connect_name = name;
-        self.schedule_save(cx);
-    }
-
-    pub fn set_spotify_connect_custom_name(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.values.spotify_connect_custom_name == name {
-            return;
-        }
-        self.values.spotify_connect_custom_name = name;
+    pub fn set_youtube_cast(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.values.youtube_cast = enabled;
         self.schedule_save(cx);
     }
 
@@ -2326,11 +2244,6 @@ impl AppSettings {
 
     pub fn set_discord_badge(&mut self, badge: DiscordBadge, cx: &mut Context<Self>) {
         self.values.discord_badge = badge;
-        self.schedule_save(cx);
-    }
-
-    pub fn set_discord_hide_on_connect(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.values.discord_hide_on_connect = enabled;
         self.schedule_save(cx);
     }
 
@@ -2494,22 +2407,6 @@ impl AppSettings {
     /// now, whatever an earlier build saved, since YouTube Music cannot be turned off.
     pub fn outside_search(&self) -> bool {
         source_on(&self.values.sources, YOUTUBE_SOURCE)
-    }
-
-    /// Whether provider `kind` is picked as a source. Musicat and YouTube Music always are.
-    /// Picking another service connects nothing.
-    pub fn source(&self, kind: &str) -> bool {
-        source_on(&self.values.sources, kind)
-    }
-
-    /// Picks or drops provider `kind` as a source. Musicat and YouTube Music cannot be dropped,
-    /// so asking to changes nothing.
-    pub fn set_source(&mut self, kind: &str, on: bool, cx: &mut Context<Self>) {
-        if locked_source(kind) || self.source(kind) == on {
-            return;
-        }
-        self.values.sources.insert(kind.to_owned(), on);
-        self.schedule_save(cx);
     }
 
     /// The keys the user chose for shortcuts, by shortcut id.
@@ -3689,21 +3586,12 @@ fn keep_musicat_upload(mut values: Values) -> Values {
     values
 }
 
-/// A saved provider list replaces the default one, so each server source added since reaches
-/// an existing user once.
+/// Offer Musicat lyrics once when upgrading a saved list, respecting later opt-outs.
 fn offer_new_lyrics(mut values: Values) -> Values {
-    let sources = [
-        (&mut values.subsonic_lyrics_offered, "Subsonic"),
-        (&mut values.jellyfin_lyrics_offered, "Jellyfin"),
-        (&mut values.plex_lyrics_offered, "Plex"),
-        (&mut values.musicat_lyrics_offered, "Musicat"),
-    ];
-    for (offered, name) in sources {
-        if !*offered {
-            *offered = true;
-            if !values.lyrics_providers.iter().any(|held| held == name) {
-                values.lyrics_providers.push(name.to_owned());
-            }
+    if !values.musicat_lyrics_offered {
+        values.musicat_lyrics_offered = true;
+        if !values.lyrics_providers.iter().any(|name| name == "Musicat") {
+            values.lyrics_providers.push("Musicat".to_owned());
         }
     }
     values
@@ -4202,7 +4090,7 @@ fn read_keybinds<'de, D: serde::Deserializer<'de>>(
 /// The saved source order with every source it does not know put in, each right after the nearest
 /// source before it in the default order, or last when the list has none of those. A source added
 /// since a list was saved then ranks where a fresh install has it.
-/// Whether provider `kind` is a source under the saved `picks`: Musicat and YouTube Music
+/// Whether provider `kind` is a source under the saved `picks`: Musicat and its guests
 /// always, whatever was saved, and any other kind only once picked.
 fn source_on(picks: &BTreeMap<String, bool>, kind: &str) -> bool {
     locked_source(kind) || picks.get(kind).copied().unwrap_or(false)
@@ -4210,7 +4098,7 @@ fn source_on(picks: &BTreeMap<String, bool>, kind: &str) -> bool {
 
 /// Whether provider `kind` is a source that cannot be dropped.
 fn locked_source(kind: &str) -> bool {
-    kind == MUSICAT_SOURCE || kind == YOUTUBE_SOURCE
+    matches!(kind, MUSICAT_SOURCE | YOUTUBE_SOURCE | music::SOUNDCLOUD)
 }
 
 fn lyrics_priority(saved: &[String]) -> Vec<String> {
@@ -4378,11 +4266,7 @@ mod tests {
             values.lyrics_provider_priority,
             [
                 LOCAL,
-                "Subsonic",
-                "Jellyfin",
-                "Plex",
                 "Musicat",
-                "Spotify",
                 "YouTube Music",
                 "Apple Music",
                 "LrcLib",
@@ -5296,11 +5180,12 @@ mod tests {
     }
 
     #[test]
-    fn musicat_and_youtube_music_are_sources_and_others_start_unpicked() {
+    fn musicat_and_guest_sources_start_enabled() {
         let values: Values = serde_json::from_str("{}").unwrap();
 
         assert!(source_on(&values.sources, MUSICAT_SOURCE));
         assert!(source_on(&values.sources, YOUTUBE_SOURCE));
+        assert!(source_on(&values.sources, music::SOUNDCLOUD));
         assert!(!source_on(&values.sources, "spotify"));
         assert!(!source_on(&values.sources, "apple"));
     }
@@ -5402,6 +5287,18 @@ mod tests {
             assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
             assert_eq!(slot.as_deref(), Some(id.as_str()));
         }
+    }
+
+    #[test]
+    fn a_retired_station_pick_does_not_reset_saved_state() {
+        let state: StateValues = serde_json::from_str(r#"{
+            "provider":"musicat",
+            "picks":[{"slug":"radio","hit":{"Station":{"name":"Old Station"}}},
+                     {"slug":"youtube","hit":{"Artist":{"name":"Artist","id":null,"cover":null,"saved":0}}}]
+        }"#).unwrap();
+        assert_eq!(state.provider, "musicat");
+        assert_eq!(state.picks.len(), 1);
+        assert_eq!(state.picks[0].slug, "youtube");
     }
 
     #[test]

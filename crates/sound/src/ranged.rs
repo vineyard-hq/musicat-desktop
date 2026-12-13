@@ -479,10 +479,16 @@ impl<B: Body> Reach<B> {
         from: u64,
         covered: bool,
     ) -> Option<(Stream<B>, usize, Option<Ahead<B>>)> {
+        if main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
+            return None;
+        }
         if covered {
             return Some((main.clone(), usize::try_from(from).ok()?, None));
         }
-        let held = lock(&self.ahead).clone();
+        let mut held = lock(&self.ahead).clone();
+        if let Some(ahead) = &mut held {
+            ahead.stream.cancel = main.cancel.clone();
+        }
         if let Some(Ahead {
             stream,
             head,
@@ -495,16 +501,20 @@ impl<B: Body> Reach<B> {
         {
             return Some((stream, head + into, None));
         }
+        if main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
+            return None;
+        }
         let bytes = main.with(|_, spool| spool.bytes(0..head))?.ok()?;
         let start = from - from % self.align;
         let into = usize::try_from(from - start).ok()?;
         let (address, body) = (self.start)(start);
         let mut file = Resuming::new(address, start);
         file.size = main.total().filter(|_| !main.done());
-        let stream = {
+        let mut stream = {
             let _entered = self.runtime.enter();
             Stream::seeded(&bytes, file, None, body)
         };
+        stream.cancel = main.cancel.clone();
         log::info!(
             "{}: fetching {} from byte {start} to reach a seek",
             self.name,
@@ -575,6 +585,9 @@ impl<B: Body> Reach<B> {
         let broke = iter::once_with(|| main.failed().map(|_| main.arrived() as u64)).flatten();
         let mut tries = guesses.chain(broke).chain([span.head as u64]);
         let entered = tries.find_map(|from| {
+            if main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
+                return None;
+            }
             self.exact(main, span.head, from, |reader| {
                 let mut decoder = open(reader)?;
                 let seek = decoder.try_seek(at).inspect_err(|error| {
@@ -588,7 +601,7 @@ impl<B: Body> Reach<B> {
                 seek.ok().map(|()| decoder)
             })
         });
-        if entered.is_none() {
+        if entered.is_none() && !main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
             log::warn!(
                 "playback: cannot reach {}s in the {} track {}",
                 at.as_secs(),
@@ -641,9 +654,10 @@ impl<B: Body> File<B> {
 
     /// Opens a decoder with `open` at `at` in a track of `length` that `main` is still
     /// downloading, and says where it starts. FLAC and Ogg frames carry their time, so the
-    /// decoder lands on `at` exactly. An MP3 frame does not, so its start is an estimate from
-    /// the Xing table or the bitrate, and an MP3 position the download has nearly reached is
-    /// left to the caller, which lands on it exactly by counting frames from the top.
+    /// decoder lands on `at` exactly. An MP3 frame does not, so it takes the range shortcut only
+    /// when a verified seek table or verified constant-bitrate Info header maps `at` to a byte;
+    /// any other MP3, or a position the download has nearly reached, returns `None` so the caller
+    /// counts decoded samples from the top.
     ///
     /// `None` leaves the caller to open the file the way it would without a reach, as it does
     /// for a seek to the top or into a track already whole.
@@ -940,6 +954,271 @@ mod tests {
             span.byte(Duration::from_secs(500)),
             1100,
             "clamped to the end"
+        );
+    }
+
+    /// Silent MPEG-1 Layer III frames at 44.1 kHz stereo.
+    fn mp3_frames(header: [u8; 4], length: usize, count: usize) -> Vec<u8> {
+        let mut frame = header.to_vec();
+        frame.resize(length, 0);
+        frame.repeat(count)
+    }
+
+    /// A Xing header frame carrying a linear 100-entry seek table over `bytes`.
+    fn linear_xing_frame(frames: u32, bytes: u32) -> Vec<u8> {
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
+        frame.resize(4 + 32, 0);
+        frame.extend(b"Xing");
+        frame.extend(0x07u32.to_be_bytes());
+        frame.extend(frames.to_be_bytes());
+        frame.extend(bytes.to_be_bytes());
+        frame.extend((0..100u32).map(|percent| (percent * 256 / 100) as u8));
+        frame.resize(417, 0);
+        frame
+    }
+
+    #[test]
+    fn long_vbr_without_seek_table_uses_cancellable_sample_counting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let half_frames = 100usize;
+        let duration = Duration::from_secs_f64((half_frames * 2) as f64 * 1152.0 / 44_100.0);
+        let first_half = mp3_frames([0xff, 0xfb, 0x50, 0x00], 208, half_frames);
+        let second_half = mp3_frames([0xff, 0xfb, 0xb0, 0x00], 626, half_frames);
+        let total_len = (first_half.len() + second_half.len()) as u64;
+
+        let range_starts = Arc::new(AtomicUsize::new(0));
+        let download = Stream::manual(Plain, Some(total_len));
+        download.push(&first_half);
+        let file = {
+            let _entered = runtime.enter();
+            let starts = range_starts.clone();
+            let reach = Reach::new("test", "vbr", move |_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                (
+                    Address::new(
+                        "test",
+                        reqwest::Client::new(),
+                        "http://127.0.0.1:1/unused".to_owned(),
+                    ),
+                    Plain,
+                )
+            })
+            .nearby(1024);
+            File::detect(&download, reach)
+        };
+        assert!(file.is_some());
+
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            "vbr".to_owned(),
+            duration,
+            download.clone(),
+            file,
+        ));
+        let handle = Interrupter::Progressive(progressive);
+        let seek = handle.prepare_seek();
+        let opener = std::thread::spawn(move || seek.open(duration / 2));
+        download.push(&second_half);
+        download.finish_test(None);
+
+        let mut decoder = opener.join().unwrap().unwrap();
+        assert_eq!(range_starts.load(Ordering::SeqCst), 0);
+        let mut drained = 0usize;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        // True midpoint leaves ~100 frames (~230,400 samples); a linear byte guess would jump
+        // into the 192 kbps half and leave only ~67 frames (~154,000 samples).
+        assert!(
+            (215_000..235_000).contains(&drained),
+            "unexpected remaining sample count: {drained}"
+        );
+        assert!(!decoder.is_interrupted());
+        assert!(decoder.error().is_none());
+
+        // Seeking past what has arrived counts samples cancellably without starting a range fetch.
+        let cancel_starts = Arc::new(AtomicUsize::new(0));
+        let stalled = Stream::manual(Plain, Some(total_len));
+        stalled.push(&first_half);
+        let stalled_file = {
+            let _entered = runtime.enter();
+            let starts = cancel_starts.clone();
+            let reach = Reach::new("test", "vbr-cancel", move |_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                (
+                    Address::new(
+                        "test",
+                        reqwest::Client::new(),
+                        "http://127.0.0.1:1/unused".to_owned(),
+                    ),
+                    Plain,
+                )
+            })
+            .nearby(1024);
+            File::detect(&stalled, reach)
+        };
+        let stalled_progressive = Arc::new(Progressive::new(
+            "test",
+            "vbr-cancel".to_owned(),
+            duration,
+            stalled,
+            stalled_file,
+        ));
+        let cancel = stalled_progressive.current_cancel();
+        let stalled_handle = Interrupter::Progressive(stalled_progressive);
+        let seek = stalled_handle.prepare_seek();
+        let blocked = std::thread::spawn(move || seek.open(Duration::from_secs(4)));
+        let started = Instant::now();
+        while !cancel.is_waiting() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        stalled_handle.interrupt();
+        assert!(blocked.join().unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(cancel_starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ranged_read_disconnect_reaches_decoded_error_for_active_reader() {
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let total_frames = 400usize;
+        let duration = Duration::from_secs_f64(total_frames as f64 * 1152.0 / 44_100.0);
+        let total_bytes = ((total_frames + 1) * 417) as u64;
+        let mut head = linear_xing_frame(total_frames as u32, total_bytes as u32);
+        head.extend(mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, 40));
+        let seek_at = duration / 2;
+
+        // 1. Active ranged reader disconnects while main completes cleanly.
+        let main = Stream::manual(Plain, Some(total_bytes));
+        main.push(&head);
+        let layout = mp3::Layout::measure(&main, duration).unwrap();
+        let from = layout.byte(seek_at);
+        let ahead = Stream::manual(Plain, None);
+        ahead.push(&mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, 100));
+        let file = {
+            let _entered = runtime.enter();
+            let reach = Reach::new("test", "ranged-fail", move |_| {
+                (
+                    Address::new(
+                        "test",
+                        reqwest::Client::new(),
+                        "http://127.0.0.1:1/unused".to_owned(),
+                    ),
+                    Plain,
+                )
+            })
+            .nearby(1024);
+            *lock(&reach.ahead) = Some(Ahead {
+                stream: ahead.clone(),
+                head: layout.head,
+                from,
+            });
+            File::detect(&main, reach).unwrap()
+        };
+        let handle = Interrupter::Progressive(Arc::new(Progressive::new(
+            "test",
+            "ranged-fail".to_owned(),
+            duration,
+            main.clone(),
+            Some(file),
+        )));
+        let mut decoder = handle.prepare_seek().open(seek_at).unwrap();
+        let first = decoder.take(4096, 1.0, Vec::new());
+        assert_eq!(first.len(), 4096);
+        assert!(decoder.error().is_none());
+
+        main.finish_test(None);
+        ahead.finish_test(Some("ranged peer reset".to_owned()));
+
+        let mut drained = first.len();
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        assert!(
+            drained > 180_000,
+            "valid ranged samples must drain: {drained}"
+        );
+        assert!(!decoder.is_interrupted());
+        assert!(
+            decoder
+                .error()
+                .is_some_and(|reason| reason.contains("ranged peer reset")),
+            "expected ranged disconnect error, got: {:?}",
+            decoder.error()
+        );
+
+        // 2. Active ranged reader finishes cleanly even after main fails.
+        let broken_main = Stream::manual(Plain, Some(total_bytes));
+        broken_main.push(&head);
+        let healthy_ahead = Stream::manual(Plain, None);
+        healthy_ahead.push(&mp3_frames([0xff, 0xfb, 0x90, 0x00], 417, 100));
+        let file = {
+            let _entered = runtime.enter();
+            let reach = Reach::new("test", "ranged-ok", move |_| {
+                (
+                    Address::new(
+                        "test",
+                        reqwest::Client::new(),
+                        "http://127.0.0.1:1/unused".to_owned(),
+                    ),
+                    Plain,
+                )
+            })
+            .nearby(1024);
+            *lock(&reach.ahead) = Some(Ahead {
+                stream: healthy_ahead.clone(),
+                head: layout.head,
+                from,
+            });
+            File::detect(&broken_main, reach).unwrap()
+        };
+        let handle = Interrupter::Progressive(Arc::new(Progressive::new(
+            "test",
+            "ranged-ok".to_owned(),
+            duration,
+            broken_main.clone(),
+            Some(file),
+        )));
+        let mut decoder = handle.prepare_seek().open(seek_at).unwrap();
+        broken_main.finish_test(Some("main connection dropped".to_owned()));
+        healthy_ahead.finish_test(None);
+
+        let mut drained = 0usize;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        assert!(
+            drained > 180_000,
+            "healthy ranged samples must drain: {drained}"
+        );
+        assert!(!decoder.is_interrupted());
+        assert!(
+            decoder.error().is_none(),
+            "healthy active ranged reader must not inherit main failure: {:?}",
+            decoder.error()
         );
     }
 }

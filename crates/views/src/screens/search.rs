@@ -12,8 +12,8 @@ use i18n::t;
 use input::{SEARCH_CONTEXT, SearchQueue};
 use music::{Album, Playlist, SavedArtist, Track};
 use state::{
-    AlbumHit, Answer, ArtistHit, Genres, Hit, Kind, Listed, Network, Outside, Playback,
-    PlaylistHit, Search, Section, Sonora,
+    AlbumHit, Answer, ArtistHit, Genres, Hit, Kind, Network, Outside, Playback, PlaylistHit,
+    Search, Section, Sonora,
 };
 use ui::ActiveTheme as _;
 use ui::{
@@ -32,13 +32,12 @@ use crate::shared::menus::{Item, ItemMenu};
 use crate::shared::page::Page;
 use crate::shared::pins::Pinned as _;
 use crate::shared::shelves;
-use crate::shared::station_menu::station_menu;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 
 /// How tall the band is where results fade out as they scroll up under what sits above them.
 const FADE: Pixels = px(12.);
-/// How many songs and stations the All tab lists beside or under the best match.
+/// How many songs the All tab lists beside or under the best match.
 const ALL_SONGS: usize = 3;
 /// How much of the top band the best match takes beside the songs on a wide page.
 const BEST_SHARE: f32 = 0.4;
@@ -82,7 +81,7 @@ impl Filter {
     fn matches(self, kind: Kind) -> bool {
         match self {
             Self::All => true,
-            Self::Songs => matches!(kind, Kind::Song | Kind::Station),
+            Self::Songs => kind == Kind::Song,
             Self::Artists => kind == Kind::Artist,
             Self::Albums => kind == Kind::Album,
             Self::Playlists => kind == Kind::Playlist,
@@ -108,20 +107,12 @@ enum HitMenu {
     Album(AlbumHit),
     Playlist(PlaylistHit),
     Artist(ArtistHit),
-    Station(Listed),
 }
 
 impl HitMenu {
-    /// The menu target of `hit`. A station has one only while it is still listed, since its
-    /// menu changes and removes it.
-    fn of(hit: &Hit, cx: &App) -> Option<Self> {
+    /// The menu target of `hit`.
+    fn of(hit: &Hit) -> Option<Self> {
         match hit {
-            Hit::Station(station) => Sonora::global(cx)
-                .radio_stations
-                .read(cx)
-                .of(&station.track())
-                .cloned()
-                .map(Self::Station),
             Hit::Song(track) => Some(Self::Song(track.clone())),
             Hit::Album(album) => Some(Self::Album(album.clone())),
             Hit::Playlist(list) => Some(Self::Playlist(list.clone())),
@@ -184,7 +175,7 @@ impl AllGroups {
                 continue;
             }
             let (bucket, total, cap) = match hit.kind() {
-                Kind::Song | Kind::Station => (&mut songs, &mut total_songs, ALL_SONGS),
+                Kind::Song => (&mut songs, &mut total_songs, ALL_SONGS),
                 Kind::Artist => (&mut artists, &mut total_artists, columns),
                 Kind::Album => (&mut albums, &mut total_albums, columns),
                 Kind::Playlist => (&mut playlists, &mut total_playlists, columns),
@@ -663,12 +654,12 @@ impl SearchView {
             .update(cx, |playback, cx| playback.enqueue(track, cx));
     }
 
-    /// What choosing a hit does: a song or station pauses and resumes when it is the one
-    /// loaded and starts otherwise, and anything else opens its page. Either way the hit moves
-    /// to the top of the search history.
+    /// What choosing a hit does: a song pauses and resumes when it is the one loaded and starts
+    /// otherwise, and anything else opens its page. Either way the hit moves to the top of the
+    /// search history.
     fn open_hit(&mut self, hit: Hit, cx: &mut Context<Self>) {
         match hit {
-            Hit::Song(_) | Hit::Station(_) => hit.toggle(&self.playback, cx),
+            Hit::Song(_) => hit.toggle(&self.playback, cx),
             Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) => {
                 hit.remember(cx);
                 hit.open_page(cx);
@@ -744,16 +735,14 @@ impl SearchView {
             .when_some(self.transport(hit, me, cx), |card, (playing, play)| {
                 card.play(playing, play)
             })
-            .when_some(HitMenu::of(hit, cx), |card, target| {
-                card.menu(menu(target, me))
-            })
+            .when_some(HitMenu::of(hit), |card, target| card.menu(menu(target, me)))
             .chosen(chosen)
             .aria_position_in_set(index + 1)
             .aria_size_of_set(total)
             .when(chosen, |card| card.aria_active_descendant())
     }
 
-    /// Whether `hit` is the song or station loaded in the player now, playing or paused.
+    /// Whether `hit` is the song loaded in the player now, playing or paused.
     fn current(&self, hit: &Hit) -> bool {
         hit.plays()
             .is_some_and(|id| Some(id) == self.playback_status.0)
@@ -763,9 +752,7 @@ impl SearchView {
     /// it would, and hands focus to the page.
     fn transport(&self, hit: &Hit, me: &WeakEntity<Self>, cx: &App) -> Option<(bool, Play)> {
         let playing = match hit {
-            Hit::Song(_) | Hit::Station(_) => {
-                self.current(hit) && self.playback_status.1 == Some(true)
-            }
+            Hit::Song(_) => self.current(hit) && self.playback_status.1 == Some(true),
             Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) => {
                 self.playback.read(cx).engaged(&hit.origin()?, cx)
             }
@@ -833,12 +820,6 @@ impl SearchView {
                 "icons/disc-3.svg",
             ),
             Hit::Playlist(list) => (Kind::Playlist, list.name.clone(), &[][..], "icons/list.svg"),
-            Hit::Station(station) => (
-                Kind::Station,
-                station.name.clone(),
-                &[][..],
-                "icons/radio.svg",
-            ),
         };
         let art = theme.metrics.cover
             * match wide {
@@ -853,7 +834,6 @@ impl SearchView {
             .cover(cover(hit))
             .fallback(fallback)
             .when(matches!(kind, Kind::Artist), Card::circle)
-            .when(matches!(kind, Kind::Station), Card::stops)
             .when(
                 matches!(hit, Hit::Song(track) if track.explicit),
                 Card::explicit,
@@ -889,7 +869,7 @@ impl SearchView {
             .when_some(hit.pin(), Pinnable::pin)
             .when(opens(hit), |card| card.press(pressed(hit, &me)))
             .when_some(hit.peek(), |card, peek| card.reads_ahead(peek))
-            .when_some(HitMenu::of(hit, cx), |card, target| {
+            .when_some(HitMenu::of(hit), |card, target| {
                 card.menu(menu(target, &me))
             })
             .description(noun);
@@ -946,7 +926,7 @@ impl SearchView {
             .into_any_element()
     }
 
-    /// The top songs (and radio stations) group on the All tab.
+    /// The top songs group on the All tab.
     fn all_songs_section(
         &self,
         songs: &[Hit],
@@ -955,7 +935,7 @@ impl SearchView {
         cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = songs_title(songs);
+        let title = t!("nav-songs");
         let me = cx.entity().downgrade();
         let total = songs.len();
         let list = div()
@@ -1156,7 +1136,7 @@ impl SearchView {
             .into_any_element()
     }
 
-    /// The virtualized Songs & radio stations tab, followed by outside song results.
+    /// The virtualized Songs tab, followed by outside song results.
     fn songs_results(&self, gutter: Sides, window: &Window, cx: &Context<Self>) -> AnyElement {
         let hits = Rc::new(self.filtered_hits(Filter::Songs, cx));
         let outside = self.outside(cx);
@@ -1164,7 +1144,7 @@ impl SearchView {
             return self.empty_results("search-songs", gutter, outside, cx);
         }
 
-        let label = songs_title(&hits);
+        let label = t!("nav-songs");
         let theme = *cx.theme();
         let row = snapped(theme.metrics.list_row, window);
         let total = hits.len();
@@ -1567,7 +1547,6 @@ impl Render for SearchView {
                     false,
                     cx,
                 ),
-                HitMenu::Station(listed) => station_menu(&listed, cx),
             };
 
             Popup::new(position, menu).on_close(cx.listener(|this, _, _, cx| {
@@ -1636,14 +1615,6 @@ fn sheet(
 
 fn is_wide(window: &Window, cx: &App) -> bool {
     Chrome::room(window, cx).fits(Room::Wide)
-}
-
-/// The heading for a songs section, naming radio stations too when any appear in `hits`.
-fn songs_title(hits: &[Hit]) -> SharedString {
-    match hits.iter().any(|hit| hit.kind() == Kind::Station) {
-        true => t!("search-songs-stations"),
-        false => t!("nav-songs"),
-    }
 }
 
 /// Every hit matching `filter`, keeping `best` in its category without duplicating `rest`.
@@ -1729,9 +1700,8 @@ fn opens(hit: &Hit) -> bool {
     !matches!(hit, Hit::Artist(artist) if artist.id.is_none())
 }
 
-/// What a press on the card of `hit` does: a song starts its radio and a station tunes in, each
-/// handing focus to the page, and anything else opens its page. The hit moves to the top of
-/// the search history.
+/// What a press on the card of `hit` does: a song starts its radio, handing focus to the page, and
+/// anything else opens its page. The hit moves to the top of the search history.
 fn pressed(
     hit: &Hit,
     me: &WeakEntity<SearchView>,
@@ -1742,7 +1712,7 @@ fn pressed(
     move |_, window, cx| {
         me.update(cx, |this, cx| {
             hit.enter(&this.playback, cx);
-            if matches!(hit, Hit::Song(_) | Hit::Station(_)) {
+            if matches!(hit, Hit::Song(_)) {
                 this.take_focus(window, cx);
             }
         })
@@ -1820,27 +1790,18 @@ fn cover(hit: &Hit) -> Option<String> {
         Hit::Artist(artist) => artist.cover.clone(),
         Hit::Album(album) => album.cover.clone(),
         Hit::Playlist(list) => list.cover.clone(),
-        Hit::Station(station) => station.cover.clone(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use music::{ItemId, RadioStation};
+    use music::ItemId;
 
     use super::*;
 
     fn song(name: &str) -> Hit {
         Hit::Song(Box::new(Track {
             name: name.to_owned(),
-            ..Default::default()
-        }))
-    }
-
-    fn station(name: &str) -> Hit {
-        Hit::Station(Box::new(RadioStation {
-            name: name.to_owned(),
-            address: format!("https://radio.example/{name}"),
             ..Default::default()
         }))
     }
@@ -1900,7 +1861,6 @@ mod tests {
         let rest = vec![
             song("s1"),
             song("s2"),
-            station("st1"),
             song("s3"),
             song("s4"),
             artist("a1"),

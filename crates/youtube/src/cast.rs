@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use mdns_sd::ServiceDaemon;
 use music::connect::{
-    Command, Connect, Device, Elsewhere, Event, Invite, Mode, QueuedTrack, Request, Roster,
-    Snapshot, Start,
+    Command, Connect, Device, Elsewhere, Event, Mode, QueuedTrack, Request, Roster, Snapshot, Start,
 };
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -79,7 +78,7 @@ pub(crate) fn start(remote: String, account: Option<Account>) -> Arc<Connect> {
         }
         .run(requests),
     );
-    Arc::new(connect.without_jams())
+    Arc::new(connect)
 }
 
 /// What the worker and its tasks share.
@@ -250,16 +249,7 @@ impl Worker {
                 }
             }
             Request::Control(device, command) => control(&self.shared, &device, command).await?,
-            Request::Peek(_) => {
-                self.shared.out.send(Event::Invite(None::<Invite>)).ok();
-            }
-            Request::Join(_) | Request::Start => {
-                self.shared.out.send(Event::JamFailed).ok();
-            }
-            Request::Leave => {
-                self.shared.out.send(Event::LeaveFailed).ok();
-            }
-            Request::Rename(_) | Request::Kick(_) | Request::Jump { .. } => {}
+            Request::Jump { .. } => {}
         }
         Ok(())
     }

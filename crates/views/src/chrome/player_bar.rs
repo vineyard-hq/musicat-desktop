@@ -21,10 +21,10 @@ use ui::{
 };
 
 use crate::chrome::Chrome;
+use crate::chrome::members;
 use crate::chrome::panels;
 use crate::chrome::sessions_button::SessionsButton;
 use crate::chrome::timeline::{Released, Timeline};
-use crate::chrome::{jam, members};
 use crate::shared::ahead::LinkAhead as _;
 use crate::shared::menus::ItemMenu;
 use crate::shared::now_playing::track_details;
@@ -178,16 +178,11 @@ impl PlayerBar {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<ShellSwap>(|_, cx| cx.notify()).detach();
         // The bar's buttons turn into tiles while the customize page shows, and any item it holds
-        // shows or lights as stations, sessions and listening along come and go.
+        // shows or lights as sessions and listening along come and go.
         cx.observe(&router::trail(cx), |_, _, cx| cx.notify())
             .detach();
         let sonora = Sonora::global(cx);
-        let (stations, session, listening) = (
-            sonora.radio_stations.clone(),
-            sonora.session.clone(),
-            sonora.listening.clone(),
-        );
-        cx.observe(&stations, |_, _, cx| cx.notify()).detach();
+        let (session, listening) = (sonora.session.clone(), sonora.listening.clone());
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe(&listening, |_, _, cx| cx.notify()).detach();
 
@@ -436,7 +431,14 @@ impl PlayerBar {
                 true => theme.popover,
                 false => theme.secondary,
             };
-            jam::stamp("now-playing-adder", &added, artwork, ring, window)
+            members::stamp(
+                "now-playing-adder",
+                &added,
+                artwork,
+                ring,
+                theme.primary,
+                window,
+            )
         });
         div()
             .id("now-playing-artwork")

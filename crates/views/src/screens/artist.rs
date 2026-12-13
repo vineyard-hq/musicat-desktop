@@ -449,7 +449,9 @@ impl ArtistView {
         // nothing for this to toggle.
         let session = Sonora::global(cx).session.read(cx);
         session.client_of(Shelf::of(&target.id))?;
-        if !session.saves(Shelf::of(&target.id), MediaKind::Artist) {
+        if target.id.soundcloud_id().is_some()
+            || !session.saves(Shelf::of(&target.id), MediaKind::Artist)
+        {
             return None;
         }
         let library = Sonora::global(cx).library.clone();

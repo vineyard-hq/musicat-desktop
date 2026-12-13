@@ -24,12 +24,10 @@ use state::{
 };
 
 use crate::chrome::panels;
-use crate::shared::cards::track_status;
 use crate::shared::menus::{ItemMenu, item_menu};
 use crate::shared::nav::nav_icon;
 use crate::shared::pins::{carried_track, leaving};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
-use crate::shared::station_menu::tune_all;
 
 /// The one drag list the pinned section keeps, so a pin dropped anywhere in it lands in order.
 const PINS: &str = "sidebar-pins";
@@ -99,8 +97,6 @@ impl SidebarLeft {
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         cx.observe(&pins, |_, _, cx| cx.notify()).detach();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
-        let stations = Sonora::global(cx).radio_stations.clone();
-        cx.observe(&stations, |_, _, cx| cx.notify()).detach();
         let session = Sonora::global(cx).session.clone();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         let chrome = super::Chrome::entity(cx);
@@ -637,16 +633,11 @@ impl SidebarLeft {
     ) -> AnyElement {
         let theme = *cx.theme();
         let accent = theme.sidebar_accent;
-        let destination = Destination::from(&pin);
-        // A station has no page of its own, so its row tunes in rather than opening one
-        let station = (pin.kind == PinKind::Station).then(|| Track {
-            id: Some(state::pinned_track(&pin)),
-            name: pin.title.clone(),
-            cover: pin.cover.as_deref().map(Into::into),
-            playable: true,
-            ..Track::default()
-        });
-        let active = station.is_none() && destination == self.trail.read(cx).current();
+        let legacy_station = pin.kind == PinKind::Station;
+        let destination = (!legacy_station).then(|| Destination::from(&pin));
+        let active = destination
+            .as_ref()
+            .is_some_and(|destination| *destination == self.trail.read(cx).current());
         let opened = pin.clone();
         let target = pin.clone();
         let drop_target = pin.clone();
@@ -663,18 +654,12 @@ impl SidebarLeft {
         };
 
         // a folder has no origin, so its row only opens
-        let origin = Origin::of_pin(&pin);
-        let (tuned, playing) = match (&station, &origin) {
-            (Some(track), _) => track_status(track, &self.playback, cx),
-            (None, Some(origin)) => (false, self.playback.read(cx).engaged(origin, cx)),
-            (None, None) => (false, false),
-        };
-        let plays = station.is_some() || origin.is_some();
+        let origin = (!legacy_station).then(|| Origin::of_pin(&pin)).flatten();
+        let playing = origin
+            .as_ref()
+            .is_some_and(|origin| self.playback.read(cx).engaged(origin, cx));
         let warmed = origin.clone();
-        let live = station.is_some();
-        let (started, pressed) = (station.clone(), station);
 
-        let folded = self.folded();
         let key = format!("{}-{}", pin.kind.key(), pin.id);
         let card = Card::new(SharedString::from(format!("pinned-{key}")), pin.label())
             .aria_description(i18n::lookup(pin.kind.key(), None))
@@ -682,23 +667,16 @@ impl SidebarLeft {
             .fallback(pin.kind.icon())
             .when(pin.kind.round(), Card::circle)
             .when(pin.kind == PinKind::Liked, Card::accent)
-            .when(live, Card::stops)
-            .when(folded, Card::glance)
+            .when(self.folded(), Card::glance)
             .when(pin.kind == PinKind::Folder && pin.cover.is_some(), |card| {
                 card.glyph(pin.kind.icon())
             })
-            .when(plays, |card| {
+            .when_some(origin, |card, origin| {
                 card.play(
                     playing,
-                    cx.listener(move |this, _, _, cx| match (&started, &origin) {
-                        (Some(track), _) if !tuned => tune_all(track, cx),
-                        (Some(_), _) => this
-                            .playback
-                            .update(cx, |playback, cx| playback.toggle_play(cx)),
-                        (None, Some(origin)) => this
-                            .playback
-                            .update(cx, |playback, cx| playback.toggle_origin(origin, cx)),
-                        (None, None) => {}
+                    cx.listener(move |this, _, _, cx| {
+                        this.playback
+                            .update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
                     }),
                 )
             })
@@ -715,17 +693,9 @@ impl SidebarLeft {
             .meta(caption(pin.kind.key(), marked, cx))
             .lit(active && !aimed, accent)
             .chosen(aimed)
-            // A folded row is only its cover, which opens the page, so a station there takes
-            // over the play control the cover drops: a tuned one pauses or stops.
-            .press(cx.listener(move |this, _, _, cx| {
-                match &pressed {
-                    Some(_) if folded && tuned => this
-                        .playback
-                        .update(cx, |playback, cx| playback.toggle_play(cx)),
-                    Some(track) => tune_all(track, cx),
-                    None => navigate(destination.clone(), cx),
-                }
-            }))
+            .when_some(destination, |card, destination| {
+                card.press(move |_, _, cx| navigate(destination.clone(), cx))
+            })
             .menu(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 this.track_menu.reset(cx);
                 this.context_menu = Some((opened.clone(), event.position));
@@ -817,7 +787,7 @@ impl SidebarLeft {
         let outside = Sonora::global(cx)
             .session
             .read(cx)
-            .features_of(Shelf::Streaming)
+            .features_of(shelf)
             .get::<dyn OutsideInPlaylists>();
         let pins = dragged.pins();
         pins.iter().all(|pin| pin.kind == PinKind::Song)
@@ -837,7 +807,7 @@ impl SidebarLeft {
         let outside = Sonora::global(cx)
             .session
             .read(cx)
-            .features_of(Shelf::Streaming)
+            .features_of(shelf)
             .get::<dyn OutsideInPlaylists>();
         let library = self.library.read(cx);
         let drop = prepare_playlist_drop(
@@ -1177,9 +1147,8 @@ fn chevron(open: bool) -> &'static str {
     }
 }
 
-/// Whether a dragged song pin can go into a playlist on `shelf`: a song on the same shelf, or an
-/// outside song whose full metadata came along when the streaming provider keeps outside songs of
-/// its service in playlists.
+/// A persisted pin loses its drag payload. Musicat can recover a SoundCloud
+/// song's metadata from the guest catalogue when adding it by id.
 fn song_accepted(song: &Pin, shelf: Shelf, takes_outside: impl Fn(&str) -> bool) -> bool {
     if song.kind != PinKind::Song {
         return false;
@@ -1188,9 +1157,14 @@ fn song_accepted(song: &Pin, shelf: Shelf, takes_outside: impl Fn(&str) -> bool)
     if Shelf::of_track(&id) == Some(shelf) {
         return true;
     }
+    let TrackId::Outside(outside) = id else {
+        return false;
+    };
     shelf == Shelf::Streaming
-        && carried_track(song).is_some()
-        && id.service().is_some_and(takes_outside)
+        && takes_outside(&outside.service)
+        && (carried_track(song).is_some()
+            || (outside.service == music::SOUNDCLOUD
+                && music::soundcloud_track(&outside.id).is_some()))
 }
 
 /// Result of partitioning a dropped song selection for a target playlist: the [`Addition`] to
@@ -1218,7 +1192,7 @@ fn prepare_playlist_drop(
             continue;
         }
         let id = state::pinned_track(song);
-        if holds(&id) || !seen.insert(id.clone()) {
+        if holds(&id) || !seen.insert(id.membership_key().into_owned()) {
             continue;
         }
         accepted.push((id, carried_track(song).cloned()));
@@ -1322,6 +1296,26 @@ mod tests {
         assert_eq!(names, ["Outside", "Native"]);
         assert_eq!(tracks[0].album.as_ref(), "Album Outside");
         assert_eq!(tracks[1].album.as_ref(), "Album Native");
+    }
+
+    #[test]
+    fn a_saved_soundcloud_pin_and_its_search_result_add_one_recording() {
+        let legacy = TrackId::outside(music::SOUNDCLOUD, "soundcloud:tracks:42");
+        let saved = song(legacy.clone(), "Pinned").payload(None);
+        let found = song(TrackId::outside(music::SOUNDCLOUD, "42"), "Search");
+        assert!(!song_accepted(&saved, Shelf::Streaming, |_| false));
+        let drop = prepare_playlist_drop(
+            &[saved, found],
+            Shelf::Streaming,
+            |service| service == music::SOUNDCLOUD,
+            |_| false,
+        );
+        assert_eq!(drop.rejected, 0);
+        let Addition::Songs(rows) = drop.addition else {
+            panic!("expected a guest song");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, Some(legacy));
     }
 
     #[test]

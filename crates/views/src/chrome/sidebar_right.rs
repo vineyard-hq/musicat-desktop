@@ -13,7 +13,7 @@ fn fills_content(width: Pixels) -> bool {
 }
 
 /// The right sidebar: the queue and the lyrics, which share one view, and the members of the
-/// session or Jam the listener is in.
+/// session the listener is in.
 pub(crate) struct SidebarRight {
     aside: Entity<Aside>,
     members: Entity<Members>,

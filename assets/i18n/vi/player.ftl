@@ -31,33 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = Còn { $time }
 devices-this-computer = Máy tính này
 devices-connecting = Đang kết nối…
-devices-jam-join = Tham gia Jam…
-devices-jam-join-title = Tham gia Jam
-devices-jam-join-detail = Dán liên kết mà bạn bè đã chia sẻ với bạn
-devices-jam-link-hint = Liên kết Jam
-devices-jam-start = Bắt đầu Jam
-devices-jam-copy = Sao chép liên kết Jam
-devices-jam-code-menu = Hiện mã QR
-devices-jam-code-title = Quét để tham gia Jam của { $host }
-devices-jam-code-title-anonymous = Quét để tham gia Jam
-devices-jam-code-close = Đóng
-devices-jam-leave = Rời Jam
-devices-jam-end = Kết thúc Jam
 devices-jam-host = Chủ phòng
 devices-jam-you = Bạn
 devices-jam-remove = Xóa
-devices-jam-people = { $count ->
-   *[other] { $count } người trong Jam này
-    }
 devices-jam-remove-member = Xóa { $name }
-devices-jam-invite-title = Tham gia Jam của { $host }?
-devices-jam-invite-title-anonymous = Tham gia Jam này?
-devices-jam-invite-detail = { $count ->
-   *[other] Đã có { $count } người trong Jam này.
-}
-devices-jam-invite-join = Tham gia
 player-sessions = Phiên nghe
-devices-spotify-jams = Spotify Jam
 devices-session-start = Bắt đầu phiên nghe
 devices-session-join = Tham gia phiên nghe…
 devices-session-join-title = Tham gia phiên nghe

@@ -3,24 +3,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use music::features::PlaylistVisibility;
 use music::{MusicApi, MusicProvider, ProviderSession};
-use spotify::SpotifyProvider;
 use youtube::YouTubeProvider;
 
 const NAME: &str = "Sonora live privacy test — safe to delete";
 const VERIFY_ATTEMPTS: usize = 30;
-
-#[tokio::test]
-#[ignore = "creates, changes, and deletes a playlist on the connected Spotify account"]
-async fn spotify_can_make_a_playlist_public_and_private() -> Result<()> {
-    let provider = SpotifyProvider::from_env();
-    let session = connected(&provider).await?;
-
-    let visibility = session
-        .features
-        .get::<dyn PlaylistVisibility>()
-        .context("the provider does not offer playlist visibility")?;
-    exercise_playlist_privacy(session.api.as_ref(), visibility.as_ref()).await
-}
 
 #[tokio::test]
 #[ignore = "creates, changes, and deletes a playlist on the connected YouTube Music account"]

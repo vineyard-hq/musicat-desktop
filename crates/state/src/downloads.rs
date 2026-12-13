@@ -1636,8 +1636,7 @@ impl Downloads {
     }
 
     /// Starts the next downloads in line, as many as may run at once, while there is an engine
-    /// to fetch through, a network to fetch from, and the engine can download at all. Soloist
-    /// cannot, so what waits stays queued while it plays.
+    /// to fetch through and a network to fetch from.
     fn pump(&mut self, cx: &mut Context<Self>) {
         if self.clearing.is_some()
             || Network::lost(cx)

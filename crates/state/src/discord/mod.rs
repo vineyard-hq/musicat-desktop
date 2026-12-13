@@ -11,8 +11,8 @@ use music::{ItemId, MediaKind, MusicProvider, Track, TrackId};
 use tokio::sync::watch;
 
 use crate::{
-    AppSettings, Cover, Devices, DiscordBadge, DiscordName, Io, Playback, Portraits, Session,
-    SessionEvent, Shelf, join,
+    AppSettings, Cover, DiscordBadge, DiscordName, Io, Playback, Portraits, Session, SessionEvent,
+    Shelf, join,
 };
 
 #[cfg(unix)]
@@ -58,11 +58,9 @@ pub(crate) fn attach(
     session: Entity<Session>,
     cover: Entity<Cover>,
     portraits: Entity<Portraits>,
-    devices: Entity<Devices>,
     cx: &mut App,
 ) {
-    let discord =
-        cx.new(|cx| Discord::new(playback, settings, session, cover, portraits, devices, cx));
+    let discord = cx.new(|cx| Discord::new(playback, settings, session, cover, portraits, cx));
     cx.set_global(Attached { _discord: discord });
 }
 
@@ -149,7 +147,6 @@ struct Discord {
     session: Entity<Session>,
     cover: Entity<Cover>,
     portraits: Entity<Portraits>,
-    devices: Entity<Devices>,
     sender: watch::Sender<Shown>,
     timing: Timing,
     io: Io,
@@ -203,7 +200,6 @@ impl Discord {
         session: Entity<Session>,
         cover: Entity<Cover>,
         portraits: Entity<Portraits>,
-        devices: Entity<Devices>,
         cx: &mut Context<Self>,
     ) -> Self {
         let io = Io::global(cx);
@@ -240,8 +236,6 @@ impl Discord {
         cx.observe(&cover, |this, _, cx| this.publish(cx)).detach();
         cx.observe(&portraits, |this, _, cx| this.publish(cx))
             .detach();
-        cx.observe(&devices, |this, _, cx| this.publish(cx))
-            .detach();
 
         Self {
             playback,
@@ -249,7 +243,6 @@ impl Discord {
             session,
             cover,
             portraits,
-            devices,
             sender,
             timing: Timing::default(),
             io,
@@ -416,17 +409,7 @@ impl Discord {
         if !playing && !settings.discord_show_paused() {
             return Shown::Off;
         }
-        // Spotify shows its own status on Discord while Connect plays, which a cast screen or a
-        // Jellyfin session does not, and the setting is offered for Spotify alone
         let session = self.session.read(cx);
-        let devices = self.devices.read(cx);
-        if settings.discord_hide_on_connect()
-            && session.provider_slug() == Some("spotify")
-            && (devices.publishing() || devices.steered().is_some())
-        {
-            return Shown::Off;
-        }
-
         let provider = track.id.as_ref().and_then(|id| session.provider_for(id));
         let named = provider.and_then(|provider| {
             listening(settings.discord_name(), track, provider.listening_to())

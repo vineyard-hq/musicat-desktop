@@ -1,19 +1,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use lyric_sources::{kugou, lrclib, lrcred, netease};
-use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery, MusicApi, Track, TrackKey};
-use spotify::{AuthConfig, SpotifyClient, auth};
-
-const SOURCES: [&str; 6] = [
-    "Spotify",
-    "YouTube Music",
-    "Apple Music",
-    "LrcLib",
-    "Kugou",
-    "NetEase",
-];
+use music::{
+    Lyrics, LyricsHit, LyricsProvider, LyricsQuery, MusicApi, MusicProvider, Track, TrackKey,
+};
+use youtube::{YouTubeClient, YouTubeProvider};
+use ytmusic::YtMusic;
 
 struct Measured {
     source: &'static str,
@@ -35,9 +29,8 @@ struct Row {
 }
 
 fn providers() -> Vec<Arc<dyn LyricsProvider>> {
-    let http = reqwest::Client::new();
+    let http = music::tls::client();
     vec![
-        Arc::new(spotify::SpotifyLyrics::from_env()),
         Arc::new(youtube::YouTubeLyrics::new()),
         Arc::new(lrcred::LrcRed::new(http.clone())),
         Arc::new(lrclib::LrcLib::new(http.clone())),
@@ -61,20 +54,26 @@ async fn main() -> Result<()> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(2000);
 
-    let session = auth::restore(&AuthConfig::from_env())
-        .await
-        .context("cannot restore the cached session")?
-        .context("no cached credentials; sign in with sonora first")?;
-    let client = Arc::new(SpotifyClient::new(session));
     let providers = providers();
 
     if let Ok(wanted) = std::env::var("FIND") {
+        let client = YouTubeClient::new(Arc::new(YtMusic::anonymous()));
         for track in client.search(&wanted).await?.into_iter().take(sample) {
             eprintln!("{} — {} ({:?})", track.name, track.artists, track.duration);
             inspect(&measure(&track, &providers).await);
         }
         return Ok(());
     }
+
+    let session = YouTubeProvider::new()
+        .restore()
+        .await
+        .context("cannot restore the cached session")?
+        .context("no cached YouTube Music credentials; sign in with sonora first")?;
+    if !session.authenticated {
+        bail!("YouTube Music restored a guest session, not an account");
+    }
+    let client = session.api;
 
     let started = Instant::now();
     let mut saved = client.saved_tracks().await?;
@@ -118,22 +117,21 @@ async fn main() -> Result<()> {
         rows.push(row);
     }
 
-    report(&rows);
+    report(&rows, &providers);
     csv(&rows)?;
     Ok(())
 }
 
 async fn measure(track: &Track, providers: &[Arc<dyn LyricsProvider>]) -> Row {
-    let id = track.provider_id().unwrap_or_default().to_owned();
     let query = LyricsQuery {
         title: track.name.clone(),
         artist: track.artists.to_string(),
         album: (!track.album.is_empty()).then(|| track.album.to_string()),
         duration: track.duration,
-        track: Some(TrackKey {
-            provider: "spotify",
-            kind: "spotify",
-            id: id.clone(),
+        track: track.provider_id().map(|id| TrackKey {
+            provider: "youtube",
+            kind: "youtube",
+            id: id.to_owned(),
         }),
     };
 
@@ -306,7 +304,7 @@ fn quantile(sorted: &[u128], part: f64) -> u128 {
     sorted[index]
 }
 
-fn report(rows: &[Row]) {
+fn report(rows: &[Row], providers: &[Arc<dyn LyricsProvider>]) {
     println!(
         "\n## per-provider latency (ms) over {} tracks\n",
         rows.len()
@@ -315,7 +313,8 @@ fn report(rows: &[Row]) {
         "| provider | p50 | p90 | max | usable | worded | synced | plain | winner | sole blocker |"
     );
     println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
-    for source in SOURCES {
+    for provider in providers {
+        let source = provider.name();
         let mut times: Vec<u128> = Vec::new();
         let mut useful = 0usize;
         let mut wins = 0usize;

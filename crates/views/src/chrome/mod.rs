@@ -1,6 +1,5 @@
 mod aside;
 mod downloads;
-pub(crate) mod jam;
 pub(crate) mod members;
 mod notice;
 mod output_picker;
@@ -20,7 +19,6 @@ mod toolbar;
 pub(crate) mod tools;
 
 pub(crate) use aside::{Aside, PerchMoved, VerseLook, verse, verse_gap, verse_sizes};
-pub(crate) use jam::{JamCode, JamInvite, JamJoin};
 pub(crate) use members::Members;
 pub(crate) use notice::AppNotice;
 pub(crate) use output_picker::OutputPicker;

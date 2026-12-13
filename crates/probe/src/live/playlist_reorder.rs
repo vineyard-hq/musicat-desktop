@@ -1,13 +1,8 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use apple::AppleProvider;
-use deezer::DeezerProvider;
-use jellyfin::JellyfinProvider;
 use music::features::PlaylistOrder;
 use music::{MusicApi, MusicProvider};
-use plex::PlexProvider;
-use tidal::TidalProvider;
 use youtube::YouTubeProvider;
 
 const NAME: &str = "Sonora live reorder test — safe to delete";
@@ -22,38 +17,6 @@ const VERIFY_ATTEMPTS: usize = 15;
 #[ignore = "creates, reorders, and deletes a playlist on the connected YouTube Music account"]
 async fn youtube_reorders_a_playlist_move_after_move() -> Result<()> {
     exercise(&YouTubeProvider::new(), "daft punk").await
-}
-
-#[tokio::test]
-#[ignore = "creates, reorders, and deletes a playlist on the connected Tidal account"]
-async fn tidal_reorders_a_playlist_move_after_move() -> Result<()> {
-    exercise(&TidalProvider::new(), "daft punk").await
-}
-
-#[tokio::test]
-#[ignore = "creates, reorders, and deletes a playlist on the connected Apple Music account"]
-async fn apple_reorders_a_playlist_move_after_move() -> Result<()> {
-    exercise(&AppleProvider::new(), "daft punk").await
-}
-
-#[tokio::test]
-#[ignore = "creates, reorders, and deletes a playlist on the connected Deezer account"]
-async fn deezer_reorders_a_playlist_move_after_move() -> Result<()> {
-    exercise(&DeezerProvider::new(), "daft punk").await
-}
-
-#[tokio::test]
-#[ignore = "creates, reorders, and deletes a playlist on the connected Jellyfin server; \
-            PROBE_QUERY names songs the server holds"]
-async fn jellyfin_reorders_a_playlist_move_after_move() -> Result<()> {
-    exercise(&JellyfinProvider::new(), &query()).await
-}
-
-#[tokio::test]
-#[ignore = "creates, reorders, and deletes a playlist on the connected Plex server; \
-            PROBE_QUERY names songs the server holds"]
-async fn plex_reorders_a_playlist_move_after_move() -> Result<()> {
-    exercise(&PlexProvider::new(), &query()).await
 }
 
 /// Fills a new playlist with six songs `query` finds, moves them ten times in a row the way the
@@ -140,8 +103,4 @@ async fn settled(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     bail!("playlist {playlist_id} lists {listed:?}, not {expected:?}")
-}
-
-fn query() -> String {
-    std::env::var("PROBE_QUERY").unwrap_or_else(|_| "tone".to_owned())
 }

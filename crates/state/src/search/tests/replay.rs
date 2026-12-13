@@ -306,14 +306,13 @@ fn replay(
     focus: Option<&ItemId>,
     is_target: impl Fn(&Hit) -> bool,
 ) -> (Vec<Hit>, Option<usize>, usize) {
-    let ranked = super::super::rank(&[library], &[], &[], &[], catalog, &HashMap::new(), query);
+    let ranked = super::super::rank(&[library], &[], &[], catalog, &HashMap::new(), query);
     let picks = shortlist(&ranked, 7, query, &catalog.albums, |hit| match hit {
         Hit::Song(t) => {
             t.id.as_ref()
                 .is_some_and(|id| library.iter().any(|k| k.id.as_ref() == Some(id)))
         }
         Hit::Artist(a) => a.saved > 0,
-        Hit::Station(_) => true,
         Hit::Album(_) | Hit::Playlist(_) => false,
     });
     let target = picks.iter().position(is_target).map(|i| i + 1);

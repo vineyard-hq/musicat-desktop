@@ -937,7 +937,7 @@ impl Playback {
         self.sync.progress_task = None;
         self.sync.debounce_task = None;
 
-        self.track = Some(self.on_air.reset(&track));
+        self.track = Some(track);
         self.intent = Intent::Pause;
         self.pressed = None;
         self.state = PlaybackState::Paused;

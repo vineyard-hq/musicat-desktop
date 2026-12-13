@@ -31,38 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = Pozostało { $time }
 devices-this-computer = Ten komputer
 devices-connecting = Łączenie…
-devices-jam-join = Dołącz do Jamu…
-devices-jam-join-title = Dołącz do Jamu
-devices-jam-join-detail = Wklej link udostępniony przez znajomego
-devices-jam-link-hint = Link do Jamu
-devices-jam-start = Rozpocznij Jam
-devices-jam-copy = Kopiuj link do Jamu
-devices-jam-code-menu = Pokaż kod QR
-devices-jam-code-title = Zeskanuj, aby dołączyć do Jamu użytkownika { $host }
-devices-jam-code-title-anonymous = Zeskanuj, aby dołączyć do Jamu
-devices-jam-code-close = Zamknij
-devices-jam-leave = Opuść Jam
-devices-jam-end = Zakończ Jam
 devices-jam-host = Gospodarz
 devices-jam-you = Ty
 devices-jam-remove = Usuń
-devices-jam-people = { $count ->
-    [one] { $count } osoba w tym Jamie
-    [few] { $count } osoby w tym Jamie
-    [many] { $count } osób w tym Jamie
-   *[other] { $count } osób w tym Jamie
-    }
 devices-jam-remove-member = Usuń { $name }
-devices-jam-invite-title = Dołączyć do Jamu użytkownika { $host }?
-devices-jam-invite-title-anonymous = Dołączyć do tego Jamu?
-devices-jam-invite-detail = { $count ->
-    [one] { $count } osoba jest już w tym Jamie.
-    [few] { $count } osoby są już w tym Jamie.
-   *[other] { $count } osób jest już w tym Jamie.
-}
-devices-jam-invite-join = Dołącz
 player-sessions = Sesje
-devices-spotify-jams = Jamy Spotify
 devices-session-start = Rozpocznij Sesję
 devices-session-join = Dołącz do Sesji…
 devices-session-join-title = Dołącz do Sesji

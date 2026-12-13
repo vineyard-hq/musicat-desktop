@@ -4,10 +4,9 @@ use i18n::t;
 use input::ShowMembers;
 use music::connect::{DeviceKind, Elsewhere};
 use state::{Devices, Listening, Sonora};
-use ui::{ActiveTheme as _, Menu, MenuItem, Picker, Popovers, Spin, Spinner, SubmenuState, Text};
+use ui::{ActiveTheme as _, MenuItem, Picker, Popovers, Spin, Spinner, Text};
 
-use crate::chrome::jam;
-use crate::chrome::members::gathered;
+use crate::chrome::members;
 
 /// The key of the button's popover among the popovers it belongs to.
 const KEY: &str = "sessions";
@@ -16,15 +15,12 @@ const MEMBER_FACES: usize = 3;
 const MEMBER_FACE: f32 = 0.7;
 
 /// The player bar's Sessions button, for listening elsewhere and together: the account's other
-/// devices and the Jam when the provider has a device network the listener keeps on, and Sonora
-/// Sessions on every streaming provider. It draws nothing while no streaming provider is signed
-/// in.
+/// devices when the provider has a device network the listener keeps on, and Sonora Sessions on
+/// every streaming provider. It draws nothing while no streaming provider is signed in.
 pub(crate) struct SessionsButton {
     devices: Entity<Devices>,
     listening: Entity<Listening>,
     popovers: Popovers,
-    /// The Spotify Jams submenu, kept between frames so it stays open under the pointer.
-    jams: SubmenuState,
     /// Turns the button's icon while playback is being handed to another device.
     spin: Spin,
 }
@@ -40,7 +36,6 @@ impl SessionsButton {
             devices,
             listening,
             popovers: Popovers::default(),
-            jams: SubmenuState::default(),
             spin: Spin::default(),
         }
     }
@@ -50,8 +45,7 @@ impl SessionsButton {
         self.popovers.shows(KEY)
     }
 
-    /// The account's other devices, with the one that plays marked. The paired Soloist player is
-    /// this computer, so it never shows among them.
+    /// The account's other devices, with the one that plays marked.
     fn connect_items(&self, elsewhere: Option<&Elsewhere>, cx: &App) -> Vec<MenuItem> {
         let state = self.devices.read(cx);
         let theme = cx.theme();
@@ -59,19 +53,7 @@ impl SessionsButton {
         let devices = self.devices.clone();
 
         let mut items = Vec::new();
-        if state.observes() {
-            // Soloist plays as this computer, so it is only offered to bring playback back here
-            if elsewhere.is_some() {
-                items.push(
-                    MenuItem::new("device-here", t!("devices-this-computer"))
-                        .icon(icon(DeviceKind::Computer))
-                        .on_click({
-                            let devices = devices.clone();
-                            move |_, _, cx| devices.update(cx, |devices, cx| devices.take_back(cx))
-                        }),
-                );
-            }
-        } else if state.can_transfer_here() {
+        if state.can_transfer_here() {
             items.push(
                 MenuItem::new("device-here", t!("devices-this-computer"))
                     .icon(icon(DeviceKind::Computer))
@@ -115,83 +97,18 @@ impl SessionsButton {
         items
     }
 
-    /// The Spotify Jam's items, folded into one submenu so they do not crowd the session's.
-    fn jam_item(&self, cx: &App) -> MenuItem {
-        let state = self.devices.read(cx);
-        let devices = self.devices.clone();
-        let mut entries = Vec::new();
-        match state.jam() {
-            Some(jam) => {
-                if let Some(link) = jam.link.clone() {
-                    entries.push(
-                        MenuItem::new("jam-code", t!("devices-jam-code-menu"))
-                            .icon("icons/qr-code.svg")
-                            .on_click({
-                                let devices = devices.clone();
-                                move |_, _, cx| {
-                                    devices.update(cx, |devices, cx| devices.show_code(true, cx))
-                                }
-                            }),
-                    );
-                    entries.push(
-                        MenuItem::new("jam-copy", t!("devices-jam-copy"))
-                            .icon("icons/copy.svg")
-                            .on_click(move |_, _, cx| jam::copy_link(&link, cx)),
-                    );
-                }
-                entries.push(
-                    MenuItem::new(
-                        "jam-leave",
-                        match jam.owner {
-                            true => t!("devices-jam-end"),
-                            false => t!("devices-jam-leave"),
-                        },
-                    )
-                    .icon("icons/log-out.svg")
-                    .on_click(move |_, _, cx| devices.update(cx, |devices, cx| devices.leave(cx))),
-                );
-            }
-            None => {
-                entries.push(
-                    MenuItem::new("jam-start", t!("devices-jam-start"))
-                        .icon("icons/users-round-collaboration.svg")
-                        .on_click({
-                            let devices = devices.clone();
-                            move |_, _, cx| devices.update(cx, |devices, _| devices.start_jam())
-                        }),
-                );
-                entries.push(
-                    MenuItem::new("jam-join", t!("devices-jam-join"))
-                        .icon("icons/link.svg")
-                        .on_click(move |_, _, cx| {
-                            devices.update(cx, |devices, cx| devices.show_join(true, cx))
-                        }),
-                );
-            }
-        }
-        MenuItem::new("spotify-jams", t!("devices-spotify-jams"))
-            .icon("icons/spotify.svg")
-            .submenu(
-                Menu::new("spotify-jams-menu")
-                    .w(Picker::WIDE)
-                    .items(entries),
-                self.jams.clone(),
-            )
-    }
-
-    /// Opens the Members panel, with the first faces of the people in the session or Jam at the
-    /// end of the row. `None` while the listener is in neither.
+    /// Opens the Members panel, with the first faces of the people in the session at the end of
+    /// the row. `None` while the listener is not in one.
     fn members_item(&self, window: &Window, cx: &App) -> Option<MenuItem> {
-        let people = gathered(cx);
+        let people = members::gathered(cx);
         if people.is_empty() {
             return None;
         }
         let theme = *cx.theme();
-        let faces = jam::faces(
+        let faces = members::faces(
             &people,
             MEMBER_FACES,
             theme.metrics.control_small * MEMBER_FACE,
-            0.,
             window,
             &theme,
         );
@@ -255,12 +172,6 @@ impl Render for SessionsButton {
             return div().into_any_element();
         }
 
-        // An item of the submenu closes the whole menu with the pointer still over it, which
-        // the submenu never hears of, so it would come back open the next time.
-        if !self.popovers.shows(KEY) {
-            self.jams.reset();
-        }
-
         let theme = *cx.theme();
         let elsewhere = state.elsewhere().cloned().filter(|_| connect);
         let together = listening.room().is_some();
@@ -271,14 +182,11 @@ impl Render for SessionsButton {
         if !items.is_empty() {
             items.push(MenuItem::separator("session-separator"));
         }
-        if connect && state.jams() {
-            items.push(self.jam_item(cx));
-        }
         items.extend(self.members_item(window, cx));
         items.extend(self.session_items(cx));
-        // an accent dot over the icon says a session or a Jam is under way, or that playback is on
-        // another device
-        let busy = together || state.jam().is_some_and(|_| connect) || elsewhere.is_some();
+        // an accent dot over the icon says a session is under way, or that playback is on another
+        // device
+        let busy = together || elsewhere.is_some();
 
         // while playback is handed to another device the button turns a loader, and otherwise
         // wears the icon of the device that plays

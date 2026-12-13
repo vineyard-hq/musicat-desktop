@@ -104,12 +104,6 @@ pub(in crate::screens::settings) fn preview(
         .map(|provider| provider.name())
         .or_else(|| session.provider_name());
 
-    // Soloist plays Spotify on its own, so the path skips Sonora's equalizer and resampler
-    let direct = match &track {
-        Some(track) => track.direct,
-        None => view.soloist_plays(cx),
-    };
-
     let mut steps = Vec::new();
     steps.push(Step {
         icon: slug.map_or("icons/music.svg", |slug| ProviderMark::of(slug).logo()),
@@ -133,15 +127,7 @@ pub(in crate::screens::settings) fn preview(
             detail: gain.map(|db| t!("unit-db", value = signed(db))),
         });
     }
-    if direct {
-        steps.push(Step {
-            icon: "icons/headphones.svg",
-            tint: None,
-            label: t!("settings-signal-soloist"),
-            detail: None,
-        });
-    }
-    if view.equalizer.read(cx).enabled() && !direct {
+    if view.equalizer.read(cx).enabled() {
         steps.push(Step {
             icon: "icons/sliders-horizontal.svg",
             tint: None,
@@ -158,20 +144,15 @@ pub(in crate::screens::settings) fn preview(
         });
     }
     let outputs = view.outputs.read(cx);
-    let device = outputs.current().filter(|_| !direct);
-    let listed = |id: &str| {
+    let device = outputs.current();
+    let label = device.map(|device| {
         outputs
             .devices()
             .iter()
-            .find(|option| option.id == id)
+            .find(|option| option.id == device.id)
             .map(|option| option.label.clone())
-    };
-    // Soloist plays on the picked device when it can share it and the device is there, and on
-    // the system's default otherwise
-    let label = match device {
-        Some(device) => Some(listed(&device.id).unwrap_or_else(|| device.name.clone())),
-        None => outputs.shared().filter(|_| direct).and_then(listed),
-    };
+            .unwrap_or_else(|| device.name.clone())
+    });
     steps.push(Step {
         icon: "icons/speaker.svg",
         tint: None,

@@ -10,23 +10,23 @@ use gpui::{
     div, point, px,
 };
 use i18n::{Language, t};
-use input::{CHECKLIST_CONTEXT, SEARCH_CONTEXT};
+use input::SEARCH_CONTEXT;
 use music::SignInPrompt;
 use router::{Destination, SettingsPage, SettingsTab, navigate};
 use state::{
-    AppSettings, Contributors, DownloadsChanged, Drm, Equalizer, Io, Outputs, Playback, Scan,
-    Scrobbling, Session, SessionState, Sleep, Soloist, Sonora, Updates,
+    AppSettings, Contributors, DownloadsChanged, Equalizer, Io, Outputs, Playback, Scan,
+    Scrobbling, Session, SessionState, Sleep, Sonora, Updates,
 };
 use ui::FocusAfterFrame as _;
 use ui::{
-    Activate, ActiveTheme as _, Card, Cascade, Deck, Dismiss, Dropdown, Input, Label, Lazy,
-    Popovers, Scrollbar, ScrubberState, SelectNext, SelectPrevious, Spin, Submit, Unfold, Vacancy,
+    ActiveTheme as _, Card, Cascade, Deck, Dismiss, Dropdown, Input, Label, Lazy, Popovers,
+    Scrollbar, ScrubberState, SelectNext, SelectPrevious, Spin, Submit, Unfold, Vacancy,
     ease_out_quad, paced, snapped,
 };
 
 use crate::chrome::{Chrome, OutputPicker};
 use crate::shared::part::Part;
-use crate::shared::popups::{Credentials, SearchPopup};
+use crate::shared::popups::SearchPopup;
 use crate::shared::text;
 
 mod about;
@@ -46,7 +46,6 @@ mod preview;
 mod rows;
 mod scrobbling;
 mod sound;
-mod stations;
 mod storage;
 mod studio;
 mod themes;
@@ -91,9 +90,6 @@ enum Slot {
     Accounts,
     AccountsLink,
     LocalFolder,
-    /// The row that opens the radio stations page, saying how many stations there are.
-    RadioLink,
-    SubsonicLibrary,
     /// Opens the Musicat account's own settings in the browser.
     ManageAccount,
     /// Toggles syncing playback history and queue continuation across Musicat devices.
@@ -101,8 +97,6 @@ enum Slot {
     /// Logs the Musicat account out, as the account button's menu does.
     SignOut,
     Folders,
-    /// The radio stations page's list with its add, import and export buttons.
-    Stations,
     /// The row that opens the owner's uploads, saying what waits there.
     UploadsLink,
     /// The uploads page: the queue by album with its buttons.
@@ -149,6 +143,7 @@ enum Slot {
     KeepTracks,
     CacheSize,
     CacheUsage,
+    RetiredPlayer,
     DownloadsUsage,
     OfflineMode,
     OpenDownloads,
@@ -157,17 +152,13 @@ enum Slot {
     StreamQuality,
     StreamFormat,
     StreamBitrate,
-    Widevine,
-    Soloist,
     OutputDevice,
     OutputFailure,
     SampleRate,
     Buffer,
     MatchRate,
     Equalizer,
-    SpotifyConnect,
-    SpotifyConnectName,
-    SpotifyConnectCustom,
+    YouTubeCast,
     /// The Discord status drawn as Discord shows it, changed by clicking its parts.
     Discord,
     /// The status's choices the card cannot show, as chips under it.
@@ -269,8 +260,7 @@ pub struct SettingsView {
     /// Measures the cache and the downloads again every so often while the storage section's
     /// tab is on screen, since tracks are kept and evicted as they play. None on every other page.
     storage: Option<Task<()>>,
-    drm: Entity<Drm>,
-    soloist: Entity<Soloist>,
+    retired_player: Vec<std::path::PathBuf>,
     equalizer: Entity<Equalizer>,
     settings: Entity<AppSettings>,
     outputs: Entity<Outputs>,
@@ -325,16 +315,11 @@ pub struct SettingsView {
     theme_variants: Option<String>,
     /// The user's theme family waiting for the user to confirm its deletion.
     deleting_theme: Option<String>,
-    /// The fields of a sign-in to a server of the user's own.
-    credentials: Credentials,
-    credentials_for: Option<&'static str>,
     secret: Entity<Input>,
     manual_secret: Option<(&'static str, &'static str)>,
     scrobbling: Entity<Scrobbling>,
     scrobble_first: Entity<Input>,
     scrobble_second: Entity<Input>,
-    /// The field for the custom name Sonora goes by in Spotify's device list.
-    connect_name: Entity<Input>,
     /// The address of the listener's own cover server for the Discord status.
     cover_server: Entity<Input>,
     /// The service whose link dialog is open, by slug.
@@ -354,22 +339,6 @@ pub struct SettingsView {
     /// session tears the old provider down and brings the new one up, which reports nothing
     /// active in between.
     chosen: Option<&'static str>,
-    /// Whether the library picker is up.
-    library_picker: bool,
-    /// The row the picker's keyboard cursor is on. `None` puts it on the choice in effect, which
-    /// is where it starts once the libraries arrive.
-    library_cursor: Option<usize>,
-    /// The option list's scroll position, moved to follow the cursor.
-    library_scroll: ScrollHandle,
-    /// The libraries the stored account reads, empty for the whole server, held so a render
-    /// never reads the stored account.
-    selected_libraries: Vec<music::Library>,
-    /// The libraries ticked in the open picker of a server that reads several at once, kept
-    /// only once the picker is saved.
-    library_draft: Vec<music::Library>,
-    /// The account the open picker lists the libraries of. The picker closes when the account
-    /// that can be limited changes under it, so its ticks never reach another account.
-    library_account: Option<&'static str>,
     languages: SearchPopup,
     typefaces: SearchPopup,
     typeface_faced: RefCell<HashSet<SharedString>>,
@@ -401,32 +370,20 @@ impl SettingsView {
     ) -> Self {
         let settings = Sonora::global(cx).settings.clone();
         let scrobbling = Sonora::global(cx).scrobbling.clone();
-        let drm = Sonora::global(cx).drm.clone();
         let equalizer = Sonora::global(cx).equalizer.clone();
         let outputs = Sonora::global(cx).outputs.clone();
-        let soloist = Sonora::global(cx).soloist.clone();
         let updates = Sonora::global(cx).updates.clone();
         cx.observe(&updates, |this, _, cx| this.remeasure(cx))
             .detach();
         let contributors = cx.new(|_| Contributors::default());
         cx.observe(&contributors, |this, _, cx| this.remeasure(cx))
             .detach();
-        cx.observe(&drm, |this, _, cx| this.remeasure(cx)).detach();
-        cx.observe(&soloist, |this, _, cx| this.remeasure(cx))
-            .detach();
         cx.observe(&equalizer, |this, _, cx| this.remeasure(cx))
             .detach();
         cx.observe(&outputs, |this, _, cx| this.remeasure(cx))
             .detach();
-        cx.observe(&session, |this, session, cx| {
-            // the library row follows the account in use, which may switch under the page
-            this.selected_libraries = session.read(cx).chosen_libraries();
-            if this.library_picker && session.read(cx).library_slug() != this.library_account {
-                this.close_library_picker(cx);
-            }
-            this.remeasure(cx);
-        })
-        .detach();
+        cx.observe(&session, |this, _, cx| this.remeasure(cx))
+            .detach();
         cx.observe(&scrobbling, |this, _, cx| this.remeasure(cx))
             .detach();
         cx.observe(&settings, |this, _, cx| {
@@ -442,10 +399,6 @@ impl SettingsView {
         let trail = router::trail(cx);
         cx.observe(&trail, |this, _, cx| this.poll_storage(cx))
             .detach();
-        cx.observe(&Sonora::global(cx).radio_stations.clone(), |this, _, cx| {
-            this.remeasure(cx)
-        })
-        .detach();
         cx.observe(&Sonora::global(cx).uploads.clone(), |this, _, cx| {
             this.remeasure(cx)
         })
@@ -496,17 +449,6 @@ impl SettingsView {
         })
         .detach();
 
-        let connect_name = cx.new(|cx| Input::new("settings-spotify-connect-name", cx).compact());
-        let custom = settings.read(cx).spotify_connect_custom_name().to_owned();
-        connect_name.update(cx, |input, cx| input.set_text(custom, cx));
-        cx.observe(&connect_name, |this, input, cx| {
-            let text = input.read(cx).text().to_owned();
-            this.settings.update(cx, |settings, cx| {
-                settings.set_spotify_connect_custom_name(text, cx)
-            });
-        })
-        .detach();
-
         let cover_server =
             cx.new(|cx| Input::new("settings-discord-cover-server-hint", cx).compact());
         let typed = settings.read(cx).discord_cover_server().to_owned();
@@ -519,7 +461,6 @@ impl SettingsView {
         let output_picker = cx.new(|cx| OutputPicker::new(outputs.clone(), popovers.clone(), cx));
         let previews = preview::Previews::new(cx);
 
-        let selected_libraries = session.read(cx).chosen_libraries();
         let mut this = Self {
             session,
             updates,
@@ -527,9 +468,8 @@ impl SettingsView {
             update_spin: RefCell::default(),
             upload_albums: RefCell::default(),
             storage: None,
+            retired_player: Vec::new(),
             playback,
-            drm,
-            soloist,
             equalizer,
             settings,
             outputs,
@@ -559,8 +499,6 @@ impl SettingsView {
             popovers,
             theme_variants: None,
             deleting_theme: None,
-            credentials: Credentials::new(cx),
-            credentials_for: None,
             secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
             manual_secret: None,
             sign_in_for: None,
@@ -568,16 +506,9 @@ impl SettingsView {
             grabbed: false,
             sign_in_running: false,
             chosen: None,
-            library_picker: false,
-            library_cursor: None,
-            library_scroll: ScrollHandle::new(),
-            selected_libraries,
-            library_draft: Vec::new(),
-            library_account: None,
             scrobbling,
             scrobble_first: cx.new(|cx| Input::new("common-api-key", cx)),
             scrobble_second: cx.new(|cx| Input::new("settings-scrobble-secret", cx)),
-            connect_name,
             cover_server,
             scrobble_prompt: None,
             languages,
@@ -595,9 +526,24 @@ impl SettingsView {
         this
     }
 
+    /// The folders may have been deleted while the file manager was in front.
+    pub(crate) fn refresh_retired_player(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            router::trail(cx).read(cx).current(),
+            Destination::Settings(_)
+        ) {
+            let folders = music::credentials::retired_player_folders();
+            if self.retired_player != folders {
+                self.retired_player = folders;
+                self.remeasure(cx);
+            }
+        }
+    }
+
     /// Starts measuring storage every [`STORAGE_POLL`] when the Playback tab comes on screen and
     /// stops when it leaves, so no other page wakes the app for it.
     fn poll_storage(&mut self, cx: &mut Context<Self>) {
+        self.refresh_retired_player(cx);
         let shown = router::trail(cx).read(cx).current();
         let playback =
             matches!(shown, Destination::Settings(page) if page.tab() == SettingsTab::Playback);
@@ -676,9 +622,6 @@ impl SettingsView {
         // a device plugged in since the list was read is only found by asking again
         if page.tab() == SettingsTab::Playback {
             self.outputs.update(cx, |outputs, cx| outputs.refresh(cx));
-        }
-        if page.tab() == SettingsPage::Providers.tab() {
-            self.selected_libraries = self.session.read(cx).chosen_libraries();
         }
         if !std::mem::take(&mut self.keep_search) {
             self.clear_search(cx);
@@ -925,8 +868,7 @@ impl SettingsView {
             SettingsPage::Keybinds => self.keybinds_groups(),
             SettingsPage::LyricsSources => self.lyrics_sources_groups(),
             SettingsPage::MusicFolders => self.music_folders_groups(),
-            SettingsPage::RadioStations => self.radio_stations_groups(),
-            SettingsPage::Accounts => self.accounts_page_groups(cx),
+            SettingsPage::Accounts => self.accounts_page_groups(),
             SettingsPage::ManageLibrary => self.manage_library_groups(cx),
             SettingsPage::Uploads => self.uploads_groups(cx),
         }
@@ -1070,7 +1012,7 @@ impl SettingsView {
     /// of searches.
     fn slot_meta(&self, slot: Slot, cx: &App) -> Option<(SharedString, SharedString)> {
         let meta = match slot {
-            Slot::Folders | Slot::Stations | Slot::AccountsLink | Slot::Uploads => return None,
+            Slot::Folders | Slot::AccountsLink | Slot::Uploads => return None,
             Slot::UploadsLink => (t!("settings-uploads"), t!("settings-uploads-detail")),
             Slot::Startup => (t!("settings-startup"), t!("settings-startup-detail")),
             Slot::LaunchAtLogin => (
@@ -1106,11 +1048,6 @@ impl SettingsView {
                     false => SharedString::default(),
                 },
             ),
-            Slot::RadioLink => (
-                t!("settings-radio-stations"),
-                t!("settings-radio-stations-detail"),
-            ),
-            Slot::SubsonicLibrary => (t!("settings-subsonic-library"), SharedString::default()),
             Slot::ManageAccount => (
                 t!("settings-account-manage"),
                 t!("settings-account-manage-detail"),
@@ -1274,6 +1211,10 @@ impl SettingsView {
                 },
             ),
             Slot::CacheSize => (t!("settings-cache-size"), t!("settings-cache-size-detail")),
+            Slot::RetiredPlayer => (
+                t!("settings-retired-player"),
+                t!("settings-retired-player-detail"),
+            ),
             Slot::CacheUsage => (
                 t!("settings-space-used"),
                 match self.session.read(cx).on_musicat() {
@@ -1313,8 +1254,6 @@ impl SettingsView {
             ),
             Slot::Sleep => (t!("settings-sleep"), t!("settings-sleep-detail")),
             Slot::StayAwake => (t!("settings-stay-awake"), t!("settings-stay-awake-detail")),
-            Slot::Widevine => (t!("settings-widevine"), self.widevine_detail(cx)),
-            Slot::Soloist => (t!("settings-soloist"), t!("settings-soloist-detail")),
             Slot::OutputDevice => (
                 t!("settings-output-device"),
                 t!("settings-output-device-detail"),
@@ -1360,27 +1299,9 @@ impl SettingsView {
                 t!("settings-lyrics-for-local-files"),
                 t!("settings-lyrics-for-local-files-detail"),
             ),
-            Slot::SpotifyConnect => match () {
-                () if connect::jellyfin(cx) => (
-                    t!("settings-jellyfin-remote"),
-                    t!("settings-jellyfin-remote-detail"),
-                ),
-                () if connect::youtube(cx) => (
-                    t!("settings-youtube-cast"),
-                    t!("settings-youtube-cast-detail"),
-                ),
-                () => (
-                    t!("settings-spotify-connect"),
-                    t!("settings-spotify-connect-detail"),
-                ),
-            },
-            Slot::SpotifyConnectName => (
-                t!("settings-spotify-connect-name"),
-                t!("settings-spotify-connect-name-detail"),
-            ),
-            Slot::SpotifyConnectCustom => (
-                t!("settings-spotify-connect-custom"),
-                t!("settings-spotify-connect-custom-detail"),
+            Slot::YouTubeCast => (
+                t!("settings-youtube-cast"),
+                t!("settings-youtube-cast-detail"),
             ),
             Slot::Discord => (
                 t!("settings-discord"),
@@ -1410,8 +1331,6 @@ impl SettingsView {
                     "settings-discord-upload-covers-detail",
                     "settings-artwork-for-local-files",
                     "settings-artwork-for-local-files-detail",
-                    "settings-discord-hide-on-connect",
-                    "settings-discord-hide-on-connect-detail",
                 ]
                 .map(|key| i18n::lookup(key, None).to_string())
                 .join(" ")
@@ -1462,13 +1381,10 @@ impl SettingsView {
             Slot::Accounts => div().into_any_element(),
             Slot::AccountsLink => self.accounts_link_row(window, cx),
             Slot::LocalFolder => self.local_folder_row(cx),
-            Slot::SubsonicLibrary => self.subsonic_library_row(cx),
             Slot::ManageAccount => self.manage_account_row(),
             Slot::PlaybackSync => self.playback_sync_row(cx),
             Slot::SignOut => self.sign_out_row(cx),
             Slot::Folders => self.folders(cx),
-            Slot::RadioLink => self.radio_link_row(cx),
-            Slot::Stations => self.stations(cx),
             Slot::UploadsLink => self.uploads_link_row(cx),
             Slot::Uploads => self.uploads(cx),
             Slot::Theme | Slot::Icons | Slot::Corners => div().into_any_element(),
@@ -1511,6 +1427,7 @@ impl SettingsView {
             Slot::KeepTracks => self.keep_tracks_row(cx),
             Slot::CacheSize => self.cache_size_row(window, cx),
             Slot::CacheUsage => self.cache_usage_row(cx),
+            Slot::RetiredPlayer => self.retired_player_row(cx),
             Slot::DownloadsUsage => self.downloads_usage_row(cx),
             Slot::OfflineMode => self.offline_mode_row(cx),
             Slot::OpenDownloads => self.open_downloads_row(cx),
@@ -1524,8 +1441,6 @@ impl SettingsView {
             Slot::SampleRate => self.sample_rate_row(cx),
             Slot::Buffer => self.buffer_row(cx),
             Slot::MatchRate => self.match_rate_row(cx),
-            Slot::Widevine => self.widevine_row(cx),
-            Slot::Soloist => self.soloist_row(cx),
             Slot::Equalizer => self.equalizer_row(cx),
             Slot::LyricsSources => self.lyrics_sources_row(cx),
             Slot::LyricsPriority => self.lyrics_priority(cx),
@@ -1534,9 +1449,7 @@ impl SettingsView {
             Slot::Karaoke => self.karaoke_lyrics_row(cx),
             Slot::Romanized => self.romanized_lyrics_row(cx),
             Slot::LyricsForLocal => self.lyrics_for_local_files_row(cx),
-            Slot::SpotifyConnect => self.spotify_connect_row(cx),
-            Slot::SpotifyConnectName => self.spotify_connect_name_row(cx),
-            Slot::SpotifyConnectCustom => self.spotify_connect_custom_row(cx),
+            Slot::YouTubeCast => self.youtube_cast_row(cx),
             Slot::Discord => self.discord_card(window, cx),
             Slot::DiscordOptions => self.discord_options(cx),
             Slot::DiscordCoverOfficial => self.discord_cover_official_row(cx),
@@ -2071,10 +1984,7 @@ impl Render for SettingsView {
 
         // only one of these is ever up: a prompt the sign-in raised hides the choice behind
         // it, and the choice holds the veil until that prompt arrives
-        let taken = accounts.is_some()
-            || code.is_some()
-            || manual_secret.is_some()
-            || self.credentials_for.is_some();
+        let taken = accounts.is_some() || code.is_some() || manual_secret.is_some();
         let sign_in_for = self.sign_in_for.filter(|_| !taken);
 
         // a dialog takes the key focus, since escape only reaches the page from inside it
@@ -2082,8 +1992,7 @@ impl Render for SettingsView {
         let dialog = taken
             || sign_in_for.is_some()
             || self.scrobble_prompt.is_some()
-            || theme_delete.is_some()
-            || self.library_picker;
+            || theme_delete.is_some();
         match (dialog, self.grabbed) {
             (true, false) => {
                 self.focus.focus_after_frame(window, cx);
@@ -2120,16 +2029,6 @@ impl Render for SettingsView {
                     cx.propagate();
                 }
             }))
-            // the library picker's keyboard: arrows walk the cursor and enter chooses, or on a
-            // server that reads several libraries space ticks and enter saves; a closed picker
-            // passes every one of these on untouched
-            .when(self.library_picker && self.reads_several(cx), |this| {
-                this.key_context(CHECKLIST_CONTEXT)
-            })
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.library_walk(1, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.library_walk(-1, cx)))
-            .on_action(cx.listener(|this, _: &Activate, _, cx| this.library_activate(cx)))
-            .on_action(cx.listener(|this, _: &Submit, _, cx| this.library_save(cx)))
             .when_some(accounts, |this, accounts| {
                 this.child(self.account_modal(accounts, cx).into_any_element())
             })
@@ -2139,9 +2038,6 @@ impl Render for SettingsView {
             .when_some(manual_secret, |this, (slug, provider)| {
                 this.child(self.secret_prompt(slug, provider, cx).into_any_element())
             })
-            .when(self.credentials_for.is_some(), |this| {
-                this.child(self.credentials_prompt(cx).into_any_element())
-            })
             .when_some(self.scrobble_prompt, |this, service| {
                 this.child(self.scrobble_modal(service, cx).into_any_element())
             })
@@ -2149,9 +2045,6 @@ impl Render for SettingsView {
                 this.child(self.sign_in_prompt(slug, provider, cx).into_any_element())
             })
             .when_some(theme_delete, |this, modal| this.child(modal))
-            .when(self.library_picker, |this| {
-                this.child(self.library_modal(cx).into_any_element())
-            })
     }
 }
 

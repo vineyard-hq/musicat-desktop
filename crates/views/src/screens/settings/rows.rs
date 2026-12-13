@@ -6,10 +6,7 @@ use gpui::{
     AnyElement, App, Div, ElementId, Hsla, PathBuilder, Pixels, SharedString, Window, canvas, div,
     point, px,
 };
-use i18n::t;
 use ui::{ActiveTheme as _, Button, Label, OptionCard, Picker, Room, SpokenLabel, Switch, TabBar};
-
-use super::SettingsView;
 
 /// How long the dashes of a dashed outline run, how far apart they stand, and how thick its
 /// line is.
@@ -17,7 +14,7 @@ const DASH: Pixels = px(6.);
 const DASH_GAP: Pixels = px(4.);
 const DASH_WIDTH: Pixels = px(1.);
 
-/// A setting label and control with optional hints, warning and live status. The label wraps
+/// A setting label and control with optional hints and live status. The label wraps
 /// rather than cuts, and where the column is too narrow for both on one line the control stands
 /// under the label, all but a switch, which always stays at the end of the line.
 /// The caller names and disables the control separately from the label.
@@ -25,7 +22,6 @@ const DASH_WIDTH: Pixels = px(1.);
 pub(crate) struct Row {
     title: SharedString,
     detail: Option<SharedString>,
-    warning: Option<SharedString>,
     status: Option<SharedString>,
     control: AnyElement,
     disabled: bool,
@@ -50,7 +46,6 @@ impl Row {
         Self {
             title,
             detail: None,
-            warning: None,
             status: None,
             control: control.into_any_element(),
             disabled: false,
@@ -104,13 +99,6 @@ impl Row {
         self
     }
 
-    /// Puts a warning about the setting behind a red mark before the control, for a setting
-    /// something else takes out of use.
-    pub(crate) fn warning(mut self, warning: SharedString) -> Self {
-        self.warning = Some(warning);
-        self
-    }
-
     /// Writes a live status in muted text under the label, for what the listener reads at a
     /// glance rather than looks up.
     pub(crate) fn status(mut self, status: SharedString) -> Self {
@@ -123,17 +111,6 @@ impl Row {
         self.disabled = disabled;
         self
     }
-
-    /// Mutes a setting Soloist takes out of use while `unavailable`, with the reason behind a
-    /// red mark before its control. The caller disables the control.
-    pub(crate) fn taken_by_soloist(self, unavailable: bool) -> Self {
-        match unavailable {
-            true => self
-                .disabled(true)
-                .warning(t!("settings-soloist-unavailable")),
-            false => self,
-        }
-    }
 }
 
 impl RenderOnce for Row {
@@ -141,7 +118,6 @@ impl RenderOnce for Row {
         let Self {
             title,
             detail,
-            warning,
             status,
             control,
             disabled,
@@ -161,13 +137,6 @@ impl RenderOnce for Row {
                 SharedString::from(format!("settings-row-detail-{title}")),
                 detail,
             )
-        });
-        let warning = warning.map(|warning| {
-            ui::Hint::new(
-                SharedString::from(format!("settings-row-warning-{title}")),
-                warning,
-            )
-            .warning()
         });
 
         div()
@@ -226,7 +195,6 @@ impl RenderOnce for Row {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .children(warning)
                     .child(control),
             )
     }
@@ -307,21 +275,6 @@ impl<V: Copy + 'static> RenderOnce for Stepper<V> {
                 .into_any_element(),
             None => steps.into_any_element(),
         }
-    }
-}
-
-impl SettingsView {
-    /// Whether Soloist plays Spotify right now, which takes some settings out of use.
-    pub(super) fn soloist_plays(&self, cx: &App) -> bool {
-        self.soloist.read(cx).plays(cx)
-    }
-
-    /// The note under a setting of Sonora's own sound path, which Soloist goes around. While
-    /// Soloist plays Spotify such a setting still reaches local files, so it stays in use and
-    /// says so. `None` while Soloist does not play.
-    pub(super) fn local_only(&self, cx: &App) -> Option<SharedString> {
-        self.soloist_plays(cx)
-            .then(|| t!("settings-soloist-local-only"))
     }
 }
 
