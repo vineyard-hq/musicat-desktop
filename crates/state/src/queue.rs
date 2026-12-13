@@ -235,6 +235,17 @@ impl Queue {
         self.edit(cx, |order| order.start(tracks, index, origin))
     }
 
+    /// Starts `tracks` in their given order without reshuffling or changing the shuffle setting,
+    /// for hand-queued or dropped songs starting playback from an idle queue.
+    pub(crate) fn start_ordered(
+        &mut self,
+        tracks: Vec<Track>,
+        origin: Option<Origin>,
+        cx: &mut Context<Self>,
+    ) -> Option<Track> {
+        self.edit(cx, |order| start_order_in_place(order, tracks, origin))
+    }
+
     /// Applies a remote queue window while keeping the current entry and playback position.
     /// `reach` says how much of this queue the window stands for, so what lies beyond it stays.
     /// The suggestions are reported like any other song, so one the window no longer names is
@@ -442,11 +453,31 @@ fn sync_stub(track: Track) -> Option<Stub> {
     })
 }
 
+/// Replaces `order` with `tracks` in their exact order without changing `order.shuffle()`.
+/// Leaves `order` untouched when `tracks` has no playable or identifiable opener.
+fn start_order_in_place(
+    order: &mut Order<Origin>,
+    tracks: Vec<Track>,
+    origin: Option<Origin>,
+) -> Option<Track> {
+    let included = |track: &Track| track.playable || track.id.is_some();
+    if !tracks.first().is_some_and(included) {
+        return None;
+    }
+    order.empty();
+    order.insert(
+        tracks.into_iter().filter(included),
+        origin,
+        QueuePlacement::End,
+    );
+    order.advance()
+}
+
 #[cfg(test)]
 mod tests {
     use music::{ContentKind, ItemId, RadioSeed, Track, TrackId};
 
-    use super::{Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, put_back_order};
+    use super::{Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, put_back_order, start_order_in_place};
 
     fn track(id: &str, content_kind: ContentKind) -> Track {
         Track {
@@ -455,6 +486,15 @@ mod tests {
             playable: true,
             content_kind,
             ..Default::default()
+        }
+    }
+
+    fn named_track(id: &str, name: &str) -> Track {
+        Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
         }
     }
 
@@ -693,5 +733,64 @@ mod tests {
         assert_eq!(history.rewind().unwrap().name, "seed-video");
         let looped: Vec<_> = history.tracks().map(|t| t.name.as_str()).collect();
         assert_eq!(looped, ["seed-video", "radio-audio"]);
+    }
+
+    #[test]
+    fn idle_ordered_start_preserves_displayed_order_with_shuffle_on() {
+        let displayed = vec![
+            named_track("1", "First"),
+            named_track("2", "Second"),
+            named_track("3", "Third"),
+            named_track("4", "Fourth"),
+            named_track("5", "Fifth"),
+            named_track("6", "Sixth"),
+        ];
+        // Repeat so an accidental shuffle cannot pass by chance.
+        for _ in 0..16 {
+            let mut order = Order::<Origin>::new(true);
+            let started = start_order_in_place(&mut order, displayed.clone(), None);
+            assert_eq!(started.as_ref().map(|t| t.name.as_str()), Some("First"));
+            assert!(order.shuffle());
+            assert!(!order.reordered());
+            assert_eq!(order.past().len(), 0);
+            assert_eq!(order.current().map(|t| t.name.as_str()), Some("First"));
+            let upcoming: Vec<&str> = order.upcoming().map(|t| t.name.as_str()).collect();
+            assert_eq!(upcoming, ["Second", "Third", "Fourth", "Fifth", "Sixth"]);
+
+            // Turning shuffle off afterwards keeps the dropped songs in order.
+            order.set_shuffle(false);
+            let after_unshuffle: Vec<&str> = order.upcoming().map(|t| t.name.as_str()).collect();
+            assert_eq!(
+                after_unshuffle,
+                ["Second", "Third", "Fourth", "Fifth", "Sixth"]
+            );
+        }
+    }
+
+    #[test]
+    fn idle_ordered_start_replaces_finished_queue_and_rejects_empty_input() {
+        let mut order = Order::<Origin>::new(true);
+        order.start(
+            vec![named_track("old-1", "Old 1"), named_track("old-2", "Old 2")],
+            0,
+            None,
+        );
+        order.advance();
+        order.finish();
+        assert!(order.current().is_none());
+        assert_eq!(order.past().len(), 2);
+
+        let rev = order.revision();
+        assert!(start_order_in_place(&mut order, Vec::new(), None).is_none());
+        assert_eq!(order.revision(), rev);
+        assert_eq!(order.past().len(), 2);
+
+        let dropped = vec![named_track("a", "Alpha"), named_track("b", "Beta"), named_track("c", "Gamma")];
+        let started = start_order_in_place(&mut order, dropped, None);
+        assert_eq!(started.as_ref().map(|t| t.name.as_str()), Some("Alpha"));
+        assert!(order.shuffle());
+        assert_eq!(order.past().len(), 0);
+        let upcoming: Vec<&str> = order.upcoming().map(|t| t.name.as_str()).collect();
+        assert_eq!(upcoming, ["Beta", "Gamma"]);
     }
 }

@@ -617,6 +617,16 @@ impl Origin {
         self.whence == Whence::Playlist && self.id == *id
     }
 
+    /// Whether this origin is the listener's Liked Songs collection.
+    fn is_saved(&self) -> bool {
+        self.whence == Whence::Saved
+    }
+
+    /// Whether this origin can have tracks withheld while a removal waits on an Undo toast.
+    fn has_withheld(&self) -> bool {
+        matches!(self.whence, Whence::Playlist | Whence::Saved)
+    }
+
     /// Loads the collection once for playback or queue placement, retaining radio continuation.
     /// `features` are those of the provider holding it. Without [`Radio`] a song collection is
     /// just the track itself, and a collection's radio cannot be had at all.
@@ -933,6 +943,8 @@ pub struct Playback {
     /// Monotonic token handed to each collection fetch so invalidated or superseded reads are
     /// ignored if they finish late.
     collect_token: u64,
+    /// Reject Liked Songs enqueue reads that overlap a confirmed removal.
+    saved_generation: u64,
     /// The collection last fetched for a play button, before or after its press.
     warm: Option<Warm>,
     enqueue: Option<Task<()>>,
@@ -1258,6 +1270,7 @@ impl Playback {
             fetch: None,
             sought: None,
             collect_token: 0,
+            saved_generation: 0,
             warm: None,
             enqueue: None,
             suggest: None,
@@ -1926,7 +1939,8 @@ impl Playback {
     }
 
     /// Replaces the queue with `tracks` and plays the one at `index` here from `at`, as another
-    /// device handed it over. A seek after `start` would be lost while the track loads.
+    /// device handed it over. A seek after `start` would be lost while the track loads. An
+    /// unplayable or offline-unreachable handover is rejected before replacing the local queue.
     pub(crate) fn start_at(
         &mut self,
         tracks: Vec<Track>,
@@ -1935,7 +1949,11 @@ impl Playback {
         at: Duration,
         cx: &mut Context<Self>,
     ) {
+        if !self.accept_start(&tracks, index, false, cx) {
+            return;
+        }
         self.fetch = None;
+        self.sought = None;
         let Some(track) = self
             .queue
             .update(cx, |queue, cx| queue.start(tracks, index, origin, cx))
@@ -2206,7 +2224,10 @@ impl Playback {
             return None;
         }
         if !playing {
-            self.begin(tracks, 0, origin, cx);
+            match origin {
+                None => self.begin_ordered(tracks, cx),
+                Some(origin) => self.begin(tracks, 0, Some(origin), cx),
+            };
             return None;
         }
         // In a Jam a song the listener queues names them, as it does for everyone else. A song
@@ -2525,6 +2546,15 @@ impl Playback {
         self.session.read(cx).features_of(shelf).clone()
     }
 
+    /// Identifies the last removal that could invalidate this collection read.
+    fn removal_generation(&self, origin: &Origin, cx: &App) -> Option<u64> {
+        match origin.whence {
+            Whence::Saved => Some(self.saved_generation),
+            Whence::Playlist => Some(playlist_removal_generation(&origin.id, cx)),
+            _ => None,
+        }
+    }
+
     /// Fetches tracks for the queue on the tokio runtime and places them on arrival, with a
     /// toast once they land or the fetch fails. One fetch runs at a time, and a second request
     /// while one runs is dropped before it shows anything. The tracks keep `origin` as the
@@ -2537,6 +2567,9 @@ impl Playback {
             Wanted::Collection(origin) => Some(origin.clone()),
             Wanted::Songs { .. } => None,
         };
+        let started_generation = origin
+            .as_ref()
+            .and_then(|origin| self.removal_generation(origin, cx));
         let source = match origin.as_ref().map(|origin| origin.whence) {
             Some(Whence::Album) => "album",
             Some(Whence::Playlist) => "playlist",
@@ -2578,9 +2611,21 @@ impl Playback {
                 match loaded {
                     Ok(Loaded::Collection(mut tracks)) => {
                         if let Some(origin) = origin.as_ref() {
+                            let current_generation = this.removal_generation(origin, cx);
+                            if playlist_enqueue_stale(started_generation, current_generation) {
+                                this.enqueue_from(
+                                    Wanted::Collection(origin.clone()),
+                                    placement,
+                                    cx,
+                                );
+                                return;
+                            }
                             exclude_withheld(origin, &mut tracks, cx);
                         }
                         let count = tracks.len();
+                        if count == 0 {
+                            return;
+                        }
                         let placed = this.place(tracks, origin, placement, cx);
                         if let Some(key) = placed.and_then(|placed| placed.toast(source)) {
                             Toasts::post(Toast::new(Outcome::Done, key).count(count), cx);
@@ -2648,6 +2693,9 @@ impl Playback {
     /// Drops any warmed playlist snapshot or in-flight read invalidated by a confirmed playlist
     /// edit, restarting a pressed fetch so the listener still starts the updated playlist.
     fn on_library_event(&mut self, event: &LibraryEvent, cx: &mut Context<Self>) {
+        if matches!(event, LibraryEvent::TrackUnsaved) {
+            self.saved_generation = self.saved_generation.wrapping_add(1);
+        }
         match invalidate_playlist_reads(
             event,
             self.fetch.is_some(),
@@ -2980,6 +3028,34 @@ impl Playback {
         self.dry = 0;
     }
 
+    /// Rejects a missing, unplayable or offline-unreachable start target before mutating the
+    /// queue, returning whether the start may proceed.
+    fn accept_start(
+        &mut self,
+        tracks: &[Track],
+        index: usize,
+        report_missing: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match check_start(tracks, index, |track| self.unreachable_reason(track, cx)) {
+            Ok(()) => true,
+            Err(StartRejection::Missing) => {
+                if report_missing {
+                    self.unavailable(None, cx);
+                }
+                false
+            }
+            Err(StartRejection::Unavailable(track)) => {
+                self.unavailable(Some(&track), cx);
+                false
+            }
+            Err(StartRejection::Unreachable(reason)) => {
+                Self::unreachable(reason, Start::Pick, cx);
+                false
+            }
+        }
+    }
+
     /// Starts a collection at `index` and returns whether the local queue took it. A remote start
     /// or an unavailable track leaves the local queue alone.
     fn begin(
@@ -2994,19 +3070,34 @@ impl Playback {
         if self.hand_over(&tracks, index, origin.as_ref(), cx) {
             return false;
         }
-        let selected = tracks.get(index);
-        // A track that cannot play here leaves the queue and whatever plays as they were.
-        if let Some(reason) = selected.and_then(|track| self.unreachable_reason(track, cx)) {
-            Self::unreachable(reason, Start::Pick, cx);
-            return false;
-        }
-        if let Some(track) = selected.filter(|track| !track.playable) {
-            self.unavailable(Some(track), cx);
+        if !self.accept_start(&tracks, index, true, cx) {
             return false;
         }
         let Some(track) = self
             .queue
             .update(cx, |queue, cx| queue.start(tracks, index, origin, cx))
+        else {
+            self.unavailable(None, cx);
+            return false;
+        };
+        self.leave_station();
+        self.play(&track, cx);
+        true
+    }
+
+    /// Starts `tracks` from the first song in their exact order without reshuffling or changing
+    /// the shuffle setting. Used when hand-queued or dropped songs start playback from an idle
+    /// queue.
+    fn begin_ordered(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) -> bool {
+        self.starts += 1;
+        if !self.accept_start(&tracks, 0, true, cx) {
+            return false;
+        }
+        self.fetch = None;
+        self.sought = None;
+        let Some(track) = self
+            .queue
+            .update(cx, |queue, cx| queue.start_ordered(tracks, None, cx))
         else {
             self.unavailable(None, cx);
             return false;
@@ -6506,15 +6597,65 @@ fn queue_pick(
     Some(QueuePick::Select(position))
 }
 
-/// Tracks currently withheld from `origin` while their playlist removal waits on an Undo toast.
-/// Empty for non-playlist origins or when no `Sonora` global is installed.
-fn withheld_for(origin: &Origin, cx: &App) -> HashSet<TrackId> {
-    if origin.whence != Whence::Playlist {
-        return HashSet::new();
+/// Why starting `tracks` at `index` must be rejected before mutating the local queue.
+#[derive(Debug, PartialEq)]
+enum StartRejection {
+    /// `index` is out of range for `tracks`.
+    Missing,
+    /// The selected track is not playable.
+    Unavailable(Box<Track>),
+    /// The selected track cannot be reached offline.
+    Unreachable(Unreachable),
+}
+
+/// Validates the track selected for a local queue start before the queue is replaced.
+fn check_start(
+    tracks: &[Track],
+    index: usize,
+    unreachable_reason: impl FnOnce(&Track) -> Option<Unreachable>,
+) -> Result<(), StartRejection> {
+    let Some(track) = tracks.get(index) else {
+        return Err(StartRejection::Missing);
+    };
+    if !track.playable {
+        return Err(StartRejection::Unavailable(Box::new(track.clone())));
     }
+    if let Some(reason) = unreachable_reason(track) {
+        return Err(StartRejection::Unreachable(reason));
+    }
+    Ok(())
+}
+
+/// The playlist's committed-removal generation from `Library`, or `0` when no `Sonora` global is
+/// installed.
+fn playlist_removal_generation(playlist: &ItemId, cx: &App) -> u64 {
     cx.try_global::<Sonora>()
-        .map(|sonora| sonora.library.read(cx).withheld(&origin.id))
+        .map(|sonora| sonora.library.read(cx).removal_generation(playlist))
         .unwrap_or_default()
+}
+
+/// Whether an in-flight playlist enqueue read overlapped a committed removal and must be rejected
+/// instead of placing potentially stale rows into the queue.
+fn playlist_enqueue_stale(
+    started_generation: Option<u64>,
+    current_generation: Option<u64>,
+) -> bool {
+    started_generation.is_some() && started_generation != current_generation
+}
+
+/// Tracks currently withheld from `origin` while their removal waits on an Undo toast.
+/// Empty for origins other than playlists and Liked Songs, or when no `Sonora` global is
+/// installed.
+fn withheld_for(origin: &Origin, cx: &App) -> HashSet<TrackId> {
+    let Some(sonora) = cx.try_global::<Sonora>() else {
+        return HashSet::new();
+    };
+    let library = sonora.library.read(cx);
+    match origin.whence {
+        Whence::Playlist => library.withheld(&origin.id),
+        Whence::Saved => library.withheld_saved(),
+        _ => HashSet::new(),
+    }
 }
 
 /// Removes tracks currently withheld from `origin` before they are played or queued.
@@ -6523,42 +6664,42 @@ fn exclude_withheld(origin: &Origin, tracks: &mut Vec<Track>, cx: &App) {
     drop_withheld(origin, tracks, &withheld);
 }
 
-/// Whether `track` is currently withheld from a playlist while its removal waits on its Undo
-/// toast. Always `false` for non-playlist origins.
+/// Whether `track` is currently withheld from a playlist or Liked Songs while its removal waits
+/// on its Undo toast. Always `false` for other origins.
 fn is_withheld(origin: &Origin, track: &Track, withheld: &HashSet<TrackId>) -> bool {
-    origin.whence == Whence::Playlist && track.id.as_ref().is_some_and(|id| withheld.contains(id))
+    origin.has_withheld() && track.id.as_ref().is_some_and(|id| withheld.contains(id))
 }
 
-/// Drops tracks currently withheld from a playlist while their removal waits on its Undo toast.
-/// Non-playlist origins are left untouched.
+/// Drops tracks currently withheld from a playlist or Liked Songs while their removal waits on
+/// its Undo toast. Other origins are left untouched.
 fn drop_withheld(origin: &Origin, tracks: &mut Vec<Track>, withheld: &HashSet<TrackId>) {
-    if origin.whence != Whence::Playlist || withheld.is_empty() {
+    if !origin.has_withheld() || withheld.is_empty() {
         return;
     }
     tracks.retain(|track| !is_withheld(origin, track, withheld));
 }
 
-/// Drops any warmed snapshot or in-flight read belonging to a playlist that `event` confirmed
-/// changed, leaving pending Undo holds intact so Undo can still restore the tracks.
+/// Drops any warmed snapshot or in-flight read belonging to a playlist or Liked Songs collection
+/// that `event` confirmed changed, leaving pending Undo holds intact so Undo can still restore the
+/// tracks.
 fn invalidate_playlist_reads<T>(
     event: &LibraryEvent,
     fetching: bool,
     warm: &mut Option<Warm<T>>,
     sought: &mut Option<Sought>,
 ) -> PlaylistInvalidation {
-    let Some(playlist) = crate::detail::edited(event) else {
-        return PlaylistInvalidation::None;
+    let matches = |origin: &Origin| match event {
+        LibraryEvent::TrackSaved | LibraryEvent::TrackUnsaved => origin.is_saved(),
+        _ => crate::detail::edited(event).is_some_and(|playlist| origin.is_playlist(playlist)),
     };
-    let dropped_warm = warm
-        .as_ref()
-        .is_some_and(|warm| warm.origin.is_playlist(playlist));
+    let dropped_warm = warm.as_ref().is_some_and(|warm| matches(&warm.origin));
     if dropped_warm {
         *warm = None;
     }
     let matches_sought = fetching
         && sought
             .as_ref()
-            .is_some_and(|sought| sought.origin.is_playlist(playlist));
+            .is_some_and(|sought| matches(&sought.origin));
     if !matches_sought {
         return match dropped_warm {
             true => PlaylistInvalidation::DroppedWarm,
@@ -6584,10 +6725,11 @@ mod tests {
 
     use super::{
         DEFAULT_UNMUTE_VOLUME, Lane, LibraryEvent, LiveClock, MuteMemory, Origin,
-        PlaylistInvalidation, QueuePick, QueuePosition, Sought, SwitchedOff, Unreachable,
-        VOLUME_STEP, Warm, drop_withheld, gain, invalidate_playlist_reads, is_withheld,
-        may_request, partition_dropped_songs, queue_pick, reloads_after_retune, reloads_without,
-        seek_target, switched_off, unavailable_toast, volume_after,
+        PlaylistInvalidation, QueuePick, QueuePosition, Sought, StartRejection, SwitchedOff,
+        Unreachable, VOLUME_STEP, Warm, check_start, drop_withheld, gain,
+        invalidate_playlist_reads, is_withheld, may_request, partition_dropped_songs,
+        playlist_enqueue_stale, queue_pick, reloads_after_retune, reloads_without, seek_target,
+        switched_off, unavailable_toast, volume_after,
     };
 
     #[test]
@@ -6661,6 +6803,129 @@ mod tests {
         let mut tracks = vec![video("seed"), video("recommended")];
         assert!(origin.filter_station(&mut tracks, false).is_empty());
         assert_eq!(tracks, [video("seed")]);
+    }
+
+    #[test]
+    fn start_check_rejects_unplayable_unreachable_and_missing_before_queue_mutation() {
+        let track = |id: &str, name: &str, playable: bool| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let mut order = Order::<Origin>::new(false);
+        order.start(
+            vec![track("cur", "Current", true), track("up", "Upcoming", true)],
+            0,
+            None,
+        );
+        let rev = order.revision();
+
+        let handover = vec![
+            track("dead", "Unavailable Handover", false),
+            track("net", "Online Only", true),
+            track("ok", "Ready", true),
+        ];
+
+        assert_eq!(
+            check_start(&handover, 99, |_| None),
+            Err(StartRejection::Missing)
+        );
+        assert!(matches!(
+            check_start(&handover, 0, |_| Some(Unreachable::Offline)),
+            Err(StartRejection::Unavailable(rejected)) if rejected.name == "Unavailable Handover"
+        ));
+        assert_eq!(
+            check_start(&handover, 1, |_| Some(Unreachable::OfflineMode)),
+            Err(StartRejection::Unreachable(Unreachable::OfflineMode))
+        );
+        // Existing queue stays intact when handover is rejected.
+        assert_eq!(order.revision(), rev);
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("Current"));
+
+        assert_eq!(check_start(&handover, 2, |_| None), Ok(()));
+        order.start(handover, 2, None);
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("Ready"));
+    }
+
+    #[test]
+    fn stale_playlist_enqueue_is_detected_on_generation_change() {
+        assert!(!playlist_enqueue_stale(None, None));
+        assert!(!playlist_enqueue_stale(Some(0), Some(0)));
+        assert!(!playlist_enqueue_stale(Some(3), Some(3)));
+        assert!(playlist_enqueue_stale(Some(0), Some(1)));
+        assert!(playlist_enqueue_stale(Some(2), Some(3)));
+        assert!(playlist_enqueue_stale(Some(2), Some(0)));
+    }
+
+    #[test]
+    fn liked_songs_excludes_held_favorite_removals_while_preserving_warmed_undo() {
+        let track = |id: &str, name: &str| Track {
+            id: Some(TrackId::Provider(id.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let saved = Origin::saved();
+        let held_id = TrackId::Provider("a".into());
+        let withheld: HashSet<TrackId> = [held_id.clone()].into_iter().collect();
+        let warmed_tracks = vec![
+            track("a", "Unhearted"),
+            track("b", "Still Liked"),
+            track("c", "Also Liked"),
+        ];
+        let mut warm = Some(Warm::<()> {
+            origin: saved.clone(),
+            loaded: Some((warmed_tracks.clone(), None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+
+        // Preload skips the held favorite removal while the warm slot keeps the full snapshot.
+        let preload_target = warmed_tracks
+            .iter()
+            .find(|t| !is_withheld(&saved, t, &withheld));
+        assert_eq!(preload_target.map(|t| t.name.as_str()), Some("Still Liked"));
+
+        // Playing or enqueueing while held excludes the removed favorite.
+        let mut during_hold = warmed_tracks.clone();
+        drop_withheld(&saved, &mut during_hold, &withheld);
+        let names: Vec<_> = during_hold.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Still Liked", "Also Liked"]);
+
+        // Playlist events leave a warmed Liked Songs snapshot intact for Undo.
+        let mut sought = None;
+        let playlist_id = ItemId::provider("pl-1");
+        assert_eq!(
+            invalidate_playlist_reads(
+                &LibraryEvent::TracksDropped {
+                    playlist: playlist_id,
+                    tracks: vec![held_id],
+                },
+                false,
+                &mut warm,
+                &mut sought,
+            ),
+            PlaylistInvalidation::None
+        );
+        assert!(warm.as_ref().is_some_and(|slot| slot.serves(&saved)));
+
+        // After Undo clears the held set, warmed playback and enqueue include the track again.
+        let mut after_undo = warm
+            .as_ref()
+            .and_then(|slot| slot.loaded.as_ref())
+            .map(|(tracks, _, _)| tracks.clone())
+            .unwrap();
+        drop_withheld(&saved, &mut after_undo, &HashSet::new());
+        let names: Vec<_> = after_undo.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Unhearted", "Still Liked", "Also Liked"]);
+
+        // Confirming a newly saved track invalidates a warmed Liked Songs snapshot.
+        assert_eq!(
+            invalidate_playlist_reads(&LibraryEvent::TrackSaved, false, &mut warm, &mut sought),
+            PlaylistInvalidation::DroppedWarm
+        );
+        assert!(warm.is_none());
     }
 
     #[test]
