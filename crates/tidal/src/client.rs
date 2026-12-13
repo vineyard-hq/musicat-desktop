@@ -24,9 +24,9 @@ use music::features::{
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Encoding, Filed,
     Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Offer,
-    OutlineEntry, Page, Pages, Playlist, PlaylistDetail, PlaylistFolder, Quality, RadioSeed,
-    SUGGESTIONS, SavedArtist, SignInFailure, SignInProblem, Track, UserProfile, distinct_covers,
-    escape,
+    OutlineEntry, Page, Pages, PartialAddition, Playlist, PlaylistDetail, PlaylistFolder, Quality,
+    RadioSeed, SUGGESTIONS, SavedArtist, SignInFailure, SignInProblem, Track, UserProfile,
+    distinct_covers, escape,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -1495,10 +1495,11 @@ impl MusicApi for TidalClient {
     }
 
     /// Adds the tracks in one write for each `ADD_CHUNK` of them. A chunk that fails stops the
-    /// rest, and the chunks before it stay in.
+    /// rest, and the chunks before it stay in and are reported as [`PartialAddition`].
     async fn add_tracks_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
         let path = format!("/playlists/{}/items", escape::component(playlist_id));
-        for chunk in track_ids.chunks(ADD_CHUNK) {
+        let path = path.as_str();
+        PartialAddition::write_chunks(track_ids, ADD_CHUNK, move |chunk| async move {
             let joined = chunk.join(",");
             let form = [
                 ("trackIds", joined.as_str()),
@@ -1507,13 +1508,13 @@ impl MusicApi for TidalClient {
             ];
             self.edit_playlist(|| async {
                 let etag = self.etag(playlist_id).await?;
-                self.send(Method::POST, &path, Some(&form), Some(&etag))
+                self.send(Method::POST, path, Some(&form), Some(&etag))
                     .await
             })
             .await
-            .context("cannot add the tracks to the playlist")?;
-        }
-        Ok(())
+            .context("cannot add the tracks to the playlist")
+        })
+        .await
     }
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
