@@ -132,7 +132,8 @@ pub(in crate::screens::settings) struct DiscordPreview {
 }
 
 /// What the status shows about time: a bar to the end of the track, the time since listening
-/// started when the details are hidden, or nothing while paused.
+/// started when the details are hidden or the track has no duration, or nothing while paused.
+#[derive(Debug, PartialEq, Eq)]
 enum Timing {
     Bar { elapsed: Duration, total: Duration },
     Elapsed(Duration),
@@ -241,19 +242,7 @@ pub(in crate::screens::settings) fn preview(
         DiscordName::ArtistTitle => format!("{} - {}", sample.artist, sample.title).into(),
     };
     let elapsed = state.since.get().elapsed();
-    let total = sample.duration.max(Duration::from_secs(1));
-    // the track playing shows where it is, and the last one played counts on from part way in
-    let at = position
-        .map(|position| position.min(total))
-        .unwrap_or_else(|| {
-            let start = total.mul_f32(START_SHARE);
-            Duration::from_secs((start + elapsed).as_secs() % total.as_secs().max(1))
-        });
-    let timing = match (paused, hidden) {
-        (true, _) => Timing::Still,
-        (false, true) => Timing::Elapsed(elapsed),
-        (false, false) => Timing::Bar { elapsed: at, total },
-    };
+    let timing = timing(paused, hidden, sample.duration, position, elapsed);
     // the second-hand keeps step with the clock the card shows
     let counted = match (hidden, position) {
         (false, Some(position)) => position,
@@ -772,11 +761,79 @@ fn details(
         })
 }
 
+/// What the preview shows for time: nothing while paused, elapsed time when details are hidden
+/// or the track has no duration (such as live radio), and a progress bar otherwise.
+fn timing(
+    paused: bool,
+    hidden: bool,
+    duration: Duration,
+    position: Option<Duration>,
+    elapsed: Duration,
+) -> Timing {
+    if paused {
+        return Timing::Still;
+    }
+    if hidden {
+        return Timing::Elapsed(elapsed);
+    }
+    if duration.is_zero() {
+        return Timing::Elapsed(position.unwrap_or(elapsed));
+    }
+    // the track playing shows where it is, and the last one played counts on from part way in
+    let at = position
+        .map(|position| position.min(duration))
+        .unwrap_or_else(|| {
+            let start = duration.mul_f32(START_SHARE);
+            Duration::from_secs((start + elapsed).as_secs() % duration.as_secs().max(1))
+        });
+    Timing::Bar {
+        elapsed: at,
+        total: duration,
+    }
+}
+
 /// Time since listening started the way Discord counts it, minutes and seconds both padded.
 fn elapsed_clock(value: Duration) -> String {
     let total = value.as_secs();
     match total / 3600 {
         0 => format!("{:02}:{:02}", total / 60, total % 60),
         hours => format!("{hours:02}:{:02}:{:02}", total % 3600 / 60, total % 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_duration_radio_shows_elapsed_only_without_bar() {
+        let elapsed = Duration::from_secs(12);
+        let position = Duration::from_secs(45);
+
+        assert_eq!(
+            timing(false, false, Duration::ZERO, Some(position), elapsed),
+            Timing::Elapsed(position)
+        );
+        assert_eq!(
+            timing(false, false, Duration::ZERO, None, elapsed),
+            Timing::Elapsed(elapsed)
+        );
+        assert_eq!(
+            timing(true, false, Duration::ZERO, Some(position), elapsed),
+            Timing::Still
+        );
+        assert_eq!(
+            timing(
+                false,
+                false,
+                Duration::from_secs(180),
+                Some(position),
+                elapsed
+            ),
+            Timing::Bar {
+                elapsed: position,
+                total: Duration::from_secs(180),
+            }
+        );
     }
 }

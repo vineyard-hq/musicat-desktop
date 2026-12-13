@@ -48,6 +48,15 @@ type DragStart = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type Warm = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 type Ahead = Box<dyn Fn(bool, &mut App) + 'static>;
 
+/// What a card lays over its cover: a playing mark on a glance card, an interactive play control
+/// on a regular card, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverOverlay {
+    None,
+    PlayingMark,
+    PlayControl,
+}
+
 #[derive(IntoElement)]
 pub struct Card {
     id: ElementId,
@@ -525,9 +534,8 @@ impl RenderOnce for Card {
             None => leading,
             Some(glyph) => crate::artwork::marked(leading, art, corner, glyph, cx),
         };
-        let leading = match glance && playing {
-            false => leading,
-            true => div()
+        let leading = match (cover_overlay(glance, playing, play.is_some()), play) {
+            (CoverOverlay::PlayingMark, _) => div()
                 .relative()
                 .flex_none()
                 .size(art)
@@ -550,10 +558,7 @@ impl RenderOnce for Card {
                         ),
                 )
                 .into_any_element(),
-        };
-        let leading = match play.filter(|_| !glance) {
-            None => leading,
-            Some(play) => {
+            (CoverOverlay::PlayControl, Some(play)) => {
                 // The pointer and a screen reader's click both run the one handler.
                 let play: SharedPress = Rc::from(play);
                 let spoken = play.clone();
@@ -684,6 +689,7 @@ impl RenderOnce for Card {
                     }
                 }
             }
+            (CoverOverlay::None, _) | (CoverOverlay::PlayControl, None) => leading,
         };
 
         // The meta line is an element no reader can reach, so the description or the eyebrow
@@ -921,6 +927,18 @@ impl RenderOnce for Card {
     }
 }
 
+/// Picks what the card lays over its cover: a glance card never mounts a cover play control,
+/// showing only a playing mark while active, while a regular card mounts the play control
+/// whenever a play handler is provided.
+fn cover_overlay(glance: bool, playing: bool, has_play: bool) -> CoverOverlay {
+    match (glance, playing, has_play) {
+        (true, true, _) => CoverOverlay::PlayingMark,
+        (true, false, _) => CoverOverlay::None,
+        (false, _, true) => CoverOverlay::PlayControl,
+        (false, _, false) => CoverOverlay::None,
+    }
+}
+
 /// The play control's node in the accessibility tree: a wrapper on the control's bounds with no
 /// mouse listener, so it never takes the pointer, that stays painted while the control under it
 /// is hidden until hover and so keeps the screen reader's click registered.
@@ -932,4 +950,102 @@ fn announced(hint: &'static str, spoken: SharedPress) -> Stateful<Div> {
         .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
             spoken(&ClickEvent::default(), window, cx)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::{Context, Modifiers, Render, TestAppContext, point};
+
+    use super::*;
+    use crate::theme::Theme;
+
+    struct CardProbe {
+        glance: bool,
+        played: Rc<Cell<usize>>,
+        pressed: Rc<Cell<usize>>,
+    }
+
+    impl Render for CardProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let played = self.played.clone();
+            let pressed = self.pressed.clone();
+            let card = Card::new("album", "Abbey Road")
+                .play(true, move |_, _, _| played.set(played.get() + 1))
+                .press(move |_, _, _| pressed.set(pressed.get() + 1));
+            match self.glance {
+                true => div()
+                    .w(Card::glance_size(window, cx))
+                    .child(card.glance())
+                    .into_any_element(),
+                false => div().size_full().child(card).into_any_element(),
+            }
+        }
+    }
+
+    #[test]
+    fn cover_overlay_omits_play_control_in_glance_mode() {
+        assert_eq!(cover_overlay(true, true, true), CoverOverlay::PlayingMark);
+        assert_eq!(cover_overlay(true, true, false), CoverOverlay::PlayingMark);
+        assert_eq!(cover_overlay(true, false, true), CoverOverlay::None);
+        assert_eq!(cover_overlay(true, false, false), CoverOverlay::None);
+        assert_eq!(cover_overlay(false, true, true), CoverOverlay::PlayControl);
+        assert_eq!(cover_overlay(false, false, true), CoverOverlay::PlayControl);
+        assert_eq!(cover_overlay(false, true, false), CoverOverlay::None);
+    }
+
+    #[gpui::test]
+    async fn glance_card_cover_click_presses_card_instead_of_play(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+
+        let played = Rc::new(Cell::new(0));
+        let pressed = Rc::new(Cell::new(0));
+        let played_probe = played.clone();
+        let pressed_probe = pressed.clone();
+        let (view, visual) = cx.add_window_view(move |_, _| CardProbe {
+            glance: true,
+            played: played_probe,
+            pressed: pressed_probe,
+        });
+        let center = view.update_in(visual, |_, window, cx| {
+            let size = Card::glance_size(window, cx);
+            point(size / 2., size / 2.)
+        });
+        visual.simulate_click(center, Modifiers::default());
+        assert_eq!(pressed.get(), 1, "clicking a glance card cover runs press");
+        assert_eq!(
+            played.get(),
+            0,
+            "a glance card mounts no cover play control"
+        );
+
+        let played = Rc::new(Cell::new(0));
+        let pressed = Rc::new(Cell::new(0));
+        let played_probe = played.clone();
+        let pressed_probe = pressed.clone();
+        let (view, visual) = cx.add_window_view(move |_, _| CardProbe {
+            glance: false,
+            played: played_probe,
+            pressed: pressed_probe,
+        });
+        let cover_center = view.update_in(visual, |_, window, cx| {
+            let theme = cx.theme();
+            let inset = theme.metrics.pad;
+            let height = snapped(theme.metrics.list_row, window);
+            let art = snapped(height - inset * 2., window);
+            point(inset + art / 2., height / 2.)
+        });
+        visual.simulate_click(cover_center, Modifiers::default());
+        assert_eq!(
+            played.get(),
+            1,
+            "clicking a regular card cover runs its play control"
+        );
+        assert_eq!(
+            pressed.get(),
+            0,
+            "a regular card cover play control stops the card press"
+        );
+    }
 }

@@ -709,7 +709,9 @@ async fn glance_card_keeps_its_title_as_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn glance_card_omits_cover_play_button(cx: &mut TestAppContext) {
+async fn playing_glance_card_keeps_its_button_role_and_name(cx: &mut TestAppContext) {
+    // `snapshot` inspects only the root element; `card::tests` verifies that glance mode omits
+    // the nested cover play control.
     let lines = open_probe(cx, |window, cx| {
         let element = Card::new("album", "Abbey Road")
             .glance()
@@ -720,18 +722,13 @@ async fn glance_card_omits_cover_play_button(cx: &mut TestAppContext) {
         snapshot("glance-playing-card", &element)
     });
     let lines = rendered(&lines, "glance-playing-card");
-    let buttons: Vec<_> = lines
-        .iter()
-        .filter(|line| line.contains("role=Button"))
-        .collect();
-    assert_eq!(
-        buttons.len(),
-        1,
-        "a glance card should expose only its own button, not a cover play button: {lines:?}"
-    );
     assert!(
-        buttons[0].contains("name=Some(\"Abbey Road\")"),
-        "a playing glance card loses its title for screen readers: {lines:?}"
+        lines.iter().any(|line| {
+            line.contains("role=Button")
+                && line.contains("name=Some(\"Abbey Road\")")
+                && line.contains("click=true")
+        }),
+        "a playing glance card loses its button role, title or click action: {lines:?}"
     );
 }
 

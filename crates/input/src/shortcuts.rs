@@ -106,7 +106,17 @@ impl Shortcut {
     pub fn keys(&self, overrides: &BTreeMap<String, Vec<String>>) -> Vec<String> {
         match overrides.get(self.id) {
             Some(keys) => keys.clone(),
-            None => self.defaults().into_iter().map(str::to_owned).collect(),
+            // A new default must never claim a key saved for another shortcut.
+            None => self
+                .defaults()
+                .into_iter()
+                .filter(|key| {
+                    !overrides.iter().any(|(id, keys)| {
+                        shortcut(id).is_some() && keys.iter().any(|saved| same(key, saved))
+                    })
+                })
+                .map(str::to_owned)
+                .collect(),
         }
     }
 
@@ -420,17 +430,19 @@ pub fn shown(id: &str, overrides: &BTreeMap<String, Vec<String>>) -> Option<Stri
     if let Some(keys) = overrides.get(id) {
         return keys.first().cloned();
     }
-    let defaults = shortcut.defaults();
+    let defaults = shortcut.keys(overrides);
     let mac = cfg!(target_os = "macos");
     defaults
         .iter()
         .find(|key| key.split('-').any(|part| part == "cmd") == mac)
         .or_else(|| defaults.first())
-        .map(|key| (*key).to_owned())
+        .cloned()
 }
 
 /// The bindings of every shortcut, each to the user's keys or to its defaults. A saved key that
-/// does not parse, from a hand edit of `settings.json`, is skipped.
+/// does not parse, from a hand edit of `settings.json`, is skipped. Saved overrides take
+/// precedence over unedited defaults, so a newly added default never shadows a key the user
+/// already bound elsewhere.
 pub(crate) fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyBinding> {
     shortcuts()
         .flat_map(|shortcut| {
@@ -664,6 +676,58 @@ mod tests {
             })
             .expect("Backspace is bound in text fields");
         assert!(backspace > history);
+    }
+
+    #[gpui::test]
+    fn saved_overrides_beat_newly_added_defaults_and_preserve_text_editing(
+        cx: &mut TestAppContext,
+    ) {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("toggle-shuffle".to_owned(), vec!["ctrl-1".to_owned()]);
+        overrides.insert("toggle-repeat".to_owned(), vec!["ctrl-h".to_owned()]);
+        assert_eq!(super::shown("open-history", &overrides), None);
+        assert_eq!(
+            super::shown("open-songs", &overrides).as_deref(),
+            Some("cmd-1")
+        );
+
+        let bindings = cx.update(|cx| crate::bindings(&overrides, cx));
+        let editing = stack(&[WORKSPACE_CONTEXT, INPUT_CONTEXT]);
+
+        let shuffle = bindings
+            .iter()
+            .position(|binding| binding.action().as_any().is::<ToggleShuffle>())
+            .expect("ToggleShuffle keeps its saved ctrl-1 binding");
+        let repeat = bindings
+            .iter()
+            .position(|binding| binding.action().as_any().is::<CycleRepeat>())
+            .expect("CycleRepeat keeps its saved ctrl-h binding");
+        let songs = bindings
+            .iter()
+            .filter(|binding| binding.action().as_any().is::<OpenSongs>())
+            .count();
+        assert_eq!(
+            songs, 1,
+            "OpenSongs should drop its default ctrl-1 when ToggleShuffle already claims it"
+        );
+        assert!(
+            !bindings
+                .iter()
+                .any(|binding| binding.action().as_any().is::<OpenHistory>()),
+            "OpenHistory should drop its default ctrl-h when CycleRepeat already claims it"
+        );
+
+        let backspace = bindings
+            .iter()
+            .rposition(|binding| {
+                binding.action().as_any().is::<ui::Backspace>()
+                    && binding
+                        .predicate()
+                        .is_some_and(|predicate| predicate.eval(&editing))
+            })
+            .expect("Backspace stays bound in text fields");
+        assert!(backspace > shuffle);
+        assert!(backspace > repeat);
     }
 
     #[test]

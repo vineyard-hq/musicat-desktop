@@ -1239,22 +1239,26 @@ impl<S: TableSource> TableState<S> {
     }
 
     /// Hands a drag from source row `row` the selection it carries: every picked row with a pin
-    /// when the press left a wider selection alone, and only the row otherwise.
+    /// when the press left a wider selection alone and the row is still part of it, and only
+    /// the row otherwise.
     fn begin_drag(&mut self, row: usize, dragged: &DraggedPin, cx: &App) {
-        let pins = match self.held_pick.take() == Some(row) {
+        let current = self
+            .delegate
+            .source
+            .drag_pin(row, cx)
+            .filter(|pin| pin.same(&dragged.pin));
+        let group = self.held_pick.take() == Some(row)
+            && current.is_some()
+            && self.delegate.marked.len() > 1
+            && self.delegate.holds(row);
+        let pins = match group {
             true => self
                 .delegate
                 .picked()
                 .into_iter()
                 .filter_map(|row| self.delegate.source.drag_pin(row, cx))
                 .collect(),
-            false => self
-                .delegate
-                .source
-                .drag_pin(row, cx)
-                .filter(|pin| pin.same(&dragged.pin))
-                .into_iter()
-                .collect(),
+            false => current.into_iter().collect(),
         };
         dragged.carry(pins);
     }
@@ -3464,6 +3468,93 @@ mod tests {
         let ids: Vec<_> = dropped.pins().iter().map(|pin| pin.id.clone()).collect();
         assert_eq!(ids, vec!["999".to_string(), "995".to_string()]);
         assert!(dropped.spot(ROWS).is_none());
+    }
+
+    #[gpui::test]
+    async fn a_drag_does_not_carry_a_group_after_selection_leaves_the_pressed_row(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let dropped = Rc::new(RefCell::new(None));
+        let kept = dropped.clone();
+        let (probe, cx) = cx.add_window_view(move |_, cx| DropProbe {
+            table: cx.new(|cx| {
+                let mut table = TableState::new(TableDelegate::new(Rows, px(800.), cx), cx);
+                table.set_viewport(seen_from(px(0.)));
+                table
+            }),
+            dropped: kept,
+        });
+        let view = probe.read_with(cx, |probe, _| probe.table.clone());
+        let (row, head) = view.update_in(cx, |table, window, cx| {
+            let metrics = cx.theme().metrics;
+            (
+                snapped(table.delegate.row_height(metrics), window),
+                snapped(metrics.header, window),
+            )
+        });
+        let first = point(px(20.), head + row / 2.);
+        let target = point(px(125.), px(20.));
+        let (plain, left) = (Modifiers::default(), MouseButton::Left);
+
+        // Press row 0 while {0, 2} are selected, then move the selection via keyboard away from 0.
+        view.update(cx, |table, cx| {
+            table.delegate.pick(0, false, false);
+            table.delegate.pick(2, false, true);
+            cx.notify();
+        });
+        cx.simulate_mouse_move(first, None, plain);
+        cx.simulate_mouse_down(first, left, plain);
+        view.update_in(cx, |table, window, cx| {
+            table.select_next(&SelectNext, window, cx);
+        });
+        cx.simulate_mouse_move(target, left, plain);
+        cx.simulate_mouse_up(target, left, plain);
+        let pin = dropped
+            .borrow_mut()
+            .take()
+            .expect("the probe takes the drop");
+        let ids: Vec<_> = pin.pins().iter().map(|pin| pin.id.clone()).collect();
+        assert_eq!(ids, vec!["0".to_string()]);
+        assert!(pin.spot(ROWS).is_some());
+
+        // Press row 0 while {0, 2} are selected, then switch to another multi-selection {1, 2}.
+        view.update(cx, |table, cx| {
+            table.delegate.pick(0, false, false);
+            table.delegate.pick(2, false, true);
+            cx.notify();
+        });
+        cx.simulate_mouse_move(first, None, plain);
+        cx.simulate_mouse_down(first, left, plain);
+        view.update(cx, |table, cx| {
+            table.delegate.pick(1, false, false);
+            table.delegate.pick(2, false, true);
+            cx.notify();
+        });
+        cx.simulate_mouse_move(target, left, plain);
+        cx.simulate_mouse_up(target, left, plain);
+        let pin = dropped
+            .borrow_mut()
+            .take()
+            .expect("the probe takes the drop");
+        let ids: Vec<_> = pin.pins().iter().map(|pin| pin.id.clone()).collect();
+        assert_eq!(ids, vec!["0".to_string()]);
+        assert!(pin.spot(ROWS).is_some());
+
+        // If the pressed row no longer matches the dragged pin, do not carry the selection group.
+        view.update(cx, |table, cx| {
+            table.delegate.pick(0, false, false);
+            table.delegate.pick(2, false, true);
+            table.held_pick = Some(0);
+            let stale = DraggedPin::new(
+                Pin::new(PinKind::Song, "stale", "stale"),
+                Some(Spot::new(ROWS, 0)),
+            );
+            table.begin_drag(0, &stale, cx);
+            assert!(!stale.is_group());
+            let ids: Vec<_> = stale.pins().iter().map(|pin| pin.id.clone()).collect();
+            assert_eq!(ids, vec!["stale".to_string()]);
+        });
     }
 
     fn seen_from(top: Pixels) -> Viewport {
