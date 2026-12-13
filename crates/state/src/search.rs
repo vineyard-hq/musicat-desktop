@@ -2177,6 +2177,9 @@ mod tests {
 
     use super::*;
 
+    mod replay;
+    mod timing;
+
     fn rank(library: &[Track], albums: &[Album], catalog: &[Track], asked: &str) -> Vec<Hit> {
         let catalog = Catalog {
             tracks: catalog.to_vec(),
