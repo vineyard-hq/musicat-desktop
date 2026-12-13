@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use storage::Database;
 
 use crate::catalog::CatalogSource;
+use crate::session::StorageScope;
 use crate::{
     Collection, Io, Library, LibraryEvent, Network, Outcome, Playback, Reconnected, Session,
     SessionEvent, SessionState, Shelf, Target, Toast, Toasts, join,
@@ -37,6 +39,79 @@ const SYNC_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long a change made in Sonora waits before its playlists are listed again, so a run of
 /// likes or adds costs one listing.
 const SYNC_SETTLE: Duration = Duration::from_secs(5);
+
+/// Serialises every SQLite read, write and purge of the downloads tables so a late write queued
+/// before an explicit sign-out or scoped removal never lands after it, and a read or write after
+/// a purge never sees or loses rows to a pending purge.
+static FENCES: Mutex<Option<Fences>> = Mutex::new(None);
+/// Counts purges so each pending purge has a unique id.
+static PURGES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Fences {
+    global_epoch: u64,
+    provider_epochs: HashMap<String, u64>,
+    pending: Vec<PendingPurge>,
+}
+
+/// The purge counts for one provider list when a session adopted it, checked under [`FENCES`]
+/// before any write lands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stamp {
+    global: u64,
+    provider: u64,
+}
+
+impl Fences {
+    fn stamp(&self, provider: &str) -> Stamp {
+        Stamp {
+            global: self.global_epoch,
+            provider: self.provider_epochs.get(provider).copied().unwrap_or(0),
+        }
+    }
+}
+
+struct PendingPurge {
+    id: u64,
+    database: Database,
+    provider: Option<String>,
+}
+
+impl PendingPurge {
+    fn covers(&self, provider: &str) -> bool {
+        self.provider.as_deref().is_none_or(|own| own == provider)
+    }
+
+    fn run(&self) -> bool {
+        let cleared = (|| -> Result<()> {
+            let connection = self
+                .database
+                .open()
+                .context("cannot open the downloads list")?;
+            match &self.provider {
+                Some(provider) => {
+                    connection.execute(
+                        "DELETE FROM downloads WHERE provider = ?",
+                        params![provider],
+                    )?;
+                    connection.execute(
+                        "DELETE FROM downloaded_sets WHERE provider = ?",
+                        params![provider],
+                    )?;
+                }
+                None => {
+                    connection
+                        .execute_batch("DELETE FROM downloads; DELETE FROM downloaded_sets;")?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = &cleared {
+            log::warn!("downloads: cannot purge the downloads list: {error:#}");
+        }
+        cleared.is_ok()
+    }
+}
 
 /// Where one track stands on its way to being downloaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +209,13 @@ struct Entry {
     /// keeps it when the set goes.
     single: bool,
     done: bool,
+    /// When this download was enlisted (Unix seconds), for stable ordering of completed tracks.
+    added_at: i64,
+    /// Monotonic sequence breaking ties within the same second.
+    order: u64,
+    /// Persisted track metadata for a Musicat download so it stays accessible offline and under
+    /// the Downloaded filter after a restart, even when the track was never liked.
+    track: Option<Track>,
 }
 
 /// What a download toast names.
@@ -210,7 +292,15 @@ pub struct Downloads {
     /// Whose lists below these are: the provider's, and the account's within it for a
     /// provider that keeps downloads per account, as [`Session::downloads_list`] names them.
     provider: Option<Arc<str>>,
+    /// The purge stamp of `provider` when it was adopted or last cleared, checked before every
+    /// SQLite write so a late write from before a purge never lands after it.
+    stamp: Stamp,
     tracks: HashMap<String, Entry>,
+    /// Completed tracks with persisted metadata in enlistment order, borrowed by views without
+    /// cloning. Kept in sync with `tracks`.
+    completed: Vec<Track>,
+    /// Monotonic counter assigning deterministic order to restored and enlisted entries.
+    next_order: u64,
     sets: HashMap<(Collection, ItemId), Set>,
     /// The songs picked one by one this run while they are still to download, so the list of
     /// running downloads can name them. A song leaves once it is in or taken off.
@@ -348,7 +438,10 @@ impl Downloads {
             },
             io,
             provider: None,
+            stamp: Stamp::default(),
             tracks: HashMap::new(),
+            completed: Vec::new(),
+            next_order: 0,
             sets: HashMap::new(),
             songs: HashMap::new(),
             queue: VecDeque::new(),
@@ -403,6 +496,33 @@ impl Downloads {
     /// Whether a track is downloaded and plays with no network.
     pub fn has(&self, id: &str) -> bool {
         self.tracks.get(id).is_some_and(|entry| entry.done)
+    }
+
+    /// Completed downloads with persisted track metadata, in enlistment order. Populated for
+    /// Musicat accounts so standalone unliked downloads stay accessible offline and under the
+    /// Downloaded filter after restart.
+    pub fn completed_tracks(&self) -> &[Track] {
+        &self.completed
+    }
+
+    /// Whether the active session persists per-track download metadata for offline access.
+    fn keeps_track_metadata(&self, cx: &App) -> bool {
+        self.session.read(cx).on_musicat()
+    }
+
+    /// Rebuilds the ordered slice of completed tracks from `self.tracks`.
+    fn rebuild_completed(&mut self) {
+        let mut done: Vec<(i64, u64, &Track)> = self
+            .tracks
+            .values()
+            .filter(|entry| entry.done)
+            .filter_map(|entry| Some((entry.added_at, entry.order, entry.track.as_ref()?)))
+            .collect();
+        done.sort_by_key(|(added_at, order, _)| (*added_at, *order));
+        self.completed = done
+            .into_iter()
+            .map(|(_, _, track)| track.clone())
+            .collect();
     }
 
     /// Where a downloaded album or playlist stands, taken from the tracks in it that can be
@@ -660,9 +780,10 @@ impl Downloads {
         let Some(provider) = self.provider.clone() else {
             return;
         };
+        let keep_meta = self.keeps_track_metadata(cx);
         let tracks: Vec<Track> = tracks.into_iter().filter(downloadable).collect();
         for track in &tracks {
-            self.enlist(track, true);
+            self.enlist(track, true, keep_meta);
             // a song already in never finishes again, so its name would stay for good
             if let Some(id) = track.provider_id().map(str::to_owned)
                 && self.tracks.get(&id).is_some_and(|entry| !entry.done)
@@ -670,6 +791,7 @@ impl Downloads {
                 self.songs.insert(id, track.clone());
             }
         }
+        self.rebuild_completed();
         let about = match tracks.as_slice() {
             [track] => track.provider_id().map(|id| About::Song {
                 name: track.name.clone().into(),
@@ -678,7 +800,7 @@ impl Downloads {
             [] => None,
             tracks => Some(About::Songs(tracks.len())),
         };
-        self.persist(provider, None, tracks);
+        self.persist(provider, None, tracks, keep_meta);
         self.pump(cx);
         if let Some(about) = about {
             Toasts::post(about.started(), cx);
@@ -817,8 +939,8 @@ impl Downloads {
             self.songs.remove(id);
         }
         if !kept.is_empty() {
-            let provider = provider.clone();
-            self.write(move |store| store.unpin(&provider, &kept));
+            let target = provider.clone();
+            self.write_for(provider.clone(), move |store| store.unpin(&target, &kept));
         }
         self.drop_tracks(provider, &gone, Removal::Unpinned, cx);
         cx.emit(DownloadsChanged);
@@ -853,12 +975,13 @@ impl Downloads {
             self.sets.remove(key);
         }
         self.drop_tracks(provider.clone(), ids, removal, cx);
-        self.write(move |store| {
+        let target = provider.clone();
+        self.write_for(provider, move |store| {
             for (kind, id, set) in &kept {
-                store.keep_set(&provider, *kind, id.as_str(), set)?;
+                store.keep_set(&target, *kind, id.as_str(), set)?;
             }
             for (kind, id) in &emptied {
-                store.forget_set(&provider, *kind, id.as_str())?;
+                store.forget_set(&target, *kind, id.as_str())?;
             }
             Ok(())
         });
@@ -885,27 +1008,41 @@ impl Downloads {
             .collect();
         self.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
         let id = id.to_string();
-        self.write(move |store| store.forget_set(&provider, kind, &id));
+        let target = provider.clone();
+        self.write_for(provider, move |store| store.forget_set(&target, kind, &id));
         cx.emit(DownloadsChanged);
         cx.notify();
     }
 
-    /// Removes every download of every provider, files and lists alike. The ones under way are
-    /// removed again as they end.
+    /// Removes every download in the active storage scope, files and lists alike. On a Musicat
+    /// account only that account's downloads go, leaving other accounts and services untouched.
+    /// Downloads under way are fenced from landing and removed again if any finish.
     pub fn remove_all(&mut self, cx: &mut Context<Self>) {
-        self.tracks.clear();
-        self.songs.clear();
-        self.sets.clear();
-        self.queue.clear();
-        for (_, run) in self.running.drain() {
-            self.abandoned.insert(run.serial, run.task);
+        match self.session.read(cx).storage_scope() {
+            StorageScope::None => return,
+            StorageScope::Account { provider, account } => {
+                let list: Arc<str> = format!("{provider}/{account}").into();
+                self.clear_active();
+                let purge = forget_provider(self.store.database.clone(), list.to_string());
+                if self.provider.as_deref() == Some(&*list) {
+                    self.stamp = stamp_of(&list);
+                }
+                self.playback.update(cx, |playback, cx| {
+                    playback.remove_account_downloads(provider, account, cx)
+                });
+                drop(self.io.spawn_blocking(purge));
+            }
+            StorageScope::All => {
+                self.clear_active();
+                let purge = forget_all(self.store.database.clone());
+                if let Some(provider) = &self.provider {
+                    self.stamp = stamp_of(provider);
+                }
+                self.playback
+                    .update(cx, |playback, cx| playback.remove_downloads(cx));
+                drop(self.io.spawn_blocking(purge));
+            }
         }
-        self.failed.clear();
-        self.stalled.clear();
-        self.fetching.clear();
-        self.playback
-            .update(cx, |playback, cx| playback.remove_downloads(cx));
-        self.write(|store| store.forget_everything());
         cx.emit(DownloadsChanged);
         cx.notify();
     }
@@ -1130,9 +1267,11 @@ impl Downloads {
             })
             .cloned()
             .collect();
+        let keep_meta = self.keeps_track_metadata(cx);
         for track in &added {
-            self.enlist(track, false);
+            self.enlist(track, false, keep_meta);
         }
+        self.rebuild_completed();
         if !added.is_empty() || !gone.is_empty() {
             log::info!(
                 "downloads: playlist {id} gained {} tracks and lost {}",
@@ -1141,7 +1280,12 @@ impl Downloads {
             );
         }
         self.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
-        self.persist(provider, Some((Collection::Playlist, id, fresh)), added);
+        self.persist(
+            provider,
+            Some((Collection::Playlist, id, fresh)),
+            added,
+            keep_meta,
+        );
         self.pump(cx);
         cx.emit(DownloadsChanged);
         cx.notify();
@@ -1152,6 +1296,7 @@ impl Downloads {
         let Some(provider) = self.provider.clone() else {
             return;
         };
+        let keep_meta = self.keeps_track_metadata(cx);
         let tracks: Vec<Track> = set
             .tracks
             .iter()
@@ -1159,10 +1304,11 @@ impl Downloads {
             .cloned()
             .collect();
         for track in &tracks {
-            self.enlist(track, false);
+            self.enlist(track, false, keep_meta);
         }
+        self.rebuild_completed();
         self.sets.insert((kind, id.clone()), set.clone());
-        self.persist(provider, Some((kind, id, set)), tracks);
+        self.persist(provider, Some((kind, id, set)), tracks, keep_meta);
         self.pump(cx);
         cx.emit(DownloadsChanged);
         cx.notify();
@@ -1180,6 +1326,7 @@ impl Downloads {
         let Some(provider) = self.provider.clone() else {
             return false;
         };
+        let keep_meta = self.keeps_track_metadata(cx);
         let Some(set) = self.sets.get_mut(&(kind, id.to_owned())) else {
             return false;
         };
@@ -1187,9 +1334,15 @@ impl Downloads {
         let set = set.clone();
         let tracks: Vec<Track> = tracks.into_iter().filter(downloadable).collect();
         for track in &tracks {
-            self.enlist(track, false);
+            self.enlist(track, false, keep_meta);
         }
-        self.persist(provider, Some((kind, id.to_owned(), set)), tracks);
+        self.rebuild_completed();
+        self.persist(
+            provider,
+            Some((kind, id.to_owned(), set)),
+            tracks,
+            keep_meta,
+        );
         self.pump(cx);
         cx.emit(DownloadsChanged);
         cx.notify();
@@ -1197,23 +1350,32 @@ impl Downloads {
     }
 
     /// Puts a track on the list and in the line, unless it is there already.
-    fn enlist(&mut self, track: &Track, single: bool) {
+    fn enlist(&mut self, track: &Track, single: bool, keep_meta: bool) {
         let Some(id) = track.provider_id().map(str::to_owned) else {
             return;
         };
+        let meta = keep_meta.then(|| track.clone());
         match self.tracks.get_mut(&id) {
             Some(entry) => {
                 entry.single |= single;
+                if let Some(meta) = meta {
+                    entry.track = Some(meta);
+                }
                 if !entry.done && self.failed.remove(&id) {
                     self.queue.push_back(id);
                 }
             }
             None => {
+                let order = self.next_order;
+                self.next_order += 1;
                 self.tracks.insert(
                     id.clone(),
                     Entry {
                         single,
                         done: false,
+                        added_at: now(),
+                        order,
+                        track: meta,
                     },
                 );
                 self.queue.push_back(id);
@@ -1227,20 +1389,22 @@ impl Downloads {
         provider: Arc<str>,
         set: Option<(Collection, ItemId, Set)>,
         tracks: Vec<Track>,
+        keep_meta: bool,
     ) {
-        let rows: Vec<(String, bool)> = tracks
+        let rows: Vec<(String, bool, Option<Track>)> = tracks
             .into_iter()
             .filter_map(|track| {
                 let id = track.provider_id()?.to_owned();
                 let entry = self.tracks.get(&id)?;
-                Some((id, entry.single))
+                Some((id, entry.single, keep_meta.then_some(track)))
             })
             .collect();
-        self.write(move |store| {
+        let target = provider.clone();
+        self.write_for(provider, move |store| {
             if let Some((kind, id, set)) = &set {
-                store.keep_set(&provider, *kind, id.as_str(), set)?;
+                store.keep_set(&target, *kind, id.as_str(), set)?;
             }
-            store.enlist(&provider, &rows)
+            store.enlist(&target, &rows)
         });
     }
 
@@ -1364,13 +1528,26 @@ impl Downloads {
                 if self.finished_at.len() > PACE_WINDOW {
                     self.finished_at.pop_front();
                 }
-                self.songs.remove(&id);
-                if let Some(entry) = self.tracks.get_mut(&id)
-                    && let Some(provider) = self.provider.clone()
+                let song = self.songs.remove(&id);
+                let keep_meta = self.keeps_track_metadata(cx);
+                let fallback = keep_meta
+                    .then(|| song.or_else(|| find_in_sets(&self.sets, &id)))
+                    .flatten();
+                if let Some(provider) = self.provider.clone()
+                    && let Some(track) = self.tracks.get_mut(&id).map(|entry| {
+                        entry.done = true;
+                        if keep_meta && entry.track.is_none() {
+                            entry.track = fallback;
+                        }
+                        keep_meta.then(|| entry.track.clone()).flatten()
+                    })
                 {
-                    entry.done = true;
+                    self.rebuild_completed();
                     let done = id.clone();
-                    self.write(move |store| store.done(&provider, &done));
+                    let target = provider.clone();
+                    self.write_for(provider, move |store| {
+                        store.done(&target, &done, track.as_ref())
+                    });
                     cx.emit(DownloadsChanged);
                 }
             }
@@ -1517,8 +1694,10 @@ impl Downloads {
             }
         }
         self.queue.retain(|id| !ids.contains(id));
+        self.rebuild_completed();
         let ids = ids.to_vec();
-        self.write(move |store| store.forget(&provider, &ids));
+        let target = provider.clone();
+        self.write_for(provider, move |store| store.forget(&target, &ids));
         self.pump(cx);
     }
 
@@ -1574,26 +1753,63 @@ impl Downloads {
             return;
         };
         self.provider = Some(provider.clone());
+        let stamp = stamp_of(&provider);
+        self.stamp = stamp;
         let store = self.store.clone();
         let read = provider.clone();
         let request = self.io.spawn_blocking(move || store.restore(&read));
         self.restore = Some(cx.spawn(async move |this, cx| {
             let restored = join(request).await;
             this.update(cx, |this, cx| {
-                if this.provider.as_ref() != Some(&provider) {
+                if this.provider.as_ref() != Some(&provider)
+                    || this.stamp != stamp
+                    || stamp_of(&provider) != stamp
+                {
                     return;
                 }
                 match restored {
                     Ok(Restored { tracks, sets }) => {
-                        for (id, single, done) in tracks {
-                            if !done && !this.queue.contains(&id) {
-                                this.queue.push_back(id.clone());
-                            }
-                            this.tracks.entry(id).or_insert(Entry { single, done });
-                        }
+                        let keep_meta = this.keeps_track_metadata(cx);
                         for (kind, id, set) in sets {
                             this.sets.entry((kind, id)).or_insert(set);
                         }
+                        for RestoredTrack {
+                            id,
+                            single,
+                            done,
+                            added_at,
+                            track,
+                        } in tracks
+                        {
+                            if !done && !this.queue.contains(&id) {
+                                this.queue.push_back(id.clone());
+                            }
+                            let track = keep_meta
+                                .then(|| track.or_else(|| find_in_sets(&this.sets, &id)))
+                                .flatten();
+                            let order = this.next_order;
+                            this.next_order += 1;
+                            match this.tracks.get_mut(&id) {
+                                Some(entry) => {
+                                    if entry.track.is_none() {
+                                        entry.track = track;
+                                    }
+                                }
+                                None => {
+                                    this.tracks.insert(
+                                        id,
+                                        Entry {
+                                            single,
+                                            done,
+                                            added_at,
+                                            order,
+                                            track,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        this.rebuild_completed();
                     }
                     Err(error) => log::warn!("downloads: cannot read the list: {error:#}"),
                 }
@@ -1612,15 +1828,17 @@ impl Downloads {
         }));
     }
 
-    /// Forgets the lists of the provider that was up. The names of songs picked one by one stay,
-    /// since the list read when that provider is back names only their ids.
-    fn clear(&mut self, cx: &mut Context<Self>) {
-        self.provider = None;
+    /// Clears the in-memory lists and background work of the current provider while keeping
+    /// `self.provider` selected, for `remove_all`.
+    fn clear_active(&mut self) {
         self.tracks.clear();
+        self.completed.clear();
+        self.songs.clear();
         self.sets.clear();
         self.queue.clear();
-        self.running.clear();
-        self.abandoned.clear();
+        for (_, run) in self.running.drain() {
+            self.abandoned.insert(run.serial, run.task);
+        }
         self.ticker = None;
         self.resting = None;
         self.refusals = 0;
@@ -1638,6 +1856,14 @@ impl Downloads {
         self.checking = None;
         self.settling = None;
         self.synced_at = None;
+    }
+
+    /// Forgets the lists of the provider that was up.
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.provider = None;
+        self.stamp = Stamp::default();
+        self.clear_active();
+        self.abandoned.clear();
         cx.emit(DownloadsChanged);
         cx.notify();
     }
@@ -1672,13 +1898,30 @@ impl Downloads {
         }));
     }
 
-    /// Runs one write on a blocking thread and logs what went wrong. Writes land in the order
-    /// they were asked for, since a later one may undo an earlier. The lists in memory are
-    /// already right, so nothing waits on it.
-    fn write(&self, edit: impl FnOnce(&Store) -> Result<()> + Send + 'static) {
+    /// Runs one write for `provider` on a blocking thread and logs what went wrong. Writes land
+    /// in the order they were asked for, since a later one may undo an earlier, and are dropped
+    /// if a purge moved `provider`'s stamp on since this session adopted it.
+    fn write_for(
+        &self,
+        provider: Arc<str>,
+        edit: impl FnOnce(&Store) -> Result<()> + Send + 'static,
+    ) {
+        let stamp = self.stamp;
+        let fenced = move |store: &Store| {
+            let mut guard = fences();
+            if let Some(state) = guard.as_mut() {
+                if state.stamp(&provider) != stamp {
+                    return Ok(());
+                }
+                if !run_pending(state, &provider) {
+                    return Ok(());
+                }
+            }
+            edit(store)
+        };
         let store = self.store.clone();
         let mut writes = store.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        writes.edits.push_back(Box::new(edit));
+        writes.edits.push_back(Box::new(fenced));
         if writes.draining {
             return;
         }
@@ -1711,6 +1954,71 @@ enum Removal {
     Revoked,
 }
 
+/// Arms a late-write fence for `provider` at once and returns the blocking SQLite delete of
+/// that provider's rows in `downloads` and `downloaded_sets`, leaving every other provider and
+/// account alone.
+pub(crate) fn forget_provider(
+    database: Database,
+    provider: String,
+) -> impl FnOnce() + Send + 'static {
+    arm_purge(database, Some(provider))
+}
+
+/// Arms a late-write fence for every provider at once and returns the blocking SQLite delete of
+/// every row in `downloads` and `downloaded_sets`.
+fn forget_all(database: Database) -> impl FnOnce() + Send + 'static {
+    arm_purge(database, None)
+}
+
+fn arm_purge(database: Database, provider: Option<String>) -> impl FnOnce() + Send + 'static {
+    let id = PURGES.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut guard = fences();
+        let state = guard.get_or_insert_with(Fences::default);
+        match &provider {
+            Some(provider) => {
+                *state.provider_epochs.entry(provider.clone()).or_default() += 1;
+            }
+            None => state.global_epoch += 1,
+        }
+        state.pending.push(PendingPurge {
+            id,
+            database,
+            provider,
+        });
+    }
+    move || {
+        let mut guard = fences();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if let Some(at) = state.pending.iter().position(|purge| purge.id == id)
+            && state.pending[at].run()
+        {
+            state.pending.remove(at);
+        }
+    }
+}
+
+/// Runs every pending purge covering `provider`, answering whether all of them succeeded so a
+/// following read or write is safe.
+fn run_pending(state: &mut Fences, provider: &str) -> bool {
+    state
+        .pending
+        .retain(|purge| !(purge.covers(provider) && purge.run()));
+    !state.pending.iter().any(|purge| purge.covers(provider))
+}
+
+fn stamp_of(provider: &str) -> Stamp {
+    fences()
+        .as_ref()
+        .map_or_else(Stamp::default, |state| state.stamp(provider))
+}
+
+fn fences() -> MutexGuard<'static, Option<Fences>> {
+    FENCES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Whether a track is downloaded, for code with no handle on the [`Downloads`] entity.
 pub fn downloaded(id: &str, cx: &App) -> bool {
     cx.try_global::<crate::Sonora>()
@@ -1723,9 +2031,18 @@ fn downloadable(track: &Track) -> bool {
     track.playable && track.provider_id().is_some()
 }
 
+/// One restored row from the `downloads` table.
+struct RestoredTrack {
+    id: String,
+    single: bool,
+    done: bool,
+    added_at: i64,
+    track: Option<Track>,
+}
+
 /// What was downloaded from one provider, as read back from disk.
 struct Restored {
-    tracks: Vec<(String, bool, bool)>,
+    tracks: Vec<RestoredTrack>,
     sets: Vec<(Collection, ItemId, Set)>,
 }
 
@@ -1754,9 +2071,21 @@ impl Store {
     }
 
     fn restore(&self, provider: &str) -> Result<Restored> {
+        let mut guard = fences();
+        if let Some(state) = guard.as_mut()
+            && !run_pending(state, provider)
+        {
+            return Ok(Restored {
+                tracks: Vec::new(),
+                sets: Vec::new(),
+            });
+        }
         let connection = self.open()?;
         let mut statement = connection.prepare(
-            "SELECT track_id, single, done FROM downloads WHERE provider = ? ORDER BY added_at",
+            "SELECT track_id, single, done, added_at, track
+             FROM downloads
+             WHERE provider = ?
+             ORDER BY added_at, track_id",
         )?;
         let tracks = statement
             .query_map(params![provider], |row| {
@@ -1764,9 +2093,30 @@ impl Store {
                     row.get::<_, String>(0)?,
                     row.get::<_, bool>(1)?,
                     row.get::<_, bool>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })?
-            .filter_map(Result::ok)
+            .filter_map(|row| {
+                let (id, single, done, added_at, value) = row.ok()?;
+                let track = value.and_then(|value| {
+                    serde_json::from_str::<Track>(&value)
+                        .inspect_err(|error| {
+                            log::warn!(
+                                "downloads: cannot restore {provider} download track {id}: {error}"
+                            );
+                        })
+                        .ok()
+                        .filter(|track| track.provider_id() == Some(id.as_str()))
+                });
+                Some(RestoredTrack {
+                    id,
+                    single,
+                    done,
+                    added_at,
+                    track,
+                })
+            })
             .collect();
         let mut statement = connection.prepare(
             "SELECT kind, set_id, value FROM downloaded_sets WHERE provider = ? ORDER BY added_at",
@@ -1799,27 +2149,40 @@ impl Store {
         Ok(Restored { tracks, sets })
     }
 
-    fn enlist(&self, provider: &str, rows: &[(String, bool)]) -> Result<()> {
+    fn enlist(&self, provider: &str, rows: &[(String, bool, Option<Track>)]) -> Result<()> {
         let mut connection = self.open()?;
         let transaction = connection.transaction()?;
         let now = now();
-        for (id, single) in rows {
+        for (id, single, track) in rows {
+            let track = track
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .context("cannot encode downloaded track metadata")?;
             transaction.execute(
-                "INSERT INTO downloads (provider, track_id, single, done, added_at)
-                 VALUES (?1, ?2, ?3, 0, ?4)
+                "INSERT INTO downloads (provider, track_id, single, done, added_at, track)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5)
                  ON CONFLICT (provider, track_id)
-                 DO UPDATE SET single = single OR excluded.single",
-                params![provider, id, single, now],
+                 DO UPDATE SET
+                     single = single OR excluded.single,
+                     track = COALESCE(excluded.track, downloads.track)",
+                params![provider, id, single, now, track],
             )?;
         }
         transaction.commit()?;
         Ok(())
     }
 
-    fn done(&self, provider: &str, id: &str) -> Result<()> {
+    fn done(&self, provider: &str, id: &str, track: Option<&Track>) -> Result<()> {
+        let track = track
+            .map(serde_json::to_string)
+            .transpose()
+            .context("cannot encode downloaded track metadata")?;
         self.open()?.execute(
-            "UPDATE downloads SET done = 1 WHERE provider = ? AND track_id = ?",
-            params![provider, id],
+            "UPDATE downloads
+             SET done = 1, track = COALESCE(?3, track)
+             WHERE provider = ?1 AND track_id = ?2",
+            params![provider, id, track],
         )?;
         Ok(())
     }
@@ -1843,12 +2206,6 @@ impl Store {
                 params![provider, id],
             )?;
         }
-        Ok(())
-    }
-
-    fn forget_everything(&self) -> Result<()> {
-        self.open()?
-            .execute_batch("DELETE FROM downloads; DELETE FROM downloaded_sets;")?;
         Ok(())
     }
 
@@ -1938,4 +2295,236 @@ fn playlist_set(detail: PlaylistDetail) -> (ItemId, Set) {
         tracks: detail.tracks,
     };
     (id, set)
+}
+
+/// Finds a track by provider id inside any downloaded album or playlist set.
+fn find_in_sets(sets: &HashMap<(Collection, ItemId), Set>, id: &str) -> Option<Track> {
+    sets.values()
+        .flat_map(|set| set.tracks.iter())
+        .find(|track| track.provider_id() == Some(id))
+        .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use music::TrackId;
+
+    use super::*;
+
+    fn test_store() -> (tempfile::TempDir, Database, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let store = Store {
+            database: database.clone(),
+            writes: Arc::default(),
+        };
+        (dir, database, store)
+    }
+
+    fn sample_track(id: &str, name: &str) -> Track {
+        Track {
+            id: Some(TrackId::Provider(id.to_owned())),
+            name: name.to_owned(),
+            playable: true,
+            artists: "Artist".into(),
+            album: "Album".into(),
+            duration: Duration::from_secs(180),
+            ..Track::default()
+        }
+    }
+
+    /// Completed Musicat track metadata restores under its own account scope, keeps pending rows
+    /// distinct, and leaves other accounts and non-Musicat providers isolated.
+    #[test]
+    fn persisted_track_metadata_is_scoped_per_account() {
+        let (_dir, _db, store) = test_store();
+        let t1 = sample_track("t1", "Standalone One");
+        let t2 = sample_track("t2", "Pending Two");
+        let t3 = sample_track("t3", "Other Account");
+
+        store
+            .enlist(
+                "musicat/test-scope-a",
+                &[
+                    ("t1".to_owned(), true, Some(t1.clone())),
+                    ("t2".to_owned(), true, Some(t2)),
+                ],
+            )
+            .unwrap();
+        store.done("musicat/test-scope-a", "t1", Some(&t1)).unwrap();
+
+        store
+            .enlist(
+                "musicat/test-scope-b",
+                &[("t3".to_owned(), true, Some(t3.clone()))],
+            )
+            .unwrap();
+        store.done("musicat/test-scope-b", "t3", Some(&t3)).unwrap();
+
+        store
+            .enlist("spotify/test-scope", &[("s1".to_owned(), true, None)])
+            .unwrap();
+        store.done("spotify/test-scope", "s1", None).unwrap();
+
+        let restored_a = store.restore("musicat/test-scope-a").unwrap();
+        assert_eq!(restored_a.tracks.len(), 2);
+        let row_t1 = restored_a.tracks.iter().find(|row| row.id == "t1").unwrap();
+        assert!(row_t1.done);
+        assert!(row_t1.single);
+        assert_eq!(row_t1.track.as_ref(), Some(&t1));
+        let row_t2 = restored_a.tracks.iter().find(|row| row.id == "t2").unwrap();
+        assert!(!row_t2.done);
+
+        let restored_b = store.restore("musicat/test-scope-b").unwrap();
+        assert_eq!(restored_b.tracks.len(), 1);
+        assert_eq!(restored_b.tracks[0].track.as_ref(), Some(&t3));
+
+        let restored_spotify = store.restore("spotify/test-scope").unwrap();
+        assert_eq!(restored_spotify.tracks.len(), 1);
+        assert!(restored_spotify.tracks[0].done);
+        assert!(restored_spotify.tracks[0].track.is_none());
+    }
+
+    /// Removing a download deletes its metadata, and purging one Musicat account on sign-out or
+    /// Clear Downloads wipes only that account's rows while preserving other accounts.
+    #[test]
+    fn removing_download_and_purging_account_clear_metadata() {
+        let (_dir, db, store) = test_store();
+        let t1 = sample_track("t1", "Track One");
+        let t2 = sample_track("t2", "Track Two");
+        let t3 = sample_track("t3", "Other Account");
+
+        store
+            .enlist(
+                "musicat/test-clean-a",
+                &[
+                    ("t1".to_owned(), true, Some(t1.clone())),
+                    ("t2".to_owned(), true, Some(t2.clone())),
+                ],
+            )
+            .unwrap();
+        store.done("musicat/test-clean-a", "t1", Some(&t1)).unwrap();
+        store.done("musicat/test-clean-a", "t2", Some(&t2)).unwrap();
+
+        store
+            .enlist(
+                "musicat/test-clean-b",
+                &[("t3".to_owned(), true, Some(t3.clone()))],
+            )
+            .unwrap();
+        store.done("musicat/test-clean-b", "t3", Some(&t3)).unwrap();
+
+        store
+            .forget("musicat/test-clean-a", &["t1".to_owned()])
+            .unwrap();
+        let after_forget = store.restore("musicat/test-clean-a").unwrap();
+        assert_eq!(after_forget.tracks.len(), 1);
+        assert_eq!(after_forget.tracks[0].id, "t2");
+
+        forget_provider(db, "musicat/test-clean-a".to_owned())();
+        assert!(
+            store
+                .restore("musicat/test-clean-a")
+                .unwrap()
+                .tracks
+                .is_empty()
+        );
+        let kept_b = store.restore("musicat/test-clean-b").unwrap();
+        assert_eq!(kept_b.tracks.len(), 1);
+        assert_eq!(kept_b.tracks[0].track.as_ref(), Some(&t3));
+    }
+
+    /// A sign-out purge advances the provider stamp immediately and drains before any subsequent
+    /// restore reads from SQLite.
+    #[test]
+    fn fenced_purge_advances_stamp_and_runs_before_restore() {
+        let (_dir, db, store) = test_store();
+        let provider = "musicat/test-fence-a";
+        let before = stamp_of(provider);
+        let t1 = sample_track("t1", "Fenced Track");
+
+        store
+            .enlist(provider, &[("t1".to_owned(), true, Some(t1.clone()))])
+            .unwrap();
+        store.done(provider, "t1", Some(&t1)).unwrap();
+
+        let purge = forget_provider(db, provider.to_owned());
+        assert_ne!(stamp_of(provider), before);
+        assert!(store.restore(provider).unwrap().tracks.is_empty());
+        purge();
+    }
+
+    /// Corrupt metadata JSON in one row degrades to `None` without breaking restore of valid rows.
+    #[test]
+    fn corrupt_track_metadata_does_not_break_restore() {
+        let (_dir, _db, store) = test_store();
+        let provider = "musicat/test-corrupt-a";
+        let valid = sample_track("good", "Valid Track");
+
+        store
+            .enlist(provider, &[("good".to_owned(), true, Some(valid.clone()))])
+            .unwrap();
+        store.done(provider, "good", Some(&valid)).unwrap();
+
+        store
+            .open()
+            .unwrap()
+            .execute(
+                "INSERT INTO downloads (provider, track_id, single, done, added_at, track)
+                 VALUES (?1, 'bad', 1, 1, 1, 'not-json')",
+                params![provider],
+            )
+            .unwrap();
+
+        let restored = store.restore(provider).unwrap();
+        assert_eq!(restored.tracks.len(), 2);
+        let bad = restored.tracks.iter().find(|row| row.id == "bad").unwrap();
+        assert!(bad.done);
+        assert!(bad.track.is_none());
+        let good = restored.tracks.iter().find(|row| row.id == "good").unwrap();
+        assert_eq!(good.track.as_ref(), Some(&valid));
+    }
+
+    /// Upgrading an older database without `downloads.track` preserves existing downloads and
+    /// allows persisting track metadata afterward.
+    #[test]
+    fn legacy_database_restores_and_accepts_track_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE downloads (
+                        provider TEXT NOT NULL,
+                        track_id TEXT NOT NULL,
+                        single INTEGER NOT NULL,
+                        done INTEGER NOT NULL,
+                        added_at INTEGER NOT NULL,
+                        PRIMARY KEY (provider, track_id)
+                    );
+                    INSERT INTO downloads (provider, track_id, single, done, added_at)
+                    VALUES ('musicat/test-legacy', 'legacy-1', 1, 1, 50);",
+                )
+                .unwrap();
+        }
+        let database = Database::at(path);
+        let store = Store {
+            database,
+            writes: Arc::default(),
+        };
+
+        let before = store.restore("musicat/test-legacy").unwrap();
+        assert_eq!(before.tracks.len(), 1);
+        assert_eq!(before.tracks[0].id, "legacy-1");
+        assert!(before.tracks[0].done);
+        assert!(before.tracks[0].track.is_none());
+
+        let track = sample_track("legacy-1", "Restored Legacy");
+        store
+            .done("musicat/test-legacy", "legacy-1", Some(&track))
+            .unwrap();
+        let after = store.restore("musicat/test-legacy").unwrap();
+        assert_eq!(after.tracks[0].track.as_ref(), Some(&track));
+    }
 }

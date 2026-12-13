@@ -8,6 +8,7 @@
 //! threads, the queue, the preload, the gapless join and the loudness gain are the engine's.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -78,21 +79,82 @@ pub struct Loaded {
     encoding: Option<Encoding>,
 }
 
-/// Starts the playback engine for a session, signed in, a guest or offline.
+/// How a YouTube playback engine scopes its vault shelf and handles offline playback.
+pub(crate) struct Scope {
+    /// The vault provider name the shelf files entries under (`"youtube"` or `MUSICAT_ACCOUNT`).
+    pub provider: &'static str,
+    /// Optional account id within `provider`, empty for an unscoped shelf.
+    pub account: Option<String>,
+    /// Whether whole cached copies play offline and removed downloads move to the cache.
+    pub cached_offline: bool,
+    /// Flips true on explicit sign-out before the account's vault is purged, fencing any write
+    /// still in flight.
+    pub left: Option<Arc<AtomicBool>>,
+}
+
+/// Starts the playback engine for a YouTube session, signed in or guest.
 pub fn factory(api: Arc<YtMusic>) -> Arc<dyn PlaybackFactory> {
+    scoped_factory(
+        Some(api),
+        Scope {
+            provider: "youtube",
+            account: None,
+            cached_offline: false,
+            left: None,
+        },
+    )
+}
+
+/// Starts an offline playback engine for YouTube's own downloads, with no network client.
+pub fn offline_factory() -> Arc<dyn PlaybackFactory> {
+    scoped_factory(
+        None,
+        Scope {
+            provider: "youtube",
+            account: None,
+            cached_offline: false,
+            left: None,
+        },
+    )
+}
+
+/// Starts a YouTube-backed playback engine under `scope`. With `api` set to `None`, no network
+/// client is created and only tracks kept on disk play.
+pub(crate) fn scoped_factory(api: Option<Arc<YtMusic>>, scope: Scope) -> Arc<dyn PlaybackFactory> {
+    let Scope {
+        provider,
+        account,
+        cached_offline,
+        left,
+    } = scope;
     engine::factory(move |config| YouTube {
         api: api.clone(),
-        media: ranged::media("youtube", reqwest::Client::new),
-        shelf: config.vault.as_ref().map(|vault| vault.shelf("youtube")),
+        media: api
+            .as_ref()
+            .map(|_| ranged::media(provider, reqwest::Client::new)),
+        shelf: config.vault.as_ref().map(|vault| {
+            let shelf = vault.shelf(provider);
+            match &account {
+                Some(account) => shelf.within(account.clone()),
+                None => shelf,
+            }
+        }),
+        cached_offline,
+        left: left.clone(),
     })
 }
 
 struct YouTube {
-    api: Arc<YtMusic>,
-    /// The client a seek's own download asks the stream host with.
-    media: reqwest::Client,
+    /// `None` for an offline engine, which never touches the network.
+    api: Option<Arc<YtMusic>>,
+    /// The client a seek's own download asks the stream host with. `None` when offline.
+    media: Option<reqwest::Client>,
     /// Where played tracks are kept, so playing one again asks YouTube for nothing.
     shelf: Option<Shelf>,
+    /// Whether whole cached copies play offline alongside downloads.
+    cached_offline: bool,
+    /// Flips true once the owning account signs out, fencing any late keep.
+    left: Option<Arc<AtomicBool>>,
 }
 
 /// What the stream host said about a track, kept beside it in the vault so a kept track plays
@@ -103,6 +165,10 @@ struct Facts {
     duration_ms: Option<u64>,
     codec: String,
     kbps: u32,
+    /// The bitrate-ceiling variant this copy was fetched under, so a removed download moves back
+    /// into the cache under the same variant it would be recalled at.
+    #[serde(default)]
+    variant: Option<String>,
 }
 
 /// YouTube's response for a track, read as the stream's source.
@@ -139,18 +205,56 @@ impl Fetch for YouTube {
         self.shelf.as_ref()
     }
 
+    fn variant(&self, ask: Ask) -> Option<String> {
+        self.cached_offline.then(|| variant(ceiling(ask.quality)))
+    }
+
+    fn variants(&self) -> Vec<String> {
+        match self.cached_offline {
+            true => all_variants(),
+            false => Vec::new(),
+        }
+    }
+
+    fn kept_variant(&self, facts: &[u8]) -> Option<String> {
+        if !self.cached_offline {
+            return None;
+        }
+        serde_json::from_slice::<Facts>(facts).ok()?.variant
+    }
+
     /// Opens the stream and waits for the preroll, giving a stalled attempt one more go before
     /// failing. Only a timeout is retried, since a refusal from the stream host is as final the
-    /// second time.
+    /// second time. An offline engine never touches the network and fails when the track is not
+    /// kept on disk.
     async fn load(&self, track: &TrackId, ask: Ask) -> Result<Loaded> {
         let id = track.require_provider()?;
+        if self.left() {
+            anyhow::bail!("the account has signed out");
+        }
         let ceiling = ceiling(ask.quality);
         if let Some(loaded) = self.recall(id, ceiling).await {
             return Ok(loaded);
         }
+        if self.left() {
+            anyhow::bail!("the account has signed out");
+        }
+        let (Some(api), Some(media)) = (&self.api, &self.media) else {
+            anyhow::bail!("cannot play {id} while offline");
+        };
         let mut attempt = 1;
         loop {
-            let opened = attempt_open(&self.api, &self.media, id, ceiling, self.shelf.as_ref());
+            if self.left() {
+                anyhow::bail!("the account has signed out");
+            }
+            let opened = attempt_open(
+                api,
+                media,
+                id,
+                ceiling,
+                self.shelf.as_ref(),
+                self.left.as_ref(),
+            );
             match opened.await {
                 Err(error) if attempt < ATTEMPTS && error.is::<tokio::time::error::Elapsed>() => {
                     log::warn!("playback: {id} stalled, trying again: {error:#}");
@@ -237,10 +341,20 @@ impl Fetch for YouTube {
 }
 
 impl YouTube {
+    fn left(&self) -> bool {
+        is_left(self.left.as_ref())
+    }
+
     /// The track from the vault, when it was kept under `ceiling`. Nothing here reaches
     /// YouTube, so a kept track needs no player request and no token.
     async fn recall(&self, id: &str, ceiling: Option<u32>) -> Option<Loaded> {
+        if self.left() {
+            return None;
+        }
         let kept = self.shelf.as_ref()?.find(id, &variant(ceiling)).await?;
+        if self.left() {
+            return None;
+        }
         let facts = serde_json::from_slice::<Facts>(&kept.facts)
             .inspect_err(|error| {
                 log::warn!("playback: the kept facts of {id} do not read: {error}")
@@ -274,6 +388,7 @@ async fn attempt_open(
     id: &str,
     ceiling: Option<u32>,
     shelf: Option<&Shelf>,
+    left: Option<&Arc<AtomicBool>>,
 ) -> Result<Loaded> {
     let started = Instant::now();
     let (format, audio) = tokio::time::timeout(PATIENCE, api.open_audio_within(id, ceiling))
@@ -282,18 +397,24 @@ async fn attempt_open(
     let total = audio.total();
     let locator = Arc::new(Renewal(audio.locator()));
     let audio = Download(audio);
-    let audio = match shelf {
+    let audio = match shelf.filter(|_| !is_left(left)) {
         Some(shelf) => {
+            let kept_variant = variant(ceiling);
             let facts = Facts {
                 loudness_db: format.loudness_db,
                 duration_ms: format.duration.map(|duration| duration.as_millis() as u64),
                 codec: format.codec.clone(),
                 kbps: format.bitrate / 1000,
+                variant: Some(kept_variant.clone()),
             };
+            let left = left.cloned();
             shelf.keep(
                 id,
-                &variant(ceiling),
-                move || serde_json::to_vec(&facts).ok(),
+                &kept_variant,
+                move || match is_left(left.as_ref()) {
+                    true => None,
+                    false => serde_json::to_vec(&facts).ok(),
+                },
                 audio,
             )
         }
@@ -364,6 +485,23 @@ fn request(locator: &Locator) -> (String, HeaderMap) {
     (url, headers.collect())
 }
 
+/// Whether the owning account has explicitly signed out.
+fn is_left(left: Option<&Arc<AtomicBool>>) -> bool {
+    left.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+/// Every bitrate-ceiling variant YouTube caches tracks under.
+fn all_variants() -> Vec<String> {
+    let mut variants = Vec::new();
+    for offer in QUALITIES {
+        let name = variant(ceiling(offer.quality));
+        if !variants.contains(&name) {
+            variants.push(name);
+        }
+    }
+    variants
+}
+
 /// What tells two kept copies of one track apart: the bitrate ceiling it was fetched under.
 fn variant(ceiling: Option<u32>) -> String {
     ceiling.map_or_else(|| "best".to_owned(), |ceiling| ceiling.to_string())
@@ -391,4 +529,289 @@ fn served(codec: &str, kbps: u32) -> Option<Encoding> {
         codec if codec.starts_with("mp4a") => Encoding::Aac { kbps },
         _ => Encoding::Other,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::Read as _;
+    use std::path::PathBuf;
+
+    use music::vault::{MASTER, Vault};
+
+    use super::*;
+
+    const KEY: [u8; MASTER] = [0x24; MASTER];
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    const PROVIDER: &str = "musicat";
+
+    /// A throwaway folder removed on drop, keeping playback tests off the host's real vault.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sonora-yt-playback-{}-{:016x}",
+                std::process::id(),
+                fastrand::u64(..)
+            ));
+            std::fs::create_dir_all(&path).expect("scratch dir");
+            Self(path)
+        }
+
+        fn vault(&self) -> Arc<Vault> {
+            Arc::new(Vault::new(
+                self.0.join("cache"),
+                self.0.join("pinned"),
+                LIMIT,
+            ))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Chunks(VecDeque<Bytes>);
+
+    impl Chunks {
+        fn new(body: &[u8]) -> Self {
+            Self(VecDeque::from([Bytes::copy_from_slice(body)]))
+        }
+    }
+
+    impl Source for Chunks {
+        async fn chunk(&mut self) -> Result<Option<Bytes>> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    fn ask(quality: Quality) -> Ask {
+        Ask {
+            quality,
+            ..Ask::default()
+        }
+    }
+
+    fn offline(shelf: Shelf, cached_offline: bool, left: Option<Arc<AtomicBool>>) -> YouTube {
+        YouTube {
+            api: None,
+            media: None,
+            shelf: Some(shelf),
+            cached_offline,
+            left,
+        }
+    }
+
+    fn facts_json(
+        loudness_db: Option<f32>,
+        duration_ms: Option<u64>,
+        codec: &str,
+        kbps: u32,
+        variant: Option<&str>,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&Facts {
+            loudness_db,
+            duration_ms,
+            codec: codec.to_owned(),
+            kbps,
+            variant: variant.map(str::to_owned),
+        })
+        .expect("facts json")
+    }
+
+    async fn keep(
+        shelf: &Shelf,
+        id: &str,
+        variant: &str,
+        pinned: bool,
+        facts: Vec<u8>,
+        body: &[u8],
+    ) {
+        if pinned {
+            shelf.want(id, None);
+        }
+        let mut rec = shelf.keep(id, variant, move || Some(facts), Chunks::new(body));
+        while rec.chunk().await.expect("chunk").is_some() {}
+        if pinned {
+            shelf.unwant(id);
+        }
+    }
+
+    async fn read_loaded(loaded: &Loaded) -> Vec<u8> {
+        loaded.stream.finished().await;
+        let mut bytes = Vec::new();
+        loaded
+            .stream
+            .reader()
+            .read_to_end(&mut bytes)
+            .expect("read loaded stream");
+        bytes
+    }
+
+    #[test]
+    fn offline_variants_and_kept_variant_follow_cached_offline_flag() {
+        let scratch = Scratch::new();
+        let vault = scratch.vault();
+        let shelf = vault.shelf(PROVIDER).within("acct-a");
+        let scoped = offline(shelf.clone(), true, None);
+        let plain = offline(shelf, false, None);
+
+        assert_eq!(scoped.variant(ask(Quality::HiRes)), Some("best".to_owned()));
+        assert_eq!(scoped.variant(ask(Quality::High)), Some("best".to_owned()));
+        assert_eq!(
+            scoped.variant(ask(Quality::Normal)),
+            Some("160000".to_owned())
+        );
+        assert_eq!(scoped.variant(ask(Quality::Low)), Some("64000".to_owned()));
+        assert_eq!(scoped.variants(), vec!["best", "160000", "64000"]);
+
+        assert_eq!(plain.variant(ask(Quality::High)), None);
+        assert!(plain.variants().is_empty());
+
+        let with_variant = facts_json(None, None, "opus", 128, Some("160000"));
+        let without_variant = facts_json(None, None, "opus", 128, None);
+        assert_eq!(
+            scoped.kept_variant(&with_variant),
+            Some("160000".to_owned())
+        );
+        assert_eq!(scoped.kept_variant(&without_variant), None);
+        assert_eq!(scoped.kept_variant(b"not-json"), None);
+        assert_eq!(plain.kept_variant(&with_variant), None);
+    }
+
+    #[tokio::test]
+    async fn offline_load_recalls_scoped_entries_without_network_and_isolates_accounts() {
+        let scratch = Scratch::new();
+        let vault = scratch.vault();
+        vault.unlock(&KEY);
+        let shelf_a = vault.shelf(PROVIDER).within("acct-a");
+        let shelf_b = vault.shelf(PROVIDER).within("acct-b");
+        let track = TrackId::Provider("vid1".to_owned());
+
+        keep(
+            &shelf_a,
+            "vid1",
+            "160000",
+            false,
+            facts_json(Some(-2.0), Some(123_000), "mp4a.40.2", 128, Some("160000")),
+            b"acct-a-cached",
+        )
+        .await;
+        keep(
+            &shelf_b,
+            "vid1",
+            "best",
+            true,
+            facts_json(Some(-4.0), Some(200_000), "opus", 160, Some("best")),
+            b"acct-b-pinned",
+        )
+        .await;
+
+        let yt_a = offline(shelf_a.clone(), true, None);
+        let yt_b = offline(shelf_b, true, None);
+
+        let loaded = yt_a
+            .load(&track, ask(Quality::Normal))
+            .await
+            .expect("acct-a cached load");
+        assert!(loaded.reach.is_none());
+        assert_eq!(yt_a.length(&loaded), Some(Duration::from_millis(123_000)));
+        assert_eq!(
+            yt_a.loudness(&loaded),
+            Some(Loudness {
+                lufs: -16.0,
+                peak: None,
+            })
+        );
+        assert_eq!(yt_a.encoding(&loaded), Some(Encoding::Aac { kbps: 128 }));
+        assert_eq!(read_loaded(&loaded).await, b"acct-a-cached");
+
+        let miss = yt_a
+            .load(&track, ask(Quality::High))
+            .await
+            .err()
+            .expect("variant miss");
+        assert!(miss.to_string().contains("while offline"));
+        let missing = yt_a
+            .load(
+                &TrackId::Provider("missing".to_owned()),
+                ask(Quality::Normal),
+            )
+            .await
+            .err()
+            .expect("missing track");
+        assert!(missing.to_string().contains("while offline"));
+
+        let loaded = yt_b
+            .load(&track, ask(Quality::Low))
+            .await
+            .expect("acct-b download load");
+        assert!(loaded.reach.is_none());
+        assert_eq!(yt_b.length(&loaded), Some(Duration::from_millis(200_000)));
+        assert_eq!(yt_b.encoding(&loaded), Some(Encoding::Opus { kbps: 160 }));
+        assert_eq!(read_loaded(&loaded).await, b"acct-b-pinned");
+
+        shelf_a.forget_cache();
+        shelf_a.forget_downloads();
+        assert!(yt_a.load(&track, ask(Quality::Normal)).await.is_err());
+        let loaded = yt_b
+            .load(&track, ask(Quality::Low))
+            .await
+            .expect("acct-b survives purge");
+        assert_eq!(read_loaded(&loaded).await, b"acct-b-pinned");
+    }
+
+    #[tokio::test]
+    async fn left_fence_blocks_offline_load_including_after_locked_wait() {
+        let scratch = Scratch::new();
+        {
+            let seed = scratch.vault();
+            seed.unlock(&KEY);
+            let shelf_a = seed.shelf(PROVIDER).within("acct-a");
+            keep(
+                &shelf_a,
+                "vid1",
+                "best",
+                true,
+                facts_json(None, Some(60_000), "opus", 128, Some("best")),
+                b"secret-audio",
+            )
+            .await;
+        }
+
+        let vault = scratch.vault();
+        let left = Arc::new(AtomicBool::new(false));
+        let yt = Arc::new(offline(
+            vault.shelf(PROVIDER).within("acct-a"),
+            true,
+            Some(left.clone()),
+        ));
+        let track = TrackId::Provider("vid1".to_owned());
+
+        let waiting = {
+            let yt = yt.clone();
+            let track = track.clone();
+            tokio::spawn(async move { yt.load(&track, ask(Quality::High)).await })
+        };
+        tokio::task::yield_now().await;
+        left.store(true, Ordering::Release);
+        vault.unlock(&KEY);
+
+        let err = waiting
+            .await
+            .expect("join")
+            .err()
+            .expect("signed out error");
+        assert!(err.to_string().contains("signed out"));
+
+        let err = yt
+            .load(&track, ask(Quality::High))
+            .await
+            .err()
+            .expect("signed out error");
+        assert!(err.to_string().contains("signed out"));
+    }
 }

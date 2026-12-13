@@ -268,13 +268,17 @@ settings-skip-ai-music-detail = Takes songs your streaming service or a communit
 settings-gapless-detail = Runs one track into the next without a pause, the way an album was sequenced
 settings-keep-tracks = Keep played tracks
 settings-keep-tracks-detail = Saves what you play, locked to this computer, so playing it again downloads nothing. Turning this off deletes it and leaves your downloads alone. Spotify follows a change the next time Musicat starts
+settings-keep-tracks-musicat-detail = Saves what this Musicat account plays, encrypted on this computer, so playing it again downloads nothing and works offline. Turning this off clears this account's cached audio and saved pages, leaving downloads alone
 settings-cache-size = Cache size
 settings-cache-size-detail = How much space the tracks you played may take. The ones played longest ago make room first, and downloads do not count toward it
 settings-cache-used-detail = What the tracks kept after playing take on this computer. Clearing them leaves your downloads alone
+settings-cache-used-musicat-detail = What this Musicat account's played tracks take on this computer. Clearing them drops this account's cached audio and saved pages, leaving downloads and other services alone
 settings-cache-clear = Clear
 settings-downloads-used-detail = What the songs you downloaded take on this computer
+settings-downloads-used-musicat-detail = What this Musicat account's downloaded songs take on this computer. Removing them leaves other accounts and services alone
 settings-offline-mode = Offline mode
 settings-offline-mode-detail = Show and play only what you downloaded
+settings-offline-mode-musicat-detail = Play only this Musicat account's downloaded and cached songs without using the network
 settings-downloads-open = Open downloads
 settings-downloads-open-detail = Show the folder your downloads are saved in as audio files any player opens
 settings-downloads-remove = Remove all
@@ -649,6 +653,7 @@ settings-account-playback-sync = Sync playback and history
 settings-account-playback-sync-detail = Syncs up to 5,000 recent plays in your listening history and offers to continue your queue across Musicat devices. Turn off to keep listening on this device only; local files are never uploaded
 settings-account-log-out = Log out of Musicat
 settings-account-log-out-detail = Sign out on this device only and come back to the welcome screen. Your library, settings and other services stay here
+settings-account-log-out-musicat-detail = Sign out on this device only and come back to the welcome screen. This deletes this Musicat account's downloads, cached audio and saved pages from this device, while your playlists, library, settings and other services stay intact
 ## Studio: the library owner's tools
 
 settings-tab-studio = Studio

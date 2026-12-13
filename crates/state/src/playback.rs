@@ -94,6 +94,7 @@ enum Intent {
 
 use crate::on_air::OnAir;
 use crate::queue::{Queue, QueuePlacement, Resume};
+use crate::session::StorageScope;
 use serde::{Deserialize, Serialize};
 
 use crate::devices::{collection_of, lined_up};
@@ -753,6 +754,9 @@ pub struct Playback {
     usage: Option<(u64, u64)>,
     /// Measures the vault, after any removal still under way.
     measuring: Option<Task<()>>,
+    /// Whether a storage measurement asked for while the vault was unlocking still needs to run
+    /// once the vault settles.
+    measure_after_unlock: bool,
     /// The last removal of the cache or the downloads, which runs after the one before it. It is
     /// apart from `measuring`, which the next measure replaces, so a removal is never dropped
     /// before it ran.
@@ -905,6 +909,9 @@ impl Playback {
                 }
                 this.adopt(cx);
                 this.vet(cx);
+                if this.usage.take().is_some() || this.measuring.take().is_some() {
+                    this.measure(cx);
+                }
                 this.on_sync_session_change(cx);
             }
             SessionEvent::Reconnected => {
@@ -971,7 +978,26 @@ impl Playback {
         let vault = Arc::new(Vault::standard(crate::vault::bytes(cache_gb)));
         vault.share();
         vault.set_caching(keep_tracks);
-        let unlock = crate::vault::unlock(vault.clone(), cx);
+        let unlock = cx.spawn({
+            let vault = vault.clone();
+            async move |this, cx| {
+                crate::vault::unlock(vault, cx).await;
+                this.update(cx, |this, cx| {
+                    // Once the vault key settles, cached Musicat songs can play offline and any
+                    // pending scoped storage measurement can read its account folders.
+                    if !this.resume_ready && this.resume_at.is_some() {
+                        this.prepare_resume(cx);
+                    }
+                    if this.measure_after_unlock || this.usage.is_some() || this.measuring.is_some()
+                    {
+                        this.measure(cx);
+                    }
+                    cx.notify();
+                    cx.refresh_windows();
+                })
+                .ok();
+            }
+        });
         let (equalizer, meter) = (equalizer.read(cx).reader(), equalizer.read(cx).meter());
         let repeat = settings.read(cx).repeat();
         let radio = settings.read(cx).radio();
@@ -1028,6 +1054,7 @@ impl Playback {
             resize: None,
             usage: None,
             measuring: None,
+            measure_after_unlock: false,
             removing: None,
             equalizer,
             meter,
@@ -2378,6 +2405,10 @@ impl Playback {
             (Ok((tracks, next)), None) => {
                 if !self.queue.read(cx).shuffle()
                     && let Some(index) = self.opener(&tracks, cx)
+                    && tracks[index]
+                        .id
+                        .as_ref()
+                        .is_none_or(|id| self.reason(id, cx).is_none())
                 {
                     self.preload(&tracks[index]);
                 }
@@ -2684,6 +2715,14 @@ impl Playback {
             self.preloaded = None;
             return;
         };
+        if next
+            .id
+            .as_ref()
+            .is_some_and(|id| self.reason(id, cx).is_some())
+        {
+            self.preloaded = None;
+            return;
+        }
 
         self.preload_internal(next, segue);
     }
@@ -2741,6 +2780,9 @@ impl Playback {
         let Some(station) = self.station.clone() else {
             return;
         };
+        if !station.origin.shelf().local() && Network::lost(cx) {
+            return;
+        }
         let Some(client) = self.client_for(station.origin.shelf(), cx) else {
             return;
         };
@@ -2834,6 +2876,9 @@ impl Playback {
         let Some(shelf) = Shelf::of_track(&id) else {
             return self.forget_similar(cx);
         };
+        if !shelf.local() && Network::lost(cx) {
+            return;
+        }
         let Some(radio) = self.features(shelf, cx).get::<dyn Radio>() else {
             return self.forget_similar(cx);
         };
@@ -3344,8 +3389,9 @@ impl Playback {
         else {
             return;
         };
-        // holding it paused asks its service for it, which the listener may have turned off
-        if !may_request(id, self.outside_allowed) {
+        // holding it paused asks its service for it, which the listener may have turned off or
+        // which cannot be reached while offline
+        if !may_request(id, self.outside_allowed) || self.reason(id, cx).is_some() {
             return;
         }
         let Some(engine) = self.engine_for(id) else {
@@ -4100,17 +4146,49 @@ impl Playback {
         self.remove(cx, move || vault.forget_downloads());
     }
 
-    /// Removes every cached track and every kept artist page, downloads aside, and measures the
-    /// vault again after.
+    /// Removes every download of `provider`'s `account` and measures the vault again after.
+    /// The lists of what was downloaded are [`Downloads`](crate::Downloads)' to clear.
+    pub(crate) fn remove_account_downloads(
+        &mut self,
+        provider: &'static str,
+        account: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.vault
+            .shelf(provider)
+            .within(account)
+            .forget_downloads();
+        self.measure(cx);
+    }
+
+    /// Removes cached tracks and kept pages for the active storage scope, downloads aside, and
+    /// measures the vault again after.
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
         let vault = self.vault.clone();
-        let pages = crate::kept_pages::forget(None);
-        let artist_pages = crate::artist_cache::forget(None);
-        self.remove(cx, move || {
-            vault.forget();
-            pages();
-            artist_pages();
-        });
+        match self.session.read(cx).storage_scope() {
+            StorageScope::Account { provider, account } => {
+                let scope = format!("{provider}/{account}");
+                let pages = crate::kept_pages::forget(Some(scope));
+                let artist_pages = crate::artist_cache::forget(Some(
+                    crate::artist_cache::Scope::of(provider, &account),
+                ));
+                vault.shelf(provider).within(account).forget_cache();
+                self.remove(cx, move || {
+                    pages();
+                    artist_pages();
+                });
+            }
+            StorageScope::None => {}
+            StorageScope::All => {
+                let pages = crate::kept_pages::forget(None);
+                let artist_pages = crate::artist_cache::forget(None);
+                self.remove(cx, move || {
+                    vault.forget();
+                    pages();
+                    artist_pages();
+                });
+            }
+        }
     }
 
     /// Runs `work` off the main thread after the removal before it, held until it is done
@@ -4127,9 +4205,17 @@ impl Playback {
         self.measure(cx);
     }
 
-    /// Measures the vault off the main thread, once any removal under way is done, and keeps
-    /// the usage it answers.
+    /// Measures the vault for the active storage scope off the main thread, once any removal
+    /// under way is done, and keeps the usage it answers.
     fn measure(&mut self, cx: &mut Context<Self>) {
+        let scope = self.session.read(cx).storage_scope();
+        if matches!(scope, StorageScope::Account { .. }) && self.vault.unlocking() {
+            self.usage = None;
+            self.measure_after_unlock = true;
+            return;
+        }
+        self.measure_after_unlock = false;
+        let measured = scope.clone();
         let vault = self.vault.clone();
         let removing = self.removing.clone();
         self.measuring = Some(cx.spawn(async move |this, cx| {
@@ -4138,9 +4224,20 @@ impl Playback {
             }
             let usage = cx
                 .background_executor()
-                .spawn(async move { vault.usage() })
+                .spawn(async move {
+                    match scope {
+                        StorageScope::Account { provider, account } => {
+                            vault.shelf(provider).within(account).usage()
+                        }
+                        StorageScope::None => (0, 0),
+                        StorageScope::All => vault.usage(),
+                    }
+                })
                 .await;
             this.update(cx, |this, cx| {
+                if this.session.read(cx).storage_scope() != measured {
+                    return;
+                }
                 if this.usage != Some(usage) {
                     this.usage = Some(usage);
                     cx.notify();
@@ -4954,6 +5051,9 @@ impl Playback {
         self.engine = None;
         self.signals.retain(|(id, _)| id.plays_locally());
         self.on_air.forget_covers();
+        if self.usage.take().is_some() || self.measuring.take().is_some() {
+            self.measure(cx);
+        }
 
         if self.lane() != Some(Lane::Local) {
             self.load = None;
@@ -5098,7 +5198,8 @@ impl Playback {
     }
 
     fn reason(&self, id: &TrackId, cx: &App) -> Option<Unreachable> {
-        if id.is_local() || !Network::lost(cx) {
+        let offline_session = matches!(self.session.read(cx).state(), SessionState::Offline(_));
+        if id.is_local() || (!Network::lost(cx) && !offline_session) {
             return None;
         }
         // a station streams like any song, but nothing of it is ever downloaded

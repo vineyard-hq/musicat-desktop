@@ -337,12 +337,6 @@ impl Purge {
     }
 }
 
-/// [`forget`] for the account `session` is on now, signed in or stored, captured before it lets
-/// go of the account. `None` for a local-only run or an account that cannot be told.
-pub(crate) fn forget_account(session: &Session) -> Option<impl FnOnce() + Send + 'static> {
-    scope(session).map(|scope| forget(Some(scope)))
-}
-
 /// `<provider>/<account>` for the account of a streaming run: the signed-in one, or the stored
 /// one while it signs back in or carries on offline, never one guessed from what was kept.
 fn scope(session: &Session) -> Option<String> {

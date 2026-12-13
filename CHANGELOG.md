@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Search from the title bar and press Enter to browse results by song, artist, album or playlist.
 - Sign in to Musicat in your browser and stay signed in between launches.
 - Sync recent listening history and resume playback across Musicat devices.
@@ -57,6 +58,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Manage your Musicat downloads and cached audio in Settings → Playback under Storage.
+- Logging out asks before deleting this device's downloads, cached audio and saved pages.
 - Musicat now uses SF Pro at 15 px by default.
 - Buttons leave more room between their icon and their label.
 - Settings group each section's options on a panel under its heading, with less empty space, and pages use more of the dialog's width.

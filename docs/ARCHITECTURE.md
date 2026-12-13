@@ -26,11 +26,29 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
 2. **Browse.** The Musicat session uses a guest YouTube Music session for Home, search,
    artist and album pages, public playlists and radio. It sends Musicat playlist IDs only
    to Musicat. The guest session never receives the Musicat access token.
-3. **Play.** A view requests playback through `state::Playback`. The playback engine
-   streams the selected YouTube Music track. SoundCloud entries in saved playlists
+3. **Play.** A view requests playback through `state::Playback`. On a Musicat account, the
+   account-scoped YouTube Music guest engine (`scoped_guest_playback`) plays from the
+   account’s encrypted vault shelf when cached or downloaded, and streams anonymously when
+   online. When offline, `BrowserProvider::offline_playback` opens a no-network scoped
+   engine that plays only that account’s kept tracks. SoundCloud entries in saved playlists
    can be moved or removed but cannot be played.
-4. **Sign out.** The app returns to the welcome screen and sets the queue aside for that
-   account. The browser session stays signed in.
+4. **Sign out.** The app confirms on a Musicat account, returns to the welcome screen and
+   sets the queue aside for that account. Explicit sign-out flips live and offline engine
+   write fences, purges that account’s vault cache and downloads (recording owed clears when
+   the vault is locked so they run on unlock), removes the keychain entry and arms SQLite
+   fences to purge its kept pages, artist cache and download lists even if keychain removal
+   fails. The browser session stays signed in.
+
+## Offline playback, downloads and storage isolation
+
+A signed-in Musicat session advertises `Keeps`, `Downloads` and `DownloadGap` (starting at
+2 seconds between guest-backed downloads, one at a time). Cached tracks and downloads stay
+encrypted in the vault under `musicat-account/<account id>`, with download lists in
+`state.sqlite` keyed to the same account scope, isolated from YouTube Music and other
+Musicat accounts. Both downloaded songs and fully cached played tracks (`cached_offline`)
+play offline without touching the network. On a Musicat session, storage usage,
+`clear_cache` (and turning off Keep played tracks) and `remove_all` downloads operate under
+`StorageScope::Account`, leaving other accounts and services untouched.
 
 ## Playlists and library
 

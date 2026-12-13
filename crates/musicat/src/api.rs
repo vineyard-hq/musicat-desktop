@@ -20,15 +20,15 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
-    HistorySync, ManagedPlaylistCovers, OutsideInPlaylists, PlaybackSync, PlaylistManagement,
-    PlaylistOrder, PlaylistPatch, SongFavorites,
+    DownloadGap, Downloads, HistorySync, Keeps, ManagedPlaylistCovers, OutsideInPlaylists,
+    PlaybackSync, PlaylistManagement, PlaylistOrder, PlaylistPatch, SongFavorites,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Conflict, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail, GenreSection, Gone,
-    HomeFeed, ItemId, MediaKind, MusicApi, Playlist, PlaylistDetail, PlaylistPreview,
-    ProviderSession, SavedArtist, SearchPart, Shape, SignInFailure, SignInProblem, Throttled,
-    Track, TrackId, UserProfile,
+    HomeFeed, ItemId, MediaKind, MusicApi, PlaybackFactory, Playlist, PlaylistDetail,
+    PlaylistPreview, ProviderSession, SavedArtist, SearchPart, Shape, SignInFailure, SignInProblem,
+    Throttled, Track, TrackId, UserProfile,
 };
 use reqwest::header::ACCEPT;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -63,6 +63,8 @@ const SONGS: usize = 5000;
 const REMOVED: usize = SONGS;
 /// How many songs added by id the catalogue is asked about at once.
 const LOOKUPS: usize = 8;
+/// Initial interval between guest-backed downloads, keeping them one at a time and paced.
+const DOWNLOAD_GAP: Duration = Duration::from_secs(2);
 /// How many private playlist covers [`AccountApi::playlists`] downloads at once.
 const COVER_FETCHES: usize = 4;
 
@@ -99,12 +101,14 @@ impl CoverStore {
 }
 
 /// A signed-in session of the Musicat account over `catalog`, a guest session of the public
-/// catalogue. The account keeps its profile and its playlists, and everything the catalogue
-/// shows, plays and offers beyond them comes from `catalog`, which never sees the account.
+/// catalogue, playing through `playback`, which scopes kept audio to this account. The account
+/// keeps its profile and its playlists, and everything the catalogue shows, plays and offers
+/// beyond them comes from `catalog`, which never sees the account.
 pub(crate) fn session(
     account: identity::Account,
     config: identity::Config,
     catalog: ProviderSession,
+    playback: Arc<dyn PlaybackFactory>,
     covers: Arc<CoverStore>,
 ) -> ProviderSession {
     let profile = UserProfile {
@@ -129,14 +133,17 @@ pub(crate) fn session(
             .with::<dyn PlaylistOrder>(api.clone())
             .with::<dyn SongFavorites>(api.clone())
             .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
-            .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone()),
+            .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone())
+            .fact(Keeps)
+            .fact(Downloads)
+            .fact(DownloadGap(DOWNLOAD_GAP)),
         &client,
     );
     ProviderSession {
         profile,
         features,
         api,
-        playback: catalog.playback,
+        playback,
         shape: Shape::Saved,
         authenticated: true,
     }

@@ -16,6 +16,11 @@ pub(crate) enum Kind {
     Soloist,
     /// Every download, of every provider.
     Downloads,
+    /// Every download of the signed-in Musicat account.
+    AccountDownloads,
+    /// Signing out of the Musicat account, deleting its local downloads, cached audio and saved
+    /// pages.
+    SignOut,
     /// An equalizer profile, by its stored name.
     EqualizerProfile(SharedString),
     /// A web page that opens in the browser, by its address.
@@ -28,7 +33,8 @@ impl Kind {
             Self::DeleteTrackFiles(_) => t!("confirm-delete-track-files-title"),
             Self::Widevine => t!("confirm-uninstall-widevine-title"),
             Self::Soloist => t!("confirm-remove-soloist-title"),
-            Self::Downloads => t!("confirm-remove-downloads-title"),
+            Self::Downloads | Self::AccountDownloads => t!("confirm-remove-downloads-title"),
+            Self::SignOut => t!("confirm-sign-out-title"),
             Self::EqualizerProfile(_) => t!("equalizer-delete"),
             Self::Website(_) => t!("confirm-open-website-title"),
         }
@@ -40,6 +46,8 @@ impl Kind {
             Self::Widevine => t!("confirm-uninstall-widevine"),
             Self::Soloist => t!("confirm-remove-soloist"),
             Self::Downloads => t!("confirm-remove-downloads"),
+            Self::AccountDownloads => t!("confirm-remove-account-downloads"),
+            Self::SignOut => t!("confirm-sign-out"),
             Self::EqualizerProfile(ref name) => {
                 let name = equalizer_profile_label(name);
                 t!("confirm-delete-named", name = &name)
@@ -57,7 +65,8 @@ impl Kind {
         match self {
             Self::Widevine => t!("settings-widevine-uninstall"),
             Self::Soloist => t!("settings-soloist-remove"),
-            Self::Downloads => t!("settings-downloads-remove"),
+            Self::Downloads | Self::AccountDownloads => t!("settings-downloads-remove"),
+            Self::SignOut => t!("account-log-out"),
             Self::DeleteTrackFiles(_) | Self::EqualizerProfile(_) => t!("common-delete"),
             Self::Website(_) => t!("confirm-continue"),
         }
@@ -110,6 +119,21 @@ impl Confirm {
         let url = url.into();
         let open = url.clone();
         Self::ask(Kind::Website(url), move |cx| cx.open_url(&open), cx);
+    }
+
+    /// Signs out of the active session, asking first on a Musicat account because signing out
+    /// deletes that account's downloads, cached audio and saved pages from this computer.
+    pub fn sign_out(cx: &mut App) {
+        let session = Sonora::global(cx).session.clone();
+        if !session.read(cx).on_musicat() {
+            session.update(cx, |session, cx| session.sign_out(cx));
+            return;
+        }
+        Self::ask(
+            Kind::SignOut,
+            move |cx| session.update(cx, |session, cx| session.sign_out(cx)),
+            cx,
+        );
     }
 
     pub fn delete_track_files(ids: Vec<TrackId>, cx: &mut App) {

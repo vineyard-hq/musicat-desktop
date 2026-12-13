@@ -18,8 +18,8 @@ impl SettingsView {
     /// The storage section: the cache of played tracks with what it takes and a way to empty
     /// it, offline mode, and what the downloads take. The cache settings show only for a
     /// provider whose played tracks are kept, and the way to the downloads folder only for one
-    /// that saves them as plain files. The space each takes always shows, since files stay on
-    /// disk across providers.
+    /// that saves them as plain files. On a Musicat account, the space shown, Clear and Remove
+    /// all apply only to that account; on other providers, files stay on disk across providers.
     pub(super) fn storage_groups(&self, cx: &App) -> Vec<Group> {
         let session = self.session.read(cx);
         let features = session.features_of(Shelf::Streaming);
@@ -43,7 +43,8 @@ impl SettingsView {
     }
 
     /// What the cached tracks take on disk, with a button that removes them all, and the pages
-    /// kept between runs with them, which take no part in the count. Downloads stay.
+    /// kept between runs with them, which take no part in the count. Downloads stay. On a
+    /// Musicat account this measures and clears only that account's cache and kept pages.
     pub(super) fn cache_usage_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let used = self.playback.read(cx).usage().map(|(cache, _)| cache);
@@ -71,8 +72,10 @@ impl SettingsView {
     }
 
     /// Offline mode, which keeps Sonora to what was downloaded until it is turned off again.
+    /// On a Musicat account, cached played tracks of that account play offline as well.
     pub(super) fn offline_mode_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = Network::offline(cx);
+        let musicat = self.session.read(cx).on_musicat();
         Row::switch(
             t!("settings-offline-mode"),
             Switch::new("offline-mode", on).on_click(move |_, _, cx| {
@@ -80,6 +83,9 @@ impl SettingsView {
                 network.update(cx, |network, cx| network.set_offline(!on, cx));
             }),
         )
+        .when(musicat, |row| {
+            row.detail(t!("settings-offline-mode-musicat-detail"))
+        })
         .into_any_element()
     }
 
@@ -111,6 +117,7 @@ impl SettingsView {
     }
 
     /// What the downloads take on disk, with a button that removes them all once confirmed.
+    /// On a Musicat account this measures and removes only that account's downloads.
     pub(super) fn downloads_usage_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let used = self
@@ -118,6 +125,8 @@ impl SettingsView {
             .read(cx)
             .usage()
             .map(|(_, downloads)| downloads);
+        let has_downloads =
+            self.session.read(cx).on_musicat() && !Sonora::global(cx).downloads.read(cx).is_empty();
         let control = div()
             .flex()
             .items_center()
@@ -132,10 +141,14 @@ impl SettingsView {
                     .label(t!("settings-downloads-remove"))
                     .small()
                     .outline()
-                    .disabled(used.is_none_or(|used| used == 0))
+                    .disabled(used.is_none_or(|used| used == 0) && !has_downloads)
                     .on_click(|_, _, cx| {
+                        let kind = match Sonora::global(cx).session.read(cx).on_musicat() {
+                            true => Kind::AccountDownloads,
+                            false => Kind::Downloads,
+                        };
                         Confirm::ask(
-                            Kind::Downloads,
+                            kind,
                             |cx| {
                                 let downloads = Sonora::global(cx).downloads.clone();
                                 downloads.update(cx, |downloads, cx| downloads.remove_all(cx));

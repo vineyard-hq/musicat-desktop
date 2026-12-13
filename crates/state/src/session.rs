@@ -14,6 +14,7 @@ use music::{
     PlaybackFactory, Playlist, PromptSink, ProviderSession, ScanDepth, ScanReport, Shape, SignIn,
     SignInFailure, SignInProblem, SignInPrompt, Track, TrackId, UserProfile,
 };
+use storage::Database;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::AbortHandle;
 
@@ -151,6 +152,26 @@ pub struct Outside {
     pub name: &'static str,
 }
 
+/// A blocking purge closure armed under a late-write fence on sign-out.
+type Purge = Box<dyn FnOnce() + Send>;
+
+/// Which stored audio and download indices belong to the session now, for storage usage,
+/// clearing cache, and removing all downloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StorageScope {
+    /// One signed-in, restoring, or offline Musicat account: only its own vault folders and
+    /// download rows are measured or removed, leaving every other account and service alone.
+    Account {
+        provider: &'static str,
+        account: String,
+    },
+    /// A Musicat build with no active account (signed out): nothing of any account is measured or
+    /// removed.
+    None,
+    /// A non-Musicat provider with no identity provider: preserves whole-vault storage controls.
+    All,
+}
+
 pub struct Session {
     state: SessionState,
     providers: Vec<Arc<dyn MusicProvider>>,
@@ -162,6 +183,7 @@ pub struct Session {
     passed: Vec<usize>,
     error: Option<(usize, Failure)>,
     settings: Entity<AppSettings>,
+    database: Database,
     client: Option<Arc<dyn MusicApi>>,
     catalog: Option<Arc<CatalogSource>>,
     playback: Option<Arc<dyn PlaybackFactory>>,
@@ -225,6 +247,7 @@ impl Session {
         providers: Vec<Arc<dyn MusicProvider>>,
         local_provider: Arc<dyn MusicProvider>,
         settings: Entity<AppSettings>,
+        database: Database,
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -262,6 +285,7 @@ impl Session {
             passed: Vec::new(),
             error: None,
             settings,
+            database,
             client: None,
             catalog: None,
             playback: None,
@@ -319,14 +343,37 @@ impl Session {
         self.reopened
     }
 
-    /// Whose list of downloads is in use: the provider's, and for a provider that keeps them
-    /// per account, the stored account's within it, so one account never sees another's.
+    /// Whose list of downloads is in use: for Musicat, only the session's trustworthy saved
+    /// account (never an ownerless key); for other providers, the stored account when present or
+    /// the provider's slug.
     pub(crate) fn downloads_list(&self) -> Option<Arc<str>> {
         let provider = &self.providers[self.active?];
-        Some(match provider.stored_account() {
-            Some(account) => format!("{}/{account}", provider.slug()).into(),
-            None => provider.slug().into(),
-        })
+        let is_musicat = provider.is_musicat_account();
+        let saved = match is_musicat {
+            true => self.saved_account(),
+            false => None,
+        };
+        let stored = match is_musicat {
+            true => None,
+            false => provider.stored_account(),
+        };
+        downloads_list_for(
+            provider.slug(),
+            is_musicat,
+            saved.as_deref(),
+            stored.as_deref(),
+        )
+    }
+
+    /// Which stored audio and download indices the session owns right now.
+    pub(crate) fn storage_scope(&self) -> StorageScope {
+        let has_identity = self.identity().is_some();
+        let on_musicat = has_identity && self.on_identity();
+        let (slug, saved) = match on_musicat {
+            true => (self.provider_slug(), self.saved_account()),
+            false => (None, None),
+        };
+        storage_scope_for(has_identity, on_musicat, slug, saved)
     }
 
     /// The signed-in account, which the saved play queue belongs to.
@@ -755,7 +802,11 @@ impl Session {
         if self.awaiting == Some(index) {
             self.cancel_sign_in(cx);
         }
+        let purges = self.purge_account_data(index);
         self.sign_out_of(index, cx);
+        for forget in purges {
+            drop(self.io.spawn_blocking(forget));
+        }
         cx.notify();
     }
 
@@ -1464,24 +1515,57 @@ impl Session {
     /// Signs out here at once: the kept sign-in is forgotten before anything is sent, so the
     /// sign-out is complete whether or not the service answers.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        // the account's kept pages and artist pages go with it, whichever screens this run
-        // opened and whether it was signed in, signing back in or offline: what is asked for
-        // from now on is turned away at once, and the rows leave the disk off the main thread
-        let pages = crate::kept_pages::forget_account(self);
-        let artist_pages = match self.local_only {
-            true => None,
-            false => self.provider_slug().zip(self.saved_account()),
-        }
-        .map(|(provider, account)| {
-            crate::artist_cache::forget(Some(crate::artist_cache::Scope::of(provider, &account)))
-        });
+        // the account's kept pages, artist pages and (for Musicat) download indices go with it,
+        // whichever screens this run opened and whether it was signed in, signing back in or
+        // offline: what is asked for from now on is turned away at once, and the rows leave the
+        // disk off the main thread even if removing the keychain entry fails
+        let purges = match self.local_only {
+            true => Vec::new(),
+            false => self
+                .active
+                .or(self.awaiting)
+                .map(|index| self.purge_account_data(index))
+                .unwrap_or_default(),
+        };
         self.leave(cx);
-        if let Some(forget) = pages {
+        for forget in purges {
             drop(self.io.spawn_blocking(forget));
         }
-        if let Some(forget) = artist_pages {
-            drop(self.io.spawn_blocking(forget));
+    }
+
+    /// Arms late-write fences for the kept pages, artist cache, and (for Musicat) download
+    /// indices of the account at `index`, returning the blocking SQLite purges to run after the
+    /// session lets go of the account.
+    fn purge_account_data(&self, index: usize) -> Vec<Purge> {
+        let provider = &self.providers[index];
+        let slug = provider.slug();
+        let mut accounts = Vec::new();
+        if self.active == Some(index)
+            && !self.local_only
+            && let Some(account) = self.saved_account()
+        {
+            accounts.push(account);
         }
+        if let Some(stored) = provider.stored_account()
+            && !accounts.contains(&stored)
+        {
+            accounts.push(stored);
+        }
+        let mut purges: Vec<Purge> = Vec::new();
+        for account in accounts {
+            let scope = format!("{slug}/{account}");
+            purges.push(Box::new(crate::kept_pages::forget(Some(scope.clone()))));
+            purges.push(Box::new(crate::artist_cache::forget(Some(
+                crate::artist_cache::Scope::of(slug, &account),
+            ))));
+            if provider.is_musicat_account() {
+                purges.push(Box::new(crate::downloads::forget_provider(
+                    self.database.clone(),
+                    scope,
+                )));
+            }
+        }
+        purges
     }
 
     fn leave(&mut self, cx: &mut Context<Self>) {
@@ -2140,6 +2224,46 @@ fn launch_on(
     }
 }
 
+/// The downloads list key for the active provider: Musicat scopes to the session's trustworthy
+/// saved account and never falls back to an ownerless key, while other providers keep
+/// [`MusicProvider::stored_account`] semantics.
+fn downloads_list_for(
+    slug: &'static str,
+    is_musicat: bool,
+    saved: Option<&str>,
+    stored: Option<&str>,
+) -> Option<Arc<str>> {
+    if is_musicat {
+        let account = saved.filter(|account| !account.is_empty())?;
+        return Some(format!("{slug}/{account}").into());
+    }
+    Some(match stored {
+        Some(account) => format!("{slug}/{account}").into(),
+        None => slug.into(),
+    })
+}
+
+/// The storage scope for the session: a Musicat build scopes to the active Musicat account, or
+/// [`StorageScope::None`] when no Musicat account is active; a build without an identity
+/// provider keeps whole-vault storage controls.
+fn storage_scope_for(
+    has_identity: bool,
+    on_musicat: bool,
+    slug: Option<&'static str>,
+    saved: Option<String>,
+) -> StorageScope {
+    if !has_identity {
+        return StorageScope::All;
+    }
+    if !on_musicat {
+        return StorageScope::None;
+    }
+    match slug.zip(saved.filter(|account| !account.is_empty())) {
+        Some((provider, account)) => StorageScope::Account { provider, account },
+        None => StorageScope::None,
+    }
+}
+
 /// Whether `playlist` may be edited or deleted given its shelf's `features` and whether its
 /// streaming provider is a browser-signed Musicat account.
 fn can_edit_playlist(playlist: &Playlist, musicat_account: bool, features: &Features) -> bool {
@@ -2209,6 +2333,62 @@ mod tests {
         assert!(runs_on(&kinds, None, true));
         // running on anything is not running on Musicat, so no catalog is left out for it
         assert!(identity_in(&kinds).is_none());
+    }
+
+    #[test]
+    fn downloads_list_scopes_saved_account_to_musicat_only() {
+        assert_eq!(
+            downloads_list_for("musicat-account", true, Some("acc-1"), None).as_deref(),
+            Some("musicat-account/acc-1")
+        );
+        assert_eq!(
+            downloads_list_for("musicat-account", true, None, Some("acc-1")),
+            None
+        );
+        assert_eq!(
+            downloads_list_for("musicat-account", true, Some(""), None),
+            None
+        );
+        assert_eq!(
+            downloads_list_for("youtube", false, Some("prof-1"), None).as_deref(),
+            Some("youtube")
+        );
+        assert_eq!(
+            downloads_list_for("custom", false, Some("prof-1"), Some("acct-9")).as_deref(),
+            Some("custom/acct-9")
+        );
+    }
+
+    #[test]
+    fn storage_scope_never_falls_back_to_all_on_musicat_build() {
+        assert_eq!(
+            storage_scope_for(
+                true,
+                true,
+                Some("musicat-account"),
+                Some("acc-1".to_owned())
+            ),
+            StorageScope::Account {
+                provider: "musicat-account",
+                account: "acc-1".to_owned(),
+            }
+        );
+        assert_eq!(
+            storage_scope_for(true, true, Some("musicat-account"), None),
+            StorageScope::None
+        );
+        assert_eq!(
+            storage_scope_for(true, true, Some("musicat-account"), Some(String::new())),
+            StorageScope::None
+        );
+        assert_eq!(
+            storage_scope_for(true, false, None, None),
+            StorageScope::None
+        );
+        assert_eq!(
+            storage_scope_for(false, false, Some("youtube"), Some("prof-1".to_owned())),
+            StorageScope::All
+        );
     }
 
     struct ManagedUuidsOnly;

@@ -160,10 +160,19 @@ fn main() -> ExitCode {
         );
         let youtube = Arc::new(youtube::YouTubeProvider::new());
         let catalog = youtube.clone();
+        let playback = youtube.clone();
         let musicat: Arc<dyn music::MusicProvider> = Arc::new(musicat::BrowserProvider::new(
             browser,
             browser_pages,
             Arc::new(move || catalog.public_session()),
+            Arc::new(move |account, left, online| {
+                playback.scoped_guest_playback(
+                    music::MUSICAT_ACCOUNT,
+                    account.to_owned(),
+                    left,
+                    online,
+                )
+            }),
         ));
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![
             youtube,

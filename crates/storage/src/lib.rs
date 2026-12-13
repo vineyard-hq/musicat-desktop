@@ -105,6 +105,7 @@ const SCHEMA: &str = "
         single INTEGER NOT NULL,
         done INTEGER NOT NULL,
         added_at INTEGER NOT NULL,
+        track TEXT,
         PRIMARY KEY (provider, track_id)
     );
     CREATE INDEX IF NOT EXISTS downloads_provider_added
@@ -171,7 +172,7 @@ impl Database {
 
     pub fn at(path: PathBuf) -> Self {
         Self {
-            file: Arc::new(File::new(path, SCHEMA, None, "app state")),
+            file: Arc::new(File::new(path, SCHEMA, Some(migrate), "app state")),
         }
     }
 
@@ -327,6 +328,19 @@ impl Drop for Pooled {
     }
 }
 
+/// Adds the track metadata column to an older downloads table without losing existing rows.
+fn migrate(connection: &Connection) -> Result<()> {
+    let has_track: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('downloads') WHERE name = 'track')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_track {
+        connection.execute_batch("ALTER TABLE downloads ADD COLUMN track TEXT;")?;
+    }
+    Ok(())
+}
+
 /// Sets the per-connection limits and keeps temporary tables and sorts in memory.
 /// WAL uses normal sync and caps the size of the log after a checkpoint.
 fn configure(connection: &Connection, ahead: bool, what: &str) -> Result<()> {
@@ -339,4 +353,96 @@ fn configure(connection: &Connection, ahead: bool, what: &str) -> Result<()> {
         connection.pragma_update(None, "cache_size", -CACHE_KIB)
     })();
     configured.with_context(|| format!("cannot configure {what}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::params;
+
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "sonora-state-test-{name}-{}.sqlite",
+            std::process::id()
+        ));
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(file));
+        }
+        path
+    }
+
+    /// An older state database without `downloads.track` upgrades cleanly, keeps its existing
+    /// rows intact with `NULL` metadata, and accepts new track metadata writes.
+    #[test]
+    fn older_downloads_table_upgrades_safely() {
+        let path = temp_path("downloads-upgrade");
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE downloads (
+                        provider TEXT NOT NULL,
+                        track_id TEXT NOT NULL,
+                        single INTEGER NOT NULL,
+                        done INTEGER NOT NULL,
+                        added_at INTEGER NOT NULL,
+                        PRIMARY KEY (provider, track_id)
+                    );
+                    INSERT INTO downloads (provider, track_id, single, done, added_at)
+                    VALUES ('musicat/acc-1', 'old-track', 1, 1, 100);",
+                )
+                .unwrap();
+        }
+
+        let database = Database::at(path.clone());
+        let connection = database.open().unwrap();
+        let row: (String, bool, bool, i64, Option<String>) = connection
+            .query_row(
+                "SELECT track_id, single, done, added_at, track
+                 FROM downloads
+                 WHERE provider = 'musicat/acc-1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row, ("old-track".to_owned(), true, true, 100, None));
+
+        connection
+            .execute(
+                "INSERT INTO downloads (provider, track_id, single, done, added_at, track)
+                 VALUES (?1, ?2, 1, 1, 200, ?3)",
+                params!["musicat/acc-1", "new-track", "{\"name\":\"Song\"}"],
+            )
+            .unwrap();
+        drop(connection);
+
+        // Opening the upgraded database again leaves the migration idempotent.
+        let reopened = Database::at(path.clone()).open().unwrap();
+        let saved: Option<String> = reopened
+            .query_row(
+                "SELECT track FROM downloads WHERE provider = ?1 AND track_id = ?2",
+                params!["musicat/acc-1", "new-track"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved.as_deref(), Some("{\"name\":\"Song\"}"));
+        drop(reopened);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(file));
+        }
+    }
 }

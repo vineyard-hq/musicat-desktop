@@ -8,16 +8,21 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use identity::{Account, Attempt, Config, Pages, Problem};
+use music::vault::Vault;
 use music::{
-    InputSource, MUSICAT_ACCOUNT, MediaKind, MusicProvider, PromptSink, ProviderSession, SignIn,
-    SignInFailure, SignInProblem, SignInPrompt,
+    InputSource, MUSICAT_ACCOUNT, MediaKind, MusicProvider, PlaybackFactory, PromptSink,
+    ProviderSession, SignIn, SignInFailure, SignInProblem, SignInPrompt,
 };
 use tokio::sync::oneshot;
 
 use crate::api::CoverStore;
 
-/// Makes the public catalog session the Musicat account browses and plays through.
+/// Makes the public catalog session the Musicat account browses through.
 type Catalog = Arc<dyn Fn() -> ProviderSession + Send + Sync>;
+/// Makes the guest playback engine for one Musicat account, scoped to its vault shelf. `left`
+/// flips true on explicit sign-out before the account's vault is cleared, fencing any late write.
+/// With `online` false, the engine plays only kept tracks with no network.
+type Playback = Arc<dyn Fn(&str, Arc<AtomicBool>, bool) -> Arc<dyn PlaybackFactory> + Send + Sync>;
 
 /// The Musicat account behind the browser sign-in.
 pub struct BrowserProvider {
@@ -25,9 +30,14 @@ pub struct BrowserProvider {
     pages: fn() -> Pages,
     /// A fresh public catalog session for each account that restores or signs in.
     catalog: Catalog,
+    /// A fresh account-scoped guest playback engine for online or offline playback.
+    playback: Playback,
     /// The newest sign-in, shared with [`MusicProvider::abandon`] so a cancel and the keeping
     /// of its account never cross.
     pending: Mutex<Pending>,
+    /// The account and engine fences opened in this run, so an explicit sign-out fences every
+    /// live or offline engine and purges that account's vault even if the keychain fails.
+    active: Mutex<Active>,
     /// Whether the newest account to restore or sign in has its library kept by the API. It is
     /// set before that account's session is returned and cleared on sign-out.
     library_sync: AtomicBool,
@@ -73,6 +83,13 @@ impl CoverSlot {
     }
 }
 
+/// The account and live engine fences opened in this run.
+#[derive(Default)]
+struct Active {
+    account: Option<String>,
+    fences: Vec<Arc<AtomicBool>>,
+}
+
 /// Where the newest sign-in stands, as far as cancelling it is concerned.
 #[derive(Default)]
 struct Pending {
@@ -87,14 +104,16 @@ struct Pending {
 impl BrowserProvider {
     /// A provider that signs in with `config`. `pages` gives the text of the pages the browser
     /// lands on once the sign-in comes back, resolved in the app's language at that moment.
-    /// `catalog` makes the public catalog session each restored or signed-in account reads and
-    /// plays through.
-    pub fn new(config: Config, pages: fn() -> Pages, catalog: Catalog) -> Self {
+    /// `catalog` makes the public catalog session each restored or signed-in account reads
+    /// through, and `playback` makes the account-scoped guest playback engine.
+    pub fn new(config: Config, pages: fn() -> Pages, catalog: Catalog, playback: Playback) -> Self {
         Self {
             config,
             pages,
             catalog,
+            playback,
             pending: Mutex::default(),
+            active: Mutex::default(),
             library_sync: AtomicBool::new(false),
             covers: CoverSlot::default(),
         }
@@ -106,12 +125,42 @@ impl BrowserProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn active(&self) -> MutexGuard<'_, Active> {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Builds an account-scoped playback engine and records its late-write fence under `account`.
+    fn open_playback(&self, account: &str, online: bool) -> Arc<dyn PlaybackFactory> {
+        let left = Arc::new(AtomicBool::new(false));
+        let mut active = self.active();
+        if active.account.as_deref() != Some(account) {
+            for fence in active.fences.drain(..) {
+                fence.store(true, Ordering::Release);
+            }
+            active.account = Some(account.to_owned());
+        } else {
+            active.fences.retain(|fence| Arc::strong_count(fence) > 1);
+        }
+        active.fences.push(left.clone());
+        drop(active);
+        (self.playback)(account, left, online)
+    }
+
     /// Purges and fences any prior session's cover cache, then opens a signed-in session bound
-    /// to a fresh [`CoverStore`].
+    /// to an account-scoped playback engine and a fresh [`CoverStore`].
     fn start_session(&self, account: Account) -> ProviderSession {
+        let playback = self.open_playback(&account.id, true);
         let covers = Arc::new(CoverStore::new());
         self.covers.replace(&covers);
-        crate::api::session(account, self.config.clone(), (self.catalog)(), covers)
+        crate::api::session(
+            account,
+            self.config.clone(),
+            (self.catalog)(),
+            playback,
+            covers,
+        )
     }
 
     /// Purges and fences the active session's cover cache if one is still alive.
@@ -154,6 +203,13 @@ impl MusicProvider for BrowserProvider {
     fn reach(&self) -> Option<String> {
         let url = reqwest::Url::parse(&self.config.api).ok()?;
         url.host_str().map(str::to_owned)
+    }
+
+    /// Plays the kept songs and downloads of the stored Musicat account while offline, with no
+    /// network access.
+    fn offline_playback(&self) -> Option<Arc<dyn PlaybackFactory>> {
+        let account = Account::stored_id(&self.config).or_else(|| self.active().account.clone())?;
+        Some(self.open_playback(&account, false))
     }
 
     async fn restore(&self) -> Result<Option<ProviderSession>> {
@@ -242,13 +298,37 @@ impl MusicProvider for BrowserProvider {
         }
     }
 
-    /// Ends the account for this run even when the keychain keeps its entry, which the error
-    /// reports. Trying again removes the entry once the keychain lets it.
+    /// Ends the account for this run, fences any playback write still in flight, and purges that
+    /// account's cached audio and downloads even when the keychain keeps its entry, which the
+    /// error reports. Trying again removes the entry once the keychain lets it.
     fn try_sign_out(&self) -> Result<()> {
         self.library_sync.store(false, Ordering::Release);
-        let forgotten = Account::forget(&self.config);
+        let stored = Account::stored_id(&self.config);
+        let accounts = {
+            let mut active = self.active();
+            for fence in active.fences.drain(..) {
+                fence.store(true, Ordering::Release);
+            }
+            let mut accounts = Vec::new();
+            if let Some(account) = active.account.take() {
+                accounts.push(account);
+            }
+            if let Some(account) = stored
+                && !accounts.contains(&account)
+            {
+                accounts.push(account);
+            }
+            accounts
+        };
+        if let Some(vault) = Vault::shared() {
+            for account in &accounts {
+                let shelf = vault.shelf(MUSICAT_ACCOUNT).within(account.as_str());
+                shelf.forget_cache();
+                shelf.forget_downloads();
+            }
+        }
         self.purge_covers();
-        forgotten
+        Account::forget(&self.config)
     }
 }
 

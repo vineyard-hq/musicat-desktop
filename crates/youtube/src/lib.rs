@@ -21,6 +21,7 @@ mod subscriptions;
 mod wire;
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -157,6 +158,30 @@ impl YouTubeProvider {
             shape: Shape::Saved,
             authenticated: false,
         }
+    }
+
+    /// A guest playback engine for another provider to compose, scoped to `provider` and
+    /// `account` in the vault so kept tracks and downloads stay apart from YouTube's own and from
+    /// other accounts. Fully cached tracks play offline alongside downloads, and `left` fences
+    /// late writes once the account signs out. With `online` false, no guest client is built and
+    /// nothing reaches the network.
+    pub fn scoped_guest_playback(
+        &self,
+        provider: &'static str,
+        account: String,
+        left: Arc<AtomicBool>,
+        online: bool,
+    ) -> Arc<dyn PlaybackFactory> {
+        let api = online.then(|| self.guest_client());
+        playback::scoped_factory(
+            api,
+            playback::Scope {
+                provider,
+                account: Some(account),
+                cached_offline: true,
+                left: Some(left),
+            },
+        )
     }
 
     fn save(&self, saved: &Saved) -> Result<()> {
@@ -481,15 +506,8 @@ impl MusicProvider for YouTubeProvider {
     }
 
     fn offline_playback(&self) -> Option<Arc<dyn PlaybackFactory>> {
-        let api = match self.saved()? {
-            Saved::Cookies {
-                cookies,
-                authuser,
-                page_id,
-            } => self.cookie_client(&cookies, authuser, page_id.as_deref()),
-            Saved::Guest => self.guest_client(),
-        };
-        Some(playback::factory(api))
+        self.saved()?;
+        Some(playback::offline_factory())
     }
 
     async fn restore(&self) -> Result<Option<ProviderSession>> {
