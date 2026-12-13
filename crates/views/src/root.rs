@@ -171,6 +171,7 @@ impl RootView {
 
 enum Focus {
     Search,
+    Results,
     Workspace,
     Fullscreen,
     /// The settings dialog, so keys and Tab stay inside it rather than on the page beneath.
@@ -204,7 +205,7 @@ pub struct Root {
     jam_invite: Entity<JamInvite>,
     /// The question before a linked theme is installed, drawn over whichever shell is up.
     theme_invite: Entity<ThemeInvite>,
-    /// The quick search, drawn over whichever shell is up so it opens in fullscreen too.
+    /// Both shells share the title bar search field.
     powerbar: Entity<Powerbar>,
     dialogs: Dialogs,
     /// The toasts, hung above the player bar or the fullscreen dock, whichever shell is up.
@@ -325,25 +326,15 @@ impl Root {
             )
         };
         let queries = cx.new(|cx| searcher(cx).with_column_previews().with_outside_sources());
-        let suggestions = cx.new(searcher);
         // The quick search asks on its own, so typing in it leaves the search screen as it was.
         let quick = cx.new(searcher);
-        let powerbar = Powerbar::entity(quick, playback.clone(), cx);
+        let powerbar = Powerbar::entity(quick, queries.clone(), window, playback.clone(), cx);
         cx.subscribe(&powerbar, |this, _, event, cx| match event {
             PowerbarEvent::Search(query) => this.search_for(query, cx),
         })
         .detach();
         let genres = cx.new(|cx| Genres::new(session.clone(), io.clone(), cx));
-        let search = cx.new(|cx| {
-            SearchView::new(
-                queries,
-                suggestions,
-                genres.clone(),
-                playback.clone(),
-                window,
-                cx,
-            )
-        });
+        let search = cx.new(|cx| SearchView::new(queries, genres.clone(), playback.clone(), cx));
 
         let settings = cx.new(|cx| SettingsView::new(session.clone(), playback.clone(), cx));
         let equalizer = Sonora::global(cx).equalizer.clone();
@@ -369,7 +360,7 @@ impl Root {
         let fullscreen = cx.new(|cx| FullscreenView::new(playback.clone(), queue.clone(), cx));
         let ambient = cx.new(Ambient::new);
 
-        let title_bar = cx.new(TitleBar::new);
+        let title_bar = cx.new(|cx| TitleBar::new(powerbar.clone(), cx));
         cx.subscribe(&title_bar, |this, _, event, cx| match event {
             TitleBarEvent::ToggleSidebar => this
                 .shells
@@ -638,20 +629,26 @@ impl Root {
     /// Opens the search page with the keyboard in its field. The shortcut and the sidebar's
     /// Search entry come here, and nothing else focuses the field on its own.
     fn open_search(&mut self, cx: &mut Context<Self>) {
+        if self.signing_in {
+            return;
+        }
         navigate(Destination::Search, cx);
         self.pending = Some(Focus::Search);
         cx.notify();
     }
 
-    /// Opens the search page with the full results for `query`. An empty query opens the page as
-    /// it was left.
+    /// An empty submission clears the current results. From another page it returns to the
+    /// last search instead.
     fn search_for(&mut self, query: &str, cx: &mut Context<Self>) {
-        if !query.is_empty() {
+        if !query.is_empty() || matches!(router::trail(cx).read(cx).current(), Destination::Search)
+        {
             self.screens
                 .search
                 .update(cx, |search, cx| search.search_for(query, cx));
         }
-        self.open_search(cx);
+        navigate(Destination::Search, cx);
+        self.pending = Some(Focus::Results);
+        cx.notify();
     }
 
     /// Focuses the filter of the page on show. In settings that is the settings search.
@@ -1040,7 +1037,7 @@ impl Root {
         match &self.font {
             Some((name, font)) if *name == key => font.clone(),
             _ => {
-                let font = ui_font(chosen, persian);
+                let font = ui_font(chosen);
                 self.font = Some((key, font.clone()));
                 font
             }
@@ -1203,6 +1200,7 @@ impl Root {
             (_, _) if settings => Focus::Settings,
             (_, _) if closing && kept => Focus::Restore,
             (Destination::Search, Some(Focus::Search)) => Focus::Search,
+            (Destination::Search, _) => Focus::Results,
             _ => Focus::Workspace,
         });
         if !settings && !(closing && kept) {
@@ -1328,13 +1326,12 @@ impl Root {
     }
 }
 
-const UI_FONT: &str = "Inter";
+const FALLBACK_FONT: &str = "Inter";
 /// The embedded Hangul-only font that draws Korean. It has no Latin, so it is never offered as
 /// the interface font.
 pub(crate) const HANGUL_FONT: &str = "Sonora Hangul";
 
-/// The embedded font that takes over from Inter while Persian is active. Persian text that falls
-/// back from Inter keeps Inter's line metrics and sits too low in buttons.
+/// Persian needs its own line metrics to sit correctly in buttons.
 const VAZIRMATN: &str = "Vazirmatn";
 
 const SCRIPTS: [&str; 20] = [
@@ -1363,32 +1360,39 @@ const SCRIPTS: [&str; 20] = [
 /// The font the window is set in, for a view drawn outside the root such as a dragged card.
 pub(crate) fn window_font(cx: &App) -> Font {
     let chosen = Sonora::global(cx).settings.read(cx).font();
-    ui_font(chosen, i18n::language() == i18n::Language::Persian)
+    ui_font(chosen)
 }
 
-fn ui_font(chosen: &str, persian: bool) -> Font {
-    match chosen == SYSTEM_FONT {
-        true => Font {
-            fallbacks: Some(scripts(false).clone()),
-            ..font(match persian {
-                true => VAZIRMATN,
-                false => UI_FONT,
-            })
-        },
-        false => Font {
-            fallbacks: Some(scripts(true).clone()),
-            ..font(SharedString::from(chosen.to_owned()))
-        },
+fn ui_font(chosen: &str) -> Font {
+    let family = match chosen {
+        SYSTEM_FONT => default_family(),
+        family => family,
+    };
+    Font {
+        fallbacks: Some(scripts(family != VAZIRMATN && family != FALLBACK_FONT).clone()),
+        ..font(SharedString::from(family.to_owned()))
     }
 }
 
-fn scripts(custom: bool) -> &'static FontFallbacks {
+/// The bundled face used by both the window and the font picker.
+pub(crate) fn default_family() -> &'static str {
+    match i18n::language() {
+        i18n::Language::Persian => VAZIRMATN,
+        _ => "SF Pro",
+    }
+}
+
+fn scripts(include_inter: bool) -> &'static FontFallbacks {
     static BUNDLED: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
     static CHOSEN: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
     let named = || SCRIPTS.iter().map(|name| (*name).to_owned());
-    match custom {
+    match include_inter {
         true => CHOSEN.get_or_init(|| {
-            FontFallbacks::from_fonts(std::iter::once(UI_FONT.to_owned()).chain(named()).collect())
+            FontFallbacks::from_fonts(
+                std::iter::once(FALLBACK_FONT.to_owned())
+                    .chain(named())
+                    .collect(),
+            )
         }),
         false => BUNDLED.get_or_init(|| FontFallbacks::from_fonts(named().collect())),
     }
@@ -1473,7 +1477,9 @@ impl Render for Root {
         self.follow_focus_fallback(cx);
 
         match self.pending.take() {
-            Some(Focus::Search) => self
+            Some(Focus::Search | Focus::Results) if show_sign_in => {}
+            Some(Focus::Search) => self.powerbar.update(cx, |bar, cx| bar.show(window, cx)),
+            Some(Focus::Results) => self
                 .screens
                 .search
                 .update(cx, |search, cx| search.focus(window, cx)),
@@ -1802,8 +1808,7 @@ impl Render for Root {
             .child(CardMenu::entity(cx))
             .children(self.dialogs.views())
             .child(self.jam_invite.clone())
-            .child(self.theme_invite.clone())
-            .child(self.powerbar.clone());
+            .child(self.theme_invite.clone());
 
         let root = div()
             .relative()
@@ -1877,7 +1882,7 @@ impl Render for Root {
             )
             .on_action(cx.listener(|this, _: &TogglePowerbar, window, cx| {
                 // The sign-in screen stands in for every shell, so there is nothing to search.
-                if !this.signing_in {
+                if !this.signing_in && !this.screens.settings_open {
                     Powerbar::toggle(window, cx);
                 }
             }))

@@ -45,6 +45,15 @@ impl Kbd {
         }
     }
 
+    /// The same localized key names as the caps, on one line for tooltips and speech.
+    pub fn spelling(keystroke: &str) -> String {
+        parts(keystroke)
+            .into_iter()
+            .map(|part| label(part).to_string())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
     /// Exposes the shortcut to screen readers as one line naming its keys, under the element id
     /// `id`. Without it the key caps are drawn but never read.
     pub fn spoken(mut self, id: impl Into<ElementId>) -> Self {
@@ -118,17 +127,11 @@ impl RenderOnce for Kbd {
             .children(keys);
         kbd.style().refine(&overrides);
         match spoken {
-            Some(id) => {
-                let spelled = parts(&keystroke)
-                    .into_iter()
-                    .map(|part| label(part).to_string())
-                    .collect::<Vec<_>>()
-                    .join("+");
-                kbd.id(id)
-                    .role(Role::Label)
-                    .aria_value(spelled)
-                    .into_any_element()
-            }
+            Some(id) => kbd
+                .id(id)
+                .role(Role::Label)
+                .aria_value(Self::spelling(&keystroke))
+                .into_any_element(),
             None => kbd.into_any_element(),
         }
     }
