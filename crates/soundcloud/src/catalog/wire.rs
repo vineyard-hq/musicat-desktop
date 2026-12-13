@@ -107,8 +107,7 @@ pub(super) struct WireSet {
     pub artwork_url: Option<String>,
     pub calculated_artwork_url: Option<String>,
     pub(super) user: Option<WireUser>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub tracks: Vec<WireTrack>,
+    pub tracks: Option<Vec<WireTrack>>,
     pub track_count: Option<u32>,
     pub is_album: Option<bool>,
     pub set_type: Option<String>,
@@ -177,12 +176,17 @@ impl WireTrack {
 
     /// Whether this full track is public, unblocked, non-preview and has a clear stream.
     pub(crate) fn is_playable_public(&self) -> bool {
-        self.stub_may_be_playable()
+        let Some(id) = self.numeric_id() else {
+            return false;
+        };
+        self.may_be_playable_metadata()
             && self.has_required_metadata()
-            && self
-                .media
-                .as_ref()
-                .is_some_and(|media| media.transcodings.iter().any(|t| t.encoding().is_some()))
+            && self.media.as_ref().is_some_and(|media| {
+                media
+                    .transcodings
+                    .iter()
+                    .any(|t| t.encoding_for(id).is_some())
+            })
     }
 
     /// Maps a playable public track into a [`Track`] carrying SoundCloud outside provenance.
@@ -356,13 +360,18 @@ impl WireSet {
             || release_type_from_set_type(self.set_type.as_deref()).is_some()
     }
 
+    fn track_slice(&self) -> &[WireTrack] {
+        self.tracks.as_deref().unwrap_or_default()
+    }
+
     /// Whether a summary set has at least one playable or potentially playable track, or omits
     /// its track listing altogether.
     pub(super) fn has_potentially_playable_tracks(&self) -> bool {
-        if self.tracks.is_empty() {
+        let tracks = self.track_slice();
+        if tracks.is_empty() {
             return true;
         }
-        self.tracks
+        tracks
             .iter()
             .any(|track| track.is_playable_public() || track.needs_hydration())
     }
@@ -375,7 +384,7 @@ impl WireSet {
             .or_else(|| artwork_url(self.calculated_artwork_url.as_deref()))
             .or_else(|| fallback_track_cover.map(str::to_owned))
             .or_else(|| {
-                self.tracks
+                self.track_slice()
                     .iter()
                     .filter(|track| track.is_explicitly_public())
                     .find_map(|track| artwork_url(track.artwork_url.as_deref()))
@@ -409,7 +418,7 @@ impl WireSet {
             release_type_from_set_type(self.set_type.as_deref()).unwrap_or(ReleaseType::Album);
         let track_count = self
             .track_count
-            .unwrap_or_else(|| self.tracks.len().min(u32::MAX as usize) as u32);
+            .unwrap_or_else(|| self.track_slice().len().min(u32::MAX as usize) as u32);
         Some(Album {
             id: ItemId::soundcloud(&id),
             name,
@@ -453,7 +462,7 @@ impl WireSet {
         let cover = self.cover_url(fallback_cover);
         let track_count = self
             .track_count
-            .unwrap_or_else(|| self.tracks.len().min(u32::MAX as usize) as u32);
+            .unwrap_or_else(|| self.track_slice().len().min(u32::MAX as usize) as u32);
         let modified_at = self
             .last_modified
             .as_deref()
@@ -821,11 +830,87 @@ mod tests {
             set.cover_url(None).as_deref(),
             Some("https://i1.sndcdn.com/artworks-public-t500x500.jpg")
         );
-        set.tracks.pop();
+        set.tracks.as_mut().unwrap().pop();
         assert_eq!(
             set.cover_url(None).as_deref(),
             Some("https://i1.sndcdn.com/avatars-183-t500x500.jpg")
         );
+    }
+
+    #[test]
+    fn rejects_mismatched_track_id_locators_and_retains_opaque_or_same_id_fallbacks() {
+        for foreign in [
+            "https://api-v2.soundcloud.com/media/soundcloud:tracks:999/abc/stream/hls",
+            "https://api-v2.soundcloud.com/media/soundcloud%3Atracks%3A999/abc/stream/hls",
+            "https://api-v2.soundcloud.com/media/999/stream/hls",
+            "https://api-v2.soundcloud.com/tracks/999/stream",
+        ] {
+            let mut track = playable_track_json();
+            let valid = track["media"]["transcodings"][0].clone();
+            track["media"]["transcodings"][0]["url"] = foreign.into();
+            let wire: WireTrack = serde_json::from_value(track.clone()).unwrap();
+            assert!(
+                wire.to_track().is_none(),
+                "expected rejection for {foreign}"
+            );
+
+            track["media"]["transcodings"]
+                .as_array_mut()
+                .unwrap()
+                .push(valid);
+            let with_fallback: WireTrack = serde_json::from_value(track).unwrap();
+            assert!(
+                with_fallback.to_track().is_some(),
+                "expected fallback acceptance for {foreign}"
+            );
+        }
+
+        for valid in [
+            "https://api-v2.soundcloud.com/media/soundcloud%3Atracks%3A201247503/abc/stream/hls",
+            "https://api-v2.soundcloud.com/media/opaque-locator/stream/hls",
+        ] {
+            let mut track = playable_track_json();
+            track["media"]["transcodings"][0]["url"] = valid.into();
+            let wire: WireTrack = serde_json::from_value(track).unwrap();
+            assert!(wire.to_track().is_some(), "expected acceptance for {valid}");
+        }
+    }
+
+    #[test]
+    fn wire_set_distinguishes_missing_tracks_from_empty_array_for_summaries() {
+        let omitted: WireSet = serde_json::from_value(serde_json::json!({
+            "id": 92,
+            "title": "Summary Set",
+            "public": true,
+            "sharing": "public"
+        }))
+        .unwrap();
+        assert!(omitted.tracks.is_none());
+        assert!(omitted.has_potentially_playable_tracks());
+        assert_eq!(omitted.to_playlist(None, None).unwrap().track_count, 0);
+        assert_eq!(omitted.to_album(None, None).unwrap().track_count, 0);
+
+        let null_tracks: WireSet = serde_json::from_value(serde_json::json!({
+            "id": 93,
+            "title": "Null Tracks Set",
+            "public": true,
+            "sharing": "public",
+            "tracks": null
+        }))
+        .unwrap();
+        assert!(null_tracks.tracks.is_none());
+        assert!(null_tracks.has_potentially_playable_tracks());
+
+        let empty: WireSet = serde_json::from_value(serde_json::json!({
+            "id": 94,
+            "title": "Empty Set",
+            "public": true,
+            "sharing": "public",
+            "tracks": []
+        }))
+        .unwrap();
+        assert!(empty.tracks.as_deref().is_some_and(<[WireTrack]>::is_empty));
+        assert!(empty.has_potentially_playable_tracks());
     }
 
     #[test]

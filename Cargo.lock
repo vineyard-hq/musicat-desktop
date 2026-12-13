@@ -7303,6 +7303,7 @@ dependencies = [
  "engine",
  "futures",
  "music",
+ "percent-encoding",
  "reqwest 0.13.5",
  "rustls",
  "serde",

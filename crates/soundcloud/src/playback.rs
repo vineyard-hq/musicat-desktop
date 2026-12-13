@@ -75,14 +75,14 @@ pub(super) fn factory(client: Client) -> Arc<dyn PlaybackFactory> {
 }
 
 impl Transcoding {
-    /// Only complete, clear renditions with a trusted API locator supported by the decoder
-    /// are eligible.
-    pub(crate) fn encoding(&self) -> Option<Encoding> {
+    /// Only complete, clear renditions with a trusted API locator for `track_id` supported by the
+    /// decoder are eligible.
+    pub(crate) fn encoding_for(&self, track_id: u64) -> Option<Encoding> {
         if self.snipped || self.url.trim().is_empty() || self.url.contains("/preview/") {
             return None;
         }
         let locator = api_url(&self.url).ok()?;
-        if locator.path().contains("/preview/") {
+        if locator.path().contains("/preview/") || !locator_matches_track(&locator, track_id) {
             return None;
         }
         let mime = self.format.mime_type.split(';').next()?.trim();
@@ -120,8 +120,8 @@ impl Transcoding {
         Some(url.into())
     }
 
-    fn priority(&self) -> u8 {
-        match self.encoding() {
+    fn priority_for(&self, track_id: u64) -> u8 {
+        match self.encoding_for(track_id) {
             Some(Encoding::Aac { kbps: 160 }) => 0,
             Some(Encoding::Aac { .. }) => 1,
             Some(Encoding::Mp3 { .. }) if self.format.protocol == "hls" => 2,
@@ -157,8 +157,8 @@ impl Client {
         })
     }
 
-    async fn locate(&self, rendition: &Transcoding, grant: Option<&str>) -> Result<Url> {
-        let request_url = locator_url(&rendition.url, grant)?;
+    async fn locate(&self, id: u64, rendition: &Transcoding, grant: Option<&str>) -> Result<Url> {
+        let request_url = locator_url(id, &rendition.url, grant)?;
         let location: Location = self.get(request_url.as_str(), &[]).await?;
         let url = Url::parse(&location.url)?;
         ensure!(media_url(&url), "invalid soundcloud media address");
@@ -232,12 +232,15 @@ impl Client {
 impl Locator {
     async fn fresh(&self) -> Result<Url> {
         if let Some(grant) = self.initial.lock().await.take() {
-            return self.client.locate(&self.rendition, Some(&grant)).await;
+            return self
+                .client
+                .locate(self.id, &self.rendition, Some(&grant))
+                .await;
         }
         let track = self.client.recording(self.id).await?;
-        let same = select_renewal(&self.rendition, &track.transcodings)?;
+        let same = select_renewal(self.id, &self.rendition, &track.transcodings)?;
         self.client
-            .locate(same, track.track_authorization.as_deref())
+            .locate(self.id, same, track.track_authorization.as_deref())
             .await
     }
 }
@@ -274,8 +277,9 @@ impl Fetch for Client {
     async fn load(&self, id: &TrackId, _: Ask) -> Result<Loaded> {
         let id = track_id(id)?;
         let mut track = self.recording(id).await?;
-        track.transcodings.sort_by_key(Transcoding::priority);
+        track.transcodings.sort_by_key(|t| t.priority_for(id));
         load_renditions(
+            id,
             &track.transcodings,
             crate::REQUEST_TIMEOUT,
             |rendition, encoding| self.open_format(&track, rendition, encoding),
@@ -338,6 +342,7 @@ async fn start_within<T>(budget: Duration, open: impl Future<Output = Result<T>>
 /// Limit each attempt and the entire startup. Allow two full HLS attempts and
 /// reserve a final attempt for progressive audio on the same recording.
 async fn load_renditions<'a, T, F, Fut>(
+    track_id: u64,
     transcodings: &'a [Transcoding],
     budget: Duration,
     mut open: F,
@@ -349,7 +354,7 @@ where
     let start = tokio::time::Instant::now();
     let mut failure = None;
     for rendition in transcodings {
-        let Some(encoding) = rendition.encoding() else {
+        let Some(encoding) = rendition.encoding_for(track_id) else {
             continue;
         };
         let limit = match rendition.format.protocol.as_str() {
@@ -371,11 +376,12 @@ where
 /// Selects the unique refreshed transcoding matching the opened rendition's format and stable
 /// trusted API locator, refusing missing or ambiguous renewals.
 fn select_renewal<'a>(
+    track_id: u64,
     current: &Transcoding,
     candidates: &'a [Transcoding],
 ) -> Result<&'a Transcoding> {
     let encoding = current
-        .encoding()
+        .encoding_for(track_id)
         .context("soundcloud rendition no longer available")?;
     let identity = current
         .locator_identity()
@@ -383,7 +389,7 @@ fn select_renewal<'a>(
     let mut matches = candidates.iter().filter(|t| {
         t.preset == current.preset
             && t.format.protocol == current.format.protocol
-            && t.encoding() == Some(encoding)
+            && t.encoding_for(track_id) == Some(encoding)
             && t.locator_identity().as_deref() == Some(identity.as_str())
     });
     let matched = matches
@@ -411,10 +417,14 @@ fn probe_progressive(id: u64, head: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-/// Builds the trusted API locator URL for a rendition, replacing any embedded
+/// Builds the trusted API locator URL for a rendition of `track_id`, replacing any embedded
 /// `track_authorization` when a fresh grant is supplied while preserving other parameters.
-fn locator_url(raw: &str, grant: Option<&str>) -> Result<Url> {
+fn locator_url(track_id: u64, raw: &str, grant: Option<&str>) -> Result<Url> {
     let mut url = api_url(raw)?;
+    ensure!(
+        locator_matches_track(&url, track_id),
+        "mismatched soundcloud media locator"
+    );
     if let Some(grant) = grant.map(str::trim).filter(|value| !value.is_empty()) {
         let kept: Vec<_> = url
             .query_pairs()
@@ -427,6 +437,26 @@ fn locator_url(raw: &str, grant: Option<&str>) -> Result<Url> {
             .append_pair("track_authorization", grant);
     }
     Ok(url)
+}
+
+/// Rejects trusted API media locator paths that explicitly name a different SoundCloud track ID
+/// (including percent-encoded URNs), while retaining opaque locators that name no track ID.
+fn locator_matches_track(url: &Url, track_id: u64) -> bool {
+    let Ok(path) = percent_encoding::percent_decode_str(url.path()).decode_utf8() else {
+        return false;
+    };
+    let mut after_resource = false;
+    for segment in path.split('/').filter(|part| !part.is_empty()) {
+        let lower = segment.to_ascii_lowercase();
+        let name = lower.strip_prefix("urn:").unwrap_or(&lower);
+        let named = name.starts_with("soundcloud:tracks:")
+            || (after_resource && name.bytes().all(|byte| byte.is_ascii_digit()));
+        if named && music::soundcloud_track(name) != Some(track_id) {
+            return false;
+        }
+        after_resource = matches!(name, "media" | "tracks");
+    }
+    true
 }
 
 fn media_url(url: &Url) -> bool {
@@ -497,7 +527,7 @@ mod tests {
         let mut many = vec![formats[0].clone(); 6];
         many.push(formats[1].clone());
         let mut attempts = 0;
-        let chosen = load_renditions(&many, Duration::from_millis(40), |rendition, _| {
+        let chosen = load_renditions(1, &many, Duration::from_millis(40), |rendition, _| {
             attempts += 1;
             async move {
                 if rendition.format.protocol == "hls" {
@@ -513,7 +543,7 @@ mod tests {
 
         for manifest_ready in [false, true] {
             // Alone, a stalled HLS manifest or first segment expires with a timeout error.
-            let only_hls = load_renditions(&formats[..1], Duration::from_millis(20), |_, _| {
+            let only_hls = load_renditions(1, &formats[..1], Duration::from_millis(20), |_, _| {
                 hls::Stream::load(Arc::new(StalledHls { manifest_ready }))
             })
             .await;
@@ -524,6 +554,7 @@ mod tests {
             // With another rendition on the same recording, expiry falls through to the next format.
             let attempts = std::sync::atomic::AtomicUsize::new(0);
             let picked = load_renditions(
+                1,
                 &formats,
                 Duration::from_millis(20),
                 |rendition, encoding| {
@@ -572,26 +603,31 @@ mod tests {
         );
 
         let refreshed = [failed_first.clone(), refreshed_second.clone()];
-        let chosen = select_renewal(&working_second, &refreshed).unwrap();
+        let chosen = select_renewal(1, &working_second, &refreshed).unwrap();
         assert_eq!(chosen.url, refreshed_second.url);
 
         // Missing working locator must not silently fall back to the earlier failed locator.
-        assert!(select_renewal(&working_second, std::slice::from_ref(&failed_first)).is_err());
+        assert!(select_renewal(1, &working_second, std::slice::from_ref(&failed_first)).is_err());
 
         // Ambiguous duplicate locators are rejected rather than substituting the first match.
         assert!(
-            select_renewal(&working_second, &[working_second.clone(), refreshed_second]).is_err()
+            select_renewal(
+                1,
+                &working_second,
+                &[working_second.clone(), refreshed_second]
+            )
+            .is_err()
         );
 
         // Existing format/snipped guards still apply even when the locator URL matches.
         let snipped_second = make(&working_second.url, true);
-        assert!(select_renewal(&working_second, &[snipped_second]).is_err());
+        assert!(select_renewal(1, &working_second, &[snipped_second]).is_err());
     }
 
     #[test]
     fn locator_url_replaces_embedded_grant_and_preserves_other_params() {
         let embedded = "/media/soundcloud:tracks:1/second/stream/hls?client_id=old&foo=1&track_authorization=stale&tag=a&track_authorization=older&tag=b&bar=2";
-        let built = locator_url(embedded, Some("fresh-grant")).unwrap();
+        let built = locator_url(1, embedded, Some("fresh-grant")).unwrap();
         let request = crate::api_request_url(built.as_str(), &[]).unwrap();
         let pairs: Vec<(String, String)> = request
             .query_pairs()
@@ -611,7 +647,7 @@ mod tests {
         // Without an embedded grant, a fresh grant is appended alongside other params.
         let plain =
             "https://api-v2.soundcloud.com/media/soundcloud:tracks:1/second/stream/hls?foo=1&bar=2";
-        let appended = locator_url(plain, Some("fresh-grant")).unwrap();
+        let appended = locator_url(1, plain, Some("fresh-grant")).unwrap();
         let appended_pairs: Vec<(String, String)> = appended
             .query_pairs()
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -628,6 +664,7 @@ mod tests {
         // Without a fresh grant (or with an empty grant), any embedded grant and other params stay intact.
         for empty in [None, Some(""), Some("   ")] {
             let preserved = locator_url(
+                1,
                 "/media/soundcloud:tracks:1/second/stream/hls?foo=1&track_authorization=embedded&bar=2",
                 empty,
             )
@@ -648,6 +685,7 @@ mod tests {
 
         assert!(
             locator_url(
+                1,
                 "https://evil.example/media/soundcloud:tracks:1/stream/hls",
                 Some("fresh-grant"),
             )
@@ -731,7 +769,7 @@ mod tests {
         frame.resize(417, 0);
         bytes.extend(frame.repeat(20));
         let mut responses = [b"<html>unavailable</html>".to_vec(), bytes].into_iter();
-        let picked = load_renditions(&formats, Duration::from_secs(1), |format, _| {
+        let picked = load_renditions(1, &formats, Duration::from_secs(1), |format, _| {
             let head = responses.next().unwrap();
             async move {
                 probe_progressive(1, head)?;
@@ -757,11 +795,18 @@ mod tests {
             let rendition = recording
                 .transcodings
                 .iter()
-                .find(|item| item.format.protocol == "progressive" && item.encoding().is_some())
+                .find(|item| {
+                    item.format.protocol == "progressive"
+                        && item.encoding_for(recording.id).is_some()
+                })
                 .context("no progressive rendition")?;
             start_within(
                 crate::REQUEST_TIMEOUT,
-                client.open_format(&recording, rendition, rendition.encoding().unwrap()),
+                client.open_format(
+                    &recording,
+                    rendition,
+                    rendition.encoding_for(recording.id).unwrap(),
+                ),
             )
             .await?
         } else {
@@ -821,11 +866,11 @@ mod tests {
             {"url":"/stream","preset":"aac_160k","format":{"protocol":"cbc-encrypted-hls","mime_type":"audio/mp4"}},
             {"url":"/stream","preset":"aac_160k","format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}}
         ]"#).unwrap();
-        formats.sort_by_key(Transcoding::priority);
+        formats.sort_by_key(|format| format.priority_for(1));
         assert_eq!(
             formats
                 .iter()
-                .filter_map(Transcoding::encoding)
+                .filter_map(|format| format.encoding_for(1))
                 .collect::<Vec<_>>(),
             [
                 Encoding::Aac { kbps: 160 },
@@ -867,11 +912,144 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                rendition.encoding(),
+                rendition.encoding_for(1),
                 None,
                 "expected rejection for {bad_url}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn media_locators_reject_foreign_track_ids_and_keep_opaque_or_same_id_fallbacks() {
+        let make = |url: &str, preset: &str, protocol: &str, mime: &str| -> Transcoding {
+            serde_json::from_value(serde_json::json!({
+                "url": url,
+                "preset": preset,
+                "snipped": false,
+                "format": {
+                    "protocol": protocol,
+                    "mime_type": mime
+                }
+            }))
+            .unwrap()
+        };
+
+        for foreign in [
+            "https://api-v2.soundcloud.com/media/soundcloud:tracks:999/a/stream/hls",
+            "https://api-v2.soundcloud.com/media/soundcloud%3Atracks%3A999/a/stream/hls",
+            "https://api-v2.soundcloud.com/media/soundcloud%3atracks%3a999/a/stream/hls",
+            "/media/soundcloud%3Atracks%3A999%2Fa/stream/hls",
+            "https://api-v2.soundcloud.com/media/999/stream/hls",
+            "https://api-v2.soundcloud.com/tracks/999/stream",
+            "https://api-v2.soundcloud.com/tracks/soundcloud%3Atracks%3A999/stream",
+        ] {
+            let rendition = make(
+                foreign,
+                "aac_160k",
+                "hls",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+            );
+            assert_eq!(rendition.encoding_for(291), None, "encoding {foreign}");
+            assert!(
+                locator_url(291, foreign, Some("grant")).is_err(),
+                "locator_url {foreign}"
+            );
+            assert!(
+                select_renewal(291, &rendition, std::slice::from_ref(&rendition)).is_err(),
+                "renewal {foreign}"
+            );
+        }
+
+        for allowed in [
+            "https://api-v2.soundcloud.com/media/soundcloud:tracks:291/999/stream/hls",
+            "https://api-v2.soundcloud.com/media/soundcloud%3Atracks%3A291/a/stream/hls",
+            "https://api-v2.soundcloud.com/media/291/stream/hls",
+            "https://api-v2.soundcloud.com/tracks/291/stream",
+            "https://api-v2.soundcloud.com/media/opaque-uuid-token/stream/hls",
+            "/stream",
+        ] {
+            let rendition = make(
+                allowed,
+                "aac_160k",
+                "hls",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+            );
+            assert_eq!(
+                rendition.encoding_for(291),
+                Some(Encoding::Aac { kbps: 160 }),
+                "encoding {allowed}"
+            );
+            assert!(
+                locator_url(291, allowed, Some("grant")).is_ok(),
+                "locator_url {allowed}"
+            );
+            assert_eq!(
+                select_renewal(291, &rendition, std::slice::from_ref(&rendition))
+                    .unwrap()
+                    .url,
+                allowed,
+                "renewal {allowed}"
+            );
+        }
+
+        // Actual playback skips a higher-priority foreign-ID locator and opens a same-ID fallback.
+        let mut formats = vec![
+            make(
+                "https://api-v2.soundcloud.com/media/soundcloud%3Atracks%3A999/a/stream/hls",
+                "aac_160k",
+                "hls",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+            ),
+            make(
+                "https://api-v2.soundcloud.com/media/soundcloud:tracks:291/b/stream/progressive",
+                "mp3",
+                "progressive",
+                "audio/mpeg",
+            ),
+        ];
+        formats.sort_by_key(|format| format.priority_for(291));
+        let opened = load_renditions(
+            291,
+            &formats,
+            Duration::from_secs(1),
+            |format, encoding| async move { Ok((format.url.as_str(), encoding)) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            opened,
+            (
+                "https://api-v2.soundcloud.com/media/soundcloud:tracks:291/b/stream/progressive",
+                Encoding::Mp3 { kbps: 128 }
+            )
+        );
+
+        // Verified recordings reject tracks whose only transcodings name a different track ID.
+        let client = Client::new();
+        let foreign_only: crate::catalog::WireTrack = serde_json::from_value(serde_json::json!({
+            "id": 291,
+            "title": "Soulhack",
+            "permalink_url": "https://soundcloud.com/forss/soulhack",
+            "duration": 180_000,
+            "public": true,
+            "sharing": "public",
+            "state": "finished",
+            "streamable": true,
+            "policy": "ALLOW",
+            "media": {
+                "transcodings": [{
+                    "url": "https://api-v2.soundcloud.com/media/soundcloud%3Atracks%3A999/a/stream/hls",
+                    "preset": "aac_160k",
+                    "snipped": false,
+                    "format": {
+                        "protocol": "hls",
+                        "mime_type": "audio/mp4; codecs=\"mp4a.40.2\""
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        assert!(client.verified_recording(291, foreign_only).is_err());
     }
 
     #[test]
