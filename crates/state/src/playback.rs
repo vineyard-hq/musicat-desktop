@@ -1095,11 +1095,7 @@ fn automatic_advance_step<O: Clone + PartialEq>(
     match order.upcoming().find(|track| !wrap && track.playable) {
         Some(track) if pending.is_track_pending(owner, track) => AdvanceStep::Defer,
         Some(_) => AdvanceStep::Next,
-        None if repeat == Repeat::All => match order
-            .past()
-            .chain(order.current())
-            .find(|track| track.playable)
-        {
+        None if repeat == Repeat::All => match order.rewind_tracks().find(|track| track.playable) {
             Some(track) if pending.is_track_pending(owner, track) => AdvanceStep::Defer,
             Some(_) => AdvanceStep::Wrap,
             None => AdvanceStep::Stop,
@@ -1263,6 +1259,10 @@ pub struct Playback {
     sleep_task: Option<Task<()>>,
     /// The task still reading files, which the next batch waits for.
     pending_open: Option<Task<()>>,
+    /// Disk reads can discover a replacement before the next library scan.
+    opened_files: u64,
+    /// The exact queue occurrence requested by the OS and the playback request it belongs to.
+    deferred_open: Option<(String, u64)>,
     /// Set while the files of an open have not yet started anything, so the first readable
     /// batch of the burst plays even when it arrives as a tail.
     opening: bool,
@@ -1637,6 +1637,8 @@ impl Playback {
             sleep: None,
             sleep_task: None,
             pending_open: None,
+            opened_files: 0,
+            deferred_open: None,
             opening: false,
             devices: None,
             local: false,
@@ -2327,6 +2329,7 @@ impl Playback {
         // a station tuned in again starts bare, rather than as the song it last named
         self.deferred_load = None;
         self.deferred_advance = None;
+        self.deferred_open = None;
         self.track = Some(self.on_air.reset(track));
         self.state = PlaybackState::Loading;
         self.position = at;
@@ -2821,6 +2824,7 @@ impl Playback {
                     if tracks.is_empty() {
                         return;
                     }
+                    this.opened_files = this.opened_files.wrapping_add(1);
                     match drop {
                         Some(drop) => {
                             let gap = drop.resolve(this.queue.read(cx));
@@ -2830,10 +2834,21 @@ impl Playback {
                             let play = this.opening || this.track.is_none();
                             let at = this.queue.read(cx).manual_end();
                             let first = tracks.iter().position(|track| this.is_selectable(track));
+                            let pending = tracks.iter().position(|track| track.playable);
                             this.queue.update(cx, |queue, cx| {
                                 queue.insert(tracks, None, QueuePlacement::End, cx)
                             });
-                            if play && let Some(first) = first {
+                            if play
+                                && first.is_none()
+                                && let Some(index) = pending
+                            {
+                                this.opening = false;
+                                this.deferred_open = this
+                                    .queue
+                                    .read(cx)
+                                    .uid(QueuePosition::Upcoming(at + index))
+                                    .map(|uid| (uid.to_owned(), this.starts));
+                            } else if play && let Some(first) = first {
                                 this.opening = false;
                                 this.fetch = None;
                                 let track = this.queue.update(cx, |queue, cx| {
@@ -3750,7 +3765,7 @@ impl Playback {
         let start = self.burst();
         // Next on the last song of a repeating queue wraps like the end of the song does
         if self.repeat_in_effect() == Repeat::All && self.repeat_all_wraps(cx) {
-            self.rewind_if_playable(true, start, cx);
+            self.rewind_if_playable(start, cx);
             return;
         }
         self.follow_queue(start, cx);
@@ -3989,6 +4004,11 @@ impl Playback {
             .flatten()
     }
 
+    /// Changes when the OS opens or drops readable files, invalidating older path checks.
+    pub fn opened_files_revision(&self) -> u64 {
+        self.opened_files
+    }
+
     /// Captures the active session's ownership scope before a local file deletion begins.
     pub fn deletion_owner(&self, cx: &App) -> DeletionOwner {
         let session = self.session.read(cx);
@@ -4091,6 +4111,16 @@ impl Playback {
                 self.reload_and_seek(self.position, cx);
             }
         }
+        if let Some((uid, starts)) = self.deferred_open.take()
+            && starts == self.starts
+            && let Some(position @ QueuePosition::Upcoming(_)) = self.queue.read(cx).position(&uid)
+        {
+            if self.queue_position_pending_deletion(position, cx) {
+                self.deferred_open = Some((uid, starts));
+            } else {
+                self.locally(cx, |this, cx| this.play_queue(&uid, cx));
+            }
+        }
     }
 
     /// Keep the listener's last transport request while holding the engine load.
@@ -4134,23 +4164,15 @@ impl Playback {
 
     /// Rewinds the queue unless an in-flight deletion check leaves no selectable track to land on,
     /// or blocks the first playable target of an automatic `Repeat::All` wrap.
-    fn rewind_if_playable(&mut self, include_current: bool, start: Start, cx: &mut Context<Self>) {
+    fn rewind_if_playable(&mut self, start: Start, cx: &mut Context<Self>) {
         if self.has_pending_deletions() {
             if start == Start::Segue {
-                let first_pending = {
-                    let queue = self.queue.read(cx);
-                    match include_current {
-                        true => queue
-                            .past()
-                            .chain(queue.current())
-                            .find(|track| track.playable)
-                            .map(|track| self.is_track_pending(track)),
-                        false => queue
-                            .past()
-                            .find(|track| track.playable)
-                            .map(|track| self.is_track_pending(track)),
-                    }
-                };
+                let first_pending = self
+                    .queue
+                    .read(cx)
+                    .rewind_tracks()
+                    .find(|track| track.playable)
+                    .map(|track| self.is_track_pending(track));
                 match first_pending {
                     Some(true) => {
                         if self.track.is_none() {
@@ -4162,14 +4184,11 @@ impl Playback {
                     Some(false) => {}
                 }
             } else {
-                let queue = self.queue.read(cx);
-                let has_target = match include_current {
-                    true => queue
-                        .past()
-                        .chain(queue.current())
-                        .any(|track| self.is_selectable(track)),
-                    false => queue.past().any(|track| self.is_selectable(track)),
-                };
+                let has_target = self
+                    .queue
+                    .read(cx)
+                    .rewind_tracks()
+                    .any(|track| self.is_selectable(track));
                 if !has_target {
                     return;
                 }
@@ -4645,7 +4664,7 @@ impl Playback {
             }
             Repeat::All if !self.has_pending_deletions() && self.repeat_all_wraps(cx) => {
                 self.fetch = None;
-                self.rewind_if_playable(true, Start::Segue, cx);
+                self.rewind_if_playable(Start::Segue, cx);
             }
             Repeat::All if self.has_pending_deletions() => match automatic_advance_step(
                 std::ops::Deref::deref(self.queue.read(cx)),
@@ -4660,7 +4679,7 @@ impl Playback {
                 }
                 AdvanceStep::Wrap => {
                     self.fetch = None;
-                    self.rewind_if_playable(true, Start::Segue, cx);
+                    self.rewind_if_playable(Start::Segue, cx);
                 }
                 AdvanceStep::Next => self.segue_queue(cx),
                 AdvanceStep::Stop => {
@@ -4891,6 +4910,7 @@ impl Playback {
     /// it is silent, and play tunes in again where the broadcast is by then.
     fn stop_live(&mut self, cx: &mut Context<Self>) {
         self.deferred_advance = None;
+        self.deferred_open = None;
         self.intent = Intent::Pause;
         self.pressed = Some(Instant::now());
         if let Some(engine) = self.active_engine() {
@@ -5072,7 +5092,7 @@ impl Playback {
             return;
         }
         if self.can_restart_queue(cx) {
-            self.rewind_if_playable(false, Start::Pick, cx);
+            self.rewind_if_playable(Start::Pick, cx);
             return;
         }
         if let Some(id) = self
@@ -5379,6 +5399,7 @@ impl Playback {
             return self.stop_live(cx);
         }
         self.deferred_advance = None;
+        self.deferred_open = None;
         self.intent = Intent::Pause;
         self.pressed = Some(Instant::now());
         if let Some(engine) = self.active_engine() {
@@ -6825,6 +6846,7 @@ impl Playback {
     /// Drops the streaming engine and everything derived from its session on sign-out. A local
     /// track keeps playing.
     fn teardown(&mut self, cx: &mut Context<Self>) {
+        self.deferred_open = None;
         self.deferred_advance = None;
         self.deferred_load = None;
         self.start_classification = None;
@@ -9369,6 +9391,56 @@ mod tests {
         assert_eq!(
             wrap_order.rewind().as_ref().map(|t| t.name.as_str()),
             Some("b")
+        );
+    }
+
+    #[test]
+    fn automatic_advance_repeat_all_ignores_filtered_history_on_wrap() {
+        let owner = DeletionOwner::from_parts(Some("local"), None, 0);
+        let song = |name: &str| Track {
+            id: Some(TrackId::Local(name.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let a = song("a");
+        let b = song("b");
+        let c = song("c");
+        let a_id = a.id.clone().unwrap();
+        let b_id = b.id.clone().unwrap();
+
+        let mut order = Order::new(false);
+        order.start(vec![a, b, c], 2, Some("album"));
+        order.filter_matching(|entry| entry.track.id.as_ref() == Some(&a_id));
+
+        // A pending filtered-out history row does not block wrapping to the first kept row.
+        let mut pending = PendingDeletions::default();
+        pending.begin(&owner, std::slice::from_ref(&a_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Wrap
+        );
+        pending.release(&owner, std::slice::from_ref(&a_id));
+
+        // A non-pending filtered-out history row does not mask a pending first kept row.
+        pending.begin(&owner, std::slice::from_ref(&b_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Defer
+        );
+
+        pending.release(&owner, std::slice::from_ref(&b_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Wrap
+        );
+        assert_eq!(order.rewind().as_ref().map(|t| t.name.as_str()), Some("b"));
+
+        // When every remaining row is filtered out, Repeat::All stops instead of wrapping.
+        order.filter_matching(|_| true);
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Stop
         );
     }
 }

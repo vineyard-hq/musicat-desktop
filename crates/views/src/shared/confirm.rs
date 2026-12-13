@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{App, AsyncApp, Context, Entity, Global, Render, SharedString, Window, div};
@@ -180,14 +181,14 @@ impl Confirm {
 
                     match result {
                         Ok((failed, deleted)) => {
-                            if !deleted.is_empty() {
-                                reconcile_deleted(deleted, owner, library, playback, io, cx).await;
-                            }
                             if failed > 0 {
                                 log::warn!("local: some track files could not be deleted");
                                 cx.update(|cx| {
                                     Toasts::show(Outcome::Failed, "toast-local-delete-failed", cx);
                                 });
+                            }
+                            if !deleted.is_empty() {
+                                reconcile_deleted(deleted, owner, library, playback, io, cx).await;
                             }
                         }
                         Err(_) => {
@@ -273,15 +274,17 @@ enum PathState {
 struct LocalRevision {
     epoch: u64,
     publication: u64,
+    opened_files: u64,
 }
 
 impl LocalRevision {
     /// Captures the local shelf's current epoch and scan publication revision.
-    fn current(library: &Entity<Library>, cx: &App) -> Self {
+    fn current(library: &Entity<Library>, playback: &Entity<Playback>, cx: &App) -> Self {
         let library = library.read(cx);
         Self {
             epoch: library.shelf_epoch(Shelf::Local),
             publication: library.local_scan(),
+            opened_files: playback.read(cx).opened_files_revision(),
         }
     }
 }
@@ -304,11 +307,12 @@ fn apply_if_current(
 /// returning the newer revision otherwise.
 fn with_local_revision(
     library: &Entity<Library>,
+    playback: &Entity<Playback>,
     expected: LocalRevision,
     cx: &mut App,
     apply: impl FnOnce(&mut App),
 ) -> Option<LocalRevision> {
-    let current = LocalRevision::current(library, cx);
+    let current = LocalRevision::current(library, playback, cx);
     apply_if_current(expected, current, || apply(cx))
 }
 
@@ -342,6 +346,22 @@ where
     }
 }
 
+/// An inaccessible drive must not keep every file in a deletion batch blocked.
+async fn bounded_check(
+    check: impl Future<Output = PathState>,
+    timeout: impl Future<Output = ()>,
+) -> PathState {
+    let mut check = std::pin::pin!(check);
+    let mut timeout = std::pin::pin!(timeout);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(state) = check.as_mut().poll(cx) {
+            return std::task::Poll::Ready(state);
+        }
+        timeout.as_mut().poll(cx).map(|_| PathState::Unresolved)
+    })
+    .await
+}
+
 /// Rechecks deleted local track paths off-thread against the current local epoch and publication
 /// revision, removing confirmed-missing IDs from the library, queue
 /// and saved resume in one batch, and surfacing a retry toast for any that could not be verified.
@@ -357,22 +377,22 @@ async fn reconcile_deleted(
         playback.update(cx, |playback, cx| {
             playback.begin_deletion_check(&owner, &ids, cx);
         });
-        LocalRevision::current(&library, cx)
+        LocalRevision::current(&library, &playback, cx)
     });
+    let executor = cx.background_executor().clone();
     let unresolved = run_reconcile(
         &ids,
         current,
         |candidate| {
-            let io = io.clone();
-            async move {
-                io.spawn_blocking(move || check_deleted_path(&candidate, Path::try_exists))
-                    .await
-                    .unwrap_or(PathState::Unresolved)
-            }
+            let check = io.spawn_blocking(move || check_deleted_path(&candidate, Path::try_exists));
+            bounded_check(
+                async move { check.await.unwrap_or(PathState::Unresolved) },
+                executor.timer(Duration::from_secs(5)),
+            )
         },
         |expected, missing| {
             cx.update(|cx| {
-                with_local_revision(&library, expected, cx, |cx| {
+                with_local_revision(&library, &playback, expected, cx, |cx| {
                     library.update(cx, |library, cx| library.hide_local_tracks(missing, cx));
                     playback.update(cx, |playback, cx| {
                         playback.finish_deletion_check(&owner, &ids, missing, cx);
@@ -451,6 +471,14 @@ mod tests {
     }
 
     #[test]
+    fn stalled_path_check_returns_unresolved_for_retry() {
+        assert_eq!(
+            block_on(bounded_check(std::future::pending(), ready(()))),
+            PathState::Unresolved
+        );
+    }
+
+    #[test]
     fn check_deleted_path_distinguishes_missing_present_and_unresolved() {
         let id = TrackId::Local("/music/song.flac".into());
         assert_eq!(check_deleted_path(&id, |_| Ok(false)), PathState::Missing);
@@ -471,36 +499,46 @@ mod tests {
         let second = TrackId::Local("/music/second.flac".into());
         let unknown = TrackId::Local("/music/unknown.flac".into());
         let ids = [first.clone(), second.clone(), unknown.clone()];
-        let live = Cell::new(LocalRevision {
+        let initial = LocalRevision {
             epoch: 1,
             publication: 1,
-        });
-        let mut committed = Vec::new();
-        let unresolved = block_on(run_reconcile(
-            &ids,
-            live.get(),
-            |id| {
-                ready(if id == first {
-                    if live.get().publication == 1 {
+            opened_files: 0,
+        };
+        for replacement in [
+            LocalRevision {
+                publication: 2,
+                ..initial
+            },
+            LocalRevision {
+                opened_files: 1,
+                ..initial
+            },
+        ] {
+            let live = Cell::new(initial);
+            let mut committed = Vec::new();
+            let unresolved = block_on(run_reconcile(
+                &ids,
+                live.get(),
+                |id| {
+                    ready(if id == first {
+                        if live.get() == initial {
+                            PathState::Missing
+                        } else {
+                            PathState::Keep
+                        }
+                    } else if id == second {
+                        live.set(replacement);
                         PathState::Missing
                     } else {
-                        PathState::Keep
-                    }
-                } else if id == second {
-                    live.set(LocalRevision {
-                        epoch: 1,
-                        publication: 2,
-                    });
-                    PathState::Missing
-                } else {
-                    PathState::Unresolved
-                })
-            },
-            |expected, missing| {
-                apply_if_current(expected, live.get(), || committed.push(missing.to_vec()))
-            },
-        ));
-        assert_eq!(committed, [vec![second]]);
-        assert_eq!(unresolved, [unknown]);
+                        PathState::Unresolved
+                    })
+                },
+                |expected, missing| {
+                    apply_if_current(expected, live.get(), || committed.push(missing.to_vec()))
+                },
+            ));
+            assert_eq!(committed, [vec![second.clone()]]);
+            assert_eq!(unresolved, std::slice::from_ref(&unknown));
+        }
     }
 }
