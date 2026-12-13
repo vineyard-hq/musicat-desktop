@@ -446,6 +446,12 @@ impl Control {
             PlaylistCommand::List => unreachable!(),
         };
 
+        // Guest sets are public sources, never writable Musicat destinations.
+        if item.as_ref().is_some_and(|id| id.soundcloud_id().is_some()) {
+            reply.send(Reply::Failed(Failure::ReadOnlyPlaylist)).ok();
+            return;
+        }
+
         // These are the same conditions the library refuses a change under, so the reply says
         // busy rather than claiming an edit that never started.
         let blocked = {

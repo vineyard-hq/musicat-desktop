@@ -5774,8 +5774,8 @@ impl Library {
         self.add_tracks_to_playlist(playlist_id, Addition::Tracks(vec![track_id]), cx);
     }
 
-    /// Local storage skips duplicates. Streaming albums skip known tracks, while a named
-    /// song can be requested again.
+    /// Musicat checks for duplicates against the destination revision at write time.
+    /// For services that permit repeats, skip known tracks on collection imports.
     pub fn add_tracks_to_playlist(
         &mut self,
         playlist_id: ItemId,
@@ -5799,15 +5799,15 @@ impl Library {
         let before = self.held_rows.next;
         let pending = self.withheld(&playlist_id);
         let targets = self.held_targets(&playlist_id);
+        let outside = self.feature::<dyn OutsideInPlaylists>(shelf, cx);
         let known = match addition {
-            Addition::Album(_) | Addition::Artist(_) if !shelf.local() => self
+            Addition::Album(_) | Addition::Artist(_) if !shelf.local() && outside.is_none() => self
                 .contents
                 .get(&playlist_id)
                 .map(|membership| membership.tracks.clone())
                 .unwrap_or_default(),
             _ => HashSet::new(),
         };
-        let outside = self.feature::<dyn OutsideInPlaylists>(shelf, cx);
         let name = self
             .playlist(&playlist_id)
             .map(|playlist| playlist.name.clone());
