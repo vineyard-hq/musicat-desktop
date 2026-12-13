@@ -1061,7 +1061,7 @@ fn rank_kept(
         &mut folded,
     ));
     all.extend(stations_of(stations, &query, &mut folded));
-    order(&mut all);
+    order(&mut all, &query);
 
     all.into_iter().map(|scored| scored.hit).collect()
 }
@@ -1520,9 +1520,16 @@ fn favored(score: Option<u32>, rank: Option<u32>) -> Option<u32> {
     }
 }
 
-/// Orders by score, then popularity, best first. Ties keep the order they came in.
-fn order<T>(scored: &mut [Scored<T>]) {
-    scored.sort_by(ahead);
+/// Break a score and popularity tie in favour of an exact artist the listener can open.
+/// Otherwise keep the order the results came in.
+fn order(scored: &mut [Scored], query: &Query) {
+    let exact_artist = |row: &Scored| {
+        matches!(&row.hit, Hit::Artist(artist)
+            if artist.id.is_some() && artist.name.trim().to_lowercase() == query.whole)
+    };
+    scored.sort_by(|left, right| {
+        ahead(left, right).then_with(|| exact_artist(right).cmp(&exact_artist(left)))
+    });
 }
 
 /// Puts the higher score first, and the more popular of two equal scores.
@@ -1760,6 +1767,36 @@ mod tests {
         ];
         let hits = rank(&[], &[], &catalog, "lyric phrase");
         assert_eq!(titles(&hits), ["First", "Second", "Third"]);
+    }
+
+    #[test]
+    fn exact_artist_breaks_a_catalog_tie_but_does_not_displace_a_saved_song() {
+        let song = track("Daft Punk", "Pentatonix", "PTX");
+        let catalog = Catalog {
+            tracks: vec![song.clone()],
+            artists: vec![SavedArtist {
+                id: ItemId::provider("duo"),
+                name: "Daft Punk".into(),
+                cover: None,
+                added_at: None,
+            }],
+            ..Catalog::default()
+        };
+        let search = |library: &[Track]| {
+            super::rank(
+                &[library],
+                &[],
+                &[],
+                &[],
+                &catalog,
+                &HashMap::new(),
+                "daft punk",
+            )
+        };
+        let hits = search(&[]);
+        assert!(matches!(hits.first(), Some(Hit::Artist(_))));
+        assert_eq!(titles(&hits), ["Daft Punk"]);
+        assert!(matches!(search(&[song]).first(), Some(Hit::Song(_))));
     }
 
     #[test]

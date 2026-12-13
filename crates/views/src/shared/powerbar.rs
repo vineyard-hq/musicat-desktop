@@ -1,56 +1,33 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Global, MouseButton,
-    Pixels, Render, ScrollHandle, SharedString, SpringConfig, Window, anchored, deferred, div,
-    point, px,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
+    Global, MouseButton, Pixels, Render, ScrollHandle, SharedString, Window, div, px,
 };
 use i18n::t;
 use input::{POWERBAR_CONTEXT, PowerbarDetails, PowerbarQueue};
-use state::{Hit, Playback, Search};
+use router::Destination;
+use state::{Hit, Playback, Search, Sonora};
 use ui::{
-    ActiveTheme as _, Button, Card, Cascade, Dismiss, Input, Kbd, Label, Scrollbar, Scroller,
-    SelectNext, SelectPrevious, Spinner, Sprung, Submit, Text, Unfold, blurring, corners, effects,
-    popover_fill, snapped,
+    ActiveTheme as _, Button, Card, Cascade, Dismiss, Dropdown, Input, Kbd, Label, Perch, Room,
+    Scrollbar, Scroller, SelectNext, SelectPrevious, Spinner, Submit, Text, Tipped as _, snapped,
 };
 
+use crate::chrome::Chrome;
 use crate::shared::hits::{HitActions as _, HitCard as _};
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 
 /// How many results the powerbar lists, taken from the top of the ranked search.
 const MAX_HITS: usize = 8;
-/// How far down the room under the title bar the panel hangs, as a share of that room.
-const PERCH: f32 = 0.14;
-/// How wide the panel is, in covers.
-const WIDTH: f32 = 4.6;
+/// Maximum width of the title bar field and its dropdown, in covers.
+const WIDTH: f32 = 3.2;
 /// How tall the results may grow, as a share of the room under the title bar, before they scroll.
 const REACH: f32 = 0.56;
-/// The panel dropping into place. The little bounce makes it land rather than stop.
-const ARRIVE: SpringConfig = ui::spring(0.3, 0.12);
-/// The panel lifting away, quicker than it came and with no bounce.
-const LEAVE: SpringConfig = ui::spring(0.16, 0.);
-/// How far above its place the panel starts its drop.
-const DROP: Pixels = px(28.);
-/// How small the panel starts, as a share of its size.
-const ZOOM: f32 = 0.92;
-/// How hard the panel blurs as it starts to arrive.
-const BLUR: Pixels = px(18.);
-/// How hard the window behind the scrim blurs once the panel is open.
-const SCRIM_BLUR: Pixels = px(12.);
-/// How much of the page colour the scrim lays over the window.
-const SCRIM: f32 = 0.42;
-/// How hard the frost under the panel blurs what it covers.
-const FROST: Pixels = px(24.);
-/// Below this a blur is not worth a layer of its own.
-const BLUR_LEAST: Pixels = px(0.05);
-/// How close the panel's spring has to come to count as landed.
-const REST: f32 = 0.001;
 /// How tall the band grows along the top of the results where rows fade out as they scroll away.
 const FADE: Pixels = px(24.);
 
-/// A floating quick search over the whole window. It drops in from above with the window
-/// blurring away behind it, and its results surface one after another as they arrive.
+/// A title bar search. Editing a draft leaves the full results and the page behind it alone.
 pub(crate) struct Powerbar {
     open: bool,
     input: Entity<Input>,
@@ -58,35 +35,19 @@ pub(crate) struct Powerbar {
     playback: Entity<Playback>,
     playback_status: PlaybackStatus,
     hits: Vec<Hit>,
-    cursor: Cursor,
+    cursor: Option<usize>,
+    submitted: Entity<Search>,
     restore: Option<FocusHandle>,
     scroll: ScrollHandle,
     /// The results' scrollbar, which drives `scroll`.
     scrollbar: Entity<Scrollbar>,
-    /// How far the panel has arrived, 0 gone and 1 in place. The panel stays drawn while this
-    /// springs back to 0 after a close.
-    shown: Sprung,
-    /// The results' box, stretching to fit as they come and go.
-    unfold: Unfold,
     /// The results surfacing one after another as they arrive.
     cascade: Cascade,
 }
 
-/// Where the keyboard cursor rests, which is what Enter acts on.
-#[derive(Clone, Copy)]
-enum Cursor {
-    /// On whichever result is first, as the list fills and reorders. Every new query starts here.
-    First,
-    /// On a result the arrow keys moved to, following it as the list reorders.
-    On(usize),
-    /// Off the list and in the field, where Enter opens the search page for what is typed.
-    Field,
-}
-
 /// What the quick search asks of the window around it.
 pub(crate) enum PowerbarEvent {
-    /// Open the search page with the full results for this query, or as it was left when the
-    /// query is empty.
+    /// Hand the submitted text to the search page, including an empty field.
     Search(String),
 }
 
@@ -98,86 +59,112 @@ impl EventEmitter<PowerbarEvent> for Powerbar {}
 impl Powerbar {
     pub fn entity(
         search: Entity<Search>,
+        submitted: Entity<Search>,
+        window: &mut Window,
         playback: Entity<Playback>,
         cx: &mut App,
     ) -> Entity<Self> {
-        if cx.try_global::<Installed>().is_none() {
-            let bar = cx.new(|cx| {
-                let current_status = playback_status(&playback, cx);
+        // The field's blur subscription and submitted search belong to this window. Reopening
+        // from the tray installs a fresh pair.
+        let bar = cx.new(|cx| {
+            let current_status = playback_status(&playback, cx);
 
-                let input = cx.new(|cx| {
-                    Input::new("search-placeholder", cx)
-                        .name("powerbar-title")
-                        .icon("icons/search.svg")
-                        .bare()
-                        .clearable()
-                });
-                cx.observe(&input, |this: &mut Powerbar, input, cx| {
-                    let query = input.read(cx).text().to_owned();
-                    // A new query starts the keyboard cursor over, while a caret move or a
-                    // selection in the field leaves it where it was.
-                    if this.search.read(cx).query() == query.trim() {
-                        return;
-                    }
-                    this.cursor = Cursor::First;
-                    this.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
-                    this.search.update(cx, |search, cx| search.ask(&query, cx));
-                    // An emptied field goes back to the search history, which no answer brings.
-                    if query.trim().is_empty() {
+            let input = cx.new(|cx| {
+                Input::new("powerbar-label", cx)
+                    .name("powerbar-title")
+                    .icon("icons/search.svg")
+                    .compact()
+                    .clearable()
+            });
+            cx.observe(&input, |this: &mut Powerbar, input, cx| {
+                if !this.open {
+                    return;
+                }
+                let query = input.read(cx).text().trim().to_owned();
+                // A new query starts the keyboard cursor over, while a caret move or a
+                // selection in the field leaves it where it was.
+                let query = match Sonora::global(cx).links.read(cx).recognizes(&query, cx) {
+                    true => "",
+                    false => &query,
+                };
+                if this.search.read(cx).query() == query {
+                    // History and pasted links both leave the provider query empty.
+                    if query.is_empty() {
                         this.rebuild_items(cx);
                     }
-                    cx.notify();
-                })
-                .detach();
-
-                cx.observe(&search, |this: &mut Powerbar, _, cx| {
-                    this.rebuild_items(cx);
-                })
-                .detach();
-
-                cx.observe(&playback, |this: &mut Powerbar, playback, cx| {
-                    let current = playback_status(&playback, cx);
-                    if this.playback_status != current {
-                        this.playback_status = current;
-                        cx.notify();
-                    }
-                })
-                .detach();
-
-                // An artist or album link in a result navigates on its own, so the panel goes
-                // away with any move to another page. Focus stays with the new page.
-                cx.observe(&router::trail(cx), |this: &mut Powerbar, _, cx| {
-                    if this.open {
-                        this.open = false;
-                        this.restore = None;
-                        cx.notify();
-                    }
-                })
-                .detach();
-
-                let scroll = ScrollHandle::new();
-                let me = cx.entity_id();
-                let scrollbar = cx.new(|_| Scrollbar::new(scroll.clone()).watching(me));
-
-                Self {
-                    open: false,
-                    input,
-                    search,
-                    playback,
-                    playback_status: current_status,
-                    hits: Vec::new(),
-                    cursor: Cursor::First,
-                    restore: None,
-                    scroll,
-                    scrollbar,
-                    shown: Sprung::at(0.),
-                    unfold: Unfold::default(),
-                    cascade: Cascade::default(),
+                    return;
                 }
-            });
-            cx.set_global(Installed(bar));
-        }
-        cx.global::<Installed>().0.clone()
+                this.cursor = None;
+                this.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
+                this.search.update(cx, |search, cx| search.ask(query, cx));
+                // An emptied field goes back to the search history, which no answer brings.
+                this.rebuild_items(cx);
+                cx.notify();
+            })
+            .detach();
+
+            cx.observe(&search, |this: &mut Powerbar, _, cx| {
+                this.rebuild_items(cx);
+            })
+            .detach();
+
+            cx.observe(&playback, |this: &mut Powerbar, playback, cx| {
+                let current = playback_status(&playback, cx);
+                if this.playback_status != current {
+                    this.playback_status = current;
+                    cx.notify();
+                }
+            })
+            .detach();
+
+            // An artist or album link in a result navigates on its own, so the panel goes
+            // away with any move to another page. Focus stays with the new page.
+            cx.observe(&router::trail(cx), |this: &mut Powerbar, _, cx| {
+                this.open = false;
+                this.restore = None;
+                cx.notify();
+            })
+            .detach();
+            let field = input.read(cx).focus_handle(cx);
+            cx.on_blur(&field, window, |this: &mut Powerbar, _, cx| {
+                if this.open {
+                    this.open = false;
+                    this.restore = None;
+                    cx.notify();
+                }
+            })
+            .detach();
+            cx.observe(&submitted, |this: &mut Powerbar, _, cx| {
+                if !this.open && this.on_search_page(cx) {
+                    cx.notify();
+                }
+            })
+            .detach();
+            cx.observe(&Sonora::global(cx).settings.clone(), |_, _, cx| cx.notify())
+                .detach();
+            let chrome = Chrome::entity(cx);
+            cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
+            let scroll = ScrollHandle::new();
+            let me = cx.entity_id();
+            let scrollbar = cx.new(|_| Scrollbar::new(scroll.clone()).watching(me));
+
+            Self {
+                open: false,
+                input,
+                search,
+                submitted,
+                playback,
+                playback_status: current_status,
+                hits: Vec::new(),
+                cursor: None,
+                restore: None,
+                scroll,
+                scrollbar,
+                cascade: Cascade::default(),
+            }
+        });
+        cx.set_global(Installed(bar.clone()));
+        bar
     }
 
     /// Opens the search page with the full results for `query`, as Enter in the panel does. A
@@ -202,24 +189,39 @@ impl Powerbar {
         });
     }
 
-    /// Opens the panel on an empty query, listing the search history. The previous query is
-    /// cleared here rather than on close, so the results stay put while the panel lifts away.
-    fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.restore = window.focused(cx);
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// The fullscreen player keeps its pointer visible while the field is in use.
+    pub fn active(cx: &App) -> bool {
+        cx.try_global::<Installed>()
+            .is_some_and(|i| i.0.read(cx).is_open())
+    }
+
+    fn on_search_page(&self, cx: &App) -> bool {
+        matches!(router::trail(cx).read(cx).current(), Destination::Search)
+    }
+
+    /// The shortcut starts fresh. Clicking the displayed query edits it in place.
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit("", window, cx);
+    }
+
+    fn edit(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            self.restore = window.focused(cx);
+        }
         self.open = true;
-        self.cursor = Cursor::First;
-        // Results from the last time stay only for the lift away. Search may have been reset
-        // since, sign-outs included, and an empty query does not notify.
-        self.hits = recent(cx);
+        self.cursor = None;
         self.cascade.clear();
-        self.unfold.reset();
         self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
         self.input.update(cx, |input, cx| {
-            input.set_text("", cx);
+            input.set_text(query.to_owned(), cx);
             input.focus(window, cx);
         });
-        self.search.update(cx, |search, cx| search.ask("", cx));
-        cx.notify();
+        self.search.update(cx, |search, cx| search.ask(query, cx));
+        self.rebuild_items(cx);
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,32 +229,34 @@ impl Powerbar {
             return;
         }
         self.open = false;
-        if let Some(focus) = self.restore.take() {
-            window.focus(&focus, cx);
+        match self.restore.take() {
+            Some(focus) => window.focus(&focus, cx),
+            None => ui::FocusFallback::release(window, cx),
         }
         cx.notify();
     }
 
     fn rebuild_items(&mut self, cx: &mut Context<Self>) {
-        // A closing panel keeps showing what it had, so an answer that lands as it lifts away
-        // does not reshuffle it.
         if !self.open {
             return;
         }
         let search = self.search.read(cx);
-        let hits: Vec<Hit> = match search.query().trim().is_empty() {
+        let hits = match self.recalling(cx) {
             true => recent(cx),
-            false => search.hits().iter().take(MAX_HITS).cloned().collect(),
+            false => {
+                let mut hits: Vec<_> = search.hits().iter().take(MAX_HITS).cloned().collect();
+                // Keep the ranked shortlist, with playlists after the music.
+                hits.sort_by_key(|hit| matches!(hit, Hit::Playlist(_)));
+                hits
+            }
         };
 
-        // A result the arrow keys moved to keeps the cursor as a new answer reorders the list,
-        // and its place does when that result is gone.
-        if let Cursor::On(idx) = self.cursor {
+        // Never activate a different result when an answer replaces the selected suggestion.
+        if let Some(idx) = self.cursor {
             let picked = self.hits.get(idx).map(Hit::key);
             let found = picked.and_then(|key| hits.iter().position(|hit| hit.key() == key));
-            let kept = found.or_else(|| hits.len().checked_sub(1).map(|last| idx.min(last)));
-            self.cursor = kept.map_or(Cursor::First, Cursor::On);
-            if let Some(idx) = kept {
+            self.cursor = found;
+            if let Some(idx) = found {
                 self.scroll.scroll_to_item(idx);
             }
         }
@@ -260,19 +264,10 @@ impl Powerbar {
         cx.notify();
     }
 
-    /// The row under the keyboard cursor, if there is one.
-    fn selected(&self) -> Option<usize> {
-        match self.cursor {
-            Cursor::First => (!self.hits.is_empty()).then_some(0),
-            Cursor::On(idx) => Some(idx),
-            Cursor::Field => None,
-        }
-    }
-
     /// Moves the keyboard cursor to the result at `idx` and scrolls it into view. The keyboard
     /// itself stays in the field, so typing goes on refining the query.
     fn choose(&mut self, idx: usize, cx: &mut Context<Self>) {
-        self.cursor = Cursor::On(idx);
+        self.cursor = Some(idx);
         self.scroll.scroll_to_item(idx);
         cx.notify();
     }
@@ -282,7 +277,7 @@ impl Powerbar {
         if total == 0 {
             return;
         }
-        let idx = match self.selected() {
+        let idx = match self.cursor {
             None => 0,
             Some(i) => (i + 1).min(total - 1),
         };
@@ -295,14 +290,14 @@ impl Powerbar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(current) = self.selected() else {
+        let Some(current) = self.cursor else {
             return;
         };
         // Up from the first result lets go of the list, the keyboard staying in the field.
         match current.checked_sub(1) {
             Some(idx) => self.choose(idx, cx),
             None => {
-                self.cursor = Cursor::Field;
+                self.cursor = None;
                 cx.notify();
             }
         }
@@ -313,20 +308,28 @@ impl Powerbar {
     fn activate(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         match self.target() {
             Some(hit) => hit.enter(&self.playback, cx),
-            None => {
-                let query = self.input.read(cx).text().trim().to_owned();
-                cx.emit(PowerbarEvent::Search(query));
-            }
+            None => return self.submit(window, cx),
+        }
+        self.close(window, cx);
+    }
+
+    /// A submitted query belongs to the results page even if a suggestion just arrived.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).text().trim().to_owned();
+        let links = Sonora::global(cx).links.clone();
+        if !links.update(cx, |links, cx| links.open(&query, cx)) {
+            cx.emit(PowerbarEvent::Search(query));
         }
         self.close(window, cx);
     }
 
     /// Ctrl+Enter: opens the page of the chosen result, a song's included.
     fn details(&mut self, _: &PowerbarDetails, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(hit) = self.target() {
-            hit.remember(cx);
-            hit.open_page(cx);
-        }
+        let Some(hit) = self.target() else {
+            return;
+        };
+        hit.remember(cx);
+        hit.open_page(cx);
         self.close(window, cx);
     }
 
@@ -358,7 +361,7 @@ impl Powerbar {
 
     /// The result the keys act on, the one under the keyboard cursor.
     fn target(&self) -> Option<Hit> {
-        self.selected().and_then(|idx| self.hits.get(idx)).cloned()
+        self.cursor.and_then(|idx| self.hits.get(idx)).cloned()
     }
 
     /// Whether `hit` is what plays right now, which turns its play button into pause.
@@ -390,7 +393,7 @@ impl Powerbar {
         on_play: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &App,
     ) -> Card {
-        let chosen = self.selected() == Some(item_idx);
+        let chosen = self.cursor == Some(item_idx);
         let current = self.current(hit);
 
         hit.card(item_idx, true, current, cx)
@@ -439,7 +442,7 @@ impl Powerbar {
                 let forget = cx.entity();
                 let card = card.when(recalling, |card| {
                     card.collapsed_action(
-                        Button::new(("powerbar-forget", item_idx))
+                        Button::new("powerbar-forget")
                             .ghost()
                             .small()
                             .mr_1()
@@ -498,9 +501,7 @@ impl Powerbar {
     }
 
     /// The row of key hints along the foot of the panel.
-    /// The Enter hint names what Enter does to the result it would act on, or says it searches
-    /// when the cursor is in the field. The other two hints show only for a song, which is what
-    /// they queue and open.
+    /// The selection determines which actions are available.
     fn hints(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let target = self.target();
@@ -546,30 +547,10 @@ impl Powerbar {
                 ))
             })
     }
-}
 
-impl Render for Powerbar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (target, config) = match self.open {
-            true => (1., ARRIVE),
-            false => (0., LEAVE),
-        };
-        let shown = self.shown.follow(target, config, REST, window, cx);
-        if !self.open && self.shown.resting() {
-            return div().into_any_element();
-        }
-
+    fn panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
-        let frosted = blurring(cx) && effects();
-        let fade = shown.clamp(0., 1.);
-        let gone = 1. - fade;
-
-        let chrome = snapped(theme.metrics.title_bar, window);
-        let viewport = window.viewport_size();
-        let room = viewport.height - chrome;
-        let width = (theme.metrics.cover * WIDTH).min(viewport.width - theme.metrics.inset * 2.);
-        let radius = corners(theme.radius);
-        let reach = room * REACH;
+        let reach = (window.viewport_size().height - theme.metrics.title_bar) * REACH;
         let tall = snapped(theme.metrics.list_row, window) * self.hits.len() as f32
             + snapped(theme.metrics.pad, window) * 2.;
 
@@ -577,9 +558,13 @@ impl Render for Powerbar {
             .show(self.hits.iter().map(|hit| SharedString::from(hit.key())));
         let results = self.results(window, cx);
         let quiet = self.quiet(cx);
-        let empty = results.is_empty() && quiet.is_none();
+        let query = self.input.read(cx).text().trim();
+        let action = match Sonora::global(cx).links.read(cx).recognizes(query, cx) {
+            true => t!("search-open-link"),
+            false => t!("powerbar-all", query = query.to_owned()),
+        };
 
-        let body = div()
+        div()
             .flex()
             .flex_col()
             .w_full()
@@ -619,112 +604,92 @@ impl Render for Powerbar {
                         ),
                 ),
             })
-            // The key hints only make sense with something to act on, so they arrive with the
-            // first results and ride the same growing height.
-            .when(!self.hits.is_empty(), |this| this.child(self.hints(cx)));
-        let body = self.unfold.wrap(body, empty, window, cx);
-        let height = self.unfold.height();
-
-        let panel = div()
-            .id("powerbar-panel")
-            .role(Role::Dialog)
-            .aria_label(t!("powerbar-title"))
-            .relative()
-            .occlude()
-            .w_full()
-            .flex()
-            .flex_col()
-            .rounded(radius)
-            .border_1()
-            .border_color(theme.border)
-            .bg(popover_fill(cx))
-            .text_color(theme.popover_foreground)
-            .shadow_lg()
-            .overflow_hidden()
-            .child(
-                div()
-                    .px(theme.metrics.pad)
-                    .text_size(theme.text(Text::Large))
-                    .child(self.input.clone()),
-            )
-            .child(body.when(height > Pixels::ZERO, |this| {
-                this.border_t_1().border_color(theme.border)
-            }))
-            // The arrival is a paint filter, so the frost cannot ride it and fades in on its own
-            // underneath instead.
-            .when(shown != 1., |this| {
-                this.opacity(fade)
-                    .layer_translate(point(px(0.), -DROP * (1. - shown)))
-                    .layer_scale(1. - (1. - ZOOM) * (1. - shown))
-                    .layer_scale_origin(point(0.5, 0.))
-            })
-            .map(|this| match BLUR * gone {
-                blur if blur > BLUR_LEAST && effects() => this.blur(blur),
-                _ => this,
-            });
-
-        let scrim = div()
-            .id("powerbar-scrim")
-            .absolute()
-            .inset_0()
-            .bg(theme.background.opacity(SCRIM * fade))
-            .when(frosted && SCRIM_BLUR * fade > BLUR_LEAST, |this| {
-                this.backdrop_blur(SCRIM_BLUR * fade)
-            })
-            .when(self.open, |this| {
-                this.occlude()
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(window, cx);
-                        }),
-                    )
-            });
-
-        let column = div()
-            .absolute()
-            .top(chrome + room * PERCH)
-            .left((viewport.width - width) / 2.)
-            .w(width)
-            .when(frosted, |this| {
+            .when(self.cursor.is_some(), |this| this.child(self.hints(cx)))
+            .when(!query.is_empty(), |this| {
                 this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(radius)
-                        .backdrop_blur(FROST)
-                        .opacity(fade * fade),
+                    Button::new("powerbar-all")
+                        .ghost()
+                        .w_full()
+                        .label(action)
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 )
             })
-            .child(panel);
+            .into_any_element()
+    }
+}
 
-        let frame = div()
-            .relative()
-            .w(viewport.width)
-            .h(viewport.height)
-            .when(self.open, |this| {
-                this.key_context(POWERBAR_CONTEXT)
-                    .on_action(cx.listener(Self::select_next))
-                    .on_action(cx.listener(Self::select_previous))
-                    .on_action(cx.listener(Self::activate))
-                    .on_action(cx.listener(Self::queue))
-                    .on_action(cx.listener(Self::details))
-                    .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                        cx.stop_propagation();
-                        this.close(window, cx);
-                    }))
-            })
-            .child(scrim)
-            .child(column);
-
-        deferred(
-            anchored()
-                .position(point(Pixels::ZERO, Pixels::ZERO))
-                .child(frame),
-        )
-        .into_any_element()
+impl Render for Powerbar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.theme();
+        let wide = Chrome::room(window, cx).fits(Room::Roomy);
+        let field = div()
+            .id("powerbar-field")
+            .min_w_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        if !self.open {
+            let query = match self.on_search_page(cx) {
+                true => self.submitted.read(cx).query().to_owned(),
+                false => String::new(),
+            };
+            let key = input::shown(
+                "toggle-powerbar",
+                Sonora::global(cx).settings.read(cx).keybinds(),
+            );
+            let tip = match key {
+                Some(key) => t!("powerbar-shortcut", shortcut = Kbd::spelling(&key)),
+                None => t!("powerbar-label"),
+            };
+            let button = Button::new("powerbar-show")
+                .small()
+                .name(t!("powerbar-title"))
+                .icon("icons/search.svg")
+                .when(wide, |button| {
+                    let label = match query.is_empty() {
+                        true => t!("powerbar-label"),
+                        false => SharedString::from(query.clone()),
+                    };
+                    button
+                        .secondary()
+                        .w_full()
+                        .label(label)
+                        .when(query.is_empty(), |button| {
+                            button.tint(theme.muted_foreground)
+                        })
+                })
+                .when(!wide, Button::ghost)
+                .on_click(cx.listener(move |this, _, window, cx| this.edit(&query, window, cx)));
+            return field
+                .when(wide, |this| {
+                    this.w_full().max_w(theme.metrics.cover * WIDTH)
+                })
+                .tip_label(tip, Perch::Below)
+                .child(button)
+                .into_any_element();
+        }
+        let empty = self.hits.is_empty() && self.recalling(cx);
+        let panel = self.panel(window, cx);
+        field
+            .w_full()
+            .max_w(theme.metrics.cover * WIDTH)
+            .key_context(POWERBAR_CONTEXT)
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::activate))
+            .on_action(cx.listener(Self::queue))
+            .on_action(cx.listener(Self::details))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                cx.stop_propagation();
+                this.close(window, cx);
+            }))
+            .child(
+                Dropdown::new("powerbar-dropdown", self.input.clone())
+                    .w_full()
+                    .open(!empty)
+                    .child(panel),
+            )
+            .into_any_element()
     }
 }
 

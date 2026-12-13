@@ -97,7 +97,7 @@ language can affect which recommendations you see.
 | When | What YouTube Music receives |
 | --- | --- |
 | You open Home or browse genres | A request for recommendations or the selected genre. |
-| You type a search | The search text after a short pause. Suggestions can trigger a request before you press Enter. |
+| You type in the title bar | The search text after a short pause. YouTube Music receives it as a guest request for suggestions, even before you press Enter. |
 | You open a song, album, artist or public playlist | The item’s ID. |
 | Musicat plays, preloads or downloads a song | Its video ID to request the stream as a guest (downloads run one at a time with a short pause between them). Playing a downloaded or cached song on a Musicat account, or playing while offline or in Offline mode, makes no network requests. |
 | You start a radio station | The starting song’s ID to find related tracks. |

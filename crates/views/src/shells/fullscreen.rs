@@ -492,6 +492,7 @@ impl FullscreenView {
             || self.context_menu.is_some()
             || cx.has_active_drag()
             || CardMenu::open(cx)
+            || crate::shared::powerbar::Powerbar::active(cx)
             || self.sessions.read(cx).open()
             || (self.panel.is_some() && self.aside.read(cx).menu_open(cx))
             || Sonora::global(cx).devices.read(cx).invite().is_some()
