@@ -6,6 +6,8 @@ use music::{Track, TrackTags};
 use state::{Io, Sonora, TagState, Tags};
 use ui::{ActiveTheme as _, Button, Form, Input, Modal, ModalFocus, NextField, TabBar, Text};
 
+use crate::shared::overlay::Overlay;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sheet {
     Song,
@@ -263,6 +265,11 @@ impl TagEditor {
         self.filled = false;
         self.focus.take_own(window, cx);
         self.tags.update(cx, |tags, cx| tags.open(track, cx));
+        // A track the tags cannot open leaves the editor closed and out of the tree, so it gives
+        // the focus back here rather than in a render that never comes.
+        if self.tags.read(cx).track().is_none() {
+            self.focus.leave(window, cx);
+        }
         cx.notify();
     }
 
@@ -414,6 +421,12 @@ impl TagEditor {
         if let Some(first) = first {
             first.update(cx, |input, cx| input.focus(window, cx));
         }
+    }
+}
+
+impl Overlay for TagEditor {
+    fn open(&self, _: &Window, cx: &App) -> bool {
+        self.tags.read(cx).track().is_some()
     }
 }
 

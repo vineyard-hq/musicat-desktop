@@ -16,6 +16,8 @@ use ui::{
     TabBar, Text, single_line, tabular,
 };
 
+use crate::shared::overlay::Overlay;
+
 #[derive(Clone)]
 pub(crate) enum Edit {
     Create {
@@ -649,6 +651,12 @@ impl PlaylistEditor {
                         )
                     }),
             )
+    }
+}
+
+impl Overlay for PlaylistEditor {
+    fn open(&self, _: &Window, _: &App) -> bool {
+        self.edit.is_some()
     }
 }
 
