@@ -7,8 +7,8 @@ pub(super) use jam::INVITE;
 use jam::Read;
 use spotifyapis::proto::social_connect::JAM_TOPIC;
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -134,6 +134,8 @@ struct Worker {
     backoff: Option<(Instant, Duration)>,
     /// Retries scheduled since the last success, terminal failure, or disconnect.
     transient_put_retries: u8,
+    /// Serialized remote enqueue requests driven alongside Dealer events.
+    enqueue: EnqueueQueue,
 }
 
 /// A play command's start once its context is read, and the playlist it mixes recommendations
@@ -152,6 +154,55 @@ struct ClusterPlayback {
 struct TransferQueue {
     snapshot: Arc<Snapshot>,
     received: Instant,
+}
+
+/// Serializes remote enqueue requests one at a time so the Connect worker can service Dealer
+/// events between and during requests.
+struct EnqueueQueue<F = BoxFuture<'static, ()>> {
+    pending: VecDeque<(String, String)>,
+    in_flight: Option<F>,
+}
+
+impl<F> Default for EnqueueQueue<F> {
+    fn default() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            in_flight: None,
+        }
+    }
+}
+
+impl<F> EnqueueQueue<F> {
+    /// Appends one or more remote track ids for `device` in arrival order.
+    fn push(&mut self, device: &str, ids: impl IntoIterator<Item = String>) {
+        self.pending
+            .extend(ids.into_iter().map(|id| (device.to_owned(), id)));
+    }
+
+    /// Starts the next queued request when nothing is in flight.
+    fn start_next(&mut self, start: impl FnOnce(String, String) -> F) {
+        if self.in_flight.is_none()
+            && let Some((device, id)) = self.pending.pop_front()
+        {
+            self.in_flight = Some(start(device, id));
+        }
+    }
+
+    /// The in-flight enqueue request for the worker's `select!` loop, if any.
+    fn in_flight(&mut self) -> Option<&mut F> {
+        self.in_flight.as_mut()
+    }
+
+    /// Marks the current in-flight request finished so the next queued one can start.
+    fn finish(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// Drops any in-flight and queued requests, as when Dealer disconnects.
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.in_flight = None;
+    }
 }
 
 impl Worker {
@@ -190,6 +241,7 @@ impl Worker {
             confirmed_transfer_state: None,
             backoff: None,
             transient_put_retries: 0,
+            enqueue: EnqueueQueue::default(),
         }
     }
 
@@ -235,6 +287,10 @@ impl Worker {
                 read = when_ready(self.jam_read.as_mut()) => {
                     self.finish_jam_read(read);
                 }
+                () = when_ready(self.enqueue.in_flight()) => {
+                    self.enqueue.finish();
+                    self.drive_enqueue();
+                }
                 () = wait_until(self.rename_at) => {
                     self.rename_at = None;
                     if self.mode == Mode::Publish
@@ -273,6 +329,12 @@ impl Worker {
             Input::Start => self.start_jam().await,
             Input::Leave => self.leave().await,
             Input::Kick(member) => self.kick(&member).await,
+            Input::Control(device, Command::Enqueue { id, .. }) => {
+                self.enqueue_remote(&device, [id])
+            }
+            Input::Control(device, Command::EnqueueBatch { ids, .. }) => {
+                self.enqueue_remote(&device, ids)
+            }
             Input::Control(device, command) => control(&self.session, &device, command).await,
             Input::Jump {
                 device,
@@ -280,6 +342,30 @@ impl Worker {
                 forward,
             } => self.jump(&device, &track, forward).await,
         }
+    }
+
+    /// Queues remote track ids in order so they are sent one at a time without blocking Dealer.
+    fn enqueue_remote(&mut self, device: &str, ids: impl IntoIterator<Item = String>) {
+        self.enqueue.push(device, ids);
+        self.drive_enqueue();
+    }
+
+    /// Starts the next queued remote enqueue request when none is already in flight.
+    fn drive_enqueue(&mut self) {
+        let session = &self.session;
+        self.enqueue.start_next(|device, id| {
+            let session = session.clone();
+            Box::pin(async move {
+                let connection = session.connection_id();
+                let remote =
+                    session
+                        .api()
+                        .connect_device(session.device_id(), &device, &connection);
+                if let Err(error) = remote.enqueue(&track_uri(&id)).await.map_err(sign_in_error) {
+                    log::warn!("connect: cannot control {device}: {error}");
+                }
+            })
+        });
     }
 
     /// Moves playback between Sonora and another Connect device.
@@ -465,6 +551,7 @@ impl Worker {
     fn disconnected(&mut self) {
         self.confirmed_transfer_state = None;
         self.cancel_play();
+        self.enqueue.clear();
         self.registration_retry = None;
         self.ack_at = None;
         self.pending = None;
@@ -1426,15 +1513,6 @@ async fn control(session: &Session, device: &str, command: Command) {
                 .repeat(mode != Repeat::Off, mode == Repeat::One)
                 .await
         }
-        Command::Enqueue { id, .. } => remote.enqueue(&track_uri(&id)).await,
-        Command::EnqueueBatch { ids, .. } => {
-            for id in ids {
-                if let Err(error) = remote.enqueue(&track_uri(&id)).await.map_err(sign_in_error) {
-                    log::warn!("connect: cannot control {device}: {error}");
-                }
-            }
-            return;
-        }
         Command::Start(start) => play_from(&remote, &start, session.username(), "").await,
         Command::Volume(level) => remote.volume(volume_word(level)).await,
         _ => return,
@@ -2296,5 +2374,105 @@ mod tests {
             assert_eq!(rows.complete, !loading);
             assert_eq!(sequence_position(&rows, track(b), None), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn enqueue_queue_services_dealer_events_between_serialized_sends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, oneshot};
+
+        let (dealer_tx, mut dealer_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (handled_tx, mut handled_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (started_tx, mut started_rx) =
+            mpsc::unbounded_channel::<(String, oneshot::Sender<()>)>();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let mut queue = EnqueueQueue::<BoxFuture<'static, ()>>::default();
+        let send_active = active.clone();
+        let send_peak = peak.clone();
+        let send_events = events.clone();
+        let start_send = move |queue: &mut EnqueueQueue<BoxFuture<'static, ()>>| {
+            queue.start_next(|device, id| {
+                let started_tx = started_tx.clone();
+                let active = send_active.clone();
+                let peak = send_peak.clone();
+                let events = send_events.clone();
+                Box::pin(async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    let (done_tx, done_rx) = oneshot::channel();
+                    started_tx
+                        .send((format!("{device}:{id}"), done_tx))
+                        .unwrap();
+                    done_rx.await.unwrap();
+                    events.lock().unwrap().push(format!("sent:{id}"));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+            });
+        };
+
+        queue.push("spk", ["a", "b", "c"].map(str::to_owned));
+        start_send(&mut queue);
+
+        let loop_events = events.clone();
+        let worker = tokio::spawn(async move {
+            let mut handled = 0usize;
+            loop {
+                tokio::select! {
+                    Some(event) = dealer_rx.recv() => {
+                        loop_events.lock().unwrap().push(format!("dealer:{event}"));
+                        handled_tx.send(event).unwrap();
+                        handled += 1;
+                        if handled == 2 && queue.in_flight().is_none() {
+                            break;
+                        }
+                    }
+                    () = when_ready(queue.in_flight()) => {
+                        queue.finish();
+                        start_send(&mut queue);
+                        if handled == 2 && queue.in_flight().is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (first, finish_a) = started_rx.recv().await.unwrap();
+        assert_eq!(first, "spk:a");
+        assert!(started_rx.try_recv().is_err());
+
+        dealer_tx.send("during-a").unwrap();
+        assert_eq!(handled_rx.recv().await, Some("during-a"));
+        assert!(started_rx.try_recv().is_err());
+
+        finish_a.send(()).unwrap();
+        let (second, finish_b) = started_rx.recv().await.unwrap();
+        assert_eq!(second, "spk:b");
+        dealer_tx.send("during-b").unwrap();
+        assert_eq!(handled_rx.recv().await, Some("during-b"));
+        assert!(started_rx.try_recv().is_err());
+
+        finish_b.send(()).unwrap();
+        let (third, finish_c) = started_rx.recv().await.unwrap();
+        assert_eq!(third, "spk:c");
+        finish_c.send(()).unwrap();
+
+        worker.await.unwrap();
+
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "dealer:during-a",
+                "sent:a",
+                "dealer:during-b",
+                "sent:b",
+                "sent:c",
+            ]
+        );
     }
 }

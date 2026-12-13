@@ -87,6 +87,91 @@ struct Mark {
     upcoming: Vec<(TrackId, bool)>,
 }
 
+/// Local playback as last shared with or aligned to the session, so the next position tick
+/// knows whether the listener changed anything worth publishing.
+#[derive(Default)]
+struct PublishBaseline {
+    mark: Option<Mark>,
+    /// `Playback::seeks` when playback was last shared or brought in step.
+    seeks: u64,
+    /// `Playback::ends` then, so a track playing out is told apart from the listener moving on.
+    ends: u64,
+    /// Whether a track this app moved the session to is loading. The session hears it as paused
+    /// until it plays here, and then where it is heard from.
+    starting: bool,
+}
+
+impl PublishBaseline {
+    /// Starts a newly joined room with no baseline yet, aligned to the current counters.
+    fn reset(&mut self, seeks: u64, ends: u64) {
+        self.mark = None;
+        self.seeks = seeks;
+        self.ends = ends;
+        self.starting = false;
+    }
+
+    /// Clears the baseline when leaving or dropping a session.
+    fn clear(&mut self) {
+        self.mark = None;
+        self.starting = false;
+    }
+
+    /// Records `mark` and counters after applying or rejecting a session state so the next tick
+    /// treats unchanged local playback as already accounted for.
+    fn record(&mut self, mark: Mark, seeks: u64, ends: u64) {
+        self.mark = Some(mark);
+        self.seeks = seeks;
+        self.ends = ends;
+        self.starting = false;
+    }
+
+    /// Records what this app just published, keeping `starting` set while a picked track loads.
+    fn published(&mut self, mark: Mark, seeks: u64, ends: u64, starting: bool) {
+        self.mark = Some(mark);
+        self.seeks = seeks;
+        self.ends = ends;
+        self.starting = starting;
+    }
+
+    /// Says why the current local playback should be published, or `None` when nothing changed
+    /// worth sharing. For a non-host whose track played out, advances the baseline once loaded.
+    fn publish_reason(
+        &mut self,
+        mark: &Mark,
+        seeks: u64,
+        ends: u64,
+        loading: bool,
+        hosting: bool,
+    ) -> Option<&'static str> {
+        // a track playing out moves every member on by itself, and the host says where that
+        // landed, so the members do not each pull the others to their own idea of it
+        let ended = ends != self.ends;
+        if ended && !hosting {
+            if !loading {
+                self.mark = Some(mark.clone());
+                self.seeks = seeks;
+                self.ends = ends;
+            }
+            return None;
+        }
+        let started = self.starting && !loading;
+        let same = self.mark.as_ref() == Some(mark) && seeks == self.seeks;
+        // the next track is heard only once it loads, and that is the moment worth sharing
+        if (same && !ended && !started) || (ended && loading) {
+            return None;
+        }
+        Some(match &self.mark {
+            _ if started => "load",
+            _ if ended => "end",
+            None => "first state",
+            Some(baseline) if baseline.track != mark.track => "track",
+            Some(baseline) if baseline.playing != mark.playing => "play or pause",
+            Some(baseline) if baseline.upcoming != mark.upcoming => "queue",
+            Some(_) => "seek",
+        })
+    }
+}
+
 /// The listener's Sonora Session: the link to the server, the room it reports, and the work of
 /// keeping playback here and in the session the same.
 pub struct Listening {
@@ -106,14 +191,7 @@ pub struct Listening {
     shared: Option<Shared>,
     /// A state to bring playback in step with once the session's provider is signed in here.
     waiting: Option<Shared>,
-    baseline: Option<Mark>,
-    /// `Playback::seeks` when playback was last shared or brought in step.
-    seeks: u64,
-    /// `Playback::ends` then, so a track playing out is told apart from the listener moving on.
-    ends: u64,
-    /// Whether a track this app moved the session to is loading. The session hears it as paused
-    /// until it plays here, and then where it is heard from.
-    starting: bool,
+    baseline: PublishBaseline,
     /// Whether playback was loading when last looked at, so a load finishing is noticed.
     loading: bool,
     /// Since when the session's next track waits for the one here to play out.
@@ -166,10 +244,7 @@ impl Listening {
             retries: 0,
             shared: None,
             waiting: None,
-            baseline: None,
-            seeks: 0,
-            ends: 0,
-            starting: false,
+            baseline: PublishBaseline::default(),
             loading: false,
             deferred: None,
             sent: 0,
@@ -402,11 +477,12 @@ impl Listening {
                     you,
                 });
                 self.echoed = self.sent;
-                self.baseline = None;
                 self.shared = state.clone();
-                self.seeks = self.playback.read(cx).seeks();
-                self.ends = self.playback.read(cx).ends();
-                self.starting = false;
+                let (seeks, ends) = {
+                    let playback = self.playback.read(cx);
+                    (playback.seeks(), playback.ends())
+                };
+                self.baseline.reset(seeks, ends);
                 self.follow_provider(cx);
                 match state.filter(|state| state.track.is_some()) {
                     Some(state) => {
@@ -530,9 +606,8 @@ impl Listening {
         self.retries = 0;
         self.shared = None;
         self.waiting = None;
-        self.baseline = None;
+        self.baseline.clear();
         self.checking = None;
-        self.starting = false;
         self.deferred = None;
         self.code_shown = false;
         self.own.clear();
@@ -729,7 +804,6 @@ impl Listening {
         let upcoming = ids(&next);
         let shown = upcoming_ids(queue.read(cx));
         let playing = state.playing;
-        let mut applied = true;
         self.playback.update(cx, |playback, cx| {
             playback.locally(cx, |playback, cx| {
                 if current.as_ref() != Some(&id) {
@@ -738,7 +812,7 @@ impl Listening {
                     let share = |cx: &mut Context<Playback>| {
                         queue.update(cx, |queue, cx| queue.share_upcoming(next, cx));
                     };
-                    applied = apply_track_switch(
+                    if apply_track_switch(
                         &mut (&mut *playback, &mut *cx),
                         upcoming_index,
                         playing,
@@ -750,8 +824,7 @@ impl Listening {
                         },
                         |(playback, cx)| playback.pause(cx),
                         |(_, cx)| share(cx),
-                    );
-                    if applied {
+                    ) {
                         log::info!("listening: playing {id} from {at:?} for the session");
                     }
                     return;
@@ -775,14 +848,15 @@ impl Listening {
                 }
             })
         });
-        if !applied {
-            return;
-        }
+        // Record the resulting local playback — including unchanged playback after a rejected
+        // switch — so the next position tick does not broadcast the old song.
         self.deferred = None;
-        self.baseline = Some(self.mark(cx));
-        self.seeks = self.playback.read(cx).seeks();
-        self.ends = self.playback.read(cx).ends();
-        self.starting = false;
+        let mark = self.mark(cx);
+        let (seeks, ends) = {
+            let playback = self.playback.read(cx);
+            (playback.seeks(), playback.ends())
+        };
+        self.baseline.record(mark, seeks, ends);
     }
 
     /// Whether the session has moved on to `id` while the track before it still plays out here,
@@ -816,39 +890,21 @@ impl Listening {
             return;
         }
         let mark = self.mark(cx);
-        let playback = self.playback.read(cx);
-        let (seeks, ends, loading) = (playback.seeks(), playback.ends(), playback.is_loading());
+        let (seeks, ends, loading) = {
+            let playback = self.playback.read(cx);
+            (playback.seeks(), playback.ends(), playback.is_loading())
+        };
         let hosting = self.room.as_ref().is_some_and(Room::hosting);
-        // a track playing out moves every member on by itself, and the host says where that
-        // landed, so the members do not each pull the others to their own idea of it
-        let ended = ends != self.ends;
-        if ended && !hosting {
-            if !loading {
-                self.baseline = Some(mark);
-                self.seeks = seeks;
-                self.ends = ends;
-            }
+        let Some(reason) = self
+            .baseline
+            .publish_reason(&mark, seeks, ends, loading, hosting)
+        else {
             return;
-        }
-        let started = self.starting && !loading;
-        let same = self.baseline.as_ref() == Some(&mark) && seeks == self.seeks;
-        // the next track is heard only once it loads, and that is the moment worth sharing
-        if (same && !ended && !started) || (ended && loading) {
-            return;
-        }
-        let reason = match &self.baseline {
-            _ if started => "load",
-            _ if ended => "end",
-            None => "first state",
-            Some(baseline) if baseline.track != mark.track => "track",
-            Some(baseline) if baseline.playing != mark.playing => "play or pause",
-            Some(baseline) if baseline.upcoming != mark.upcoming => "queue",
-            Some(_) => "seek",
         };
         let mut state = self.snapshot(cx);
         // nothing plays while the track loads here, so the others load it paused and play once
         // this app says it does
-        self.starting = loading && state.playing;
+        let starting = loading && state.playing;
         state.playing &= !loading;
         // the server stamps the state as it arrives, by when the track has moved on that far
         let lead = match state.playing {
@@ -875,9 +931,7 @@ impl Listening {
             at: self.server_now(),
             ..state
         });
-        self.baseline = Some(mark);
-        self.seeks = seeks;
-        self.ends = ends;
+        self.baseline.published(mark, seeks, ends, starting);
     }
 
     fn mark(&self, cx: &App) -> Mark {
@@ -973,7 +1027,7 @@ impl Listening {
         self.playback.update(cx, |playback, cx| {
             playback.locally(cx, |playback, cx| playback.seek(at, cx))
         });
-        self.seeks = self.playback.read(cx).seeks();
+        self.baseline.seeks = self.playback.read(cx).seeks();
     }
 
     /// Where the session's track is now, going by when the server took `state`.
@@ -1119,7 +1173,9 @@ fn apart(a: Duration, b: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_track_switch;
+    use music::TrackId;
+
+    use super::{Mark, PublishBaseline, apply_track_switch};
 
     #[test]
     fn session_switch_only_pauses_and_replaces_the_queue_after_acceptance() {
@@ -1150,5 +1206,61 @@ mod tests {
                 assert_eq!(events, expected);
             }
         }
+    }
+
+    #[test]
+    fn rejected_session_switch_records_baseline_and_suppresses_old_song_publish() {
+        let old = Mark {
+            track: Some(TrackId::Provider("old".to_owned())),
+            playing: true,
+            upcoming: vec![(TrackId::Provider("old-next".to_owned()), false)],
+        };
+        let mut baseline = PublishBaseline::default();
+        baseline.reset(3, 1);
+
+        let mut events = Vec::new();
+        let applied = apply_track_switch(
+            &mut events,
+            None,
+            false,
+            |events, _| {
+                events.push("upcoming");
+                false
+            },
+            |events| {
+                events.push("start");
+                false
+            },
+            |events| events.push("pause"),
+            |events| events.push("share"),
+        );
+        assert!(!applied);
+        assert_eq!(events, ["start"]);
+
+        // Recording the unchanged local playback on rejection prevents the next position tick
+        // from broadcasting the old song back to the room.
+        baseline.record(old.clone(), 3, 1);
+        assert_eq!(baseline.publish_reason(&old, 3, 1, false, false), None);
+        assert_eq!(baseline.publish_reason(&old, 3, 1, false, true), None);
+
+        // Even if local playback was still loading a previously shared track, rejection clears
+        // `starting` so finishing that load does not overwrite the session.
+        baseline.published(old.clone(), 3, 1, true);
+        baseline.record(old.clone(), 3, 1);
+        assert_eq!(baseline.publish_reason(&old, 3, 1, false, true), None);
+
+        // An explicit local change afterwards still publishes.
+        let paused = Mark {
+            playing: false,
+            ..old.clone()
+        };
+        assert_eq!(
+            baseline.publish_reason(&paused, 3, 1, false, false),
+            Some("play or pause")
+        );
+        assert_eq!(
+            baseline.publish_reason(&old, 4, 1, false, false),
+            Some("seek")
+        );
     }
 }

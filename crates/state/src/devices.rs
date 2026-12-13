@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
+use futures::StreamExt as _;
 use gpui::{App, Context, Entity, Task};
 use music::connect::{
     Collection, Command, Connect, Device, Elsewhere, Event, Invite, Jam, Mode, Naming, QueuedTrack,
@@ -2108,23 +2109,32 @@ where
             .cloned()
             .collect()
     };
-    let batched = unique_ids.len() > 1;
+    // Spotify can return a successful but incomplete map after a metadata chunk fails.
+    // Retry only missing ids, once per distinct track, with bounded concurrency.
+    let mut missing = unique_ids;
     let mut tracks = HashMap::new();
-    match unique_ids.len() {
-        0 => {}
-        1 => {
-            let id = unique_ids.into_iter().next().unwrap_or_default();
-            match read_track(id.clone()).await {
-                Ok(track) => {
-                    tracks.insert(id, track);
-                }
-                Err(error) => log::warn!("connect: cannot queue {id}: {error:#}"),
+    if missing.len() > 1 {
+        match read_tracks(missing.clone()).await {
+            Ok(found) => {
+                missing.retain(|id| !found.contains_key(id));
+                tracks = found;
             }
-        }
-        _ => match read_tracks(unique_ids).await {
-            Ok(found) => tracks = found,
             Err(error) => log::warn!("connect: cannot read queued tracks: {error:#}"),
-        },
+        }
+    }
+    let mut reads = futures::stream::iter(missing)
+        .map(move |id| {
+            let read = read_track(id.clone());
+            async move { (id, read.await) }
+        })
+        .buffer_unordered(QUEUE_READS);
+    while let Some((id, result)) = reads.next().await {
+        match result {
+            Ok(track) => {
+                tracks.insert(id, track);
+            }
+            Err(error) => log::warn!("connect: cannot queue {id}: {error:#}"),
+        }
     }
     let mut people = Vec::new();
     {
@@ -2142,9 +2152,6 @@ where
     let mut resolved = Vec::with_capacity(batch.len());
     for item in batch {
         let Some(track) = tracks.get(&item.id).cloned() else {
-            if batched {
-                log::warn!("connect: cannot queue {}", item.id);
-            }
             continue;
         };
         resolved.push(ResolvedEnqueue {
@@ -2468,7 +2475,7 @@ mod tests {
     use music::{Contributor, Track, TrackId};
 
     use super::{
-        EnqueueQueue, PendingEnqueue, RemoteWindow, apply_loaded, apply_restart,
+        EnqueueQueue, PendingEnqueue, QUEUE_READS, RemoteWindow, apply_loaded, apply_restart,
         read_enqueues_with, remote_enqueue, resolve_enqueued,
     };
 
@@ -2767,6 +2774,136 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["first", "last"]
         );
+    }
+
+    #[tokio::test]
+    async fn read_enqueues_falls_back_to_bounded_single_lookups_when_batch_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bob = contributor("u2", "Bob");
+        let batch = vec![
+            PendingEnqueue {
+                id: "slow".to_owned(),
+                added_by: Some("u1".to_owned()),
+                known: None,
+            },
+            PendingEnqueue {
+                id: "broken".to_owned(),
+                added_by: Some("u_broken".to_owned()),
+                known: None,
+            },
+            PendingEnqueue {
+                id: "fast".to_owned(),
+                added_by: None,
+                known: None,
+            },
+            PendingEnqueue {
+                id: "slow".to_owned(),
+                added_by: Some("u2".to_owned()),
+                known: Some(bob),
+            },
+        ];
+        let single_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let person_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let (resolved, people) = read_enqueues_with(
+            batch,
+            {
+                let single_calls = single_calls.clone();
+                move |id| {
+                    single_calls.lock().unwrap().push(id.clone());
+                    async move {
+                        if id == "broken" {
+                            return Err(anyhow!("track lookup failed"));
+                        }
+                        if id == "slow" {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                        Ok(provider_track(&id))
+                    }
+                }
+            },
+            |_| async { Ok(HashMap::new()) },
+            {
+                let person_calls = person_calls.clone();
+                move |adder| {
+                    person_calls.lock().unwrap().push(adder.clone());
+                    async move {
+                        let person = contributor(&adder, "Alice");
+                        Some((adder, person))
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(single_calls.lock().unwrap().len(), 3);
+        assert_eq!(*person_calls.lock().unwrap(), vec!["u1".to_owned()]);
+        let known_people: HashMap<String, Arc<Contributor>> = people.into_iter().collect();
+        let ready = resolve_enqueued(resolved, |id| known_people.get(id).cloned());
+        let ids: Vec<_> = ready.iter().filter_map(Track::provider_id).collect();
+        assert_eq!(ids, vec!["slow", "fast", "slow"]);
+        let adders: Vec<_> = ready
+            .iter()
+            .map(|track| {
+                track
+                    .meta
+                    .added_by
+                    .as_ref()
+                    .map(|person| person.name.as_str())
+            })
+            .collect();
+        assert_eq!(adders, vec![Some("Alice"), None, Some("Bob")]);
+
+        // Fallback lookups stay bounded by QUEUE_READS while preserving arrival order.
+        let total = QUEUE_READS + 4;
+        let expected: Vec<String> = (0..total).map(|index| format!("t{index}")).collect();
+        let batch = expected
+            .iter()
+            .cloned()
+            .map(|id| PendingEnqueue {
+                id,
+                added_by: None,
+                known: None,
+            })
+            .collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (resolved, _) = read_enqueues_with(
+            batch,
+            {
+                let active = active.clone();
+                let peak = peak.clone();
+                move |id| {
+                    let active = active.clone();
+                    let peak = peak.clone();
+                    async move {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        if id == "t2" {
+                            return Err(anyhow!("unavailable"));
+                        }
+                        Ok(provider_track(&id))
+                    }
+                }
+            },
+            |_| async { Err(anyhow!("batch endpoint failed")) },
+            |_| async { None },
+        )
+        .await;
+
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(peak.load(Ordering::SeqCst) <= QUEUE_READS);
+        let ready = resolve_enqueued(resolved, |_| None);
+        let ids: Vec<String> = ready
+            .iter()
+            .filter_map(Track::provider_id)
+            .map(str::to_owned)
+            .collect();
+        let kept: Vec<String> = expected.into_iter().filter(|id| id != "t2").collect();
+        assert_eq!(ids, kept);
     }
 
     #[test]

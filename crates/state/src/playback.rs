@@ -23,7 +23,7 @@ use ui::{Pin, PinKind};
 
 /// Why the provider will play nothing more this session. Every later load fails the same way
 /// without asking the engine again.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal {
     /// Spotify denied an audio key for the account.
     Keys,
@@ -1827,12 +1827,122 @@ impl Playback {
         self.load_from(track, Duration::ZERO, start, cx);
     }
 
+    /// Validates every synchronous load gate for `track` without starting an engine or mutating
+    /// playback state.
+    fn check_load(&self, track: &Track, cx: &App) -> std::result::Result<TrackId, LoadRejection> {
+        check_load_gate(
+            track,
+            self.refused,
+            self.outside_allowed,
+            |id| self.reason(id, cx),
+            |id| self.has_engine_for(id, cx),
+        )
+    }
+
+    /// Whether an engine is running or can be started synchronously for `id`.
+    fn has_engine_for(&self, id: &TrackId, cx: &App) -> bool {
+        match Lane::of(id) {
+            Lane::Account => self.engine.is_some(),
+            Lane::Local => self.local_engine.is_some(),
+            Lane::Outside => id.service().is_some_and(|service| {
+                self.outside_engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.service == service)
+                    || self.session.read(cx).outside_playback(service).is_some()
+            }),
+        }
+    }
+
+    /// Handles a synchronous load gate failure after the queue has already moved to `track`.
+    fn handle_load_rejection(
+        &mut self,
+        track: &Track,
+        rejection: LoadRejection,
+        start: Start,
+        cx: &mut Context<Self>,
+    ) {
+        match rejection {
+            LoadRejection::NoId => self.failed(format!("{} has no track id", track.name), cx),
+            LoadRejection::Refused(refusal) => self.apply_refusal(refusal, cx),
+            LoadRejection::Unavailable => self.unavailable(Some(track), cx),
+            LoadRejection::Unreachable(reason) => Self::unreachable(reason, start, cx),
+            LoadRejection::OutsideDisabled => {
+                self.halt();
+                self.pass_over(track, "toast-track-outside-off", start, cx);
+            }
+            LoadRejection::OutsideUnavailable => {
+                self.halt();
+                self.pass_over(track, "toast-track-unplayable", start, cx);
+            }
+            LoadRejection::NoEngine => {}
+        }
+    }
+
+    /// Reject a remote selection before changing shuffle, queue or current playback.
+    fn accepts_transfer(&mut self, track: &Track, cx: &mut Context<Self>) -> bool {
+        if let Err(reason) = self.check_load(track, cx) {
+            self.reject_start_load(track, reason, cx);
+            return false;
+        }
+        true
+    }
+
+    /// Reports a synchronous load gate rejection before mutating the queue or interrupting
+    /// active playback.
+    fn reject_start_load(
+        &mut self,
+        track: &Track,
+        rejection: LoadRejection,
+        cx: &mut Context<Self>,
+    ) {
+        match rejection {
+            LoadRejection::NoId => {
+                let problem = format!("{} has no track id", track.name);
+                match self.has_active_playback() {
+                    true => log::error!("playback: {problem}"),
+                    false => self.failed(problem, cx),
+                }
+            }
+            LoadRejection::Refused(refusal) => match self.has_active_playback() {
+                true => self.toast_refusal(refusal, cx),
+                false => self.apply_refusal(refusal, cx),
+            },
+            LoadRejection::Unavailable => self.unavailable(Some(track), cx),
+            LoadRejection::Unreachable(reason) => Self::unreachable(reason, Start::Pick, cx),
+            LoadRejection::OutsideDisabled => {
+                Self::toast_outside_rejected(track, "toast-track-outside-off", cx);
+            }
+            LoadRejection::OutsideUnavailable => {
+                Self::toast_outside_rejected(track, "toast-track-unplayable", cx);
+            }
+            LoadRejection::NoEngine => {}
+        }
+    }
+
+    fn toast_outside_rejected(track: &Track, key: &'static str, cx: &mut App) {
+        log::warn!("playback: passing over {} ({key})", track.name);
+        let toast = Toast::new(Outcome::Failed, key)
+            .name(track.name.clone())
+            .target(song_target(track));
+        Toasts::post(toast, cx);
+    }
+
     /// Loads a track to play from `at`, after the debounce `start` asks for. The state reads
     /// Loading from here until the engine reports audio; a refusal or an unplayable track fails
-    /// without reaching the engine.
-    fn load_from(&mut self, track: &Track, at: Duration, start: Start, cx: &mut Context<Self>) {
-        let Some(id) = track.id.clone() else {
-            return self.failed(format!("{} has no track id", track.name), cx);
+    /// without reaching the engine. Returns whether a load was scheduled.
+    fn load_from(
+        &mut self,
+        track: &Track,
+        at: Duration,
+        start: Start,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = match self.check_load(track, cx) {
+            Ok(id) => id,
+            Err(rejection) => {
+                self.handle_load_rejection(track, rejection, start, cx);
+                return false;
+            }
         };
         // a station is heard where its broadcast is now, wherever a resume or a session says
         let at = match ListenMode::of(Some(track)).holds_place() {
@@ -1840,35 +1950,13 @@ impl Playback {
             false => Duration::ZERO,
         };
         let lane = Lane::of(&id);
-        // a refusal is the account's, and stops only the account's songs
-        if lane == Lane::Account {
-            match self.refused {
-                Some(Refusal::Keys) => return self.refuse(cx),
-                Some(Refusal::SignIn) => return self.gate(cx),
-                Some(Refusal::Plan(upgrade)) => return self.unsubscribed(upgrade, cx),
-                None => {}
-            }
-        }
-        if !track.playable {
-            return self.unavailable(Some(track), cx);
-        }
-        if let Some(reason) = self.reason(&id, cx) {
-            return Self::unreachable(reason, start, cx);
-        }
-        if lane == Lane::Outside {
-            // the song is skipped as it is, never swapped for another recording, and what it
-            // was meant to replace stops with it rather than sounding on under no name
-            if !may_request(&id, self.outside_allowed) {
-                self.halt();
-                return self.pass_over(track, "toast-track-outside-off", start, cx);
-            }
-            if !self.ensure_outside(&id, cx) {
-                self.halt();
-                return self.pass_over(track, "toast-track-unplayable", start, cx);
-            }
+        if lane == Lane::Outside && !self.ensure_outside(&id, cx) {
+            self.halt();
+            self.pass_over(track, "toast-track-unplayable", start, cx);
+            return false;
         }
         if self.engine_for(&id).is_none() {
-            return;
+            return false;
         }
         self.silence_other(&id);
         if !matches!(start, Start::Segue | Start::Retry) {
@@ -1921,6 +2009,7 @@ impl Playback {
             })
             .ok();
         }));
+        true
     }
 
     /// Replaces the queue with `tracks` and plays the one at `index` if it is playable.
@@ -1939,9 +2028,9 @@ impl Playback {
     }
 
     /// Replaces the queue with `tracks` and plays the one at `index` here from `at`, as another
-    /// device handed it over. A seek after `start` would be lost while the track loads. An
-    /// unplayable or offline-unreachable handover is rejected before changing shuffle or replacing
-    /// the local queue, returning whether playback started.
+    /// device handed it over. A seek after `start` would be lost while the track loads. A start
+    /// refused by any synchronous load gate is rejected before changing shuffle or replacing the
+    /// local queue, returning whether a load was scheduled.
     pub(crate) fn start_at(
         &mut self,
         tracks: Vec<Track>,
@@ -1951,7 +2040,10 @@ impl Playback {
         shuffle: Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.accept_start(&tracks, index, false, cx) {
+        if !tracks
+            .get(index)
+            .is_some_and(|track| self.accepts_transfer(track, cx))
+        {
             return false;
         }
         if let Some(shuffle) = shuffle {
@@ -1967,8 +2059,7 @@ impl Playback {
             return false;
         };
         self.leave_station();
-        self.load_from(&track, at, Start::Pick, cx);
-        true
+        self.load_from(&track, at, Start::Pick, cx)
     }
 
     /// Replaces the queue with `tracks` and plays the first playable one, or a random one when
@@ -4201,9 +4292,9 @@ impl Playback {
     }
 
     /// Moves the queue on to the upcoming track at `index` and plays it from `at`, as a Sonora
-    /// Session does when it moves to a track this queue already has, so the rest of it stays. An
-    /// unplayable or offline-unreachable track is rejected before changing shuffle or moving the
-    /// queue cursor, returning whether playback started.
+    /// Session does when it moves to a track this queue already has, so the rest of it stays. A
+    /// track refused by any synchronous load gate is rejected before changing shuffle or moving
+    /// the queue cursor, returning whether a load was scheduled.
     pub(crate) fn play_upcoming_at(
         &mut self,
         index: usize,
@@ -4211,13 +4302,14 @@ impl Playback {
         shuffle: Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
-        use crate::QueuePosition;
-        let Some(candidate) = self.queue.read(cx).upcoming().nth(index).cloned() else {
-            return false;
-        };
-        if !self.accept_start(std::slice::from_ref(&candidate), 0, false, cx) {
+        let candidate = self.queue.read(cx).upcoming().nth(index).cloned();
+        if !candidate
+            .as_ref()
+            .is_some_and(|track| self.accepts_transfer(track, cx))
+        {
             return false;
         }
+        use crate::QueuePosition;
         let position = QueuePosition::Upcoming(index);
         self.fetch = None;
         self.start_classification = None;
@@ -4236,8 +4328,7 @@ impl Playback {
         if suggested {
             self.leave_station();
         }
-        self.load_from(&track, at, Start::Pick, cx);
-        true
+        self.load_from(&track, at, Start::Pick, cx)
     }
 
     /// Plays on. A restored track the engine does not hold yet, or one paused for longer than
@@ -6242,6 +6333,12 @@ impl Playback {
                  this session"
             );
         }
+        self.post_keys_refusal(cx);
+        cx.notify();
+    }
+
+    /// Posts the Spotify audio-key refusal toast and tells Soloist about the refusal.
+    fn post_keys_refusal(&self, cx: &mut App) {
         let note = match self
             .session
             .read(cx)
@@ -6266,7 +6363,43 @@ impl Playback {
         {
             soloist.update(cx, |soloist, cx| soloist.refused(cx));
         }
-        cx.notify();
+    }
+
+    fn apply_refusal(&mut self, refusal: Refusal, cx: &mut Context<Self>) {
+        match refusal {
+            Refusal::Keys => self.refuse(cx),
+            Refusal::SignIn => self.gate(cx),
+            Refusal::Plan(upgrade) => self.unsubscribed(upgrade, cx),
+        }
+    }
+
+    /// Shows the toast for a refusal already recorded on the account, without disturbing an
+    /// active track on another lane.
+    fn toast_refusal(&self, refusal: Refusal, cx: &mut App) {
+        match refusal {
+            Refusal::Keys => self.post_keys_refusal(cx),
+            Refusal::SignIn => {
+                let provider = self
+                    .session
+                    .read(cx)
+                    .provider_name()
+                    .unwrap_or("this provider")
+                    .to_owned();
+                Toasts::about(Outcome::Failed, "toast-sign-in-to-play", provider, cx);
+            }
+            Refusal::Plan(upgrade) => {
+                let provider = self
+                    .session
+                    .read(cx)
+                    .provider_name()
+                    .unwrap_or("this provider")
+                    .to_owned();
+                let toast = Toast::new(Outcome::Failed, "toast-plan-refused")
+                    .name(provider)
+                    .visit("toast-plan-upgrade", upgrade);
+                Toasts::post(toast, cx);
+            }
+        }
     }
 }
 
@@ -6621,6 +6754,64 @@ fn queue_pick(
     Some(QueuePick::Select(position))
 }
 
+/// Why a track cannot be scheduled on a local engine right now.
+#[derive(Debug, PartialEq, Eq)]
+enum LoadRejection {
+    /// The track is marked unavailable by its provider.
+    Unavailable,
+    /// The track carries no id for any engine to open.
+    NoId,
+    /// The signed-in account already refused playback for the rest of this session.
+    Refused(Refusal),
+    /// The track has to be streamed while the network is unavailable.
+    Unreachable(Unreachable),
+    /// The outside-services setting is turned off.
+    OutsideDisabled,
+    /// No guest playback factory is available for the outside track's service.
+    OutsideUnavailable,
+    /// The engine for this track's lane is not running.
+    NoEngine,
+}
+
+/// Validates every synchronous gate that `load_from` checks before scheduling an engine load.
+fn check_load_gate(
+    track: &Track,
+    refused: Option<Refusal>,
+    outside_allowed: bool,
+    unreachable_reason: impl FnOnce(&TrackId) -> Option<Unreachable>,
+    has_engine: impl FnOnce(&TrackId) -> bool,
+) -> std::result::Result<TrackId, LoadRejection> {
+    if !track.playable {
+        return Err(LoadRejection::Unavailable);
+    }
+    let Some(id) = track.id.clone() else {
+        return Err(LoadRejection::NoId);
+    };
+    let lane = Lane::of(&id);
+    // a refusal is the account's, and stops only the account's songs
+    if lane == Lane::Account
+        && let Some(refusal) = refused
+    {
+        return Err(LoadRejection::Refused(refusal));
+    }
+    if let Some(reason) = unreachable_reason(&id) {
+        return Err(LoadRejection::Unreachable(reason));
+    }
+    if lane == Lane::Outside {
+        if !may_request(&id, outside_allowed) {
+            return Err(LoadRejection::OutsideDisabled);
+        }
+        if !has_engine(&id) {
+            return Err(LoadRejection::OutsideUnavailable);
+        }
+        return Ok(id);
+    }
+    if !has_engine(&id) {
+        return Err(LoadRejection::NoEngine);
+    }
+    Ok(id)
+}
+
 /// Why starting `tracks` at `index` must be rejected before mutating the local queue.
 #[derive(Debug, PartialEq)]
 enum StartRejection {
@@ -6779,12 +6970,13 @@ mod tests {
     use music::{ItemId, Track, TrackId};
 
     use super::{
-        DEFAULT_UNMUTE_VOLUME, Lane, LibraryEvent, LiveClock, MuteMemory, Origin,
-        PlaylistInvalidation, QueuePick, QueuePosition, Sought, StartRejection, SwitchedOff,
-        Unreachable, VOLUME_STEP, Warm, check_start, collection_opener, drop_withheld, gain,
-        invalidate_playlist_reads, is_withheld, may_request, partition_dropped_songs,
-        playlist_enqueue_stale, queue_pick, reloads_after_retune, reloads_without, seek_target,
-        switched_off, unavailable_toast, volume_after,
+        DEFAULT_UNMUTE_VOLUME, Lane, LibraryEvent, LiveClock, LoadRejection, MuteMemory, Origin,
+        PlaylistInvalidation, QueuePick, QueuePosition, Refusal, Sought, StartRejection,
+        SwitchedOff, Unreachable, VOLUME_STEP, Warm, check_load_gate, check_start,
+        collection_opener, drop_withheld, gain, invalidate_playlist_reads, is_withheld,
+        may_request, partition_dropped_songs, playlist_enqueue_stale, queue_pick,
+        reloads_after_retune, reloads_without, seek_target, switched_off, unavailable_toast,
+        volume_after,
     };
 
     #[test]
@@ -6923,6 +7115,45 @@ mod tests {
         assert_eq!(check_start(&handover, 2, |_| None), Ok(()));
         order.start(handover, 2, None);
         assert_eq!(order.current().map(|t| t.name.as_str()), Some("Ready"));
+    }
+
+    #[test]
+    fn transfer_gates_reject_refused_accounts_but_allow_other_lanes() {
+        let song = |id| Track {
+            id: Some(id),
+            playable: true,
+            ..Track::default()
+        };
+        let account = song(TrackId::Provider("account".into()));
+        let local = song(TrackId::Local("file.flac".into()));
+        let outside = song(TrackId::outside("youtube", "video"));
+        let gate = |track: &Track, refused, allowed, engine| {
+            check_load_gate(track, refused, allowed, |_| None, |_| engine)
+        };
+        for reason in [
+            Refusal::Keys,
+            Refusal::SignIn,
+            Refusal::Plan("https://example.org"),
+        ] {
+            assert_eq!(
+                gate(&account, Some(reason), true, true),
+                Err(LoadRejection::Refused(reason))
+            );
+            assert!(gate(&local, Some(reason), true, true).is_ok());
+            assert!(gate(&outside, Some(reason), true, true).is_ok());
+        }
+        assert_eq!(
+            gate(&account, None, true, false),
+            Err(LoadRejection::NoEngine)
+        );
+        assert_eq!(
+            gate(&outside, None, false, true),
+            Err(LoadRejection::OutsideDisabled)
+        );
+        assert_eq!(
+            gate(&outside, None, true, false),
+            Err(LoadRejection::OutsideUnavailable)
+        );
     }
 
     #[test]

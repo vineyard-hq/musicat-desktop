@@ -18,6 +18,7 @@ use music::connect::{
 };
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::googlecast::{self, Channel, Found, Seen};
@@ -117,7 +118,7 @@ struct Cast {
     /// Queues the rest of a handoff on the screen, one track at a time.
     queuing: Option<JoinHandle<()>>,
     /// Feeds `queuing`, so a song queued by hand lands behind the handoff's own.
-    queue: Option<UnboundedSender<String>>,
+    queue: Option<UnboundedSender<QueueItem>>,
     /// The video of a handoff of a paused song. The screen starts whatever it is handed, so it
     /// is paused again once it says it plays this one.
     paused: Option<String>,
@@ -163,6 +164,17 @@ impl Cast {
             task.abort();
         }
     }
+}
+
+/// Work serialized behind a handoff's remaining tracks so user enqueues land in order.
+enum QueueItem {
+    /// A track carried by the handoff itself; failure stops the rest of the handoff.
+    Handoff(String),
+    /// A track explicitly queued by the user, answered back to its caller.
+    User {
+        id: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 
 /// Sends one video to a bound YouTube screen, abstracted so batch queuing can be tested without
@@ -449,6 +461,7 @@ async fn hand(shared: &Arc<Shared>, device: &str, state: &Snapshot, at: Duration
         {
             task.abort();
         }
+        cast.queue = None;
         cast.armed = Some(Instant::now());
         cast.warned = false;
         cast.paused = (!state.playing).then(|| first.clone());
@@ -456,9 +469,9 @@ async fn hand(shared: &Arc<Shared>, device: &str, state: &Snapshot, at: Duration
     lounge.play(first, at).await?;
     log::info!("youtube: handed playback to {device}");
     // the rest is queued one request at a time, which takes a while, so it runs on its own
-    let (queue, mut rest) = unbounded_channel::<String>();
+    let (queue, rest) = unbounded_channel::<QueueItem>();
     for video in &videos[1..] {
-        queue.send(video.clone()).ok();
+        queue.send(QueueItem::Handoff(video.clone())).ok();
     }
     // a handoff that failed before here is not where playback is, so only now is it the latest
     if let Some(cast) = lock(&shared.casts).get_mut(device) {
@@ -466,34 +479,64 @@ async fn hand(shared: &Arc<Shared>, device: &str, state: &Snapshot, at: Duration
         cast.queue = Some(queue);
         cast.handed_at = Some(Instant::now());
     }
-    let (owner, screen) = (shared.clone(), device.to_owned());
-    let queuing = tokio::spawn(async move {
-        while let Some(video) = rest.recv().await {
-            if let Err(error) = lounge.enqueue(&video).await {
-                log::warn!("youtube: cannot queue on the screen: {error:#}");
-                // what never reached the screen leaves the queue it reports, and a song queued
-                // by hand from here on goes to the screen directly
-                rest.close();
-                let mut unsent = vec![video];
-                while let Ok(video) = rest.try_recv() {
-                    unsent.push(video);
-                }
-                if let Some(cast) = lock(&owner.casts).get_mut(&screen) {
-                    for video in unsent {
-                        if let Some(at) = cast.handed.iter().rposition(|handed| *handed == video) {
-                            cast.handed.remove(at);
-                        }
-                    }
-                }
-                report(&owner);
-                break;
-            }
-        }
-    });
+    let queuing = tokio::spawn(run_queue(shared.clone(), device.to_owned(), lounge, rest));
     if let Some(cast) = lock(&shared.casts).get_mut(device) {
         cast.queuing = Some(queuing);
     }
     Ok(true)
+}
+
+/// Sends handoff tracks then user enqueues to the screen in order. A failed handoff track stops
+/// the remaining handoff tracks and drops them from `handed`, while user enqueues still run in
+/// order and report each outcome to their caller.
+async fn run_queue<E: Enqueue + Send + 'static>(
+    owner: Arc<Shared>,
+    screen: String,
+    lounge: Arc<E>,
+    mut rest: UnboundedReceiver<QueueItem>,
+) {
+    let mut handoff_failed = false;
+    let mut dirty = false;
+    while let Some(item) = rest.recv().await {
+        match item {
+            QueueItem::Handoff(video) => {
+                if !handoff_failed {
+                    match lounge.enqueue(&video).await {
+                        Ok(()) => continue,
+                        Err(error) => {
+                            log::warn!("youtube: cannot queue on the screen: {error:#}");
+                            handoff_failed = true;
+                        }
+                    }
+                }
+                if let Some(cast) = lock(&owner.casts).get_mut(&screen)
+                    && let Some(at) = cast.handed.iter().rposition(|handed| *handed == video)
+                {
+                    cast.handed.remove(at);
+                    dirty = true;
+                }
+            }
+            QueueItem::User { id, reply } => {
+                if std::mem::take(&mut dirty) {
+                    report(&owner);
+                }
+                let result = lounge.enqueue(&id).await;
+                if result.is_ok()
+                    && let Some(cast) = lock(&owner.casts).get_mut(&screen)
+                {
+                    cast.handed.push(id);
+                }
+                reply.send(result).ok();
+            }
+        }
+        if dirty && rest.is_empty() {
+            dirty = false;
+            report(&owner);
+        }
+    }
+    if dirty {
+        report(&owner);
+    }
 }
 
 /// Binds to the screen of `device` with nothing to play yet and makes it where playback is, so
@@ -740,18 +783,24 @@ async fn enqueue_one(
     lounge: &impl Enqueue,
     id: String,
 ) -> Result<()> {
-    let queued = lock(&shared.casts).get_mut(device).is_some_and(|cast| {
-        let queued = cast
-            .queue
-            .as_ref()
-            .is_some_and(|queue| queue.send(id.clone()).is_ok());
-        if queued {
-            cast.handed.push(id.clone());
-        }
-        queued
-    });
-    if queued {
-        return Ok(());
+    let pending = {
+        let casts = lock(&shared.casts);
+        casts.get(device).and_then(|cast| {
+            let queue = cast.queue.as_ref()?;
+            let (reply, outcome) = oneshot::channel();
+            queue
+                .send(QueueItem::User {
+                    id: id.clone(),
+                    reply,
+                })
+                .ok()?;
+            Some(outcome)
+        })
+    };
+    if let Some(outcome) = pending {
+        return outcome
+            .await
+            .context("the youtube screen queue stopped before answering")?;
     }
     lounge.enqueue(&id).await?;
     if let Some(cast) = lock(&shared.casts).get_mut(device) {
@@ -924,5 +973,119 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("500"));
         assert!(!message.contains("503"));
+    }
+
+    fn test_shared(handed: &[&str], queue: Option<UnboundedSender<QueueItem>>) -> Arc<Shared> {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let (out, _events) = unbounded_channel();
+        let mut cast = Cast::new(
+            Found {
+                id: "tv-1".to_owned(),
+                name: "Living Room TV".to_owned(),
+                kind: DeviceKind::Tv,
+                address: SocketAddr::from(([127, 0, 0, 1], 8009)),
+            },
+            RECEIVERS[0],
+        );
+        cast.handed = handed.iter().copied().map(str::to_owned).collect();
+        cast.queue = queue;
+        Arc::new(Shared {
+            out,
+            http: reqwest::Client::new(),
+            account: None,
+            remote: "remote-1".to_owned(),
+            now: Mutex::new(None),
+            casts: Mutex::new(HashMap::from([("tv-1".to_owned(), cast)])),
+            asked: Mutex::new(HashMap::new()),
+            probes: AtomicU64::new(0),
+        })
+    }
+
+    #[tokio::test]
+    async fn enqueue_batch_through_handoff_worker_isolates_handoff_and_user_failures() {
+        let (queue, rest) = unbounded_channel();
+        queue.send(QueueItem::Handoff("h1".to_owned())).unwrap();
+        queue.send(QueueItem::Handoff("h2".to_owned())).unwrap();
+        let shared = test_shared(&["seed", "h1", "h2"], Some(queue));
+        let lounge = Arc::new(FakeLounge {
+            seen: Mutex::new(Vec::new()),
+            failures: HashMap::from([
+                ("h1".to_owned(), "handoff failed"),
+                ("b".to_owned(), "the youtube screen answered 500"),
+                ("c".to_owned(), "the youtube screen answered 503"),
+            ]),
+        });
+        let queuing = tokio::spawn(run_queue(
+            shared.clone(),
+            "tv-1".to_owned(),
+            lounge.clone(),
+            rest,
+        ));
+
+        let error = enqueue_batch(
+            &shared,
+            "tv-1",
+            lounge.as_ref(),
+            Vec::from(["a", "b", "c", "d"].map(str::to_owned)),
+        )
+        .await
+        .unwrap_err();
+
+        lock(&shared.casts).get_mut("tv-1").unwrap().queue = None;
+        queuing.await.unwrap();
+
+        assert_eq!(*lock(&lounge.seen), ["h1", "a", "b", "c", "d"]);
+        assert_eq!(lock(&shared.casts)["tv-1"].handed, ["seed", "a", "d"]);
+        let message = format!("{error:#}");
+        assert!(message.contains("500"));
+        assert!(!message.contains("503"));
+        assert!(!message.contains("handoff"));
+    }
+
+    #[tokio::test]
+    async fn enqueue_one_does_not_retry_when_handoff_worker_stops_mid_request() {
+        struct BlockingLounge {
+            seen: Mutex<Vec<String>>,
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+        }
+
+        impl Enqueue for BlockingLounge {
+            async fn enqueue(&self, video: &str) -> Result<()> {
+                lock(&self.seen).push(video.to_owned());
+                if let Some(entered) = lock(&self.entered).take() {
+                    entered.send(()).ok();
+                }
+                std::future::pending::<Result<()>>().await
+            }
+        }
+
+        let (queue, rest) = unbounded_channel();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let shared = test_shared(&["seed"], Some(queue));
+        let lounge = Arc::new(BlockingLounge {
+            seen: Mutex::new(Vec::new()),
+            entered: Mutex::new(Some(entered_tx)),
+        });
+        let queuing = tokio::spawn(run_queue(
+            shared.clone(),
+            "tv-1".to_owned(),
+            lounge.clone(),
+            rest,
+        ));
+
+        let call = tokio::spawn({
+            let shared = shared.clone();
+            let lounge = lounge.clone();
+            async move { enqueue_one(&shared, "tv-1", lounge.as_ref(), "a".to_owned()).await }
+        });
+
+        entered_rx.await.unwrap();
+        queuing.abort();
+
+        assert!(call.await.unwrap().is_err());
+        assert_eq!(*lock(&lounge.seen), ["a"]);
+        assert_eq!(lock(&shared.casts)["tv-1"].handed, ["seed"]);
     }
 }
