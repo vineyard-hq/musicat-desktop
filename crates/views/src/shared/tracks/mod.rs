@@ -322,17 +322,18 @@ pub(crate) struct TrackSource {
 }
 
 struct Spread {
-    stamp: usize,
+    stamp: Stamp,
     extent: Option<(f32, f32)>,
 }
 
 /// What tells one list of rows from another without reading them all: how many there are,
-/// where the first and the last sit and what their ids hash to. A list that is replaced, grows,
-/// shrinks or takes a new first or last row reads differently.
+/// where the first, extra and last sit and what their ids hash to. A list that is replaced,
+/// grows, shrinks or takes a new first, extra or last row reads differently.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     rows: usize,
     first: *const Track,
+    extra: *const Track,
     last: *const Track,
     ends: u64,
 }
@@ -340,14 +341,18 @@ struct Stamp {
 impl Stamp {
     fn of(tracks: Joined<'_, Track>) -> Self {
         let first = tracks.first();
+        let extra = tracks.extra_first();
         let last = tracks.get(tracks.len().saturating_sub(1));
         let mut hasher = DefaultHasher::new();
         first.map(|track| &track.id).hash(&mut hasher);
+        extra.map(|track| &track.id).hash(&mut hasher);
+        tracks.extra_last().map(|track| &track.id).hash(&mut hasher);
         last.map(|track| &track.id).hash(&mut hasher);
         let at = |track: Option<&Track>| track.map_or(std::ptr::null(), std::ptr::from_ref);
         Self {
             rows: tracks.len(),
             first: at(first),
+            extra: at(extra),
             last: at(last),
             ends: hasher.finish(),
         }
@@ -459,8 +464,8 @@ impl TrackSource {
     /// The span deliberately ignores the sieve and the search, so narrowing the table can never
     /// shrink the slider that did the narrowing and leave the user with no way back.
     pub(crate) fn extent(&self, cx: &App) -> Option<(f32, f32)> {
-        let tracks = self.provider.tracks(cx);
-        let stamp = tracks.len();
+        let tracks = self.tracks(cx);
+        let stamp = Stamp::of(tracks);
         if let Some(spread) = self.spread.borrow().as_ref()
             && spread.stamp == stamp
         {
@@ -528,7 +533,31 @@ impl TrackSource {
     /// Whether the table badges its local tracks, which only a library page that mixes both
     /// shelves does, see `Reach::marks_local`.
     pub(crate) fn marks_local(&self, cx: &App) -> bool {
-        self.shelved && self.reach.marks_local(self.provider.tracks(cx).mixed())
+        self.shelved && self.reach.marks_local(self.tracks(cx).mixed())
+    }
+
+    /// Whether Musicat's persisted completed downloads are included beside the library rows:
+    /// only on the shelved Songs view for a Musicat account when Offline mode or the Downloaded
+    /// filter is active, leaving ordinary Favorites and every other provider unchanged.
+    pub(crate) fn includes_downloaded(&self, cx: &App) -> bool {
+        self.shelved
+            && Sonora::global(cx).session.read(cx).on_musicat()
+            && (self.sieve.downloaded || self.downloads_only(Shelf::Streaming, cx))
+    }
+
+    /// Whether the Downloaded filter axis is active on this table.
+    pub(crate) fn downloaded_filter(&self) -> bool {
+        self.sieve.downloaded
+    }
+
+    /// The rows this source reads from: the provider's rows plus Musicat's completed downloads
+    /// when Offline mode or the Downloaded filter is active on Library Songs.
+    fn tracks<'a>(&self, cx: &'a App) -> Joined<'a, Track> {
+        let base = self.provider.tracks(cx);
+        match self.includes_downloaded(cx) {
+            true => base.with_extra(Sonora::global(cx).downloads.read(cx).completed_tracks()),
+            false => base,
+        }
     }
 
     /// Whether offline mode keeps a library row of `shelf` to its downloads.
@@ -595,7 +624,7 @@ impl TrackSource {
     /// classical work it belongs to.
     fn headed(&self, cx: &App) -> Option<bool> {
         self.album.as_ref()?.read(cx).id()?;
-        let tracks = self.provider.tracks(cx);
+        let tracks = self.tracks(cx);
         let first = tracks.first().map(disc);
         let discs = tracks.iter().any(|track| Some(disc(track)) != first);
         let works = tracks.iter().any(|track| track.meta.work.is_some());
@@ -744,11 +773,19 @@ impl TrackSource {
         let at = cell.row;
         let provider = self.provider.clone();
         let table = self.table.clone();
+        let preload_table = self.table.clone();
         let whence = self.whence.clone();
         let row = cell.row;
         index
             .preload(Box::new(move |cx| {
-                let Some(track) = source.tracks(cx).get(at).cloned() else {
+                let track = preload_table
+                    .as_ref()
+                    .and_then(|table| table.upgrade())
+                    .map_or_else(
+                        || source.tracks(cx).get(at).cloned(),
+                        |table| table.read(cx).delegate().source().at(at, cx),
+                    );
+                let Some(track) = track else {
                     return;
                 };
                 playback.update(cx, |playback, _| playback.preload(&track));
@@ -872,6 +909,7 @@ impl TrackSource {
         let pending = state.pending(&id);
         let library = library.clone();
         let source = self.provider.clone();
+        let table = self.table.clone();
         let at = cell.row;
         // Every album opens in the same screen, so a button keyed by its row would carry the
         // last album's heart over and play a swap from it.
@@ -897,7 +935,14 @@ impl TrackSource {
                 .hidden_until_hover(ROW_GROUP, !saved)
                 .disabled(pending)
                 .on_click(move |_, _, cx| {
-                    let Some(track) = source.tracks(cx).get(at).cloned() else {
+                    let track = table
+                        .as_ref()
+                        .and_then(|table| table.upgrade())
+                        .map_or_else(
+                            || source.tracks(cx).get(at).cloned(),
+                            |table| table.read(cx).delegate().source().at(at, cx),
+                        );
+                    let Some(track) = track else {
                         return;
                     };
                     library.update(cx, |library, cx| library.toggle(track, cx));
@@ -910,7 +955,7 @@ impl TrackSource {
     pub(crate) fn now_playing(&self, row: usize, cx: &App) -> Option<bool> {
         let (current, playing) = track_playback(self.playback.read(cx), cx);
         let current = current?;
-        let tracks = self.provider.tracks(cx);
+        let tracks = self.tracks(cx);
         if tracks.get(row)?.id.as_ref() != Some(&current) {
             return None;
         }
@@ -942,11 +987,11 @@ impl TrackSource {
     }
 
     pub(crate) fn at(&self, row: usize, cx: &App) -> Option<Track> {
-        self.provider.tracks(cx).get(row).cloned()
+        self.tracks(cx).get(row).cloned()
     }
 
     pub(crate) fn peek<'a>(&self, row: usize, cx: &'a App) -> Option<&'a Track> {
-        self.provider.tracks(cx).get(row)
+        self.tracks(cx).get(row)
     }
 
     pub(crate) fn menu(&self) -> &ItemMenu {
@@ -962,7 +1007,36 @@ impl TableSource for TrackSource {
     }
 
     fn rows(&self, cx: &App) -> usize {
-        self.provider.tracks(cx).len()
+        self.tracks(cx).len()
+    }
+
+    /// Hides non-downloaded streaming rows in Offline mode and drops Musicat's extra downloaded
+    /// tracks when the streaming library already lists the same song, so there are no duplicates.
+    fn listed(&self, row: usize, cx: &App) -> bool {
+        let tracks = self.tracks(cx);
+        let Some(track) = tracks.get(row) else {
+            return false;
+        };
+        if tracks.in_extra(row) {
+            return !track.id.as_ref().is_some_and(|id| {
+                self.is_liked
+                    .as_ref()
+                    .is_some_and(|library| library.read(cx).saved(id))
+            });
+        }
+        let shelf = track
+            .id
+            .as_ref()
+            .and_then(Shelf::of_track)
+            .unwrap_or(Shelf::Streaming);
+        if self.downloads_only(shelf, cx)
+            && !track
+                .provider_id()
+                .is_some_and(|id| state::downloaded(id, cx))
+        {
+            return false;
+        }
+        true
     }
 
     /// A list that comes in the order it was added shows no Date added column, even once a
@@ -980,7 +1054,7 @@ impl TableSource for TrackSource {
                 .as_ref()
                 .is_some_and(|library| library.read(cx).dates_likes(LibraryPart::Tracks));
         }
-        let tracks = self.provider.tracks(cx);
+        let tracks = self.tracks(cx);
         if tracks.is_empty() {
             return field != TrackField::AddedAt || self.provider.dates_rows(cx);
         }
@@ -1084,7 +1158,7 @@ impl TableSource for TrackSource {
             }));
         }
         if self.shelved {
-            axes.extend(self.reach.axes(self.provider.tracks(cx).mixed()));
+            axes.extend(self.reach.axes(self.tracks(cx).mixed()));
         }
         axes
     }
@@ -1134,7 +1208,7 @@ impl TableSource for TrackSource {
     /// Why a track that has to be streamed cannot play while the network is gone, in the words
     /// of the toast picking it would raise.
     fn tip(&self, row: usize, cx: &App) -> Option<SharedString> {
-        let track = self.provider.tracks(cx).get(row)?;
+        let track = self.tracks(cx).get(row)?;
         let reason = self.playback.read(cx).unreachable_reason(track, cx)?;
         let mut args = i18n::FluentArgs::new();
         if let Some(provider) = reason.provider() {
@@ -1149,7 +1223,7 @@ impl TableSource for TrackSource {
 
     /// The track's title and artists, which is what a screen reader announces for its row.
     fn name(&self, row: usize, cx: &App) -> Option<SharedString> {
-        let track = self.provider.tracks(cx).get(row)?;
+        let track = self.tracks(cx).get(row)?;
         let name = match track.artists.is_empty() {
             true => SharedString::from(track.name.clone()),
             false => t!(
@@ -1165,12 +1239,12 @@ impl TableSource for TrackSource {
     }
 
     fn row_key(&self, row: usize, cx: &App) -> Option<SharedString> {
-        let id = self.provider.tracks(cx).get(row)?.id.as_ref()?.to_string();
+        let id = self.tracks(cx).get(row)?.id.as_ref()?.to_string();
         Some(id.into())
     }
 
     fn pin(&self, row: usize, cx: &App) -> Option<Pin> {
-        let tracks = self.provider.tracks(cx);
+        let tracks = self.tracks(cx);
         let track = tracks.get(row)?;
         Some(track.pin()?.origin(self.origin_tag(track, tracks, cx)))
     }
@@ -1178,7 +1252,7 @@ impl TableSource for TrackSource {
     fn cell(&self, cell: Cell<TrackField>, cx: &mut App) -> AnyElement {
         let muted = cx.theme().muted_foreground;
 
-        let Some(track) = self.provider.tracks(cx).get(cell.row) else {
+        let Some(track) = self.tracks(cx).get(cell.row) else {
             return cell.frame().into_any_element();
         };
 
@@ -1303,7 +1377,7 @@ impl TableSource for TrackSource {
     /// Reads the track list and its order of arrival once, and each row's key once, rather
     /// than through the library on every comparison.
     fn sort(&self, field: TrackField, direction: Sort, rows: &mut [usize], cx: &App) {
-        let tracks = self.provider.tracks(cx);
+        let tracks = self.tracks(cx);
         match (field, self.provider.arrival(cx)) {
             (TrackField::AddedAt, Some(arrival)) => sort::by_arrival(arrival, direction, rows),
             (TrackField::AddedAt, None) => sort::ranked(rows, direction, |row| {
@@ -1327,7 +1401,7 @@ impl TableSource for TrackSource {
     }
 
     fn group(&self, field: TrackField, row: usize, cx: &App) -> Option<SharedString> {
-        sort::group(self.provider.tracks(cx), field, row)
+        sort::group(self.tracks(cx), field, row)
     }
 
     /// An album sections its tracks by disc when it spans more than one, and by work within a
@@ -1336,7 +1410,7 @@ impl TableSource for TrackSource {
     /// own, so they never read as part of the work above them.
     fn section(&self, row: usize, cx: &App) -> Option<u32> {
         let discs = self.headed(cx)?;
-        let tracks = self.provider.tracks(cx);
+        let tracks = self.tracks(cx);
         let own = section_key(tracks.get(row)?, discs);
         let start = (0..row)
             .rev()
@@ -1350,7 +1424,7 @@ impl TableSource for TrackSource {
     }
 
     fn heading(&self, section: u32, cx: &App) -> SharedString {
-        let track = self.provider.tracks(cx).get(section as usize);
+        let track = self.tracks(cx).get(section as usize);
         let discs = self.headed(cx) == Some(true);
         match (track, discs) {
             (Some(track), true) => match track.meta.work.as_deref() {
@@ -1369,7 +1443,6 @@ impl TableSource for TrackSource {
     /// tracks beside the works shows a list.
     fn heading_icon(&self, section: u32, cx: &App) -> Option<&'static str> {
         let work = self
-            .provider
             .tracks(cx)
             .get(section as usize)
             .is_some_and(|track| track.meta.work.is_some());

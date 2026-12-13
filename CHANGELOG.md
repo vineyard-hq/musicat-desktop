@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Download songs, albums and playlists on a Musicat account and play downloaded or cached songs offline without using the network.
 - Sign in to Musicat in your browser and stay signed in between launches.
 - Album and playlist pages show their blurred cover behind the header.
 - Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
@@ -52,6 +53,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Settings → Storage measures, clears and removes cached audio and downloads for the signed-in Musicat account alone, and logging out of Musicat asks to confirm before deleting that account's downloads, cached audio and saved pages from this device.
 - Buttons leave more room between their icon and their label.
 - Settings group each section's options on a panel under its heading, with less empty space, and pages use more of the dialog's width.
 - Settings open over the current page. Press Escape to return. Account settings are separate from streaming services.

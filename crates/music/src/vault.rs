@@ -2123,3 +2123,271 @@ fn abandoned(root: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
     }
     entries
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const KEY: [u8; MASTER] = [0x42; MASTER];
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    const PROVIDER: &str = "musicat";
+
+    /// A chunked in-memory source so tests can pause mid-stream and inspect pass-through bytes.
+    struct Chunks(VecDeque<Bytes>);
+
+    impl Chunks {
+        fn new(parts: &[&[u8]]) -> Self {
+            Self(parts.iter().copied().map(Bytes::copy_from_slice).collect())
+        }
+    }
+
+    impl Source for Chunks {
+        async fn chunk(&mut self) -> Result<Option<Bytes>> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    fn open_vault(dir: &TempDir) -> Arc<Vault> {
+        Arc::new(Vault::new(
+            dir.path().join("cache"),
+            dir.path().join("pinned"),
+            LIMIT,
+        ))
+    }
+
+    fn unlocked_vault() -> (TempDir, Arc<Vault>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = open_vault(&dir);
+        vault.unlock(&KEY);
+        (dir, vault)
+    }
+
+    async fn drain<S: Source>(source: &mut S) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(chunk) = source.chunk().await.expect("chunk") {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    async fn keep_cached(shelf: &Shelf, id: &str, variant: &str, facts: &[u8], body: &[u8]) {
+        let facts = facts.to_vec();
+        let mut rec = shelf.keep(id, variant, move || Some(facts), Chunks::new(&[body]));
+        assert_eq!(drain(&mut rec).await, body);
+    }
+
+    async fn keep_download(shelf: &Shelf, id: &str, variant: &str, facts: &[u8], body: &[u8]) {
+        shelf.want(id, None);
+        keep_cached(shelf, id, variant, facts, body).await;
+        shelf.unwant(id);
+    }
+
+    async fn read_kept(mut kept: Kept) -> (Vec<u8>, Vec<u8>) {
+        let body = drain(&mut kept.source).await;
+        (kept.facts, body)
+    }
+
+    #[tokio::test]
+    async fn two_accounts_isolate_same_id_and_survive_cached_and_downloaded_purge() {
+        let (_dir, vault) = unlocked_vault();
+        let a = vault.shelf(PROVIDER).within("acct-a");
+        let b = vault.shelf(PROVIDER).within("acct-b");
+
+        keep_cached(&a, "trk1", "best", b"a-cache-facts", b"a-cache-body").await;
+        keep_download(&a, "trk1", "best", b"a-pin-facts", b"a-pin-body").await;
+        keep_cached(&b, "trk1", "best", b"b-cache-facts", b"b-cache-body").await;
+        keep_download(&b, "trk1", "best", b"b-pin-facts", b"b-pin-body").await;
+
+        let usage_a = a.usage();
+        let usage_b = b.usage();
+        assert!(usage_a.0 > 0 && usage_a.1 > 0);
+        assert!(usage_b.0 > 0 && usage_b.1 > 0);
+        assert_eq!(vault.usage(), (usage_a.0 + usage_b.0, usage_a.1 + usage_b.1));
+        assert!(vault.holds_downloads());
+        assert_eq!(
+            read_kept(a.find("trk1", "other").await.expect("a download")).await,
+            (b"a-pin-facts".to_vec(), b"a-pin-body".to_vec())
+        );
+        assert_eq!(
+            read_kept(b.find("trk1", "other").await.expect("b download")).await,
+            (b"b-pin-facts".to_vec(), b"b-pin-body".to_vec())
+        );
+
+        a.forget_cache();
+        assert!(!a.caches("trk1", "best"));
+        assert!(a.holds("trk1"));
+        assert_eq!(a.usage(), (0, usage_a.1));
+        assert!(b.caches("trk1", "best") && b.holds("trk1"));
+        assert_eq!(b.usage(), usage_b);
+
+        a.forget_downloads();
+        assert!(!a.holds("trk1"));
+        assert!(a.find("trk1", "best").await.is_none());
+        assert_eq!(a.usage(), (0, 0));
+        assert_eq!(vault.usage(), usage_b);
+        assert!(vault.holds_downloads());
+
+        assert!(b.holds("trk1") && b.caches("trk1", "best"));
+        assert_eq!(
+            read_kept(b.find("trk1", "other").await.expect("b download survives")).await,
+            (b"b-pin-facts".to_vec(), b"b-pin-body".to_vec())
+        );
+        b.discard("trk1");
+        assert!(!b.holds("trk1") && b.caches("trk1", "best"));
+        assert_eq!(
+            read_kept(b.find("trk1", "best").await.expect("b cache survives")).await,
+            (b"b-cache-facts".to_vec(), b"b-cache-body".to_vec())
+        );
+        assert!(!vault.holds_downloads());
+    }
+
+    #[tokio::test]
+    async fn scoped_purges_fence_late_writes_and_demotions_without_affecting_other_account() {
+        let (_dir, vault) = unlocked_vault();
+        let a = vault.shelf(PROVIDER).within("acct-a");
+        let b = vault.shelf(PROVIDER).within("acct-b");
+
+        keep_download(&a, "demote-me", "best", b"a-demote", b"a-demote-body").await;
+        keep_download(&b, "demote-me", "best", b"b-demote", b"b-demote-body").await;
+        let demotion_a = a.demotion("demote-me");
+        let demotion_b = b.demotion("demote-me");
+
+        let mut cache_a = a.keep(
+            "late-cache",
+            "best",
+            || Some(b"a-c".to_vec()),
+            Chunks::new(&[b"a1", b"a2"]),
+        );
+        let mut cache_b = b.keep(
+            "late-cache",
+            "best",
+            || Some(b"b-c".to_vec()),
+            Chunks::new(&[b"b1", b"b2"]),
+        );
+        assert_eq!(
+            cache_a.chunk().await.expect("a1"),
+            Some(Bytes::from_static(b"a1"))
+        );
+        assert_eq!(
+            cache_b.chunk().await.expect("b1"),
+            Some(Bytes::from_static(b"b1"))
+        );
+
+        a.want("late-pin", None);
+        b.want("late-pin", None);
+        let mut pin_a = a.keep(
+            "late-pin",
+            "best",
+            || Some(b"a-p".to_vec()),
+            Chunks::new(&[b"a3", b"a4"]),
+        );
+        let mut pin_b = b.keep(
+            "late-pin",
+            "best",
+            || Some(b"b-p".to_vec()),
+            Chunks::new(&[b"b3", b"b4"]),
+        );
+        assert_eq!(
+            pin_a.chunk().await.expect("a3"),
+            Some(Bytes::from_static(b"a3"))
+        );
+        assert_eq!(
+            pin_b.chunk().await.expect("b3"),
+            Some(Bytes::from_static(b"b3"))
+        );
+
+        a.forget_cache();
+        a.forget_downloads();
+        a.want("late-pin", None);
+
+        assert_eq!(drain(&mut cache_a).await, b"a2");
+        assert_eq!(drain(&mut cache_b).await, b"b2");
+        assert_eq!(drain(&mut pin_a).await, b"a4");
+        assert_eq!(drain(&mut pin_b).await, b"b4");
+        a.unwant("late-pin");
+        b.unwant("late-pin");
+        a.demote(demotion_a, |_| Some("best".to_owned()));
+        b.demote(demotion_b, |_| Some("best".to_owned()));
+
+        assert!(!a.caches("late-cache", "best"));
+        assert!(!a.holds("late-pin"));
+        assert!(!a.holds("demote-me") && !a.caches("demote-me", "best"));
+        assert_eq!(a.usage(), (0, 0));
+
+        assert!(b.caches("late-cache", "best"));
+        assert_eq!(
+            read_kept(b.find("late-cache", "best").await.expect("b late cache")).await,
+            (b"b-c".to_vec(), b"b1b2".to_vec())
+        );
+        assert!(b.holds("late-pin"));
+        assert_eq!(
+            read_kept(b.find("late-pin", "any").await.expect("b late pin")).await,
+            (b"b-p".to_vec(), b"b3b4".to_vec())
+        );
+        assert!(!b.holds("demote-me") && b.caches("demote-me", "best"));
+        assert_eq!(
+            read_kept(b.find("demote-me", "best").await.expect("b demoted")).await,
+            (b"b-demote".to_vec(), b"b-demote-body".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_scoped_purges_settle_before_waiters_wake_on_unlock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let vault = open_vault(&dir);
+            vault.unlock(&KEY);
+            let a = vault.shelf(PROVIDER).within("acct-a");
+            let b = vault.shelf(PROVIDER).within("acct-b");
+            keep_cached(&a, "trk1", "best", b"a-c", b"a-cache-bytes").await;
+            keep_download(&a, "trk1", "best", b"a-p", b"a-pin-bytes").await;
+            keep_cached(&b, "trk1", "best", b"b-c", b"b-cache-bytes").await;
+            keep_download(&b, "trk1", "best", b"b-p", b"b-pin-bytes").await;
+        }
+
+        {
+            let locked = open_vault(&dir);
+            let a = locked.shelf(PROVIDER).within("acct-a");
+            assert!(!locked.unlocked() && locked.unlocking());
+            assert_eq!(a.usage(), (0, 0));
+            assert!(!a.holds("trk1") && a.may_hold("trk1"));
+            a.forget_cache();
+            a.forget_downloads();
+            assert!(dir.path().join("cache").join(OWED).is_file());
+            assert!(dir.path().join("pinned").join(OWED).is_file());
+            locked.stay_locked();
+            assert!(!locked.unlocking());
+        }
+
+        let reopened = open_vault(&dir);
+        let a = reopened.shelf(PROVIDER).within("acct-a");
+        let b = reopened.shelf(PROVIDER).within("acct-b");
+        let waiting = {
+            let a = a.clone();
+            tokio::spawn(async move { a.find("trk1", "best").await })
+        };
+        tokio::task::yield_now().await;
+        reopened.unlock(&KEY);
+
+        assert!(waiting.await.expect("waiter").is_none());
+        assert!(!a.holds("trk1") && !a.caches("trk1", "best"));
+        assert_eq!(a.usage(), (0, 0));
+        assert!(!dir.path().join("cache").join(OWED).exists());
+        assert!(!dir.path().join("pinned").join(OWED).exists());
+
+        assert!(b.holds("trk1") && b.caches("trk1", "best"));
+        assert_eq!(
+            read_kept(b.find("trk1", "other").await.expect("b download")).await,
+            (b"b-p".to_vec(), b"b-pin-bytes".to_vec())
+        );
+        b.discard("trk1");
+        assert_eq!(
+            read_kept(b.find("trk1", "best").await.expect("b cache")).await,
+            (b"b-c".to_vec(), b"b-cache-bytes".to_vec())
+        );
+    }
+}

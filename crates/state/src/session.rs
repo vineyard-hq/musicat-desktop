@@ -343,26 +343,37 @@ impl Session {
         self.reopened
     }
 
-    /// Whose list of downloads is in use: the provider's, and for a provider that keeps them
-    /// per account, the account's within it, so one account never sees another's.
+    /// Whose list of downloads is in use: for Musicat, only the session's trustworthy saved
+    /// account (never an ownerless key); for other providers, the stored account when present or
+    /// the provider's slug.
     pub(crate) fn downloads_list(&self) -> Option<Arc<str>> {
         let provider = &self.providers[self.active?];
-        let account = self.saved_account().or_else(|| provider.stored_account());
-        Some(match account {
-            Some(account) => format!("{}/{account}", provider.slug()).into(),
-            None => provider.slug().into(),
-        })
+        let is_musicat = provider.is_musicat_account();
+        let saved = match is_musicat {
+            true => self.saved_account(),
+            false => None,
+        };
+        let stored = match is_musicat {
+            true => None,
+            false => provider.stored_account(),
+        };
+        downloads_list_for(
+            provider.slug(),
+            is_musicat,
+            saved.as_deref(),
+            stored.as_deref(),
+        )
     }
 
     /// Which stored audio and download indices the session owns right now.
     pub(crate) fn storage_scope(&self) -> StorageScope {
-        if self.on_musicat() {
-            return match self.provider_slug().zip(self.saved_account()) {
-                Some((provider, account)) => StorageScope::Account { provider, account },
-                None => StorageScope::None,
-            };
-        }
-        StorageScope::All
+        let has_identity = self.identity().is_some();
+        let on_musicat = has_identity && self.on_identity();
+        let (slug, saved) = match on_musicat {
+            true => (self.provider_slug(), self.saved_account()),
+            false => (None, None),
+        };
+        storage_scope_for(has_identity, on_musicat, slug, saved)
     }
 
     /// The signed-in account, which the saved play queue belongs to.
@@ -2197,6 +2208,46 @@ fn launch_on(
     }
 }
 
+/// The downloads list key for the active provider: Musicat scopes to the session's trustworthy
+/// saved account and never falls back to an ownerless key, while other providers keep
+/// [`MusicProvider::stored_account`] semantics.
+fn downloads_list_for(
+    slug: &'static str,
+    is_musicat: bool,
+    saved: Option<&str>,
+    stored: Option<&str>,
+) -> Option<Arc<str>> {
+    if is_musicat {
+        let account = saved.filter(|account| !account.is_empty())?;
+        return Some(format!("{slug}/{account}").into());
+    }
+    Some(match stored {
+        Some(account) => format!("{slug}/{account}").into(),
+        None => slug.into(),
+    })
+}
+
+/// The storage scope for the session: a Musicat build scopes to the active Musicat account, or
+/// [`StorageScope::None`] when no Musicat account is active; a build without an identity
+/// provider keeps whole-vault storage controls.
+fn storage_scope_for(
+    has_identity: bool,
+    on_musicat: bool,
+    slug: Option<&'static str>,
+    saved: Option<String>,
+) -> StorageScope {
+    if !has_identity {
+        return StorageScope::All;
+    }
+    if !on_musicat {
+        return StorageScope::None;
+    }
+    match slug.zip(saved.filter(|account| !account.is_empty())) {
+        Some((provider, account)) => StorageScope::Account { provider, account },
+        None => StorageScope::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2252,5 +2303,56 @@ mod tests {
         assert!(runs_on(&kinds, None, true));
         // running on anything is not running on Musicat, so no catalog is left out for it
         assert!(identity_in(&kinds).is_none());
+    }
+
+    #[test]
+    fn downloads_list_scopes_saved_account_to_musicat_only() {
+        assert_eq!(
+            downloads_list_for("musicat-account", true, Some("acc-1"), None).as_deref(),
+            Some("musicat-account/acc-1")
+        );
+        assert_eq!(
+            downloads_list_for("musicat-account", true, None, Some("acc-1")),
+            None
+        );
+        assert_eq!(
+            downloads_list_for("musicat-account", true, Some(""), None),
+            None
+        );
+        assert_eq!(
+            downloads_list_for("youtube", false, Some("prof-1"), None).as_deref(),
+            Some("youtube")
+        );
+        assert_eq!(
+            downloads_list_for("custom", false, Some("prof-1"), Some("acct-9")).as_deref(),
+            Some("custom/acct-9")
+        );
+    }
+
+    #[test]
+    fn storage_scope_never_falls_back_to_all_on_musicat_build() {
+        assert_eq!(
+            storage_scope_for(true, true, Some("musicat-account"), Some("acc-1".to_owned())),
+            StorageScope::Account {
+                provider: "musicat-account",
+                account: "acc-1".to_owned(),
+            }
+        );
+        assert_eq!(
+            storage_scope_for(true, true, Some("musicat-account"), None),
+            StorageScope::None
+        );
+        assert_eq!(
+            storage_scope_for(true, true, Some("musicat-account"), Some(String::new())),
+            StorageScope::None
+        );
+        assert_eq!(
+            storage_scope_for(true, false, None, None),
+            StorageScope::None
+        );
+        assert_eq!(
+            storage_scope_for(false, false, Some("youtube"), Some("prof-1".to_owned())),
+            StorageScope::All
+        );
     }
 }

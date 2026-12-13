@@ -9,10 +9,18 @@ const STREAMING_ONLY: &str = "filter-streaming-only";
 /// The glyph that marks a local file on a library page that mixes the two shelves.
 pub(crate) const LOCAL_MARK: &str = "icons/file-music.svg";
 
-/// Two lists read as one, every row of `head` before the rows of `tail`. The library pages list
-/// the streaming shelf and the local one together through it, without copying either.
+/// Iterator over the three borrowed slices of a [`Joined`].
+pub(crate) type JoinedIter<'a, T> = std::iter::Chain<
+    std::iter::Chain<std::slice::Iter<'a, T>, std::slice::Iter<'a, T>>,
+    std::slice::Iter<'a, T>,
+>;
+
+/// Two lists read as one, every row of `head` before the rows of `tail`, with an optional
+/// middle `extra` slice belonging to the first list. The library pages list the streaming shelf
+/// and the local one together through it, without copying either.
 pub(crate) struct Joined<'a, T> {
     head: &'a [T],
+    extra: &'a [T],
     tail: &'a [T],
 }
 
@@ -26,37 +34,65 @@ impl<T> Copy for Joined<'_, T> {}
 
 impl<'a, T> Joined<'a, T> {
     pub(crate) fn new(head: &'a [T], tail: &'a [T]) -> Self {
-        Self { head, tail }
+        Self {
+            head,
+            extra: &[],
+            tail,
+        }
+    }
+
+    /// Attaches an extra streaming slice right after `head` and before `tail`.
+    pub(crate) fn with_extra(mut self, extra: &'a [T]) -> Self {
+        self.extra = extra;
+        self
+    }
+
+    /// Whether `row` falls inside the extra slice attached via [`Self::with_extra`].
+    pub(crate) fn in_extra(&self, row: usize) -> bool {
+        row >= self.head.len() && row - self.head.len() < self.extra.len()
+    }
+
+    pub(crate) fn extra_first(&self) -> Option<&'a T> {
+        self.extra.first()
+    }
+
+    pub(crate) fn extra_last(&self) -> Option<&'a T> {
+        self.extra.last()
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.head.len() + self.tail.len()
+        self.head.len() + self.extra.len() + self.tail.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.head.is_empty() && self.tail.is_empty()
+        self.head.is_empty() && self.extra.is_empty() && self.tail.is_empty()
     }
 
     pub(crate) fn get(&self, row: usize) -> Option<&'a T> {
-        match self.head.get(row) {
-            Some(item) => Some(item),
-            None => self.tail.get(row - self.head.len()),
+        if let Some(item) = self.head.get(row) {
+            return Some(item);
         }
+        let row = row - self.head.len();
+        if let Some(item) = self.extra.get(row) {
+            return Some(item);
+        }
+        self.tail.get(row - self.extra.len())
     }
 
     pub(crate) fn first(&self) -> Option<&'a T> {
         self.get(0)
     }
 
-    pub(crate) fn iter(
-        &self,
-    ) -> std::iter::Chain<std::slice::Iter<'a, T>, std::slice::Iter<'a, T>> {
-        self.head.iter().chain(self.tail.iter())
+    pub(crate) fn iter(&self) -> JoinedIter<'a, T> {
+        self.head
+            .iter()
+            .chain(self.extra.iter())
+            .chain(self.tail.iter())
     }
 
     /// Whether both lists hold something, the only time a page mixes the two.
     pub(crate) fn mixed(&self) -> bool {
-        !self.head.is_empty() && !self.tail.is_empty()
+        (!self.head.is_empty() || !self.extra.is_empty()) && !self.tail.is_empty()
     }
 
     pub(crate) fn to_vec(self) -> Vec<T>
@@ -75,7 +111,7 @@ impl<'a, T> From<&'a [T]> for Joined<'a, T> {
 
 impl<'a, T> IntoIterator for Joined<'a, T> {
     type Item = &'a T;
-    type IntoIter = std::iter::Chain<std::slice::Iter<'a, T>, std::slice::Iter<'a, T>>;
+    type IntoIter = JoinedIter<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -158,4 +194,39 @@ impl Reach {
 /// Whether either shelf still has `part` on its way.
 pub(crate) fn waiting(library: &Library, part: state::LibraryPart, cx: &App) -> bool {
     library.waiting(Shelf::Streaming, part, cx) || library.waiting(Shelf::Local, part, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Joined;
+
+    #[test]
+    fn joined_with_extra_indexes_and_marks_slices_in_order() {
+        let joined = Joined::new(&[1, 2], &[5]).with_extra(&[3, 4]);
+        assert_eq!(joined.len(), 5);
+        assert!(!joined.is_empty());
+        assert!(joined.mixed());
+        assert_eq!(
+            joined.iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(joined.get(0), Some(&1));
+        assert_eq!(joined.get(2), Some(&3));
+        assert_eq!(joined.get(4), Some(&5));
+        assert_eq!(joined.get(5), None);
+        assert!(!joined.in_extra(1));
+        assert!(joined.in_extra(2));
+        assert!(joined.in_extra(3));
+        assert!(!joined.in_extra(4));
+    }
+
+    #[test]
+    fn joined_with_empty_head_and_non_empty_extra_and_tail_is_mixed() {
+        let joined = Joined::new(&[], &[3]).with_extra(&[1, 2]);
+        assert!(joined.mixed());
+        assert_eq!(joined.first(), Some(&1));
+        assert!(joined.in_extra(0));
+        assert!(joined.in_extra(1));
+        assert!(!joined.in_extra(2));
+    }
 }

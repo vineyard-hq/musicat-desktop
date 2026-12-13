@@ -3,6 +3,7 @@ mod artists;
 mod playlists;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -163,11 +164,24 @@ impl Section {
 
 /// The queue origin of a song played from the library: the streaming favorites while the
 /// streaming shelf has songs, and the local files once it is only those.
-fn origin(library: &Library) -> Origin {
-    match library.state(Shelf::Streaming).tracks().is_empty() {
+fn origin(library: &Library, has_downloads: bool) -> Origin {
+    match library.state(Shelf::Streaming).tracks().is_empty() && !has_downloads {
         true => Origin::local(),
         false => Origin::saved(),
     }
+}
+
+/// Whether the active Musicat account has persisted completed downloads.
+fn has_musicat_downloads(cx: &App) -> bool {
+    let sonora = Sonora::global(cx);
+    sonora.session.read(cx).on_musicat()
+        && !sonora.downloads.read(cx).completed_tracks().is_empty()
+}
+
+/// Whether persisted Musicat downloads currently supply streaming rows on Library Songs.
+fn has_downloaded_songs(downloaded_filter: bool, cx: &App) -> bool {
+    has_musicat_downloads(cx)
+        && (downloaded_filter || Network::downloads_only(Shelf::Streaming, cx))
 }
 
 /// The songs of both shelves, the streaming ones first.
@@ -255,6 +269,9 @@ pub struct LibraryView {
     card_scrollbar: Entity<Scrollbar>,
     scrollbar: Entity<Scrollbar>,
     songs: Entity<TableState<TrackSource>>,
+    /// Tracks whether the Songs Downloaded filter is on without reading `songs` inside its
+    /// own `.from()` callback.
+    downloaded_songs: Rc<Cell<bool>>,
     albums: Entity<TableState<AlbumSource>>,
     playlists: Entity<TableState<PlaylistSource>>,
     artists: Entity<TableState<ArtistSource>>,
@@ -281,6 +298,7 @@ impl LibraryView {
         let id = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id));
 
+        let downloaded_songs = Rc::new(Cell::new(false));
         let songs = cx.new(|cx| {
             let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(id));
             crate::shared::tracks::follow_downloads(cx);
@@ -295,7 +313,13 @@ impl LibraryView {
             )
             .from({
                 let library = library.clone();
-                move |cx| Some(origin(library.read(cx)))
+                let downloaded_songs = downloaded_songs.clone();
+                move |cx| {
+                    Some(origin(
+                        library.read(cx),
+                        has_downloaded_songs(downloaded_songs.get(), cx),
+                    ))
+                }
             })
             .with_liked(library.clone())
             .shelved()
@@ -345,7 +369,14 @@ impl LibraryView {
         let downloads = Sonora::global(cx).downloads.clone();
         cx.subscribe(&downloads, |this, _, _: &DownloadsChanged, cx| {
             let kept = Network::offline(cx);
-            let stale = Section::ALL.map(|section| kept || this.table(section).narrowed(cx));
+            let stale = Section::ALL.map(|section| {
+                kept || this.table(section).narrowed(cx)
+                    || this
+                        .settings
+                        .read(cx)
+                        .filters(section.key())
+                        .is_some_and(|filters| filters.contains_key("filter-downloaded"))
+            });
             this.invalidate(stale, cx);
             cx.notify();
         })
@@ -378,12 +409,30 @@ impl LibraryView {
         cx.subscribe(&songs, |this, _, event, cx| match event {
             TableEvent::DoubleClicked(display) => this.play(*display, cx),
             TableEvent::Activated(display) => this.tracks().play_or_toggle(*display, cx),
-            // on a saved shelf the list is the favorites, so removing one of its rows unstars it
+            // on a saved shelf the list is the favorites, so removing one of its rows unstars it,
+            // leaving standalone unliked downloads untouched
             TableEvent::Removed => {
                 if this.library.read(cx).shape(Shelf::Streaming) == Shape::Saved {
-                    let streaming =
-                        |track: &Track| track.id.as_ref().is_some_and(|id| !id.is_local());
-                    this.songs.drop_picked_if(streaming, cx);
+                    let saved: HashSet<TrackId> = {
+                        let library = this.library.read(cx);
+                        let table = this.songs.read(cx);
+                        let delegate = table.delegate();
+                        let source = delegate.source();
+                        delegate
+                            .picked()
+                            .into_iter()
+                            .filter_map(|row| source.peek(row, cx))
+                            .filter_map(|track| track.id.as_ref())
+                            .filter(|id| !id.is_local() && library.saved(id))
+                            .cloned()
+                            .collect()
+                    };
+                    if !saved.is_empty() {
+                        this.songs.drop_picked_if(
+                            |track| track.id.as_ref().is_some_and(|id| saved.contains(id)),
+                            cx,
+                        );
+                    }
                 }
             }
             _ => this.persist(Section::Songs, cx),
@@ -452,6 +501,7 @@ impl LibraryView {
             card_scrollbar,
             scrollbar,
             songs,
+            downloaded_songs,
             albums,
             playlists,
             artists,
@@ -502,8 +552,10 @@ impl LibraryView {
     /// The shelf a new playlist goes to and whose words an empty page uses: the streaming
     /// account once there is one, and the local files before that.
     fn lead(&self, cx: &App) -> Shelf {
-        match Sonora::global(cx).session.read(cx).authenticated()
+        let sonora = Sonora::global(cx);
+        match sonora.session.read(cx).authenticated()
             || self.library.read(cx).stocked(Shelf::Streaming)
+            || has_musicat_downloads(cx)
         {
             true => Shelf::Streaming,
             false => Shelf::Local,
@@ -529,7 +581,36 @@ impl LibraryView {
     /// known.
     fn restore(&mut self, cx: &mut Context<Self>) {
         for section in Section::ALL {
-            TableMemory::of(section.key()).restore(&self.settings, self.table(section), cx);
+            self.restore_filters(section, cx);
+        }
+    }
+
+    /// Restores stored filters for `section`, rebuilding Songs when the Downloaded filter flips
+    /// so its extra rows and columns lay out for the new set.
+    fn restore_filters(&mut self, section: Section, cx: &mut Context<Self>) {
+        let before = section == Section::Songs
+            && self
+                .songs
+                .read(cx)
+                .delegate()
+                .source()
+                .includes_downloaded(cx);
+        TableMemory::of(section.key()).restore(&self.settings, self.table(section), cx);
+        if section == Section::Songs {
+            self.sync_downloaded_songs(before, cx);
+        }
+    }
+
+    /// Syncs the Songs Downloaded filter flag and rebuilds the table when its extra rows toggle.
+    fn sync_downloaded_songs(&self, before: bool, cx: &mut Context<Self>) {
+        let (downloaded, after) = {
+            let table = self.songs.read(cx);
+            let source = table.delegate().source();
+            (source.downloaded_filter(), source.includes_downloaded(cx))
+        };
+        self.downloaded_songs.set(downloaded);
+        if after != before {
+            self.table(Section::Songs).rebuild(cx);
         }
     }
 
@@ -692,9 +773,9 @@ impl LibraryView {
         let kept = delegate.kept();
         let listed = kept.len();
         // While the songs are still arriving, the providers' own totals are the count to show,
-        // so it does not climb a page at a time. A filter counts what it kept, and a search,
-        // which only finds songs, changes neither the count nor the runtime.
-        let count = match self.table(Section::Songs).narrowed(cx) {
+        // so it does not climb a page at a time. A filter or Offline mode counts what it kept,
+        // and a search, which only finds songs, changes neither the count nor the runtime.
+        let count = match self.table(Section::Songs).narrowed(cx) || Network::offline(cx) {
             true => listed,
             false => {
                 let library = self.library.read(cx);
@@ -922,7 +1003,7 @@ impl LibraryView {
         }
         self.cards_dirty = true;
         self.table(section).rebuild(cx);
-        TableMemory::of(section.key()).restore(&self.settings, self.table(section), cx);
+        self.restore_filters(section, cx);
     }
 
     /// Whether the shown section is still loading its first rows, the one time the page draws
@@ -1470,7 +1551,17 @@ impl LibraryView {
     fn filter(&mut self, change: FilterChange, cx: &mut Context<Self>) {
         self.cards_dirty = true;
         let section = self.section;
+        let before = section == Section::Songs
+            && self
+                .songs
+                .read(cx)
+                .delegate()
+                .source()
+                .includes_downloaded(cx);
         self.table(section).filter(change, cx);
+        if section == Section::Songs {
+            self.sync_downloaded_songs(before, cx);
+        }
         self.persist(section, cx);
         cx.notify();
     }

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
-use gpui::AsyncApp;
+use gpui::{AppContext as _, AsyncApp};
 use music::vault::{MASTER, Vault};
 
 /// How many gigabytes the cache of played tracks may take until the listener says otherwise.

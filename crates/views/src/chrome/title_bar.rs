@@ -15,6 +15,7 @@ use ui::{ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popu
 use crate::chrome::SidebarRight;
 use crate::chrome::downloads::DownloadsButton;
 use crate::chrome::panels;
+use crate::shared::confirm::Confirm;
 use crate::shared::profile::ProfileDialog;
 use i18n::t;
 use input::Refresh;
@@ -320,10 +321,7 @@ impl TitleBar {
                     .item(
                         MenuItem::new("account-log-out", t!("account-log-out"))
                             .icon("icons/log-out.svg")
-                            .on_click(|_, _, cx| {
-                                let session = Sonora::global(cx).session.clone();
-                                session.update(cx, |session, cx| session.sign_out(cx));
-                            }),
+                            .on_click(|_, _, cx| Confirm::sign_out(cx)),
                     ),
             )
     }

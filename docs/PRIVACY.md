@@ -21,8 +21,11 @@ the app removes the saved sign-in. A network failure leaves it available for ano
 
 - **Manage account** in **Settings → Account** opens the account website in your browser
   to change your email, password or sign-in methods.
-- **Log out** removes the saved sign-in from this computer. It works offline and leaves
-  your browser session and other devices signed in.
+- **Log out** removes the saved sign-in from this computer, stops in-flight playback writes
+  for that account and deletes that Musicat account’s downloads, download lists, cached
+  audio, kept pages and artist cache from this device (leaving other accounts and services
+  untouched; if the vault is locked, its clears run as soon as it unlocks). It works offline
+  and leaves your browser session and other devices signed in.
 
 ## Playlists and library
 
@@ -54,7 +57,7 @@ language can affect which recommendations you see.
 | You open Home or browse genres | A request for recommendations or the selected genre. |
 | You type a search | The search text after a short pause. Suggestions can trigger a request before you press Enter. |
 | You open a song, album, artist or public playlist | The item’s ID. |
-| Musicat plays or preloads a song | Its video ID to request the stream. |
+| Musicat plays, preloads or downloads a song | Its video ID to request the stream as a guest (downloads run one at a time with a short pause between them). Playing a downloaded or cached song on a Musicat account, or playing while offline or in Offline mode, makes no network requests. |
 | You start a radio station | The starting song’s ID to find related tracks. |
 
 The app does not send your Musicat listening history to personalise these results or
@@ -190,14 +193,25 @@ library information on this device.
 ### Audio
 
 By default, Musicat caches played tracks on disk, up to 2 GB. Change the limit in Settings
-or turn off **Keep played tracks** to clear the cache. The YouTube Music guest session
-does not offer manual downloads.
+or turn off **Keep played tracks** to clear the cache. On a Musicat account, you can also
+download songs, albums and playlists through the anonymous YouTube Music guest playback
+path; the standalone YouTube Music guest session does not offer manual downloads.
 
 Musicat encrypts cached tracks and downloads with a key kept in the system keychain.
 If no keychain is available, it uses a file readable only by your user account.
 Downloads from Subsonic, Jellyfin and Plex are ordinary audio files. Spotify keeps up
 to 1 GB separately and uses its own encryption. Downloads stay until you remove them,
-even if you clear the playback cache.
+even if you clear the playback cache, except that signing out of a Musicat account deletes
+that account’s downloads and cached audio from this device.
+
+On a Musicat account, cached audio, downloads and download lists are isolated per account
+(`musicat-account/<account id>`), separate from YouTube Music and other Musicat accounts,
+and remain encrypted in the vault. Both downloaded songs and fully cached played tracks of
+that account play offline with no network access. In **Settings → Storage**, space used,
+**Clear**, turning off **Keep played tracks** and **Remove all** apply only to the signed-in
+Musicat account and leave other accounts and services untouched. Explicit sign-out purges
+that account’s cached audio, downloads, download lists, kept pages and artist cache even if
+removing the keychain entry fails (deferring vault clears until unlock when locked).
 
 Audio from the retired Musicat library no longer plays. This build does not contact
 that library.
@@ -211,7 +225,8 @@ The app checks it against the account when sign-in finishes.
 Musicat keeps up to eight Home feeds for 14 days and up to 100 playlists for 30 days
 after you last open them. Each group has a 32 MB limit. Pages larger than 4 MB are
 skipped. Copies contain no pictures or audio. Editing, deleting or leaving a playlist removes its copy. Signing out removes
-that account’s copies. **Clear** in **Settings → Playback** removes all of them.
+that account’s copies. **Clear** in **Settings → Storage** removes them for the active scope
+(the signed-in Musicat account alone, or all providers otherwise).
 
 ## Logs
 

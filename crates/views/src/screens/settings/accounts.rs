@@ -21,6 +21,7 @@ use ui::{
 
 use super::rows::{DashedOutline, Row};
 use super::{Group, SettingsView, Slot};
+use crate::shared::confirm::{Confirm, Kind};
 use crate::shared::device_code::device_code;
 use crate::shared::local;
 use crate::shared::marks::ProviderMark;
@@ -69,6 +70,8 @@ pub(super) struct Account {
     /// keeps an account per server and already has one.
     spare: Option<&'static str>,
     options: Vec<SignIn>,
+    /// Whether this account is the browser-signed Musicat account.
+    browser: bool,
     web_sign_in: bool,
     stored: bool,
     /// Whether what is stored is the provider's guest session rather than an account.
@@ -129,9 +132,14 @@ impl SettingsView {
         vec![Group::new("settings-group-account").rows(rows)]
     }
 
-    /// Logs the Musicat account out and comes back to the welcome, keeping the library, the
-    /// settings and the other kept accounts, as the account button's Log Out does.
-    pub(super) fn sign_out_row(&self) -> AnyElement {
+    /// Logs out of the active account and comes back to the welcome screen, as the account
+    /// button's Log Out does. On a Musicat account, asks to confirm first since signing out
+    /// deletes that account's downloads, cached audio and saved pages from this device.
+    pub(super) fn sign_out_row(&self, cx: &App) -> AnyElement {
+        let detail = match self.session.read(cx).on_musicat() {
+            true => t!("settings-account-log-out-musicat-detail"),
+            false => t!("settings-account-log-out-detail"),
+        };
         Row::new(
             t!("settings-account-log-out"),
             Button::new("account-sign-out")
@@ -139,12 +147,9 @@ impl SettingsView {
                 .small()
                 .icon("icons/log-out.svg")
                 .label(t!("account-log-out"))
-                .on_click(|_, _, cx| {
-                    let session = Sonora::global(cx).session.clone();
-                    session.update(cx, |session, cx| session.sign_out(cx));
-                }),
+                .on_click(|_, _, cx| Confirm::sign_out(cx)),
         )
-        .detail(t!("settings-account-log-out-detail"))
+        .detail(detail)
         .into_any_element()
     }
 
@@ -916,6 +921,7 @@ impl SettingsView {
                     spare,
                     active: active(&info),
                     options: info.options,
+                    browser: info.browser,
                     web_sign_in: info.web_sign_in,
                     stored: info.stored,
                     guest: info.guest,
@@ -1003,6 +1009,7 @@ impl SettingsView {
             kept,
             spare,
             options,
+            browser,
             web_sign_in,
             stored,
             guest,
@@ -1069,7 +1076,7 @@ impl SettingsView {
                     .then(|| self.accounts_picker(kind, kept, spare, pending, cx));
                 Offer::Choice {
                     tools: accounts.into_iter().collect(),
-                    leave: Some(self.sign_out_button(slug, slug, pending, cx)),
+                    leave: Some(self.sign_out_button(slug, slug, browser, pending, cx)),
                 }
             }
             (false, false) => Offer::SignIn(SignIn::offer(&options)),
@@ -1167,7 +1174,7 @@ impl SettingsView {
         let status = active.then(|| t!("settings-provider-current"));
         let leave = active.then(|| {
             let slug = self.session.read(cx).local_slug();
-            self.sign_out_button(OFFLINE, slug, pending, cx)
+            self.sign_out_button(OFFLINE, slug, false, pending, cx)
         });
         let press: Option<Press> = (!active).then(|| -> Press {
             Box::new(cx.listener(|this, _, _, cx| {
@@ -1281,11 +1288,14 @@ impl SettingsView {
     }
 
     /// The button that signs `slug` out, carrying `id` so the offline card's never clashes
-    /// with a provider's own.
+    /// with a provider's own. When `confirm` is true (a Musicat account), asks first since
+    /// signing out deletes that account's downloads, cached audio and saved pages from this
+    /// device.
     fn sign_out_button(
         &self,
         id: &'static str,
         slug: &'static str,
+        confirm: bool,
         pending: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1300,9 +1310,22 @@ impl SettingsView {
             .px_0()
             .disabled(pending)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.chosen = None;
-                this.session
-                    .update(cx, |session, cx| session.forget(slug, cx));
+                if !confirm {
+                    this.chosen = None;
+                    this.session
+                        .update(cx, |session, cx| session.forget(slug, cx));
+                    return;
+                }
+                let settings = cx.entity().downgrade();
+                let session = this.session.clone();
+                Confirm::ask(
+                    Kind::SignOut,
+                    move |cx| {
+                        settings.update(cx, |this, _| this.chosen = None).ok();
+                        session.update(cx, |session, cx| session.forget(slug, cx));
+                    },
+                    cx,
+                );
             }))
             .into_any_element()
     }

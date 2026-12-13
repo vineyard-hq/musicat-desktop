@@ -1093,7 +1093,10 @@ impl SettingsView {
             ),
             Slot::SignOut => (
                 t!("settings-account-log-out"),
-                t!("settings-account-log-out-detail"),
+                match self.session.read(cx).on_musicat() {
+                    true => t!("settings-account-log-out-musicat-detail"),
+                    false => t!("settings-account-log-out-detail"),
+                },
             ),
             Slot::Theme => (t!("settings-theme"), t!("settings-theme-detail")),
             Slot::Adaptive => (t!("settings-adaptive"), t!("settings-adaptive-detail")),
@@ -1229,17 +1232,32 @@ impl SettingsView {
             ),
             Slot::KeepTracks => (
                 t!("settings-keep-tracks"),
-                t!("settings-keep-tracks-detail"),
+                match self.session.read(cx).on_musicat() {
+                    true => t!("settings-keep-tracks-musicat-detail"),
+                    false => t!("settings-keep-tracks-detail"),
+                },
             ),
             Slot::CacheSize => (t!("settings-cache-size"), t!("settings-cache-size-detail")),
-            Slot::CacheUsage => (t!("settings-space-used"), t!("settings-cache-used-detail")),
+            Slot::CacheUsage => (
+                t!("settings-space-used"),
+                match self.session.read(cx).on_musicat() {
+                    true => t!("settings-cache-used-musicat-detail"),
+                    false => t!("settings-cache-used-detail"),
+                },
+            ),
             Slot::DownloadsUsage => (
                 t!("settings-space-used"),
-                t!("settings-downloads-used-detail"),
+                match self.session.read(cx).on_musicat() {
+                    true => t!("settings-downloads-used-musicat-detail"),
+                    false => t!("settings-downloads-used-detail"),
+                },
             ),
             Slot::OfflineMode => (
                 t!("settings-offline-mode"),
-                t!("settings-offline-mode-detail"),
+                match self.session.read(cx).on_musicat() {
+                    true => t!("settings-offline-mode-musicat-detail"),
+                    false => t!("settings-offline-mode-detail"),
+                },
             ),
             Slot::OpenDownloads => (
                 t!("settings-downloads-open"),
@@ -1410,7 +1428,7 @@ impl SettingsView {
             Slot::LocalFolder => self.local_folder_row(cx),
             Slot::SubsonicLibrary => self.subsonic_library_row(cx),
             Slot::ManageAccount => self.manage_account_row(),
-            Slot::SignOut => self.sign_out_row(),
+            Slot::SignOut => self.sign_out_row(cx),
             Slot::Folders => self.folders(cx),
             Slot::RadioLink => self.radio_link_row(cx),
             Slot::Stations => self.stations(cx),
