@@ -21,6 +21,14 @@ pub(crate) struct Me {
     /// An API that predates playback sync does not send the field, which reads as `false`.
     #[serde(default)]
     pub(crate) playback_sync: bool,
+    /// Whether the API lets this account edit and delete its playlists. An API that predates
+    /// playlist management does not send the field, which reads as `false`.
+    #[serde(default)]
+    pub(crate) playlist_management: bool,
+    /// Whether the API lets this account set and remove custom playlist covers. An API that
+    /// predates playlist covers does not send the field, which reads as `false`.
+    #[serde(default)]
+    pub(crate) playlist_covers: bool,
 }
 
 /// Asks the API at `api` which account `access_token` signs in to.

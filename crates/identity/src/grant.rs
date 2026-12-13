@@ -322,6 +322,8 @@ impl Account {
             id: me.id,
             library_sync: me.library_sync,
             playback_sync: me.playback_sync,
+            playlist_management: me.playlist_management,
+            playlist_covers: me.playlist_covers,
             subject: claims.sub,
             name: claims.name,
             username: claims.preferred_username,

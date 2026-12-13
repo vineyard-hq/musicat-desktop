@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, hash_map};
 use std::future::Future;
 use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,13 +11,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context as _;
 use gpui::{App, Context, Entity, SharedString, Task};
 use music::features::{
-    EditableLibrary, FolderEdits, OutsideInPlaylists, Pins, PlaylistCovers, PlaylistFiles,
-    PlaylistFolders, PlaylistOrder, PlaylistVisibility, SmartPlaylists, SongArrival, SongFavorites,
+    EditableLibrary, FolderEdits, ManagedPlaylistCovers, OutsideInPlaylists, Pins, PlaylistCovers,
+    PlaylistFiles, PlaylistFolders, PlaylistManagement, PlaylistOrder, PlaylistPatch,
+    PlaylistVisibility, SmartPlaylists, SongArrival, SongFavorites,
 };
 use music::{
     Album, Arrival, Catalog, Feature, Features, ImportedPlaylist, ItemId, MediaKind, MusicApi,
-    Page, Pages, PinTargetKind, Playlist, SavedArtist, ScanDepth, Shape, Track, TrackId,
+    Page, Pages, PinTargetKind, Playlist, PlaylistDetail, SavedArtist, ScanDepth, Shape, Track,
+    TrackId,
 };
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::outline::{Filed, Outline, OutlineChange};
@@ -47,6 +50,9 @@ const REORDER_RETRY: Duration = Duration::from_millis(300);
 /// How long a pause in the favorite answers waits before the library announces it, so
 /// favoriting many items at once announces once instead of once per item.
 const SETTLE_PAUSE: Duration = Duration::from_millis(100);
+/// The largest cover file read before passing bytes to a managed provider, matching
+/// `music::cover::check_file`'s 40 MiB cap so a huge or growing file fails before any write.
+const MAX_COVER_BYTES: u64 = 40 * 1024 * 1024;
 
 /// Lets a few playlists have their contents or mosaic covers read at a time. A library asks for
 /// all of its playlists at once. Each read holds every track of its playlist until it is cut down,
@@ -627,6 +633,95 @@ pub enum CoverEdit {
     Replace(PathBuf),
     /// Puts the provider's own cover back.
     Remove,
+}
+
+/// Result of applying a managed playlist's detail and/or cover edits in one mutation.
+enum ManagedPlaylistOutcome {
+    /// Every requested change succeeded and returned the latest playlist snapshot.
+    Saved(PlaylistDetail),
+    /// Metadata changes succeeded and returned `saved`, then the follow-up cover change failed.
+    MetadataOnly {
+        saved: PlaylistDetail,
+        removing_cover: bool,
+        error: anyhow::Error,
+    },
+}
+
+/// Inputs for a single managed playlist mutation covering metadata, cover, or both.
+struct ManagedEdit {
+    playlist_id: String,
+    base_revision: Option<Vec<u8>>,
+    patch: PlaylistPatch,
+    cover: CoverEdit,
+    management: Option<Arc<dyn PlaylistManagement>>,
+    covers: Option<Arc<dyn ManagedPlaylistCovers>>,
+    max_cover_bytes: u64,
+}
+
+impl ManagedEdit {
+    /// Runs the managed playlist mutation: reads any replacement image within `max_cover_bytes`
+    /// before writing, sends metadata updates against `base_revision`, and sends cover changes
+    /// against the updated revision returned by the metadata write (or `base_revision` when only
+    /// the cover changed).
+    async fn run(&self) -> anyhow::Result<ManagedPlaylistOutcome> {
+        let management = match self.patch.is_empty() {
+            true => None,
+            false => Some(
+                self.management
+                    .as_ref()
+                    .context("this provider cannot edit playlist details")?,
+            ),
+        };
+        let covers = match &self.cover {
+            CoverEdit::Keep => None,
+            CoverEdit::Replace(_) | CoverEdit::Remove => Some(
+                self.covers
+                    .as_ref()
+                    .context("this provider cannot change a playlist's cover")?,
+            ),
+        };
+        let image = match &self.cover {
+            CoverEdit::Keep | CoverEdit::Remove => None,
+            CoverEdit::Replace(path) => Some(read_cover_bounded(path, self.max_cover_bytes).await?),
+        };
+
+        let saved_metadata = match management {
+            Some(management) => Some(
+                management
+                    .update_playlist(
+                        &self.playlist_id,
+                        self.base_revision.as_deref(),
+                        &self.patch,
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+
+        let Some(covers) = covers else {
+            let saved = saved_metadata.context("a managed playlist edit must change something")?;
+            return Ok(ManagedPlaylistOutcome::Saved(saved));
+        };
+
+        let cover_revision = match &saved_metadata {
+            Some(detail) => detail.playlist.revision.as_deref(),
+            None => self.base_revision.as_deref(),
+        };
+        match covers
+            .change_cover(&self.playlist_id, cover_revision, image.as_deref())
+            .await
+        {
+            Ok(detail) => Ok(ManagedPlaylistOutcome::Saved(detail)),
+            Err(error) => match saved_metadata {
+                Some(saved) => Ok(ManagedPlaylistOutcome::MetadataOnly {
+                    saved,
+                    removing_cover: self.cover == CoverEdit::Remove,
+                    error,
+                }),
+                None => Err(error),
+            },
+        }
+    }
 }
 
 /// The message that says what is wrong with a picked cover file.
@@ -1662,6 +1757,9 @@ pub enum LibraryEvent {
     /// A playlist a failed change may have altered in part, or whose cover changed, so a page
     /// showing it loads it again.
     PlaylistChanged(ItemId),
+    /// A playlist whose full details came back from a metadata update, so a page showing it adopts
+    /// the new snapshot immediately.
+    PlaylistUpdated(Arc<PlaylistDetail>),
     /// A remote playlist edit with the revision reported by its provider.
     PlaylistChangedRemotely(ItemId, Option<Vec<u8>>),
     /// The provider answered `open_smart_playlist`; the rules editor reads `smart_editing`.
@@ -3682,6 +3780,24 @@ impl Library {
     }
 
     pub fn rename_playlist(&mut self, id: ItemId, name: String, cx: &mut Context<Self>) {
+        if self
+            .feature::<dyn PlaylistManagement>(Shelf::of(&id), cx)
+            .is_some_and(|management| management.manages(id.as_str()))
+        {
+            let revision = self
+                .playlist(&id)
+                .and_then(|playlist| playlist.revision.clone());
+            self.edit_playlist_details(
+                id,
+                revision,
+                PlaylistPatch {
+                    name: Some(name),
+                    description: None,
+                },
+                cx,
+            );
+            return;
+        }
         let renamed = (id.clone(), name.clone());
         self.mutate_playlist(
             PlaylistMutation {
@@ -3696,6 +3812,99 @@ impl Library {
             move |this, _, cx| {
                 let (id, name) = renamed;
                 this.amend_playlist(&id, |playlist| playlist.name = name, cx);
+            },
+            cx,
+        );
+    }
+
+    /// Saves a playlist's name and/or description through [`PlaylistManagement`] against
+    /// `base_revision`, the revision the listener saw when opening the editor.
+    pub fn edit_playlist_details(
+        &mut self,
+        id: ItemId,
+        base_revision: Option<Vec<u8>>,
+        patch: PlaylistPatch,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_managed_playlist(id, base_revision, patch, CoverEdit::Keep, cx);
+    }
+
+    /// Saves a managed playlist's metadata, cover, or both in a single mutation against
+    /// `base_revision`. Combined edits read any replacement image within [`MAX_COVER_BYTES`]
+    /// off the UI thread first, send metadata updates against `base_revision`, and then apply the
+    /// cover change against the updated revision returned by the metadata write.
+    pub fn edit_managed_playlist(
+        &mut self,
+        id: ItemId,
+        base_revision: Option<Vec<u8>>,
+        patch: PlaylistPatch,
+        cover: CoverEdit,
+        cx: &mut Context<Self>,
+    ) {
+        if patch.is_empty() && cover == CoverEdit::Keep {
+            return;
+        }
+        let done = managed_edit_done_toast(&patch, &cover);
+        let cover_changed = cover != CoverEdit::Keep;
+        let shelf = Shelf::of(&id);
+        let management = self
+            .feature::<dyn PlaylistManagement>(shelf, cx)
+            .filter(|management| management.manages(id.as_str()));
+        let covers = management
+            .as_ref()
+            .and_then(|_| self.feature::<dyn ManagedPlaylistCovers>(shelf, cx));
+        let edit = ManagedEdit {
+            playlist_id: id.as_str().to_owned(),
+            base_revision,
+            patch,
+            cover,
+            management,
+            covers,
+            max_cover_bytes: MAX_COVER_BYTES,
+        };
+        self.mutate_playlist(
+            PlaylistMutation {
+                action: "update playlist",
+                done: None,
+                name: None,
+                target: None,
+                shelf,
+                invalidated: vec![id],
+            },
+            move |_| async move { edit.run().await },
+            move |this, outcome, cx| match outcome {
+                ManagedPlaylistOutcome::Saved(detail) => {
+                    if cover_changed {
+                        this.mosaics.remove(&detail.playlist.id);
+                    }
+                    this.sync_playlist_with_cover(&detail.playlist, cover_changed, cx);
+                    if cover_changed && detail.playlist.cover.is_none() {
+                        this.restore_playlist_mosaic(&detail, cx);
+                    }
+                    cx.emit(LibraryEvent::PlaylistUpdated(Arc::new(detail)));
+                    Toasts::show(Outcome::Done, done, cx);
+                }
+                ManagedPlaylistOutcome::MetadataOnly {
+                    saved,
+                    removing_cover,
+                    error,
+                } => {
+                    log::warn!(
+                        "library: saved playlist details, but cannot change playlist cover: {error:#}"
+                    );
+                    if music::Gone::of(&error) {
+                        Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
+                        this.forget_playlist(&saved.playlist.id, cx);
+                        return;
+                    }
+                    this.sync_playlist(&saved.playlist, cx);
+                    Toasts::post(partial_cover_toast(removing_cover, &error), cx);
+                    let id = saved.playlist.id;
+                    if shelf == Shelf::Streaming {
+                        this.relist(HashMap::from([(id.clone(), None)]), cx);
+                    }
+                    cx.emit(LibraryEvent::PlaylistChanged(id));
+                }
             },
             cx,
         );
@@ -4089,6 +4298,7 @@ impl Library {
         cx.emit(LibraryEvent::TrackAdded {
             playlist: playlist_id.to_owned(),
         });
+        self.refresh_managed_revision(playlist_id, cx);
     }
 
     /// Records tracks a provider took out of a playlist, `dropped_count` rows in all.
@@ -4117,6 +4327,7 @@ impl Library {
             playlist: playlist_id.to_owned(),
             tracks: track_ids,
         });
+        self.refresh_managed_revision(playlist_id, cx);
     }
 
     pub fn remove_from_playlist(
@@ -4317,13 +4528,28 @@ impl Library {
                 if let Some(next) = self.reorders.get_mut(&id) {
                     next.base = order;
                 }
+                self.refresh_managed_revision(&id, cx);
                 cx.emit(LibraryEvent::PlaylistReordered(id));
             }
             Err(error) => {
                 log::warn!("library: cannot reorder a playlist: {error:#}");
-                Toasts::show(Outcome::Failed, "toast-playlist-failed", cx);
                 self.reorders.remove(&id);
-                cx.emit(LibraryEvent::ReorderFailed(id));
+                if music::Gone::of(&error) {
+                    Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
+                    self.forget_playlist(&id, cx);
+                } else {
+                    let key = match music::Conflict::of(&error) {
+                        true => {
+                            if Shelf::of(&id) == Shelf::Streaming {
+                                self.relist(HashMap::from([(id.clone(), None)]), cx);
+                            }
+                            "toast-playlist-conflict"
+                        }
+                        false => "toast-playlist-failed",
+                    };
+                    Toasts::show(Outcome::Failed, key, cx);
+                    cx.emit(LibraryEvent::ReorderFailed(id));
+                }
             }
         }
         if !self.reorders.is_empty() && self.reorder_timer.is_none() {
@@ -4355,17 +4581,44 @@ impl Library {
     }
 
     pub fn delete_playlist(&mut self, id: ItemId, cx: &mut Context<Self>) {
+        let revision = self
+            .playlist(&id)
+            .and_then(|playlist| playlist.revision.clone());
+        self.delete_playlist_at(id, revision, cx);
+    }
+
+    /// Deletes playlist `id`, sending `base_revision` through [`PlaylistManagement`] when the
+    /// provider manages revisions, or falling back to `MusicApi::delete_playlist` otherwise.
+    pub fn delete_playlist_at(
+        &mut self,
+        id: ItemId,
+        base_revision: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
         let deleted = id.clone();
+        let shelf = Shelf::of(&id);
+        let management = self
+            .feature::<dyn PlaylistManagement>(shelf, cx)
+            .filter(|management| management.manages(id.as_str()));
         self.mutate_playlist(
             PlaylistMutation {
                 action: "delete playlist",
                 done: Some("toast-playlist-deleted"),
                 name: None,
                 target: None,
-                shelf: Shelf::of(&id),
+                shelf,
                 invalidated: vec![id.clone()],
             },
-            move |client| async move { client.delete_playlist(id.as_str()).await },
+            move |client| async move {
+                match management {
+                    Some(management) => {
+                        management
+                            .delete_playlist(id.as_str(), base_revision.as_deref())
+                            .await
+                    }
+                    None => client.delete_playlist(id.as_str()).await,
+                }
+            },
             move |this, _, cx| this.forget_playlist(&deleted, cx),
             cx,
         );
@@ -4889,13 +5142,29 @@ impl Library {
                     }
                     Err(error) => {
                         log::warn!("library: cannot {action}: {error:#}");
-                        let key = match music::cover::unusable(&error) {
-                            Some(unusable) => cover_problem(unusable),
-                            None => "toast-playlist-failed",
-                        };
-                        Toasts::show(Outcome::Failed, key, cx);
-                        for id in invalidated {
-                            cx.emit(LibraryEvent::PlaylistChanged(id));
+                        if music::Gone::of(&error) && invalidated.len() == 1 {
+                            Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
+                            if let Some(id) = invalidated.into_iter().next() {
+                                this.forget_playlist(&id, cx);
+                            }
+                        } else {
+                            let key = if music::Conflict::of(&error) {
+                                if shelf == Shelf::Streaming && !invalidated.is_empty() {
+                                    let changed =
+                                        invalidated.iter().cloned().map(|id| (id, None)).collect();
+                                    this.relist(changed, cx);
+                                }
+                                "toast-playlist-conflict"
+                            } else {
+                                match music::cover::unusable(&error) {
+                                    Some(unusable) => cover_problem(unusable),
+                                    None => "toast-playlist-failed",
+                                }
+                            };
+                            Toasts::show(Outcome::Failed, key, cx);
+                            for id in invalidated {
+                                cx.emit(LibraryEvent::PlaylistChanged(id));
+                            }
                         }
                         on_result(this, Err(()), cx);
                     }
@@ -4985,12 +5254,90 @@ impl Library {
 
     /// Forgets a playlist on the shelf and in the pin snapshot, notifying listeners of its removal.
     fn forget_playlist(&mut self, id: &ItemId, cx: &mut Context<Self>) {
+        self.reading.remove(id);
+        self.contents.remove(id);
         if let Some(targets) = self.pin_targets.as_mut() {
             targets.retain(|target| target.kind != PinTargetKind::Playlist || target.id != *id);
         }
         cx.emit(LibraryEvent::PlaylistGone(id.to_owned()));
         self.confirm(Shelf::of(id), OutlineChange::Forget(id.clone()));
         self.drop_playlist(id, cx);
+    }
+
+    /// Updates a listed playlist from a freshly loaded or updated snapshot, preserving its new
+    /// revision along with any cover or visibility the snapshot omitted.
+    pub fn sync_playlist(&mut self, fresh: &Playlist, cx: &mut Context<Self>) {
+        self.sync_playlist_with_cover(fresh, false, cx);
+    }
+
+    fn sync_playlist_with_cover(
+        &mut self,
+        fresh: &Playlist,
+        replace_cover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        self.amend_playlist_quietly(&fresh.id, |listed| {
+            let updated = merged_playlist(listed, fresh, replace_cover);
+            if *listed != updated {
+                *listed = updated;
+                changed = true;
+            }
+        });
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Restores the automatic mosaic for a streaming playlist whose custom cover was removed,
+    /// adopting any cached mosaic on disk or painting one from `detail.tracks`.
+    fn restore_playlist_mosaic(&mut self, detail: &PlaylistDetail, cx: &mut Context<Self>) {
+        let id = &detail.playlist.id;
+        self.mosaics.remove(id);
+        if Shelf::of(id) != Shelf::Streaming {
+            return;
+        }
+        let stamp = detail.playlist.track_count;
+        if (stamp as usize) < mosaic::TILES {
+            return;
+        }
+        if let Some(cached) = mosaic::cache().cached(id, stamp) {
+            self.set_playlist_cover(id, cached);
+            cx.notify();
+            return;
+        }
+        let covers = music::distinct_covers(&detail.tracks, mosaic::TILES);
+        if covers.len() >= mosaic::TILES {
+            self.paint_mosaic(id.clone(), stamp, covers, cx);
+        } else if detail.continuation.is_some()
+            && let Some(client) = self.session.read(cx).client()
+        {
+            self.mosaics.extend(mosaic::fetch_covers(
+                &self.io,
+                client,
+                vec![(id.clone(), stamp)],
+                Some(&READS),
+                |this| &mut this.mosaics,
+                |this, id, stamp, covers, cx| {
+                    if this.mosaic_stamp(&id) == Some(stamp) {
+                        this.paint_mosaic(id, stamp, covers, cx);
+                    }
+                },
+                cx,
+            ));
+        }
+    }
+
+    /// Refreshes a managed streaming playlist's listing after a track write so its stored revision
+    /// catches up to the server's new revision before a follow-up edit or delete.
+    fn refresh_managed_revision(&mut self, id: &ItemId, cx: &mut Context<Self>) {
+        if Shelf::of(id) == Shelf::Streaming
+            && self
+                .feature::<dyn PlaylistManagement>(Shelf::Streaming, cx)
+                .is_some_and(|management| management.manages(id.as_str()))
+        {
+            self.relist(HashMap::from([(id.clone(), None)]), cx);
+        }
     }
 
     fn drop_playlist(&mut self, id: &ItemId, cx: &mut Context<Self>) {
@@ -5617,11 +5964,184 @@ where
     Ok(done)
 }
 
+/// Reads a cover image from disk, failing with [`music::cover::Unusable`] when the file cannot
+/// be opened or exceeds `limit` bytes.
+async fn read_cover_bounded(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let file = tokio::fs::File::open(path).await.map_err(|error| {
+        anyhow::Error::new(music::cover::Unusable::Unopenable)
+            .context(format!("cannot read {}: {error}", path.display()))
+    })?;
+    if let Ok(meta) = file.metadata().await
+        && meta.len() > limit
+    {
+        return Err(anyhow::Error::new(music::cover::Unusable::TooLarge));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(music::cover::Unusable::Unopenable)
+                .context(format!("cannot read {}: {error}", path.display()))
+        })?;
+    if bytes.len() as u64 > limit {
+        return Err(anyhow::Error::new(music::cover::Unusable::TooLarge));
+    }
+    Ok(bytes)
+}
+
+/// The success toast for a managed playlist edit.
+fn managed_edit_done_toast(patch: &PlaylistPatch, cover: &CoverEdit) -> &'static str {
+    match (!patch.is_empty(), cover) {
+        (true, CoverEdit::Keep) => match patch.description.is_some() {
+            true => "toast-playlist-updated",
+            false => "toast-playlist-renamed",
+        },
+        (false, CoverEdit::Replace(_)) => "toast-playlist-cover-changed",
+        (false, CoverEdit::Remove) => "toast-playlist-cover-removed",
+        _ => "toast-playlist-updated",
+    }
+}
+
+/// Builds an honest warning toast when metadata saved but the follow-up cover write failed.
+fn partial_cover_toast(removing_cover: bool, error: &anyhow::Error) -> Toast {
+    let key = match removing_cover {
+        true => "toast-playlist-cover-remove-partly",
+        false => "toast-playlist-cover-update-partly",
+    };
+    let toast = Toast::new(Outcome::Warning, key).lasting();
+    if music::Conflict::of(error) {
+        toast.note("toast-playlist-changed-elsewhere")
+    } else if let Some(unusable) = music::cover::unusable(error) {
+        toast.note(cover_problem(unusable))
+    } else {
+        toast
+    }
+}
+
+/// Merges a fresh playlist snapshot over the listed library row. When `replace_cover` is false, a
+/// missing cover in `fresh` keeps the listed row's cover (such as a local mosaic); when true,
+/// `fresh.cover` is authoritative so removing a custom cover clears the old URL.
+fn merged_playlist(listed: &Playlist, fresh: &Playlist, replace_cover: bool) -> Playlist {
+    let mut updated = fresh.clone();
+    if !replace_cover && updated.cover.is_none() {
+        updated.cover.clone_from(&listed.cover);
+    }
+    if updated.owner.is_empty() {
+        updated.owner.clone_from(&listed.owner);
+    }
+    if updated.owner_id.is_empty() {
+        updated.owner_id.clone_from(&listed.owner_id);
+    }
+    if updated.description.is_none()
+        && updated.revision.is_some()
+        && updated.revision == listed.revision
+    {
+        updated.description.clone_from(&listed.description);
+    }
+    updated.public = listed.public;
+    updated
+}
+
 #[cfg(test)]
 mod tests {
-    use music::{Track, TrackId};
+    use std::sync::{Arc, Mutex};
 
-    use super::{Addition, QueuePlan, bare, keeps_shown, song_ids, whole, with_saved};
+    use async_trait::async_trait;
+    use music::features::{ManagedPlaylistCovers, PlaylistManagement, PlaylistPatch};
+    use music::{Conflict, Features, ItemId, Playlist, PlaylistDetail, Track, TrackId};
+
+    use super::{
+        Addition, CoverEdit, ManagedEdit, ManagedPlaylistOutcome, Outcome, QueuePlan, bare,
+        keeps_shown, managed_edit_done_toast, merged_playlist, partial_cover_toast, song_ids,
+        whole, with_saved,
+    };
+
+    type CoverCall = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+    struct FakeManagedProvider {
+        metadata_calls: Mutex<Vec<(Option<Vec<u8>>, PlaylistPatch)>>,
+        cover_calls: Mutex<Vec<CoverCall>>,
+        metadata_result: Mutex<Option<anyhow::Result<PlaylistDetail>>>,
+        cover_result: Mutex<Option<anyhow::Result<PlaylistDetail>>>,
+    }
+
+    impl FakeManagedProvider {
+        fn new(
+            metadata_result: Option<anyhow::Result<PlaylistDetail>>,
+            cover_result: Option<anyhow::Result<PlaylistDetail>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                metadata_calls: Mutex::new(Vec::new()),
+                cover_calls: Mutex::new(Vec::new()),
+                metadata_result: Mutex::new(metadata_result),
+                cover_result: Mutex::new(cover_result),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PlaylistManagement for FakeManagedProvider {
+        async fn update_playlist(
+            &self,
+            _playlist_id: &str,
+            base_revision: Option<&[u8]>,
+            patch: &PlaylistPatch,
+        ) -> anyhow::Result<PlaylistDetail> {
+            self.metadata_calls
+                .lock()
+                .unwrap()
+                .push((base_revision.map(ToOwned::to_owned), patch.clone()));
+            self.metadata_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| anyhow::bail!("unexpected metadata write"))
+        }
+
+        async fn delete_playlist(
+            &self,
+            _playlist_id: &str,
+            _base_revision: Option<&[u8]>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unused in test")
+        }
+    }
+
+    #[async_trait]
+    impl ManagedPlaylistCovers for FakeManagedProvider {
+        async fn change_cover(
+            &self,
+            _playlist_id: &str,
+            base_revision: Option<&[u8]>,
+            image: Option<&[u8]>,
+        ) -> anyhow::Result<PlaylistDetail> {
+            self.cover_calls.lock().unwrap().push((
+                base_revision.map(ToOwned::to_owned),
+                image.map(ToOwned::to_owned),
+            ));
+            self.cover_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| anyhow::bail!("unexpected cover write"))
+        }
+    }
+
+    fn managed_detail(name: &str, revision: u32, cover: Option<&str>) -> PlaylistDetail {
+        PlaylistDetail {
+            playlist: Playlist {
+                id: ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11"),
+                name: name.to_owned(),
+                owned: true,
+                cover: cover.map(str::to_owned),
+                revision: Some(revision.to_be_bytes().to_vec()),
+                ..Playlist::default()
+            },
+            tracks: Vec::new(),
+            continuation: None,
+        }
+    }
 
     fn songs(names: &[&str]) -> Vec<Track> {
         names
@@ -5772,5 +6292,256 @@ mod tests {
         assert_eq!(left[0].name, "Seen title");
         assert_eq!(left[0].id, video.id);
         assert_eq!(left[1].id, Some(TrackId::from("b")));
+    }
+
+    #[tokio::test]
+    async fn managed_edit_chains_revisions_and_keeps_provider_cover_for_combined_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cover.png");
+        std::fs::write(&file, b"image-bytes").unwrap();
+        let rev1 = 1u32.to_be_bytes().to_vec();
+        let rev2 = 2u32.to_be_bytes().to_vec();
+        let rev3 = 3u32.to_be_bytes().to_vec();
+        let provider = FakeManagedProvider::new(
+            Some(Ok(managed_detail("Renamed", 2, None))),
+            Some(Ok(managed_detail(
+                "Renamed",
+                3,
+                Some("https://cdn.example/cover.webp"),
+            ))),
+        );
+        let features = Features::default()
+            .with::<dyn PlaylistManagement>(provider.clone())
+            .with::<dyn ManagedPlaylistCovers>(provider.clone());
+        let patch = PlaylistPatch {
+            name: Some("Renamed".to_owned()),
+            description: None,
+        };
+        let edit = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: Some(rev1.clone()),
+            patch: patch.clone(),
+            cover: CoverEdit::Replace(file),
+            management: features.get::<dyn PlaylistManagement>(),
+            covers: features.get::<dyn ManagedPlaylistCovers>(),
+            max_cover_bytes: 1024,
+        };
+
+        let ManagedPlaylistOutcome::Saved(detail) = edit.run().await.unwrap() else {
+            panic!("combined edit should succeed");
+        };
+        assert_eq!(detail.playlist.revision, Some(rev3));
+        assert_eq!(
+            detail.playlist.cover.as_deref(),
+            Some("https://cdn.example/cover.webp")
+        );
+        assert_eq!(
+            *provider.metadata_calls.lock().unwrap(),
+            vec![(Some(rev1), patch)]
+        );
+        assert_eq!(
+            *provider.cover_calls.lock().unwrap(),
+            vec![(Some(rev2), Some(b"image-bytes".to_vec()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_edit_cover_only_uses_original_revision_for_replace_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cover.webp");
+        std::fs::write(&file, b"webp-data").unwrap();
+        let rev4 = 4u32.to_be_bytes().to_vec();
+
+        let replace_provider = FakeManagedProvider::new(
+            None,
+            Some(Ok(managed_detail(
+                "Mix",
+                5,
+                Some("https://cdn.example/new.webp"),
+            ))),
+        );
+        let replace = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: Some(rev4.clone()),
+            patch: PlaylistPatch::default(),
+            cover: CoverEdit::Replace(file),
+            management: Some(replace_provider.clone()),
+            covers: Some(replace_provider.clone()),
+            max_cover_bytes: 1024,
+        };
+        let ManagedPlaylistOutcome::Saved(replaced) = replace.run().await.unwrap() else {
+            panic!("cover replace should succeed");
+        };
+        assert_eq!(
+            replaced.playlist.cover.as_deref(),
+            Some("https://cdn.example/new.webp")
+        );
+        assert!(replace_provider.metadata_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            *replace_provider.cover_calls.lock().unwrap(),
+            vec![(Some(rev4.clone()), Some(b"webp-data".to_vec()))]
+        );
+
+        let remove_provider =
+            FakeManagedProvider::new(None, Some(Ok(managed_detail("Mix", 5, None))));
+        let remove = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: Some(rev4.clone()),
+            patch: PlaylistPatch::default(),
+            cover: CoverEdit::Remove,
+            management: Some(remove_provider.clone()),
+            covers: Some(remove_provider.clone()),
+            max_cover_bytes: 1024,
+        };
+        let ManagedPlaylistOutcome::Saved(removed) = remove.run().await.unwrap() else {
+            panic!("cover remove should succeed");
+        };
+        assert_eq!(removed.playlist.cover, None);
+        assert!(remove_provider.metadata_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            *remove_provider.cover_calls.lock().unwrap(),
+            vec![(Some(rev4), None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_edit_rejects_oversized_or_missing_cover_before_metadata_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge.png");
+        std::fs::write(&huge, b"123456789").unwrap();
+        let patch = PlaylistPatch {
+            name: Some("Renamed".to_owned()),
+            description: None,
+        };
+
+        let provider = FakeManagedProvider::new(Some(Ok(managed_detail("Renamed", 2, None))), None);
+        let oversized = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: Some(1u32.to_be_bytes().to_vec()),
+            patch: patch.clone(),
+            cover: CoverEdit::Replace(huge),
+            management: Some(provider.clone()),
+            covers: Some(provider.clone()),
+            max_cover_bytes: 8,
+        };
+        let error = oversized.run().await.err().expect("oversized file fails");
+        assert_eq!(
+            music::cover::unusable(&error),
+            Some(music::cover::Unusable::TooLarge)
+        );
+        assert!(provider.metadata_calls.lock().unwrap().is_empty());
+
+        let missing = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: Some(1u32.to_be_bytes().to_vec()),
+            patch,
+            cover: CoverEdit::Replace(dir.path().join("missing.png")),
+            management: Some(provider.clone()),
+            covers: Some(provider.clone()),
+            max_cover_bytes: 1024,
+        };
+        let error = missing.run().await.err().expect("missing file fails");
+        assert_eq!(
+            music::cover::unusable(&error),
+            Some(music::cover::Unusable::Unopenable)
+        );
+        assert!(provider.metadata_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_edit_reports_partial_success_when_cover_fails_after_metadata_save() {
+        let rev1 = 1u32.to_be_bytes().to_vec();
+        let rev2 = 2u32.to_be_bytes().to_vec();
+        let provider = FakeManagedProvider::new(
+            Some(Ok(managed_detail(
+                "Updated",
+                2,
+                Some("https://cdn.example/old.webp"),
+            ))),
+            Some(Err(anyhow::Error::new(Conflict))),
+        );
+        let edit = ManagedEdit {
+            playlist_id: "2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11".to_owned(),
+            base_revision: Some(rev1),
+            patch: PlaylistPatch {
+                name: Some("Updated".to_owned()),
+                description: None,
+            },
+            cover: CoverEdit::Remove,
+            management: Some(provider.clone()),
+            covers: Some(provider.clone()),
+            max_cover_bytes: 1024,
+        };
+
+        let ManagedPlaylistOutcome::MetadataOnly {
+            saved,
+            removing_cover,
+            error,
+        } = edit.run().await.unwrap()
+        else {
+            panic!("cover failure after metadata save must report partial success");
+        };
+        assert!(removing_cover);
+        assert_eq!(saved.playlist.revision, Some(rev2.clone()));
+        assert!(Conflict::of(&error));
+        assert_eq!(
+            *provider.cover_calls.lock().unwrap(),
+            vec![(Some(rev2), None)]
+        );
+
+        let remove_toast = partial_cover_toast(true, &error);
+        assert!(remove_toast.outcome == Outcome::Warning);
+        assert_eq!(remove_toast.key, "toast-playlist-cover-remove-partly");
+        assert_eq!(
+            remove_toast.note.as_deref(),
+            Some("toast-playlist-changed-elsewhere")
+        );
+
+        let update_toast = partial_cover_toast(false, &anyhow::anyhow!("network error"));
+        assert!(update_toast.outcome == Outcome::Warning);
+        assert_eq!(update_toast.key, "toast-playlist-cover-update-partly");
+        assert_eq!(update_toast.note, None);
+    }
+
+    #[test]
+    fn merged_playlist_clears_removed_cover_and_preserves_mosaic_on_metadata_only_sync() {
+        let listed = managed_detail("Mix", 1, Some("https://cdn.example/custom.webp")).playlist;
+        let cleared = managed_detail("Mix", 2, None).playlist;
+
+        assert_eq!(
+            merged_playlist(&listed, &cleared, true).cover,
+            None,
+            "removing a custom cover must clear the stored URL so mosaic can be restored"
+        );
+        assert_eq!(
+            merged_playlist(&listed, &cleared, false).cover.as_deref(),
+            Some("https://cdn.example/custom.webp"),
+            "metadata-only sync must keep existing cover or local mosaic"
+        );
+
+        assert_eq!(
+            managed_edit_done_toast(&PlaylistPatch::default(), &CoverEdit::Remove),
+            "toast-playlist-cover-removed"
+        );
+        assert_eq!(
+            managed_edit_done_toast(
+                &PlaylistPatch {
+                    name: Some("New".to_owned()),
+                    description: None,
+                },
+                &CoverEdit::Keep
+            ),
+            "toast-playlist-renamed"
+        );
+        assert_eq!(
+            managed_edit_done_toast(
+                &PlaylistPatch {
+                    name: Some("New".to_owned()),
+                    description: None,
+                },
+                &CoverEdit::Remove
+            ),
+            "toast-playlist-updated"
+        );
     }
 }

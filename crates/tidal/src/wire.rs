@@ -548,6 +548,7 @@ pub fn playlist(wrapper: &Value, user_id: &str) -> Option<Playlist> {
     Some(Playlist {
         revision: None,
         name: text(value, "title").unwrap_or_default().to_owned(),
+        description: None,
         owned: !user_id.is_empty() && owner_id == user_id,
         owner,
         owner_id,
@@ -601,6 +602,7 @@ pub fn mix(value: &Value) -> Option<Playlist> {
         revision: None,
         id: ItemId::provider(format!("{MIX}{id}")),
         name: title,
+        description: None,
         // Tidal makes every mix. Its subtitles say so in a sentence, or describe the mix.
         owner: "TIDAL".to_owned(),
         owner_id: String::new(),

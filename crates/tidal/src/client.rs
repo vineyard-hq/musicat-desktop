@@ -1045,6 +1045,7 @@ impl TidalClient {
                 revision: None,
                 id: ItemId::provider(format!("{}{mix_id}", wire::MIX)),
                 name: wire::text(&page, "title").unwrap_or_default().to_owned(),
+                description: None,
                 owner: "TIDAL".to_owned(),
                 owner_id: String::new(),
                 owned: false,

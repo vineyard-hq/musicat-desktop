@@ -179,6 +179,7 @@ pub fn playlist(
         revision: None,
         id: ItemId::provider(id),
         name: name.to_owned(),
+        description: None,
         owner: owner.clone(),
         owner_id: owner.clone(),
         owned: !owner.is_empty() && owner == username,

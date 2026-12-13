@@ -296,7 +296,7 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.calls.push(Call::History);
             let mut items = state.items.clone();
-            items.sort_by(|a, b| b.played_at_ms.cmp(&a.played_at_ms));
+            items.sort_by_key(|a| std::cmp::Reverse(a.played_at_ms));
             items.truncate(HISTORY_LIMIT);
             Ok(HistorySnapshot {
                 generation: state.generation,

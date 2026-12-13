@@ -319,6 +319,9 @@ impl Downloads {
             | LibraryEvent::PlaylistChangedRemotely(playlist, _) => {
                 this.sync_soon([playlist.clone()], cx)
             }
+            LibraryEvent::PlaylistUpdated(detail) => {
+                this.sync_soon([detail.playlist.id.clone()], cx)
+            }
             // A like can land in a playlist, as YouTube Music's Liked Music, under an id
             // nothing here can tell apart, so every downloaded playlist is listed again.
             LibraryEvent::TrackSaved => {

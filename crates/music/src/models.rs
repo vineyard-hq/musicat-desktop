@@ -470,6 +470,9 @@ pub struct StationDraft {
 pub struct Playlist {
     pub id: ItemId,
     pub name: String,
+    /// The playlist's description, when it has one. Omitted from stored rows when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub owner: String,
     pub owner_id: String,
     pub owned: bool,
