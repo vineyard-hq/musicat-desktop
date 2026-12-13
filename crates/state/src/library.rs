@@ -1208,10 +1208,15 @@ struct HeldRows {
     rows: Vec<TrackId>,
     /// The playlist's name for the toast, when the library lists it.
     name: Option<String>,
-    /// The shelf's account epoch when the rows were removed. A removal from an account or
-    /// folder set that has since gone is dropped unwritten.
+    /// The shelf's account or folder-set epoch when the rows were removed. Streaming removals
+    /// from an earlier epoch are dropped unwritten; local removals still write to the shared
+    /// playlist store without exposing stale Undo or counts under the new scan.
     epoch: u64,
     stage: Stage,
+    /// The local client that owned these track IDs when removed, so a folder change or emptying
+    /// every local folder can still write the removal to the shared playlist store and follow
+    /// exact moves recorded against that client.
+    client: Option<Arc<dyn MusicApi>>,
 }
 
 /// How far a held row removal has got.
@@ -1385,6 +1390,7 @@ impl HeldQueue {
                     name,
                     epoch,
                     stage: Stage::Waiting,
+                    client: None,
                 });
                 self.items.len() - 1
             }
@@ -1431,13 +1437,23 @@ impl HeldQueue {
     }
 
     /// Removes the shown entry `hold` for an Undo, returning it only when its epoch still matches.
+    /// A stale local hold refuses Undo and queues to write to the shared playlist store instead.
     fn take_back_hold(&mut self, hold: usize, epochs: [u64; 2]) -> Option<HeldRows> {
         let at = self
             .items
             .iter()
             .position(|held| held.id == hold && matches!(held.stage, Stage::Shown(_)))?;
-        let held = self.items.remove(at);
-        (epochs[Shelf::of(&held.playlist).slot()] == held.epoch).then_some(held)
+        let shelf = Shelf::of(&self.items[at].playlist);
+        if epochs[shelf.slot()] != self.items[at].epoch {
+            match shelf.local() {
+                true => self.items[at].stage = Stage::Waiting,
+                false => {
+                    self.items.remove(at);
+                }
+            }
+            return None;
+        }
+        Some(self.items.remove(at))
     }
 
     /// Cancels `tracks` in any pending removal for `playlist_id` not yet sent to the provider,
@@ -1494,10 +1510,13 @@ impl HeldQueue {
         taken
     }
 
-    /// Drops waiting removals from an account or folder set that has since gone.
+    /// Drops waiting streaming removals from an account that has since gone.
+    /// Local playlists share one store across folder changes, so accepted local removals stay queued.
     fn drop_stale_waiting(&mut self, epochs: [u64; 2]) {
         self.items.retain(|held| {
-            held.stage != Stage::Waiting || epochs[Shelf::of(&held.playlist).slot()] == held.epoch
+            held.stage != Stage::Waiting
+                || Shelf::of(&held.playlist).local()
+                || epochs[Shelf::Streaming.slot()] == held.epoch
         });
     }
 
@@ -1622,36 +1641,42 @@ impl HeldQueue {
             .any(|held| Shelf::of(&held.playlist) == shelf && !held.rows.is_empty())
     }
 
-    /// Follow exact file moves before the refreshed playlist can reconcile the old IDs away.
-    /// The old client follows the same moves when deleting an in-flight request.
-    fn remap_local(&mut self, mut refreshed: impl FnMut(&TrackId) -> Option<TrackId>) {
+    /// Follow exact file moves for the current local folder set before the refreshed playlist can
+    /// reconcile the old IDs away. Remapped holds switch to the fresh client while older folder-set
+    /// holds keep their original rows and client so per-client move tracking stays aligned.
+    fn remap_local(
+        &mut self,
+        local_epoch: u64,
+        client: Option<&Arc<dyn MusicApi>>,
+        mut migrated: impl FnMut(&ItemId, &TrackId) -> Option<TrackId>,
+    ) {
         for held in &mut self.items {
-            if held.playlist.is_local() {
+            if held.playlist.is_local() && held.epoch == local_epoch {
                 for row in &mut held.rows {
-                    if let Some(id) = refreshed(row) {
+                    if let Some(id) = migrated(&held.playlist, row) {
                         *row = id;
                     }
+                }
+                if let Some(client) = client {
+                    held.client = Some(client.clone());
                 }
             }
         }
     }
 
-    /// Drops unwritten local removals from an earlier folder set and returns their toasts to close.
-    fn forget_stale_local(&mut self, local_epoch: u64) -> Vec<usize> {
-        self.last_removal.retain(|id, _| !id.is_local());
+    /// Closes Undo toasts for local removals from an earlier folder set and queues them to write
+    /// to the shared playlist store without discarding accepted edits.
+    fn release_stale_local(&mut self, local_epoch: u64) -> Vec<usize> {
         let mut closed = Vec::new();
-        self.items.retain(|held| {
-            if !Shelf::of(&held.playlist).local()
-                || held.epoch == local_epoch
-                || held.stage == Stage::Writing
-            {
-                return true;
+        for held in &mut self.items {
+            if !Shelf::of(&held.playlist).local() || held.epoch == local_epoch {
+                continue;
             }
             if let Stage::Shown(toast) = held.stage {
                 closed.push(toast);
+                held.stage = Stage::Waiting;
             }
-            false
-        });
+        }
         closed
     }
 
@@ -3033,17 +3058,31 @@ impl Library {
             SessionEvent::LocalChanged => {
                 this.local_scan += 1;
                 let roots = session.read(cx).local_roots();
-                if this.local_roots != roots || session.read(cx).client_of(Shelf::Local).is_none() {
+                let client = session.read(cx).client_of(Shelf::Local);
+                if this.local_roots != roots || client.is_none() {
                     this.local_roots = roots;
                     this.epochs[Shelf::Local.slot()] += 1;
-                    this.forget_local_held_rows(cx);
+                    let local = this.held_mut(Shelf::Local);
+                    local.stale.clear();
+                    local.retry_listing = false;
+                    this.release_local_held_rows(cx);
                 } else {
+                    let local_epoch = this.epochs[Shelf::Local.slot()];
                     let session = session.read(cx);
+                    // A rename can collide with an existing row in just one playlist.
+                    // Only follow the rows the store actually migrated.
+                    let migrations = session
+                        .features_of(Shelf::Local)
+                        .get::<dyn music::features::PlaylistMigrations>();
                     this.held_rows
-                        .remap_local(|id| session.refreshed_local_track(id)?.id.clone());
+                        .remap_local(local_epoch, client.as_ref(), |playlist, track| {
+                            migrations
+                                .as_ref()?
+                                .migrated_playlist_track(playlist.as_str(), track)
+                        });
                 }
                 this.hidden_local_tracks.clear();
-                match session.read(cx).client_of(Shelf::Local) {
+                match client {
                     Some(_) => this.load(Shelf::Local, cx),
                     None => {
                         this.held_mut(Shelf::Local)
@@ -5633,10 +5672,18 @@ impl Library {
         let name = self
             .playlist(&playlist_id)
             .map(|playlist| playlist.name.clone());
-        let epoch = self.epochs[Shelf::of(&playlist_id).slot()];
+        let shelf = Shelf::of(&playlist_id);
+        let epoch = self.epochs[shelf.slot()];
+        let client = shelf
+            .local()
+            .then(|| self.session.read(cx).client_of(Shelf::Local))
+            .flatten();
         let at = self
             .held_rows
             .hold(playlist_id, name, epoch, rows, |toast| showing(toast, cx));
+        if client.is_some() {
+            self.held_rows.items[at].client = client;
+        }
         let toast = Self::rows_toast(&self.held_rows.items[at], cx);
         let shown = match self.held_rows.items[at].stage {
             Stage::Shown(shown) => {
@@ -5692,10 +5739,11 @@ impl Library {
     }
 
     /// Shows the rows of the removal held back as `hold` again for an Undo. The provider never
-    /// heard of the removal, so nothing is written. A removal made under an account or folder
-    /// set that has gone since is only let go of.
+    /// heard of the removal, so nothing is written. A streaming removal made under an account that
+    /// has gone since is dropped; a local removal from an earlier folder set still writes.
     fn take_back_rows(&mut self, hold: usize, cx: &mut Context<Self>) {
         let Some(held) = self.held_rows.take_back_hold(hold, self.epochs) else {
+            self.write_held_rows(cx);
             return;
         };
         self.restore_rows(held.playlist, &held.rows, cx);
@@ -5838,8 +5886,9 @@ impl Library {
     }
 
     /// Writes the oldest held row removal whose toast has gone, one at a time and after the
-    /// playlist change running now. One made under an account or folder set that has gone
-    /// since is dropped unwritten.
+    /// playlist change running now. Streaming removals from an account that has since gone are
+    /// dropped unwritten; local removals still write to the shared playlist store through the
+    /// client that owned their track IDs.
     fn write_held_rows(&mut self, cx: &mut Context<Self>) {
         if self.quitting.is_some() {
             for toast in self.held_rows.release_all() {
@@ -5880,30 +5929,44 @@ impl Library {
         let held = &self.held_rows.items[at];
         let hold = held.id;
         let playlist_id = held.playlist.clone();
+        let shelf = Shelf::of(&playlist_id);
+        let stale_epoch = self.epochs[shelf.slot()] != held.epoch;
+        let saved_client = held.client.clone();
         let tracks = self.held_rows.requested.clone();
         // A new order of the playlist waits for this write, so the guard that turns changes
         // away for an unwritten order must not see it.
         let order = self.reorders.remove(&playlist_id);
         let written = playlist_id.clone();
         let scan = self.local_scan;
-        let started = self.mutate_playlist_result(
-            PlaylistMutation {
-                action: "remove track from playlist",
-                done: None,
-                name: None,
-                target: None,
-                shelf: Shelf::of(&playlist_id),
-                invalidated: vec![playlist_id.clone()],
-            },
-            move |client| async move {
-                client
-                    .remove_tracks_from_playlist(written.as_str(), &texts(&tracks))
-                    .await?;
-                Ok(read_local_cover(&written, client.playlist(written.as_str())).await)
-            },
-            move |this, result, cx| this.held_rows_written(hold, result, scan, cx),
-            cx,
-        );
+        let detached = shelf.local() && self.session.read(cx).client_of(Shelf::Local).is_none();
+        let started = match (detached, saved_client) {
+            (true, Some(client)) => {
+                self.write_detached_local_rows(hold, playlist_id.clone(), tracks, client, scan, cx);
+                true
+            }
+            (_, saved_client) => self.mutate_playlist_result(
+                PlaylistMutation {
+                    action: "remove track from playlist",
+                    done: None,
+                    name: None,
+                    target: None,
+                    shelf,
+                    invalidated: vec![playlist_id.clone()],
+                },
+                move |client| async move {
+                    let writer = saved_client.unwrap_or_else(|| client.clone());
+                    writer
+                        .remove_tracks_from_playlist(written.as_str(), &texts(&tracks))
+                        .await?;
+                    if stale_epoch {
+                        return Ok(LocalCoverUpdate::Refresh);
+                    }
+                    Ok(read_local_cover(&written, client.playlist(written.as_str())).await)
+                },
+                move |this, result, cx| this.held_rows_written(hold, result, scan, cx),
+                cx,
+            ),
+        };
         if started && let Some(order) = order {
             self.reorders.insert(playlist_id, order);
         } else if !started && order.is_some() {
@@ -5911,8 +5974,54 @@ impl Library {
         }
     }
 
+    /// Writes a queued local playlist removal through its captured local client after every
+    /// configured music folder was removed, so the edit still lands in the shared playlist store.
+    fn write_detached_local_rows(
+        &mut self,
+        hold: usize,
+        playlist_id: ItemId,
+        tracks: Arc<[TrackId]>,
+        client: Arc<dyn MusicApi>,
+        scan: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let written = playlist_id.clone();
+        let io = self.io.clone();
+        self.playlist_task = Some(cx.spawn(async move |this, cx| {
+            let result = join(io.spawn(async move {
+                client
+                    .remove_tracks_from_playlist(written.as_str(), &texts(&tracks))
+                    .await
+            }))
+            .await;
+            this.update(cx, |this, cx| {
+                this.playlist_task = None;
+                match result {
+                    Ok(()) => {
+                        this.held_rows_written(hold, Ok(LocalCoverUpdate::Refresh), scan, cx);
+                    }
+                    Err(error) => {
+                        log::warn!("library: cannot remove track from playlist: {error:#}");
+                        if music::Gone::of(&error) {
+                            if this.playlist(&playlist_id).is_some() {
+                                Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
+                                this.forget_playlist(&playlist_id, cx);
+                            }
+                        } else {
+                            Toasts::show(Outcome::Failed, "toast-playlist-failed", cx);
+                        }
+                        this.held_rows_written(hold, Err(()), scan, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// Settles a held row removal once the provider answers, and writes the next one. Rows the
-    /// provider kept come back on the pages that left them out.
+    /// provider kept come back on the pages that left them out; a local removal from an earlier
+    /// folder set refreshes the new scan without applying stale counts or row selections.
     fn held_rows_written(
         &mut self,
         hold: usize,
@@ -5920,25 +6029,44 @@ impl Library {
         scan: u64,
         cx: &mut Context<Self>,
     ) {
-        if let Some(held) = self.held_rows.finish(hold)
-            && self.epochs[Shelf::of(&held.playlist).slot()] == held.epoch
-        {
-            match written {
-                Ok(cover) => {
-                    let tracks = distinct(&held.rows);
-                    self.note_removed(&held.playlist, tracks, 0, cx);
-                    self.apply_local_cover(&held.playlist, cover, scan, cx);
+        if let Some(held) = self.held_rows.finish(hold) {
+            let shelf = Shelf::of(&held.playlist);
+            if self.epochs[shelf.slot()] == held.epoch {
+                match written {
+                    Ok(cover) => {
+                        let tracks = distinct(&held.rows);
+                        self.note_removed(&held.playlist, tracks, 0, cx);
+                        self.apply_local_cover(&held.playlist, cover, scan, cx);
+                    }
+                    Err(()) => {
+                        // Keep the restored rows and the provider failure visible at quit.
+                        let cancelled = !self.restarting && self.quitting.take().is_some();
+                        if self.reorders.remove(&held.playlist).is_some() {
+                            cx.emit(LibraryEvent::ReorderFailed(held.playlist.clone()));
+                        }
+                        self.restore_rows(held.playlist, &held.rows, cx);
+                        if cancelled {
+                            crate::quit_cancelled(cx);
+                        }
+                    }
                 }
-                Err(()) => {
-                    // Keep the restored rows and the provider failure visible at quit.
-                    let cancelled = !self.restarting && self.quitting.take().is_some();
-                    if self.reorders.remove(&held.playlist).is_some() {
-                        cx.emit(LibraryEvent::ReorderFailed(held.playlist.clone()));
-                    }
-                    self.restore_rows(held.playlist, &held.rows, cx);
-                    if cancelled {
-                        crate::quit_cancelled(cx);
-                    }
+            } else if shelf.local() {
+                let cancelled =
+                    written.is_err() && !self.restarting && self.quitting.take().is_some();
+                if written.is_err() && self.reorders.remove(&held.playlist).is_some() {
+                    cx.emit(LibraryEvent::ReorderFailed(held.playlist.clone()));
+                }
+                self.reading.remove(&held.playlist);
+                self.contents.remove(&held.playlist);
+                if let Some(catalog) = self.session.read(cx).catalog(Shelf::Local) {
+                    catalog.forget_ahead(&held.playlist);
+                }
+                if self.session.read(cx).client_of(Shelf::Local).is_some() {
+                    cx.emit(LibraryEvent::PlaylistChanged(held.playlist));
+                    self.refresh(Shelf::Local, cx);
+                }
+                if cancelled {
+                    crate::quit_cancelled(cx);
                 }
             }
         }
@@ -5957,12 +6085,14 @@ impl Library {
         self.write_held_rows(cx);
     }
 
-    /// Drops unwritten local row removals from an earlier folder set and closes their toasts.
-    fn forget_local_held_rows(&mut self, cx: &mut Context<Self>) {
+    /// Closes Undo toasts for local row removals from an earlier folder set and writes them to
+    /// the shared playlist store immediately.
+    fn release_local_held_rows(&mut self, cx: &mut Context<Self>) {
         let local_epoch = self.epochs[Shelf::Local.slot()];
-        for toast in self.held_rows.forget_stale_local(local_epoch) {
+        for toast in self.held_rows.release_stale_local(local_epoch) {
             Toasts::close(toast, cx);
         }
+        self.write_held_rows(cx);
     }
 
     /// Lets the provider hear at once of the rows still held back from a playlist, closing their
@@ -8772,7 +8902,14 @@ mod tests {
         let new = TrackId::Local("b.flac".into());
         let at = queue.hold(id.clone(), None, 1, vec![old.clone()], |_| false);
         queue.items[at].stage = Stage::Shown(1);
-        queue.remap_local(|row| (row == &old).then(|| new.clone()));
+        let collided = ItemId::local("other");
+        queue.hold(collided.clone(), None, 1, vec![old.clone()], |_| false);
+        queue.remap_local(1, None, |playlist, row| {
+            (playlist == &id && row == &old).then(|| new.clone())
+        });
+        assert!(!queue.can_restore(&collided, 1, &new));
+        queue.reconcile(&collided, 1, &[bare(new.clone())]);
+        assert!(!queue.has_pending(&collided));
         assert!(
             queue
                 .reconcile(&id, 1, &[bare(new.clone())])
@@ -9015,16 +9152,17 @@ mod tests {
     }
 
     #[test]
-    fn held_queue_drops_streaming_on_account_switch_and_stale_local_on_rescan() {
+    fn held_queue_drops_streaming_on_account_switch_and_preserves_local_on_root_change() {
         let streaming = ItemId::provider("stream-mix");
         let local = ItemId::local("local-mix");
         let a = TrackId::from("a");
         let b = TrackId::Local("C:/music/b.flac".into());
+        let c = TrackId::Local("C:/music/c.flac".into());
         let mut queue = HeldQueue::default();
 
         let s = queue.hold(streaming.clone(), None, 1, vec![a], |_| false);
         queue.items[s].stage = Stage::Shown(30);
-        let l = queue.hold(local.clone(), None, 2, vec![b], |_| false);
+        let l = queue.hold(local.clone(), None, 2, vec![b.clone()], |_| false);
         queue.items[l].stage = Stage::Writing;
 
         // account switch drops streaming (closing toast 30) and re-queues local Writing -> Waiting
@@ -9033,11 +9171,69 @@ mod tests {
         assert!(!queue.has_pending(&streaming));
         assert!(queue.has_waiting());
 
-        // A scan of the same roots keeps the epoch. Changing roots drops the old hold.
-        assert!(queue.forget_stale_local(2).is_empty());
+        // a second streaming hold from an earlier account is dropped when stale waiting drains
+        let stale_stream = queue.hold(streaming.clone(), None, 1, vec![TrackId::from("x")], |_| {
+            false
+        });
+        assert_eq!(queue.items[stale_stream].stage, Stage::Waiting);
+
+        // changing local roots closes stale local Undo toasts, preserves the edit for the shared
+        // store, and keeps stale selections out of the new scan's epoch
+        let shown = queue.hold(local.clone(), None, 2, vec![c.clone()], |_| false);
+        let shown_id = queue.items[shown].id;
+        queue.items[shown].stage = Stage::Shown(40);
+        assert!(queue.release_stale_local(2).is_empty());
+        assert_eq!(queue.items[shown].stage, Stage::Shown(40));
+
+        let closed = queue.release_stale_local(3);
+        assert_eq!(closed, vec![40]);
+        assert_eq!(queue.items[shown].stage, Stage::Waiting);
+        assert!(queue.take_back_hold(shown_id, [2, 3]).is_none());
+
+        // stale waiting streaming holds drop, while stale-epoch local holds stay queued to write
+        queue.drop_stale_waiting([2, 3]);
+        assert!(!queue.has_pending(&streaming));
         assert!(queue.has_pending(&local));
-        let closed = queue.forget_stale_local(3);
-        assert!(closed.is_empty());
+        assert!(queue.provisional(super::Shelf::Local));
+
+        // under the new local epoch, stale holds do not affect counts, restore, reconcile, or remap
+        assert!(queue.withheld(&local, 3).is_empty());
+        assert_eq!(queue.withheld_count(&local, 3), 0);
+        assert!(!queue.can_restore(&local, 3, &b));
+        assert!(!queue.can_restore(&local, 3, &c));
+        let reconciled = queue.reconcile(&local, 3, &[]);
+        assert!(reconciled.rows.is_empty());
+        queue.remap_local(3, None, |_, _| {
+            Some(TrackId::Local("C:/music/moved.flac".into()))
+        });
+
+        let first = queue.start_next_waiting().expect("first local removal");
+        let first_id = queue.items[first].id;
+        assert_eq!(queue.requested.as_ref(), &[b]);
+        queue.finish(first_id).expect("first finished");
+
+        let second = queue.start_next_waiting().expect("second local removal");
+        let second_id = queue.items[second].id;
+        assert_eq!(queue.requested.as_ref(), &[c]);
+        queue.finish(second_id).expect("second finished");
         assert!(!queue.has_pending(&local));
+        assert!(!queue.provisional(super::Shelf::Local));
+    }
+
+    #[test]
+    fn stale_local_undo_refuses_restore_and_queues_write() {
+        let local = ItemId::local("local-mix");
+        let b = TrackId::Local("C:/music/b.flac".into());
+        let mut queue = HeldQueue::default();
+
+        let at = queue.hold(local.clone(), None, 1, vec![b.clone()], |_| false);
+        let hold_id = queue.items[at].id;
+        queue.items[at].stage = Stage::Shown(50);
+
+        assert!(queue.take_back_hold(hold_id, [0, 2]).is_none());
+        assert_eq!(queue.items[at].stage, Stage::Waiting);
+        assert!(queue.has_pending(&local));
+        let writing = queue.start_next_waiting().expect("queued for write");
+        assert_eq!(queue.items[writing].rows, vec![b]);
     }
 }
