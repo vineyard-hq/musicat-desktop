@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Filter albums and playlists to show only your favorite songs.
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Search from the title bar and press Enter to browse results by song, artist, album or playlist.
 - Sign in to Musicat in your browser and stay signed in between launches.
@@ -74,6 +75,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
 - Musicat now requires browser sign-in. Invite codes, uploads and the old shared song library have been retired.
 - Throttle inactive window moved out of Settings into settings.json, where `battery_saver` now takes a frame rate, such as `"battery_saver": 30`.
+- Song lists hide columns that are empty across the visible results.
 - Clearing the search in a song list scrolls back to the song you picked.
 - Local artist pages and the More by row of local albums list releases newest first instead of by name.
 - New Releases is no longer in the sidebar by default. Add it back from Customize panels.
@@ -83,6 +85,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Card grids keep their columns steady while sidebars slide.
+- Sidebars open and close at your chosen animation speed.
+- Drag past a text field’s edges to select text beyond the visible area.
+- Synced lyrics keep letters after “fi” and “fl” from overlapping.
+- Player controls stay in place when opening fullscreen in a narrow window.
 - Search puts an exact artist name ahead of an equally ranked song with the same title.
 - Escape closes Settings on the first press, and the keyboard works in Settings as soon as it opens.
 - Escape closes a dialog on the first press after picking from a menu or clicking away from one.

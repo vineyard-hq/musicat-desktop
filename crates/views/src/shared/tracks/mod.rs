@@ -311,9 +311,6 @@ pub(crate) struct TrackSource {
     table: Option<WeakEntity<TableState<TrackSource>>>,
     sieve: TrackSieve,
     spread: RefCell<Option<Spread>>,
-    /// Which columns hold anything, kept for the rows they were worked out for, since the table
-    /// asks for every column on each step of a resize.
-    filled: RefCell<Option<Filled>>,
     /// The first row the playing track sits on, kept for the rows and the track it was found for.
     playing: RefCell<Option<(Stamp, TrackId, Option<usize>)>>,
     /// Keys the Random sort, so the shuffle holds still until the page is opened again or
@@ -355,42 +352,6 @@ impl Stamp {
             extra: at(extra),
             last: at(last),
             ends: hasher.finish(),
-        }
-    }
-}
-
-/// The columns worked out for the rows `stamp` tells, by field bit: those asked about so far in
-/// `known`, and the ones among them that hold anything in `filled`.
-struct Filled {
-    stamp: Stamp,
-    known: u16,
-    filled: u16,
-}
-
-impl Filled {
-    /// What is known of `field` for rows that read as `stamp`.
-    fn of(this: &Option<Self>, stamp: Stamp, field: TrackField) -> Option<bool> {
-        let bit = 1 << field as u16;
-        this.as_ref()
-            .filter(|filled| filled.stamp == stamp && filled.known & bit != 0)
-            .map(|filled| filled.filled & bit != 0)
-    }
-
-    /// Notes whether `field` holds anything in rows that read as `stamp`.
-    fn note(this: &mut Option<Self>, stamp: Stamp, field: TrackField, any: bool) {
-        let bit = 1 << field as u16;
-        if this.as_ref().is_none_or(|filled| filled.stamp != stamp) {
-            *this = Some(Self {
-                stamp,
-                known: 0,
-                filled: 0,
-            });
-        }
-        if let Some(filled) = this {
-            filled.known |= bit;
-            if any {
-                filled.filled |= bit;
-            }
         }
     }
 }
@@ -448,7 +409,6 @@ impl TrackSource {
             table: None,
             sieve: TrackSieve::default(),
             spread: RefCell::new(None),
-            filled: RefCell::new(None),
             playing: RefCell::new(None),
             seed: RandomState::new(),
         }
@@ -584,12 +544,16 @@ impl TrackSource {
         }
     }
 
-    /// Whether any shelf with songs listed here is a catalog, so a favorites filter has
-    /// something to drop.
+    /// Whether a favorites filter has something to drop. An album or a playlist can hold songs
+    /// that are not favorites on any shelf, and a library page only when a catalog shelf has
+    /// songs listed here.
     fn starrable(&self, cx: &App) -> bool {
-        let Some(library) = self.is_liked.as_ref().filter(|_| self.shelved) else {
+        let Some(library) = self.is_liked.as_ref() else {
             return false;
         };
+        if !self.shelved {
+            return self.album.is_some() || self.playlist.is_some();
+        }
         let library = library.read(cx);
         [Shelf::Streaming, Shelf::Local].into_iter().any(|shelf| {
             library.shape(shelf).is_catalog() && !library.state(shelf).tracks().is_empty()
@@ -643,6 +607,11 @@ impl TrackSource {
             Numbering::Disc if sectioned => Some(track.track_number.to_string().into()),
             Numbering::Disc => Some(format!("{}.{}", disc(track), track.track_number).into()),
         }
+    }
+
+    /// Whether the Favorites only filter is on, so a change to the favorites changes the rows.
+    pub(crate) fn favorites_only(&self) -> bool {
+        self.sieve.favorites
     }
 
     fn starred(&self, track: &Track, cx: &App) -> bool {
@@ -1039,7 +1008,7 @@ impl TableSource for TrackSource {
 
     /// A list that comes in the order it was added shows no Date added column, even once a
     /// song added here has been stamped with today's date.
-    fn populated(&self, field: TrackField, cx: &App) -> bool {
+    fn populated(&self, field: TrackField, rows: &[usize], cx: &App) -> bool {
         if field == TrackField::AddedAt && self.provider.arrival(cx).is_some() {
             return false;
         }
@@ -1052,30 +1021,21 @@ impl TableSource for TrackSource {
                 .as_ref()
                 .is_some_and(|library| library.read(cx).dates_likes(LibraryPart::Tracks));
         }
-        let tracks = self.tracks(cx);
-        if tracks.is_empty() {
+        if rows.is_empty() {
             return field != TrackField::AddedAt || self.provider.dates_rows(cx);
         }
-
-        // a column nothing fills is read to its last row, so the answer is kept for the rows
-        let stamp = Stamp::of(tracks);
-        if let Some(any) = Filled::of(&self.filled.borrow(), stamp, field) {
-            return any;
+        let tracks = self.tracks(cx);
+        let mut shown = rows.iter().filter_map(|&row| tracks.get(row));
+        match field {
+            TrackField::Artists => shown.any(|track| !track.artists.is_empty()),
+            TrackField::Album => shown.any(|track| !track.album.is_empty()),
+            TrackField::Genre => shown.any(|track| !track.genres.is_empty()),
+            TrackField::AddedAt => shown.any(|track| self.provider.added_at(track, cx).is_some()),
+            TrackField::PlayedAt => shown.any(|track| track.added_at.is_some()),
+            TrackField::AddedBy => shown.any(|track| track.meta.added_by.is_some()),
+            TrackField::Plays => shown.any(|track| track.meta.playcount.is_some()),
+            _ => true,
         }
-        let any = match field {
-            TrackField::Artists => tracks.iter().any(|track| !track.artists.is_empty()),
-            TrackField::Album => tracks.iter().any(|track| !track.album.is_empty()),
-            TrackField::Genre => tracks.iter().any(|track| !track.genres.is_empty()),
-            TrackField::AddedAt => tracks
-                .iter()
-                .any(|track| self.provider.added_at(track, cx).is_some()),
-            TrackField::PlayedAt => tracks.iter().any(|track| track.added_at.is_some()),
-            TrackField::AddedBy => tracks.iter().any(|track| track.meta.added_by.is_some()),
-            TrackField::Plays => tracks.iter().any(|track| track.meta.playcount.is_some()),
-            _ => return true,
-        };
-        Filled::note(&mut self.filled.borrow_mut(), stamp, field, any);
-        any
     }
 
     fn directed(&self, field: TrackField) -> bool {
@@ -1083,11 +1043,11 @@ impl TableSource for TrackSource {
     }
 
     /// A list that comes in the order it was added sorts by Date added through that order.
-    fn sorts_by(&self, field: TrackField, cx: &App) -> bool {
+    fn sorts_by(&self, field: TrackField, populated: bool, cx: &App) -> bool {
         match field {
             TrackField::Random => true,
             TrackField::AddedAt if self.provider.arrival(cx).is_some() => true,
-            _ => self.populated(field, cx),
+            _ => populated,
         }
     }
 

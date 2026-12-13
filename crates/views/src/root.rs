@@ -1472,7 +1472,8 @@ impl Render for Root {
         // The welcome fills the window with no sidebar beside it, so the room it lays itself
         // out in is the whole window, whatever the workspace last left open.
         if show_sign_in {
-            Chrome::publish(Pixels::ZERO, Pixels::ZERO, Pixels::ZERO, cx);
+            let closed = (Pixels::ZERO, Pixels::ZERO);
+            Chrome::publish(closed, closed, Pixels::ZERO, cx);
         }
         self.follow_focus_fallback(cx);
 
