@@ -355,7 +355,6 @@ impl SettingsView {
                     .spoken("settings-sleep-value")
                     .flex_none()
                     .w(theme.metrics.cover * SLEEP_LABEL)
-                    .whitespace_nowrap()
                     .when(
                         super::Layout::of(window, cx).room().fits(ui::Room::Snug),
                         |label| label.text_right(),

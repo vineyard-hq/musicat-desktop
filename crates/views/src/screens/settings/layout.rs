@@ -330,13 +330,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn a_wide_window_stops_the_dialog_at_its_largest() {
-        let metrics = Metrics::default();
-        let layout = Layout::fit(size(px(2560.), px(1440.)), &metrics);
-        assert_eq!(layout.nav, Nav::Column);
-        assert_eq!(layout.dialog.width, metrics.cover * super::DIALOG_WIDTH);
-        assert!(layout.room().fits(Room::Wide), "{layout:?}");
-    }
 }

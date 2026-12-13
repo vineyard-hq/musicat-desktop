@@ -332,11 +332,16 @@ impl SettingsView {
             count => t!("settings-local-folder-count", count = count),
         };
 
+        let label = t!("settings-music-folders");
+        // Reserve the chevron and both gaps before giving the rest to the folder count.
+        let needed = Button::width([label.clone()], window, cx)
+            + cx.theme().metrics.pad * 2.
+            + ui::text_width(value.clone(), window);
         Button::new("music-folders")
-            .label(t!("settings-music-folders"))
-            .map(|row| match super::Layout::of(window, cx).room() {
-                Room::Tight => row.aria_description(value),
-                _ => row.detail(value),
+            .label(label)
+            .map(|row| match needed <= super::Layout::of(window, cx).width {
+                true => row.detail(value),
+                false => row.aria_description(value),
             })
             .drill(cx)
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::MusicFolders), cx))

@@ -281,6 +281,11 @@ impl EqualizerView {
         }
     }
 
+    /// A profile dialog or menu keeps the keyboard until it closes.
+    pub(crate) fn holds_keyboard(&self) -> bool {
+        self.naming.is_some() || self.popovers.any()
+    }
+
     /// Closes an open menu on escape. Returns false when none was open.
     pub(crate) fn escape(&mut self) -> bool {
         let open = self.popovers.any();

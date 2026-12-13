@@ -117,8 +117,7 @@ fn shared() -> Vec<KeyBinding> {
     let browsing = browsing();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let typing = format!("{SEARCH_CONTEXT} > {INPUT_CONTEXT}");
-    let settings =
-        format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{CHECKLIST_CONTEXT}");
+    let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT} && !{CHECKLIST_CONTEXT}");
 
     vec![
         KeyBinding::new("down", SelectNext, table),

@@ -76,7 +76,12 @@ impl SettingsModal {
         if view.grabbed || view.recording.is_some() || view.popovers.any() {
             return;
         }
-        let Some(page) = router::trail(cx).read(cx).current().settings_page() else {
+        let trail = router::trail(cx);
+        let current = trail.read(cx).current();
+        if matches!(current, Destination::Equalizer) && self.equalizer.read(cx).holds_keyboard() {
+            return;
+        }
+        let Some(page) = current.settings_page() else {
             return;
         };
         let tabs = Self::tabs(cx);
