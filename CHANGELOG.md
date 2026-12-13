@@ -58,6 +58,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Quick search shows up to seven suggestions to leave more of the page visible.
 - Manage your Musicat downloads and cached audio in Settings → Playback under Storage.
 - Logging out asks before deleting this device's downloads, cached audio and saved pages.
 - Search shows a more compact Best match with larger artwork and a three-song preview.
