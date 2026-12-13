@@ -437,6 +437,10 @@ impl TagEditor {
     /// The form steps through it from a field; the dialog steps through it from the checkbox,
     /// which sits outside the form, or from the dialog itself.
     fn tab_order(&self, cx: &App) -> Vec<FocusHandle> {
+        // while the tags load or after they fail no field is drawn, so the checkbox is all Tab finds
+        if !matches!(self.tags.read(cx).state(), TagState::Ready(_)) {
+            return vec![self.keep_dates.clone()];
+        }
         self.sheet
             .rows()
             .iter()
