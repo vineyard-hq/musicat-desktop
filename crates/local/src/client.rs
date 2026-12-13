@@ -1465,10 +1465,9 @@ impl TagEditing for LocalClient {
             .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
         let _saving = tags::saving();
         let plan = tags::Plan::of(path, &updated, keep_dates)?;
-        let album_tracks = match plan.date_changed {
-            true => self.album_track_paths(&track_id),
-            false => Vec::new(),
-        };
+        // A link to this file reads the same tags, so it sits in the same album and is found
+        // there whatever the edit changed.
+        let album_tracks = self.album_track_paths(&track_id);
         // The album's other files take the date before this one is saved, so a save that fails
         // part way leaves this file's date as it was, and trying the same save again still sees
         // the date change and carries it to every file.
@@ -1483,6 +1482,10 @@ impl TagEditing for LocalClient {
                     std::fs::canonicalize(sibling).ok().as_ref() == Some(target)
                 })
             });
+        let siblings = match plan.date_changed {
+            true => siblings,
+            false => Vec::new(),
+        };
         let mut written = Vec::new();
         let mut saved = Ok(());
         for sibling in siblings {
