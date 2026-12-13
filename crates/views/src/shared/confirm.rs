@@ -169,12 +169,7 @@ impl Confirm {
                             for id in ids {
                                 match files.delete_track_file(&id.to_string()).await {
                                     Ok(()) => deleted.push(id),
-                                    Err(error) => {
-                                        failed += 1;
-                                        log::warn!(
-                                            "local: cannot delete track file {id}: {error:#}"
-                                        );
-                                    }
+                                    Err(_) => failed += 1,
                                 }
                             }
                             (failed, deleted)
@@ -192,13 +187,14 @@ impl Confirm {
                                     .await;
                             }
                             if failed > 0 {
+                                log::warn!("local: some track files could not be deleted");
                                 cx.update(|cx| {
                                     Toasts::show(Outcome::Failed, "toast-local-delete-failed", cx);
                                 });
                             }
                         }
-                        Err(error) => {
-                            log::warn!("local: deletion task failed: {error}");
+                        Err(_) => {
+                            log::warn!("local: deletion task failed");
                             cx.update(|cx| {
                                 Toasts::show(Outcome::Failed, "toast-local-delete-failed", cx);
                             });
@@ -310,25 +306,12 @@ async fn reconcile_deleted(
         loop {
             let candidate = id.clone();
             match io
-                .spawn_blocking(move || {
-                    check_deleted_path(&candidate, |path| {
-                        Path::try_exists(path).inspect_err(|error| {
-                            log::warn!(
-                                "local: cannot verify deleted track file {candidate}: {error}"
-                            );
-                        })
-                    })
-                })
+                .spawn_blocking(move || check_deleted_path(&candidate, Path::try_exists))
                 .await
             {
                 Ok(PathState::Missing) => {}
                 Ok(PathState::Keep) => break,
-                Ok(PathState::Unresolved) => {
-                    unresolved.push(id);
-                    break;
-                }
-                Err(error) => {
-                    log::warn!("local: deletion reconciliation failed: {error}");
+                Ok(PathState::Unresolved) | Err(_) => {
                     unresolved.push(id);
                     break;
                 }
@@ -342,6 +325,7 @@ async fn reconcile_deleted(
         }
     }
     if !unresolved.is_empty() {
+        log::warn!("local: could not verify some deleted track files");
         cx.update(|cx| show_reconcile_failed(unresolved, library, playback, io, cx));
     }
 }
