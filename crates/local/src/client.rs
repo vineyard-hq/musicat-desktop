@@ -1471,17 +1471,14 @@ impl TagEditing for LocalClient {
         // The album's other files take the date before this one is saved, so a save that fails
         // part way leaves this file's date as it was, and trying the same save again still sees
         // the date change and carries it to every file.
-        // A sibling that is a link to this file would save it early through the link, so it is
-        // left to the save of the file itself, and counts as written once that succeeds.
-        let target = std::fs::canonicalize(path).ok();
+        // A sibling that is this file through a symbolic or a hard link would save it early, so
+        // it is left to the save of the file itself, and counts as written once that succeeds.
+        let file = |path: &Path| tags::identity(path).ok().map(|identity| identity.file);
+        let target = file(path);
         let (aliases, siblings): (Vec<_>, Vec<_>) = album_tracks
             .into_iter()
             .filter(|sibling| sibling != path)
-            .partition(|sibling| {
-                target.as_ref().is_some_and(|target| {
-                    std::fs::canonicalize(sibling).ok().as_ref() == Some(target)
-                })
-            });
+            .partition(|sibling| target.is_some() && file(sibling) == target);
         let siblings = match plan.date_changed {
             true => siblings,
             false => Vec::new(),

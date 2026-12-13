@@ -352,11 +352,18 @@ pub fn write_date(path: &Path, value: &str, keep_dates: bool) -> Result<()> {
 /// where it is instead, since a copy moved over one name would leave the others on the old tags;
 /// a decoder playing it may then stumble once.
 fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> Result<()> {
-    if links(path)? > 1 {
+    let draft = match identity(path)?.links > 1 {
+        true => None,
+        false => Draft::beside(path)?,
+    };
+    let Some(draft) = draft else {
         edit_in_place(path, &change)?;
-        return keep_times(path, path, times);
-    }
-    let draft = Draft::beside(path)?;
+        // the tags are saved by now, so dates that cannot be put back only cost the file its time
+        if let Err(error) = keep_times(path, path, times) {
+            log::warn!("local: {error:#}");
+        }
+        return Ok(());
+    };
     edit_in_place(&draft.path, &change)?;
     keep_times(&draft.path, path, times)?;
     draft.replace().with_context(|| {
@@ -379,15 +386,24 @@ fn keep_times(written: &Path, path: &Path, times: Option<FileTimes>) -> Result<(
         .with_context(|| format!("cannot keep the dates of {}", path.display()))
 }
 
-/// How many hard links the file at `path`, or the file a symbolic link there names, has.
-fn links(path: &Path) -> Result<u64> {
+/// Which file on disk a path leads to, after any symbolic link, and how many hard links it has.
+/// Two paths to one file, through a symbolic or a hard link, have the same `file`.
+pub struct Identity {
+    pub file: (u64, u64),
+    pub links: u64,
+}
+
+/// The [`Identity`] of the file at `path`.
+pub fn identity(path: &Path) -> Result<Identity> {
     let context = || format!("cannot read the links of {}", path.display());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        std::fs::metadata(path)
-            .map(|meta| meta.nlink())
-            .with_context(context)
+        let meta = std::fs::metadata(path).with_context(context)?;
+        Ok(Identity {
+            file: (meta.dev(), meta.ino()),
+            links: meta.nlink(),
+        })
     }
     #[cfg(windows)]
     {
@@ -402,12 +418,13 @@ fn links(path: &Path) -> Result<u64> {
         // pointer.
         unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
             .with_context(context)?;
-        Ok(u64::from(info.nNumberOfLinks))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = context;
-        Ok(1)
+        Ok(Identity {
+            file: (
+                u64::from(info.dwVolumeSerialNumber),
+                u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            ),
+            links: u64::from(info.nNumberOfLinks),
+        })
     }
 }
 
@@ -426,6 +443,10 @@ fn times_of(path: &Path) -> Result<FileTimes> {
     }
     if let Ok(accessed) = before.accessed() {
         times = times.set_accessed(accessed);
+    }
+    #[cfg(windows)]
+    if let Ok(created) = before.created() {
+        times = std::os::windows::fs::FileTimesExt::set_created(times, created);
     }
     Ok(times)
 }
@@ -477,8 +498,10 @@ impl Draft {
     /// Copies `path` beside the file it names, following a symbolic link so the link survives the
     /// move. The copy takes a name no file there has yet, so a file left by another program or an
     /// earlier crash is never touched. Its extension is the one `path` was found by, falling back
-    /// to the target's, since a link may be the only name that says the format.
-    fn beside(path: &Path) -> Result<Self> {
+    /// to the target's, since a link may be the only name that says the format. On Unix it answers
+    /// `None`, leaving no copy, when the copy could not keep the file's owner and group, since the
+    /// file's mode would then open it to another group.
+    fn beside(path: &Path) -> Result<Option<Self>> {
         let target = std::fs::canonicalize(path)
             .with_context(|| format!("cannot find {}", path.display()))?;
         let extension = path
@@ -528,6 +551,10 @@ impl Draft {
                 target,
             };
             let copied = File::open(&draft.target).and_then(|mut original| {
+                #[cfg(unix)]
+                if !carry_owner(&original, &copy)? {
+                    return Ok(false);
+                }
                 #[cfg(windows)]
                 carry_dacl(&original, &copy)?;
                 std::io::copy(&mut original, &mut copy)?;
@@ -535,13 +562,15 @@ impl Draft {
                 carry_attributes(&original, &copy)?;
                 #[cfg(target_os = "linux")]
                 mirror_acl(&original, &copy)?;
-                copy.set_permissions(original.metadata()?.permissions())
+                copy.set_permissions(original.metadata()?.permissions())?;
+                Ok(true)
             });
             // The handle closes before a failed copy is dropped, since Windows will not remove a
             // file this handle still holds without sharing.
             drop(copy);
-            copied.with_context(|| format!("cannot make a copy of {}", path.display()))?;
-            return Ok(draft);
+            let kept =
+                copied.with_context(|| format!("cannot make a copy of {}", path.display()))?;
+            return Ok(kept.then_some(draft));
         }
         anyhow::bail!("cannot find a free name for a copy of {}", path.display())
     }
@@ -572,6 +601,30 @@ pub(super) fn is_draft(path: &Path) -> bool {
 impl Drop for Draft {
     fn drop(&mut self) {
         std::fs::remove_file(&self.path).ok();
+    }
+}
+
+/// Gives `copy` the group of `original`, so the mode it takes next opens it to the same group as
+/// the file. Answers false when the copy can keep neither the file's owner nor its group, which a
+/// file owned by someone else or in a group this user is not in cannot.
+#[cfg(unix)]
+fn carry_owner(original: &File, copy: &File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let (from, to) = (original.metadata()?, copy.metadata()?);
+    if from.uid() != to.uid() {
+        return Ok(false);
+    }
+    if from.gid() == to.gid() {
+        return Ok(true);
+    }
+    // SAFETY: the descriptor is open for the duration of the call; an owner of -1 is left as is.
+    if unsafe { libc::fchown(copy.as_raw_fd(), libc::uid_t::MAX, from.gid()) } == 0 {
+        return Ok(true);
+    }
+    match std::io::Error::last_os_error() {
+        error if error.raw_os_error() == Some(libc::EPERM) => Ok(false),
+        error => Err(error),
     }
 }
 
