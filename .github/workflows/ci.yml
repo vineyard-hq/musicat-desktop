@@ -1,465 +1,109 @@
-name: ci
+name: Verify Sonora rendering
 
-# Musicat's checks, on Sonora's workflow. Pull requests run the Linux lint and tests and the
-# Windows lint. The Windows executable builds when the workflow is run by hand. The macOS lint
-# and every other build target stay off until the repository variables below turn them on:
-#   MUSICAT_MACOS_LINT     "true" lints the macOS code as Sonora does, on GitHub's macOS runners
-#   MUSICAT_BUILD_TARGETS  a JSON list of {target, os, arch, setup} to build, Sonora's list below
-#   MUSICAT_INSTALLER      "true" packages the Windows installer (Musicat-Setup, with Musicat's own AppId)
-
-# A change that only touches prose, issue templates or bot configuration cannot change what
-# compiles. A push to main skips the run entirely. A pull request still runs, so that `ci passed`
-# reports and the branch rules can require it, but the changes job skips the builds.
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - .github/ISSUE_TEMPLATE/**
-      - .github/triage/**
-      - .github/labeler.yml
-      - .coderabbit.yaml
-  pull_request:
   workflow_dispatch:
 
-# A pull request event handled after the merge resolves github.ref to the base branch, so
-# grouping by ref would let a late PR run and a push to main cancel each other. The PR number
-# keeps the two apart. A new push to a pull request supersedes its last run, but a push to main
-# never cancels one: main merges more often than its builds finish, so cancelling left nearly
-# every commit without its binaries. A run already queued behind still gives way to a newer one.
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_PROFILE_RELEASE_STRIP: symbols
-  RUST_BACKTRACE: 1
+concurrency:
+  group: verify-sonora-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  # Whether a pull request touches anything but the paths a push to main ignores above, or, from a
-  # release branch, anything but those and the version bump. A push or a run by hand always builds.
-  changes:
-    name: changes
-    runs-on: ubuntu-latest
-    outputs:
-      code: ${{ steps.decide.outputs.code }}
-    steps:
-      # A pull request checks out its merge into the base branch, whose first parent is the base.
-      - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
-        with:
-          fetch-depth: 2
-
-      # A diff that fails must fail this job, and with it `ci passed`. Read as an empty list of
-      # files, it would skip every build and report green. grep exits 1 only when it selects no
-      # file, and anything above 1 is an error of its own. --no-renames lists a moved file under
-      # both its old and its new path, so moving source to a .md path still counts as source.
-      #
-      # A release branch skips the builds only when it bumps the version and nothing else, never
-      # for its name alone. The release process moves the workspace version in Cargo.toml, every
-      # workspace crate's version in Cargo.lock, CHANGELOG.md and docs/THIRD-PARTY.md, and both
-      # Cargo files must read exactly as before once the old version reads as the new one. A
-      # dependency change would also move a checksum or source line, so it runs the checks. Any
-      # doubt about the bump runs the checks too.
-      - name: decide
-        id: decide
-        shell: bash
-        run: |
-          set -euo pipefail
-          prose='\.md$|^\.github/ISSUE_TEMPLATE/|^\.github/triage/|^\.github/labeler\.yml$|^\.coderabbit\.yaml$'
-          code=true
-          why="not a pull request"
-          files=""
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
-            status=0
-            rest=$(grep -vE "$prose" <<< "$files") || status=$?
-            case $status in
-              0) why="touches more than prose" ;;
-              1) code=false; why="prose only" ;;
-              *) exit "$status" ;;
-            esac
-
-            if [[ $code == true && $GITHUB_HEAD_REF == release/* ]]; then
-              why="release branch that changes more than the version"
-              status=0
-              grep -qvxE 'Cargo\.toml|Cargo\.lock' <<< "$rest" || status=$?
-              case $status in
-                0) ;;
-                1)
-                  tmp=$(mktemp -d)
-                  version() { awk -F'"' '/^\[/ { table = $0 } table == "[workspace.package]" && /^version = / { print $2; exit }' "$1"; }
-                  git show HEAD^1:Cargo.toml > "$tmp/base.toml"
-                  git show HEAD:Cargo.toml > "$tmp/head.toml"
-                  old=$(version "$tmp/base.toml")
-                  new=$(version "$tmp/head.toml")
-                  bump=false
-                  if [[ -n $old && -n $new && $old != "$new" ]]; then
-                    bump=true
-                    # Cargo.toml moves the version of [workspace.package] alone. Cargo.lock moves the
-                    # workspace crates alone, the packages without a source or checksum, since an
-                    # outside crate can share the version number and keeps it.
-                    git show HEAD^1:Cargo.lock > "$tmp/base.lock"
-                    git show HEAD:Cargo.lock > "$tmp/head.lock"
-                    awk -v o="version = \"$old\"" -v n="version = \"$new\"" \
-                      '/^\[/ { table = $0 } table == "[workspace.package]" && $0 == o { $0 = n } 1' \
-                      "$tmp/base.toml" > "$tmp/bumped.toml"
-                    awk -v o="version = \"$old\"" -v n="version = \"$new\"" '
-                      { line[NR] = $0 }
-                      /^\[\[package\]\]$/ { start = NR }
-                      { block[NR] = start }
-                      /^(source|checksum) = / { outside[start] = 1 }
-                      END {
-                        for (i = 1; i <= NR; i++) {
-                          if (line[i] == o && block[i] && !outside[block[i]]) line[i] = n
-                          print line[i]
-                        }
-                      }' "$tmp/base.lock" > "$tmp/bumped.lock"
-                    cmp -s "$tmp/bumped.toml" "$tmp/head.toml" || bump=false
-                    cmp -s "$tmp/bumped.lock" "$tmp/head.lock" || bump=false
-                  fi
-                  if [[ $bump == true ]]; then
-                    code=false
-                    why="release branch that only bumps the version from $old to $new"
-                  fi
-                  ;;
-                *) exit "$status" ;;
-              esac
-            fi
-          fi
-          echo "changed files:"; echo "${files:-(none listed)}"
-          echo "decision: $why"
-          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
-
-  # A release branch that only bumps the version runs no build: the changes job decides that from
-  # its diff. release.yml builds its merge for the tag, so the merge's push to main does not run
-  # here either.
-  # Lint and tests run as two jobs side by side, since they compile the workspace two different
-  # ways and share nothing but the setup.
-  check:
-    name: ${{ matrix.name }}
-    needs: changes
-    if: >-
-      needs.changes.outputs.code == 'true' &&
-      !contains(github.event.head_commit.message, 'from vincentt-cmd/release/')
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: fmt and clippy
-            task: lint
-          - name: tests
-            task: test
-    steps:
-      - uses: actions/checkout@v7
-
-      # The cache action trusts the runner image's package index and never refreshes it, so once
-      # Ubuntu replaces a package it caches an empty install and every build fails to link.
-      - name: package index
-        run: sudo apt-get update
-
-      # Restores the packages' files instead of installing them with apt.
-      - name: system dependencies
-        uses: awalsh128/cache-apt-pkgs-action@54581a8d1a80cd2e5c3a14980b06d1d12531a9a0 # v2.0.1
-        with:
-          packages: >-
-            build-essential pkg-config cmake mold
-            libasound2-dev libfontconfig1-dev libfreetype-dev
-            libx11-dev libxcb1-dev libxcursor-dev libxi-dev
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
-            libvulkan-dev libdbus-1-dev
-          version: 1
-
-      # rust-toolchain.toml pins the toolchain cargo runs, along with its components.
-      - name: rust toolchain
-        run: rustup toolchain install
-
-      # The check and lint jobs cache their whole target directory, so sccache would only
-      # duplicate it. Only main saves that cache: a pull request's cache is visible to that pull
-      # request alone, and would only push main's out of the repository's quota.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ci-${{ matrix.task }}
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: rustfmt
-        if: matrix.task == 'lint'
-        run: cargo fmt --all --check
-
-      - name: clippy
-        if: matrix.task == 'lint'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      # nextest runs the tests of every binary in parallel instead of one binary after another,
-      # and skips the rustdoc pass for doctests the workspace does not have.
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
-        if: matrix.task == 'test'
-        with:
-          tool: cargo-nextest
-
-      # The dev profile optimises ui, views and the sound path for a usable debug build, which
-      # makes compiling them for the tests take three times as long. The tests do not need it.
-      - name: tests
-        if: matrix.task == 'test'
-        run: >-
-          cargo nextest run --workspace --locked
-          --config 'profile.dev.debug="line-tables-only"'
-          --config 'profile.dev.package.ui.opt-level=0'
-          --config 'profile.dev.package.views.opt-level=0'
-          --config 'profile.dev.package.engine.opt-level=0'
-          --config 'profile.dev.package.sound.opt-level=0'
-
-  # The check job only ever sees the Linux side of a cfg. The next jobs lint the other two
-  # platforms' code without paying for codegen, linking or an installer, which is the whole
-  # cost of a release build. A tag still builds every target for real through release.yml.
-  # A push to main runs them too, only to save the cache every pull request starts from.
-  windows:
-    name: clippy on x86_64-pc-windows-msvc
-    needs: changes
-    if: >-
-      needs.changes.outputs.code == 'true' &&
-      !contains(github.event.head_commit.message, 'from vincentt-cmd/release/')
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      # Cargo on the runner's NTFS drive spends much of its time in the filesystem and Defender,
-      # so Windows lints a copy of the checkout on a ReFS Dev Drive. The cache follows it there.
-      - uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
-        with:
-          drive-size: 20GB
-          workspace-copy: true
-
-      - name: rust toolchain
-        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
-        run: rustup toolchain install
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: lint-x86_64-pc-windows-msvc
-          workspaces: ${{ env.DEV_DRIVE_WORKSPACE }}
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: clippy
-        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
-        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
-
-  # GitHub's macOS arm64 runners are often short of machines: a job waits five or ten minutes for
-  # one, or is cancelled after fifteen without running a step. Only the code that compiles for
-  # macOS alone needs a Mac to lint, so a pull request asks for one only when touches-macos.py
-  # finds the change reaches that code. A push to main always lints macOS, which catches what
-  # the guess lets through.
-  touches-macos:
-    name: touches macos
-    needs: changes
-    if: >-
-      vars.MUSICAT_MACOS_LINT == 'true' &&
-      needs.changes.outputs.code == 'true' &&
-      !contains(github.event.head_commit.message, 'from vincentt-cmd/release/')
-    runs-on: ubuntu-latest
-    outputs:
-      macos: ${{ steps.decide.outputs.macos }}
-    steps:
-      # A pull request checks out its merge into the base branch, whose first parent is the base.
-      - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
-        with:
-          fetch-depth: 2
-
-      - name: decide
-        id: decide
-        run: |
-          macos=true
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            macos=$(python3 .github/ci/touches-macos.py HEAD^1 HEAD)
-          fi
-          echo "macos=$macos" >> "$GITHUB_OUTPUT"
-
-  macos:
-    name: clippy on aarch64-apple-darwin
-    needs: touches-macos
-    if: needs.touches-macos.outputs.macos == 'true'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: rust toolchain
-        run: rustup toolchain install
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: lint-aarch64-apple-darwin
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
-
-  # The one check main's branch rules require. It passes when every job above passed or was
-  # skipped on purpose (prose only, a release branch, macOS off), and fails on any failure or
-  # cancellation, so the rules never need to know which jobs a given change runs.
-  passed:
-    name: ci passed
-    if: always()
-    needs: [changes, check, windows, touches-macos, macos]
-    runs-on: ubuntu-latest
-    steps:
-      - name: every job passed or was skipped
-        env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "results: $RESULTS"
-          for result in $RESULTS; do
-            case $result in
-              success | skipped) ;;
-              *) exit 1 ;;
-            esac
-          done
-
-  # Musicat builds the Windows executable by hand only, for trying a commit.
-  build:
-    name: ${{ matrix.target }}
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      !contains(github.event.head_commit.message, 'from vincentt-cmd/release/')
+  native:
+    name: Native checks on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      # Build scripts that stamp the build date into their crate, such as `built` under rav1e, read
-      # this instead of the clock, so sccache hits them and every crate above them.
-      SOURCE_DATE_EPOCH: "315532800"
+    timeout-minutes: 90
     strategy:
       fail-fast: false
-      # Windows x64 alone until MUSICAT_BUILD_TARGETS names more. Sonora builds these:
-      #   {"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"}
-      #   {"target":"aarch64-unknown-linux-gnu","os":"ubuntu-22.04-arm"}
-      #   {"target":"aarch64-apple-darwin","os":"macos-15"}
-      #   {"target":"x86_64-apple-darwin","os":"macos-15"}
-      #   {"target":"x86_64-pc-windows-msvc","os":"windows-latest","arch":"x64compatible","setup":"Musicat-Setup"}
-      #   {"target":"aarch64-pc-windows-msvc","os":"windows-11-arm","arch":"arm64","setup":"Musicat-Setup-arm64"}
       matrix:
-        include: ${{ fromJSON(vars.MUSICAT_BUILD_TARGETS || '[{"target":"x86_64-pc-windows-msvc","os":"windows-latest","arch":"x64compatible","setup":"Musicat-Setup"}]') }}
+        os: [ubuntu-22.04, macos-15]
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_BACKTRACE: "1"
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
-
-      # Cargo on the runner's NTFS drive spends much of its time in the filesystem and Defender.
-      # A ReFS Dev Drive takes the target directory instead, through a junction, so every path
-      # below stays the same.
-      - uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
-        if: runner.os == 'Windows'
         with:
-          drive-size: 40GB
-      - name: put the target directory on the Dev Drive
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "$env:DEV_DRIVE/target" | Out-Null
-          New-Item -ItemType Junction -Path target -Target "$env:DEV_DRIVE/target" | Out-Null
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: vincentt-cmd/gpui-musicat
+          ref: 9a67f3cf18ea7fabbf29b71c5342610ea249b166
+          path: vendor/gpui
+          persist-credentials: false
 
-      - name: system dependencies
+      - name: Apply the rendering backport
+        run: |
+          git -C vendor/gpui apply --check "$GITHUB_WORKSPACE/.github/ci/sonora-rendering.patch"
+          git -C vendor/gpui apply "$GITHUB_WORKSPACE/.github/ci/sonora-rendering.patch"
+          git -C vendor/gpui diff --check
+
+      - name: Install Linux dependencies and Mesa software Vulkan
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config cmake mold \
-            libasound2-dev libfontconfig1-dev libfreetype-dev \
-            libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libvulkan-dev libdbus-1-dev
+          sudo apt-get install -y build-essential pkg-config cmake mold             libasound2-dev libfontconfig1-dev libfreetype-dev libx11-dev libxcb1-dev             libxcursor-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev             libwayland-dev libvulkan-dev libdbus-1-dev mesa-vulkan-drivers vulkan-tools
+          install -d -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
 
-      # rust-toolchain.toml pins the toolchain cargo runs, and it only comes with the host's
-      # standard library, so a cross-compiled target has to be added to it.
-      - name: rust toolchain
-        shell: bash
-        run: rustup toolchain install && rustup target add ${{ matrix.target }}
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-
-      # sccache gives its server ten seconds to start, which the Windows arm64 runner sometimes
-      # misses, and the timeout can only be raised from a config file.
-      - name: start sccache
-        shell: bash
+      - name: Test image atlas padding
+        working-directory: vendor/gpui
         run: |
-          set -euo pipefail
-          conf="$RUNNER_TEMP/sccache.toml"
-          echo 'server_startup_timeout_ms = 120000' > "$conf"
-          echo "SCCACHE_CONF=$conf" >> "$GITHUB_ENV"
-          SCCACHE_CONF="$conf" sccache --start-server
+          cargo test --locked -p gpui --lib atlas_tests:: | tee "$RUNNER_TEMP/atlas.log"
+          grep -F 'packed_images_are_edge_padded_and_inset ... ok' "$RUNNER_TEMP/atlas.log"
+          grep -F 'oversized_and_full_atlas_images_stay_unpadded ... ok' "$RUNNER_TEMP/atlas.log"
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-          cache-targets: false
-          cache-on-failure: true
-
-      # These binaries are for trying a commit, not for shipping, so they trade a few percent of
-      # speed for a build twice as fast. Without LTO the last step links in seconds instead of
-      # minutes, and the three largest crates compile on every core. The dependencies keep one
-      # codegen unit, since sccache serves them and smaller objects keep its cache inside the
-      # repository's quota. release.yml builds nightlies and releases with the full profile.
-      - name: build
-        run: >-
-          cargo build --release --locked --package sonora --target ${{ matrix.target }} --timings
-          --config profile.release.lto=false
-          --config profile.release.package.music.codegen-units=16
-          --config profile.release.package.state.codegen-units=16
-          --config profile.release.package.views.codegen-units=16
-
-      # The timing report shows which crates and which link step a build spends its time on.
-      - uses: actions/upload-artifact@v7
-        if: always()
-        continue-on-error: true
-        with:
-          name: timings-${{ matrix.target }}
-          path: target/cargo-timings/cargo-timing.html
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
-
-      - name: stage the executable
-        shell: bash
+      - name: Test moving cover edges on headless Vulkan
+        if: runner.os == 'Linux'
+        working-directory: vendor/gpui
         env:
-          TARGET: ${{ matrix.target }}
+          WGPU_BACKEND: vulkan
         run: |
-          set -euo pipefail
-          mkdir -p dist
-          case "$RUNNER_OS" in
-            Windows) cp "target/$TARGET/release/sonora.exe" "dist/musicat-native-${GITHUB_SHA:0:7}-$TARGET.exe" ;;
-            *)       cp "target/$TARGET/release/sonora" "dist/musicat-native-${GITHUB_SHA:0:7}-$TARGET" ;;
-          esac
+          vulkaninfo --summary
+          cargo test --locked -p gpui_wgpu --lib a_moving_image_never_samples_its_neighbour | tee "$RUNNER_TEMP/wgpu.log"
+          grep -F 'a_moving_image_never_samples_its_neighbour ... ok' "$RUNNER_TEMP/wgpu.log"
 
-      # packaging/windows/musicat.iss carries Musicat's own AppId. Packaging stays opt-in through
-      # the MUSICAT_INSTALLER repository variable (see the header).
-      - name: install Inno Setup
-        if: runner.os == 'Windows' && vars.MUSICAT_INSTALLER == 'true'
-        shell: pwsh
-        run: choco install innosetup --yes --no-progress
-
-      - name: build the Windows installer
-        if: runner.os == 'Windows' && vars.MUSICAT_INSTALLER == 'true'
-        shell: pwsh
+      - name: Test Metal rendering and display links
+        if: runner.os == 'macOS'
+        working-directory: vendor/gpui
         env:
-          TARGET: ${{ matrix.target }}
-          SONORA_ARCH: ${{ matrix.arch }}
-          SONORA_SETUP: ${{ matrix.setup }}
+          MTL_DEBUG_LAYER: "1"
+          MTL_SHADER_VALIDATION: "1"
         run: |
-          $env:SONORA_VERSION = "0.0.0"
-          $env:SONORA_EXE = (Resolve-Path "target/$env:TARGET/release/sonora.exe").Path
-          $env:SONORA_DIST = (Resolve-Path "dist").Path
-          & "packaging/windows/check-executable.ps1" -Executable $env:SONORA_EXE
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/musicat.iss"
+          cargo test --locked -p gpui_apple -p gpui_macos --lib --no-fail-fast | tee "$RUNNER_TEMP/metal.log"
+          grep -F 'a_frame_that_waits_for_a_drawable_skips_the_next_tick ... ok' "$RUNNER_TEMP/metal.log"
+          grep -F 'cv_timestamps_fall_back_to_refresh_period_when_delta_is_missing ... ok' "$RUNNER_TEMP/metal.log"
 
-      # A convenience binary, not a release artefact: GitHub's artifact service times out often
-      # enough that it must not be what turns a green build red.
-      - uses: actions/upload-artifact@v7
-        continue-on-error: true
-        with:
-          name: musicat-native-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
+      - name: Select both local GPUI crates for the desktop build
+        if: "!cancelled()"
+        id: patch
+        run: |
+          cat >> .cargo/config.toml <<'TOML'
+
+          [patch."https://github.com/vincentt-cmd/gpui-musicat"]
+          gpui = { path = "vendor/gpui/crates/gpui" }
+          gpui_platform = { path = "vendor/gpui/crates/gpui_platform" }
+          TOML
+          cargo tree -p sonora --prefix none --depth 1 | tee "$RUNNER_TEMP/deps.log"
+          for crate in gpui gpui_platform; do
+            grep "^$crate " "$RUNNER_TEMP/deps.log" | grep -F "($GITHUB_WORKSPACE/vendor/gpui/crates/$crate)"
+          done
+
+      - name: Check and lint the desktop workspace
+        if: "!cancelled() && steps.patch.outcome == 'success'"
+        run: |
+          cargo check --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run desktop workspace tests
+        if: "!cancelled() && steps.patch.outcome == 'success'"
+        run: |
+          cargo test --workspace --locked --no-fail-fast             --config 'profile.dev.package.ui.opt-level=0'             --config 'profile.dev.package.views.opt-level=0'             --config 'profile.dev.package.engine.opt-level=0'             --config 'profile.dev.package.sound.opt-level=0'

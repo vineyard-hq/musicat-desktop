@@ -1,0 +1,1167 @@
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index e4219c7..4dbc15d 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1995,6 +1995,11 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
+                         let tile = self.backend.insert(kind, padded_size, &padded)?;
+                         inset_tile(tile, SVG_TILE_PADDING)
+                     }
++                    AtlasKey::Image(_) if packs_with_border(size) => {
++                        let (padded_size, padded) = pad_image(size, &bytes);
++                        let tile = self.backend.insert(kind, padded_size, &padded)?;
++                        inset_tile(tile, IMAGE_TILE_PADDING)
++                    }
+                     _ => self.backend.insert(kind, size, &bytes)?,
+                 };
+                 entry.insert(tile);
+@@ -2037,6 +2042,62 @@ fn pad_alpha_mask(size: Size<DevicePixels>, bytes: &[u8]) -> (Size<DevicePixels>
+     (padded_size, padded)
+ }
+ 
++/// Texels kept around every packed image tile, each a copy of the image's nearest edge texel. An
++/// image drawn scaled or at a fractional offset makes the linear sampler read up to one texel past
++/// the tile's edge, which would otherwise blend in the image packed next to it. Copies of the edge
++/// keep the border as opaque as the image, where transparent texels would fade it.
++const IMAGE_TILE_PADDING: i32 = 1;
++
++/// The default atlas side every backend packs smaller images into. An image that already fills a
++/// default-sized texture on both sides, or exceeds it on either side, gets its own texture or
++/// keeps fitting up to the largest texture the device allows without overflowing it.
++const PACKED_IMAGE_SIDE: i32 = 1024;
++
++/// Whether an image of `size` can be packed beside others in a default-sized atlas and so needs a
++/// border.
++fn packs_with_border(size: Size<DevicePixels>) -> bool {
++    size.width.0.min(size.height.0) < PACKED_IMAGE_SIDE
++        && size.width.0.max(size.height.0) <= PACKED_IMAGE_SIDE
++}
++
++/// Copies a four-bytes-per-texel image into the middle of a buffer that is
++/// [`IMAGE_TILE_PADDING`] larger on every side, filling the border with its edge texels.
++fn pad_image(size: Size<DevicePixels>, bytes: &[u8]) -> (Size<DevicePixels>, Vec<u8>) {
++    const TEXEL: usize = 4;
++    let width = size.width.0.max(0) as usize;
++    let height = size.height.0.max(0) as usize;
++    let pad = IMAGE_TILE_PADDING as usize;
++    let padded_width = width + 2 * pad;
++    let padded_height = height + 2 * pad;
++    let stride = padded_width * TEXEL;
++    let mut padded = vec![0u8; stride * padded_height];
++    if width > 0 && height > 0 {
++        for (row, source) in bytes.chunks_exact(width * TEXEL).take(height).enumerate() {
++            let line = &mut padded[(row + pad) * stride..(row + pad + 1) * stride];
++            line[pad * TEXEL..(pad + width) * TEXEL].copy_from_slice(source);
++            let (first, last) = (&source[..TEXEL], &source[(width - 1) * TEXEL..]);
++            for texel in 0..pad {
++                line[texel * TEXEL..(texel + 1) * TEXEL].copy_from_slice(first);
++                let right = pad + width + texel;
++                line[right * TEXEL..(right + 1) * TEXEL].copy_from_slice(last);
++            }
++        }
++        for row in 0..pad {
++            padded.copy_within(pad * stride..(pad + 1) * stride, row * stride);
++            let bottom = pad + height + row;
++            padded.copy_within(
++                (pad + height - 1) * stride..(pad + height) * stride,
++                bottom * stride,
++            );
++        }
++    }
++    let padded_size = Size {
++        width: DevicePixels(padded_width as i32),
++        height: DevicePixels(padded_height as i32),
++    };
++    (padded_size, padded)
++}
++
+ /// Shrinks a tile allocated with `padding` texels on every side to the content inside them.
+ fn inset_tile(tile: AtlasTile, padding: i32) -> AtlasTile {
+     AtlasTile {
+@@ -3860,6 +3921,7 @@ mod atlas_tests {
+     struct RecordingAtlasBackend {
+         insert_calls: u32,
+         fail_next_insert: bool,
++        inserted: Vec<(Size<DevicePixels>, Vec<u8>)>,
+         removed_tiles: Vec<AtlasTile>,
+     }
+ 
+@@ -3868,12 +3930,13 @@ mod atlas_tests {
+             &mut self,
+             kind: AtlasTextureKind,
+             size: Size<DevicePixels>,
+-            _bytes: &[u8],
++            bytes: &[u8],
+         ) -> Result<AtlasTile> {
+             self.insert_calls += 1;
+             if std::mem::take(&mut self.fail_next_insert) {
+                 anyhow::bail!("backend failed");
+             }
++            self.inserted.push((size, bytes.to_vec()));
+             Ok(AtlasTile {
+                 texture_id: AtlasTextureId { index: 0, kind },
+                 tile_id: TileId(self.insert_calls),
+@@ -3963,6 +4026,93 @@ mod atlas_tests {
+         assert_eq!(state.backend.removed_tiles, vec![tile]);
+         Ok(())
+     }
++
++    #[test]
++    fn packed_images_are_edge_padded_and_inset() -> Result<()> {
++        let mut state = AtlasState::new(RecordingAtlasBackend::default());
++        let a = [10, 20, 30, 40];
++        let b = [50, 60, 70, 80];
++        let c = [90, 100, 110, 120];
++        let d = [130, 140, 150, 160];
++        let mut source = Vec::with_capacity(4 * 4);
++        for texel in [a, b, c, d] {
++            source.extend_from_slice(&texel);
++        }
++        let image_size = Size {
++            width: DevicePixels(2),
++            height: DevicePixels(2),
++        };
++
++        let tile = state
++            .get_or_insert_with(image_key(1), &mut || {
++                Ok(Some((image_size, Cow::Borrowed(&source))))
++            })?
++            .context("builder should produce a tile")?;
++
++        assert_eq!(tile.padding, IMAGE_TILE_PADDING as u32);
++        assert_eq!(
++            tile.bounds,
++            Bounds {
++                origin: Point {
++                    x: DevicePixels(IMAGE_TILE_PADDING),
++                    y: DevicePixels(IMAGE_TILE_PADDING),
++                },
++                size: image_size,
++            }
++        );
++
++        let (uploaded_size, uploaded_bytes) = &state.backend.inserted[0];
++        assert_eq!(
++            *uploaded_size,
++            Size {
++                width: DevicePixels(4),
++                height: DevicePixels(4),
++            }
++        );
++        let mut expected = Vec::with_capacity(16 * 4);
++        for texel in [a, a, b, b, a, a, b, b, c, c, d, d, c, c, d, d] {
++            expected.extend_from_slice(&texel);
++        }
++        assert_eq!(uploaded_bytes, &expected);
++        Ok(())
++    }
++
++    #[test]
++    fn oversized_and_full_atlas_images_stay_unpadded() -> Result<()> {
++        let mut state = AtlasState::new(RecordingAtlasBackend::default());
++        let packed_cover = Size {
++            width: DevicePixels(640),
++            height: DevicePixels(640),
++        };
++        let packed_banner = Size {
++            width: DevicePixels(PACKED_IMAGE_SIDE),
++            height: DevicePixels(512),
++        };
++        let full_atlas = Size {
++            width: DevicePixels(PACKED_IMAGE_SIDE),
++            height: DevicePixels(PACKED_IMAGE_SIDE),
++        };
++        let oversized = Size {
++            width: DevicePixels(16384),
++            height: DevicePixels(512),
++        };
++
++        assert!(packs_with_border(packed_cover));
++        assert!(packs_with_border(packed_banner));
++        assert!(!packs_with_border(full_atlas));
++        assert!(!packs_with_border(oversized));
++
++        let tile = state
++            .get_or_insert_with(image_key(1), &mut || {
++                Ok(Some((full_atlas, Cow::Borrowed(&[]))))
++            })?
++            .context("builder should produce a tile")?;
++        assert_eq!(tile.padding, 0);
++        assert_eq!(tile.bounds.origin, Point::default());
++        assert_eq!(tile.bounds.size, full_atlas);
++        assert_eq!(state.backend.inserted[0].0, full_atlas);
++        Ok(())
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/gpui_apple/Cargo.toml b/crates/gpui_apple/Cargo.toml
+index 81d0bea..15ceea5 100644
+--- a/crates/gpui_apple/Cargo.toml
++++ b/crates/gpui_apple/Cargo.toml
+@@ -51,6 +51,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
+     "std",
+     "block2",
+     "dispatch2",
++    "objc2-core-foundation",
+     "MTLAllocation",
+     "MTLBlitCommandEncoder",
+     "MTLBuffer",
+diff --git a/crates/gpui_apple/src/display_link.rs b/crates/gpui_apple/src/display_link.rs
+index 8d1ede1..7812e0d 100644
+--- a/crates/gpui_apple/src/display_link.rs
++++ b/crates/gpui_apple/src/display_link.rs
+@@ -7,6 +7,11 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonMod
+ use objc2_quartz_core::{
+     CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
+ };
++use std::{
++    cell::Cell,
++    ops::Range,
++    time::{Duration, Instant},
++};
+ 
+ struct MetalDisplayLinkDelegateIvars {
+     callback: Box<dyn Fn(&CAMetalDisplayLinkUpdate)>,
+@@ -102,3 +107,302 @@ impl Drop for MetalFrameSource {
+         self.link.invalidate();
+     }
+ }
++
++/// When the frame a tick draws is due on screen.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct FrameDeadline {
++    /// The tick's refresh interval.
++    pub interval: Duration,
++    /// The tick's target time, when the display shows the next frame.
++    pub due: Instant,
++}
++
++impl FrameDeadline {
++    /// Computes a tick's deadline from display-link timestamps in seconds,
++    /// given the current clock time `now` in the same domain and the
++    /// `Instant` read with it. `None` if no positive interval is reported.
++    pub fn new(
++        timestamp: f64,
++        target_timestamp: f64,
++        duration: f64,
++        now: f64,
++        now_instant: Instant,
++    ) -> Option<Self> {
++        let interval = positive_seconds(target_timestamp - timestamp)
++            .or_else(|| positive_seconds(duration))?;
++        let left = positive_seconds(target_timestamp - now).unwrap_or_default();
++        Some(Self {
++            interval,
++            due: now_instant + left,
++        })
++    }
++}
++
++/// Tracks whether a frame waited in `nextDrawable` long enough to indicate a
++/// backed-up present queue, and schedules a single skipped tick so the queue
++/// can drain.
++#[derive(Default)]
++pub struct PresentQueuePacing {
++    /// Whether GPUI has presented since the last tick that wasn't skipped
++    /// began.
++    presented: Cell<bool>,
++    /// The deadline of the tick that ran last.
++    deadline: Cell<Option<FrameDeadline>>,
++    /// Whether the next tick draws nothing, so the present queue drains.
++    skip_tick: Cell<bool>,
++}
++
++impl PresentQueuePacing {
++    /// Resets pacing state when the display link stops.
++    pub fn stop(&self) {
++        self.presented.set(false);
++        self.deadline.set(None);
++        self.skip_tick.set(false);
++    }
++
++    /// Starts a tick with its computed deadline and clears the presented flag.
++    pub fn begin_frame(&self, deadline: Option<FrameDeadline>) {
++        self.presented.set(false);
++        self.deadline.set(deadline);
++    }
++
++    /// Records that GPUI presented a frame during the current tick.
++    pub fn did_present(&self) {
++        self.presented.set(true);
++    }
++
++    /// Whether this tick should draw nothing so the present queue can drain,
++    /// leaving GPUI's frame request to the tick after it. Clears the skip.
++    pub fn take_skip_tick(&self) -> bool {
++        self.skip_tick.take()
++    }
++
++    /// Once the present queue holds a frame more than usual, only a refresh
++    /// without a present can empty it, and a continuously redrawing window
++    /// never has one: every frame blocks in `nextDrawable` until the tick's
++    /// target time. So a frame that waited longer than half the time left
++    /// until the target, and at least a quarter of a refresh, makes the next
++    /// tick draw nothing.
++    pub fn did_wait_for_drawable(&self, wait: Range<Instant>, gpu_time: Option<Duration>) {
++        if !self.presented.get() {
++            return;
++        }
++        let Some(deadline) = self.deadline.get() else {
++            return;
++        };
++        // A GPU that needs more than a refresh per frame can't finish a frame
++        // every refresh, so frames wait for drawables however short the queue
++        // is, and skipping a tick would only drop a frame.
++        if gpu_time.is_some_and(|gpu_time| gpu_time > deadline.interval) {
++            return;
++        }
++        // A frame that finds every drawable in flight waits until the target
++        // time, while one with a drawable to spare gets it within a fraction
++        // of a millisecond. Counting at least half a refresh as left keeps a
++        // frame whose CPU work ran up to or past the target from skipping a
++        // tick after a short wait.
++        let left = deadline.due.saturating_duration_since(wait.start);
++        let threshold = left.max(deadline.interval / 2) / 2;
++        if wait.end.saturating_duration_since(wait.start) > threshold {
++            self.skip_tick.set(true);
++        }
++    }
++}
++
++fn positive_seconds(seconds: f64) -> Option<Duration> {
++    Duration::try_from_secs_f64(seconds)
++        .ok()
++        .filter(|duration| !duration.is_zero())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const REFRESH_120_HZ: Duration = Duration::from_nanos(8_333_333);
++
++    #[derive(Debug, PartialEq)]
++    enum Tick {
++        Skipped,
++        Ran,
++    }
++
++    /// A tick at 120 Hz, driven the way the macOS backend drives it. `frame`
++    /// is when GPUI's frame asked for a drawable, from the tick's start, and
++    /// how long it waited, in microseconds; `None` if GPUI drew nothing. The
++    /// last frame that finished rendering took 0.5 ms on the GPU.
++    fn tick(pacing: &PresentQueuePacing, frame: Option<(u64, u64)>) -> Tick {
++        tick_after_gpu(pacing, frame, 500)
++    }
++
++    /// Like [`tick`], after a frame that took `gpu_us` on the GPU.
++    fn tick_after_gpu(pacing: &PresentQueuePacing, frame: Option<(u64, u64)>, gpu_us: u64) -> Tick {
++        if pacing.take_skip_tick() {
++            return Tick::Skipped;
++        }
++        let start = Instant::now();
++        pacing.begin_frame(Some(FrameDeadline {
++            interval: REFRESH_120_HZ,
++            due: start + REFRESH_120_HZ,
++        }));
++        if let Some((asked_us, wait_us)) = frame {
++            pacing.did_present();
++            let asked = start + Duration::from_micros(asked_us);
++            pacing.did_wait_for_drawable(
++                asked..asked + Duration::from_micros(wait_us),
++                Some(Duration::from_micros(gpu_us)),
++            );
++        }
++        Tick::Ran
++    }
++
++    #[test]
++    fn a_frame_that_waits_for_a_drawable_skips_the_next_tick() {
++        let pacing = PresentQueuePacing::default();
++
++        assert_eq!(tick(&pacing, Some((500, 200))), Tick::Ran);
++        // Less than half the 7.8 ms left until the target time.
++        assert_eq!(tick(&pacing, Some((500, 3_000))), Tick::Ran);
++        assert_eq!(
++            tick(&pacing, Some((500, 200))),
++            Tick::Ran,
++            "the tick after a short wait draws"
++        );
++        // The present queue holds a frame more than usual, so every drawable
++        // is in flight and the frame waits until the target time.
++        assert_eq!(tick(&pacing, Some((500, 7_800))), Tick::Ran);
++        assert_eq!(
++            tick(&pacing, None),
++            Tick::Skipped,
++            "the tick after a wait until the target draws nothing, so the queue drains"
++        );
++        assert_eq!(
++            tick(&pacing, Some((500, 200))),
++            Tick::Ran,
++            "the tick after it draws the pending frame"
++        );
++        assert_eq!(tick(&pacing, Some((500, 200))), Tick::Ran);
++    }
++
++    #[test]
++    fn a_frame_with_long_cpu_work_skips_after_waiting_out_the_refresh() {
++        let pacing = PresentQueuePacing::default();
++
++        // Every drawable is in flight, so a frame that asks 6 ms into the
++        // tick waits the 2.3 ms left until the target time.
++        assert_eq!(tick(&pacing, Some((6_000, 2_300))), Tick::Ran);
++        assert_eq!(tick(&pacing, None), Tick::Skipped);
++
++        // A frame that asks for a drawable past the target time.
++        assert_eq!(tick(&pacing, Some((9_000, 1_000))), Tick::Ran);
++        assert_eq!(
++            tick(&pacing, Some((500, 200))),
++            Tick::Ran,
++            "the tick after a frame late on the CPU and a short wait draws"
++        );
++    }
++
++    #[test]
++    fn a_gpu_bound_window_does_not_skip_ticks() {
++        let pacing = PresentQueuePacing::default();
++
++        // Each frame takes the GPU 9 ms, more than a refresh, so every frame
++        // waits for a drawable with nothing queued ahead of it.
++        let ticks: Vec<Tick> = (0..6)
++            .map(|_| tick_after_gpu(&pacing, Some((500, 7_800)), 9_000))
++            .collect();
++        assert_eq!(
++            ticks,
++            [
++                Tick::Ran,
++                Tick::Ran,
++                Tick::Ran,
++                Tick::Ran,
++                Tick::Ran,
++                Tick::Ran
++            ]
++        );
++    }
++
++    #[test]
++    fn a_fast_gpu_skips_after_every_long_wait() {
++        let pacing = PresentQueuePacing::default();
++
++        let ticks: Vec<Tick> = (0..6).map(|_| tick(&pacing, Some((500, 7_800)))).collect();
++        assert_eq!(
++            ticks,
++            [
++                Tick::Ran,
++                Tick::Skipped,
++                Tick::Ran,
++                Tick::Skipped,
++                Tick::Ran,
++                Tick::Skipped
++            ]
++        );
++    }
++
++    #[test]
++    fn a_tick_that_did_not_present_ignores_an_earlier_wait() {
++        let pacing = PresentQueuePacing::default();
++        let start = Instant::now();
++
++        pacing.begin_frame(Some(FrameDeadline {
++            interval: REFRESH_120_HZ,
++            due: start + REFRESH_120_HZ,
++        }));
++        pacing.did_wait_for_drawable(start..start + Duration::from_millis(8), None);
++        assert!(!pacing.take_skip_tick());
++    }
++
++    #[test]
++    fn stopping_clears_a_pending_skip() {
++        let pacing = PresentQueuePacing::default();
++
++        assert_eq!(tick(&pacing, Some((500, 7_800))), Tick::Ran);
++        pacing.stop();
++        assert_eq!(
++            tick(&pacing, Some((500, 200))),
++            Tick::Ran,
++            "a restarted link draws on its first tick"
++        );
++    }
++
++    #[test]
++    fn a_tick_deadline_comes_from_its_target_time() {
++        let now = Instant::now();
++        // Seconds exact in binary: a 7.8125 ms refresh at a reduced frame
++        // rate, while `duration` reports the display's fastest, 3.90625 ms.
++        assert_eq!(
++            FrameDeadline::new(1.0, 1.0078125, 0.00390625, 1.001953125, now),
++            Some(FrameDeadline {
++                interval: Duration::from_nanos(7_812_500),
++                due: now + Duration::from_nanos(5_859_375),
++            })
++        );
++        assert_eq!(
++            FrameDeadline::new(1.0, 1.0, 0.00390625, 1.0, now).map(|deadline| deadline.interval),
++            Some(Duration::from_nanos(3_906_250)),
++            "without a target time after the timestamp, `duration` gives the interval"
++        );
++        assert_eq!(
++            FrameDeadline::new(1.0, 1.0078125, 0.00390625, 1.5, now).map(|deadline| deadline.due),
++            Some(now),
++            "a tick past its target time is due at once"
++        );
++        assert_eq!(
++            FrameDeadline::new(0.0, 0.0, 0.0, 1.0, now),
++            None,
++            "a link that hasn't fired reports no interval"
++        );
++
++        let pacing = PresentQueuePacing::default();
++        pacing.begin_frame(None);
++        pacing.did_present();
++        pacing.did_wait_for_drawable(now..now + Duration::from_millis(8), None);
++        assert!(
++            !pacing.take_skip_tick(),
++            "without a deadline, a long wait doesn't skip a tick"
++        );
++    }
++}
+diff --git a/crates/gpui_apple/src/metal_renderer.rs b/crates/gpui_apple/src/metal_renderer.rs
+index bf9ac26..9b19712 100644
+--- a/crates/gpui_apple/src/metal_renderer.rs
++++ b/crates/gpui_apple/src/metal_renderer.rs
+@@ -40,7 +40,10 @@ use std::{
+     mem::MaybeUninit,
+     ops::Range,
+     ptr, slice,
+-    sync::Arc,
++    sync::{
++        Arc,
++        atomic::{AtomicU64, Ordering},
++    },
+     time::{Duration, Instant},
+ };
+ 
+@@ -183,6 +186,12 @@ pub struct MetalRenderer {
+     opaque: bool,
+     /// Whether the last scene drawn to the layer let native views show through it.
+     shows_native_views: bool,
++    /// When the last `draw` asked `nextDrawable` for a drawable and when it
++    /// got one, or `None` if it got none or used a display link's drawable.
++    drawable_wait: Option<Range<Instant>>,
++    /// GPU time of the last frame `draw` rendered that finished, in
++    /// nanoseconds; zero until one has. Written by its completion handler.
++    last_gpu_time: Arc<AtomicU64>,
+     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+@@ -554,6 +563,8 @@ impl MetalRenderer {
+             is_unified_memory,
+             opaque,
+             shows_native_views: false,
++            drawable_wait: None,
++            last_gpu_time: Arc::default(),
+             command_queue,
+             path_tiles_pipeline_state,
+             shadows_pipeline_state,
+@@ -650,6 +661,20 @@ impl MetalRenderer {
+         self.presents_with_transaction
+     }
+ 
++    /// When the last [`Self::draw`] asked `nextDrawable` for a drawable and
++    /// when it got one, or `None` if it got none or used a display link's
++    /// drawable.
++    pub fn drawable_wait(&self) -> Option<Range<Instant>> {
++        self.drawable_wait.clone()
++    }
++
++    /// GPU time of the last frame [`Self::draw`] rendered that finished, once
++    /// one has.
++    pub fn last_gpu_time(&self) -> Option<Duration> {
++        let nanos = self.last_gpu_time.load(Ordering::Relaxed);
++        (nanos > 0).then_some(Duration::from_nanos(nanos))
++    }
++
+     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
+         self.presents_with_transaction = presents_with_transaction;
+         if let Some(layer) = &self.layer {
+@@ -759,6 +784,7 @@ impl MetalRenderer {
+         }
+         let drawable = match &mut self.display_link_mode {
+             DisplayLinkMode::Attached { drawable } => {
++                self.drawable_wait = None;
+                 let Some(drawable) = drawable.take() else {
+                     log::error!("skipped a frame drawn outside its display link's update");
+                     return;
+@@ -766,7 +792,10 @@ impl MetalRenderer {
+                 drawable
+             }
+             DisplayLinkMode::Detached => {
+-                let Some(drawable) = layer.nextDrawable() else {
++                let asked_at = Instant::now();
++                let drawable = layer.nextDrawable();
++                self.drawable_wait = drawable.is_some().then(|| asked_at..Instant::now());
++                let Some(drawable) = drawable else {
+                     log::error!(
+                         "failed to retrieve next drawable, drawable size: {:?}",
+                         layer.drawableSize()
+@@ -791,6 +820,24 @@ impl MetalRenderer {
+                 return;
+             }
+         };
++        let last_gpu_time = self.last_gpu_time.clone();
++        let block = RcBlock::new(
++            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
++                // SAFETY: Metal passes a non-null command buffer that stays valid
++                // for the duration of the call, and the block doesn't keep it.
++                let command_buffer = unsafe { command_buffer.as_ref() };
++                let (start, end) = (command_buffer.GPUStartTime(), command_buffer.GPUEndTime());
++                // Metal leaves GPUStartTime at 0.0 when GPU timing data is unavailable.
++                if start > 0.0 && end > start {
++                    last_gpu_time.store(((end - start) * 1e9) as u64, Ordering::Relaxed);
++                }
++            },
++        );
++        // SAFETY: Metal copies the block and invokes it once after this frame completes.
++        // It only stores to an atomic it holds a reference to.
++        unsafe {
++            command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
++        }
+ 
+         if self.presents_with_transaction {
+             command_buffer.commit();
+diff --git a/crates/gpui_macos/src/display_link.rs b/crates/gpui_macos/src/display_link.rs
+index d684718..43e2718 100644
+--- a/crates/gpui_macos/src/display_link.rs
++++ b/crates/gpui_macos/src/display_link.rs
+@@ -61,13 +61,14 @@ use dispatch2::{
+     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+ };
+ use gpui::{FrameRequestSource, PlatformFrameSignal};
+-use gpui_apple::display_link::MetalFrameSource;
++use gpui_apple::display_link::{FrameDeadline, MetalFrameSource, PresentQueuePacing};
+ use gpui_util::ResultExt;
+ use scheduler::Instant;
+ use std::{
+     cell::{Cell, RefCell},
+     collections::{BTreeMap, btree_map},
+     ffi::c_void,
++    ops::Range,
+     sync::{Arc, Mutex, MutexGuard, PoisonError},
+     time::Duration,
+ };
+@@ -98,6 +99,7 @@ struct DisplayLinkSubscriber {
+     id: SubscriberId,
+     frame_requests: DispatchRetained<DispatchSource>,
+     signal: Arc<PlatformFrameSignal>,
++    deadline: Arc<Mutex<Option<FrameDeadline>>>,
+ }
+ 
+ // SAFETY: Both fields wrapping raw pointers are refcounted handles to
+@@ -129,18 +131,26 @@ fn debug_assert_main_thread() {
+ unsafe extern "C" fn display_link_output_callback(
+     _display_link_out: *mut sys::CVDisplayLink,
+     current_time: *const sys::CVTimeStamp,
+-    _output_time: *const sys::CVTimeStamp,
++    output_time: *const sys::CVTimeStamp,
+     _flags_in: i64,
+     _flags_out: *mut i64,
+     display_id: *mut c_void,
+ ) -> i32 {
++    // Instant cannot be constructed from Mach ticks, so sample both clock domains.
++    let current_host_time = objc2_core_video::CVGetCurrentHostTime();
++    let received_at = Instant::now();
++    let host_clock_frequency = objc2_core_video::CVGetHostClockFrequency();
++    // SAFETY: CoreVideo owns these timestamps for the lifetime of the callback.
++    let current_time = unsafe { current_time.as_ref() };
++    let output_time = unsafe { output_time.as_ref() };
++    let deadline = frame_deadline_from_cv_timestamps(
++        current_time,
++        output_time,
++        current_host_time,
++        host_clock_frequency,
++        received_at,
++    );
+     let signal_at = PlatformFrameSignal::capture(|| {
+-        // Instant cannot be constructed from Mach ticks, so sample both clock domains.
+-        let current_host_time = objc2_core_video::CVGetCurrentHostTime();
+-        let received_at = Instant::now();
+-        let host_clock_frequency = objc2_core_video::CVGetHostClockFrequency();
+-        // SAFETY: CoreVideo owns this timestamp for the lifetime of the callback.
+-        let current_time = unsafe { current_time.as_ref() };
+         frame_request_instant(
+             current_time,
+             current_host_time,
+@@ -157,12 +167,66 @@ unsafe extern "C" fn display_link_output_callback(
+                     .signal
+                     .record(signal_at, FrameRequestSource::NativeCallback);
+             }
++            *subscriber
++                .deadline
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner) = deadline;
+             subscriber.frame_requests.merge_data(1);
+         }
+     }
+     0
+ }
+ 
++/// Computes a tick's deadline from CoreVideo timestamps using a paired
++/// host-clock sample. Returns `None` if neither the timestamp delta nor the
++/// refresh period gives a positive interval.
++fn frame_deadline_from_cv_timestamps(
++    current_time: Option<&sys::CVTimeStamp>,
++    output_time: Option<&sys::CVTimeStamp>,
++    current_host_time: u64,
++    host_clock_frequency: f64,
++    now_instant: std::time::Instant,
++) -> Option<FrameDeadline> {
++    if !host_clock_frequency.is_finite() || host_clock_frequency <= 0.0 {
++        return None;
++    }
++    let valid_host_time = |timestamp: Option<&sys::CVTimeStamp>| {
++        timestamp
++            .filter(|ts| ts.version == 0 && ts.flags & sys::kCVTimeStampHostTimeValid != 0)
++            .map(|ts| ts.host_time as f64 / host_clock_frequency)
++    };
++    let current_secs = valid_host_time(current_time);
++    let output_secs = valid_host_time(output_time);
++    let duration = refresh_period_seconds(current_time)
++        .or_else(|| refresh_period_seconds(output_time))
++        .unwrap_or(0.0);
++    let now = current_host_time as f64 / host_clock_frequency;
++    let (timestamp, target_timestamp) = match (current_secs, output_secs) {
++        (Some(ts), Some(target)) => (ts, target),
++        (None, Some(target)) => (target, target),
++        (_, None) => (0.0, 0.0),
++    };
++    FrameDeadline::new(timestamp, target_timestamp, duration, now, now_instant)
++}
++
++fn refresh_period_seconds(timestamp: Option<&sys::CVTimeStamp>) -> Option<f64> {
++    let timestamp = timestamp.filter(|ts| {
++        ts.version == 0
++            && ts.flags & sys::kCVTimeStampVideoRefreshPeriodValid != 0
++            && ts.video_refresh_period > 0
++            && ts.video_time_scale > 0
++    })?;
++    let nominal = timestamp.video_refresh_period as f64 / timestamp.video_time_scale as f64;
++    if timestamp.flags & sys::kCVTimeStampRateScalarValid != 0
++        && timestamp.rate_scalar.is_finite()
++        && timestamp.rate_scalar > 0.0
++    {
++        Some(nominal / timestamp.rate_scalar)
++    } else {
++        Some(nominal)
++    }
++}
++
+ /// Maps a CoreVideo host timestamp using a paired clock sample.
+ ///
+ /// Invalid timestamps or clock conversions fall back to callback receipt time.
+@@ -193,6 +257,7 @@ fn subscribe(
+     display_id: CGDirectDisplayID,
+     frame_requests: DispatchRetained<DispatchSource>,
+     signal: Arc<PlatformFrameSignal>,
++    deadline: Arc<Mutex<Option<FrameDeadline>>>,
+ ) -> Result<SubscriberId> {
+     debug_assert_main_thread();
+ 
+@@ -235,6 +300,7 @@ fn subscribe(
+             id: subscriber_id,
+             frame_requests,
+             signal,
++            deadline,
+         });
+         let link_to_start = if entry.running {
+             None
+@@ -255,6 +321,10 @@ fn subscribe(
+                 entry.subscribers.retain(|subscriber| {
+                     if subscriber.id == subscriber_id {
+                         subscriber.signal.take();
++                        *subscriber
++                            .deadline
++                            .lock()
++                            .unwrap_or_else(PoisonError::into_inner) = None;
+                         false
+                     } else {
+                         true
+@@ -363,6 +433,8 @@ pub struct WindowFrameSource {
+     frame_requests: DispatchRetained<DispatchSource>,
+     registration: Option<(CGDirectDisplayID, SubscriberId)>,
+     signal: Arc<PlatformFrameSignal>,
++    latest_deadline: Arc<Mutex<Option<FrameDeadline>>>,
++    pacing: PresentQueuePacing,
+ }
+ 
+ impl WindowFrameSource {
+@@ -385,17 +457,56 @@ impl WindowFrameSource {
+             frame_requests,
+             registration: None,
+             signal: Arc::new(PlatformFrameSignal::new()),
++            latest_deadline: Arc::new(Mutex::new(None)),
++            pacing: PresentQueuePacing::default(),
+         }
+     }
+ 
+     pub fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
+         self.stop();
+-        let subscriber_id =
+-            subscribe(display_id, self.frame_requests.clone(), self.signal.clone())?;
++        let subscriber_id = subscribe(
++            display_id,
++            self.frame_requests.clone(),
++            self.signal.clone(),
++            self.latest_deadline.clone(),
++        )?;
+         self.registration = Some((display_id, subscriber_id));
+         Ok(())
+     }
+ 
++    /// Whether this tick should draw nothing so the present queue can drain,
++    /// leaving GPUI's frame request to the tick after it. Clears the skip.
++    pub fn take_skip_tick(&self) -> bool {
++        self.pacing.take_skip_tick()
++    }
++
++    /// Starts a tick using the latest deadline recorded by the display link.
++    pub fn begin_frame(&self) {
++        let deadline = self
++            .latest_deadline
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .take();
++        self.pacing.begin_frame(deadline);
++    }
++
++    /// Records that GPUI presented a frame during the current tick.
++    pub fn did_present(&self) {
++        self.pacing.did_present();
++    }
++
++    /// Reports when the frame this tick drew asked `nextDrawable` for a
++    /// drawable and when it got one, with the GPU time of the last drawn
++    /// frame that finished rendering, if any. Ignored if the tick didn't
++    /// present.
++    pub fn did_wait_for_drawable(
++        &self,
++        wait: Range<std::time::Instant>,
++        gpu_time: Option<Duration>,
++    ) {
++        self.pacing.did_wait_for_drawable(wait, gpu_time);
++    }
++
+     pub fn debug_state(&self) -> serde_json::Value {
+         serde_json::json!({
+             "kind": "CVDisplayLink",
+@@ -413,6 +524,11 @@ impl WindowFrameSource {
+             unsubscribe(display_id, subscriber_id);
+         }
+         self.signal.take();
++        self.pacing.stop();
++        *self
++            .latest_deadline
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner) = None;
+     }
+ }
+ 
+@@ -709,4 +825,65 @@ mod tests {
+             ..Default::default()
+         }
+     }
++
++    #[test]
++    fn cv_timestamps_compute_frame_deadline_from_output_time() {
++        let now = std::time::Instant::now();
++        // Exact binary fractions at 1 GHz: 7.8125 ms refresh, 5.859375 ms remaining.
++        let current = timestamp(1_000_000_000);
++        let output = timestamp(1_007_812_500);
++        assert_eq!(
++            frame_deadline_from_cv_timestamps(
++                Some(&current),
++                Some(&output),
++                1_001_953_125,
++                1e9,
++                now,
++            ),
++            Some(FrameDeadline {
++                interval: Duration::from_nanos(7_812_500),
++                due: now + Duration::from_nanos(5_859_375),
++            }),
++        );
++    }
++
++    #[test]
++    fn cv_timestamps_fall_back_to_refresh_period_when_delta_is_missing() {
++        let now = std::time::Instant::now();
++        let current = sys::CVTimeStamp {
++            host_time: 1_000_000_000,
++            video_refresh_period: 1,
++            video_time_scale: 128,
++            flags: sys::kCVTimeStampHostTimeValid | sys::kCVTimeStampVideoRefreshPeriodValid,
++            ..Default::default()
++        };
++        let output = timestamp(1_000_000_000);
++        assert_eq!(
++            frame_deadline_from_cv_timestamps(
++                Some(&current),
++                Some(&output),
++                1_000_000_000,
++                1e9,
++                now,
++            ),
++            Some(FrameDeadline {
++                interval: Duration::from_nanos(7_812_500),
++                due: now,
++            }),
++        );
++        assert_eq!(
++            frame_deadline_from_cv_timestamps(None, None, 1_000_000_000, 1e9, now),
++            None,
++        );
++        assert_eq!(
++            frame_deadline_from_cv_timestamps(
++                Some(&current),
++                Some(&output),
++                1_000_000_000,
++                0.0,
++                now
++            ),
++            None,
++        );
++    }
+ }
+diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
+index 2260cd2..793810a 100644
+--- a/crates/gpui_macos/src/window.rs
++++ b/crates/gpui_macos/src/window.rs
+@@ -2194,6 +2194,9 @@ impl PlatformWindow for MacWindow {
+         native_views::update_background(&mut this, scene);
+         native_views::scene_drawn(&mut this, scene);
+         this.renderer.draw(scene);
++        if let FrameSource::DisplayLink(Some(frame_source)) = &this.frame_source {
++            frame_source.did_present();
++        }
+         drop(this);
+         native_views::apply_layout(&self.0, native_view_layout);
+     }
+@@ -3614,10 +3617,18 @@ extern "C" fn step(view: *mut c_void) {
+     let view = view as *mut AnyObject;
+     let window_state = unsafe { get_window_state(&*view) };
+     let mut lock = window_state.lock();
++    if let FrameSource::DisplayLink(Some(frame_source)) = &lock.frame_source
++        && frame_source.take_skip_tick()
++    {
++        return;
++    }
+ 
+     if let Some(mut callback) = lock.request_frame_callback.take() {
+         let signal = match &lock.frame_source {
+-            FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
++            FrameSource::DisplayLink(Some(frame_source)) => {
++                frame_source.begin_frame();
++                frame_source.take_signal()
++            }
+             _ => None,
+         };
+         let (signal_at, signal_source) = signal.map_or(
+@@ -3630,7 +3641,16 @@ extern "C" fn step(view: *mut c_void) {
+             signal_source,
+             ..Default::default()
+         });
+-        window_state.lock().request_frame_callback = Some(callback);
++        let mut lock = window_state.lock();
++        lock.request_frame_callback = Some(callback);
++        let drawable_wait = lock.renderer.drawable_wait();
++        let gpu_time = lock.renderer.last_gpu_time();
++        if let Some(wait) = drawable_wait
++            && let FrameSource::DisplayLink(Some(frame_source)) = &lock.frame_source
++        {
++            frame_source.did_wait_for_drawable(wait, gpu_time);
++        }
++        drop(lock);
+         native_views::check_pointer_after_frame(&window_state);
+     }
+ }
+diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
+index 0b01dde..cd8e12c 100644
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -4656,6 +4656,64 @@ mod tests {
+         Ok(())
+     }
+ 
++    /// An image drawn scaled at a fractional offset keeps its edge, where the linear sampler
++    /// would otherwise blend in the image the atlas packed next to it.
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn a_moving_image_never_samples_its_neighbour() -> anyhow::Result<()> {
++        use gpui::{AtlasKey, AtlasTile, ImageId, RenderImageParams};
++        use std::borrow::Cow;
++
++        const SIDE: i32 = 16;
++        let mut renderer = WgpuHeadlessRenderer::with_alpha_mode(wgpu::CompositeAlphaMode::Opaque)?;
++        let atlas = renderer.sprite_atlas();
++        let insert = |id: usize, texel: u8| -> anyhow::Result<AtlasTile> {
++            let key = AtlasKey::Image(RenderImageParams {
++                image_id: ImageId(id),
++                frame_index: 0,
++            });
++            let bytes = vec![texel; (SIDE * SIDE * 4) as usize];
++            atlas
++                .get_or_insert_with(key, &mut || {
++                    Ok(Some((device_size(SIDE, SIDE), Cow::Owned(bytes.clone()))))
++                })?
++                .context("the image gets a tile")
++        };
++        // The atlas packs the white image first, so the black one lies right beside it.
++        insert(1, 0xff)?;
++        let black = insert(2, 0x00)?;
++
++        let bounds = Bounds {
++            origin: point(ScaledPixels(10.4), ScaledPixels(10.6)),
++            size: gpui::size(ScaledPixels(40.), ScaledPixels(40.)),
++        };
++        let mut scene = Scene::default();
++        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::black()));
++        scene.insert_primitive(PolychromeSprite {
++            order: 0,
++            pad: 0,
++            tile: black,
++            grayscale: false.into(),
++            opacity: 1.,
++            bounds,
++            content_mask: ContentMask { bounds },
++            corner_radii: Corners::default(),
++        });
++        scene.finish();
++        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
++
++        let brightest = image
++            .pixels()
++            .map(|pixel| pixel.0[..3].iter().copied().max().unwrap_or(0))
++            .max()
++            .unwrap_or(0);
++        assert!(
++            brightest <= 2,
++            "the black image's edge picked up {brightest}/255 from its neighbour"
++        );
++        Ok(())
++    }
++
+     #[test]
+     fn webgl_shader_is_valid_wgsl_without_storage_buffers() {
+         assert!(!WEBGL_SHADERS.contains("var<storage"));
+diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
+index 005dfdc..45d77b3 100644
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -3473,6 +3473,108 @@ fn render_fixture_cases() -> anyhow::Result<()> {
+     result
+ }
+ 
++/// An image drawn scaled at a fractional offset keeps its edge, where the linear sampler would
++/// otherwise blend in the image the atlas packed next to it.
++#[cfg(test)]
++#[::core::prelude::v1::test]
++fn a_moving_image_never_samples_its_neighbour() -> Result<()> {
++    use std::borrow::Cow;
++    use windows::Win32::UI::WindowsAndMessaging::*;
++    use windows::core::w;
++
++    const SIDE: i32 = 16;
++    let hwnd = unsafe {
++        CreateWindowExW(
++            WINDOW_EX_STYLE::default(),
++            w!("STATIC"),
++            w!("atlas padding"),
++            WS_POPUP,
++            0,
++            0,
++            64,
++            64,
++            None,
++            None,
++            None,
++            None,
++        )?
++    };
++    let result = (|| {
++        let devices = DirectXDevices::new()?;
++        let mut renderer = DirectXRenderer::new(hwnd, &devices, true)?;
++        let atlas = renderer.sprite_atlas();
++        let insert = |id: usize, texel: u8| -> Result<AtlasTile> {
++            let key = AtlasKey::Image(RenderImageParams {
++                image_id: ImageId(id),
++                frame_index: 0,
++            });
++            let bytes = vec![texel; (SIDE * SIDE * 4) as usize];
++            atlas
++                .get_or_insert_with(key, &mut || {
++                    Ok(Some((
++                        size(DevicePixels(SIDE), DevicePixels(SIDE)),
++                        Cow::Owned(bytes.clone()),
++                    )))
++                })?
++                .context("the image gets a tile")
++        };
++        // The atlas packs the white image first, so the black one lies right beside it.
++        insert(1, 0xff)?;
++        let black = insert(2, 0x00)?;
++
++        let full = Bounds {
++            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
++            size: size(ScaledPixels(64.), ScaledPixels(64.)),
++        };
++        let bounds = Bounds {
++            origin: point(ScaledPixels(10.4), ScaledPixels(10.6)),
++            size: size(ScaledPixels(40.), ScaledPixels(40.)),
++        };
++        let mut scene = Scene::default();
++        scene.insert_primitive(Quad {
++            order: 0,
++            border_style: BorderStyle::Solid,
++            bounds: full,
++            content_mask: ContentMask { bounds: full },
++            background: gpui::black().into(),
++            border_color: gpui::black(),
++            corner_radii: Corners::default(),
++            border_widths: Edges::default(),
++            corner_smoothing: 0.,
++            pad: 0,
++        });
++        scene.insert_primitive(PolychromeSprite {
++            order: 0,
++            pad: 0,
++            tile: black,
++            grayscale: false.into(),
++            opacity: 1.,
++            bounds,
++            content_mask: ContentMask { bounds },
++            corner_radii: Corners::default(),
++        });
++        scene.finish();
++
++        renderer.resize(size(DevicePixels(64), DevicePixels(64)))?;
++        let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
++
++        let brightest = image
++            .pixels()
++            .map(|pixel| pixel.0[..3].iter().copied().max().unwrap_or(0))
++            .max()
++            .unwrap_or(0);
++        anyhow::ensure!(
++            brightest <= 2,
++            "the black image's edge picked up {brightest}/255 from its neighbour"
++        );
++        Ok(())
++    })();
++    unsafe {
++        DestroyWindow(hwnd)?;
++    }
++    result
++}
++
+ /// Backdrops mixed into what they cover, pixel for pixel. The mix used to take two blended draws
+ /// into an 8-bit target, and at some opacities each rounded half a step the same way, so a run
+ /// of faded strips over a flat colour came out with lines one step darker than the colour.
