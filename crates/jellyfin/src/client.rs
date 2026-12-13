@@ -2103,6 +2103,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_lost_append_reply_marks_the_batch_uncertain() {
+        crypto();
         for status in [0, 403] {
             let server = Mock::start(move |_| (status, String::new())).await;
             let error = server
