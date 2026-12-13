@@ -114,12 +114,6 @@ impl Install {
             _ => None,
         }
     }
-
-    /// Prepares the downloaded asset and puts it in place at once.
-    pub(super) fn apply(&self, download: tempfile::TempPath) -> Result<()> {
-        let prepared = self.prepare(download)?;
-        self.swap(&prepared)
-    }
 }
 
 /// Deletes a file or a folder with everything in it. One that is already gone, or that another

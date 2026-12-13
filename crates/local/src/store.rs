@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use music::{ItemId, LOCAL_PLAYLIST_PREFIX, ScanReport, Track, TrackId};
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use storage::Database;
 
 pub struct Stored {
@@ -40,6 +40,14 @@ impl Starred {
     }
 }
 
+/// One exact track move applied during [`Store::reconcile`], with the playlists whose stored row
+/// actually updated to the new track id rather than colliding with an existing row.
+pub struct TrackMigration {
+    pub from: String,
+    pub to: String,
+    pub playlists: HashSet<String>,
+}
+
 pub struct Store {
     database: Database,
 }
@@ -54,9 +62,11 @@ impl Store {
     }
 
     /// Repairs durable references only for exact moves whose old paths are no longer indexed.
-    pub fn reconcile(&self, report: &ScanReport, tracks: &[Track]) -> Result<()> {
+    /// Returns each applied track move with the playlists whose stored rows actually migrated.
+    pub fn reconcile(&self, report: &ScanReport, tracks: &[Track]) -> Result<Vec<TrackMigration>> {
+        let mut migrated = Vec::new();
         if report.moved.is_empty() && report.moved_albums.is_empty() {
-            return Ok(());
+            return Ok(migrated);
         }
         let ids: HashSet<&TrackId> = tracks
             .iter()
@@ -70,31 +80,56 @@ impl Store {
         let transaction = connection
             .transaction()
             .context("cannot repair moved music references")?;
-        for (from, to) in &report.moved {
-            if ids.contains(&TrackId::from(from.as_str()))
-                || !ids.contains(&TrackId::from(to.as_str()))
-            {
-                continue;
-            }
-            transaction.execute(
-                "UPDATE OR IGNORE playlist_tracks SET track_id = ?2 WHERE track_id = ?1",
-                params![from, to],
+        {
+            let mut seen = HashSet::new();
+            let mut migrate = transaction.prepare(
+                "UPDATE OR IGNORE playlist_tracks SET track_id = ?2 WHERE track_id = ?1 RETURNING playlist_id",
             )?;
-            transaction.execute("DELETE FROM playlist_tracks WHERE track_id = ?1", [from])?;
-            transaction.execute("INSERT OR IGNORE INTO favorites (track_id, added_at) SELECT ?2, added_at FROM favorites WHERE track_id = ?1", params![from, to])?;
-            transaction.execute("DELETE FROM favorites WHERE track_id = ?1", [from])?;
-            transaction.execute("UPDATE OR REPLACE plays SET track_id = ?2 WHERE provider = 'local' AND track_id = ?1", params![from, to])?;
+            let mut drop_collided =
+                transaction.prepare("DELETE FROM playlist_tracks WHERE track_id = ?1")?;
+            let mut migrate_fav = transaction.prepare(
+                "INSERT OR IGNORE INTO favorites (track_id, added_at) SELECT ?2, added_at FROM favorites WHERE track_id = ?1",
+            )?;
+            let mut drop_fav = transaction.prepare("DELETE FROM favorites WHERE track_id = ?1")?;
+            let mut migrate_plays = transaction.prepare(
+                "UPDATE OR REPLACE plays SET track_id = ?2 WHERE provider = 'local' AND track_id = ?1",
+            )?;
+            // Apply newest moves first so a fresher path migrates before an older alias collides.
+            for (from, to) in report.moved.iter().rev() {
+                if !seen.insert(from.as_str())
+                    || ids.contains(&TrackId::from(from.as_str()))
+                    || !ids.contains(&TrackId::from(to.as_str()))
+                {
+                    continue;
+                }
+                let playlists: HashSet<String> = migrate
+                    .query_map(params![from, to], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                drop_collided.execute([from])?;
+                migrate_fav.execute(params![from, to])?;
+                drop_fav.execute([from])?;
+                migrate_plays.execute(params![from, to])?;
+                migrated.push(TrackMigration {
+                    from: from.clone(),
+                    to: to.clone(),
+                    playlists,
+                });
+            }
         }
         for (from, to) in &report.moved_albums {
             if albums.contains(from.as_str()) || !albums.contains(to.as_str()) {
                 continue;
             }
-            transaction.execute("INSERT OR IGNORE INTO favorite_albums (album_id, added_at) SELECT ?2, added_at FROM favorite_albums WHERE album_id = ?1", params![from, to])?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO favorite_albums (album_id, added_at) SELECT ?2, added_at FROM favorite_albums WHERE album_id = ?1",
+                params![from, to],
+            )?;
             transaction.execute("DELETE FROM favorite_albums WHERE album_id = ?1", [from])?;
         }
         transaction
             .commit()
-            .context("cannot commit moved music references")
+            .context("cannot commit moved music references")?;
+        Ok(migrated)
     }
 
     /// Drops a deleted track, under each of its ids, from every playlist and from the favorites,
@@ -337,8 +372,8 @@ impl Store {
     }
 
     /// Adds `track_ids` to the end of a playlist in order, in one write. A track it holds
-    /// already stays where it is.
-    pub fn extend(&self, id: &str, track_ids: &[String]) -> Result<()> {
+    /// already stays where it is. Returns the number of newly inserted rows.
+    pub fn extend(&self, id: &str, track_ids: &[String]) -> Result<usize> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
@@ -350,8 +385,9 @@ impl Store {
                 |row| row.get(0),
             )
             .context("cannot place a track in a local playlist")?;
+        let mut inserted = 0;
         for (position, track_id) in (start..).zip(track_ids) {
-            transaction
+            inserted += transaction
                 .execute(
                     "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
                      VALUES (?, ?, ?)",
@@ -359,10 +395,59 @@ impl Store {
                 )
                 .context("cannot add a track to a local playlist")?;
         }
-        touch(&transaction, id)?;
+        if inserted != 0 {
+            touch(&transaction, id)?;
+        }
         transaction
             .commit()
-            .context("cannot add tracks to a local playlist")
+            .context("cannot add tracks to a local playlist")?;
+        Ok(inserted)
+    }
+
+    /// Inserts `track_id` at the end of a playlist only when neither `track_id` nor any eligible
+    /// alias in `aliases` is already stored in that playlist, within one immediate transaction.
+    /// Returns `true` only when a new row was inserted.
+    pub fn insert_if_absent(&self, id: &str, track_id: &str, aliases: &[String]) -> Result<bool> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("cannot add a track to a local playlist")?;
+        {
+            let mut exists = transaction.prepare(
+                "SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2 LIMIT 1",
+            )?;
+            for candidate in std::iter::once(track_id).chain(aliases.iter().map(String::as_str)) {
+                if exists
+                    .query_row(params![id, candidate], |_| Ok(()))
+                    .optional()
+                    .context("cannot check a local playlist")?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let position: i64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?",
+                params![id],
+                |row| row.get(0),
+            )
+            .context("cannot place a track in a local playlist")?;
+        let inserted = transaction
+            .execute(
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
+                 VALUES (?, ?, ?)",
+                params![id, track_id, position],
+            )
+            .context("cannot add a track to a local playlist")?;
+        if inserted != 0 {
+            touch(&transaction, id)?;
+        }
+        transaction
+            .commit()
+            .context("cannot add a track to a local playlist")?;
+        Ok(inserted != 0)
     }
 
     /// Removes the track and its old aliases together, preserving unrelated playlist members.

@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, Context, Entity, EventEmitter, Task};
-use music::features::PlaylistOrder;
+use music::features::{PlaylistMigrations, PlaylistOrder};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, ArtistRef, Contributor, ItemId, Playlist, PlaylistDetail,
     PlaylistPreview, ReleaseType, SavedArtist, Track, TrackId,
@@ -83,6 +84,148 @@ impl Reorder {
     }
 }
 
+/// The rows a playlist page leaves out while their removal waits for its toast to go, each
+/// paired with the index in `shown` before which it belongs. Entries stay ordered by that index
+/// (and by original playlist order on ties) so holds, restores, drops and full-list snapshots
+/// merge in linear time.
+#[derive(Default)]
+struct Withheld(Vec<(usize, Track)>);
+
+impl Withheld {
+    /// Whether no rows are currently held back on the page.
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How many rows are currently held back on the page.
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Appends `rows` to `shown`, keeping back the ones whose track `hidden` names.
+    fn keep_back(
+        &mut self,
+        shown: &mut Vec<Track>,
+        rows: impl IntoIterator<Item = Track>,
+        hidden: &HashSet<TrackId>,
+    ) {
+        if self.0.last().is_some_and(|(place, _)| *place > shown.len()) {
+            for (place, _) in &mut self.0 {
+                *place = (*place).min(shown.len());
+            }
+        }
+        for row in rows {
+            match row.id.as_ref().is_some_and(|id| hidden.contains(id)) {
+                true => self.0.push((shown.len(), row)),
+                false => shown.push(row),
+            }
+        }
+    }
+
+    /// Moves rows in `shown` whose track `hidden` names into the withheld list, shifting existing
+    /// withheld positions to match the remaining rows in one linear pass.
+    fn hold(&mut self, shown: &mut Vec<Track>, hidden: &HashSet<TrackId>) {
+        if hidden.is_empty() {
+            return;
+        }
+        let old_shown = std::mem::take(shown);
+        let old_withheld = std::mem::take(&mut self.0);
+        shown.reserve(old_shown.len());
+        self.0.reserve(old_withheld.len());
+        let mut held_iter = old_withheld.into_iter().peekable();
+        for (index, row) in old_shown.into_iter().enumerate() {
+            while let Some((_, withheld_row)) = held_iter.next_if(|(place, _)| *place <= index) {
+                self.0.push((shown.len(), withheld_row));
+            }
+            match row.id.as_ref().is_some_and(|id| hidden.contains(id)) {
+                true => self.0.push((shown.len(), row)),
+                false => shown.push(row),
+            }
+        }
+        for (_, withheld_row) in held_iter {
+            self.0.push((shown.len(), withheld_row));
+        }
+    }
+
+    /// Puts the kept-back rows of `tracks` back into `shown` in their original places via a
+    /// linear merge, updating the places of any rows that remain held back.
+    fn restore(&mut self, shown: &mut Vec<Track>, tracks: &HashSet<TrackId>) {
+        self.settle(shown, tracks, false);
+    }
+
+    /// Restores or drops `tracks` in one linear pass over `shown` and the withheld list, keeping
+    /// the relative order and updated positions of any rows that remain held back.
+    fn settle(&mut self, shown: &mut Vec<Track>, tracks: &HashSet<TrackId>, dropped: bool) {
+        if tracks.is_empty() {
+            return;
+        }
+        if self.0.is_empty() {
+            if dropped {
+                shown.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
+            }
+            return;
+        }
+        if dropped
+            && self
+                .0
+                .iter()
+                .all(|(_, row)| row.id.as_ref().is_some_and(|id| tracks.contains(id)))
+        {
+            self.0.clear();
+            shown.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
+            return;
+        }
+        let old_shown = std::mem::take(shown);
+        let old_withheld = std::mem::take(&mut self.0);
+        let extra = match dropped {
+            true => 0,
+            false => old_withheld.len(),
+        };
+        shown.reserve(old_shown.len() + extra);
+        let mut held_iter = old_withheld.into_iter().peekable();
+        let place_withheld =
+            |row: Track, shown: &mut Vec<Track>, withheld: &mut Vec<(usize, Track)>| {
+                let matches = row.id.as_ref().is_some_and(|id| tracks.contains(id));
+                match (matches, dropped) {
+                    (true, true) => {}
+                    (true, false) => shown.push(row),
+                    (false, _) => withheld.push((shown.len(), row)),
+                }
+            };
+        for (index, row) in old_shown.into_iter().enumerate() {
+            while let Some((_, withheld_row)) = held_iter.next_if(|(place, _)| *place <= index) {
+                place_withheld(withheld_row, shown, &mut self.0);
+            }
+            if !dropped || !row.id.as_ref().is_some_and(|id| tracks.contains(id)) {
+                shown.push(row);
+            }
+        }
+        for (_, withheld_row) in held_iter {
+            place_withheld(withheld_row, shown, &mut self.0);
+        }
+    }
+
+    /// Reconstructs the full track list as the provider listed it, interleaving every held-back
+    /// row into `shown` in linear time without mutating either.
+    fn complete<'a>(&self, shown: &'a [Track]) -> Cow<'a, [Track]> {
+        if self.0.is_empty() {
+            return Cow::Borrowed(shown);
+        }
+        let mut all = Vec::with_capacity(shown.len() + self.0.len());
+        let mut held_iter = self.0.iter().peekable();
+        for (index, row) in shown.iter().enumerate() {
+            while let Some((_, withheld_row)) = held_iter.next_if(|(place, _)| *place <= index) {
+                all.push(withheld_row.clone());
+            }
+            all.push(row.clone());
+        }
+        for (_, withheld_row) in held_iter {
+            all.push(withheld_row.clone());
+        }
+        Cow::Owned(all)
+    }
+}
+
 pub struct Header {
     pub kind: Collection,
     /// What kind of release an album is, `None` for a playlist.
@@ -120,7 +263,13 @@ pub struct Detail {
     kind: Option<Collection>,
     album: Option<Album>,
     playlist: Option<Playlist>,
+    /// The unadjusted track count last reported by the provider for the open playlist, kept
+    /// apart from `playlist.track_count` so final continuation reconciliation preserves it
+    /// without double-subtracting withheld rows.
+    provider_track_count: Option<u32>,
     tracks: Vec<Track>,
+    /// Rows of the playlist left out of `tracks` while an Undo can still bring them back.
+    withheld: Withheld,
     continuation: Option<String>,
     playlist_revision: Option<Vec<u8>>,
     also_like: Vec<Album>,
@@ -146,6 +295,12 @@ pub struct Detail {
     /// Whether a load of the playlist was put off while its new order waits to be written, so it
     /// runs once the order is written.
     reload_after_order: bool,
+    /// Retry an ambiguous paged count once the removal settles.
+    reload_after_removal: bool,
+    /// Retry a local playlist read that observed a superseded scan once the scan settles.
+    reload_after_scan: bool,
+    /// The local scan id that produced the loaded playlist rows, for reconciling local holds.
+    local_read_scan: Option<u64>,
     /// Where the open playlist is kept between visits.
     kept: Option<Kept>,
     /// Where the load under way keeps the playlist once it is whole: a handle made as the load
@@ -212,7 +367,21 @@ impl Detail {
         // A page that opened while the account was still signing back in waits for it. Once the
         // session settles anywhere but signed in, there is nothing coming to wait for.
         cx.observe(&session, |this, session, cx| {
-            let restoring = matches!(session.read(cx).state(), SessionState::Restoring);
+            let (scanning, restoring) = {
+                let session = session.read(cx);
+                (
+                    session.scanning(),
+                    matches!(session.state(), SessionState::Restoring),
+                )
+            };
+            if this.reload_after_scan
+                && !scanning
+                && let (Some(kind), Some(id)) = (this.kind, this.id.clone())
+            {
+                this.reload_after_scan = false;
+                this.load(kind, id, true, cx);
+                return;
+            }
             if this.loading && this.task.is_none() && !restoring {
                 this.loading = false;
                 cx.notify();
@@ -281,19 +450,57 @@ impl Detail {
             LibraryEvent::ReorderFailed(playlist) if this.id.as_ref() == Some(playlist) => {
                 this.load(Collection::Playlist, playlist.clone(), false, cx);
             }
+            LibraryEvent::TracksHeld { playlist, tracks } if this.id.as_ref() == Some(playlist) => {
+                let held: HashSet<TrackId> = tracks.iter().cloned().collect();
+                this.withheld.hold(&mut this.tracks, &held);
+                this.sync_unlisted_count(playlist, cx);
+                cx.notify();
+            }
+            LibraryEvent::TracksRestored { playlist, tracks }
+                if this.id.as_ref() == Some(playlist) =>
+            {
+                let restored: HashSet<TrackId> = tracks.iter().cloned().collect();
+                this.withheld.restore(&mut this.tracks, &restored);
+                this.sync_unlisted_count(playlist, cx);
+                this.keep_complete(cx);
+                cx.notify();
+            }
             LibraryEvent::TracksDropped { playlist, tracks }
                 if this.id.as_ref() == Some(playlist) =>
             {
-                let dropped: HashSet<&TrackId> = tracks.iter().collect();
-                this.tracks
-                    .retain(|shown| !shown.id.as_ref().is_some_and(|id| dropped.contains(id)));
+                let dropped: HashSet<TrackId> = tracks.iter().cloned().collect();
+                let before = this.tracks.len() + this.withheld.len();
+                this.withheld.settle(&mut this.tracks, &dropped, true);
+                let removed = before.saturating_sub(this.tracks.len() + this.withheld.len()) as u32;
+                if let Some(raw) = this.provider_track_count.as_mut() {
+                    *raw = raw.saturating_sub(removed);
+                }
+                // A complete fresh page can already exclude a remotely removed row.
+                // Its revision still describes the rows we are about to cache.
+                if removed > 0 || this.continuation.is_some() {
+                    this.playlist_revision = None;
+                    if let Some(page) = this.playlist.as_mut() {
+                        page.revision = None;
+                    }
+                }
+                this.sync_unlisted_count(playlist, cx);
+                if this.withheld.is_empty() && this.playlist_tracks_complete() {
+                    this.loading_kept = Kept::playlist(this.session.read(cx), playlist);
+                    this.keep_complete(cx);
+                }
                 cx.notify();
             }
             LibraryEvent::TracksHidden(ids) => {
-                let before = this.tracks.len();
-                this.tracks
-                    .retain(|track| !track.id.as_ref().is_some_and(|id| ids.contains(id)));
-                if this.tracks.len() != before {
+                let before_shown = this.tracks.len();
+                let before_total = before_shown + this.withheld.len();
+                let hidden = ids.iter().cloned().collect();
+                this.withheld.settle(&mut this.tracks, &hidden, true);
+                let removed =
+                    before_total.saturating_sub(this.tracks.len() + this.withheld.len()) as u32;
+                if let Some(raw) = this.provider_track_count.as_mut() {
+                    *raw = raw.saturating_sub(removed);
+                }
+                if this.tracks.len() != before_shown {
                     cx.notify();
                 }
             }
@@ -305,6 +512,10 @@ impl Detail {
             let Some(id) = this.id.clone() else {
                 return;
             };
+            if this.reload_after_removal && !library.read(cx).defer_partial_count(&id) {
+                this.load(Collection::Playlist, id, true, cx);
+                return;
+            }
             let Some(mut playlist) = library.read(cx).playlist(&id).cloned() else {
                 // a kept copy of a playlist a full listing no longer holds goes
                 let gone = this.kept_listed
@@ -358,7 +569,9 @@ impl Detail {
             kind: None,
             album: None,
             playlist: None,
+            provider_track_count: None,
             tracks: Vec::new(),
+            withheld: Withheld::default(),
             continuation: None,
             playlist_revision: None,
             also_like: Vec::new(),
@@ -380,6 +593,9 @@ impl Detail {
             release: None,
             release_tries: 0,
             reload_after_order: false,
+            reload_after_removal: false,
+            reload_after_scan: false,
+            local_read_scan: None,
             kept: None,
             loading_kept: None,
             restoring: None,
@@ -482,6 +698,8 @@ impl Detail {
             return;
         };
 
+        let id = id.clone();
+        let generation = self.library.read(cx).removal_generation(&id);
         self.loading_more = true;
         cx.notify();
 
@@ -494,15 +712,28 @@ impl Detail {
             this.update(cx, |this, cx| {
                 this.loading_more = false;
                 this.request = None;
+                // A continuation belongs to the earlier provider snapshot. Restart at page
+                // one instead of appending deleted rows or publishing the old count.
+                if this.library.read(cx).removal_generation(&id) != generation {
+                    this.load(Collection::Playlist, id, true, cx);
+                    return;
+                }
                 match loaded {
                     Ok((tracks, continuation)) => {
-                        this.tracks.extend(tracks);
+                        this.take_rows(tracks, cx);
                         this.continuation = continuation;
+                        let loaded = (this.tracks.len() + this.withheld.len()) as u32;
+                        if let Some(raw) = this.provider_track_count.as_mut() {
+                            *raw = (*raw).max(loaded);
+                        }
                         if let Some(playlist) = this.playlist.as_mut()
                             && playlist.track_count < this.tracks.len() as u32
                         {
                             playlist.track_count = this.tracks.len() as u32;
                             this.header = Some(playlist_header(playlist));
+                        }
+                        if this.continuation.is_none() {
+                            this.reconcile_complete_playlist(cx);
                         }
                         this.load_more(cx);
                         this.keep_complete(cx);
@@ -884,24 +1115,34 @@ impl Detail {
         self.kept_listed = page.listed;
         let mut playlist = page.playlist;
         playlist.cover = self.playlist_cover(&playlist, cx);
+        self.provider_track_count = Some(playlist.track_count);
+        playlist.track_count = self.library.read(cx).adjusted_playlist_count(
+            &playlist.id,
+            playlist.track_count,
+            Some(&page.tracks),
+        );
         self.header = Some(playlist_header(&playlist));
         self.playlist = Some(playlist);
-        self.tracks = page.tracks;
+        self.tracks.clear();
+        self.withheld = Withheld::default();
+        self.take_rows(page.tracks, cx);
         self.continuation = None;
         self.loaded = true;
     }
 
     /// Keeps the open playlist for the next visit once every row of it came from the provider,
-    /// through the handle its load started with.
+    /// through the handle its load started with. A page with rows held back from the provider
+    /// waits until those rows are either restored or confirmed dropped.
     fn keep_complete(&self, cx: &App) {
-        if !self.playlist_tracks_complete() {
+        if !self.playlist_tracks_complete() || !self.withheld.is_empty() {
             return;
         }
         let (Some(kept), Some(playlist)) = (self.loading_kept.clone(), self.playlist.clone())
         else {
             return;
         };
-        if self.id.as_ref() != Some(&playlist.id) {
+        if self.id.as_ref() != Some(&playlist.id) || self.library.read(cx).reordering(&playlist.id)
+        {
             return;
         }
         let page = KeptPlaylist {
@@ -931,15 +1172,30 @@ impl Detail {
     /// Fetches the page from the catalog. A `fresh` load drops the cached page first, and an
     /// album's rails with it, so the provider is asked again.
     fn load(&mut self, kind: Collection, id: ItemId, fresh: bool, cx: &mut Context<Self>) {
-        let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&id)) else {
-            cx.notify();
-            return;
-        };
         self.task = None;
         if let Some(request) = self.request.take() {
             request.abort();
         }
         self.loading_more = false;
+        self.reload_after_removal = false;
+        self.reload_after_scan = false;
+        let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&id)) else {
+            if std::mem::take(&mut self.restored) {
+                self.stale = true;
+            } else if !self.loaded {
+                if let Some(kept) = kept(kind, &id, cx) {
+                    self.adopt(kept, cx);
+                } else if kind == Collection::Playlist {
+                    self.restore_unreached(&id, cx);
+                }
+            }
+            let offline = Network::lost(cx) && !id.is_local();
+            let restoring =
+                !id.is_local() && matches!(self.session.read(cx).state(), SessionState::Restoring);
+            self.loading = restoring && !offline && self.tracks.is_empty();
+            cx.notify();
+            return;
+        };
         self.reload_after_order = self.library.read(cx).reordering(&id);
 
         self.loading = true;
@@ -954,6 +1210,19 @@ impl Detail {
             .is_local()
             .then(|| self.session.read(cx).local_client())
             .flatten();
+        let local_migrations = (kind == Collection::Playlist && id.is_local())
+            .then(|| {
+                self.session
+                    .read(cx)
+                    .features_of(Shelf::Local)
+                    .get::<dyn PlaylistMigrations>()
+            })
+            .flatten();
+        let local_read_scan = local_migrations
+            .as_ref()
+            .map(|migrations| migrations.scan_id());
+        let local_scan = self.library.read(cx).local_scan();
+        let generation = self.library.read(cx).removal_generation(&id);
         let (preview, mut batches) = mpsc::channel(2);
         let preview = (kind == Collection::Playlist && self.tracks.is_empty()).then_some(preview);
         let request = self.io.spawn({
@@ -1004,7 +1273,13 @@ impl Detail {
         self.task = Some(cx.spawn(async move |this, cx| {
             while let Some(batch) = batches.recv().await {
                 if this
-                    .update(cx, |this, cx| this.preview_playlist(batch, cx))
+                    .update(cx, |this, cx| {
+                        if this.library.read(cx).removal_generation(&id) == generation
+                            && !this.library.read(cx).defer_partial_count(&id)
+                        {
+                            this.preview_playlist(batch, cx);
+                        }
+                    })
                     .is_err()
                 {
                     return;
@@ -1015,6 +1290,39 @@ impl Detail {
             this.update(cx, |this, cx| {
                 this.loading = false;
                 this.request = None;
+                if kind == Collection::Playlist
+                    && this.library.read(cx).removal_generation(&id) != generation
+                {
+                    this.load(kind, id, true, cx);
+                    return;
+                }
+                let mut sync_scan = local_read_scan;
+                if kind == Collection::Playlist && id.is_local() {
+                    match local_read_action(
+                        local_scan,
+                        this.library.read(cx).local_scan(),
+                        local_read_scan,
+                        local_migrations
+                            .as_ref()
+                            .map(|migrations| migrations.reconciled_scan_id()),
+                        this.session.read(cx).scanning(),
+                    ) {
+                        LocalReadAction::Accept => {}
+                        LocalReadAction::RetryNow => {
+                            this.load(kind, id, true, cx);
+                            return;
+                        }
+                        LocalReadAction::WaitForScan => {
+                            this.reload_after_scan = true;
+                            this.loading = true;
+                            cx.notify();
+                            return;
+                        }
+                        LocalReadAction::AcceptWithoutReconcile => {
+                            sync_scan = None;
+                        }
+                    }
+                }
                 let restored = std::mem::take(&mut this.restored);
                 // the provider answered that the account has no such playlist: the kept copy
                 // goes, a read of it still on its way is dropped, and neither it nor a download
@@ -1045,15 +1353,35 @@ impl Detail {
                 }
                 match crate::settled(loaded, cx) {
                     Ok(Some(detail)) => {
+                        if matches!(&detail, Loaded::Playlist(page) if page.continuation.is_some())
+                            && this.library.read(cx).defer_partial_count(&id)
+                        {
+                            this.restored = restored;
+                            this.reload_after_removal = true;
+                            this.loading = true;
+                            cx.notify();
+                            return;
+                        }
                         this.stale = false;
+                        this.local_read_scan = sync_scan;
                         let synced = match &detail {
-                            Loaded::Playlist(playlist) => Some(playlist.playlist.clone()),
+                            Loaded::Playlist(playlist) => Some(playlist.clone()),
                             Loaded::Album(_) => None,
                         };
                         this.adopt(detail, cx);
                         if let Some(fresh) = synced {
-                            this.library
-                                .update(cx, |library, cx| library.sync_playlist(&fresh, cx));
+                            let complete = fresh
+                                .continuation
+                                .is_none()
+                                .then_some(fresh.tracks.as_slice());
+                            this.library.update(cx, |library, cx| {
+                                library.sync_playlist_tracks_for_scan(
+                                    &fresh.playlist,
+                                    complete,
+                                    sync_scan,
+                                    cx,
+                                )
+                            });
                         }
                         this.keep_complete(cx);
                     }
@@ -1090,11 +1418,68 @@ impl Detail {
         if self.tracks.is_empty() {
             let mut playlist = batch.playlist;
             playlist.cover = self.playlist_cover(&playlist, cx);
+            self.provider_track_count = Some(playlist.track_count);
+            playlist.track_count = self.library.read(cx).adjusted_playlist_count(
+                &playlist.id,
+                playlist.track_count,
+                None,
+            );
             self.header = Some(playlist_header(&playlist));
             self.playlist = Some(playlist);
         }
-        self.tracks.extend(batch.tracks);
+        self.take_rows(batch.tracks, cx);
         cx.notify();
+    }
+
+    /// Appends rows the provider listed for the playlist on the page, leaving out the ones
+    /// whose removal waits for its toast to go.
+    fn take_rows(&mut self, rows: impl IntoIterator<Item = Track>, cx: &App) {
+        let hidden = match self.id.as_ref() {
+            Some(id) => self.library.read(cx).withheld(id),
+            None => HashSet::new(),
+        };
+        self.withheld.keep_back(&mut self.tracks, rows, &hidden);
+    }
+
+    /// Keeps the header count of a playlist not listed in the library in step with the
+    /// provider's raw count (or loaded rows when higher) minus any rows currently withheld once
+    /// the whole list is loaded.
+    fn sync_unlisted_count(&mut self, id: &ItemId, cx: &App) {
+        if self.continuation.is_some() || self.library.read(cx).playlist(id).is_some() {
+            return;
+        }
+        self.sync_complete_count();
+    }
+
+    /// Cache the complete page's count before any delayed library observation.
+    fn sync_complete_count(&mut self) {
+        if let Some(playlist) = self.playlist.as_mut() {
+            playlist.track_count = unlisted_track_count(
+                self.provider_track_count,
+                self.tracks.len(),
+                self.withheld.len(),
+            );
+            self.header = Some(playlist_header(playlist));
+        }
+    }
+
+    /// Reconciles held removals and the library's track count once the final continuation page
+    /// completes the playlist, using the full list including rows still withheld on the page.
+    fn reconcile_complete_playlist(&mut self, cx: &mut Context<Self>) {
+        let Some(playlist) = self.playlist.as_ref() else {
+            return;
+        };
+        let (fresh, complete) = complete_playlist_snapshot(
+            playlist,
+            self.provider_track_count,
+            &self.tracks,
+            &self.withheld,
+        );
+        let local_scan = self.local_read_scan;
+        self.library.update(cx, |library, cx| {
+            library.sync_playlist_tracks_for_scan(&fresh, Some(&complete), local_scan, cx);
+        });
+        self.sync_complete_count();
     }
 
     /// Reuses a library cover or disk mosaic when the provider's playlist has no usable cover.
@@ -1165,6 +1550,7 @@ impl Detail {
                 }
                 self.header = Some(header);
                 self.album = Some(detail.album.clone());
+                self.provider_track_count = None;
                 self.tracks = detail
                     .tracks
                     .iter()
@@ -1182,12 +1568,24 @@ impl Detail {
             Loaded::Playlist(detail) => {
                 let mut playlist = detail.playlist.clone();
                 playlist.cover = self.playlist_cover(&playlist, cx);
+                let complete = detail
+                    .continuation
+                    .is_none()
+                    .then_some(detail.tracks.as_slice());
+                self.provider_track_count = Some(playlist.track_count);
+                playlist.track_count = self.library.read(cx).adjusted_playlist_count(
+                    &playlist.id,
+                    playlist.track_count,
+                    complete,
+                );
                 if playlist.cover.is_none() {
                     self.paint_mosaic(&playlist, &detail.tracks, cx);
                 }
                 self.header = Some(playlist_header(&playlist));
                 self.playlist = Some(playlist);
-                self.tracks = detail.tracks.clone();
+                self.tracks.clear();
+                self.withheld = Withheld::default();
+                self.take_rows(detail.tracks.iter().cloned(), cx);
                 self.continuation = detail.continuation.clone();
                 self.playlist_revision.clone_from(&detail.playlist.revision);
             }
@@ -1198,6 +1596,9 @@ impl Detail {
 
     fn clear(&mut self) {
         self.task = None;
+        self.reload_after_removal = false;
+        self.reload_after_scan = false;
+        self.local_read_scan = None;
         self.fill = None;
         if let Some(request) = self.request.take() {
             request.abort();
@@ -1213,7 +1614,9 @@ impl Detail {
         self.kind = None;
         self.album = None;
         self.playlist = None;
+        self.provider_track_count = None;
         self.tracks.clear();
+        self.withheld = Withheld::default();
         self.continuation = None;
         self.playlist_revision = None;
         self.also_like.clear();
@@ -1377,6 +1780,68 @@ pub(crate) fn edited(event: &LibraryEvent) -> Option<&ItemId> {
     }
 }
 
+/// The unadjusted track count for a completed playlist: preserves a higher count reported by
+/// the provider when the parser skipped non-song rows, while letting the count grow if
+/// continuation pages delivered more rows than initially reported.
+fn complete_track_count(raw_track_count: Option<u32>, complete_len: usize) -> u32 {
+    raw_track_count.unwrap_or(0).max(complete_len as u32)
+}
+
+/// The displayed track count for a completed playlist not listed in the library, subtracting
+/// currently withheld rows once from the unadjusted total.
+fn unlisted_track_count(raw_track_count: Option<u32>, shown: usize, withheld: usize) -> u32 {
+    complete_track_count(raw_track_count, shown + withheld).saturating_sub(withheld as u32)
+}
+
+/// Builds the unadjusted playlist snapshot and full track list for syncing once the final
+/// continuation page arrives, including rows still held back on the page.
+fn complete_playlist_snapshot<'a>(
+    playlist: &Playlist,
+    raw_track_count: Option<u32>,
+    shown: &'a [Track],
+    withheld: &Withheld,
+) -> (Playlist, Cow<'a, [Track]>) {
+    let complete = withheld.complete(shown);
+    let mut fresh = playlist.clone();
+    fresh.track_count = complete_track_count(raw_track_count, complete.len());
+    (fresh, complete)
+}
+
+/// What `Detail::load` should do with a local playlist read before adopting or reconciling it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalReadAction {
+    /// The read matches the active local scan and durable store reconciliation state.
+    Accept,
+    /// A newer local scan is already installed, so retry the read immediately.
+    RetryNow,
+    /// A newer scan reconciled SQLite in the background and is still finishing; wait for it.
+    WaitForScan,
+    /// A newer scan reconciled SQLite but no scan is still running; show the rows without
+    /// reconciling local holds against the mismatched scan.
+    AcceptWithoutReconcile,
+}
+
+/// Classifies a completed local playlist read against the library's installed scan counter, the
+/// captured client's reconciled scan id, and whether a local scan is still running.
+fn local_read_action(
+    started_library_scan: u64,
+    current_library_scan: u64,
+    read_scan: Option<u64>,
+    reconciled_scan: Option<u64>,
+    scanning: bool,
+) -> LocalReadAction {
+    if current_library_scan != started_library_scan {
+        return LocalReadAction::RetryNow;
+    }
+    if read_scan != reconciled_scan {
+        return match scanning {
+            true => LocalReadAction::WaitForScan,
+            false => LocalReadAction::AcceptWithoutReconcile,
+        };
+    }
+    LocalReadAction::Accept
+}
+
 /// The downloaded copy of an album or playlist, which stands in for its page while the provider
 /// is out of reach.
 fn kept(kind: Collection, id: &ItemId, cx: &App) -> Option<Loaded> {
@@ -1408,10 +1873,15 @@ mod tests {
             blend: false,
             public: false,
             cover: None,
+            cover_origin: music::CoverOrigin::Unknown,
             track_count: 3,
             modified_at: None,
             read_only: false,
         }
+    }
+
+    fn names(rows: &[Track]) -> Vec<&str> {
+        rows.iter().map(|row| row.name.as_str()).collect()
     }
 
     #[test]
@@ -1441,5 +1911,351 @@ mod tests {
         let mut shared = playlist(false);
         shared.collaborative = true;
         assert_eq!(Reorder::of(Some(&shared), true, true), Reorder::On);
+    }
+
+    #[test]
+    fn an_undone_removal_puts_rows_back_in_their_places_with_metadata() {
+        let outside = TrackId::outside("youtube", "video-1");
+        let row = |id: TrackId, name: &str| Track {
+            id: Some(id),
+            name: name.into(),
+            ..Default::default()
+        };
+        let set = |ids: &[TrackId]| ids.iter().cloned().collect();
+        let mut withheld = Withheld::default();
+        let mut shown = Vec::new();
+        let listed = vec![
+            row(TrackId::from("a"), "A"),
+            row(TrackId::from("b"), "B"),
+            row(outside.clone(), "Outside Cut"),
+            row(TrackId::from("d"), "D"),
+            row(TrackId::from("e"), "E"),
+            row(outside.clone(), "Outside Cut"),
+        ];
+        withheld.keep_back(&mut shown, listed, &set(std::slice::from_ref(&outside)));
+        assert_eq!(names(&shown), ["A", "B", "D", "E"]);
+        assert!(!withheld.is_empty());
+
+        // a second removal while the toast is up, counted from the rows left by the first
+        withheld.hold(&mut shown, &set(&[TrackId::from("a"), TrackId::from("e")]));
+        assert_eq!(names(&shown), ["B", "D"]);
+
+        // re-adding the first removed track alone puts both copies back with their metadata
+        withheld.restore(&mut shown, &set(std::slice::from_ref(&outside)));
+        assert_eq!(names(&shown), ["B", "Outside Cut", "D", "Outside Cut"]);
+        assert_eq!(shown[1].id.as_ref(), Some(&outside));
+
+        withheld.restore(&mut shown, &set(&[TrackId::from("a"), TrackId::from("e")]));
+        assert_eq!(
+            names(&shown),
+            ["A", "B", "Outside Cut", "D", "E", "Outside Cut"]
+        );
+        assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_visible_file_shifts_the_withheld_row_before_undo() {
+        let mut shown: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| Track {
+                id: Some(TrackId::from(name)),
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        let mut withheld = Withheld::default();
+        let b = [TrackId::from("b")].into_iter().collect();
+        withheld.hold(&mut shown, &b);
+        withheld.settle(
+            &mut shown,
+            &[TrackId::from("a")].into_iter().collect(),
+            true,
+        );
+        withheld.restore(&mut shown, &b);
+        assert_eq!(names(&shown), ["b", "c"]);
+    }
+
+    #[test]
+    fn forgetting_confirmed_rows_drops_only_them_from_withheld() {
+        let mut withheld = Withheld::default();
+        let mut shown = Vec::new();
+        let listed = ["a", "c", "b"].map(|id| Track {
+            id: Some(TrackId::from(id)),
+            name: id.into(),
+            ..Default::default()
+        });
+        withheld.keep_back(
+            &mut shown,
+            listed,
+            &[TrackId::from("c")].into_iter().collect(),
+        );
+        withheld.hold(&mut shown, &[TrackId::from("a")].into_iter().collect());
+        assert_eq!(shown.len(), 1);
+
+        withheld.settle(
+            &mut shown,
+            &[TrackId::from("a")].into_iter().collect(),
+            true,
+        );
+        assert!(!withheld.is_empty());
+
+        withheld.restore(
+            &mut shown,
+            &[TrackId::from("a"), TrackId::from("c")]
+                .into_iter()
+                .collect(),
+        );
+        let ids: Vec<&str> = shown.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(ids, ["c", "b"]);
+        assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn held_and_restored_events_do_not_drop_kept_pages() {
+        let playlist = ItemId::provider("mix");
+        let track = TrackId::from("a");
+        assert_eq!(
+            edited(&LibraryEvent::TracksHeld {
+                playlist: playlist.clone(),
+                tracks: vec![track.clone()],
+            }),
+            None
+        );
+        assert_eq!(
+            edited(&LibraryEvent::TracksRestored {
+                playlist: playlist.clone(),
+                tracks: vec![track.clone()],
+            }),
+            None
+        );
+        assert_eq!(
+            edited(&LibraryEvent::TracksDropped {
+                playlist: playlist.clone(),
+                tracks: vec![track],
+            }),
+            Some(&playlist)
+        );
+    }
+
+    #[test]
+    fn linear_merge_keeps_order_across_holds_confirmations_partial_undo_and_duplicates() {
+        let row = |id: &str, label: &str| Track {
+            id: Some(TrackId::from(id)),
+            name: label.into(),
+            ..Default::default()
+        };
+        let set = |ids: &[&str]| -> HashSet<TrackId> {
+            ids.iter().map(|id| TrackId::from(*id)).collect()
+        };
+
+        let mut withheld = Withheld::default();
+        let mut shown = vec![
+            row("x", "X1"),
+            row("a", "A"),
+            row("x", "X2"),
+            row("b", "B"),
+            row("y", "Y1"),
+            row("c", "C"),
+            row("y", "Y2"),
+            row("x", "X3"),
+        ];
+
+        // First hold takes three duplicate copies of `x` across start, middle and end.
+        withheld.hold(&mut shown, &set(&["x"]));
+        assert_eq!(names(&shown), ["A", "B", "Y1", "C", "Y2"]);
+
+        // Second hold takes `b` (adjacent to `X2` and `Y1`) and both copies of `y`.
+        withheld.hold(&mut shown, &set(&["b", "y"]));
+        assert_eq!(names(&shown), ["A", "C"]);
+
+        // Confirm `b` as dropped while `x` and `y` remain held.
+        withheld.settle(&mut shown, &set(&["b"]), true);
+        assert_eq!(names(&shown), ["A", "C"]);
+        assert!(!withheld.is_empty());
+
+        // Partial undo of `y` restores both copies around `C` while `x` stays held.
+        withheld.restore(&mut shown, &set(&["y"]));
+        assert_eq!(names(&shown), ["A", "Y1", "C", "Y2"]);
+        assert!(!withheld.is_empty());
+
+        // Restoring `x` puts all three copies back around `A`, `Y1` and `Y2`.
+        withheld.restore(&mut shown, &set(&["x"]));
+        assert_eq!(names(&shown), ["X1", "A", "X2", "Y1", "C", "Y2", "X3"]);
+        assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn bulk_undo_restores_every_copy_in_original_order() {
+        let mut shown: Vec<Track> = (0..1_000usize)
+            .map(|i| Track {
+                id: Some(TrackId::from(format!("t-{}", i % 250))),
+                name: format!("row-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let expected: Vec<String> = shown.iter().map(|row| row.name.clone()).collect();
+        let held: HashSet<TrackId> = (0..200usize)
+            .map(|i| TrackId::from(format!("t-{i}")))
+            .collect();
+
+        let mut withheld = Withheld::default();
+        withheld.hold(&mut shown, &held);
+        assert_eq!(shown.len(), 200);
+        assert!(!withheld.is_empty());
+
+        withheld.restore(&mut shown, &held);
+        let restored: Vec<String> = shown.iter().map(|row| row.name.clone()).collect();
+        assert_eq!(restored, expected);
+        assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn complete_playlist_snapshot_includes_withheld_rows_across_continuation_pages() {
+        let row = |id: &str, label: &str| Track {
+            id: Some(TrackId::from(id)),
+            name: label.into(),
+            ..Default::default()
+        };
+        let set = |ids: &[&str]| -> HashSet<TrackId> {
+            ids.iter().map(|id| TrackId::from(*id)).collect()
+        };
+
+        let mut withheld = Withheld::default();
+        let mut shown = Vec::new();
+        // Page 1 arrives with `h1` already withheld.
+        withheld.keep_back(
+            &mut shown,
+            vec![row("a", "A"), row("h1", "H1"), row("b", "B")],
+            &set(&["h1", "h2"]),
+        );
+        // An interleaved hold hides `b` before page 2 lands.
+        withheld.hold(&mut shown, &set(&["b"]));
+        // Final continuation page arrives with another copy of `h1` and `h2`.
+        withheld.keep_back(
+            &mut shown,
+            vec![
+                row("c", "C"),
+                row("h2", "H2"),
+                row("d", "D"),
+                row("h1", "H1-copy"),
+            ],
+            &set(&["h1", "h2", "b"]),
+        );
+        assert_eq!(names(&shown), ["A", "C", "D"]);
+
+        // Playlist track_count on the page was already adjusted down during page 1.
+        let mut page = playlist(true);
+        page.track_count = 3;
+
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(7), &shown, &withheld);
+        assert_eq!(fresh.track_count, 7);
+        assert_eq!(
+            names(&complete),
+            ["A", "H1", "B", "C", "H2", "D", "H1-copy"]
+        );
+        // Building the snapshot leaves `shown` and `withheld` untouched.
+        assert_eq!(names(&shown), ["A", "C", "D"]);
+        assert!(!withheld.is_empty());
+
+        // Once nothing is withheld, `complete` borrows `shown` directly.
+        withheld.restore(&mut shown, &set(&["h1", "h2", "b"]));
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(7), &shown, &withheld);
+        assert!(matches!(complete, Cow::Borrowed(_)));
+        assert_eq!(fresh.track_count, 7);
+        assert_eq!(
+            names(&complete),
+            ["A", "H1", "B", "C", "H2", "D", "H1-copy"]
+        );
+    }
+
+    #[test]
+    fn complete_playlist_snapshot_preserves_reported_total_when_parser_skips_a_row() {
+        let row = |index: usize| Track {
+            id: Some(TrackId::from(format!("t-{index}"))),
+            name: format!("Song {index}"),
+            ..Default::default()
+        };
+        let mut withheld = Withheld::default();
+        let mut shown: Vec<Track> = (0..101).map(row).collect();
+
+        // Provider reported 102 total, while the parser skipped one non-song row leaving 101.
+        let mut page = playlist(true);
+        page.track_count = 102;
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(102), &shown, &withheld);
+        assert_eq!(complete.len(), 101);
+        assert_eq!(fresh.track_count, 102);
+
+        // With two rows withheld, the page shows an adjusted count of 100 while the snapshot
+        // still reports the raw 102 so `sync_playlist_tracks` does not subtract twice.
+        let held: HashSet<TrackId> = [TrackId::from("t-1"), TrackId::from("t-100")]
+            .into_iter()
+            .collect();
+        withheld.hold(&mut shown, &held);
+        page.track_count = 100;
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(102), &shown, &withheld);
+        assert_eq!(shown.len(), 99);
+        assert_eq!(withheld.len(), 2);
+        assert_eq!(complete.len(), 101);
+        assert_eq!(fresh.track_count, 102);
+        assert_eq!(
+            unlisted_track_count(Some(102), shown.len(), withheld.len()),
+            100
+        );
+        assert_eq!(unlisted_track_count(Some(102), 101, 0), 102);
+    }
+
+    #[test]
+    fn complete_playlist_snapshot_allows_count_to_grow_past_initial_report() {
+        let row = |index: usize| Track {
+            id: Some(TrackId::from(format!("t-{index}"))),
+            name: format!("Song {index}"),
+            ..Default::default()
+        };
+        let mut withheld = Withheld::default();
+        let mut shown: Vec<Track> = (0..7).map(row).collect();
+        let held: HashSet<TrackId> = [TrackId::from("t-1"), TrackId::from("t-5")]
+            .into_iter()
+            .collect();
+        withheld.hold(&mut shown, &held);
+
+        // Initial page reported 5 raw tracks (adjusted to 3), then continuations brought 7.
+        let mut page = playlist(true);
+        page.track_count = 3;
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(5), &shown, &withheld);
+        assert_eq!(complete.len(), 7);
+        assert_eq!(fresh.track_count, 7);
+        assert_eq!(
+            unlisted_track_count(Some(5), shown.len(), withheld.len()),
+            5
+        );
+
+        // A provider that reported 0 initially also grows to the loaded total.
+        let (fresh, _) = complete_playlist_snapshot(&page, Some(0), &shown, &withheld);
+        assert_eq!(fresh.track_count, 7);
+        assert_eq!(
+            unlisted_track_count(Some(0), shown.len(), withheld.len()),
+            5
+        );
+        assert_eq!(unlisted_track_count(None, shown.len(), withheld.len()), 5);
+    }
+
+    #[test]
+    fn local_read_action_rejects_or_retries_mismatched_scans() {
+        assert_eq!(
+            local_read_action(1, 1, Some(10), Some(10), false),
+            LocalReadAction::Accept
+        );
+        assert_eq!(
+            local_read_action(1, 2, Some(10), Some(10), false),
+            LocalReadAction::RetryNow
+        );
+        assert_eq!(
+            local_read_action(1, 1, Some(10), Some(11), true),
+            LocalReadAction::WaitForScan
+        );
+        assert_eq!(
+            local_read_action(1, 1, Some(10), Some(11), false),
+            LocalReadAction::AcceptWithoutReconcile
+        );
     }
 }

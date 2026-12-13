@@ -24,9 +24,9 @@ use music::features::{
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Encoding, Filed,
     Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Offer,
-    OutlineEntry, Page, Pages, Playlist, PlaylistDetail, PlaylistFolder, Quality, RadioSeed,
-    SUGGESTIONS, SavedArtist, SignInFailure, SignInProblem, Track, UserProfile, distinct_covers,
-    escape,
+    OutlineEntry, Page, Pages, PartialAddition, Playlist, PlaylistDetail, PlaylistFolder, Quality,
+    RadioSeed, SUGGESTIONS, SavedArtist, SignInFailure, SignInProblem, Track, UserProfile,
+    distinct_covers, escape,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -161,6 +161,16 @@ const UNSTORED: u64 = u64::MAX;
 #[derive(Clone)]
 pub struct TidalClient {
     inner: Arc<Inner>,
+}
+
+/// Distinguishes a failed API request from a failure to refresh its token.
+#[derive(Debug)]
+struct RequestFailed(String);
+
+impl std::fmt::Display for RequestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot reach tidal for {}", self.0)
+    }
 }
 
 struct Inner {
@@ -387,7 +397,7 @@ impl TidalClient {
             let response = request
                 .send()
                 .await
-                .with_context(|| format!("cannot reach tidal for {}", path_of(url)))?;
+                .with_context(|| RequestFailed(path_of(url).to_string()))?;
             let status = response.status();
             if status.is_success() {
                 return Ok(response);
@@ -524,10 +534,10 @@ impl TidalClient {
     /// it was created moments ago, and when a write follows the last within moments, since for a
     /// little while after a change Tidal's reads all answer from before it. Each run reads the
     /// playlist afresh. The last run's failure is the edit's, stale or not.
-    async fn edit_playlist<F, Fut>(&self, write: F) -> Result<()>
+    async fn edit_playlist<T, F, Fut>(&self, write: F) -> Result<T>
     where
         F: Fn() -> Fut,
-        Fut: Future<Output = Result<()>>,
+        Fut: Future<Output = Result<T>>,
     {
         let mut attempt = 1;
         loop {
@@ -1053,6 +1063,7 @@ impl TidalClient {
                 blend: false,
                 public: true,
                 cover: None,
+                cover_origin: music::CoverOrigin::Unknown,
                 track_count: 0,
                 modified_at: None,
                 read_only: false,
@@ -1494,10 +1505,11 @@ impl MusicApi for TidalClient {
     }
 
     /// Adds the tracks in one write for each `ADD_CHUNK` of them. A chunk that fails stops the
-    /// rest, and the chunks before it stay in.
+    /// rest. Only songs confirmed in earlier responses are reported as [`PartialAddition`].
     async fn add_tracks_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
         let path = format!("/playlists/{}/items", escape::component(playlist_id));
-        for chunk in track_ids.chunks(ADD_CHUNK) {
+        let path = path.as_str();
+        add_chunks(track_ids, move |chunk| async move {
             let joined = chunk.join(",");
             let form = [
                 ("trackIds", joined.as_str()),
@@ -1506,13 +1518,38 @@ impl MusicApi for TidalClient {
             ];
             self.edit_playlist(|| async {
                 let etag = self.etag(playlist_id).await?;
-                self.send(Method::POST, &path, Some(&form), Some(&etag))
+                let response = self
+                    .call(
+                        Method::POST,
+                        &format!("{V1}{path}"),
+                        &[],
+                        Payload::Form(&form),
+                        Some(&etag),
+                    )
                     .await
+                    .map_err(|error| {
+                        if !error.is::<RequestFailed>() {
+                            return error;
+                        }
+                        music::UnconfirmedAddition::classify(
+                            error,
+                            chunk.iter().map(String::as_str),
+                        )
+                    })?;
+                if response.status() == StatusCode::NO_CONTENT {
+                    return Ok(Value::Null);
+                }
+                response.json::<Value>().await.map_err(|error| {
+                    music::UnconfirmedAddition::classify(
+                        error.into(),
+                        chunk.iter().map(String::as_str),
+                    )
+                })
             })
             .await
-            .context("cannot add the tracks to the playlist")?;
-        }
-        Ok(())
+            .context("cannot add the tracks to the playlist")
+        })
+        .await
     }
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
@@ -2209,6 +2246,38 @@ fn trn(entry: &Filed) -> Result<String> {
     }
 }
 
+/// With SKIP a successful chunk may have inserted only some songs. Preserve the
+/// server's confirmations if a later request fails, never the entire input prefix.
+async fn add_chunks<'a, F: Future<Output = Result<Value>>>(
+    ids: &'a [String],
+    mut write: impl FnMut(&'a [String]) -> F,
+) -> Result<()> {
+    let mut confirmed = Vec::new();
+    for chunk in ids.chunks(ADD_CHUNK) {
+        let response = match write(chunk).await {
+            Ok(response) => response,
+            Err(error) if confirmed.is_empty() => return Err(error),
+            Err(error) => return Err(error.context(PartialAddition(confirmed))),
+        };
+        if let Some(added) = response["addedItemIds"].as_array() {
+            confirmed.extend(
+                added
+                    .iter()
+                    .filter_map(wire::id)
+                    .filter(|id| chunk.contains(id))
+                    .map(music::TrackId::Provider),
+            );
+        }
+    }
+    if confirmed.len() != ids.len() {
+        return Err(
+            anyhow::anyhow!("tidal did not confirm every playlist addition")
+                .context(PartialAddition(confirmed)),
+        );
+    }
+    Ok(())
+}
+
 fn folder_trn(folder: &ItemId) -> String {
     format!("trn:folder:{}", folder.as_str())
 }
@@ -2218,6 +2287,64 @@ mod tests {
     use serde_json::json;
 
     use super::{Encoding, encoding, genre_sections};
+
+    #[tokio::test]
+    async fn partial_add_reports_only_confirmed_tidal_ids() {
+        let ids: Vec<_> = (1..=super::ADD_CHUNK + 1)
+            .map(|id| id.to_string())
+            .collect();
+        for response in [
+            json!({"addedItemIds": [1, "3"]}),
+            json!({}),
+            json!({"addedItemIds":[]}),
+        ] {
+            let has_ids = response["addedItemIds"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty());
+            let mut first = Some(response);
+            let error = super::add_chunks(&ids, |_| {
+                std::future::ready(
+                    first
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("later chunk failed")),
+                )
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.root_cause().to_string(), "later chunk failed");
+            let added = error.downcast_ref::<music::PartialAddition>();
+            if let Some(added) = added {
+                assert_eq!(added.0, ["1", "3"].map(music::TrackId::from));
+            }
+            assert_eq!(added.is_some(), has_ids);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skipped_song_cannot_authorize_removing_the_source() {
+        let ids = ["42".to_owned()];
+        for response in [
+            json!({}),
+            json!({"addedItemIds":[]}),
+            json!({"addedItemIds":[99]}),
+        ] {
+            let error = super::add_chunks(&ids, |_| std::future::ready(Ok(response.clone())))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<music::PartialAddition>()
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+        }
+        super::add_chunks(&ids, |_| {
+            std::future::ready(Ok(json!({"addedItemIds":[42]})))
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn a_genre_from_genres_keeps_its_three_shelves_in_order() {

@@ -1,8 +1,9 @@
 //! A replica of the activity card Discord shows in a profile for the status Sonora sets, in
 //! Discord's own dark theme, sizes and type. It follows every setting on the page and draws the
-//! status the way `state::discord` would send it for a track from listening history. It is also
-//! where those settings change: the status name opens a menu of names, the badge opens a menu of
-//! pictures and shows a pencil while hovered, and the buttons turn on and off where they stand.
+//! status the way `state::discord` would send it for the track playing, or the last one played
+//! while nothing is loaded. It is also where those settings change: the status name opens a menu
+//! of names, the badge opens a menu of pictures and shows a pencil while hovered, and the buttons
+//! turn on and off where they stand.
 //! A badge or button that is off is drawn as a dashed outline with a plus, and a button that is
 //! on carries a cross while it can be changed. Screen readers hear it as a named group of its
 //! text lines, the pickers of the name and the badge and, while the card can be changed, a toggle
@@ -18,7 +19,7 @@ use gpui::{
     Subscription, Window, div, px, relative, rgb, rgba, svg,
 };
 use i18n::t;
-use state::{DiscordBadge, DiscordName, Sonora};
+use state::{DiscordBadge, DiscordName, PlaybackState, Sonora};
 use ui::ActiveTheme as _;
 use ui::Glowing as _;
 use ui::{Artwork, HoverFade, Label, Menu, MenuItem, Picker, Popover, Popovers, Text, tabular};
@@ -124,6 +125,9 @@ type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub(in crate::screens::settings) struct DiscordPreview {
     /// When the card started counting, which settings opening last set.
     since: Cell<Instant>,
+    /// The playback position when the last tick was scheduled, used to detect a parked clock
+    /// while `PlaybackState::Playing` is still reported (such as an in-flight seek).
+    last_position: Cell<Option<Duration>>,
     /// The second-hand that moves the elapsed time on.
     tick: Tick,
     /// Redraws the card once the artist's picture for the badge arrives.
@@ -131,7 +135,8 @@ pub(in crate::screens::settings) struct DiscordPreview {
 }
 
 /// What the status shows about time: a bar to the end of the track, the time since listening
-/// started when the details are hidden, or nothing while paused.
+/// started when the details are hidden or the track has no duration, or nothing while paused.
+#[derive(Debug, PartialEq, Eq)]
 enum Timing {
     Bar { elapsed: Duration, total: Duration },
     Elapsed(Duration),
@@ -143,6 +148,7 @@ impl DiscordPreview {
         let portraits = Sonora::global(cx).portraits.clone();
         Self {
             since: Cell::new(Instant::now()),
+            last_position: Cell::new(None),
             tick: Tick::default(),
             _portraits: cx.observe(&portraits, |_, _, cx| cx.notify()),
         }
@@ -151,14 +157,15 @@ impl DiscordPreview {
     /// Settings opened, so the card counts from a new start.
     pub(super) fn opened(&self) {
         self.since.set(Instant::now());
+        self.last_position.set(None);
     }
 }
 
-/// The Discord page's card, the one Discord shows for the status Sonora sets. It shows a
-/// track picked from listening history, playing while Sonora plays or has nothing loaded and
-/// paused while Sonora is paused. While the status is on its name, badge and buttons change
-/// where they stand, and a line under the card says so. While it is off the card dims and
-/// shows only what the status would.
+/// The Discord page's card, the one Discord shows for the status Sonora sets. It shows the
+/// track playing at its own position, paused while Sonora is paused, or the last one played
+/// counting on from part way through while nothing is loaded. While the status is on its name,
+/// badge and buttons change where they stand, and a line under the card says so. While it is
+/// off the card dims and shows only what the status would.
 pub(in crate::screens::settings) fn preview(
     state: &DiscordPreview,
     view: &SettingsView,
@@ -166,7 +173,7 @@ pub(in crate::screens::settings) fn preview(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let theme = *cx.theme();
-    let sample = view.previews.picked(cx);
+    let sample = view.previews.sample(cx);
     let choice = view.settings.read(cx).discord_badge();
     let hidden = view.settings.read(cx).discord_without_details();
     let show_album = view.settings.read(cx).discord_show_album();
@@ -192,6 +199,8 @@ pub(in crate::screens::settings) fn preview(
     let settings = view.settings.read(cx);
     let playback = view.playback.read(cx);
     let paused = playback.track().is_some() && !playback.wants_playing();
+    let playing = matches!(playback.state(), PlaybackState::Playing);
+    let position = playback.track().map(|_| playback.live_position());
     let on = settings.discord_presence();
     let name = settings.discord_name();
     let provider_button = settings.discord_provider_button();
@@ -239,22 +248,25 @@ pub(in crate::screens::settings) fn preview(
         DiscordName::ArtistTitle => format!("{} - {}", sample.artist, sample.title).into(),
     };
     let elapsed = state.since.get().elapsed();
-    let timing = match (paused, hidden) {
-        (true, _) => Timing::Still,
-        (false, true) => Timing::Elapsed(elapsed),
-        (false, false) => {
-            let total = sample.duration.max(Duration::from_secs(1));
-            let start = total.mul_f32(START_SHARE);
-            let at = (start + elapsed).as_secs() % total.as_secs().max(1);
-            Timing::Bar {
-                elapsed: Duration::from_secs(at),
-                total,
-            }
-        }
-    };
+    let timing = timing(paused, hidden, sample.duration, position, elapsed);
+    // the second-hand keeps step with the clock the card shows
     if on && !matches!(timing, Timing::Still) {
-        let next = Duration::from_secs(1) - Duration::from_nanos(u64::from(elapsed.subsec_nanos()));
-        state.tick.after(next, window, cx);
+        if !state.tick.is_pending() {
+            let advancing = clock_advancing(
+                playing,
+                sample.duration,
+                position,
+                state.last_position.get(),
+            );
+            state.last_position.set(match hidden {
+                true => None,
+                false => position,
+            });
+            let next = tick_delay(hidden, position, advancing, elapsed);
+            state.tick.after(next, window, cx);
+        }
+    } else {
+        state.last_position.set(None);
     }
     let art = match hidden || !public_art && !local_art {
         true => None,
@@ -295,7 +307,7 @@ pub(in crate::screens::settings) fn preview(
         }),
     };
     // the provider's button never goes out with hidden details or a local file, so the card
-    // leaves it out for them, except that a local track picked for the card still offers it
+    // leaves it out for them, except that a local track shown on the card still offers it
     // while the card can be changed, as the card is the one place it is turned on and off
     let mut buttons = Vec::new();
     if !hidden
@@ -765,11 +777,172 @@ fn details(
         })
 }
 
+/// What the preview shows for time: nothing while paused, elapsed time when details are hidden
+/// or the track has no duration (such as live radio), and a progress bar otherwise.
+fn timing(
+    paused: bool,
+    hidden: bool,
+    duration: Duration,
+    position: Option<Duration>,
+    elapsed: Duration,
+) -> Timing {
+    if paused {
+        return Timing::Still;
+    }
+    if hidden {
+        return Timing::Elapsed(elapsed);
+    }
+    if duration.is_zero() {
+        return Timing::Elapsed(position.unwrap_or(elapsed));
+    }
+    // the track playing shows where it is, and the last one played counts on from part way in
+    let at = position
+        .map(|position| position.min(duration))
+        .unwrap_or_else(|| {
+            let start = duration.mul_f32(START_SHARE);
+            Duration::from_secs((start + elapsed).as_secs() % duration.as_secs().max(1))
+        });
+    Timing::Bar {
+        elapsed: at,
+        total: duration,
+    }
+}
+
+/// Whether `live_position()` is currently advancing rather than parked at a fixed instant
+/// (while loading, paused before state catches up, clamped at track end, or holding a seek).
+fn clock_advancing(
+    playing: bool,
+    duration: Duration,
+    position: Option<Duration>,
+    last_position: Option<Duration>,
+) -> bool {
+    let Some(position) = position else {
+        return false;
+    };
+    playing && (duration.is_zero() || position < duration) && last_position != Some(position)
+}
+
+/// How long until the card's displayed second changes. When the card follows the playback
+/// clock, it aligns to `position`'s next whole second while the clock advances, and uses a
+/// full second while the clock is parked so a fixed sub-second offset never spins.
+fn tick_delay(
+    hidden: bool,
+    position: Option<Duration>,
+    advancing: bool,
+    elapsed: Duration,
+) -> Duration {
+    match (hidden, position) {
+        (false, Some(position)) if advancing => {
+            Duration::from_secs(1) - Duration::from_nanos(u64::from(position.subsec_nanos()))
+        }
+        (false, Some(_)) => Duration::from_secs(1),
+        _ => Duration::from_secs(1) - Duration::from_nanos(u64::from(elapsed.subsec_nanos())),
+    }
+}
+
 /// Time since listening started the way Discord counts it, minutes and seconds both padded.
 fn elapsed_clock(value: Duration) -> String {
     let total = value.as_secs();
     match total / 3600 {
         0 => format!("{:02}:{:02}", total / 60, total % 60),
         hours => format!("{hours:02}:{:02}:{:02}", total % 3600 / 60, total % 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_duration_radio_shows_elapsed_only_without_bar() {
+        let elapsed = Duration::from_secs(12);
+        let position = Duration::from_secs(45);
+
+        assert_eq!(
+            timing(false, false, Duration::ZERO, Some(position), elapsed),
+            Timing::Elapsed(position)
+        );
+        assert_eq!(
+            timing(false, false, Duration::ZERO, None, elapsed),
+            Timing::Elapsed(elapsed)
+        );
+        assert_eq!(
+            timing(true, false, Duration::ZERO, Some(position), elapsed),
+            Timing::Still
+        );
+        assert_eq!(
+            timing(
+                false,
+                false,
+                Duration::from_secs(180),
+                Some(position),
+                elapsed
+            ),
+            Timing::Bar {
+                elapsed: position,
+                total: Duration::from_secs(180),
+            }
+        );
+    }
+
+    #[test]
+    fn parked_playback_clock_waits_one_second_without_spinning() {
+        let near_boundary = Duration::from_millis(12_999);
+        let elapsed = Duration::from_millis(3_250);
+
+        // Advancing playback aligns to the next whole second of live_position().
+        assert!(clock_advancing(
+            true,
+            Duration::from_secs(180),
+            Some(near_boundary),
+            None,
+        ));
+        assert_eq!(
+            tick_delay(false, Some(near_boundary), true, elapsed),
+            Duration::from_millis(1)
+        );
+
+        // Non-playing states park the clock and fall back to a one-second delay.
+        assert!(!clock_advancing(
+            false,
+            Duration::from_secs(180),
+            Some(near_boundary),
+            None,
+        ));
+        assert_eq!(
+            tick_delay(false, Some(near_boundary), false, elapsed),
+            Duration::from_secs(1)
+        );
+
+        // Clamped at track end or stalled across ticks (e.g. seek in flight) is also parked.
+        assert!(!clock_advancing(
+            true,
+            near_boundary,
+            Some(near_boundary),
+            None,
+        ));
+        assert!(!clock_advancing(
+            true,
+            Duration::from_secs(180),
+            Some(near_boundary),
+            Some(near_boundary),
+        ));
+        // Live radio (zero duration) still advances while playing.
+        assert!(clock_advancing(
+            true,
+            Duration::ZERO,
+            Some(near_boundary),
+            None,
+        ));
+
+        // Hidden details or no loaded track stay aligned to elapsed time.
+        assert_eq!(
+            tick_delay(true, Some(near_boundary), false, elapsed),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            tick_delay(false, None, false, elapsed),
+            Duration::from_millis(750)
+        );
     }
 }

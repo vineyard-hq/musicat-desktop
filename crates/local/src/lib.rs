@@ -14,12 +14,13 @@ mod tags;
 mod wire;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
-    FileDeletion, PlaylistArrival, PlaylistCovers, PlaylistFiles, PlaylistOrder, TagEditing,
+    FileDeletion, PlaylistArrival, PlaylistCovers, PlaylistFiles, PlaylistMigrations,
+    PlaylistOrder, TagEditing,
 };
 use music::{
     Arrival, Catalog, Features, InputSource, MusicProvider, PlaybackFactory, PromptSink,
@@ -33,6 +34,8 @@ pub struct LocalProvider {
     cache_dir: PathBuf,
     database: Database,
     index: index::Index,
+    /// Older scans may still be applying playlist edits.
+    clients: Mutex<Vec<Weak<client::LocalClient>>>,
 }
 
 impl LocalProvider {
@@ -41,6 +44,7 @@ impl LocalProvider {
             cache_dir,
             database,
             index: index::Index::new(cache),
+            clients: Mutex::default(),
         }
     }
 
@@ -77,20 +81,13 @@ impl LocalProvider {
                 .is_some_and(|paths| !paths.is_empty() && paths.iter().all(&active))
                 && scanned.albums.iter().any(|album| album.id.as_str() == to)
         });
-        let store = store::Store::new(self.database.clone());
-        store.reconcile(&scanned.report, &scanned.tracks)?;
-        match store.missing_tracks(&scanned.tracks, &roots) {
-            Ok(0) => {}
-            Ok(missing) => {
-                log::info!("local: {missing} playlist or favorite songs point to missing files")
-            }
-            Err(error) => log::warn!("local: cannot check missing music references: {error:#}"),
-        }
         let client = Arc::new(client::LocalClient::new(
             scanned,
             self.database.clone(),
             self.index.clone(),
         ));
+        self.install_client(&client, ticket)?;
+        client.check_missing(&roots);
         let playback: Arc<dyn PlaybackFactory> = playback::factory();
 
         Ok(ProviderSession {
@@ -104,6 +101,8 @@ impl LocalProvider {
             // it went into a playlist, but a playlist only ever grows at its end.
             features: Features::default()
                 .with::<dyn PlaylistCovers>(client.clone())
+                .with::<dyn music::features::PlaylistInsert>(client.clone())
+                .with::<dyn PlaylistMigrations>(client.clone())
                 .with::<dyn PlaylistOrder>(client.clone())
                 .with::<dyn TagEditing>(client.clone())
                 .with::<dyn FileDeletion>(client.clone())
@@ -114,6 +113,22 @@ impl LocalProvider {
             shape: Shape::Catalog(Catalog::Fixed),
             authenticated: false,
         })
+    }
+
+    /// Reconciles and registers `client` while holding `self.clients`, rejecting a scan whose
+    /// ticket was superseded before the lock was acquired.
+    fn install_client(
+        &self,
+        client: &Arc<client::LocalClient>,
+        ticket: music::progress::Ticket,
+    ) -> Result<()> {
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(ticket.live(), "local scan was cancelled");
+        clients.retain(|old| old.strong_count() > 0);
+        let previous: Vec<_> = clients.iter().filter_map(Weak::upgrade).collect();
+        client.reconcile(&previous)?;
+        clients.push(Arc::downgrade(client));
+        Ok(())
     }
 }
 
@@ -220,4 +235,39 @@ impl MusicProvider for LocalProvider {
     }
 
     fn sign_out(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_superseded_scan_does_not_overwrite_the_installed_reconciliation_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::at(dir.path().join("state.sqlite"));
+        let cache = Cache::at(dir.path().join("cache.sqlite"));
+        let provider = LocalProvider::new(dir.path().join("cache"), db.clone(), cache);
+
+        let installed = Arc::new(client::LocalClient::new(
+            scan::Scanned::default(),
+            db.clone(),
+            provider.index.clone(),
+        ));
+        let superseded = Arc::new(client::LocalClient::new(
+            scan::Scanned::default(),
+            db,
+            provider.index.clone(),
+        ));
+        provider
+            .clients
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&installed));
+
+        let stale = music::progress::reserve();
+        let _newer = music::progress::reserve();
+        assert!(provider.install_client(&superseded, stale).is_err());
+        assert_eq!(installed.reconciled_scan_id(), installed.scan_id());
+        assert_eq!(provider.clients.lock().unwrap().len(), 1);
+    }
 }

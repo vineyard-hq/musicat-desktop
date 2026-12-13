@@ -52,19 +52,44 @@ use ui::{ActiveTheme as _, Label, MIN_CONTENT, Room, Rounding};
 /// window's centre. A page with less room than that around it stays where it is.
 const KEEP_INSETS: f32 = 6.;
 
-/// The radius every element touching a corner of the window rounds that corner with, or `None`
-/// under server-side decorations or `Rounding::Square`. It never exceeds half the title bar's
-/// height, since GPUI clamps a quad's radius to half its shorter side and the title bar would
-/// otherwise draw a tighter corner than the rest of the chrome.
+/// Cap every outer corner at half the title bar height so GPUI clamps them all alike.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn window_radius(settings: &AppSettings, cx: &App, window: &Window) -> Option<Pixels> {
-    if window.is_fullscreen() || settings.server_side_decorations() {
-        return None;
-    }
-    match settings.window_rounding() {
-        ui::Rounding::Square => None,
+    let rounding = frame_rounding(
+        window.window_decorations(),
+        window.is_fullscreen() || window.is_maximized(),
+        (!settings.server_side_decorations()).then(|| settings.window_rounding()),
+    );
+    match rounding {
+        Rounding::Square => None,
         rounding => Some(rounding.radius().min(cx.theme().metrics.title_bar / 2.)),
     }
+}
+
+/// A compositor such as GNOME can leave the frame to Musicat even when the listener
+/// requested a system frame. In that case the hidden custom rounding setting is irrelevant.
+#[cfg(any(test, target_os = "linux", target_os = "freebsd"))]
+fn frame_rounding(
+    decorations: gpui::Decorations,
+    fills_screen: bool,
+    custom: Option<Rounding>,
+) -> Rounding {
+    match decorations {
+        gpui::Decorations::Client { .. } if !fills_screen => custom.unwrap_or(Rounding::Rounded),
+        _ => Rounding::Square,
+    }
+}
+
+/// The radius each element running under the player bar to the window's foot rounds the bottom
+/// corner it reaches with. It is zero while the bar stands below the page, since the bar then
+/// rounds those corners itself.
+pub(crate) fn foot_radius(window: &Window, cx: &App) -> Pixels {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if Chrome::bottom(cx) > Pixels::ZERO {
+        return window_radius(Sonora::global(cx).settings.read(cx), cx, window).unwrap_or_default();
+    }
+    let _ = (window, cx);
+    Pixels::ZERO
 }
 
 pub(crate) fn section_label(key: &'static str, cx: &App) -> gpui::Stateful<Div> {
@@ -347,7 +372,27 @@ mod tests {
     use gpui::px;
     use state::PageWidth;
 
-    use super::page_fit;
+    use super::{Rounding, frame_rounding, page_fit};
+
+    #[test]
+    fn the_actual_window_frame_decides_who_rounds_the_corners() {
+        let client = gpui::Decorations::Client {
+            tiling: Default::default(),
+        };
+        assert_eq!(frame_rounding(client, false, None), Rounding::Rounded);
+        assert_eq!(
+            frame_rounding(client, false, Some(Rounding::Square)),
+            Rounding::Square
+        );
+        assert_eq!(
+            frame_rounding(client, true, Some(Rounding::Round)),
+            Rounding::Square
+        );
+        assert_eq!(
+            frame_rounding(gpui::Decorations::Server, false, None),
+            Rounding::Square
+        );
+    }
 
     #[test]
     fn centred_pages_stop_at_the_page_width_on_a_wide_window() {

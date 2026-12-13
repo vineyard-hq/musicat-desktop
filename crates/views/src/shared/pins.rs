@@ -1,6 +1,6 @@
 use music::{Album, Playlist, SavedArtist, Track};
 use state::{Hit, Leaving, Origin, Whence};
-use ui::{DragOrigin, Pin, PinKind};
+use ui::{DragOrigin, DragPayload, Pin, PinKind};
 
 pub(crate) trait Pinned {
     fn pin(&self) -> Option<Pin>;
@@ -9,16 +9,31 @@ pub(crate) trait Pinned {
 impl Pinned for Track {
     /// A song's pin, or a station's for a radio station.
     fn pin(&self) -> Option<Pin> {
-        let id = self.id.as_ref()?;
-        if id.is_station() {
-            return state::station_pin(self);
-        }
-
-        Some(
-            Pin::new(PinKind::Song, id.to_string(), self.name.clone())
-                .cover(self.cover.as_deref().map(str::to_owned)),
-        )
+        let pin = track_pin(self)?;
+        Some(match pin.kind {
+            PinKind::Song => {
+                // Drop prior queue or playlist attribution so a dragged song is credited fresh.
+                let mut track = self.clone();
+                if track.meta.added_by.is_some() {
+                    track.meta.edit(|meta| meta.added_by = None);
+                }
+                pin.payload(Some(DragPayload::new(track)))
+            }
+            _ => pin,
+        })
     }
+}
+
+/// Lightweight row identity for painting the table before a drag starts.
+pub(crate) fn track_pin(track: &Track) -> Option<Pin> {
+    let id = track.id.as_ref()?;
+    if id.is_station() {
+        return state::station_pin(track);
+    }
+    Some(
+        Pin::new(PinKind::Song, id.to_string(), track.name.clone())
+            .cover(track.cover.as_deref().map(str::to_owned)),
+    )
 }
 
 impl Pinned for Album {
@@ -90,4 +105,41 @@ pub(crate) fn origin_tag(origin: &Origin) -> Option<DragOrigin> {
 /// What a song dragged with `tag` leaves when it moves, as `origin_tag` put it.
 pub(crate) fn leaving(tag: &DragOrigin) -> Option<Leaving> {
     tag.get::<Leaving>().cloned()
+}
+
+/// The full track carried by a dragged song pin, as [`Pinned::pin`] attached it.
+pub(crate) fn carried_track(pin: &Pin) -> Option<&Track> {
+    pin.payload.as_ref()?.get::<Track>()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use music::{Contributor, Track, TrackId};
+
+    use super::{Pinned as _, carried_track};
+
+    #[test]
+    fn dragged_song_pin_clears_contributor_but_keeps_other_metadata() {
+        let mut track = Track {
+            id: Some(TrackId::Provider("p-1".into())),
+            name: "Song".into(),
+            playable: true,
+            ..Track::default()
+        };
+        track.meta.edit(|meta| {
+            meta.added_by = Some(Arc::new(Contributor {
+                id: "u-1".into(),
+                name: "Alice".into(),
+                avatar: None,
+            }));
+            meta.isrc = Some("USRC17607839".into());
+        });
+
+        let pin = track.pin().expect("a song with an id produces a pin");
+        let carried = carried_track(&pin).expect("a song pin carries its track");
+        assert!(carried.meta.added_by.is_none());
+        assert_eq!(carried.meta.isrc.as_deref(), Some("USRC17607839"));
+    }
 }

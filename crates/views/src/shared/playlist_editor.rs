@@ -1,13 +1,13 @@
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, Entity, Focusable as _, Global, PathPromptOptions, Render, SharedString,
-    Task, Window, div,
+    App, Context, Div, Entity, Focusable as _, Global, PathPromptOptions, Pixels, Render,
+    SharedString, Task, Window, div,
 };
 use i18n::t;
 use music::features::{
     FolderEdits, ManagedPlaylistCovers, OutsideInPlaylists, PlaylistCovers, PlaylistPatch,
 };
-use music::{Filed, ItemId, Playlist, Track, TrackId};
+use music::{CoverOrigin, Filed, ItemId, Playlist, Track, TrackId};
 use state::{
     Addition, CoverEdit, Leaving, Outcome, QueuePlan, Shelf, Sonora, Toasts, cover_problem,
 };
@@ -31,6 +31,7 @@ pub(crate) enum Edit {
     Again {
         playlist: Playlist,
         track: TrackId,
+        song: Option<Box<Track>>,
         leaving: Option<Leaving>,
     },
     /// A new playlist folder on `shelf`, inside `parent` or at the top level, with `filing`
@@ -298,26 +299,18 @@ impl PlaylistEditor {
         }
     }
 
-    fn remove_cover(&mut self, cx: &mut Context<Self>) {
-        self.cover = CoverEdit::Remove;
+    /// Takes the cover off on saving, or only drops the picked picture when the playlist shows
+    /// the provider's own cover, since there is nothing of the listener's to take off then.
+    fn remove_cover(&mut self, origin: &CoverOrigin, cx: &mut Context<Self>) {
+        self.cover = cover_after_remove(origin);
         cx.notify();
     }
 
-    /// The cover the preview shows: the picked file, nothing once removed, and otherwise the
-    /// playlist's current cover as the library knows it.
-    fn preview(&self, playlist: &Playlist, cx: &App) -> Option<SharedString> {
-        match &self.cover {
-            CoverEdit::Replace(path) => Some(format!("file://{}", path.display()).into()),
-            CoverEdit::Remove => None,
-            CoverEdit::Keep => Sonora::global(cx)
-                .library
-                .read(cx)
-                .playlist(&playlist.id)
-                .unwrap_or(playlist)
-                .cover
-                .clone()
-                .map(Into::into),
-        }
+    /// The cover the preview shows for `playlist` as the library knows it now: the picked file,
+    /// the cover the playlist falls back to once its own is removed, and otherwise its current
+    /// cover. A fallback the provider only reveals on saving shows as no cover.
+    fn preview(&self, playlist: &Playlist) -> Option<SharedString> {
+        cover_preview(&self.cover, playlist)
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -399,10 +392,14 @@ impl PlaylistEditor {
             Edit::Again {
                 playlist,
                 track,
+                song,
                 leaving,
-            } => library.update(cx, |library, cx| match leaving {
-                Some(leaving) => library.move_to_playlist(playlist.id, track, leaving, cx),
-                None => library.add_to_playlist(playlist.id, track, cx),
+            } => library.update(cx, |library, cx| match (leaving, song) {
+                (Some(leaving), _) => library.move_to_playlist(playlist.id, track, leaving, cx),
+                (None, Some(song)) => {
+                    library.add_tracks_to_playlist(playlist.id, Addition::Songs(vec![*song]), cx)
+                }
+                (None, None) => library.add_to_playlist(playlist.id, track, cx),
             }),
             Edit::CreateFolder {
                 shelf,
@@ -552,7 +549,11 @@ impl PlaylistEditor {
                 features.has::<dyn PlaylistCovers>(),
             )
         };
-        let removable = self.cover != CoverEdit::Remove;
+        let library = Sonora::global(cx).library.read(cx);
+        let current = library.playlist(&playlist.id).unwrap_or(playlist);
+        let preview = self.preview(current);
+        let origin = current.cover_origin.clone();
+        let removable = cover_removable(&self.cover, &origin);
         let form = match validation {
             Some(validation) => {
                 let name_error = match validation.name_problem {
@@ -602,7 +603,7 @@ impl PlaylistEditor {
             .items_start()
             .gap(theme.metrics.pad)
             .child(
-                Artwork::new(self.preview(playlist, cx))
+                Artwork::new(preview)
                     .size(theme.metrics.cover)
                     .corner_radius(theme.radius)
                     .fallback(PinKind::Playlist.icon())
@@ -640,9 +641,9 @@ impl PlaylistEditor {
                                             .small()
                                             .icon("icons/image-off.svg")
                                             .label(t!("playlist-cover-remove"))
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.remove_cover(cx)),
-                                            ),
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_cover(&origin, cx)
+                                            })),
                                     )
                                 }),
                         )
@@ -678,10 +679,11 @@ impl Render for PlaylistEditor {
 
         let validation = self.details_validation(cx);
         let invalid = validation.is_some_and(DetailsValidation::has_error);
-        let width = match validation.is_some() {
-            true => theme.metrics.cover * 3.4,
-            false => theme.metrics.cover * 2.8,
-        };
+        let width = editor_width(
+            matches!(&edit, Edit::Details(_)),
+            theme.metrics.cover,
+            theme.metrics.pad,
+        );
 
         Modal::new("playlist-editor", edit.title())
             .focus(self.focus.handle())
@@ -778,8 +780,52 @@ fn offers_cover_controls(
     }
 }
 
+/// The preferred width of the playlist editor dialog. When the cover preview sits beside the form,
+/// the dialog widens by the preview and its gap so the form keeps the create dialog's width while
+/// [`Modal`] clamps it to the viewport.
+fn editor_width(shows_preview: bool, cover: Pixels, pad: Pixels) -> Pixels {
+    let base = cover * 2.8;
+    match shows_preview {
+        true => base + cover + pad,
+        false => base,
+    }
+}
+
+/// What clicking the remove-cover button sets the pending edit to: [`CoverEdit::Remove`] when the
+/// playlist may hold a custom cover, or [`CoverEdit::Keep`] to discard a newly picked file without
+/// deleting a provider cover or mosaic.
+fn cover_after_remove(origin: &CoverOrigin) -> CoverEdit {
+    match origin.removable() {
+        true => CoverEdit::Remove,
+        false => CoverEdit::Keep,
+    }
+}
+
+/// Whether the remove-cover button is offered for the current pending cover edit and origin.
+fn cover_removable(edit: &CoverEdit, origin: &CoverOrigin) -> bool {
+    match edit {
+        CoverEdit::Keep => origin.removable(),
+        CoverEdit::Replace(_) => true,
+        CoverEdit::Remove => false,
+    }
+}
+
+/// The cover image shown in the editor preview for `playlist` under the pending `edit`.
+fn cover_preview(edit: &CoverEdit, playlist: &Playlist) -> Option<SharedString> {
+    match (edit, &playlist.cover_origin) {
+        (CoverEdit::Replace(path), _) => Some(format!("file://{}", path.display()).into()),
+        (CoverEdit::Remove, CoverOrigin::Own { fallback }) => fallback.clone().map(Into::into),
+        (CoverEdit::Remove, _) => None,
+        (CoverEdit::Keep, _) => playlist.cover.clone().map(Into::into),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use gpui::px;
+
     use super::*;
 
     fn managed_playlist(name: &str, description: Option<&str>, revision: u32) -> Playlist {
@@ -862,5 +908,79 @@ mod tests {
         assert!(!offers_cover_controls(false, true, true, true));
         assert!(offers_cover_controls(true, false, false, true));
         assert!(!offers_cover_controls(true, false, true, false));
+    }
+
+    #[test]
+    fn cover_remove_and_preview_respect_cover_origin_and_preserve_fallbacks() {
+        let picked = CoverEdit::Replace(PathBuf::from("/tmp/new-cover.png"));
+        let mosaic = Playlist {
+            cover: Some("file:///mosaics/mix-4.png".to_owned()),
+            cover_origin: CoverOrigin::Provider,
+            ..managed_playlist("Mix", None, 1)
+        };
+        assert!(!cover_removable(&CoverEdit::Keep, &mosaic.cover_origin));
+        assert!(cover_removable(&picked, &mosaic.cover_origin));
+        assert_eq!(
+            cover_preview(&picked, &mosaic).as_deref(),
+            Some("file:///tmp/new-cover.png")
+        );
+        let discarded = cover_after_remove(&mosaic.cover_origin);
+        assert_eq!(discarded, CoverEdit::Keep);
+        assert_eq!(
+            cover_preview(&discarded, &mosaic).as_deref(),
+            Some("file:///mosaics/mix-4.png")
+        );
+
+        let local_own = Playlist {
+            cover: Some("file:///covers/local.jpg".to_owned()),
+            cover_origin: CoverOrigin::Own {
+                fallback: Some("file:///art/first.jpg".to_owned()),
+            },
+            ..Playlist::default()
+        };
+        assert!(cover_removable(&CoverEdit::Keep, &local_own.cover_origin));
+        let removed = cover_after_remove(&local_own.cover_origin);
+        assert_eq!(removed, CoverEdit::Remove);
+        assert!(!cover_removable(&removed, &local_own.cover_origin));
+        assert_eq!(
+            cover_preview(&removed, &local_own).as_deref(),
+            Some("file:///art/first.jpg")
+        );
+
+        let musicat_failed_download = Playlist {
+            cover: None,
+            cover_origin: CoverOrigin::Own { fallback: None },
+            ..managed_playlist("Mix", None, 2)
+        };
+        assert!(cover_removable(
+            &CoverEdit::Keep,
+            &musicat_failed_download.cover_origin
+        ));
+        assert_eq!(
+            cover_after_remove(&musicat_failed_download.cover_origin),
+            CoverEdit::Remove
+        );
+        assert_eq!(
+            cover_preview(&CoverEdit::Remove, &musicat_failed_download),
+            None
+        );
+
+        let legacy = managed_playlist("Legacy", None, 1);
+        assert_eq!(legacy.cover_origin, CoverOrigin::Unknown);
+        assert_eq!(cover_preview(&CoverEdit::Keep, &legacy), None);
+        assert!(cover_removable(&CoverEdit::Keep, &legacy.cover_origin));
+        assert_eq!(cover_after_remove(&legacy.cover_origin), CoverEdit::Remove);
+        assert!(!cover_removable(&CoverEdit::Remove, &legacy.cover_origin));
+    }
+
+    #[test]
+    fn editor_width_adds_preview_and_gap_for_details_at_any_scale() {
+        for (cover, pad) in [(px(110.), px(12.)), (px(160.), px(18.))] {
+            let create = editor_width(false, cover, pad);
+            let details = editor_width(true, cover, pad);
+            assert_eq!(create, cover * 2.8);
+            assert_eq!(details, create + cover + pad);
+            assert!(details > cover * 3.4);
+        }
     }
 }

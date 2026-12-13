@@ -135,7 +135,7 @@ impl Tray {
                         show(cx);
                         open(cx);
                     }
-                    Event::Quit => cx.quit(),
+                    Event::Quit => state::Sonora::quit(cx),
                     Event::Toggle
                     | Event::Previous
                     | Event::Next

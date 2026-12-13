@@ -25,7 +25,7 @@ use music::{Album, Arrival, ArtistRef, MediaKind, Track, TrackId};
 use router::Destination;
 use state::{
     ArtistDetail, Detail, History, Library, LibraryPart, Network, Origin, Playback, Progress,
-    Reorder, Shelf, Sonora,
+    Reorder, Shelf, Sonora, Unreachable,
 };
 use ui::{
     ArrowRing, Button, Cell, ColumnSpec, DragOrigin, Menu, Metrics, Pending, Pin, ROW_GROUP,
@@ -125,8 +125,8 @@ pub(crate) trait TrackTable {
     fn whence(&self, cx: &App) -> Option<Origin>;
     /// The songs the filters keep in display order, the queue a play from this table starts.
     fn ordered(&self, cx: &App) -> Vec<Track>;
-    /// Starts the queue from the song on display row `display`. A row that cannot play while
-    /// the network is gone stays inert, with its tooltip saying why.
+    /// Starts the queue from the song on display row `display`, letting `Playback` reject
+    /// unavailable or offline-unreachable tracks before handing over or mutating the queue.
     fn play(&self, display: usize, cx: &mut App);
     /// Pauses or resumes when `display` is the song already playing, and plays it otherwise.
     fn play_or_toggle(&self, display: usize, cx: &mut App);
@@ -178,12 +178,6 @@ impl TrackTable for Entity<TableState<TrackSource>> {
             return;
         };
         let playback = self.read(cx).delegate().source().playback.clone();
-        let unreachable = queued
-            .get(start)
-            .and_then(|track| playback.read(cx).unreachable_reason(track, cx));
-        if unreachable.is_some() {
-            return;
-        }
         let from = self.whence(cx);
         playback.update(cx, |playback, cx| playback.start(queued, start, from, cx));
     }
@@ -198,14 +192,13 @@ impl TrackTable for Entity<TableState<TrackSource>> {
                 source.playback.clone(),
             )
         };
-        let Some(track) = track.filter(|track| track.playable) else {
+        let Some(track) = track else {
             return;
         };
         let current = playback.read(cx).track();
-        let same = current.and_then(|track| track.id.as_ref()) == track.id.as_ref();
-        match same {
-            true => playback.update(cx, |playback, cx| playback.toggle_play(cx)),
-            false => self.play(display, cx),
+        match row_activation(&track, current) {
+            RowActivation::Toggle => playback.update(cx, |playback, cx| playback.toggle_play(cx)),
+            RowActivation::Start => self.play(display, cx),
         }
     }
 
@@ -500,9 +493,7 @@ impl TrackSource {
     /// Undo would bring back one.
     fn origin_tag(&self, track: &Track, tracks: Joined<'_, Track>, cx: &App) -> Option<DragOrigin> {
         let origin = self.whence(cx)?;
-        let once = origin.whence != state::Whence::Playlist
-            || tracks.iter().filter(|other| other.id == track.id).count() == 1;
-        once.then(|| origin_tag(&origin)).flatten()
+        track_origin_tag(track, tracks, Some(&origin))
     }
 
     pub(crate) fn table(mut self, table: WeakEntity<TableState<TrackSource>>) -> Self {
@@ -1207,7 +1198,9 @@ impl TableSource for TrackSource {
     /// of the toast picking it would raise.
     fn tip(&self, row: usize, cx: &App) -> Option<SharedString> {
         let track = self.tracks(cx).get(row)?;
-        let reason = self.playback.read(cx).unreachable_reason(track, cx)?;
+        let reason = offline_tip_reason(track, |track| {
+            self.playback.read(cx).unreachable_reason(track, cx)
+        })?;
         let mut args = i18n::FluentArgs::new();
         if let Some(provider) = reason.provider() {
             args.set("name", i18n::Value::value(provider.as_ref()));
@@ -1244,7 +1237,19 @@ impl TableSource for TrackSource {
     fn pin(&self, row: usize, cx: &App) -> Option<Pin> {
         let tracks = self.tracks(cx);
         let track = tracks.get(row)?;
+        Some(crate::shared::pins::track_pin(track)?.origin(self.origin_tag(track, tracks, cx)))
+    }
+
+    fn drag_pin(&self, row: usize, cx: &App) -> Option<Pin> {
+        let tracks = self.tracks(cx);
+        let track = tracks.get(row)?;
         Some(track.pin()?.origin(self.origin_tag(track, tracks, cx)))
+    }
+
+    fn drag_pins(&self, rows: &[usize], cx: &App) -> Vec<Pin> {
+        let tracks = self.tracks(cx);
+        let origin = self.whence(cx);
+        group_drag_pins(tracks, rows, origin.as_ref())
     }
 
     fn cell(&self, cell: Cell<TrackField>, cx: &mut App) -> AnyElement {
@@ -1501,6 +1506,85 @@ fn lowered(artists: &[ArtistRef]) -> BTreeSet<String> {
         .collect()
 }
 
+/// What activating a track row should ask `Playback` to do.
+#[derive(Debug, PartialEq, Eq)]
+enum RowActivation {
+    /// Toggle play or pause on the track already loaded.
+    Toggle,
+    /// Delegate to `Playback::start`, which classifies unavailable and offline-unreachable
+    /// tracks before mutating the queue.
+    Start,
+}
+
+/// Decides whether activating `track` toggles the loaded track or starts playback through
+/// `Playback::start`. An unavailable row always routes to `Start` so `Playback` surfaces
+/// unavailable feedback rather than toggling or suppressing it behind an offline check.
+fn row_activation(track: &Track, current: Option<&Track>) -> RowActivation {
+    let same = track.playable
+        && track.id.is_some()
+        && current.and_then(|current| current.id.as_ref()) == track.id.as_ref();
+    match same {
+        true => RowActivation::Toggle,
+        false => RowActivation::Start,
+    }
+}
+
+/// Returns the offline tooltip reason for `track`, suppressing it for unavailable tracks so
+/// only playable tracks that need a connection display the offline message.
+fn offline_tip_reason(
+    track: &Track,
+    unreachable: impl FnOnce(&Track) -> Option<Unreachable>,
+) -> Option<Unreachable> {
+    if !track.playable {
+        return None;
+    }
+    unreachable(track)
+}
+
+/// The origin tag a song dragged from `tracks` carries, for a move. A song its playlist holds
+/// more than once stays a copy, since the provider would take out every copy and the Undo would
+/// bring back one.
+fn track_origin_tag(
+    track: &Track,
+    tracks: Joined<'_, Track>,
+    origin: Option<&Origin>,
+) -> Option<DragOrigin> {
+    let origin = origin?;
+    // Outside songs can only be copied, even while Shift is held.
+    if track.id.as_ref()?.is_outside() {
+        return None;
+    }
+    let once = origin.whence != state::Whence::Playlist
+        || tracks.iter().filter(|other| other.id == track.id).count() == 1;
+    once.then(|| origin_tag(origin)).flatten()
+}
+
+/// Builds the pins carried by a drag of `rows` from `tracks` in row order, preserving full track
+/// metadata. A multi-row selection only copies, so it skips per-song move-origin scans; a
+/// singleton drag keeps its move origin for Shift-drops.
+fn group_drag_pins(tracks: Joined<'_, Track>, rows: &[usize], origin: Option<&Origin>) -> Vec<Pin> {
+    let mut pins = Vec::with_capacity(rows.len());
+    let mut sole = None;
+    for &row in rows {
+        let Some(track) = tracks.get(row) else {
+            continue;
+        };
+        let Some(pin) = track.pin() else {
+            continue;
+        };
+        if pins.is_empty() {
+            sole = Some(track);
+        }
+        pins.push(pin);
+    }
+    if pins.len() == 1
+        && let Some(track) = sole
+    {
+        pins[0].origin = track_origin_tag(track, tracks, origin);
+    }
+    pins
+}
+
 #[cfg(test)]
 mod fixture {
     use std::time::Duration;
@@ -1515,5 +1599,130 @@ mod fixture {
             explicit,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use music::{ItemId, Track, TrackId};
+    use state::{Leaving, Origin, Unreachable};
+
+    use crate::shared::blend::Joined;
+    use crate::shared::pins::{carried_track, leaving};
+
+    use super::{RowActivation, group_drag_pins, offline_tip_reason, row_activation};
+
+    fn song(id: Option<&str>, name: &str) -> Track {
+        Track {
+            id: id.map(|id| TrackId::Provider(id.into())),
+            name: name.into(),
+            album: format!("Album {name}").into(),
+            playable: true,
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn group_drag_pins_keeps_order_and_metadata_without_per_song_origin() {
+        let tracks = [
+            song(Some("t-0"), "First"),
+            song(Some("t-1"), "Second"),
+            song(Some("t-2"), "Third"),
+        ];
+        let origin = Origin::playlist(ItemId::provider("pl-1"));
+
+        let pins = group_drag_pins(Joined::from(tracks.as_slice()), &[2, 0], Some(&origin));
+
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].title, "Third");
+        assert_eq!(pins[1].title, "First");
+        assert!(pins.iter().all(|pin| pin.origin.is_none()));
+        assert_eq!(
+            carried_track(&pins[0]).map(|track| track.album.as_ref()),
+            Some("Album Third")
+        );
+        assert_eq!(
+            carried_track(&pins[1]).map(|track| track.album.as_ref()),
+            Some("Album First")
+        );
+    }
+
+    #[test]
+    fn singleton_drag_pins_preserve_playlist_move_origin_unless_duplicated() {
+        let playlist_id = ItemId::provider("pl-1");
+        let origin = Origin::playlist(playlist_id.clone());
+        let tracks = [
+            song(Some("unique"), "Unique"),
+            song(Some("dup"), "Dup A"),
+            song(Some("dup"), "Dup B"),
+            song(None, "No Id"),
+            Track {
+                id: Some(TrackId::outside("youtube", "external")),
+                ..song(None, "Outside")
+            },
+        ];
+        let joined = Joined::from(tracks.as_slice());
+
+        let unique = group_drag_pins(joined, &[0], Some(&origin));
+        assert_eq!(unique.len(), 1);
+        assert!(matches!(
+            unique[0].origin.as_ref().and_then(leaving),
+            Some(Leaving::Playlist(id)) if id == playlist_id
+        ));
+        assert_eq!(
+            carried_track(&unique[0]).map(|track| track.name.as_str()),
+            Some("Unique")
+        );
+
+        let duplicated = group_drag_pins(joined, &[1], Some(&origin));
+        assert_eq!(duplicated.len(), 1);
+        assert!(duplicated[0].origin.is_none());
+
+        let outside = group_drag_pins(joined, &[4], Some(&origin));
+        assert_eq!(outside.len(), 1);
+        assert!(outside[0].origin.is_none());
+
+        let collapsed = group_drag_pins(joined, &[3, 0], Some(&origin));
+        assert_eq!(collapsed.len(), 1);
+        assert!(matches!(
+            collapsed[0].origin.as_ref().and_then(leaving),
+            Some(Leaving::Playlist(id)) if id == playlist_id
+        ));
+    }
+
+    #[test]
+    fn row_activation_routes_unavailable_and_distinct_tracks_to_playback_start() {
+        let current = song(Some("t-1"), "Current");
+        let other = song(Some("t-2"), "Other");
+        let mut unavailable_same = song(Some("t-1"), "Unavailable");
+        unavailable_same.playable = false;
+        let nameless = song(None, "Nameless");
+
+        assert_eq!(
+            row_activation(&current, Some(&current)),
+            RowActivation::Toggle
+        );
+        assert_eq!(row_activation(&other, Some(&current)), RowActivation::Start);
+        assert_eq!(
+            row_activation(&unavailable_same, Some(&current)),
+            RowActivation::Start
+        );
+        assert_eq!(row_activation(&nameless, None), RowActivation::Start);
+    }
+
+    #[test]
+    fn offline_tip_reason_preserves_playable_offline_and_skips_unavailable() {
+        let playable = song(Some("t-1"), "Online Only");
+        let mut unavailable = song(Some("t-2"), "Unavailable");
+        unavailable.playable = false;
+
+        assert_eq!(
+            offline_tip_reason(&playable, |_| Some(Unreachable::Offline)),
+            Some(Unreachable::Offline)
+        );
+        assert_eq!(
+            offline_tip_reason(&unavailable, |_| Some(Unreachable::Offline)),
+            None
+        );
     }
 }

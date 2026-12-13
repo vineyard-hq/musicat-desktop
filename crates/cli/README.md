@@ -256,15 +256,20 @@ One line of JSON each way: the request, then the reply. A watch is the one excep
 comes again on every change, on the same connection, until the command line hangs up.
 
 ```
-→ {"v":1,"body":{"playback":"next"}}
-→ {"v":1,"body":{"playback":{"volume":{"by":5}}}}
-→ {"v":1,"body":{"queue":"snapshot"}}
-→ {"v":1,"body":{"queue":{"add":[{"search":{"text":"one more time","kind":"song"}}]}}}
-→ {"v":1,"body":{"watch":{"position":false}}}
-← {"v":1,"body":"done"}
-← {"v":1,"body":{"value":{"volume":80}}}
-← {"v":1,"body":{"failed":{"no-account":"Deezer"}}}
+→ {"v":3,"body":{"playback":"next"}}
+→ {"v":3,"body":{"playback":{"volume":{"by":5}}}}
+→ {"v":3,"body":{"queue":"snapshot"}}
+→ {"v":3,"body":{"queue":{"add":[{"search":{"text":"one more time","kind":"song"}}]}}}
+→ {"v":3,"body":{"watch":{"position":false}}}
+← {"v":3,"body":"done"}
+← {"v":3,"body":{"value":{"volume":80}}}
+← {"v":3,"body":{"failed":{"no-account":"Deezer"}}}
+→ {"v":3,"body":"quit"}
+← {"v":3,"body":{"failed":"quit-cancelled"}}
 ```
+
+The `quit` command waits for pending playlist removals. If a write fails or times out,
+Musicat stays open and replies with `quit-cancelled`. The command exits with a nonzero status.
 
 `v` is `wire::VERSION`. A line of another version is refused before its body is read, so an older
 or newer Sonora never misreads a command. Bump it on any change an older Sonora would misread.

@@ -8,8 +8,9 @@ use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, Opera
 use ui::{FORM_CONTEXT, INPUT_CONTEXT, MENU_CONTEXT, TABLE_CONTEXT};
 
 use crate::{
-    CycleRepeat, DecreaseFontSize, IncreaseFontSize, NavigateBack, NavigateForward, OpenFilter,
-    OpenSearch, OpenSettings, POWERBAR_CONTEXT, Refresh, ResetFontSize, SEARCH_CONTEXT, SeekBack,
+    CycleRepeat, DecreaseFontSize, IncreaseFontSize, NavigateBack, NavigateForward, OpenAlbums,
+    OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenRadio, OpenSearch,
+    OpenSettings, OpenSongs, POWERBAR_CONTEXT, Refresh, ResetFontSize, SEARCH_CONTEXT, SeekBack,
     SeekForward, SongNext, SongPrevious, ToggleFullscreen, ToggleLyrics, TogglePlayback,
     TogglePowerbar, ToggleQueue, ToggleShuffle, ToggleWindowFullscreen, VolumeDown, VolumeUp,
     WORKSPACE_CONTEXT,
@@ -105,7 +106,17 @@ impl Shortcut {
     pub fn keys(&self, overrides: &BTreeMap<String, Vec<String>>) -> Vec<String> {
         match overrides.get(self.id) {
             Some(keys) => keys.clone(),
-            None => self.defaults().into_iter().map(str::to_owned).collect(),
+            // A new default must never claim a key saved for another shortcut.
+            None => self
+                .defaults()
+                .into_iter()
+                .filter(|key| {
+                    !overrides.iter().any(|(id, keys)| {
+                        shortcut(id).is_some() && keys.iter().any(|saved| same(key, saved))
+                    })
+                })
+                .map(str::to_owned)
+                .collect(),
         }
     }
 
@@ -229,12 +240,75 @@ const SHORTCUTS: &[Shortcut] = &[
         mac: &["cmd-]"],
     },
     Shortcut {
+        id: "open-home",
+        key: "keybind-open-home",
+        section: Section::Navigation,
+        scope: Scope::Anywhere,
+        bind: bind::<OpenHome>,
+        defaults: &["ctrl-`"],
+        mac: &[],
+    },
+    Shortcut {
         id: "open-search",
         key: "keybind-open-search",
         section: Section::Navigation,
         scope: Scope::Anywhere,
         bind: bind::<OpenSearch>,
         defaults: &["cmd-f", "ctrl-f"],
+        mac: &[],
+    },
+    Shortcut {
+        id: "open-history",
+        key: "keybind-open-history",
+        section: Section::Navigation,
+        scope: Scope::Anywhere,
+        bind: bind::<OpenHistory>,
+        defaults: &["ctrl-h"],
+        mac: &[],
+    },
+    Shortcut {
+        id: "open-songs",
+        key: "keybind-open-songs",
+        section: Section::Navigation,
+        scope: Scope::Anywhere,
+        bind: bind::<OpenSongs>,
+        defaults: &["cmd-1", "ctrl-1"],
+        mac: &[],
+    },
+    Shortcut {
+        id: "open-albums",
+        key: "keybind-open-albums",
+        section: Section::Navigation,
+        scope: Scope::Anywhere,
+        bind: bind::<OpenAlbums>,
+        defaults: &["cmd-2", "ctrl-2"],
+        mac: &[],
+    },
+    Shortcut {
+        id: "open-artists",
+        key: "keybind-open-artists",
+        section: Section::Navigation,
+        scope: Scope::Anywhere,
+        bind: bind::<OpenArtists>,
+        defaults: &["cmd-3", "ctrl-3"],
+        mac: &[],
+    },
+    Shortcut {
+        id: "open-playlists",
+        key: "keybind-open-playlists",
+        section: Section::Navigation,
+        scope: Scope::Anywhere,
+        bind: bind::<OpenPlaylists>,
+        defaults: &["cmd-4", "ctrl-4"],
+        mac: &[],
+    },
+    Shortcut {
+        id: "open-radio",
+        key: "keybind-open-radio",
+        section: Section::Navigation,
+        scope: Scope::Anywhere,
+        bind: bind::<OpenRadio>,
+        defaults: &["cmd-5", "ctrl-5"],
         mac: &[],
     },
     Shortcut {
@@ -356,17 +430,19 @@ pub fn shown(id: &str, overrides: &BTreeMap<String, Vec<String>>) -> Option<Stri
     if let Some(keys) = overrides.get(id) {
         return keys.first().cloned();
     }
-    let defaults = shortcut.defaults();
+    let defaults = shortcut.keys(overrides);
     let mac = cfg!(target_os = "macos");
     defaults
         .iter()
         .find(|key| key.split('-').any(|part| part == "cmd") == mac)
         .or_else(|| defaults.first())
-        .map(|key| (*key).to_owned())
+        .cloned()
 }
 
 /// The bindings of every shortcut, each to the user's keys or to its defaults. A saved key that
-/// does not parse, from a hand edit of `settings.json`, is skipped.
+/// does not parse, from a hand edit of `settings.json`, is skipped. Saved overrides take
+/// precedence over unedited defaults, so a newly added default never shadows a key the user
+/// already bound elsewhere.
 pub(crate) fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyBinding> {
     shortcuts()
         .flat_map(|shortcut| {
@@ -397,8 +473,9 @@ pub fn assign(
     id: &str,
     keystroke: &str,
 ) -> Vec<&'static Shortcut> {
-    let taken = take(overrides, id, &[keystroke]);
+    let before = overrides.clone();
     overrides.insert(id.to_owned(), vec![keystroke.to_owned()]);
+    let taken = take(&before, overrides, id, &[keystroke]);
     settle(overrides);
     taken
 }
@@ -407,15 +484,18 @@ pub fn assign(
 /// gave one of them to since. Returns the shortcuts they were taken from.
 pub fn reset(overrides: &mut BTreeMap<String, Vec<String>>, id: &str) -> Vec<&'static Shortcut> {
     let defaults = shortcut(id).map(Shortcut::defaults).unwrap_or_default();
-    let taken = take(overrides, id, &defaults);
+    let before = overrides.clone();
     overrides.remove(id);
+    let taken = take(&before, overrides, id, &defaults);
     settle(overrides);
     taken
 }
 
-/// Takes every one of `keystrokes` from each shortcut but `id` that answers to it, and returns
-/// those shortcuts.
+/// Takes every one of `keystrokes` from each shortcut but `id` that answered to it in `before`,
+/// resolving each displaced shortcut's remaining keys against `overrides`, and returns those
+/// shortcuts.
 fn take(
+    before: &BTreeMap<String, Vec<String>>,
     overrides: &mut BTreeMap<String, Vec<String>>,
     id: &str,
     keystrokes: &[&str],
@@ -423,9 +503,12 @@ fn take(
     let wanted = |key: &String| keystrokes.iter().any(|keystroke| same(key, keystroke));
     let mut taken = Vec::new();
     for other in shortcuts().filter(|other| other.id != id) {
-        let keys = other.keys(overrides);
-        if keys.iter().any(wanted) {
-            let left = keys.into_iter().filter(|key| !wanted(key)).collect();
+        if other.keys(before).iter().any(wanted) {
+            let left = other
+                .keys(overrides)
+                .into_iter()
+                .filter(|key| !wanted(key))
+                .collect();
             overrides.insert(other.id.to_owned(), left);
             taken.push(other);
         }
@@ -542,6 +625,151 @@ mod tests {
         assert_eq!(
             shortcut("seek-forward").map(Shortcut::defaults),
             Some(vec!["right"])
+        );
+    }
+
+    #[test]
+    fn no_default_key_belongs_to_two_shortcuts() {
+        let all: Vec<_> = shortcuts()
+            .flat_map(|shortcut| {
+                shortcut
+                    .defaults()
+                    .into_iter()
+                    .map(move |key| (shortcut.id, key))
+            })
+            .collect();
+        for (index, (id, key)) in all.iter().enumerate() {
+            for (other, other_key) in &all[index + 1..] {
+                assert!(
+                    !same(key, other_key),
+                    "{key} is a default of both {id} and {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_shortcuts_are_listed_under_navigation() {
+        for (id, expected) in [
+            ("open-home", vec!["ctrl-`"]),
+            ("open-history", vec!["ctrl-h"]),
+            ("open-songs", vec!["cmd-1", "ctrl-1"]),
+            ("open-albums", vec!["cmd-2", "ctrl-2"]),
+            ("open-artists", vec!["cmd-3", "ctrl-3"]),
+            ("open-playlists", vec!["cmd-4", "ctrl-4"]),
+            ("open-radio", vec!["cmd-5", "ctrl-5"]),
+        ] {
+            let entry = shortcut(id).expect("page shortcut exists");
+            assert_eq!(entry.section, Section::Navigation);
+            assert_eq!(entry.defaults(), expected);
+        }
+    }
+
+    #[gpui::test]
+    fn page_shortcuts_register_before_text_editing_bindings(cx: &mut TestAppContext) {
+        let bindings = cx.update(|cx| crate::bindings(&BTreeMap::new(), cx));
+        let editing = stack(&[WORKSPACE_CONTEXT, INPUT_CONTEXT]);
+        let history = bindings
+            .iter()
+            .position(|binding| binding.action().as_any().is::<OpenHistory>())
+            .expect("OpenHistory has a default binding");
+        let backspace = bindings
+            .iter()
+            .rposition(|binding| {
+                binding.action().as_any().is::<ui::Backspace>()
+                    && binding
+                        .predicate()
+                        .is_some_and(|predicate| predicate.eval(&editing))
+            })
+            .expect("Backspace is bound in text fields");
+        assert!(backspace > history);
+    }
+
+    #[gpui::test]
+    fn saved_overrides_beat_newly_added_defaults_and_preserve_text_editing(
+        cx: &mut TestAppContext,
+    ) {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("toggle-shuffle".to_owned(), vec!["ctrl-1".to_owned()]);
+        overrides.insert("toggle-repeat".to_owned(), vec!["ctrl-h".to_owned()]);
+        assert_eq!(super::shown("open-history", &overrides), None);
+        assert_eq!(
+            super::shown("open-songs", &overrides).as_deref(),
+            Some("cmd-1")
+        );
+
+        let bindings = cx.update(|cx| crate::bindings(&overrides, cx));
+        let editing = stack(&[WORKSPACE_CONTEXT, INPUT_CONTEXT]);
+
+        let shuffle = bindings
+            .iter()
+            .position(|binding| binding.action().as_any().is::<ToggleShuffle>())
+            .expect("ToggleShuffle keeps its saved ctrl-1 binding");
+        let repeat = bindings
+            .iter()
+            .position(|binding| binding.action().as_any().is::<CycleRepeat>())
+            .expect("CycleRepeat keeps its saved ctrl-h binding");
+        let songs = bindings
+            .iter()
+            .filter(|binding| binding.action().as_any().is::<OpenSongs>())
+            .count();
+        assert_eq!(
+            songs, 1,
+            "OpenSongs should drop its default ctrl-1 when ToggleShuffle already claims it"
+        );
+        assert!(
+            !bindings
+                .iter()
+                .any(|binding| binding.action().as_any().is::<OpenHistory>()),
+            "OpenHistory should drop its default ctrl-h when CycleRepeat already claims it"
+        );
+
+        let backspace = bindings
+            .iter()
+            .rposition(|binding| {
+                binding.action().as_any().is::<ui::Backspace>()
+                    && binding
+                        .predicate()
+                        .is_some_and(|predicate| predicate.eval(&editing))
+            })
+            .expect("Backspace stays bound in text fields");
+        assert!(backspace > shuffle);
+        assert!(backspace > repeat);
+    }
+
+    #[test]
+    fn reassigning_saved_key_releases_other_default_unless_still_claimed() {
+        let mut overrides =
+            BTreeMap::from([("toggle-shuffle".to_owned(), vec!["ctrl-1".to_owned()])]);
+
+        // Reassigning the same key leaves untouched defaults out of overrides.
+        assert!(assign(&mut overrides, "toggle-shuffle", "ctrl-1").is_empty());
+        assert!(!overrides.contains_key("open-songs"));
+
+        // Moving Shuffle from ctrl-1 to cmd-1 releases ctrl-1 back to Songs.
+        let taken = assign(&mut overrides, "toggle-shuffle", "cmd-1");
+        assert_eq!(
+            taken.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            ["open-songs"]
+        );
+        assert_eq!(
+            shortcut("toggle-shuffle").unwrap().keys(&overrides),
+            ["cmd-1"]
+        );
+        assert_eq!(shortcut("open-songs").unwrap().keys(&overrides), ["ctrl-1"]);
+        assert_eq!(shown("open-songs", &overrides).as_deref(), Some("ctrl-1"));
+
+        // Another shortcut still owning ctrl-1 keeps priority over Songs's default.
+        let mut claimed = BTreeMap::from([("toggle-repeat".to_owned(), vec!["ctrl-1".to_owned()])]);
+        let taken = assign(&mut claimed, "toggle-shuffle", "cmd-1");
+        assert_eq!(
+            taken.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            ["open-songs"]
+        );
+        assert!(shortcut("open-songs").unwrap().keys(&claimed).is_empty());
+        assert_eq!(
+            shortcut("toggle-repeat").unwrap().keys(&claimed),
+            ["ctrl-1"]
         );
     }
 

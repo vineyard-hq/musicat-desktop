@@ -249,10 +249,9 @@ fn main() -> ExitCode {
         ui::set_artwork_variants(thumbnail_at, cx);
 
         let lingers = tray::install(show_window, toggle_window, cx);
-        if lingers {
-            cx.set_quit_mode(QuitMode::Explicit);
-        }
-        actions::register(lingers, cx);
+        // The last-window handler drains pending playlist removals before quitting.
+        cx.set_quit_mode(QuitMode::Explicit);
+        actions::register(lingers, show_window, cx);
         #[cfg(target_os = "macos")]
         gestures::install(cx);
         memory::watch(cx);
@@ -280,12 +279,18 @@ fn main() -> ExitCode {
         let control = Sonora::global(cx).control.clone();
         cx.spawn(async move |cx| {
             while let Some(asked) = commands.recv().await {
-                control.update(cx, |control, cx| match asked {
-                    single::Asked::Once(request, reply) => control.answer(request, reply, cx),
-                    single::Asked::Watch(watch, sink) => control.watch(watch, sink, cx),
+                match asked {
+                    single::Asked::Once(request, reply) => {
+                        control.update(cx, |control, cx| control.answer(request, reply, cx));
+                    }
+                    single::Asked::Watch(watch, sink) => {
+                        control.update(cx, |control, cx| control.watch(watch, sink, cx));
+                    }
                     // as the Quit action does, so the app saves its state on the way out
-                    single::Asked::Quit => cx.quit(),
-                });
+                    single::Asked::Quit(reply) => {
+                        cx.update(|cx| answer_quit(reply, cx));
+                    }
+                }
             }
         })
         .detach();
@@ -315,6 +320,28 @@ fn main() -> ExitCode {
         cx.activate(true);
     });
     ExitCode::SUCCESS
+}
+
+/// Answers an IPC `sonora quit` once shutdown decides whether pending removals allow exiting.
+fn answer_quit(reply: single::QuitReply, cx: &mut App) {
+    let (reply, flushed) = reply.into_parts();
+    state::Sonora::quit_with(
+        move |outcome| {
+            let _ = reply.send(quit_reply(outcome));
+        },
+        flushed,
+        cx,
+    );
+}
+
+/// Maps a quit outcome to the CLI wire reply.
+fn quit_reply(outcome: state::QuitOutcome) -> cli::wire::Reply {
+    match outcome {
+        state::QuitOutcome::Proceed => cli::wire::Reply::Done,
+        state::QuitOutcome::Cancelled => {
+            cli::wire::Reply::Failed(cli::wire::Failure::QuitCancelled)
+        }
+    }
 }
 
 /// Opens what a launch or a hand-off passed: a provider's link opens on that provider, and
@@ -524,6 +551,7 @@ fn open_window(cx: &mut App) {
             #[cfg(windows)]
             window_title::install(window.window_handle(), cx);
             state::remember_window(window, cx);
+            actions::guard_window_close(window, cx);
             cx.new(|cx| Root::new(session, library, playback, queue, window, cx))
         },
     )
@@ -741,5 +769,17 @@ mod tests {
     fn a_minimized_or_closed_window_is_shown() {
         assert_eq!(window_action(Some(false)), WindowAction::Show);
         assert_eq!(window_action(None), WindowAction::Show);
+    }
+
+    #[test]
+    fn quit_reply_maps_proceed_and_cancelled_outcomes() {
+        assert_eq!(
+            quit_reply(state::QuitOutcome::Proceed),
+            cli::wire::Reply::Done
+        );
+        assert_eq!(
+            quit_reply(state::QuitOutcome::Cancelled),
+            cli::wire::Reply::Failed(cli::wire::Failure::QuitCancelled)
+        );
     }
 }

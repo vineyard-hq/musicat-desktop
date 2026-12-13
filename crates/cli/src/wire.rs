@@ -8,7 +8,7 @@ use serde_json::value::RawValue;
 use crate::commands::{Kind, Repeat, Request};
 
 /// The protocol both ends speak. Bump it on any change an older Sonora would misread.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// One line on the socket: the protocol version and the request or reply it carries. The body
 /// is decoded only once the version matches, so a newer request never half-parses into a wrong
@@ -386,6 +386,8 @@ pub enum Failure {
     ReadOnlyPlaylist,
     /// No upcoming row in the queue carries this id.
     UnknownQueueEntry(String),
+    /// Pending playlist changes kept the app open instead of quitting.
+    QuitCancelled,
 }
 
 /// Why a line could not be read off the socket.
@@ -671,40 +673,40 @@ mod tests {
             .unwrap()
         };
         let playback = |command| line(Request::Playback(command));
-        assert_eq!(VERSION, 2);
+        assert_eq!(VERSION, 3);
         assert_eq!(
             playback(PlaybackCommand::CurrentTrack),
-            r#"{"v":2,"body":{"playback":"current-track"}}"#
+            r#"{"v":3,"body":{"playback":"current-track"}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Previous),
-            r#"{"v":2,"body":{"playback":"previous"}}"#
+            r#"{"v":3,"body":{"playback":"previous"}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Seek(50)),
-            r#"{"v":2,"body":{"playback":{"seek":50}}}"#
+            r#"{"v":3,"body":{"playback":{"seek":50}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Volume(None)),
-            r#"{"v":2,"body":{"playback":{"volume":null}}}"#
+            r#"{"v":3,"body":{"playback":{"volume":null}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Volume(Some(Level::To(33)))),
-            r#"{"v":2,"body":{"playback":{"volume":{"to":33}}}}"#
+            r#"{"v":3,"body":{"playback":{"volume":{"to":33}}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Volume(Some(Level::By(-5)))),
-            r#"{"v":2,"body":{"playback":{"volume":{"by":-5}}}}"#
+            r#"{"v":3,"body":{"playback":{"volume":{"by":-5}}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Shuffle(Some(Switch::Toggle))),
-            r#"{"v":2,"body":{"playback":{"shuffle":"toggle"}}}"#
+            r#"{"v":3,"body":{"playback":{"shuffle":"toggle"}}}"#
         );
         assert_eq!(
             playback(PlaybackCommand::Repeat(Some(Repeat::One))),
-            r#"{"v":2,"body":{"playback":{"repeat":"one"}}}"#
+            r#"{"v":3,"body":{"playback":{"repeat":"one"}}}"#
         );
-        assert_eq!(line(Request::Quit), r#"{"v":2,"body":"quit"}"#);
+        assert_eq!(line(Request::Quit), r#"{"v":3,"body":"quit"}"#);
         assert_eq!(serde_json::to_string(&Reply::Done).unwrap(), r#""done""#);
         assert_eq!(
             serde_json::to_string(&Reply::Value(Value::Volume(33))).unwrap(),
@@ -714,5 +716,20 @@ mod tests {
         // the server answers a version failure instead of taking the close for a launch handover.
         let abandon = receive::<Request>(&mut r#"{"v":0,"body":null}"#.as_bytes());
         assert!(matches!(abandon, Err(Error::Version(0))), "{abandon:?}");
+    }
+
+    #[test]
+    fn quit_cancelled_failure_round_trips() {
+        let reply = Reply::Failed(Failure::QuitCancelled);
+        let mut line = Vec::new();
+        send(&mut line, &reply).unwrap();
+        let read: Reply = receive(&mut BufReader::new(line.as_slice())).unwrap();
+        assert_eq!(read, reply);
+    }
+
+    #[test]
+    fn previous_protocol_version_is_rejected_before_decoding_body() {
+        let legacy = receive::<Request>(&mut r#"{"v":2,"body":"quit"}"#.as_bytes());
+        assert!(matches!(legacy, Err(Error::Version(2))), "{legacy:?}");
     }
 }

@@ -90,6 +90,16 @@ struct Inner {
     reported: Mutex<Option<(String, u64)>>,
 }
 
+/// The request itself failed, as distinct from a failed server lookup during rerouting.
+#[derive(Debug)]
+struct RequestFailed;
+
+impl std::fmt::Display for RequestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("plex request failed")
+    }
+}
+
 impl PlexClient {
     pub fn new(stored: Credentials, client_id: String, slug: &'static str) -> Result<Self> {
         let http = reqwest::Client::builder()
@@ -210,7 +220,9 @@ impl PlexClient {
                     continue;
                 }
                 Err(error) => {
-                    return Err(error).with_context(|| format!("cannot reach plex for {path}"));
+                    return Err(error)
+                        .context(RequestFailed)
+                        .with_context(|| format!("cannot reach plex for {path}"));
                 }
             };
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -483,6 +495,7 @@ impl PlexClient {
             collaborative: false,
             blend: false,
             public: false,
+            cover_origin: music::CoverOrigin::Unknown,
             track_count: item.leaf_count.unwrap_or(0),
             modified_at: item.updated_at,
             read_only: item.smart || item.content.is_some(),
@@ -1074,6 +1087,13 @@ impl MusicApi for PlexClient {
             &[("uri", &uri)],
         )
         .await
+        .map_err(|error| {
+            if error.is::<RequestFailed>() {
+                music::UnconfirmedAddition::classify(error, [track_id])
+            } else {
+                error
+            }
+        })
         .context("cannot add the track to the playlist")?;
         Ok(())
     }

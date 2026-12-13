@@ -33,6 +33,8 @@ const PLAY_INSET: Pixels = px(8.);
 const PLAY_FILL: f32 = 0.55;
 const SCRIM_RATIO: f32 = 0.45;
 const SCRIM_MIN: Pixels = px(14.);
+/// The mark a glance card lays over its cover while what it names is playing.
+const PLAYING_GLYPH: &str = "icons/audio-lines.svg";
 /// The room between a card's title and its caption in rems, the `gap_0p5` of a track row.
 const TEXT_GAP: f32 = 0.125;
 
@@ -45,6 +47,15 @@ type Summon = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type DragStart = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type Warm = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 type Ahead = Box<dyn Fn(bool, &mut App) + 'static>;
+
+/// What a card lays over its cover: a playing mark on a glance card, an interactive play control
+/// on a regular card, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverOverlay {
+    None,
+    PlayingMark,
+    PlayControl,
+}
 
 #[derive(IntoElement)]
 pub struct Card {
@@ -379,7 +390,8 @@ impl Card {
         self
     }
 
-    /// Draws only the cover, with the title in a tooltip beside it.
+    /// Draws only the cover, with the title in a tooltip beside it. The cover takes no play
+    /// press, so a click anywhere on the card runs its press, and a playing card marks its cover.
     pub fn glance(mut self) -> Self {
         self.glance = true;
         self
@@ -416,7 +428,12 @@ impl InteractiveElement for Card {
     }
 }
 
-impl StatefulInteractiveElement for Card {}
+impl StatefulInteractiveElement for Card {
+    fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
 
 impl RenderOnce for Card {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -522,9 +539,31 @@ impl RenderOnce for Card {
             None => leading,
             Some(glyph) => crate::artwork::marked(leading, art, corner, glyph, cx),
         };
-        let leading = match play {
-            None => leading,
-            Some(play) => {
+        let leading = match (cover_overlay(glance, playing, play.is_some()), play) {
+            (CoverOverlay::PlayingMark, _) => div()
+                .relative()
+                .flex_none()
+                .size(art)
+                .child(leading)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(corner)
+                        .bg(theme.overlay)
+                        .child(
+                            svg()
+                                .path(icons::path(PLAYING_GLYPH))
+                                .size((art * SCRIM_RATIO).round().max(SCRIM_MIN))
+                                .flex_none()
+                                .text_color(theme.overlay_foreground),
+                        ),
+                )
+                .into_any_element(),
+            (CoverOverlay::PlayControl, Some(play)) => {
                 // The pointer and a screen reader's click both run the one handler.
                 let play: SharedPress = Rc::from(play);
                 let spoken = play.clone();
@@ -607,14 +646,7 @@ impl RenderOnce for Card {
                                             .rounded(corner)
                                             .cursor_pointer()
                                             .bg(theme.overlay)
-                                            // A glance card is little more than its cover, so the
-                                            // scrim over it shows the title the card would.
-                                            .map(|this| match glance {
-                                                true => {
-                                                    this.tip_label(title.clone(), Perch::Trailing)
-                                                }
-                                                false => this.tip(hint, Perch::Below),
-                                            })
+                                            .tip(hint, Perch::Below)
                                             .child(
                                                 svg()
                                                     .path(icons::path(glyph))
@@ -662,20 +694,20 @@ impl RenderOnce for Card {
                     }
                 }
             }
+            (CoverOverlay::None, _) | (CoverOverlay::PlayControl, None) => leading,
         };
 
         // The meta line is an element no reader can reach, so the description or the eyebrow
-        // stands in for it, and the explicit badge is read after them.
-        let about = [
-            description.or_else(|| eyebrow.clone()),
-            explicit.then(|| i18n::lookup("song-explicit", None)),
-            mark.as_ref().map(|(_, label)| label.clone()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|part| part.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+        // stands in for it, followed by any badges and—in glance mode, where no cover play
+        // control is mounted—the playing state.
+        let about = card_description(
+            description,
+            eyebrow.as_ref(),
+            explicit,
+            mark.as_ref().map(|(_, label)| label),
+            glance,
+            playing,
+        );
         let name = title.clone();
         let name_tip = title.clone();
         let title = div()
@@ -899,6 +931,44 @@ impl RenderOnce for Card {
     }
 }
 
+/// Picks what the card lays over its cover: a glance card never mounts a cover play control,
+/// showing only a playing mark while active, while a regular card mounts the play control
+/// whenever a play handler is provided.
+fn cover_overlay(glance: bool, playing: bool, has_play: bool) -> CoverOverlay {
+    match (glance, playing, has_play) {
+        (true, true, _) => CoverOverlay::PlayingMark,
+        (true, false, _) => CoverOverlay::None,
+        (false, _, true) => CoverOverlay::PlayControl,
+        (false, _, false) => CoverOverlay::None,
+    }
+}
+
+/// Builds the card's accessible description from its caption, badges and—in glance mode, where
+/// no cover play control is mounted—its playing state.
+fn card_description(
+    description: Option<SharedString>,
+    eyebrow: Option<&SharedString>,
+    explicit: bool,
+    mark: Option<&SharedString>,
+    glance: bool,
+    playing: bool,
+) -> String {
+    [
+        description
+            .filter(|text| !text.is_empty())
+            .or_else(|| eyebrow.cloned()),
+        explicit.then(|| i18n::lookup("song-explicit", None)),
+        mark.cloned(),
+        (glance && playing).then(|| i18n::lookup("queue-now-playing", None)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .map(|part| part.to_string())
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// The play control's node in the accessibility tree: a wrapper on the control's bounds with no
 /// mouse listener, so it never takes the pointer, that stays painted while the control under it
 /// is hidden until hover and so keeps the screen reader's click registered.
@@ -910,4 +980,130 @@ fn announced(hint: &'static str, spoken: SharedPress) -> Stateful<Div> {
         .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
             spoken(&ClickEvent::default(), window, cx)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::{Context, Modifiers, Render, TestAppContext, point};
+
+    use super::*;
+    use crate::theme::Theme;
+
+    struct CardProbe {
+        glance: bool,
+        played: Rc<Cell<usize>>,
+        pressed: Rc<Cell<usize>>,
+    }
+
+    impl Render for CardProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let played = self.played.clone();
+            let pressed = self.pressed.clone();
+            let card = Card::new("album", "Abbey Road")
+                .play(true, move |_, _, _| played.set(played.get() + 1))
+                .press(move |_, _, _| pressed.set(pressed.get() + 1));
+            match self.glance {
+                true => div()
+                    .w(Card::glance_size(window, cx))
+                    .child(card.glance())
+                    .into_any_element(),
+                false => div().size_full().child(card).into_any_element(),
+            }
+        }
+    }
+
+    #[test]
+    fn cover_overlay_omits_play_control_in_glance_mode() {
+        assert_eq!(cover_overlay(true, true, true), CoverOverlay::PlayingMark);
+        assert_eq!(cover_overlay(true, true, false), CoverOverlay::PlayingMark);
+        assert_eq!(cover_overlay(true, false, true), CoverOverlay::None);
+        assert_eq!(cover_overlay(true, false, false), CoverOverlay::None);
+        assert_eq!(cover_overlay(false, true, true), CoverOverlay::PlayControl);
+        assert_eq!(cover_overlay(false, false, true), CoverOverlay::PlayControl);
+        assert_eq!(cover_overlay(false, true, false), CoverOverlay::None);
+    }
+
+    #[test]
+    fn glance_card_description_announces_playing_state_only_while_playing() {
+        let album = SharedString::from("Album");
+        assert_eq!(
+            card_description(None, None, false, None, true, true),
+            "Now playing"
+        );
+        assert_eq!(
+            card_description(Some(album.clone()), None, false, None, true, true),
+            "Album, Now playing"
+        );
+        assert_eq!(
+            card_description(Some(SharedString::from("")), None, false, None, true, true),
+            "Now playing"
+        );
+        assert_eq!(
+            card_description(Some(album.clone()), None, false, None, true, false),
+            "Album"
+        );
+        assert_eq!(card_description(None, None, false, None, true, false), "");
+        // Regular cards mount a cover play button that announces pause or stop, so the card
+        // itself keeps only its own caption.
+        assert_eq!(
+            card_description(Some(album), None, false, None, false, true),
+            "Album"
+        );
+    }
+
+    #[gpui::test]
+    async fn glance_card_cover_click_presses_card_instead_of_play(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+
+        let played = Rc::new(Cell::new(0));
+        let pressed = Rc::new(Cell::new(0));
+        let played_probe = played.clone();
+        let pressed_probe = pressed.clone();
+        let (view, visual) = cx.add_window_view(move |_, _| CardProbe {
+            glance: true,
+            played: played_probe,
+            pressed: pressed_probe,
+        });
+        let center = view.update_in(visual, |_, window, cx| {
+            let size = Card::glance_size(window, cx);
+            point(size / 2., size / 2.)
+        });
+        visual.simulate_click(center, Modifiers::default());
+        assert_eq!(pressed.get(), 1, "clicking a glance card cover runs press");
+        assert_eq!(
+            played.get(),
+            0,
+            "a glance card mounts no cover play control"
+        );
+
+        let played = Rc::new(Cell::new(0));
+        let pressed = Rc::new(Cell::new(0));
+        let played_probe = played.clone();
+        let pressed_probe = pressed.clone();
+        let (view, visual) = cx.add_window_view(move |_, _| CardProbe {
+            glance: false,
+            played: played_probe,
+            pressed: pressed_probe,
+        });
+        let cover_center = view.update_in(visual, |_, window, cx| {
+            let theme = cx.theme();
+            let inset = theme.metrics.pad;
+            let height = snapped(theme.metrics.list_row, window);
+            let art = snapped(height - inset * 2., window);
+            point(inset + art / 2., height / 2.)
+        });
+        visual.simulate_click(cover_center, Modifiers::default());
+        assert_eq!(
+            played.get(),
+            1,
+            "clicking a regular card cover runs its play control"
+        );
+        assert_eq!(
+            pressed.get(),
+            0,
+            "a regular card cover play control stops the card press"
+        );
+    }
 }
