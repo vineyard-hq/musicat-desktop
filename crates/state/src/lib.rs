@@ -76,7 +76,7 @@ pub use drm::{CdmState, Drm};
 pub use equalizer::{DeviceRule, Equalizer, RuleDevice, Sound};
 pub use folder::FolderShuffle;
 pub use genre::{BrowsePage, GenreDetails, Genres};
-pub use history::{History, HistoryState};
+pub use history::{History, HistoryKey, HistoryState};
 pub use home::Home;
 pub use library::{
     Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem,

@@ -123,6 +123,8 @@ pub struct Vault {
     /// Whether tracks that only played are kept in the cache.
     caching: AtomicBool,
     keys: OnceLock<hkdf::Prk>,
+    /// Serializes a locked clear with settling the list and publishing the key.
+    owed: Mutex<()>,
     /// Turns true once the vault has its key or will not get one this session.
     settled: watch::Sender<bool>,
     /// What the cache takes on disk, once a sweep has counted it.
@@ -170,6 +172,7 @@ impl Vault {
             limit: AtomicU64::new(limit),
             caching: AtomicBool::new(true),
             keys: OnceLock::new(),
+            owed: Mutex::new(()),
             settled: watch::Sender::new(false),
             used: Mutex::new(None),
             wanted: Mutex::new(HashMap::new()),
@@ -229,13 +232,31 @@ impl Vault {
 
     /// Lets the vault find and keep tracks under `master`, and carries out the clears it owed
     /// while locked before releasing any waiters. Only the first call counts.
+    /// Run off the main thread since clearing a folder may have to wait for an open file.
     pub fn unlock(self: &Arc<Self>, master: &[u8]) {
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, VERSION).extract(master);
-        if self.keys.set(prk).is_err() {
-            log::debug!("vault: already unlocked");
+        let _guard = self.owed.lock().unwrap_or_else(|held| held.into_inner());
+        if self.keys.get().is_some() {
+            return;
         }
-        self.settle_owed();
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, VERSION).extract(master);
+        match self.settle_owed(&prk) {
+            Ok(()) => {
+                let _ = self.keys.set(prk);
+            }
+            Err(error) => log::warn!("vault: stays locked until pending clears succeed: {error:#}"),
+        }
         self.settled.send_replace(true);
+    }
+
+    /// Once unlock starts, a concurrent clear must use the published key or be recorded for
+    /// the next attempt. It must never append to a list being removed.
+    fn key_for_clear(&self, place: Place, provider: &str, scope: &str) -> Option<&hkdf::Prk> {
+        let _guard = self.owed.lock().unwrap_or_else(|held| held.into_inner());
+        let key = self.keys.get();
+        if key.is_none() && !scope.is_empty() {
+            self.owe_clear(place, provider, scope);
+        }
+        key
     }
 
     /// Writes down that `place` of `provider` for `scope` is to be cleared once the vault has
@@ -262,33 +283,29 @@ impl Vault {
 
     /// Clears every cache and downloads folder owed since a run that had no key, then the lists
     /// of them.
-    fn settle_owed(self: &Arc<Self>) {
-        let Some(prk) = self.keys.get() else {
-            return;
-        };
+    fn settle_owed(&self, prk: &hkdf::Prk) -> Result<()> {
         for place in [Place::Cache, Place::Pinned] {
             let base = self.base(place);
             let list = base.join(OWED);
-            let Ok(owed) = fs::read_to_string(&list) else {
-                continue;
+            let owed = match fs::read_to_string(&list) {
+                Ok(owed) => owed,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
             };
             for line in owed.lines() {
                 let Some((provider, scope)) = line.split_once('\t') else {
                     continue;
                 };
-                if let Some(folder) = scoped_folder_in(base, prk, provider, scope) {
-                    self.clear_folder(place, provider, folder);
+                if scope.is_empty() || Path::new(provider).file_name() != Some(provider.as_ref()) {
+                    continue;
                 }
+                let folder = scoped_folder_in(base, prk, provider, scope)
+                    .context("cannot locate a pending vault clear")?;
+                forget_folder(place, provider, &folder)?;
             }
-            if let Err(error) = fs::remove_file(&list)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                log::warn!(
-                    "vault: cannot drop the list of {} to clear: {error}",
-                    place.label()
-                );
-            }
+            fs::remove_file(list)?;
         }
+        Ok(())
     }
 
     /// Removes `folder` of `provider` in `place` and at once refuses what recordings still in
@@ -296,45 +313,42 @@ impl Vault {
     /// from an empty folder. Either way the removal runs off the calling thread.
     fn clear_folder(self: &Arc<Self>, place: Place, provider: &str, folder: PathBuf) {
         let provider = provider.to_owned();
-        let mut purges = self.purges();
-        *purges.entry(folder.clone()).or_default() += 1;
-        let mut tag = [0; 8];
-        SystemRandom::new().fill(&mut tag).ok();
-        let aside = self.base(place).join(format!(".forgotten-{}", hex(&tag)));
-        let removing = match fs::rename(&folder, &aside) {
-            Ok(()) => {
-                drop(purges);
-                if place == Place::Cache {
-                    *self.used.lock().unwrap_or_else(|held| held.into_inner()) = None;
-                }
-                std::thread::Builder::new()
-                    .name("vault-forget".into())
-                    .spawn(move || forget_folder(place, &provider, &aside))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-            // a folder that cannot move, such as one with a track still open on Windows, is
-            // emptied in place, holding off every keep until it is gone
-            Err(error) => {
-                log::debug!(
-                    "vault: cannot move the {} of {provider} aside: {error}",
-                    place.label()
-                );
-                drop(purges);
-                let vault = self.clone();
-                std::thread::Builder::new()
-                    .name("vault-forget".into())
-                    .spawn(move || {
-                        let purges = vault.purges();
-                        forget_folder(place, &provider, &folder);
+        let vault = self.clone();
+        // The caller can start a new keep once the old folder is out of the way, or the
+        // worker holds the purge lock for the entire in-place removal.
+        let (ready, started) = std::sync::mpsc::channel();
+        let removing = std::thread::Builder::new()
+            .name("vault-forget".into())
+            .spawn(move || {
+                let mut purges = vault.purges();
+                *purges.entry(folder.clone()).or_default() += 1;
+                let mut tag = [0; 8];
+                SystemRandom::new().fill(&mut tag).ok();
+                let aside = vault.base(place).join(format!(".forgotten-{}", hex(&tag)));
+                let (path, held) = match fs::rename(&folder, &aside) {
+                    Ok(()) => {
                         drop(purges);
-                        if place == Place::Cache {
-                            *vault.used.lock().unwrap_or_else(|held| held.into_inner()) = None;
-                        }
-                    })
-            }
-        };
+                        (aside, None)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                    Err(_) => (folder, Some(purges)),
+                };
+                let _ = ready.send(());
+                if let Err(error) = forget_folder(place, &provider, &path) {
+                    log::warn!(
+                        "vault: cannot clear the {} of {provider}: {error}",
+                        place.label()
+                    );
+                }
+                drop(held);
+                if place == Place::Cache {
+                    *vault.used.lock().unwrap_or_else(|held| held.into_inner()) = None;
+                }
+            });
         if let Err(error) = removing {
             log::warn!("vault: cannot clear {}: {error}", place.label());
+        } else {
+            let _ = started.recv();
         }
     }
 
@@ -461,9 +475,8 @@ impl Vault {
             let mut demoting = self.demoting();
             let mut generations = self.generations();
             let mut wanted = self.wanted();
-            for (key, ticket) in demoting.iter_mut() {
-                *ticket = REVOKED;
-                *generations.entry(key.clone()).or_insert(0) += 1;
+            for (key, _) in demoting.drain() {
+                *generations.entry(key).or_insert(0) += 1;
             }
             for (key, _) in wanted.drain() {
                 *generations.entry(key).or_insert(0) += 1;
@@ -569,6 +582,12 @@ impl Shelf {
     pub fn within(mut self, scope: impl Into<String>) -> Self {
         self.scope = scope.into();
         self
+    }
+
+    /// An account must never fall back to the shared folder used before account isolation.
+    /// An empty scope on a shelf would allow both reading and clearing those older files.
+    pub fn for_account(self, account: &str) -> Option<Self> {
+        (!account.is_empty()).then(|| self.within(account))
     }
 
     /// The same shelf with downloads kept as plain audio files another player opens. Only for a
@@ -774,12 +793,10 @@ impl Shelf {
     /// keeps. A locked vault clears it once it has its key, on this run or a later one.
     /// Downloads stay.
     pub fn forget_cache(&self) {
-        let Some(prk) = self.vault.keys.get() else {
-            // nothing can be kept or found without the key, so the clear waits for it
-            if !self.scope.is_empty() {
-                self.vault
-                    .owe_clear(Place::Cache, self.provider, &self.scope);
-            }
+        let Some(prk) = self
+            .vault
+            .key_for_clear(Place::Cache, self.provider, &self.scope)
+        else {
             return;
         };
         let Some(folder) = self.cache_folder(prk) else {
@@ -798,14 +815,15 @@ impl Shelf {
             let mut demoting = self.vault.demoting();
             let mut generations = self.vault.generations();
             let mut wanted = self.vault.wanted();
-            for ((provider, scope, id), ticket) in demoting.iter_mut() {
-                if *provider == self.provider && *scope == self.scope {
-                    *ticket = REVOKED;
-                    *generations
-                        .entry((*provider, scope.clone(), id.clone()))
-                        .or_insert(0) += 1;
+            // A bulk clear cancels the move. Only a provider revocation may remove a
+            // cached copy, which might already belong to a newer play.
+            demoting.retain(|key, _| {
+                let same = key.0 == self.provider && key.1 == self.scope;
+                if same {
+                    *generations.entry(key.clone()).or_insert(0) += 1;
                 }
-            }
+                !same
+            });
             wanted.retain(|(provider, scope, id), _| {
                 let same = *provider == self.provider && *scope == self.scope;
                 if same {
@@ -816,12 +834,11 @@ impl Shelf {
                 !same
             });
         }
-        let Some(prk) = self.vault.keys.get() else {
-            // nothing can be kept or found without the key, so the clear waits for it
-            if !self.plain && !self.scope.is_empty() {
-                self.vault
-                    .owe_clear(Place::Pinned, self.provider, &self.scope);
-            }
+        let Some(prk) = self.vault.key_for_clear(
+            Place::Pinned,
+            self.provider,
+            if self.plain { "" } else { &self.scope },
+        ) else {
             return;
         };
         let Some(folder) = self.pinned_folder(prk) else {
@@ -2006,32 +2023,22 @@ fn scoped_folder_in(root: &Path, prk: &hkdf::Prk, provider: &str, scope: &str) -
 
 /// Removes a cache or downloads folder `provider` kept, retrying briefly when a file inside is
 /// still closing on Windows.
-fn forget_folder(place: Place, provider: &str, folder: &Path) {
-    let mut last = None;
-    for attempt in 0..FORGET_ATTEMPTS {
+fn forget_folder(place: Place, provider: &str, folder: &Path) -> io::Result<()> {
+    for attempt in 1..=FORGET_ATTEMPTS {
         match remove(folder) {
             Ok(()) => {
                 log::info!(
                     "vault: forgot the {} of a {provider} account",
                     place.label()
                 );
-                return;
+                return Ok(());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-            Err(error) => {
-                last = Some(error);
-                if attempt + 1 < FORGET_ATTEMPTS {
-                    std::thread::sleep(FORGET_RETRY);
-                }
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if attempt == FORGET_ATTEMPTS => return Err(error),
+            Err(_) => std::thread::sleep(FORGET_RETRY),
         }
     }
-    if let Some(error) = last {
-        log::warn!(
-            "vault: cannot forget the {} of {provider}: {error}",
-            place.label()
-        );
-    }
+    unreachable!()
 }
 
 /// Whether an entry directly under a vault root is internal bookkeeping rather than a shelf.
@@ -2198,6 +2205,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_playback_and_cleanup_leave_unowned_downloads_in_place() {
+        let (dir, vault) = unlocked_vault();
+        let legacy = vault.shelf(PROVIDER);
+        keep_download(&legacy, "same", "best", b"old", b"unowned").await;
+        assert!(legacy.clone().for_account("").is_none());
+        let account = vault.shelf(PROVIDER).for_account("a").unwrap();
+        assert!(!account.holds("same"));
+        assert!(account.find("same", "best").await.is_none());
+        keep_download(&account, "same", "best", b"new", b"owned").await;
+        account.forget_downloads();
+        assert!(!account.holds("same"));
+        let reopened = open_vault(&dir);
+        reopened.unlock(&KEY);
+        let kept = reopened.shelf(PROVIDER).find("same", "best").await.unwrap();
+        assert_eq!(
+            read_kept(kept).await,
+            (b"old".to_vec(), b"unowned".to_vec())
+        );
+    }
+
+    #[tokio::test]
     async fn two_accounts_isolate_same_id_and_survive_cached_and_downloaded_purge() {
         let (_dir, vault) = unlocked_vault();
         let a = vault.shelf(PROVIDER).within("acct-a");
@@ -2311,6 +2339,8 @@ mod tests {
 
         a.forget_cache();
         a.forget_downloads();
+        assert!(!a.demoting("demote-me"));
+        assert!(b.demoting("demote-me"));
         a.want("late-pin", None);
 
         assert_eq!(drain(&mut cache_a).await, b"a2");
@@ -2342,6 +2372,26 @@ mod tests {
             read_kept(b.find("demote-me", "best").await.expect("b demoted")).await,
             (b"b-demote".to_vec(), b"b-demote-body".to_vec())
         );
+    }
+
+    #[test]
+    fn a_failed_clear_keeps_the_list_and_the_key_private_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = open_vault(&dir);
+        let shelf = vault.shelf(PROVIDER).within("acct-a");
+        shelf.forget_downloads();
+        let owed = dir.path().join("pinned").join(OWED);
+        let recorded = fs::read(&owed).unwrap();
+        // An unreadable list cannot be treated as an empty one.
+        fs::write(&owed, [0xff]).unwrap();
+        vault.unlock(&KEY);
+        assert!(!vault.unlocked());
+        assert!(!vault.unlocking());
+        assert!(owed.exists());
+        fs::write(&owed, recorded).unwrap();
+        vault.unlock(&KEY);
+        assert!(vault.unlocked());
+        assert!(!owed.exists());
     }
 
     #[tokio::test]

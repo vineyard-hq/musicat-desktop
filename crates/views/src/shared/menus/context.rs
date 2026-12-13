@@ -12,8 +12,8 @@ use music::{
 };
 use router::{Destination, navigate};
 use state::{
-    Addition, Collection, Detail, History, Library, Origin, Playback, Progress, QueuePlacement,
-    Shelf, Sonora,
+    Addition, Collection, Detail, History, HistoryKey, Library, Origin, Playback, Progress,
+    QueuePlacement, Shelf, Sonora,
 };
 use ui::{
     ActiveTheme as _, ArrowRing, Button, Menu, MenuItem, MenuPress, MenuSearch, Pin, PinKind,
@@ -205,24 +205,26 @@ impl ItemMenu {
     pub fn for_history_tracks(
         &self,
         tracks: &[Track],
+        keys: Vec<HistoryKey>,
         history: Entity<History>,
         columns: TrackColumns,
         cx: &App,
     ) -> Menu {
-        let held = tracks.to_vec();
-        let forget = MenuItem::new(
-            "remove-from-history",
-            t!("menu-remove-tracks-from-history", count = tracks.len()),
-        )
-        .icon("icons/trash-2.svg")
-        .on_click(move |_, _, cx| {
-            history.update(cx, |history, cx| {
-                for track in &held {
-                    history.remove(track, cx);
-                }
-            });
+        let forget = (!keys.is_empty()).then(|| {
+            MenuItem::new(
+                "remove-from-history",
+                t!("menu-remove-tracks-from-history", count = keys.len()),
+            )
+            .icon("icons/trash-2.svg")
+            .on_click(move |_, _, cx| {
+                history.update(cx, |history, cx| {
+                    for key in &keys {
+                        history.remove_key(key, cx);
+                    }
+                });
+            })
         });
-        self.build(tracks, None, Some(forget), None, columns, cx)
+        self.build(tracks, None, forget, None, columns, cx)
     }
 
     /// The Save to submenu for `addition`: the `lead` rows, New playlist, then the playlists on

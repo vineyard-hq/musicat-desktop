@@ -207,20 +207,35 @@ impl TrackTable for Entity<TableState<TrackSource>> {
         if rows.is_empty() {
             return;
         }
-        let (tracks, playlist, history) = {
-            let state = self.read(cx);
-            let source = state.delegate().source();
+        let source = self.read(cx).delegate().source();
+        if let Some(history) = source.history.clone() {
+            // Resolve every identity before the first removal shifts the remaining rows.
+            let held = history.read(cx);
+            let keys: Vec<_> = rows
+                .into_iter()
+                .filter(|&row| held.tracks().get(row).is_some_and(&keep))
+                .filter_map(|row| held.entry_key(row))
+                .collect();
+            if keys.is_empty() {
+                return;
+            }
+            history.update(cx, |history, cx| {
+                for key in &keys {
+                    history.remove_key(key, cx);
+                }
+            });
+        } else {
             let tracks: Vec<Track> = rows
-                .iter()
-                .filter_map(|&row| source.at(row, cx))
+                .into_iter()
+                .filter_map(|row| source.at(row, cx))
                 .filter(|track| keep(track))
                 .collect();
-            (tracks, source.playlist.clone(), source.history.clone())
-        };
-        if tracks.is_empty() {
-            return;
+            if tracks.is_empty() {
+                return;
+            }
+            let playlist = source.playlist.clone();
+            forget(&tracks, playlist.as_ref(), cx);
         }
-        forget(&tracks, playlist.as_ref(), history.as_ref(), cx);
         self.update(cx, |table, cx| {
             table.delegate_mut().clear_selection();
             cx.notify();
@@ -253,25 +268,12 @@ fn queue(
     (tracks, start)
 }
 
-fn forget(
-    tracks: &[Track],
-    playlist: Option<&Entity<Detail>>,
-    history: Option<&Entity<History>>,
-    cx: &mut App,
-) {
+fn forget(tracks: &[Track], playlist: Option<&Entity<Detail>>, cx: &mut App) {
     if let Some(detail) = playlist {
         let ids: Vec<TrackId> = tracks.iter().filter_map(|track| track.id.clone()).collect();
         if !ids.is_empty() {
             detail.update(cx, |detail, cx| detail.remove_tracks_from_playlist(ids, cx));
         }
-        return;
-    }
-    if let Some(history) = history {
-        history.update(cx, |history, cx| {
-            for track in tracks {
-                history.remove(track, cx);
-            }
-        });
         return;
     }
     let library = Sonora::global(cx).library.clone();
@@ -1339,9 +1341,15 @@ impl TableSource for TrackSource {
             false => TrackColumns::default(),
         };
         if let Some(history) = &self.history {
+            let keys = {
+                let history = history.read(cx);
+                rows.iter()
+                    .filter_map(|&row| history.entry_key(row))
+                    .collect()
+            };
             return Some(
                 self.menu
-                    .for_history_tracks(&tracks, history.clone(), columns, cx),
+                    .for_history_tracks(&tracks, keys, history.clone(), columns, cx),
             );
         }
         Some(match (&self.album, &self.playlist) {

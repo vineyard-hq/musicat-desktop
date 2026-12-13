@@ -13,7 +13,8 @@ use music::sync::{HISTORY_LIMIT, HistoryEntry, new_uuid};
 use music::{Track, TrackId};
 use storage::Database;
 
-use self::store::{Applied, Edit, Entry, EntryKind, InFlight, LoadMode, RemovedSynced, Row, Store};
+pub use self::store::HistoryKey;
+use self::store::{Applied, Edit, Entry, EntryKind, LoadMode, RemovedSynced, Row, Store};
 use crate::playback::PlaybackEvent;
 use crate::{
     AppSettings, Io, Network, Outcome, Playback, Reconnected, Session, SessionEvent, SessionState,
@@ -50,6 +51,13 @@ enum Removal {
     },
 }
 
+/// A local store read deferred until the active SQLite write batch finishes committing.
+struct PendingLoad {
+    scope: String,
+    mode: LoadMode,
+    recent_client: Option<Arc<dyn music::MusicApi>>,
+}
+
 /// Listening history for the active account, combining the local play log with cross-device
 /// [`HistorySync`] when the provider supports it and [`AppSettings::playback_sync`] is enabled.
 pub struct History {
@@ -71,10 +79,9 @@ pub struct History {
     sync_cancel: Option<Arc<AtomicBool>>,
     sync_again: bool,
     pull_again: bool,
-    reload_after_write: bool,
+    pending_load: Option<PendingLoad>,
     retry_task: Option<Task<()>>,
     retry_attempt: usize,
-    in_flight: InFlight,
     /// Edits waiting for the batch under way to finish.
     edits: Vec<Edit>,
     writing: Option<Task<()>>,
@@ -141,10 +148,9 @@ impl History {
             sync_cancel: None,
             sync_again: false,
             pull_again: false,
-            reload_after_write: false,
+            pending_load: None,
             retry_task: None,
             retry_attempt: 0,
-            in_flight: InFlight::default(),
             edits: Vec::new(),
             writing: None,
             removals: Vec::new(),
@@ -164,18 +170,19 @@ impl History {
         &self.tracks
     }
 
-    /// Removes one play and offers to put it back. A play no longer in the list, such as one
-    /// removed a moment ago, is left alone.
-    pub fn remove(&mut self, track: &Track, cx: &mut Context<Self>) {
-        if track.id.is_none() || track.added_at.is_none() {
-            return;
-        }
+    /// Returns the unique identity of the play at `index`, distinguishing rows that share a track
+    /// and timestamp.
+    pub fn entry_key(&self, index: usize) -> Option<HistoryKey> {
+        self.entries.get(index).and_then(Entry::key)
+    }
+
+    /// Removes the exact play identified by `key` and offers to put it back. A play no longer in
+    /// the list, such as one removed a moment ago, is left alone.
+    pub fn remove_key(&mut self, key: &HistoryKey, cx: &mut Context<Self>) {
         let Some(scope) = self.scope(cx) else {
             return;
         };
-        let same =
-            |held: &Entry| held.track.id == track.id && held.track.added_at == track.added_at;
-        let Some(at) = self.entries.iter().position(same) else {
+        let Some(at) = self.entries.iter().position(|held| held.matches_key(key)) else {
             return;
         };
         let entry = self.entries.remove(at);
@@ -238,7 +245,7 @@ impl History {
         self.loaded_scope = Some(scope.clone());
 
         if self.enabled_sync(cx).is_some() {
-            if self.tracks.is_empty() && self.task.is_none() {
+            if self.tracks.is_empty() && self.task.is_none() && self.pending_load.is_none() {
                 self.state = HistoryState::Loading;
                 cx.notify();
                 self.load_local_store(scope, LoadMode::Synced, None, cx);
@@ -249,7 +256,7 @@ impl History {
 
         let client = self.session.read(cx).client();
         let is_live = client.is_some();
-        if self.task.is_some() && self.loaded_live == is_live {
+        if (self.task.is_some() || self.pending_load.is_some()) && self.loaded_live == is_live {
             return;
         }
         if self.tracks.is_empty() {
@@ -314,7 +321,15 @@ impl History {
             if current.is_some() {
                 self.refresh(cx);
             }
+            return;
         }
+        if self.task.is_some() && self.loaded_live {
+            self.task = None;
+            self.loaded_live = false;
+            self.refresh(cx);
+            return;
+        }
+        self.settle_loading(cx);
     }
 
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
@@ -328,7 +343,7 @@ impl History {
         self.task = None;
         self.pending.clear();
         self.retry_attempt = 0;
-        self.reload_after_write = false;
+        self.pending_load = None;
         if !enabled
             && self
                 .removals
@@ -341,6 +356,7 @@ impl History {
             }
         }
         let Some(scope) = self.scope(cx) else {
+            self.settle_loading(cx);
             return;
         };
         self.loaded_scope = Some(scope.clone());
@@ -369,7 +385,9 @@ impl History {
     }
 
     /// Loads this account's SQLite history (and optionally `client.recently_played()` in legacy
-    /// local mode) on tokio, applying the result only if the account and era still match.
+    /// local mode) on tokio, applying the result only if the account, era, and mutation sequence
+    /// still match. Defers until any active SQLite write batch commits so a read never races with
+    /// an uncommitted delete or clear.
     fn load_local_store(
         &mut self,
         scope: String,
@@ -378,9 +396,19 @@ impl History {
         cx: &mut Context<Self>,
     ) {
         self.loaded_live = recent_client.is_some();
+        if self.writing.is_some() {
+            self.pending_load = Some(PendingLoad {
+                scope,
+                mode,
+                recent_client,
+            });
+            return;
+        }
         let store = self.store.clone();
         let era = self.era;
+        let started_mutation = self.mutation_seq;
         let load_scope = scope.clone();
+        let retry_client = recent_client.clone();
         let io = Io::global(cx);
         let load_handle = io.spawn(async move {
             tokio::task::spawn_blocking(move || store.load(&load_scope, mode)).await?
@@ -397,6 +425,15 @@ impl History {
             this.update(cx, |this, cx| {
                 this.task = None;
                 if this.era != era || this.scope(cx).as_deref() != Some(scope.as_str()) {
+                    return;
+                }
+                if this.mutation_seq != started_mutation || this.writing.is_some() {
+                    if let Ok(loaded) = &loaded
+                        && this.live_sync(cx).is_none()
+                    {
+                        this.sync_supported = loaded.sync_supported;
+                    }
+                    this.load_local_store(scope, mode, retry_client, cx);
                     return;
                 }
                 match loaded {
@@ -444,7 +481,7 @@ impl History {
         let Some(scope) = self.scope(cx) else {
             return;
         };
-        if self.sync_task.is_some() {
+        if self.sync_task.is_some() || self.writing.is_some() {
             self.sync_again = true;
             self.pull_again |= pull_remote;
             return;
@@ -454,14 +491,13 @@ impl History {
         self.pull_again = false;
 
         let store = self.store.clone();
-        let in_flight = self.in_flight.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.sync_cancel = Some(cancelled.clone());
         let era = self.era;
         let started_mutation = self.mutation_seq;
         let run_scope = scope.clone();
         let handle = Io::global(cx).spawn(async move {
-            sync::sync_scope(store, run_scope, api, pull_remote, in_flight, cancelled).await
+            sync::sync_scope(store, run_scope, api, pull_remote, cancelled).await
         });
 
         self.sync_task = Some(cx.spawn(async move |this, cx| {
@@ -477,31 +513,30 @@ impl History {
                 }
                 match result {
                     Ok(outcome) => {
+                        if outcome.cancelled {
+                            this.settle_loading(cx);
+                            return;
+                        }
                         Network::reached(cx);
                         this.retry_attempt = 0;
-                        if this.mutation_seq == started_mutation {
+                        if this.mutation_seq == started_mutation && this.writing.is_none() {
                             this.set_entries(outcome.entries);
                             this.state = HistoryState::Ready;
                             cx.notify();
                         } else {
                             this.sync_again = true;
-                            if this.writing.is_some() {
-                                this.reload_after_write = true;
-                            }
                         }
                         if outcome.has_pending || this.sync_again {
                             let pull = std::mem::take(&mut this.pull_again);
                             this.sync_again = false;
                             this.kick_sync(pull, cx);
                         }
+                        this.settle_loading(cx);
                     }
                     Err(error) => {
                         log::warn!("history: cannot sync listening history: {error:#}");
                         crate::noted(&error, cx);
-                        if this.state == HistoryState::Loading {
-                            this.state = HistoryState::Ready;
-                            cx.notify();
-                        }
+                        this.settle_loading(cx);
                         this.schedule_retry(cx);
                     }
                 }
@@ -555,22 +590,23 @@ impl History {
         let edits = std::mem::take(&mut self.edits);
         if edits.is_empty() {
             self.writing = None;
-            if std::mem::take(&mut self.reload_after_write)
-                && let Some(scope) = self.scope(cx)
-                && self.sync_active(cx)
+            if let Some(load) = self.pending_load.take()
+                && self.scope(cx).as_deref() == Some(load.scope.as_str())
             {
-                self.load_local_store(scope, LoadMode::Synced, None, cx);
+                self.load_local_store(load.scope, load.mode, load.recent_client, cx);
             }
+            if std::mem::take(&mut self.sync_again) {
+                let pull = std::mem::take(&mut self.pull_again);
+                self.kick_sync(pull, cx);
+            }
+            self.settle_loading(cx);
             return;
         }
         let store = self.store.clone();
-        let in_flight = self.in_flight.clone();
         let io = Io::global(cx);
         let era = self.era;
         self.writing = Some(cx.spawn(async move |this, cx| {
-            let applied = io
-                .spawn_blocking(move || store.apply_batch(edits, &in_flight))
-                .await;
+            let applied = io.spawn_blocking(move || store.apply_batch(edits)).await;
             this.update(cx, |this, cx| {
                 match applied {
                     Ok(applied) => this.applied(applied, era, cx),
@@ -1015,6 +1051,19 @@ impl History {
         self.entries = entries;
     }
 
+    /// Leaves [`HistoryState::Loading`] once no local load or remote sync is still in flight.
+    fn settle_loading(&mut self, cx: &mut Context<Self>) {
+        if self.state == HistoryState::Loading
+            && self.task.is_none()
+            && self.sync_task.is_none()
+            && self.pending_load.is_none()
+            && !self.sync_again
+        {
+            self.state = HistoryState::Ready;
+            cx.notify();
+        }
+    }
+
     /// Clears the displayed list for an explicit clear while keeping account identity intact.
     fn clear_list(&mut self, cx: &mut Context<Self>) {
         self.cancel_sync();
@@ -1024,7 +1073,7 @@ impl History {
         self.tracks.clear();
         self.pending.clear();
         self.removals.clear();
-        self.reload_after_write = false;
+        self.pending_load = None;
         self.era += 1;
         self.mutation_seq += 1;
         if let Some(id) = self.removal_toast.take() {
@@ -1042,7 +1091,7 @@ impl History {
         self.loaded_live = false;
         self.sync_supported = false;
         self.retry_attempt = 0;
-        self.reload_after_write = false;
+        self.pending_load = None;
         self.entries.clear();
         self.tracks.clear();
         self.pending.clear();

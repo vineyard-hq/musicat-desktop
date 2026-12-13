@@ -195,6 +195,15 @@ fn square_webp_within(
     bail!("the cover does not fit in {max_bytes} bytes")
 }
 
+/// Checks that a downloaded cover decodes before it can become a cache hit.
+/// Run this on a blocking worker.
+pub fn validate_webp(source: &[u8]) -> Result<()> {
+    if image::guess_format(source).ok() != Some(image::ImageFormat::WebP) {
+        return Err(Unusable::NotAPicture.into());
+    }
+    decode_bounded(source).map(drop)
+}
+
 fn decode_bounded(source: &[u8]) -> Result<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(source))
         .with_guessed_format()

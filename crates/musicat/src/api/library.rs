@@ -102,12 +102,7 @@ struct Removal<'a> {
 impl AccountApi {
     /// The account's saved songs, newest first, each a playable song of the catalogue.
     pub(super) async fn library_tracks(&self) -> Result<Vec<Track>> {
-        Ok(self
-            .library(Kind::Tracks)
-            .await?
-            .iter()
-            .filter_map(Entry::track)
-            .collect())
+        saved_tracks(&self.library(Kind::Tracks).await?)
     }
 
     pub(super) async fn library_albums(&self) -> Result<Vec<Album>> {
@@ -259,6 +254,15 @@ impl Kind {
             Self::Artists => "artists",
         }
     }
+}
+
+/// Ignore other catalogues, but never replace a cached library with a partial listing.
+fn saved_tracks(entries: &[Entry]) -> Result<Vec<Track>> {
+    entries
+        .iter()
+        .filter(|entry| entry.source == YOUTUBE_MUSIC)
+        .map(|entry| entry.track().context("invalid saved Musicat song id"))
+        .collect()
 }
 
 impl Entry {
@@ -535,6 +539,22 @@ mod tests {
         let artist = odd.artist().unwrap();
         assert_eq!(artist.id, ItemId::provider("UCx"));
         assert_eq!(artist.cover, None);
+    }
+
+    #[test]
+    fn malformed_catalogue_songs_do_not_look_like_a_successful_refresh() {
+        assert!(
+            saved_tracks(&[entry("other", "unknown")])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            saved_tracks(&[
+                entry(YOUTUBE_MUSIC, "aaaaaaaaaaa"),
+                entry(YOUTUBE_MUSIC, "")
+            ])
+            .is_err()
+        );
     }
 
     /// A page reads on only while its cursor goes further back, so the read always ends.

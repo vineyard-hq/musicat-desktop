@@ -180,6 +180,14 @@ impl Attempt {
     /// Nothing is kept until [`Account::persist`] is called. The wait ends with [`Problem::TimedOut`] after the configured time, and with
     /// [`Problem::Cancelled`] as soon as `cancel` is sent or dropped.
     pub async fn finish(self, pages: Pages, cancel: oneshot::Receiver<()>) -> Result<Account> {
+        tokio::select! {
+            result = self.complete(pages) => result,
+            _ = cancel => Err(anyhow!(Problem::Cancelled)),
+        }
+    }
+
+    /// Includes the exchange and both account lookups in the cancellable operation.
+    async fn complete(self, pages: Pages) -> Result<Account> {
         let Self {
             config,
             provider,
@@ -187,16 +195,13 @@ impl Attempt {
             secrets,
             url: _,
         } = self;
-        let waited = tokio::select! {
-            waited = tokio::time::timeout(
-                config.wait,
-                listener.code(&secrets.state, &config.issuer, &pages),
-            ) => waited,
-            _ = cancel => return Err(anyhow!(Problem::Cancelled)),
-        };
-        let code = waited
-            .map_err(|_| anyhow!("no callback within {:?}", config.wait))
-            .context(Problem::TimedOut)??;
+        let code = tokio::time::timeout(
+            config.wait,
+            listener.code(&secrets.state, &config.issuer, &pages),
+        )
+        .await
+        .map_err(|_| anyhow!("no callback within {:?}", config.wait))
+        .context(Problem::TimedOut)??;
         let redirect_uri = listener.redirect_uri().to_owned();
         // the port is of no more use once the code is in
         drop(listener);
@@ -266,8 +271,8 @@ mod tests {
         refreshes: u32,
         /// The token endpoint answers 503 to a refresh.
         down: bool,
-        /// How long a refresh takes to answer.
-        slow: Duration,
+        /// Pause a refresh after it reaches the issuer until the test signs out.
+        pause_refresh: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
         /// What `/me` says about library sync; `None` leaves the field out, like an older API.
         library_sync: Option<bool>,
         /// What `/me` says about playback sync; `None` leaves the field out, like an older API.
@@ -332,8 +337,11 @@ mod tests {
                             }),
                         ),
                         "/token/" if form["grant_type"] == "refresh_token" => {
-                            let slow = seen.lock().unwrap().slow;
-                            tokio::time::sleep(slow).await;
+                            let pause = seen.lock().unwrap().pause_refresh.take();
+                            if let Some((started, resume)) = pause {
+                                let _ = started.send(());
+                                let _ = resume.await;
+                            }
                             refresh(&mut seen.lock().unwrap(), &form)
                         }
                         "/token/" => exchange(&mut seen.lock().unwrap(), &form),
@@ -827,14 +835,21 @@ mod tests {
     async fn a_refresh_that_lands_after_sign_out_keeps_nothing() {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let (config, account) = kept(&seen).await;
-        seen.lock().unwrap().slow = Duration::from_millis(300);
+        let (started, received) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        seen.lock().unwrap().pause_refresh = Some((started, paused));
         account.grant.expire();
         let refreshing = tokio::spawn({
             let account = account.clone();
             async move { account.bearer().await }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .unwrap()
+            .unwrap();
         Account::forget(&config).unwrap();
+        assert!(account.persist(&config).is_err());
+        resume.send(()).unwrap();
 
         let error = refreshing.await.unwrap().unwrap_err();
         assert_eq!(Problem::of(&error), Some(Problem::Refused));

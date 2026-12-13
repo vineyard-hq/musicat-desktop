@@ -1875,6 +1875,26 @@ mod tests {
     }
 
     #[test]
+    fn resizing_keeps_the_same_result_or_clears_a_hidden_selection() {
+        let hits = [artist("a"), artist("b"), album("c"), playlist("d")];
+        let mut cursor = Some(hits[1].key());
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::All, None, &hits, 1),
+            None
+        );
+        assert!(cursor.is_none());
+        let mut cursor = Some(hits[2].key());
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::All, None, &hits, 1),
+            Some(1)
+        );
+        assert_eq!(
+            reconcile_cursor(&mut cursor, Filter::All, None, &hits, 2),
+            Some(2)
+        );
+    }
+
+    #[test]
     fn all_groups_cap_sections_and_order_playlists_last() {
         let best = artist("a0");
         let rest = vec![

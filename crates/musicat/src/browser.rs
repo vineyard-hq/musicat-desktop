@@ -322,7 +322,9 @@ impl MusicProvider for BrowserProvider {
         };
         if let Some(vault) = Vault::shared() {
             for account in &accounts {
-                let shelf = vault.shelf(MUSICAT_ACCOUNT).within(account.as_str());
+                let Some(shelf) = vault.shelf(MUSICAT_ACCOUNT).for_account(account) else {
+                    continue;
+                };
                 shelf.forget_cache();
                 shelf.forget_downloads();
             }

@@ -12,7 +12,7 @@
 //! list against the revision it was read at, so a change made elsewhere in between is refused
 //! rather than overwritten.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -610,9 +610,15 @@ impl AccountApi {
     }
 
     async fn sheet(&self, id: Uuid) -> Result<Sheet> {
-        self.get(&format!("/playlists/{id}"))
+        let sheet: Sheet = self
+            .get(&format!("/playlists/{id}"))
             .await
-            .context("cannot read the musicat playlist")
+            .context("cannot read the musicat playlist")?;
+        anyhow::ensure!(
+            playlist_uuid(&sheet.id)? == id,
+            "the musicat api returned a different playlist"
+        );
+        Ok(sheet)
     }
 
     /// Reads the playlist, lets `change` make its new list of songs, and writes that list
@@ -627,6 +633,11 @@ impl AccountApi {
         let Some(tracks) = change(sheet.tracks)? else {
             return Ok(false);
         };
+        self.replace_tracks(id, sheet.revision, &tracks).await
+    }
+
+    /// Only replace the revision used to decide which songs belong in the new list.
+    async fn replace_tracks(&self, id: Uuid, base_revision: u32, tracks: &[Row]) -> Result<bool> {
         anyhow::ensure!(
             tracks.len() <= SONGS,
             "a musicat playlist holds at most {SONGS} songs"
@@ -636,8 +647,8 @@ impl AccountApi {
                 Method::PUT,
                 &format!("/playlists/{id}/tracks"),
                 &Replace {
-                    base_revision: sheet.revision,
-                    tracks: &tracks,
+                    base_revision,
+                    tracks,
                 },
             )
             .await
@@ -741,17 +752,20 @@ impl AccountApi {
     /// once the rows before it are in.
     async fn append(
         &self,
-        playlist_id: &str,
         playlist: Uuid,
+        sheet: Sheet,
         rows: Vec<Row>,
         refused: Option<anyhow::Error>,
     ) -> Result<bool> {
         if !rows.is_empty() {
             let back = rows.clone();
-            let inserted = self
-                .rewrite(playlist_id, |held| Ok(appended(held, rows)))
-                .await
-                .map_err(|error| append_error(error, &back))?;
+            let inserted = if let Some(tracks) = appended(sheet.tracks, rows) {
+                self.replace_tracks(playlist, sheet.revision, &tracks)
+                    .await
+                    .map_err(|error| append_error(error, &back))?
+            } else {
+                false
+            };
             self.removed().forget(playlist, &back);
             if let Some(error) = refused {
                 let confirmed = back.iter().filter_map(Row::track_id).collect();
@@ -769,9 +783,9 @@ impl music::features::PlaylistInsert for AccountApi {
         let id = playlist_uuid(playlist_id)?;
         let song = native(track.clone());
         let sheet = self.sheet(id).await?;
-        insert_missing(&sheet.tracks, &song, async {
+        insert_missing(sheet, &song, async |sheet| {
             let (rows, refused) = self.catalogued(id, std::slice::from_ref(&song)).await;
-            self.append(playlist_id, id, rows, refused).await
+            self.append(id, sheet, rows, refused).await
         })
         .await
     }
@@ -931,16 +945,13 @@ impl MusicApi for AccountApi {
             track_ids.len() <= SONGS,
             "a musicat playlist holds at most {SONGS} songs"
         );
-        let mut songs: Vec<TrackId> = Vec::with_capacity(track_ids.len());
-        for song in track_ids.iter().map(|song| native(TrackId::from(song))) {
-            if !songs.contains(&song) {
-                songs.push(song);
-            }
+        if track_ids.is_empty() {
+            return Ok(());
         }
+        let sheet = self.sheet(id).await?;
+        let songs = missing_songs(&sheet.tracks, track_ids);
         let (rows, refused) = self.catalogued(id, &songs).await;
-        self.append(playlist_id, id, rows, refused)
-            .await
-            .map(|_| ())
+        self.append(id, sheet, rows, refused).await.map(|_| ())
     }
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
@@ -1150,7 +1161,10 @@ impl OutsideInPlaylists for AccountApi {
                 }
             }
         }
-        self.append(playlist_id, id, rows, refused)
+        if rows.is_empty() {
+            return refused.map_or(Ok(()), Err);
+        }
+        self.append(id, self.sheet(id).await?, rows, refused)
             .await
             .map(|_| ())
     }
@@ -1604,14 +1618,9 @@ fn playlist_uuid(id: &str) -> Result<Uuid> {
 /// handing other statuses to `map`.
 pub(super) fn refusal_with(
     status: StatusCode,
-    refusal: Refusal,
+    said: anyhow::Error,
     map: fn(StatusCode, anyhow::Error) -> anyhow::Error,
 ) -> anyhow::Error {
-    let said = anyhow!(
-        "the musicat api answered {status}: {} {}",
-        refusal.error,
-        refusal.message
-    );
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             said.context(SignInFailure(SignInProblem::Credentials))
@@ -1624,7 +1633,12 @@ pub(super) fn refusal_with(
 /// What a refusal of the API means on playlist and library routes, as an error a caller can act
 /// on.
 fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
-    refusal_with(status, refusal, |status, said| match status {
+    let said = anyhow!(
+        "the musicat api answered {status}: {} {}",
+        refusal.error,
+        refusal.message
+    );
+    refusal_with(status, said, |status, said| match status {
         StatusCode::NOT_FOUND => said.context(Gone),
         StatusCode::CONFLICT => said.context(Conflict),
         _ => said,
@@ -1645,14 +1659,27 @@ fn append_error(error: anyhow::Error, attempted: &[Row]) -> anyhow::Error {
 /// Pending removals still have a provider row, even if the catalog is now unavailable.
 /// The append checks duplicates again against the revision it writes.
 async fn insert_missing(
-    rows: &[Row],
+    sheet: Sheet,
     song: &TrackId,
-    insert: impl Future<Output = Result<bool>>,
+    insert: impl AsyncFnOnce(Sheet) -> Result<bool>,
 ) -> Result<bool> {
-    if rows.iter().any(|row| row.track_id().as_ref() == Some(song)) {
+    if sheet
+        .tracks
+        .iter()
+        .any(|row| row.track_id().as_ref() == Some(song))
+    {
         return Ok(false);
     }
-    insert.await
+    insert(sheet).await
+}
+
+/// Skip existing songs before a failed catalogue lookup can block a later addition.
+fn missing_songs(rows: &[Row], ids: &[String]) -> Vec<TrackId> {
+    let mut seen: HashSet<_> = rows.iter().filter_map(Row::track_id).map(native).collect();
+    ids.iter()
+        .map(|id| native(TrackId::from(id)))
+        .filter(|song| seen.insert(song.clone()))
+        .collect()
 }
 
 /// `rows` with `added` at the end, each song the list holds already left where it is. `None`
@@ -1916,9 +1943,22 @@ mod tests {
     async fn existing_destination_needs_no_catalog_lookup() {
         let rows = [row(YOUTUBE_MUSIC, "aaaaaaaaaaa")];
         let song = native(TrackId::outside(YOUTUBE, "aaaaaaaaaaa"));
-        let missing = || async { anyhow::bail!("catalog unavailable") };
-        assert!(!insert_missing(&rows, &song, missing()).await.unwrap());
-        assert!(insert_missing(&[], &song, missing()).await.is_err());
+        let sheet = |tracks| Sheet {
+            id: String::new(),
+            name: String::new(),
+            description: None,
+            revision: 1,
+            updated_at: String::new(),
+            has_cover: None,
+            tracks,
+        };
+        let missing = async |_| anyhow::bail!("catalog unavailable");
+        assert!(
+            !insert_missing(sheet(rows.into()), &song, missing)
+                .await
+                .unwrap()
+        );
+        assert!(insert_missing(sheet(vec![]), &song, missing).await.is_err());
     }
 
     #[test]
@@ -2110,6 +2150,17 @@ mod tests {
             ..track.clone()
         };
         assert_eq!(Row::of(&outside).unwrap(), made);
+        assert_eq!(
+            missing_songs(
+                std::slice::from_ref(&made),
+                &[
+                    "aaaaaaaaaaa".into(),
+                    "bbbbbbbbbbb".into(),
+                    "bbbbbbbbbbb".into()
+                ]
+            ),
+            vec![TrackId::Provider("bbbbbbbbbbb".into())]
+        );
         assert_eq!(made.source, YOUTUBE_MUSIC);
         assert_eq!(made.album.as_deref(), Some("Record"));
         assert_eq!(made.duration_ms, Some(200_000));

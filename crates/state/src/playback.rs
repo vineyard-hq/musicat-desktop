@@ -7022,7 +7022,8 @@ impl Playback {
 
     fn reason(&self, id: &TrackId, cx: &App) -> Option<Unreachable> {
         let offline_session = matches!(self.session.read(cx).state(), SessionState::Offline(_));
-        if id.is_local() || (!Network::lost(cx) && !offline_session) {
+        // A guest service can still be reachable when only the signed-in service is down.
+        if id.is_local() || (!Network::lost(cx) && (!offline_session || id.is_outside())) {
             return None;
         }
         // a station streams like any song, but nothing of it is ever downloaded

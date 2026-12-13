@@ -2,7 +2,7 @@
 //! durable cross-device sync outboxes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -19,6 +19,20 @@ const COLUMN_COUNT: usize = 13;
 
 /// One `plays` row as stored, column by column, so a removed local play goes back as it was.
 pub(super) type Row = Vec<Value>;
+
+/// Stable identity of one row in [`crate::History`], distinguishing plays that share a track
+/// and timestamp.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HistoryKey(EntryKey);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum EntryKey {
+    Synced(String),
+    Local {
+        track_id: TrackId,
+        played_at_ms: i64,
+    },
+}
 
 /// Whether a history row comes from the local play log or from cross-device synced history.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +80,40 @@ impl Entry {
 
     pub(super) fn is_synced(&self) -> bool {
         matches!(self.kind, EntryKind::Synced { .. })
+    }
+
+    /// Returns this play's unique identity when it can be addressed for removal.
+    pub(super) fn key(&self) -> Option<HistoryKey> {
+        match &self.kind {
+            EntryKind::Synced { id } => Some(HistoryKey(EntryKey::Synced(id.clone()))),
+            EntryKind::Local => {
+                self.track.added_at?;
+                let track_id = self.track.id.clone()?;
+                Some(HistoryKey(EntryKey::Local {
+                    track_id,
+                    played_at_ms: self.played_at_ms,
+                }))
+            }
+        }
+    }
+
+    /// Whether this entry matches `key`.
+    pub(super) fn matches_key(&self, key: &HistoryKey) -> bool {
+        match (&self.kind, &key.0) {
+            (EntryKind::Synced { id }, EntryKey::Synced(target)) => id == target,
+            (
+                EntryKind::Local,
+                EntryKey::Local {
+                    track_id,
+                    played_at_ms,
+                },
+            ) => {
+                self.track.added_at.is_some()
+                    && self.track.id.as_ref() == Some(track_id)
+                    && self.played_at_ms == *played_at_ms
+            }
+            _ => false,
+        }
     }
 
     /// Extracts the underlying [`HistoryEntry`] when this entry is synced.
@@ -203,83 +251,10 @@ pub(super) enum Applied {
     MarkedSupported(Result<()>),
 }
 
-#[derive(Default)]
-struct InFlightState {
-    pushing: HashSet<String>,
-    deleting: HashSet<String>,
-}
-
-/// Tracks synced entry ids whose remote push or delete is currently on the wire, so a concurrent
-/// removal or Undo never mistakes an in-flight request for an unsent one.
-#[derive(Clone, Default)]
-pub(super) struct InFlight(Arc<Mutex<InFlightState>>);
-
-impl InFlight {
-    pub(super) fn push_guard(&self, ids: Vec<String>) -> InFlightGuard {
-        {
-            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            for id in &ids {
-                state.pushing.insert(id.clone());
-            }
-        }
-        InFlightGuard {
-            in_flight: self.clone(),
-            ids,
-            deleting: false,
-        }
-    }
-
-    pub(super) fn delete_guard(&self, id: String) -> InFlightGuard {
-        {
-            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            state.deleting.insert(id.clone());
-        }
-        InFlightGuard {
-            in_flight: self.clone(),
-            ids: vec![id],
-            deleting: true,
-        }
-    }
-
-    pub(super) fn is_pushing(&self, id: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pushing
-            .contains(id)
-    }
-
-    pub(super) fn is_deleting(&self, id: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .deleting
-            .contains(id)
-    }
-}
-
-/// Removes tracked ids from [`InFlight`] when the remote request finishes or is cancelled.
-pub(super) struct InFlightGuard {
-    in_flight: InFlight,
-    ids: Vec<String>,
-    deleting: bool,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        let mut state = self
-            .in_flight
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let set = match self.deleting {
-            true => &mut state.deleting,
-            false => &mut state.pushing,
-        };
-        for id in &self.ids {
-            set.remove(id);
-        }
-    }
+/// The rows still queued when the transaction marked the batch as attempted.
+pub(super) struct ClaimedPushes {
+    pub(super) seqs: Vec<i64>,
+    pub(super) entries: Vec<HistoryEntry>,
 }
 
 /// SQLite persistence for local plays, per-account synced history caches, and pending sync ops.
@@ -301,20 +276,15 @@ impl Store {
 
     /// Runs a batch of edits in order, remapping entry ids if an Undo mints a new UUID right
     /// before a subsequent removal in the same batch.
-    pub(super) fn apply_batch(&self, edits: Vec<Edit>, in_flight: &InFlight) -> Vec<Applied> {
+    pub(super) fn apply_batch(&self, edits: Vec<Edit>) -> Vec<Applied> {
         let mut remapped: HashMap<String, String> = HashMap::new();
         edits
             .into_iter()
-            .map(|edit| self.apply(edit, in_flight, &mut remapped))
+            .map(|edit| self.apply(edit, &mut remapped))
             .collect()
     }
 
-    fn apply(
-        &self,
-        edit: Edit,
-        in_flight: &InFlight,
-        remapped: &mut HashMap<String, String>,
-    ) -> Applied {
+    fn apply(&self, edit: Edit, remapped: &mut HashMap<String, String>) -> Applied {
         match edit {
             Edit::RecordLocal {
                 scope,
@@ -343,7 +313,7 @@ impl Store {
                 if let Some(current) = remapped.get(&entry.id) {
                     entry.id = current.clone();
                 }
-                let outcome = self.take_synced(&scope, &entry.id, in_flight);
+                let outcome = self.take_synced(&scope, &entry.id);
                 Applied::RemovedSynced {
                     scope,
                     entry,
@@ -357,7 +327,7 @@ impl Store {
                 removed,
             } => {
                 let old_id = entry.id.clone();
-                let outcome = self.restore_synced(&scope, entry, removed, in_flight);
+                let outcome = self.restore_synced(&scope, entry, removed);
                 if let Ok(restored) = &outcome
                     && restored.entry.id != old_id
                 {
@@ -506,12 +476,7 @@ impl Store {
 
     /// Removes one synced entry from the account's cache and either cancels its unsent push or
     /// enqueues a durable remote delete.
-    pub(super) fn take_synced(
-        &self,
-        scope: &str,
-        entry_id: &str,
-        in_flight: &InFlight,
-    ) -> Result<RemovedSynced> {
+    pub(super) fn take_synced(&self, scope: &str, entry_id: &str) -> Result<RemovedSynced> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
@@ -522,17 +487,16 @@ impl Store {
                 params![scope, entry_id],
             )
             .context("cannot remove synced play from cache")?;
-        let had_pending_push: bool = transaction
+        let pending_push: Option<bool> = transaction
             .query_row(
-                "SELECT 1 FROM history_sync_pending
+                "SELECT attempted FROM history_sync_pending
                  WHERE scope = ? AND kind = 'push' AND entry_id = ?
                  LIMIT 1",
                 params![scope, entry_id],
-                |_| Ok(()),
+                |row| row.get(0),
             )
             .optional()
-            .context("cannot check pending synced play")?
-            .is_some();
+            .context("cannot check pending synced play")?;
         transaction
             .execute(
                 "DELETE FROM history_sync_pending
@@ -540,7 +504,7 @@ impl Store {
                 params![scope, entry_id],
             )
             .context("cannot cancel pending synced push")?;
-        let outcome = if had_pending_push && !in_flight.is_pushing(entry_id) {
+        let outcome = if pending_push == Some(false) {
             RemovedSynced::CancelledPendingPush
         } else {
             let already_queued: bool = transaction
@@ -563,7 +527,7 @@ impl Store {
                     )
                     .context("cannot queue synced play delete")?;
             }
-            match had_pending_push {
+            match pending_push.is_some() {
                 true => RemovedSynced::QueuedRemoteDeleteDuringPush,
                 false => RemovedSynced::QueuedRemoteDelete,
             }
@@ -609,27 +573,25 @@ impl Store {
         scope: &str,
         mut entry: Box<HistoryEntry>,
         removed: RemovedSynced,
-        in_flight: &InFlight,
     ) -> Result<RestoredSynced> {
         let mut connection = self.open()?;
         let transaction = connection
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .context("cannot start restoring synced play")?;
-        let pending_delete: bool = transaction
+        let pending_delete: Option<bool> = transaction
             .query_row(
-                "SELECT 1 FROM history_sync_pending
+                "SELECT attempted FROM history_sync_pending
                  WHERE scope = ? AND kind = 'delete' AND entry_id = ?
                  LIMIT 1",
                 params![scope, entry.id],
-                |_| Ok(()),
+                |row| row.get(0),
             )
             .optional()
-            .context("cannot check pending synced delete for undo")?
-            .is_some();
+            .context("cannot check pending synced delete for undo")?;
 
         let track_json =
             serde_json::to_string(&entry.track).context("cannot encode restored synced track")?;
-        let needs_sync = if pending_delete && !in_flight.is_deleting(&entry.id) {
+        let needs_sync = if pending_delete == Some(false) {
             transaction
                 .execute(
                     "DELETE FROM history_sync_pending
@@ -677,6 +639,46 @@ impl Store {
             .commit()
             .context("cannot commit restored synced play")?;
         Ok(RestoredSynced { entry, needs_sync })
+    }
+
+    /// Claim before sending. Undo may cancel a delete only until this update commits.
+    pub(super) fn claim_delete(&self, scope: &str, seq: i64, id: &str) -> Result<bool> {
+        let changed = self
+            .open()?
+            .execute(
+                "UPDATE history_sync_pending SET attempted = 1
+             WHERE scope = ? AND seq = ? AND kind = 'delete' AND entry_id = ?",
+                params![scope, seq, id],
+            )
+            .context("cannot claim pending synced delete")?;
+        Ok(changed != 0)
+    }
+
+    /// Marks the batch in SQLite before sending it. Only rows that survived a concurrent
+    /// removal are sent. A crash or a missing acknowledgement leaves the mark intact.
+    pub(super) fn claim_pushes(
+        &self,
+        scope: &str,
+        candidates: Vec<(i64, HistoryEntry)>,
+    ) -> Result<Option<ClaimedPushes>> {
+        let mut connection = self.open()?;
+        let tx = connection.transaction()?;
+        let mut seqs = Vec::with_capacity(candidates.len());
+        let mut entries = Vec::with_capacity(candidates.len());
+        {
+            let mut claim = tx.prepare(
+                "UPDATE history_sync_pending SET attempted = 1
+                 WHERE scope = ? AND seq = ? AND kind = 'push' AND entry_id = ?",
+            )?;
+            for (seq, entry) in candidates {
+                if claim.execute(params![scope, seq, entry.id])? != 0 {
+                    seqs.push(seq);
+                    entries.push(entry);
+                }
+            }
+        }
+        tx.commit().context("cannot claim pending synced pushes")?;
+        Ok((!entries.is_empty()).then_some(ClaimedPushes { seqs, entries }))
     }
 
     pub(super) fn wipe_local(&self, scope: &str) -> Result<()> {
@@ -853,12 +855,19 @@ impl Store {
 
     /// Reconciles a remote [`HistorySnapshot`] into `scope`'s cached synced entries while
     /// preserving any newer local pending pushes, deletes, or clears that arrived meanwhile.
-    pub(super) fn reconcile_snapshot(&self, scope: &str, snapshot: &HistorySnapshot) -> Result<()> {
+    /// Returns false if an acknowledged clear already superseded this read.
+    pub(super) fn reconcile_snapshot(
+        &self,
+        scope: &str,
+        snapshot: &HistorySnapshot,
+    ) -> Result<bool> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
             .context("cannot start reconciling synced history")?;
-        upsert_generation(&transaction, scope, snapshot.generation)?;
+        if !upsert_generation(&transaction, scope, snapshot.generation)? {
+            return Ok(false);
+        }
 
         let pending = read_all_pending(&transaction, scope)?;
         if let Some(clear_at) = pending
@@ -890,7 +899,7 @@ impl Store {
             transaction
                 .commit()
                 .context("cannot commit synced history reconciliation")?;
-            return Ok(());
+            return Ok(true);
         }
 
         let snapshot_ids: HashSet<&str> = snapshot
@@ -941,7 +950,7 @@ impl Store {
         transaction
             .commit()
             .context("cannot commit synced history reconciliation")?;
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn has_pending(&self, scope: &str) -> Result<bool> {
@@ -1189,17 +1198,21 @@ fn prune_pending_pushes(transaction: &Transaction<'_>, scope: &str) -> Result<()
     Ok(())
 }
 
-fn upsert_generation(transaction: &Transaction<'_>, scope: &str, generation: u64) -> Result<()> {
+/// Rejects a response older than the last clear under the same lock as the row changes.
+fn upsert_generation(transaction: &Transaction<'_>, scope: &str, generation: u64) -> Result<bool> {
     let generation = i64::try_from(generation).unwrap_or(i64::MAX);
-    transaction
+    let changed = transaction
         .execute(
             "INSERT INTO history_sync_state (scope, supported, generation)
              VALUES (?1, 1, ?2)
-             ON CONFLICT(scope) DO UPDATE SET supported = 1, generation = excluded.generation",
+             ON CONFLICT(scope) DO UPDATE SET
+                 supported = 1,
+                 generation = excluded.generation
+             WHERE COALESCE(generation, 0) <= excluded.generation",
             params![scope, generation],
         )
         .context("cannot update history sync generation")?;
-    Ok(())
+    Ok(changed != 0)
 }
 
 fn insert_synced_entry(

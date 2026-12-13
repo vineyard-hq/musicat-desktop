@@ -271,6 +271,9 @@ pub struct Detail {
     /// Rows of the playlist left out of `tracks` while an Undo can still bring them back.
     withheld: Withheld,
     continuation: Option<String>,
+    /// Revision of the playlist rows currently loaded on the page. Updated only when adopting a
+    /// `PlaylistDetail`, never from a library summary, so `PlaylistChangedRemotely` reloads rows
+    /// whenever a summary-only update raced ahead.
     playlist_revision: Option<Vec<u8>>,
     also_like: Vec<Album>,
     more_by: bool,
@@ -406,13 +409,7 @@ impl Detail {
             LibraryEvent::PlaylistUpdated(detail)
                 if this.id.as_ref() == Some(&detail.playlist.id) =>
             {
-                this.task = None;
-                if let Some(request) = this.request.take() {
-                    request.abort();
-                }
-                this.loading = false;
-                this.stale = false;
-                this.restored = false;
+                this.reset_for_playlist_update();
                 this.loading_kept = Kept::playlist(this.session.read(cx), &detail.playlist.id);
                 this.adopt(Loaded::Playlist(detail.clone()), cx);
                 this.keep_complete(cx);
@@ -423,9 +420,11 @@ impl Detail {
             | LibraryEvent::PlaylistChangedRemotely(playlist, _)
                 if this.id.as_ref() == Some(playlist) =>
             {
-                if matches!(event, LibraryEvent::PlaylistChangedRemotely(_, Some(revision))
-                    if this.playlist_revision.as_ref() == Some(revision))
-                {
+                if matches!(event, LibraryEvent::PlaylistChangedRemotely(_, revision)
+                if playlist_revision_matches(
+                    this.playlist_revision.as_deref(),
+                    revision.as_deref(),
+                )) {
                     return;
                 }
                 // a load now would show the order the provider kept over the moves still on
@@ -516,7 +515,7 @@ impl Detail {
                 this.load(Collection::Playlist, id, true, cx);
                 return;
             }
-            let Some(mut playlist) = library.read(cx).playlist(&id).cloned() else {
+            let Some(summary) = library.read(cx).playlist(&id).cloned() else {
                 // a kept copy of a playlist a full listing no longer holds goes
                 let gone = this.kept_listed
                     && (this.restored || this.stale)
@@ -533,29 +532,9 @@ impl Detail {
                 }
                 return;
             };
-            if playlist.cover.is_none() {
-                playlist.cover = this.playlist.as_ref().and_then(|shown| shown.cover.clone());
-            }
-            // Deezer's library listing names no owner, so the one the page loaded stays.
-            if playlist.owner.is_empty()
-                && let Some(shown) = this.playlist.as_ref()
-            {
-                playlist.owner.clone_from(&shown.owner);
-            }
-            // A listing summary at the same revision that omits description keeps what the page
-            // loaded from the full playlist endpoint.
-            if playlist.description.is_none()
-                && let Some(shown) = this.playlist.as_ref()
-                && playlist.revision.is_some()
-                && playlist.revision == shown.revision
-            {
-                playlist.description.clone_from(&shown.description);
-            }
+            let playlist = merge_playlist_summary(this.playlist.as_ref(), summary);
             if this.playlist.as_ref() == Some(&playlist) {
                 return;
-            }
-            if playlist.revision.is_some() {
-                this.playlist_revision.clone_from(&playlist.revision);
             }
             this.header = Some(playlist_header(&playlist));
             this.playlist = Some(playlist);
@@ -1566,6 +1545,7 @@ impl Detail {
                 self.fill(cx);
             }
             Loaded::Playlist(detail) => {
+                self.mosaic = None;
                 let mut playlist = detail.playlist.clone();
                 playlist.cover = self.playlist_cover(&playlist, cx);
                 let complete = detail
@@ -1592,6 +1572,23 @@ impl Detail {
         }
         self.loaded = true;
         self.load_more(cx);
+    }
+
+    /// Clears in-flight load/mosaic work and stale paging or error state before adopting a fresh
+    /// playlist snapshot pushed by `LibraryEvent::PlaylistUpdated`.
+    fn reset_for_playlist_update(&mut self) {
+        self.task = None;
+        if let Some(request) = self.request.take() {
+            request.abort();
+        }
+        self.mosaic = None;
+        self.restoring = None;
+        self.continuation = None;
+        self.loading = false;
+        self.loading_more = false;
+        self.error = None;
+        self.stale = false;
+        self.restored = false;
     }
 
     fn clear(&mut self) {
@@ -1764,6 +1761,36 @@ fn playlist_header(playlist: &Playlist) -> Header {
         cover: playlist.cover.clone(),
         cover_preview: None,
     }
+}
+
+/// Merges a library summary into the playlist already shown on the page, keeping fields the
+/// summary omits (cover, owner, and description at the same revision).
+fn merge_playlist_summary(shown: Option<&Playlist>, mut summary: Playlist) -> Playlist {
+    if summary.cover.is_none() {
+        summary.cover = shown.and_then(|shown| shown.cover.clone());
+    }
+    // Deezer's library listing names no owner, so the one the page loaded stays.
+    if summary.owner.is_empty()
+        && let Some(shown) = shown
+    {
+        summary.owner.clone_from(&shown.owner);
+    }
+    // A listing summary at the same revision that omits description keeps what the page
+    // loaded from the full playlist endpoint.
+    if summary.description.is_none()
+        && let Some(shown) = shown
+        && summary.revision.is_some()
+        && summary.revision == shown.revision
+    {
+        summary.description.clone_from(&shown.description);
+    }
+    summary
+}
+
+/// Whether a remote playlist change names the same revision as the rows already loaded on the
+/// page, so the page can skip reloading them.
+fn playlist_revision_matches(loaded_rows: Option<&[u8]>, remote: Option<&[u8]>) -> bool {
+    matches!((loaded_rows, remote), (Some(loaded), Some(remote)) if loaded == remote)
 }
 
 /// The playlist an event says was edited, reordered or deleted.
@@ -2257,5 +2284,56 @@ mod tests {
             local_read_action(1, 1, Some(10), Some(11), false),
             LocalReadAction::AcceptWithoutReconcile
         );
+    }
+
+    #[test]
+    fn summary_revision_does_not_mask_remote_row_updates() {
+        let mut shown = playlist(true);
+        shown.revision = Some(b"rev-1".to_vec());
+        shown.description = Some("Original description".into());
+        shown.owner = "Owner".into();
+        shown.cover = Some("cover-1".into());
+
+        // Loaded rows are at rev-1.
+        let loaded_rows_revision = shown.revision.clone();
+
+        // A library summary arrives at rev-2 (e.g. from root-list sync) before rows reload.
+        let mut summary = playlist(true);
+        summary.revision = Some(b"rev-2".to_vec());
+        let merged = merge_playlist_summary(Some(&shown), summary);
+        assert_eq!(merged.revision.as_deref(), Some(b"rev-2".as_slice()));
+        assert_eq!(merged.owner, "Owner");
+        assert_eq!(merged.cover.as_deref(), Some("cover-1"));
+        // Description is only carried forward at the same revision.
+        assert!(merged.description.is_none());
+
+        // Remote notification for rev-2 must NOT be skipped because loaded rows are still rev-1.
+        assert!(!playlist_revision_matches(
+            loaded_rows_revision.as_deref(),
+            merged.revision.as_deref(),
+        ));
+        // Once rows are adopted at rev-2, a duplicate rev-2 notification is skipped.
+        assert!(playlist_revision_matches(
+            merged.revision.as_deref(),
+            Some(b"rev-2".as_slice()),
+        ));
+        // Missing revisions never suppress a reload.
+        assert!(!playlist_revision_matches(merged.revision.as_deref(), None,));
+        assert!(!playlist_revision_matches(None, Some(b"rev-2".as_slice())));
+        assert!(!playlist_revision_matches(None, None));
+    }
+
+    #[test]
+    fn summary_at_same_revision_keeps_loaded_description() {
+        let mut shown = playlist(true);
+        shown.revision = Some(b"rev-1".to_vec());
+        shown.description = Some("Full description".into());
+
+        let mut summary = playlist(true);
+        summary.revision = Some(b"rev-1".to_vec());
+        summary.description = None;
+
+        let merged = merge_playlist_summary(Some(&shown), summary);
+        assert_eq!(merged.description.as_deref(), Some("Full description"));
     }
 }

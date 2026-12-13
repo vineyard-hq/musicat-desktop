@@ -105,6 +105,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Download list cleanup resumes after a restart, and switching accounts no longer waits for it.
+- Quick picks from Home shelves refresh when you leave the page and come back.
+- A broken saved song no longer makes a Musicat library refresh look empty.
+- Removing a play from history now removes the selected entry even when the same song played twice in one second.
+- Playback sync keeps a newly started song when an older progress update conflicts with another device.
+- Editing a playlist while it downloads no longer leaves the offline copy behind.
+- Signing out while downloads are locked clears the previous account’s files before they can be played again.
+- Musicat keeps your local queue and listening history when a sync response contains a broken entry.
+- Resizing search results keeps the keyboard on the same match or clears the selection if it disappears.
+- Cancelling sign-in now stops the account lookup even after the browser returns.
+- Offline playback can use another cached quality of the same song if the preferred copy is missing.
 - Search pauses outside music services in Offline Mode and resumes them when you go back online.
 - Keyboard selection follows the same search result when its position changes.
 - Deleting the current song from a saved queue leaves the next song ready to play.

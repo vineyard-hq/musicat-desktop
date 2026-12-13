@@ -132,11 +132,11 @@ pub(crate) fn scoped_factory(api: Option<Arc<YtMusic>>, scope: Scope) -> Arc<dyn
         media: api
             .as_ref()
             .map(|_| ranged::media(provider, reqwest::Client::new)),
-        shelf: config.vault.as_ref().map(|vault| {
+        shelf: config.vault.as_ref().and_then(|vault| {
             let shelf = vault.shelf(provider);
             match &account {
-                Some(account) => shelf.within(account.clone()),
-                None => shelf,
+                Some(account) => shelf.for_account(account),
+                None => Some(shelf),
             }
         }),
         cached_offline,
@@ -216,6 +216,10 @@ impl Fetch for YouTube {
         }
     }
 
+    fn any_cached_quality(&self) -> bool {
+        self.cached_offline && self.api.is_none()
+    }
+
     fn kept_variant(&self, facts: &[u8]) -> Option<String> {
         if !self.cached_offline {
             return None;
@@ -233,8 +237,18 @@ impl Fetch for YouTube {
             anyhow::bail!("the account has signed out");
         }
         let ceiling = ceiling(ask.quality);
-        if let Some(loaded) = self.recall(id, ceiling).await {
+        let preferred = variant(ceiling);
+        if let Some(loaded) = self.recall(id, &preferred).await {
             return Ok(loaded);
+        }
+        if self.any_cached_quality() {
+            for other in self.variants() {
+                if other != preferred
+                    && let Some(loaded) = self.recall(id, &other).await
+                {
+                    return Ok(loaded);
+                }
+            }
         }
         if self.left() {
             anyhow::bail!("the account has signed out");
@@ -345,13 +359,13 @@ impl YouTube {
         is_left(self.left.as_ref())
     }
 
-    /// The track from the vault, when it was kept under `ceiling`. Nothing here reaches
+    /// The track from the vault, when it was kept under `variant`. Nothing here reaches
     /// YouTube, so a kept track needs no player request and no token.
-    async fn recall(&self, id: &str, ceiling: Option<u32>) -> Option<Loaded> {
+    async fn recall(&self, id: &str, variant: &str) -> Option<Loaded> {
         if self.left() {
             return None;
         }
-        let kept = self.shelf.as_ref()?.find(id, &variant(ceiling)).await?;
+        let kept = self.shelf.as_ref()?.find(id, variant).await?;
         if self.left() {
             return None;
         }
@@ -729,12 +743,11 @@ mod tests {
         assert_eq!(yt_a.encoding(&loaded), Some(Encoding::Aac { kbps: 128 }));
         assert_eq!(read_loaded(&loaded).await, b"acct-a-cached");
 
-        let miss = yt_a
+        let fallback = yt_a
             .load(&track, ask(Quality::High))
             .await
-            .err()
-            .expect("variant miss");
-        assert!(miss.to_string().contains("while offline"));
+            .expect("fall back to the cached Normal copy while offline");
+        assert_eq!(read_loaded(&fallback).await, b"acct-a-cached");
         let missing = yt_a
             .load(
                 &TrackId::Provider("missing".to_owned()),

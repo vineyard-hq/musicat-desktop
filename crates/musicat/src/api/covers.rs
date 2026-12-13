@@ -599,11 +599,13 @@ async fn fetch_cover_bytes(url: &str, token: &str, max_bytes: usize) -> Result<F
     let bytes = read_bounded(&mut response, max_bytes)
         .await
         .context("cannot read the musicat playlist cover")?;
-    ensure!(
-        is_webp(&bytes),
-        "the musicat api sent an unreadable playlist cover"
-    );
-    Ok(Fetched::Cover(bytes))
+    tokio::task::spawn_blocking(move || {
+        music::cover::validate_webp(&bytes)
+            .context("the musicat api sent an unreadable playlist cover")?;
+        Ok(Fetched::Cover(bytes))
+    })
+    .await
+    .context("cannot check the musicat playlist cover")?
 }
 
 /// Reads a response body up to `max_bytes`, failing before allocating or buffering beyond the cap.
@@ -730,7 +732,9 @@ mod tests {
     use super::*;
 
     const PROD_API: &str = "https://musicat-api.vinn.network";
-    const SAMPLE_WEBP: &[u8] = b"RIFF\x04\x00\x00\x00WEBPVP8L";
+    // One lossless pixel.
+    const SAMPLE_WEBP: &[u8] =
+        b"RIFF\x1a\0\0\0WEBPVP8L\r\0\0\0/\0\0\0\x10\x07\x10\x11\x11\x88\x88\xfe\x07\0";
 
     struct SeenRequest {
         method: String,
@@ -906,7 +910,7 @@ mod tests {
     }
 
     /// Private cover GET sends bearer auth and `Accept: image/webp`, enforces content type, WebP
-    /// magic bytes, and size limits (sized and chunked), maps 404 to `Missing`, and refuses
+    /// decoding, and size limits (sized and chunked), maps 404 to `Missing`, and refuses
     /// redirects.
     #[tokio::test]
     async fn fetch_cover_reads_authenticated_webp_with_bounds_and_no_redirects() {
@@ -915,6 +919,7 @@ mod tests {
             "/missing" => http_reply("404 Not Found", "", b""),
             "/wrong-type" => http_reply("200 OK", "Content-Type: image/jpeg\r\n", SAMPLE_WEBP),
             "/not-webp" => http_reply("200 OK", "Content-Type: image/webp\r\n", b"not-webp"),
+            "/truncated" => http_reply("200 OK", "Content-Type: image/webp\r\n", &SAMPLE_WEBP[..16]),
             "/too-large-header" => {
                 let body = [SAMPLE_WEBP, SAMPLE_WEBP].concat();
                 http_reply("200 OK", "Content-Type: image/webp\r\n", &body)
@@ -939,7 +944,7 @@ mod tests {
         })
         .await;
 
-        let limit = 24;
+        let limit = SAMPLE_WEBP.len();
         let ok = fetch_cover_bytes(&format!("{base}/ok"), "bearer-1", limit)
             .await
             .unwrap();
@@ -965,6 +970,7 @@ mod tests {
         for path in [
             "/wrong-type",
             "/not-webp",
+            "/truncated",
             "/too-large-header",
             "/too-large-chunked",
         ] {

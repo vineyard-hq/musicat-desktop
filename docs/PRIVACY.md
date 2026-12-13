@@ -262,6 +262,11 @@ Download lists are stored separately in the local database under your account ID
 Downloads from Subsonic, Jellyfin and Plex are ordinary audio files. Spotify keeps up
 to 1 GB separately and uses its own encryption.
 
+If download list cleanup is interrupted, Musicat keeps the pending request beside its
+local database and retries it on startup. Older downloads without a verified account
+stay in their original folder. Signing in does not claim them, and clearing a Musicat
+account leaves them there.
+
 Audio from the retired Musicat library no longer plays. This build does not contact
 that library.
 

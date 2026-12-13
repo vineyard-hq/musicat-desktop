@@ -128,17 +128,24 @@ impl Store {
         Ok((held.epoch, record))
     }
 
-    /// Writes `record`. A new sign-in passes no epoch, replaces whatever is kept and moves the
-    /// epoch on. A refresh passes the epoch it read under and writes nothing, answering `None`,
-    /// once a sign-out or another sign-in has moved it.
-    pub(crate) fn write(&self, record: &Record, under: Option<u64>) -> Result<Option<u64>> {
+    /// Keeps a new sign-in only if no sign-out or replacement has overtaken it.
+    pub(crate) fn replace(&self, record: &Record, epoch: u64) -> Result<Option<u64>> {
+        self.save_current(record, epoch, true)
+    }
+
+    /// A refresh keeps the epoch of the sign-in that requested it.
+    pub(crate) fn write(&self, record: &Record, epoch: u64) -> Result<Option<u64>> {
+        self.save_current(record, epoch, false)
+    }
+
+    fn save_current(&self, record: &Record, epoch: u64, replace: bool) -> Result<Option<u64>> {
         let mut held = self.held();
-        if under.is_some_and(|under| under != held.epoch) {
+        if held.epoch != epoch {
             return Ok(None);
         }
         let bytes = serde_json::to_vec(record).context("cannot write the kept sign-in")?;
         self.save(&mut held, &bytes)?;
-        if under.is_none() {
+        if replace {
             held.epoch += 1;
         }
         Ok(Some(held.epoch))
@@ -234,17 +241,20 @@ mod tests {
     #[test]
     fn a_write_under_an_old_epoch_changes_nothing() {
         let store = Store::memory();
-        let kept = store.write(&record("refresh-1"), None).unwrap().unwrap();
-        assert_eq!(
-            store.write(&record("refresh-2"), Some(kept)).unwrap(),
-            Some(kept)
-        );
+        let kept = store
+            .replace(&record("refresh-1"), store.epoch())
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.write(&record("refresh-2"), kept).unwrap(), Some(kept));
 
         assert!(store.erase(None).unwrap());
-        assert_eq!(store.write(&record("refresh-3"), Some(kept)).unwrap(), None);
+        assert_eq!(store.write(&record("refresh-3"), kept).unwrap(), None);
         assert!(store.read().unwrap().1.is_none());
 
-        let again = store.write(&record("refresh-4"), None).unwrap().unwrap();
+        let again = store
+            .replace(&record("refresh-4"), store.epoch())
+            .unwrap()
+            .unwrap();
         assert!(!store.erase(Some(kept)).unwrap());
         let (epoch, read) = store.read().unwrap();
         assert_eq!(

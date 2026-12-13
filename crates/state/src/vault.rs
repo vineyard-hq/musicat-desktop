@@ -43,8 +43,8 @@ pub(crate) fn bytes(gb: u32) -> u64 {
 pub(crate) async fn unlock(vault: Arc<Vault>, cx: &mut AsyncApp) {
     match master(&vault, cx).await {
         Ok(master) => {
-            vault.unlock(&master);
-            log::info!("vault: unlocked");
+            cx.background_spawn(async move { vault.unlock(&master) })
+                .await;
         }
         Err(error) => {
             vault.stay_locked();

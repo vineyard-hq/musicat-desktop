@@ -217,6 +217,7 @@ version-video = Video
 version-album = Album version
 version-rerecorded = Re-recorded
 search-no-matches = No matches
+search-no-primary-matches = No matches in your current source
 search-results = Results
 search-artists = Artists
 search-albums-playlists = Albums & playlists
