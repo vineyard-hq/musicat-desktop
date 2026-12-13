@@ -133,10 +133,6 @@ confirm-delete-track-files = { $count ->
     [one] O arquivo será excluído do disco permanentemente. Isto não pode ser desfeito.
    *[other] Os { $count } arquivos serão excluídos do disco permanentemente. Isto não pode ser desfeito.
     }
-confirm-uninstall-widevine-title = Desinstalar o módulo Widevine?
-confirm-uninstall-widevine = O Sonora exclui a cópia que baixou do Google. As faixas do Apple Music param de tocar até que ele seja baixado novamente.
-confirm-remove-soloist-title = Remover o Soloist?
-confirm-remove-soloist = O Sonora exclui o programa Soloist, sua chave de API e os dados de login dele. O Spotify volta a usar o reprodutor integrado.
 confirm-remove-downloads-title = Remover todos os downloads?
 confirm-remove-downloads = Todas as músicas que você baixou são excluídas deste computador, de todos os serviços. Elas voltam a ser transmitidas até você baixá-las de novo.
 confirm-delete-named = Excluir "{ $name }"? Isto não pode ser desfeito.

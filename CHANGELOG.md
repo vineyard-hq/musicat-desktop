@@ -1,7 +1,6 @@
 # Changelog
 
-This history includes changes inherited from Sonora. Some entries describe services
-that Musicat lists as **Connection unavailable**.
+This history includes features inherited from Sonora that are no longer available.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -10,9 +9,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
+
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 
-- Use keyboard shortcuts to open Home, Recents, library pages and Radio.
+- Use keyboard shortcuts to open Home, Recents and library pages.
 - Show a local song in its folder from the song page.
 - Drag selected songs together into a playlist or the queue.
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
@@ -22,7 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sync recent listening history and resume playback across Musicat devices.
 - Turn Sync playback and history on or off per device in Settings → Account.
 - Album and playlist pages show their blurred cover behind the header.
-- Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
+- Songs, Liked Songs, History and Releases show the accent colour behind the header.
 - Open Profile from the account menu to edit your details and arrange listening cards. Changes last until you quit. Friends and requests are a demo.
 - Remove songs you already played from the queue history.
 - Use Musicat in Traditional Chinese, picked automatically on matching systems.
@@ -68,6 +69,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Improve small text readability on Windows and tighten the spacing between track titles and artists.
 - Pressing Enter opens full results immediately when quick search has finished.
 - Search stays responsive while matching songs in large libraries.
+- Keep YouTube Music, SoundCloud and local files as music sources and remove internet radio stations.
 - Single-word searches return results faster in large music libraries.
 - Quick search shows fewer repeat recordings and a wider mix of albums when you search for an artist.
 - The taller search bar stays centered in the window as you switch tabs, with its icon and text on the left.

@@ -8,7 +8,6 @@ pub mod calendar;
 pub mod connect;
 pub mod cover;
 pub mod credentials;
-pub mod drm;
 pub mod escape;
 pub mod features;
 mod item_id;
@@ -20,12 +19,11 @@ pub mod potoken;
 pub mod progress;
 mod redact;
 pub mod smart;
-pub mod stations;
 pub mod sync;
 pub mod tls;
 pub use item_id::ItemId;
 mod track_id;
-pub use track_id::{OutsideSong, TrackId};
+pub use track_id::{OutsideSong, TrackId, soundcloud_track};
 pub mod trouble;
 pub mod uploads;
 pub mod vault;
@@ -49,10 +47,9 @@ pub use models::{
     ContentKind, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Featured, Filed,
     Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, Lyrics,
     LyricsHit, LyricsLane, LyricsLine, LyricsQuery, LyricsWord, Meta, OutlineEntry, PinOutcome,
-    PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, RadioStation, ReleaseType,
-    RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink, SkipSegment, StationDraft,
-    Track, TrackKey, TrackMeta, TrackTags, UpcomingRelease, UserDetail, UserProfile, Voice,
-    WritingSystem, share_text,
+    PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, ReleaseType, RomanizedText,
+    SavedArtist, ScanDepth, ScanReport, SectionLink, SkipSegment, Track, TrackKey, TrackMeta,
+    TrackTags, UpcomingRelease, UserDetail, UserProfile, Voice, WritingSystem, share_text,
 };
 pub use redact::redact;
 pub use smart::{
@@ -77,6 +74,8 @@ pub const STATION_PREFIX: &str = "station:";
 /// What the track id of a song of an outside service's catalog starts with, ahead of the
 /// service's kind, a colon and the service's own id for the song.
 pub const OUTSIDE_TRACK_PREFIX: &str = "outside:";
+/// The service key used by Musicat playlist rows and the guest playback route.
+pub const SOUNDCLOUD: &str = "soundcloud";
 
 /// The most recommendations a provider hands one list of an album or artist page, so a
 /// rail never asks for or draws more than this many releases or artists.
@@ -797,31 +796,49 @@ impl Codec {
     }
 }
 
+/// Identifies one play request across the asynchronous engine and UI queues.
+/// Replaying the same recording gets a new request, including on a gapless handoff.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlayRequest(u64);
+
+impl PlayRequest {
+    pub fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// What an engine reports back. `Playing` and `Seeked` mean audio from `at` is reaching the
 /// output, not that a decoder is ready, so whatever follows the sound can start on them.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaybackEvent {
     Loading {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     Playing {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     Paused {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     /// A progress report from the decoder. It runs ahead of what is audible by whatever the
     /// output has queued, and none arrive while the engine is busy with a seek.
     Position {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     /// Audio from the new position has reached the output after a seek.
     Seeked {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     Length {
@@ -833,14 +850,9 @@ pub enum PlaybackEvent {
     Downloaded {
         id: Option<TrackId>,
     },
-    /// What the live stream `id` says it plays now, such as `Artist - Title`, or `None` once it
-    /// stops naming anything. Only a radio station sends this.
-    Titled {
-        id: Option<TrackId>,
-        title: Option<String>,
-    },
     Ended {
         id: Option<TrackId>,
+        request: PlayRequest,
     },
     /// The engine went back from `id` to the track before it, as another app of the service
     /// asked. That track already plays, and the queue steps back to it.
@@ -851,6 +863,7 @@ pub enum PlaybackEvent {
     /// time, so the listener can be pointed at their connection rather than at the track.
     Unavailable {
         id: Option<TrackId>,
+        request: PlayRequest,
         timed_out: bool,
     },
     /// The provider turned the load down for now, as it does under a rate limit, so the same
@@ -862,7 +875,6 @@ pub enum PlaybackEvent {
     /// as it does a command that reaches it over Connect. A start names the track the engine
     /// already plays, which it keeps playing once the queue loads it.
     Commanded(connect::Command),
-    Refused,
     Gated,
     /// The account's plan streams no full tracks, so no track of this provider will load until
     /// the account changes. `upgrade` is the provider's page for a plan that does.
@@ -896,7 +908,6 @@ impl PlaybackEvent {
             | Self::Seeked { id, .. }
             | Self::Length { id, .. }
             | Self::Downloaded { id }
-            | Self::Titled { id, .. }
             | Self::Ended { id, .. }
             | Self::SteppedBack { id }
             | Self::Unavailable { id, .. }
@@ -907,15 +918,15 @@ impl PlaybackEvent {
     }
 }
 
-/// Transport control of one engine. Every call is fire-and-forget: the outcome arrives as a
-/// `PlaybackEvent`, never as a return value.
+/// Transport control of one engine. Loads return a request id immediately. The outcome arrives as a
+/// `PlaybackEvent`.
 pub trait Player: Send + Sync {
     /// Fetches a track and plays it from `at`. A `seamless` load is a queue segue: a gapless
     /// engine keeps what it has queued so the join has no gap, any other load drops it.
-    fn load(&self, track_id: &TrackId, at: Duration, seamless: bool) -> Result<()>;
+    fn load(&self, track_id: &TrackId, at: Duration, seamless: bool) -> Result<PlayRequest>;
 
     /// Fetches a track and leaves it paused at `at`, ready for `play`.
-    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> Result<()>;
+    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> Result<PlayRequest>;
 
     /// Fetches a track ahead of time so a later `load` starts at once. `segue` marks the next
     /// queue item, which a gapless engine may already line up behind the current one.
@@ -1343,7 +1354,7 @@ pub struct SignInFailure(pub SignInProblem);
 impl std::fmt::Display for SignInFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let reason = match self.0 {
-            SignInProblem::Premium => "the account has no Spotify Premium",
+            SignInProblem::Premium => "the account has no subscription",
             SignInProblem::Subscription => "the account has no active Apple Music subscription",
             SignInProblem::Region => "the account is out of its home region",
             SignInProblem::Credentials => "the stored credentials are no longer valid",
@@ -1351,7 +1362,7 @@ impl std::fmt::Display for SignInFailure {
             SignInProblem::Network => "the provider could not be reached",
             SignInProblem::Blocked => "the provider refuses requests from this network",
             SignInProblem::Cancelled => "authorization was cancelled in the browser",
-            SignInProblem::Refused => "Spotify refused the session",
+            SignInProblem::Refused => "the service refused the session",
         };
         write!(f, "{reason}")
     }
@@ -1470,27 +1481,6 @@ pub struct WebSignIn {
     pub agent: Option<&'static str>,
 }
 
-/// One of the libraries a self-hosted server keeps apart, which a stored account can be limited
-/// to. It is kept beside the account so a launch can name the choice before the server is asked,
-/// and so a library the server no longer lists is still reported by name rather than silently
-/// widened back to everything.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Library {
-    pub id: i64,
-    /// The server's name for it, when it has one.
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-/// The libraries a self-hosted server offers an account.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Libraries {
-    pub all: Vec<Library>,
-    /// Whether the server reads several of them together, so an account can be limited to more
-    /// than one. A server that cannot reads only the first library a request names.
-    pub several: bool,
-}
-
 #[async_trait]
 pub trait MusicProvider: Send + Sync {
     fn name(&self) -> &'static str;
@@ -1524,26 +1514,6 @@ pub trait MusicProvider: Send + Sync {
     /// of its own, oldest first. Only the provider's first account answers.
     fn siblings(&self) -> Vec<Arc<dyn MusicProvider>> {
         Vec::new()
-    }
-
-    /// Whether a stored account can be limited to some libraries of its server. Only such a
-    /// provider answers the other library calls.
-    fn has_libraries(&self) -> bool {
-        false
-    }
-    /// The libraries the stored account is limited to, empty when it reads the whole server. It
-    /// reads what is stored and asks the server nothing.
-    fn chosen_libraries(&self) -> Vec<Library> {
-        Vec::new()
-    }
-    /// Every library the stored account's server offers, and whether it reads several at once.
-    async fn libraries(&self) -> Result<Libraries> {
-        anyhow::bail!("this provider has no libraries")
-    }
-    /// Keeps the libraries the stored account reads, or the whole server when `libraries` is
-    /// empty. It only stores the choice, so a live session applies it once it is rebuilt.
-    fn choose_libraries(&self, _libraries: Vec<Library>) -> Result<()> {
-        anyhow::bail!("this provider has no libraries")
     }
 
     /// A factory for the provider's playback engine that can work without sign-in and scan,
@@ -1644,16 +1614,6 @@ pub trait MusicProvider: Send + Sync {
     /// name; one that is only the user's own files says what the files are instead.
     fn listening_to(&self) -> &'static str {
         self.name()
-    }
-    /// Whether this provider's tracks need the Widevine module to play. The app fetches the
-    /// module once such a provider has an account, and does not go near it otherwise.
-    fn protected(&self) -> bool {
-        false
-    }
-    /// Whether this provider can play through Soloist, Spotify's own headless player, on this
-    /// computer. The app offers its setup while such a provider is the current one.
-    fn soloist(&self) -> bool {
-        false
     }
     /// Whether the artwork urls this provider hands out can be given to another service. A path
     /// on disk means nothing elsewhere, and a self-hosted url carries the credentials that fetch

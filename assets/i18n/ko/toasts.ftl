@@ -62,11 +62,7 @@ toast-open-unsupported = { $name }은(는) Musicat에서 재생할 수 있는 �
 toast-open-all-failed = { $count }개 파일을 열 수 없습니다.
 toast-open-some-failed = 일부 파일을 열 수 없습니다.
 toast-keys-error = 재생 키 오류
-toast-keys-refused = 여기에서는 Spotify가 작동하지 않을 수 있습니다.
 toast-why = 이유가 무엇인가요?
-toast-soloist-refused = Soloist가 더 이상 로그인할 수 없습니다.
-toast-soloist-ready = 이제 Spotify가 Soloist를 통해 재생됩니다.
-toast-soloist-remove-failed = Soloist를 제거하지 못했습니다.
 toast-sign-in-to-play = { $name }은(는) 로그인한 사용자에게만 스트리밍됩니다.
 toast-plan-refused = { $name }은(는) 유료 플랜에서만 음악을 재생합니다.
 toast-plan-upgrade = 플랜 보기
@@ -77,12 +73,9 @@ toast-track-unplayable = { $name }을(를) 재생할 수 없습니다.
 toast-playback-stopped = 여러 트랙을 연속으로 재생할 수 없어 재생이 중지되었습니다.
 toast-track-timed-out = { $name }의 연결 시간이 초과되었습니다. 인터넷 연결을 확인하세요.
 toast-playback-timed-out = 여러 트랙을 연속으로 재생할 수 없어 재생이 중지되었습니다. 마지막 트랙의 연결 시간이 초과되었으니 인터넷 연결을 확인하세요.
-toast-widevine-failed = 재생 실패
-toast-widevine-borrowed = Widevine 업데이트를 시도해 보세요.
 toast-throttled = { $name }에서 일시적으로 재생을 제한하고 있습니다. 잠시 후 다시 시도합니다.
 toast-still-throttled = { $name }에서 여전히 재생을 제한하고 있습니다. 다시 시도하려면 재생 버튼을 누르세요.
 toast-network-blocked = { $name }에서 현재 네트워크의 연결을 거부하고 있습니다. VPN을 사용 중인 경우 다른 서버를 시도하거나 VPN을 끄세요.
-toast-subsonic-library-failed = 라이브러리 선택을 저장하지 못했습니다.
 toast-library-add-failed = { $name }을(를) 라이브러리에 추가하지 못했습니다.
 toast-library-remove-failed = { $name }을(를) 라이브러리에서 제거하지 못했습니다.
 toast-library-added = 라이브러리에 추가됨
@@ -128,12 +121,6 @@ toast-output-default-failed = 시스템 기본 장치를 선택할 수 없습니
 toast-output-direct-failed = 장치에서 직접 재생할 수 없습니다.
 toast-output-rate-failed = 장치의 샘플 레이트를 전환할 수 없습니다.
 toast-library-pin-failed = 고정 상태를 업데이트하지 못했습니다.
-toast-jam-unreadable = 참여할 수 있는 Jam 링크가 아닙니다.
-toast-jam-needs-connect = Jam에 참여하려면 설정에서 “Spotify 기기로 표시”를 켜세요.
-toast-jam-failed = Jam을 시작하거나 참여하지 못했습니다.
-toast-jam-ended = Jam이 종료되었습니다.
-toast-jam-left = Jam에서 나갔습니다.
-toast-jam-leave-failed = Jam을 종료하거나 나가지 못했습니다.
 toast-session-needs-provider = 세션을 시작하려면 스트리밍 서비스에 로그인하세요.
 toast-session-not-found = 해당 코드와 일치하는 세션이 없습니다.
 toast-session-provider = 이 세션은 { $name }에서 재생 중입니다. 참여하려면 { $name }에 로그인하세요.
@@ -190,9 +177,6 @@ toast-theme-delete-failed = { $name }을(를) 삭제할 수 없습니다.
 toast-code-copied = 코드가 복사되었습니다.
 toast-settings-save-failed = 설정을 저장하지 못했습니다.
 toast-settings-overwritten = 디스크에서 settings.json이 변경되어 마지막 변경 사항이 저장되지 않았습니다.
-toast-widevine-download-failed = Widevine을 다운로드하지 못했습니다.
-toast-widevine-install-failed = Widevine을 설치하지 못했습니다.
-toast-widevine-remove-failed = Widevine을 제거하지 못했습니다.
 toast-library-scanned = { $count ->
     [one] 라이브러리 스캔 완료, 1곡을 찾았습니다.
    *[other] 라이브러리 스캔 완료, { $count }곡을 찾았습니다.
@@ -204,16 +188,6 @@ toast-scan-issues = { $count ->
 }
 toast-folder-removed = { $name } 제거됨
 toast-folder-missing = 디스크에 { $name }이(가) 더 이상 존재하지 않습니다.
-toast-station-not-saved = 라디오 방송국을 저장하지 못했습니다.
-toast-station-not-removed = 라디오 방송국을 제거하지 못했습니다.
-toast-stations-imported = { $count ->
-    [one] 라디오 방송국 1개를 가져왔습니다.
-   *[other] 라디오 방송국 { $count }개를 가져왔습니다.
-}
-toast-stations-none-found = 이 파일에서 라디오 방송국을 찾지 못했습니다.
-toast-stations-not-imported = 라디오 방송국을 가져오지 못했습니다.
-toast-stations-exported = 라디오 방송국을 내보냈습니다.
-toast-stations-not-exported = 라디오 방송국을 내보내지 못했습니다.
 toast-history-removed = { $count ->
     [one] 재생 기록에서 제거됨
    *[other] 재생 기록에서 { $count }곡 제거됨

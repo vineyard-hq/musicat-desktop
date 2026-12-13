@@ -2,8 +2,8 @@
 
 Musicat uses your account for playlists, your library and, when enabled,
 [playback and history sync](#playback-and-history-sync). It sends
-searches and playback requests directly to YouTube Music as a guest. You do not need a
-Google account. Lyrics lookups are on by default, even when the lyrics panel is closed.
+searches to YouTube Music and SoundCloud as a guest. Playback requests go to the
+source of the selected recording. You need neither a Google nor a SoundCloud account. Lyrics lookups are on by default, even when the lyrics panel is closed.
 
 This page describes what the desktop app sends, when it sends it and what it keeps on
 your computer.
@@ -56,7 +56,7 @@ session token; playlists without a custom cover, or whose cover cannot be fetche
 back to a track mosaic.
 
 Musicat does not send your private playlists, their IDs or your Musicat credentials to
-YouTube Music. Likes, saves and follows apply only to your Musicat account.
+YouTube Music or SoundCloud. Likes, saves and follows apply only to your Musicat account.
 
 ## Playback and history sync
 
@@ -84,7 +84,7 @@ Musicat offers **Continue on this device** instead of changing your queue automa
 Accepting loads that queue and position paused without overwriting the checkpoint until
 you start playing here.
 
-The app never sends local files, internet radio stations, live streams, songs from other
+The app never sends local files, live streams, songs from other
 services (such as SoundCloud), radio or autoplay suggestions, playlist origins, pre-sync
 local plays, private or credentialed cover URLs, or your computer’s hostname to Musicat
 sync. Playback controlled by another device is not reported, and none of this data is sent
@@ -104,10 +104,15 @@ language can affect which recommendations you see.
 | Musicat plays, preloads or downloads a song | Its video ID to request the stream as a guest (downloads run one at a time with a short pause between them). The player can read downloaded or fully cached audio without requesting the stream. |
 | You start a radio station | The starting song’s ID to find related tracks. |
 
+SoundCloud also receives your search text after a short pause, before you press Enter.
+When you open a public SoundCloud link, the app resolves it through SoundCloud. Browsing
+a profile, set, public likes or related tracks sends the corresponding public ID. Playback
+requests the recording and its audio from SoundCloud and its CDN. These requests expose
+your network address. They use no SoundCloud login, cookies or Musicat credentials.
+SoundCloud audio is buffered for playback only and is unavailable offline.
+
 The app does not send your Musicat listening history to personalise these results or
-report guest tracks as played. YouTube Music is always on. Picking a service marked
-**Connection unavailable** in **Settings → General → Streaming services** saves a preference
-on this computer without contacting that service.
+report guest tracks as played. YouTube Music and SoundCloud are always on.
 
 ## Music video filtering
 
@@ -132,55 +137,26 @@ lyrics are enabled. Tracks from the retired Musicat library are excluded from al
 
 These sources are enabled by default.
 
-- lrc.red, listed as "Apple Music" in the settings, which receives title, artist, album and length
+- lrc.red, which receives title, artist, album and length
 - LRCLIB, which receives title and artist
 - YouTube Music, searched as a guest with title and artist, even without a YouTube account
-- Spotify, searched with title and artist through the signed-in account, only when a Spotify account is signed in
 
-Kugou and NetEase are off by default. When turned on, they receive the title and artist. Subsonic, Jellyfin and Plex servers are asked only for lyrics of their own tracks.
+Kugou and NetEase are off by default. When turned on, they receive the title and artist.
 
 Lyrics can be turned off entirely, per source, or for local files alone in the settings. Offline mode stops all online lookups.
 
-## Other streaming services
+## YouTube Music connections
 
-The desktop client also contains integrations inherited from Sonora. The following
-requests depend on an active connection to the service. Picking a service in Settings
-does not establish that connection.
-
-- Apple Music receives a playback report for each catalogue track.
-- Subsonic, Jellyfin and Plex receive playback position when playback starts and stops.
-  Plex and Jellyfin also receive the computer’s hostname and a device ID. Plex uses the
-  same ID across accounts on this device. Jellyfin gets a new one at each sign-in.
-- To check connectivity, the app connects to the current service’s host.
-- Sign-in windows for YouTube Music, Apple Music, Deezer and Plex discard their cookies
-  and data on close. For YouTube playback, the app may also open a hidden YouTube page
-  so Google can check the playback request.
-
-The app sends streaming credentials only to the service they belong to. Each service
-has its own privacy policy and terms.
-
-### Protected playback
-
-Apple Music tracks are encrypted, and playing them needs Google's Widevine module. When no browser on the device already has a copy, Musicat asks before downloading it from Google (update.googleapis.com), then shows Google's terms from the download and installs the module only once the user accepts them. Google receives the operating system and processor architecture. After Musicat installs the module, it asks Google for a newer version each time it starts.
-
-Spotify plays through Spotify's own player program. Musicat asks before downloading it from Spotify (soloist-builds.spotifycdn.com) and afterwards downloads new versions without asking.
-
-### Spotify Connect
-
-When a Spotify account is signed in, Musicat shows up as a Spotify Connect device by default, so Spotify's apps can see what it plays and control it. To do this, Musicat sends Spotify a device name and a device identifier.
-
-With the default naming, the device name contains the computer's hostname, as in "Sonora (my-laptop)". Every device signed in to the same Spotify account shows this name in its device list. The name can be changed to "Sonora" alone or to a custom name, and Spotify Connect can be turned off, in the settings.
-
-The device identifier is created once and kept on the device, so Spotify sees the same identifier every time Musicat starts. Starting, joining or managing a Jam sends this identifier to Spotify too.
-
-When Spotify's player is paired with an account, it announces itself on the local network.
+To check connectivity, Musicat connects to the service’s host. The YouTube Music sign-in
+window discards cookies and data when it closes. For playback, Musicat may open a hidden
+YouTube page so Google can check the playback request.
 
 ### Google Cast
 
 Musicat’s guest session does not start Google Cast. A separate YouTube Music connection
 can look for Cast devices on your network and ask whether they support YouTube. Casting
 sends a random device ID to YouTube and the receiving device. The app stores the ID
-locally. Cast shares the Spotify Connect setting, which defaults to on.
+locally. Cast is on by default for that connection.
 
 ## Sessions
 
@@ -194,12 +170,12 @@ While in a session, the app sends the server and every other member:
 - the playing track and up to 100 upcoming tracks, with their title, artists, album, length and ISRC, and their cover link when the service's covers are public
 - whether playback is paused and where it is in the track
 
-Local files are never shared with a session. Covers from Subsonic, Jellyfin and Plex are
-never sent, since their links lead to the listener's own server.
+Local files are never shared with a session.
 
 ## Shared links
 
-Opening a spotify.link or Deezer short link (link.deezer.com, deezer.page.link or dzr.page.link), or a YouTube channel link written with an @ handle, makes Musicat fetch that link from its host to find out where it points. The host receives the request like it would from a web browser.
+Opening an on.soundcloud.com link or a YouTube channel link with an @ handle sends the
+link to its host to resolve the destination.
 
 ## SponsorBlock
 
@@ -216,7 +192,7 @@ playing. The status currently connects through Sonora's Discord application, so 
 application's name and icon.
 
 Discord can only show a cover it can download. When the track's own cover cannot be shared, as for
-local files and Subsonic, Jellyfin or Plex tracks, nothing more is sent by default. Two
+local files, nothing more is sent by default. Two
 choices in the Discord settings change that:
 
 - "Find covers online" searches public catalogs for a cover by the track's artist and album, or its title when it has no album: Deezer first, then iTunes, then MusicBrainz and the Cover Art Archive. Those services receive the title, artist and album.
@@ -246,6 +222,11 @@ library information on this device.
   Edits to your name, handle, bio, picture and card layout stay on this device until you
   quit. The friends demo uses sample data and sends nothing.
 
+If you used Soloist in a previous version, its pairing data and audio cache may remain
+on this device. In **Settings → Playback → Storage**, choose **Previous player data →
+Show in file manager** to locate and delete those folders. This option appears only
+when Musicat finds a folder from the old player.
+
 ### Audio
 
 By default, Musicat caches up to 2 GB of played tracks. You can also download songs,
@@ -259,8 +240,6 @@ space shown and these controls apply only to that account on this computer.
 Musicat encrypts cached audio and downloads with a key kept in the system keychain.
 If no keychain is available, it uses a file readable only by your user account.
 Download lists are stored separately in the local database under your account ID.
-Downloads from Subsonic, Jellyfin and Plex are ordinary audio files. Spotify keeps up
-to 1 GB separately and uses its own encryption.
 
 If download list cleanup is interrupted, Musicat keeps the pending request beside its
 local database and retries it on startup. Older downloads without a verified account

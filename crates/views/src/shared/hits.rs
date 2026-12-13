@@ -13,7 +13,6 @@ use crate::shared::ahead::CardAhead as _;
 use crate::shared::artist_links::ArtistLinks as _;
 use crate::shared::cards;
 use crate::shared::pins::Pinned as _;
-use crate::shared::station_menu::tune_all;
 use crate::shared::tracks::playback_status;
 
 const BULLET: SharedString = SharedString::new_static("·");
@@ -35,25 +34,21 @@ pub(crate) trait HitCard {
 
 /// What choosing a search hit does.
 pub(crate) trait HitActions {
-    /// What Enter or a click does: a song starts playing with its radio after it, a station
-    /// tunes in, and any other hit opens its page. Either way the hit moves to the top of the
-    /// search history.
+    /// What Enter or a click does: a song starts playing with its radio after it, and any other
+    /// hit opens its page. Either way the hit moves to the top of the search history.
     fn enter(&self, playback: &Entity<Playback>, cx: &mut App);
 
     /// The play button on a hit: pauses or resumes what already plays from it, and starts it
     /// otherwise. The hit moves to the top of the search history.
     fn toggle(&self, playback: &Entity<Playback>, cx: &mut App);
 
-    /// Opens the hit's page, a song's included. A station opens the Radio page and an artist the
-    /// provider gave no id opens nothing.
+    /// Opens the hit's page, a song's included. An artist the provider gave no id opens nothing.
     fn open_page(&self, cx: &mut App);
 
-    /// The id of the track a song or station hit plays, which the player reports while it is
-    /// loaded.
+    /// The id of the track a song hit plays, which the player reports while it is loaded.
     fn plays(&self) -> Option<TrackId>;
 
-    /// The origin that playing the hit starts, for every kind but a song, which starts a radio,
-    /// and a station, which tunes in.
+    /// The origin that playing the hit starts, for every kind but a song, which starts a radio.
     fn origin(&self) -> Option<Origin>;
 }
 
@@ -71,6 +66,29 @@ impl HitCard for Hit {
         let theme = cx.theme();
         let local = self.marks_local(cx);
         let meta = subtitle(self, place, compact, theme);
+        let guest = match self {
+            Hit::Song(track) => {
+                track.id.as_ref().and_then(TrackId::service) == Some(music::SOUNDCLOUD)
+            }
+            Hit::Artist(artist) => artist
+                .id
+                .as_ref()
+                .and_then(music::ItemId::soundcloud_id)
+                .is_some(),
+            Hit::Album(album) => album.id.soundcloud_id().is_some(),
+            Hit::Playlist(list) => list.id.soundcloud_id().is_some(),
+        };
+        let meta = match guest {
+            true => div()
+                .flex()
+                .min_w_0()
+                .gap_1()
+                .child(div().flex_none().child(t!("settings-source-soundcloud")))
+                .child(div().flex_none().child(BULLET))
+                .child(meta)
+                .into_any_element(),
+            false => meta,
+        };
         let card = match self {
             Hit::Song(track) => Card::new(SharedString::from(self.key()), track.name.clone())
                 .cover(track.cover.as_deref().map(str::to_owned))
@@ -99,13 +117,6 @@ impl HitCard for Hit {
                 .cover(list.cover.clone())
                 .fallback("icons/list.svg")
                 .underline(),
-            Hit::Station(station) => {
-                Card::new(SharedString::from(self.key()), station.name.clone())
-                    .cover(station.cover.clone())
-                    .fallback("icons/radio.svg")
-                    .stops()
-                    .when(current, |card| card.tint(theme.primary))
-            }
         };
 
         cards::marked_local(card, local)
@@ -113,7 +124,14 @@ impl HitCard for Hit {
             .when_some(self.pin(), Pinnable::pin)
             .when(compact, Card::tucked)
             // The mixed list tags each row with its kind, which the card's name leaves out.
-            .when(compact, |card| card.aria_description(self.kind().noun()))
+            .when(compact || guest, |card| {
+                let kind = self.kind().noun();
+                let description = match guest {
+                    true => format!("{kind} · {}", t!("settings-source-soundcloud")).into(),
+                    false => kind,
+                };
+                card.aria_description(description)
+            })
             .when_some(self.peek(), |card, peek| card.reads_ahead(peek))
     }
 
@@ -132,11 +150,6 @@ impl HitCard for Hit {
                 true => Kind::Playlist.noun(),
                 false => SharedString::from(list.owner.clone()),
             },
-            Hit::Station(station) => match (station.caption(), compact) {
-                (None, _) => Kind::Station.noun(),
-                (Some(caption), true) => format!("{} {caption}", Kind::Station.tag()).into(),
-                (Some(caption), false) => SharedString::from(caption.to_owned()),
-            },
         }
     }
 
@@ -150,7 +163,6 @@ impl HitActions for Hit {
         self.remember(cx);
         match self {
             Hit::Song(track) => playback.update(cx, |playback, cx| playback.play_radio(track, cx)),
-            Hit::Station(station) => tune_all(&station.track(), cx),
             _ => self.open_page(cx),
         }
     }
@@ -165,10 +177,6 @@ impl HitActions for Hit {
                 true => playback.toggle_play(cx),
                 false => playback.play_radio(track, cx),
             }),
-            Hit::Station(station) => match current {
-                true => playback.update(cx, |playback, cx| playback.toggle_play(cx)),
-                false => tune_all(&station.track(), cx),
-            },
             Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) => {
                 if let Some(origin) = self.origin() {
                     playback.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
@@ -189,7 +197,6 @@ impl HitActions for Hit {
                 .map(|id| Destination::Artist(id.text().into())),
             Hit::Album(album) => Some(Destination::Album(album.id.text().into())),
             Hit::Playlist(list) => Some(Destination::Playlist(list.id.text().into())),
-            Hit::Station(_) => Some(Destination::Radio),
         };
         if let Some(destination) = destination {
             navigate(destination, cx);
@@ -199,14 +206,13 @@ impl HitActions for Hit {
     fn plays(&self) -> Option<TrackId> {
         match self {
             Hit::Song(track) => track.id.clone(),
-            Hit::Station(station) => station.track().id,
             Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) => None,
         }
     }
 
     fn origin(&self) -> Option<Origin> {
         match self {
-            Hit::Song(_) | Hit::Station(_) => None,
+            Hit::Song(_) => None,
             Hit::Artist(artist) => {
                 Some(Origin::artist(artist.id.clone()?).named(artist.name.clone()))
             }
@@ -223,7 +229,6 @@ impl KindName for Kind {
             Kind::Artist => t!("kind-artist"),
             Kind::Album => t!("kind-album"),
             Kind::Playlist => t!("kind-playlist"),
-            Kind::Station => t!("kind-station"),
         }
     }
 
@@ -267,7 +272,7 @@ fn subtitle(hit: &Hit, place: usize, compact: bool, theme: &Theme) -> AnyElement
             &[][..],
             list.owner.clone().into(),
         ),
-        Hit::Artist(_) | Hit::Playlist(_) | Hit::Station(_) => {
+        Hit::Artist(_) | Hit::Playlist(_) => {
             return ui::ClippedText::new("meta", hit.meta(compact)).into_any_element();
         }
     };
@@ -275,7 +280,7 @@ fn subtitle(hit: &Hit, place: usize, compact: bool, theme: &Theme) -> AnyElement
     let links = InlineLinks::artists(id, artists, fallback, theme.muted_foreground).truncate();
     let versions = match hit {
         Hit::Song(track) => version_names(track),
-        Hit::Album(_) | Hit::Artist(_) | Hit::Playlist(_) | Hit::Station(_) => None,
+        Hit::Album(_) | Hit::Artist(_) | Hit::Playlist(_) => None,
     };
     if !compact && versions.is_none() {
         return links.into_any_element();

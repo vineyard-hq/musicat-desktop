@@ -1,6 +1,6 @@
-//! What a track's id names: a song the signed-in provider keeps, a song of another service's
-//! public catalog, a file of the music folder, or an internet radio station. Inside the app a track id is always this type, and only storage,
-//! Sonora Sessions and JSON see its text form.
+//! A provider song, an outside recording, or a file in the music folder. Legacy station
+//! addresses remain readable so an old queue or pin does not prevent loading the rest.
+//! Only storage, Sonora Sessions and JSON see the text form.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ pub enum TrackId {
     Outside(Box<OutsideSong>),
     /// A file of the music folder.
     Local(PathBuf),
-    /// An internet radio station, by the address its stream plays from.
+    /// Kept to read old queues and pins. No provider plays these addresses.
     Station(String),
 }
 
@@ -31,6 +31,16 @@ pub struct OutsideSong {
     pub id: String,
 }
 
+/// Musicat clients have stored both numeric SoundCloud track ids and canonical URNs.
+/// Leave the stored spelling intact for playlist edits, parsing only for playback.
+pub fn soundcloud_track(raw: &str) -> Option<u64> {
+    let digits = raw.strip_prefix("soundcloud:tracks:").unwrap_or(raw);
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|id| *id > 0)
+}
+
 /// An empty provider id, which names no song. It is what a stored record without an id reads as.
 impl Default for TrackId {
     fn default() -> Self {
@@ -39,6 +49,18 @@ impl Default for TrackId {
 }
 
 impl TrackId {
+    /// Key for membership tests only. A stored row keeps its original id for edits and Undo.
+    pub fn membership_key(&self) -> std::borrow::Cow<'_, Self> {
+        if let Self::Outside(song) = self
+            && song.service == crate::SOUNDCLOUD
+            && let Some(number) = soundcloud_track(&song.id)
+            && song.id != number.to_string()
+        {
+            return std::borrow::Cow::Owned(Self::outside(crate::SOUNDCLOUD, number.to_string()));
+        }
+        std::borrow::Cow::Borrowed(self)
+    }
+
     /// The id the signed-in provider knows the song by, or `None` for a file or a station.
     pub fn provider(&self) -> Option<&str> {
         match self {
@@ -112,12 +134,6 @@ impl TrackId {
 
     pub fn is_station(&self) -> bool {
         matches!(self, Self::Station(_))
-    }
-
-    /// Whether it plays through the engine of local files rather than the provider's: a file on
-    /// disk or a station. Neither can be handed to another device.
-    pub fn plays_locally(&self) -> bool {
-        matches!(self, Self::Local(_) | Self::Station(_))
     }
 }
 
@@ -209,6 +225,15 @@ mod tests {
     /// A saved queue keeps an outside song as text, and reading it back must give the same
     /// service and the exact id, never a song of the signed-in account.
     #[test]
+    fn legacy_urn_and_number_share_membership_but_keep_their_own_ids() {
+        let urn = TrackId::outside(crate::SOUNDCLOUD, "soundcloud:tracks:123");
+        let number = TrackId::outside(crate::SOUNDCLOUD, "123");
+        assert_eq!(urn.membership_key(), number.membership_key());
+        assert_ne!(urn, number);
+        assert_ne!(urn.membership_key(), TrackId::from("123").membership_key());
+    }
+
+    #[test]
     fn an_outside_song_reads_back_as_itself() {
         let song = TrackId::outside("youtube", "dQw4w9WgXcQ");
         let text = song.to_string();
@@ -217,7 +242,7 @@ mod tests {
         assert_eq!(TrackId::from(text.clone()), song);
         assert!(song == *text.as_str());
         assert_eq!(song.provider(), None);
-        assert!(!song.plays_locally());
+        assert!(!song.is_local());
         assert_eq!(
             song.inside(),
             Some(TrackId::Provider("dQw4w9WgXcQ".to_owned()))

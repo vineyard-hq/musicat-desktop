@@ -64,8 +64,3 @@ pub(crate) fn entry_offered(entry: NavEntry, cx: &gpui::App) -> bool {
         _ => true,
     }
 }
-
-/// Whether there is any radio station to play, which brings Radio into the sidebar.
-pub(crate) fn any_stations(cx: &gpui::App) -> bool {
-    state::Sonora::global(cx).radio_stations.read(cx).any()
-}

@@ -10,9 +10,9 @@ use i18n::t;
 use music::features::{Downloads, PlaylistManagement, Qualities, WholeAnswers};
 use music::link::Linked;
 use music::{
-    Catalog, Features, ItemId, Libraries, Library, MediaKind, MusicApi, MusicProvider, Offer,
-    PlaybackFactory, Playlist, PromptSink, ProviderSession, ScanDepth, ScanReport, Shape, SignIn,
-    SignInFailure, SignInProblem, SignInPrompt, Track, TrackId, UserProfile,
+    Catalog, Features, ItemId, MediaKind, MusicApi, MusicProvider, Offer, PlaybackFactory,
+    Playlist, PromptSink, ProviderSession, ScanDepth, ScanReport, Shape, SignIn, SignInFailure,
+    SignInProblem, SignInPrompt, Track, TrackId, UserProfile,
 };
 use storage::Database;
 use tokio::sync::mpsc::UnboundedSender;
@@ -127,7 +127,6 @@ pub struct ProviderInfo {
     /// welcome offers alone.
     pub browser: bool,
     pub web_sign_in: bool,
-    pub protected: bool,
     pub stored: bool,
     /// Whether what is stored is an anonymous session rather than an account.
     pub guest: bool,
@@ -195,6 +194,8 @@ pub struct Session {
     settings: Entity<AppSettings>,
     database: Database,
     client: Option<Arc<dyn MusicApi>>,
+    /// Incremented at sign-in before observers run. Refreshing the same session keeps it.
+    streaming_epoch: u64,
     catalog: Option<Arc<CatalogSource>>,
     playback: Option<Arc<dyn PlaybackFactory>>,
     shape: Shape,
@@ -236,10 +237,6 @@ pub struct Session {
     reconnect: Option<Task<()>>,
     reconnecting: bool,
     attempt: usize,
-    /// The server libraries the library picker lists, or why they could not be read. `None`
-    /// while a read is under way or when none was asked for.
-    libraries: Option<Result<Libraries, String>>,
-    libraries_task: Option<Task<()>>,
     /// Whether the account signed in now is the sign-in this computer kept, reopened at launch,
     /// rather than one signed in afresh.
     reopened: bool,
@@ -299,6 +296,7 @@ impl Session {
             settings,
             database,
             client: None,
+            streaming_epoch: 0,
             catalog: None,
             playback: None,
             shape: Shape::Saved,
@@ -329,8 +327,6 @@ impl Session {
             reconnect: None,
             reconnecting: false,
             attempt: 0,
-            libraries: None,
-            libraries_task: None,
             reopened: false,
             sign_ins: 0,
             signing_out: None,
@@ -410,12 +406,9 @@ impl Session {
         }
     }
 
-    /// The signed-in account that can use a matching Soloist pairing.
-    pub(crate) fn soloist_account(&self) -> Option<&str> {
-        match &self.state {
-            SessionState::SignedIn(profile) if self.offers_soloist() => Some(&profile.id),
-            _ => None,
-        }
+    /// Which streaming sign-in owns a pending operation, independent of client replacement.
+    pub(crate) fn streaming_epoch(&self) -> Option<u64> {
+        self.client.as_ref().map(|_| self.streaming_epoch)
     }
 
     pub fn client(&self) -> Option<Arc<dyn MusicApi>> {
@@ -673,7 +666,6 @@ impl Session {
                     // Asked in this order because answering `supported` starts a child process once
                     // on Linux, and only a provider that signs in with cookies is worth it.
                     web_sign_in: provider.web_sign_in().is_some() && webview::supported(),
-                    protected: provider.protected(),
                     stored: stored[index],
                     guest: provider.stored_guest(),
                     active: self.active == Some(index),
@@ -771,27 +763,6 @@ impl Session {
         self.providers().filter(|info| info.stored && !info.guest)
     }
 
-    /// Whether the current provider's tracks need the Widevine module and it has an account.
-    /// A protected provider the user signed into but is not on right now does not count, so
-    /// nothing about the module is looked for or shown until they switch to it.
-    pub fn wants_drm(&self) -> bool {
-        let Some(index) = self.active else {
-            return false;
-        };
-        let provider = &self.providers[index];
-        provider.protected() && provider.stored()
-    }
-
-    /// Whether the current provider can play through Soloist on this computer and has an
-    /// account, which is when the app offers its setup.
-    pub fn offers_soloist(&self) -> bool {
-        let Some(index) = self.active else {
-            return false;
-        };
-        let provider = &self.providers[index];
-        provider.soloist() && provider.stored()
-    }
-
     /// Whether a browser window matters right now: the current provider signs in through one,
     /// or no account is stored yet and the sign-in screen offers every provider.
     pub fn wants_browser(&self) -> bool {
@@ -837,7 +808,7 @@ impl Session {
             return;
         };
         if !self.admits(index) {
-            log::warn!("session: {slug} cannot carry the app, switch refused");
+            log::warn!("session: switch refused because the identity provider is required");
             return;
         }
         if self.active == Some(index) && matches!(self.state, SessionState::SignedIn(_)) {
@@ -976,6 +947,13 @@ impl Session {
     /// The engine that plays the outside songs of the service of kind `service`, built from
     /// its public catalog with no sign-in. `None` for a service with no public catalog.
     pub fn outside_playback(&self, service: &str) -> Option<Arc<dyn PlaybackFactory>> {
+        if let Some(guest) = self
+            .features_of(Shelf::Streaming)
+            .get::<dyn music::features::GuestCatalog>()
+            && guest.service() == service
+        {
+            return Some(music::outside::route(guest.service(), guest.playback()));
+        }
         let provider = self
             .providers
             .iter()
@@ -984,6 +962,18 @@ impl Session {
             provider.kind(),
             provider.catalog_playback()?,
         ))
+    }
+
+    /// Only an explicitly integrated guest can use the account's detail and radio
+    /// routes. It still has no account shelf for favorites, sync or downloads.
+    pub fn catalog_shelf(&self, id: &TrackId) -> Option<Shelf> {
+        if let Some(service) = id.service() {
+            let guest = self
+                .features_of(Shelf::Streaming)
+                .get::<dyn music::features::GuestCatalog>()?;
+            return (guest.service() == service).then_some(Shelf::Streaming);
+        }
+        Shelf::of_track(id)
     }
 
     pub fn authenticated(&self) -> bool {
@@ -1043,101 +1033,6 @@ impl Session {
                 self.state,
                 SessionState::Restoring | SessionState::Authorizing(_)
             )
-    }
-
-    /// Tears the live session down and opens the stored sign-in again, after a change to what
-    /// the stored account reads — the Subsonic library it is scoped to. The library, search,
-    /// genres and home all reload on the sign-in that follows, and nothing the old client
-    /// answered can arrive afterwards. A restore still under way is dropped and started over, so
-    /// it cannot install a client built for the previous choice.
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.state, SessionState::Authorizing(_)) || self.active.is_none() {
-            return;
-        }
-        self.release(cx);
-        self.restore(cx);
-    }
-
-    /// The provider whose stored account can be limited to some libraries of its server: the one
-    /// in use when it can, otherwise the first such account. A guest session has no account to
-    /// limit.
-    fn library_provider(&self) -> Option<&Arc<dyn MusicProvider>> {
-        let scoped = |provider: &&Arc<dyn MusicProvider>| {
-            provider.has_libraries() && provider.stored() && !provider.stored_guest()
-        };
-        self.active
-            .map(|index| &self.providers[index])
-            .filter(scoped)
-            .or_else(|| self.providers.iter().find(scoped))
-    }
-
-    /// The slug of the account the library choice applies to, `None` when no stored account
-    /// can be limited.
-    pub fn library_slug(&self) -> Option<&'static str> {
-        self.library_provider().map(|provider| provider.slug())
-    }
-
-    /// Whether a stored account can be limited to some libraries of its server.
-    pub fn offers_libraries(&self) -> bool {
-        self.library_provider().is_some()
-    }
-
-    /// The libraries the stored account reads, empty for the whole server. It reads what is
-    /// stored and asks the server nothing.
-    pub fn chosen_libraries(&self) -> Vec<Library> {
-        self.library_provider()
-            .map_or_else(Vec::new, |provider| provider.chosen_libraries())
-    }
-
-    /// The libraries the last read found, or why it failed. `None` while the read is under way.
-    pub fn libraries(&self) -> Option<&Result<Libraries, String>> {
-        self.libraries.as_ref()
-    }
-
-    /// Asks the stored account's server for its libraries, dropping any answer already held.
-    pub fn load_libraries(&mut self, cx: &mut Context<Self>) {
-        self.libraries = None;
-        self.libraries_task = None;
-        let Some(provider) = self.library_provider().cloned() else {
-            cx.notify();
-            return;
-        };
-        let io = self.io.clone();
-        self.libraries_task = Some(cx.spawn(async move |this, cx| {
-            let read = join(io.spawn(async move { provider.libraries().await })).await;
-            this.update(cx, |this, cx| {
-                this.libraries = Some(read.map_err(|error| format!("{error:#}")));
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
-    }
-
-    /// Drops the libraries read for the picker and stops a read under way.
-    pub fn forget_libraries(&mut self, cx: &mut Context<Self>) {
-        self.libraries = None;
-        self.libraries_task = None;
-        cx.notify();
-    }
-
-    /// Keeps the stored account's library choice, the whole server when `libraries` is empty,
-    /// and rebuilds the session around it when that account is the one in use. A stored account
-    /// that is not in use picks the choice up when it next signs in. Fails when the choice
-    /// cannot be kept.
-    pub fn choose_libraries(
-        &mut self,
-        libraries: Vec<Library>,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let Some(provider) = self.library_provider().cloned() else {
-            anyhow::bail!("no stored account can be limited to a library");
-        };
-        provider.choose_libraries(libraries)?;
-        if self.provider_slug() == Some(provider.slug()) {
-            self.reload(cx);
-        }
-        Ok(())
     }
 
     /// Opens the active provider's stored sign-in. One that cannot be opened hands over to the
@@ -1288,7 +1183,7 @@ impl Session {
             return;
         };
         if !self.admits(index) {
-            log::warn!("session: {slug} cannot carry the app, sign-in refused");
+            log::warn!("session: sign-in refused because the identity provider is required");
             return;
         }
         self.supersede_retry(cx);
@@ -1840,6 +1735,7 @@ impl Session {
             settings.set_provider(slug, cx);
         });
         self.catalog = Some(Arc::new(CatalogSource::new(session.api.clone())));
+        self.streaming_epoch += 1;
         self.client = Some(session.api);
         self.playback = Some(session.playback);
         self.shape = session.shape;

@@ -99,7 +99,10 @@ impl YouTubeClient {
         let liked = match self.api.playlist(LIKED_SONGS).await {
             Ok(detail) => detail.tracks,
             Err(error) => {
-                log::warn!("youtube: cannot read the liked songs to unlike {track_id}: {error:#}");
+                log::warn!(
+                    "youtube: cannot read liked songs for removal: {}",
+                    music::trouble::log_category(&error)
+                );
                 return vec![track_id.to_owned()];
             }
         };
@@ -213,28 +216,37 @@ impl MusicApi for YouTubeClient {
         let albums = match albums {
             Ok(albums) => albums,
             Err(error) => {
-                log::warn!("youtube: cannot read the discography of {artist_id}: {error:#}");
+                log::warn!(
+                    "youtube: cannot read the artist discography: {}",
+                    music::trouble::log_category(&error)
+                );
                 artist.albums.into_iter().chain(artist.singles).collect()
             }
         };
         let mut albums: Vec<Album> = albums.into_iter().map(wire::album).collect();
         albums.sort_by_key(|album| std::cmp::Reverse(album.release_date));
         let releases = stream::iter(albums)
-            .map(|album| async move { (self.album_tracks(album.id.as_str()).await, album.id) })
+            .map(|album| async move { self.album_tracks(album.id.as_str()).await })
             .buffered(ALBUM_READS)
             .collect::<Vec<_>>();
         let (ranked, releases) = tokio::join!(ranked, releases);
         match ranked {
             Ok(ranked) => tracks.extend(ranked),
             Err(error) => {
-                log::warn!("youtube: cannot read the songs of artist {artist_id}: {error:#}")
+                log::warn!(
+                    "youtube: cannot read the artist songs: {}",
+                    music::trouble::log_category(&error)
+                )
             }
         }
-        for (read, album) in releases {
+        for read in releases {
             match read {
                 Ok(songs) => tracks.extend(songs),
                 Err(error) => {
-                    log::warn!("youtube: cannot read the album {album}: {error:#}");
+                    log::warn!(
+                        "youtube: cannot read the album: {}",
+                        music::trouble::log_category(&error)
+                    );
                 }
             }
         }

@@ -157,7 +157,8 @@ enum Sub {
         #[command(flatten)]
         searched: Searched,
     },
-    /// Search the current provider. Each hit ends in the link `add` and `play-next` take.
+    /// Search the current provider. Hits include a public link when available.
+    /// Use `add --search` or `play-next --search` to queue the best hit without a link.
     Search {
         /// Words to look for; quote them when they hold characters the shell reads, such as
         /// `'`, `?` or `&`.
@@ -174,7 +175,7 @@ enum Sub {
     Providers,
     /// Print the current provider, or switch to one that has an account.
     Provider {
-        /// A provider as `sonora providers` lists it, such as `spotify`.
+        /// A provider as `sonora providers` lists it, such as `musicat-account`.
         slug: Option<String>,
     },
     /// Print the Sonora Session Sonora is in, or start, join or leave one.

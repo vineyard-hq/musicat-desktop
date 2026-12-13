@@ -65,7 +65,6 @@ nav-songs = آهنگ‌ها
 nav-albums = آلبوم‌ها
 nav-playlists = لیست‌های پخش
 nav-artists = هنرمندان
-nav-radio = رادیو
 nav-local = موسیقی محلی
 nav-back = بازگشت
 nav-forward = جلو
@@ -151,9 +150,6 @@ column-tracks = قطعه‌ها
 filter-history = پالایش تاریخچه گوش دادن
 history-empty = آهنگ‌هایی که پخش می‌کنید اینجا نمایش داده می‌شوند.
 history-not-loaded = تاریخچه گوش دادن بارگذاری نشد.
-filter-stations = پالایش ایستگاه‌های رادیویی
-stations-empty = ایستگاهی را با نشانی پخش آن اضافه کنید یا لیستی از ایستگاه‌ها وارد کنید.
-stations-not-loaded = ایستگاه‌های رادیویی بارگذاری نشدند.
 history-clear = پاک کردن تاریخچه
 history-clear-title = پاک کردن تاریخچه گوش دادن
 history-clear-confirm = همه پخش‌ها از این دستگاه حذف می‌شوند. این کار قابل بازگشت نیست.
@@ -224,11 +220,6 @@ count-tracks =
     { $count ->
         [one] { $count } قطعه
        *[other] { $count } قطعه
-    }
-count-stations =
-    { $count ->
-        [one] { $count } ایستگاه
-       *[other] { $count } ایستگاه
     }
 
 # dates

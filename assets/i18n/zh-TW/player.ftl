@@ -31,34 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = 剩餘 { $time }
 devices-this-computer = 此電腦
 devices-connecting = 正在連線…
-devices-jam-join = 加入 Jam…
-devices-jam-join-title = 加入 Jam
-devices-jam-join-detail = 貼上好友分享給你的連結
-devices-jam-link-hint = Jam 連結
-devices-jam-start = 發起 Jam
-devices-jam-copy = 複製 Jam 連結
-devices-jam-code-menu = 顯示QR 碼
-devices-jam-code-title = 掃描 QR 碼加入 { $host } 的 Jam
-devices-jam-code-title-anonymous = 掃描 QR 碼加入 Jam
-devices-jam-code-close = 關閉
-devices-jam-leave = 退出 Jam
-devices-jam-end = 結束 Jam
 devices-jam-host = 主持人
 devices-jam-you = 你
 devices-jam-remove = 移除
-devices-jam-people = { $count ->
-   *[other] 此 Jam 中有 { $count } 人
-    }
 devices-jam-remove-member = 移除 { $name }
-devices-jam-invite-title = 加入 { $host } 的 Jam？
-devices-jam-invite-title-anonymous = 加入此 Jam？
-devices-jam-invite-detail = { $count ->
-    [one] 已有 { $count } 人在此 Jam 中。
-   *[other] 已有 { $count } 人在此 Jam 中。
-}
-devices-jam-invite-join = 加入
 player-sessions = 一起聽
-devices-spotify-jams = Spotify Jam
 devices-session-start = 發起一起聽
 devices-session-join = 加入一起聽…
 devices-session-join-title = 加入一起聽
@@ -103,4 +80,3 @@ lyrics-instrumental-break = 間奏
 player-previous-station = 上一個電台
 player-next-station = 下一個電台
 play-stop = 停止
-

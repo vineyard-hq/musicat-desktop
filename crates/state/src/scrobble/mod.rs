@@ -829,15 +829,17 @@ fn played(track: &Track, at: SystemTime, source: Option<Source>) -> Option<Play>
     })
 }
 
-/// Where `track` played, when it is a song of a public streaming service rather than a file or
-/// a song of the listener's own server. A song with no public page, such as an upload to an
-/// Apple Music library, counts as the listener's own.
+/// Only attach a public page confirmed by the catalogue that supplied the track.
 fn source(track: &Track, session: &Session) -> Option<Source> {
-    let id = track.id.as_ref()?.provider()?;
+    let track_id = track.id.as_ref()?;
+    let client = session.client_of(Shelf::Streaming)?;
+    if track_id.is_outside() {
+        return outside_source(track_id, |id| client.share_url(MediaKind::Track, id));
+    }
+    let id = track_id.provider()?;
     let service = session
         .features_of(Shelf::Streaming)
         .get::<PublicService>()?;
-    let client = session.client_of(Shelf::Streaming)?;
     let url = client.share_url(MediaKind::Track, id)?;
     let ids = match service.ids {
         ServiceIds::Page => SourceIds::None,
@@ -861,6 +863,19 @@ fn source(track: &Track, session: &Session) -> Option<Source> {
         name: session.provider_name().unwrap_or_default().to_owned(),
         url,
         ids,
+    })
+}
+
+/// Guest recordings use their own service and the full id at the sharing boundary.
+fn outside_source(id: &TrackId, share: impl FnOnce(&str) -> Option<String>) -> Option<Source> {
+    if id.service() != Some(music::SOUNDCLOUD) {
+        return None;
+    }
+    Some(Source {
+        domain: "soundcloud.com".into(),
+        name: "SoundCloud".into(),
+        url: share(&id.to_string())?,
+        ids: SourceIds::None,
     })
 }
 
@@ -939,6 +954,19 @@ fn tell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_listens_require_a_public_page_and_keep_their_source() {
+        let id = TrackId::outside(music::SOUNDCLOUD, "soundcloud:tracks:42");
+        let page = "https://soundcloud.com/artist/track";
+        let source = outside_source(&id, |key| (id == *key).then(|| page.to_owned())).unwrap();
+        assert_eq!(source.url, page);
+        assert_eq!(source.domain, "soundcloud.com");
+        assert_eq!(source.name, "SoundCloud");
+        assert!(matches!(source.ids, SourceIds::None));
+        assert!(outside_source(&id, |_| None).is_none());
+        assert!(outside_source(&TrackId::outside("other", "42"), |_| Some(page.into())).is_none());
+    }
 
     #[test]
     fn overtaken_progress_is_dropped() {

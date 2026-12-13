@@ -123,10 +123,6 @@ confirm-delete-track-files = { $count ->
     [1] ファイルはディスクから完全に削除されます。この操作は取り消せません。
    *[other] { $count }個のファイルはディスクから完全に削除されます。この操作は取り消せません。
     }
-confirm-uninstall-widevine-title = Widevine モジュールをアンインストールしますか？
-confirm-uninstall-widevine = Google からダウンロードしたコピーを削除します。再度ダウンロードするまで Apple Music の曲は再生できません。
-confirm-remove-soloist-title = Soloist を削除しますか？
-confirm-remove-soloist = Soloist のプログラム、API キー、サインイン情報を削除します。Spotify は内蔵プレイヤーでの再生に戻ります。
 confirm-remove-downloads-title = すべてのダウンロードを削除しますか？
 confirm-remove-downloads = ダウンロードした曲は、どのサービスのものもすべてこのコンピューターから削除されます。もう一度ダウンロードするまではストリーミングで再生されます。
 confirm-delete-named = 「{ $name }」を削除しますか？この操作は取り消せません。

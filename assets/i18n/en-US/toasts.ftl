@@ -1,4 +1,7 @@
 toast-playlist-created = Playlist created
+toast-playlist-no-uploads = This artist has no playable tracks to import
+toast-playlist-no-new-songs = No new songs to add
+toast-playlist-added-tracks = Added to playlist
 toast-playlist-created-partly = { $name } was made, but not every song could be added
 toast-playlist-renamed = Playlist renamed
 toast-playlist-updated = Playlist updated
@@ -32,6 +35,7 @@ toast-playlist-drop-partly = { $count ->
 }
 toast-move-restored = Move failed. The song is back in its original collection, but its position may have changed.
 toast-move-unconfirmed = Move failed. Musicat could not confirm the song is in either collection. Check both before trying again.
+toast-playlist-add-partly = Some songs could not be added. Check the playlist before trying again.
 toast-playlist-failed = That change could not be saved
 toast-playlist-conflict = This playlist changed somewhere else, so your change was not saved
 toast-playlist-changed-elsewhere = This playlist changed somewhere else
@@ -68,7 +72,7 @@ toast-queue-drop-partly = { $count ->
    *[other] { $count } songs could not be added to the queue
 }
 toast-transfer-failed = Could not play on that device
-toast-queue-local-elsewhere = Local files cannot be queued on another device
+toast-queue-local-elsewhere = Only YouTube Music tracks can be queued while casting
 toast-queued-tracks = { $count ->
     [one] { $count } track added to the queue
    *[other] { $count } tracks added to the queue
@@ -98,11 +102,7 @@ toast-open-all-failed = { $count ->
 }
 toast-open-some-failed = Some files could not be opened
 toast-keys-error = Playback key error
-toast-keys-refused = Spotify may not work here
 toast-why = Why?
-toast-soloist-refused = Soloist can no longer sign in
-toast-soloist-ready = Spotify now plays through Soloist
-toast-soloist-remove-failed = Soloist could not be removed
 toast-sign-in-to-play = { $name } only streams to a signed-in listener
 toast-plan-refused = { $name } only plays music on a paid plan
 toast-plan-upgrade = See plans
@@ -123,12 +123,9 @@ toast-find-version = Find another version
 toast-playback-stopped = Playback stopped after several tracks in a row could not be played
 toast-track-timed-out = { $name } timed out. Check your connection
 toast-playback-timed-out = Playback stopped after several tracks in a row could not be played. The last one timed out, so check your connection
-toast-widevine-failed = Playback failed
-toast-widevine-borrowed = Try updating Widevine
 toast-throttled = { $name } is limiting playback for now. Trying again in a moment
 toast-still-throttled = { $name } is still limiting playback. Press play to try again
 toast-network-blocked = { $name } is refusing connections from your network. If you use a VPN, try another server or turn it off
-toast-subsonic-library-failed = The library choice could not be saved
 toast-library-add-failed = { $name } could not be added to your library
 toast-library-remove-failed = { $name } could not be removed from your library
 toast-library-added = Added to your library
@@ -174,12 +171,6 @@ toast-output-default-failed = Unable to select the system default device
 toast-output-direct-failed = Unable to play directly on the device
 toast-output-rate-failed = Unable to switch the device's sample rate
 toast-library-pin-failed = Could not update the pin.
-toast-jam-unreadable = That link does not lead to a Jam you can join.
-toast-jam-needs-connect = Turn on “Show as a Spotify device” in settings to join a Jam
-toast-jam-failed = The Jam could not be started or joined.
-toast-jam-ended = Jam ended
-toast-jam-left = You left the Jam
-toast-jam-leave-failed = The Jam could not be ended or left.
 toast-session-needs-provider = Sign in to a streaming service to start a Session.
 toast-session-needs-server = Sessions are not available in this build yet.
 toast-session-not-found = No Session goes by that code.
@@ -237,9 +228,6 @@ toast-theme-delete-failed = Cannot delete { $name }
 toast-code-copied = Code copied
 toast-settings-save-failed = Settings could not be saved
 toast-settings-overwritten = settings.json changed on disk, so your last change was not saved
-toast-widevine-download-failed = Widevine could not be downloaded
-toast-widevine-install-failed = Widevine could not be installed
-toast-widevine-remove-failed = Widevine could not be removed
 toast-library-scanned = { $count ->
     [one] Library scanned, one song found
    *[other] Library scanned, { $count } songs found
@@ -251,16 +239,6 @@ toast-scan-issues = { $count ->
 }
 toast-folder-removed = Removed { $name }
 toast-folder-missing = { $name } is no longer on disk
-toast-station-not-saved = The radio station could not be saved
-toast-station-not-removed = The radio station could not be removed
-toast-stations-imported = { $count ->
-    [one] Imported one radio station
-   *[other] Imported { $count } radio stations
-}
-toast-stations-none-found = No radio stations found in this file
-toast-stations-not-imported = The radio stations could not be imported
-toast-stations-exported = Radio stations exported
-toast-stations-not-exported = The radio stations could not be exported
 toast-history-removed = { $count ->
     [one] Removed from history
    *[other] Removed { $count } songs from history

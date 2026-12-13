@@ -10,8 +10,7 @@ use gpui::{App, Context, Entity, Task};
 use music::features::ArtistProfiles;
 use music::link::{self, Linked};
 use music::{
-    Album, ArtistRef, Found, ItemId, MusicApi, Playlist, RadioStation, SavedArtist, SearchPart,
-    Track, TrackId,
+    Album, ArtistRef, Found, ItemId, MusicApi, Playlist, SavedArtist, SearchPart, Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -19,8 +18,8 @@ use tokio::task::AbortHandle;
 use unicode_normalization::char::decompose_canonical;
 
 use crate::{
-    Io, Library, LibraryPart, Network, Outside, Peek, RadioStations, Session, SessionEvent, Shelf,
-    Sonora, YOUTUBE_SOURCE, join,
+    Io, Library, LibraryPart, Network, Outside, Peek, Session, SessionEvent, Shelf, Sonora,
+    YOUTUBE_SOURCE, join,
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
@@ -55,17 +54,10 @@ pub enum Kind {
     Artist,
     Album,
     Playlist,
-    Station,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
-        Kind::Song,
-        Kind::Artist,
-        Kind::Album,
-        Kind::Playlist,
-        Kind::Station,
-    ];
+    pub const ALL: [Kind; 4] = [Kind::Song, Kind::Artist, Kind::Album, Kind::Playlist];
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,8 +93,6 @@ pub enum Hit {
     Artist(ArtistHit),
     Album(AlbumHit),
     Playlist(PlaylistHit),
-    /// One of the listener's own radio stations, which search finds by name and address.
-    Station(Box<RadioStation>),
 }
 
 impl Hit {
@@ -112,7 +102,7 @@ impl Hit {
             Hit::Artist(artist) => artist.id.clone().map(Peek::Artist),
             Hit::Album(album) => Some(Peek::Album(album.id.clone())),
             Hit::Playlist(list) => Some(Peek::Playlist(list.id.clone(), 0)),
-            Hit::Song(_) | Hit::Station(_) => None,
+            Hit::Song(_) => None,
         }
     }
 
@@ -122,7 +112,6 @@ impl Hit {
             Hit::Artist(_) => Kind::Artist,
             Hit::Album(_) => Kind::Album,
             Hit::Playlist(_) => Kind::Playlist,
-            Hit::Station(_) => Kind::Station,
         }
     }
 
@@ -135,7 +124,6 @@ impl Hit {
             Hit::Artist(artist) => artist.id.as_ref().map(|id| Cow::Borrowed(id.as_str())),
             Hit::Album(album) => Some(Cow::Borrowed(album.id.as_str())),
             Hit::Playlist(list) => Some(Cow::Borrowed(list.id.as_str())),
-            Hit::Station(_) => None,
         }
     }
 
@@ -146,7 +134,6 @@ impl Hit {
             Hit::Artist(artist) => artist.id.as_ref().is_some_and(ItemId::is_local),
             Hit::Album(album) => album.id.is_local(),
             Hit::Playlist(list) => list.id.is_local(),
-            Hit::Station(_) => false,
         }
     }
 
@@ -154,7 +141,6 @@ impl Hit {
     /// name when there is no id.
     pub fn key(&self) -> String {
         let (kind, name) = match self {
-            Hit::Station(station) => return format!("station:{}", station.address),
             Hit::Song(track) => ("song", &track.name),
             Hit::Artist(artist) => ("artist", &artist.name),
             Hit::Album(album) => ("album", &album.name),
@@ -169,46 +155,57 @@ impl Hit {
         let sonora = Sonora::global(cx);
         let session = sonora.session.read(cx);
         let slug = match self {
-            Hit::Song(track) => track.id.as_ref().and_then(|id| session.track_slug(id)),
+            Hit::Song(track) => track.id.as_ref().and_then(|id| {
+                if id.is_outside() && session.catalog_shelf(id).is_some() {
+                    return session.streaming_slug();
+                }
+                session.track_slug(id)
+            }),
             Hit::Artist(artist) => artist.id.as_ref().and_then(|id| session.slug_for(id)),
             Hit::Album(album) => session.slug_for(&album.id),
             Hit::Playlist(list) => session.slug_for(&list.id),
-            Hit::Station(_) => None,
         };
-        let Some(slug) = slug else {
+        let Some(scope) = sonora
+            .pins
+            .read(cx)
+            .scopes(cx)
+            .into_iter()
+            .find(|scope| Some(scope.slug()) == slug)
+        else {
             return;
         };
         let hit = self.clone();
         sonora
             .settings
             .clone()
-            .update(cx, |settings, cx| settings.remember_pick(slug, hit, cx));
+            .update(cx, |settings, cx| settings.remember_pick(scope, hit, cx));
     }
 
     /// Drops the hit from the search history.
     pub fn forget(&self, cx: &mut App) {
         let key = self.key();
+        let scopes = Sonora::global(cx).pins.read(cx).scopes(cx);
         Sonora::global(cx)
             .settings
             .clone()
-            .update(cx, |settings, cx| settings.forget_pick(&key, cx));
+            .update(cx, |settings, cx| settings.forget_pick(&scopes, &key, cx));
     }
 
     /// What the listener chose out of searches on the providers signed in now, newest first.
     pub fn recent(cx: &App) -> Vec<Hit> {
         let sonora = Sonora::global(cx);
-        let slugs = sonora.session.read(cx).active_slugs();
-        sonora.settings.read(cx).picks(&slugs)
+        let scopes = sonora.pins.read(cx).scopes(cx);
+        sonora.settings.read(cx).picks(&scopes)
     }
 
     /// Drops every recent search of the providers signed in now from the search history.
     pub fn clear_recent(cx: &mut App) {
         let sonora = Sonora::global(cx);
-        let slugs = sonora.session.read(cx).active_slugs();
+        let scopes = sonora.pins.read(cx).scopes(cx);
         sonora
             .settings
             .clone()
-            .update(cx, |settings, cx| settings.clear_picks(&slugs, cx));
+            .update(cx, |settings, cx| settings.clear_picks(&scopes, cx));
     }
 }
 
@@ -270,7 +267,6 @@ impl Catalog {
                     .is_some_and(|id| self.artists.iter().any(|row| &row.id == id))
                     || self.credits_artist(artist)
             }
-            Hit::Station(_) => false,
         }
     }
 
@@ -507,7 +503,7 @@ impl Ranked {
 }
 
 /// Shared snapshots of the ready library shelves, any separate streaming favorite tracks,
-/// stations and catalog for one background ranking pass.
+/// and catalog for one background ranking pass.
 struct RankJob {
     tracks: Vec<Arc<Vec<Track>>>,
     favorite_tracks: Option<Arc<Vec<Track>>>,
@@ -515,20 +511,18 @@ struct RankJob {
     visible_songs: Vec<(TrackId, String)>,
     albums: Vec<Arc<Vec<Album>>>,
     playlists: Vec<Arc<Vec<Playlist>>>,
-    stations: Vec<RadioStation>,
     catalog: Arc<Catalog>,
     asked: String,
 }
 
 impl RankJob {
-    /// Ranks the snapshotted library, stations and catalog off the UI thread, returning
+    /// Ranks the snapshotted library, and catalog off the UI thread, returning
     /// `None` if `stop` is raised before completion.
     fn run(&self, stop: Option<&AtomicBool>) -> Option<Ranked> {
         let tracks: Vec<&[Track]> = self.tracks.iter().map(|rows| rows.as_slice()).collect();
         let albums: Vec<&[Album]> = self.albums.iter().map(|rows| rows.as_slice()).collect();
         let playlists: Vec<&[Playlist]> =
             self.playlists.iter().map(|rows| rows.as_slice()).collect();
-        let stations: Vec<&RadioStation> = self.stations.iter().collect();
         let candidates = || {
             self.catalog
                 .tracks
@@ -544,7 +538,6 @@ impl RankJob {
                 playlists: &playlists,
             },
             &|id| kept.contains(id),
-            &stations,
             &self.catalog,
             &self.asked,
             stop,
@@ -618,7 +611,6 @@ pub struct Search {
     error: Option<String>,
     session: Entity<Session>,
     library: Entity<Library>,
-    stations: Entity<RadioStations>,
     io: Io,
     task: Option<Task<()>>,
     ranking: Option<Task<()>>,
@@ -644,7 +636,6 @@ impl Search {
     pub fn new(
         session: Entity<Session>,
         library: Entity<Library>,
-        stations: Entity<RadioStations>,
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -733,20 +724,6 @@ impl Search {
             }
         })
         .detach();
-        cx.observe(&stations, |this, stations, cx| {
-            let stations = stations.read(cx).stations();
-            let kept = |station: &RadioStation| {
-                stations
-                    .iter()
-                    .any(|listed| listed.station.address == station.address)
-            };
-            drop_removed_stations(&mut this.hits, kept);
-            if let Some(preview) = &mut this.preview_hits {
-                drop_removed_stations(&mut preview.hits, kept);
-            }
-            this.refresh_shelves(cx);
-        })
-        .detach();
 
         Self {
             query: String::new(),
@@ -765,7 +742,6 @@ impl Search {
             error: None,
             session,
             library,
-            stations,
             io,
             task: None,
             ranking: None,
@@ -927,9 +903,7 @@ impl Search {
         {
             let adopted = {
                 let from = source.read(cx);
-                let same_session = self.session == from.session
-                    && self.library == from.library
-                    && self.stations == from.stations;
+                let same_session = self.session == from.session && self.library == from.library;
                 if same_session
                     && from.is_ready_for(trimmed)
                     && can_adopt_answer(self.answer_revision_for(trimmed), from.answer_revision)
@@ -1086,15 +1060,24 @@ impl Search {
                         .flatten();
                     linked = resolved.unwrap_or(Linked::Short);
                 }
+                let guest = matches!(linked, Linked::Guest(_));
                 let api = client.clone();
-                let found =
-                    join(io.spawn(async move { linked_hit(api.as_ref(), linked).await })).await;
-                let Ok(hit) = found else {
+                let request = io.spawn(async move { linked_hit(api.as_ref(), linked).await });
+                let _abort =
+                    DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
+                let found = join(request).await;
+                let Ok(Some(hit)) = found else {
                     this.update(cx, |this, cx| {
-                        if this.query == query {
-                            this.loading = false;
-                            cx.notify();
+                        if this.query != query {
+                            return;
                         }
+                        this.loading = false;
+                        if guest && let Err(error) = found {
+                            // The guest endpoint can be down while account playback still works.
+                            this.error = Some(format!("{error:#}"));
+                            this.served = None;
+                        }
+                        cx.notify();
                     })
                     .ok();
                     return;
@@ -1104,10 +1087,20 @@ impl Search {
                     if this.query == query {
                         this.matching = asked.clone();
                         this.linked = Some(hit);
+                        if guest {
+                            this.served = Some(query.clone());
+                            this.loading = false;
+                            if !local {
+                                Network::reached(cx);
+                            }
+                        }
                         this.rank(cx);
                     }
                 })
                 .ok();
+                if guest {
+                    return;
+                }
             }
 
             let (preview, mut updates) = tokio::sync::mpsc::channel(4);
@@ -1409,7 +1402,7 @@ impl Search {
             .filter_map(|hit| match hit {
                 Hit::Artist(artist) if artist.cover.is_none() => artist.id.clone(),
                 Hit::Artist(_) => None,
-                Hit::Song(_) | Hit::Album(_) | Hit::Playlist(_) | Hit::Station(_) => None,
+                Hit::Song(_) | Hit::Album(_) | Hit::Playlist(_) => None,
             })
             .filter(|id| !self.portraits.urls.contains_key(id.as_str()))
             .collect();
@@ -1472,7 +1465,7 @@ impl Search {
 
     /// Merges `found` into `catalog`, drops hidden tracks before retaining confirmed
     /// `preview_hits` until the final rank publishes, and withdraws stale provider `hits`
-    /// from replaced categories while preserving library hits, local rows, stations, `linked`
+    /// from replaced categories while preserving library hits, local rows, `linked`
     /// and rows still backed by unchanged failed categories. When a fresher preview exists,
     /// its `library_keys` govern library retention so obsolete provider rows cannot survive
     /// from stale base `library_keys`.
@@ -1504,7 +1497,6 @@ impl Search {
         if replaced_populated {
             hits.retain(|hit| {
                 hit.is_local()
-                    || matches!(hit, Hit::Station(_))
                     || effective_library_keys.contains(&hit.key())
                     || match hit {
                         Hit::Song(_) => salvaged_tracks,
@@ -1524,14 +1516,12 @@ impl Search {
                                 }))
                                 || (salvaged_tracks && catalog.credits_artist(artist))
                         }
-                        Hit::Station(_) => true,
                     }
             });
             pin_linked(hits, linked);
         } else if let Some(preview) = preview_hits.as_ref() {
             hits.retain(|hit| {
                 hit.is_local()
-                    || matches!(hit, Hit::Station(_))
                     || catalog.confirms(hit)
                     || linked.is_some_and(|pin| same_hit(hit, pin))
                     || !library_keys.contains(&hit.key())
@@ -1554,7 +1544,6 @@ impl Search {
                 }
                 in_catalog
                     || hit.is_local()
-                    || matches!(hit, Hit::Station(_))
                     || in_library
                     || linked.is_some_and(|pin| same_hit(hit, pin))
             });
@@ -1645,8 +1634,8 @@ impl Search {
         cx.notify();
     }
 
-    /// Snapshots the ready library shelves, any separate streaming favorite tracks, radio
-    /// stations and catalog so ranking runs off the UI thread without cloning or indexing the
+    /// Snapshots the ready library shelves, any separate streaming favorite tracks, and
+    /// catalog so ranking runs off the UI thread without cloning or indexing the
     /// library. A streaming run reaches the local files too, so a local song turns up beside the
     /// provider's.
     fn rank_job(&self, catalog: &Arc<Catalog>, cx: &Context<Self>) -> Option<RankJob> {
@@ -1674,13 +1663,6 @@ impl Search {
             true => None,
             false => held.starred_tracks(Shelf::Streaming),
         };
-        let stations = self
-            .stations
-            .read(cx)
-            .stations()
-            .iter()
-            .map(|listed| listed.station.clone())
-            .collect();
         Some(RankJob {
             tracks,
             favorite_tracks,
@@ -1699,7 +1681,6 @@ impl Search {
             },
             albums,
             playlists,
-            stations,
             catalog: catalog.clone(),
             asked: asked.to_owned(),
         })
@@ -1707,40 +1688,80 @@ impl Search {
 }
 
 /// Loads the linked item's metadata without changing the active provider or playback.
-async fn linked_hit(client: &dyn MusicApi, linked: Linked) -> Result<Hit> {
+async fn linked_hit(client: &dyn MusicApi, linked: Linked) -> Result<Option<Hit>> {
+    // Resolve directly to the returned summary. A likes link can name thousands of
+    // songs and the full collection belongs to its page, not the search field.
+    if let Linked::Guest(url) = &linked {
+        return guest_hit(client.search_all(url).await);
+    }
     match linked {
-        Linked::Track(id) => Ok(Hit::Song(Box::new(client.track(&id).await?))),
+        Linked::Track(id) => Ok(Some(Hit::Song(Box::new(client.track(&id).await?)))),
         Linked::Artist(id) => {
             let artist = client.artist(&id).await?;
-            Ok(Hit::Artist(ArtistHit {
+            Ok(Some(Hit::Artist(ArtistHit {
                 name: artist.name,
                 id: Some(ItemId::provider(id)),
                 cover: artist.cover_large,
                 saved: 0,
-            }))
+            })))
         }
         Linked::Album(id) => {
             let album = client.album(&id).await?.album;
-            Ok(Hit::Album(AlbumHit {
+            Ok(Some(Hit::Album(AlbumHit {
                 id: album.id,
                 name: album.name,
                 artists: album.artists,
                 artist_refs: album.artist_refs,
                 cover: album.cover,
                 year: album.year,
-            }))
+            })))
         }
         Linked::Playlist(id) => {
             let playlist = client.playlist(&id).await?.playlist;
-            Ok(Hit::Playlist(PlaylistHit {
+            Ok(Some(Hit::Playlist(PlaylistHit {
                 id: playlist.id,
                 name: playlist.name,
                 owner: playlist.owner,
                 cover: playlist.cover,
-            }))
+            })))
         }
         _ => anyhow::bail!("link has no searchable metadata"),
     }
+}
+
+/// Extracts the single hit resolved from a guest-catalogue link lookup, propagating any lookup
+/// error while treating an all-empty response as an unresolved link rather than a failure.
+fn guest_hit(found: Found) -> Result<Option<Hit>> {
+    if let Some(track) = found.tracks?.into_iter().next() {
+        return Ok(Some(Hit::Song(Box::new(track))));
+    }
+    if let Some(artist) = found.artists?.into_iter().next() {
+        return Ok(Some(Hit::Artist(ArtistHit {
+            name: artist.name,
+            id: Some(artist.id),
+            cover: artist.cover,
+            saved: 0,
+        })));
+    }
+    if let Some(album) = found.albums?.into_iter().next() {
+        return Ok(Some(Hit::Album(AlbumHit {
+            id: album.id,
+            name: album.name,
+            artists: album.artists,
+            artist_refs: album.artist_refs,
+            cover: album.cover,
+            year: album.year,
+        })));
+    }
+    if let Some(list) = found.playlists?.into_iter().next() {
+        return Ok(Some(Hit::Playlist(PlaylistHit {
+            id: list.id,
+            name: list.name,
+            owner: list.owner,
+            cover: list.cover,
+        })));
+    }
+    Ok(None)
 }
 
 /// A result of the outside service `service` as an outside song: its id the service's own under
@@ -1882,7 +1903,7 @@ fn retry_outside_section(sections: &mut [Section], outside: Outside) -> bool {
     true
 }
 
-/// Whether `hit` belongs to the listener's own library, favorites or saved radio stations.
+/// Whether `hit` belongs to the listener's own library or favorites.
 fn in_library(hit: &Hit, library: &Library) -> bool {
     match hit {
         Hit::Song(track) => track
@@ -1898,7 +1919,6 @@ fn in_library(hit: &Hit, library: &Library) -> bool {
         }
         Hit::Album(album) => library.in_library(&album.id) || library.saved_album(&album.id),
         Hit::Playlist(list) => library.playlist(&list.id).is_some(),
-        Hit::Station(_) => true,
     }
 }
 
@@ -1926,7 +1946,7 @@ fn ambiguous_artist(hits: &[Hit], artist_id: &ItemId, query: &Query) -> bool {
         }
         Hit::Song(track) => has_other_exact_artist(&track.artist_refs, artist_id, query),
         Hit::Album(album) => has_other_exact_artist(&album.artist_refs, artist_id, query),
-        Hit::Playlist(_) | Hit::Station(_) => false,
+        Hit::Playlist(_) => false,
     })
 }
 
@@ -1947,7 +1967,7 @@ fn credited_to(hit: &Hit, artist_id: &ItemId, albums: &[Album]) -> bool {
         Hit::Album(hit) => albums
             .iter()
             .any(|album| album.id == hit.id && has_artist(&album.artist_refs, artist_id)),
-        Hit::Artist(_) | Hit::Playlist(_) | Hit::Station(_) => false,
+        Hit::Artist(_) | Hit::Playlist(_) => false,
     }
 }
 
@@ -1963,6 +1983,13 @@ fn same_recording(left: &Track, right: &Track) -> bool {
             .filter(|code| !code.is_empty())
     }
 
+    if [left, right]
+        .iter()
+        .any(|track| track.id.as_ref().and_then(TrackId::service) == Some(music::SOUNDCLOUD))
+    {
+        // Blended results already compared recording metadata. Never demote a distinct upload.
+        return left.id == right.id;
+    }
     let left_name = left.name.trim();
     let right_name = right.name.trim();
     if left_name.is_empty()
@@ -2190,7 +2217,6 @@ fn hit_name(hit: &Hit) -> &str {
         Hit::Artist(artist) => &artist.name,
         Hit::Album(album) => &album.name,
         Hit::Playlist(playlist) => &playlist.name,
-        Hit::Station(station) => &station.name,
     }
 }
 
@@ -2202,7 +2228,6 @@ fn same_hit(left: &Hit, right: &Hit) -> bool {
         (Hit::Artist(left), Hit::Artist(right)) => left.id.is_some() && left.id == right.id,
         (Hit::Album(left), Hit::Album(right)) => left.id == right.id,
         (Hit::Playlist(left), Hit::Playlist(right)) => left.id == right.id,
-        (Hit::Station(left), Hit::Station(right)) => left.address == right.address,
         _ => false,
     }
 }
@@ -2223,12 +2248,6 @@ fn is_hidden_track(track: &Track, hidden: &impl Fn(&TrackId) -> bool) -> bool {
 /// return from an obsolete catalog copy.
 fn drop_hidden_songs(hits: &mut Vec<Hit>, hidden: impl Fn(&TrackId) -> bool) {
     hits.retain(|hit| !matches!(hit, Hit::Song(track) if is_hidden_track(track, &hidden)));
-}
-
-/// Drops station hits that are no longer in the listener's saved stations so deleted stations
-/// vanish immediately before background ranking finishes.
-fn drop_removed_stations(hits: &mut Vec<Hit>, kept: impl Fn(&RadioStation) -> bool) {
-    hits.retain(|hit| !matches!(hit, Hit::Station(station) if !kept(station)));
 }
 
 /// Applies post-ranking adjustments to `hits` on the UI thread: keeps any resolved link at the
@@ -2278,14 +2297,13 @@ fn kept_catalog_ids<'a>(
 }
 
 /// The hits for `asked`, best first: the provider's `catalog`, what the library holds that fits
-/// and the listener's radio `stations`, artists drawn from the first two. The library comes as
+/// with artists drawn from the first two. The library comes as
 /// one list per shelf. The command line ranks with this too, so it finds what the search page
 /// finds.
 pub(crate) fn rank(
     library: &[&[Track]],
     albums: &[&[Album]],
     playlists: &[&[Playlist]],
-    stations: &[&RadioStation],
     catalog: &Catalog,
     portraits: &HashMap<String, String>,
     asked: &str,
@@ -2297,7 +2315,6 @@ pub(crate) fn rank(
             playlists,
         },
         &|id| kept(library, id),
-        stations,
         catalog,
         asked,
         None,
@@ -2313,7 +2330,6 @@ pub(crate) fn rank(
 fn rank_kept(
     rows: SearchRows<'_>,
     kept: &dyn Fn(&TrackId) -> bool,
-    stations: &[&RadioStation],
     catalog: &Catalog,
     asked: &str,
     stop: Option<&AtomicBool>,
@@ -2355,7 +2371,6 @@ fn rank_kept(
         &mut folded,
         stop,
     )?);
-    all.extend(stations_of(stations, &query, &mut folded, stop)?);
     if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return None;
     }
@@ -2389,7 +2404,6 @@ pub(crate) fn matching(
         &[tracks],
         &[albums],
         &[playlists],
-        &[],
         &Catalog::default(),
         &HashMap::new(),
         asked,
@@ -2653,42 +2667,6 @@ fn playlists_of(
                     })
                 })
             })
-            .collect(),
-    )
-}
-
-/// The `stations` that fit `query` by name, or by the host of their website or stream. They are
-/// the listener's own, so they rank as the library does.
-fn stations_of(
-    stations: &[&RadioStation],
-    query: &Query,
-    folded: &mut Folded,
-    stop: Option<&AtomicBool>,
-) -> Option<Vec<Scored>> {
-    let mut scored = Vec::new();
-    for (step, &station) in stations.iter().enumerate() {
-        if cancelled(stop, step) {
-            return None;
-        }
-        let fields = [
-            (TITLE, station.name.as_str()),
-            (ALBUM, station.caption().unwrap_or_default()),
-        ];
-        let Some(score) = favored(fit(&fields, query, folded), None) else {
-            continue;
-        };
-        scored.push(Scored {
-            score,
-            popularity: 0,
-            from_library: true,
-            hit: station,
-        });
-    }
-
-    Some(
-        capped(scored)
-            .into_iter()
-            .map(|scored| scored.map(|station| Hit::Station(Box::new(station.clone()))))
             .collect(),
     )
 }
@@ -3409,15 +3387,7 @@ mod tests {
             ..Catalog::default()
         };
 
-        super::rank(
-            &[library],
-            &[albums],
-            &[],
-            &[],
-            &catalog,
-            &HashMap::new(),
-            asked,
-        )
+        super::rank(&[library], &[albums], &[], &catalog, &HashMap::new(), asked)
     }
 
     fn track(name: &str, artists: &str, album: &str) -> Track {
@@ -3767,7 +3737,7 @@ mod tests {
             ("+44", "+44"),
             ("!!!", "!!!"),
         ] {
-            let hits = super::rank(&[], &[], &[], &[], &catalog, &HashMap::new(), query);
+            let hits = super::rank(&[], &[], &[], &catalog, &HashMap::new(), query);
             assert!(matches!(hits.first(), Some(Hit::Artist(artist)) if artist.name == expected));
         }
     }
@@ -3825,15 +3795,7 @@ mod tests {
             ..Catalog::default()
         };
         let search = |library: &[Track]| {
-            super::rank(
-                &[library],
-                &[],
-                &[],
-                &[],
-                &catalog,
-                &HashMap::new(),
-                "daft punk",
-            )
+            super::rank(&[library], &[], &[], &catalog, &HashMap::new(), "daft punk")
         };
         let hits = search(&[]);
         assert!(matches!(hits.first(), Some(Hit::Artist(_))));
@@ -3917,7 +3879,6 @@ mod tests {
         let portraits = HashMap::from([("artist-one".to_owned(), "https://portrait".to_owned())]);
         let hits = super::rank(
             &[&[portrait]],
-            &[],
             &[],
             &[],
             &Catalog::default(),
@@ -4019,15 +3980,7 @@ mod tests {
         );
         assert_eq!(next.as_deref(), Some("дора"));
         assert!(served.is_none() && catalog.is_empty() && hits.is_empty());
-        let local = super::rank(
-            &[&[dora()]],
-            &[],
-            &[],
-            &[],
-            &catalog,
-            &HashMap::new(),
-            &current,
-        );
+        let local = super::rank(&[&[dora()]], &[], &[], &catalog, &HashMap::new(), &current);
         assert_eq!(titles(&local), ["Дорога"]);
         hits = local;
 
@@ -4273,7 +4226,7 @@ mod tests {
         );
         let mut pending = (*catalog).clone();
         pending.apply_part(SearchPart::Tracks(vec![dora()]));
-        let preview = super::rank(&[], &[], &[], &[], &pending, &HashMap::new(), &current);
+        let preview = super::rank(&[], &[], &[], &pending, &HashMap::new(), &current);
         assert!(pending.albums.is_empty());
         assert_eq!(titles(&preview), ["Дорога"]);
 
@@ -4384,19 +4337,12 @@ mod tests {
         assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Дорога"]);
 
         // Retrying a populated category keeps library hits (including saved streaming songs both
-        // shared with the catalog and absent from it), local rows, stations and the linked pin,
+        // shared with the catalog and absent from it), local rows and the linked pin,
         // while dropping superseded provider-only hits.
         let shared_song = track("Дорадура", "Дора", "Дорадура");
         let saved_only = track("Дора Saved", "Дора", "Saved");
         let mut local_song = track("Local Dora", "Дора", "Local");
         local_song.id = Some(TrackId::Local(std::path::PathBuf::from("/music/dora.flac")));
-        let station = RadioStation {
-            id: "station-1".into(),
-            name: "Дора FM".into(),
-            address: "https://radio.example/dora".into(),
-            homepage: None,
-            cover: None,
-        };
         Arc::make_mut(&mut catalog).tracks.push(shared_song.clone());
         let Ranked {
             mut hits,
@@ -4411,7 +4357,6 @@ mod tests {
             visible_songs: Vec::new(),
             albums: Vec::new(),
             playlists: Vec::new(),
-            stations: vec![station.clone()],
             catalog: catalog.clone(),
             asked: "дора".to_owned(),
         }
@@ -4445,10 +4390,6 @@ mod tests {
         assert!(remaining_songs.contains(&saved_only.name.as_str()));
         assert!(remaining_songs.contains(&local_song.name.as_str()));
         assert!(!remaining_songs.contains(&"Дорога"));
-        assert!(
-            hits.iter()
-                .any(|hit| matches!(hit, Hit::Station(found) if found.address == station.address))
-        );
     }
 
     #[test]
@@ -4468,7 +4409,7 @@ mod tests {
             }],
             ..Catalog::default()
         };
-        let mut hits = super::rank(&[], &[], &[], &[], &catalog, &HashMap::new(), "дора");
+        let mut hits = super::rank(&[], &[], &[], &catalog, &HashMap::new(), "дора");
         assert_eq!(titles(&hits), ["Дорога"]);
         assert_eq!(count(&hits, Kind::Album), 2);
 
@@ -4688,19 +4629,10 @@ mod tests {
             visible_songs: Vec::new(),
             albums: vec![Arc::new(albums.clone())],
             playlists: Vec::new(),
-            stations: Vec::new(),
             catalog: Arc::new(catalog.clone()),
             asked: "queen".to_owned(),
         };
-        let expected = super::rank(
-            &[&library],
-            &[&albums],
-            &[],
-            &[],
-            &catalog,
-            &portraits,
-            "queen",
-        );
+        let expected = super::rank(&[&library], &[&albums], &[], &catalog, &portraits, "queen");
         let actual = job.run(None).expect("uncancelled job should finish");
         assert_eq!(hit_keys(&actual.hits), hit_keys(&expected));
         assert_eq!(
@@ -4733,7 +4665,6 @@ mod tests {
             visible_songs: Vec::new(),
             albums: Vec::new(),
             playlists: Vec::new(),
-            stations: Vec::new(),
             catalog: Arc::new(catalog.clone()),
             asked: "дора".to_owned(),
         };
@@ -4772,7 +4703,6 @@ mod tests {
             visible_songs: Vec::new(),
             albums: Vec::new(),
             playlists: Vec::new(),
-            stations: Vec::new(),
             catalog: Arc::new(Catalog {
                 tracks: vec![dora()],
                 ..Catalog::default()
@@ -4789,38 +4719,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_stations_drop_while_preserving_kept_stations_and_songs() {
-        let kept = RadioStation {
-            id: "station-kept".into(),
-            name: "Kept FM".into(),
-            address: "https://radio.example/kept".into(),
-            homepage: None,
-            cover: None,
-        };
-        let removed = RadioStation {
-            id: "station-removed".into(),
-            name: "Removed FM".into(),
-            address: "https://radio.example/removed".into(),
-            homepage: None,
-            cover: None,
-        };
-        let mut hits = vec![
-            Hit::Station(Box::new(removed)),
-            Hit::Song(Box::new(dora())),
-            Hit::Station(Box::new(kept.clone())),
-        ];
-
-        drop_removed_stations(&mut hits, |station| station.address == kept.address);
-
-        assert_eq!(titles(&hits), ["Дорога"]);
-        assert!(
-            hits.iter()
-                .any(|hit| matches!(hit, Hit::Station(station) if station.address == kept.address))
-        );
-        assert_eq!(hits.len(), 2);
-    }
-
-    #[test]
     fn accept_catalog_retains_confirmed_preview_and_drops_superseded_or_hidden_rows() {
         let kept = track("Kept", "Artist", "Album");
         let superseded = track("Superseded", "Artist", "Album");
@@ -4828,13 +4726,6 @@ mod tests {
         let deleted_id = TrackId::Local(std::path::PathBuf::from("/music/deleted.flac"));
         let mut deleted = track("Deleted", "Artist", "Album");
         deleted.id = Some(deleted_id.clone());
-        let station = RadioStation {
-            id: "station-1".into(),
-            name: "Artist FM".into(),
-            address: "https://radio.example/artist".into(),
-            homepage: None,
-            cover: None,
-        };
         let linked = artist_hit("Artist", Some(ItemId::provider("artist")));
 
         let library_hit = Hit::Song(Box::new(library_song));
@@ -4844,7 +4735,6 @@ mod tests {
             linked.clone(),
             library_hit.clone(),
             Hit::Song(Box::new(deleted.clone())),
-            Hit::Station(Box::new(station.clone())),
         ];
         let mut preview = Some(Ranked {
             hits: vec![
@@ -4853,7 +4743,6 @@ mod tests {
                 Hit::Song(Box::new(kept.clone())),
                 Hit::Song(Box::new(superseded.clone())),
                 Hit::Song(Box::new(deleted.clone())),
-                Hit::Station(Box::new(station.clone())),
             ],
             library_keys: library_keys.clone(),
         });
@@ -4880,12 +4769,6 @@ mod tests {
                 .is_some_and(|hit| same_hit(hit, &linked))
         );
         assert_eq!(titles(&retained.hits), ["Saved", "Kept"]);
-        assert!(
-            retained
-                .hits
-                .iter()
-                .any(|hit| matches!(hit, Hit::Station(found) if found.address == station.address))
-        );
         assert_eq!(titles(&hits), ["Saved"]);
         assert_eq!(
             catalog
@@ -5089,5 +4972,29 @@ mod tests {
         );
         assert!(preview.is_none());
         assert_eq!(titles(&hits), ["Saved"]);
+    }
+
+    #[test]
+    fn guest_link_lookup_distinguishes_hits_empty_results_and_errors() {
+        let found_track = Found {
+            tracks: Ok(vec![rhapsody()]),
+            albums: Ok(Vec::new()),
+            playlists: Ok(Vec::new()),
+            artists: Ok(Vec::new()),
+        };
+        let hit = guest_hit(found_track).unwrap().unwrap();
+        assert_eq!(hit_name(&hit), "Bohemian Rhapsody");
+
+        let empty = Found {
+            tracks: Ok(Vec::new()),
+            albums: Ok(Vec::new()),
+            playlists: Ok(Vec::new()),
+            artists: Ok(Vec::new()),
+        };
+        assert!(guest_hit(empty).unwrap().is_none());
+
+        let failed = Found::failed(anyhow::anyhow!("cannot resolve SoundCloud URL"));
+        let err = guest_hit(failed).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot resolve SoundCloud URL"));
     }
 }

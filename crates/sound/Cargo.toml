@@ -15,7 +15,6 @@ bytes.workspace = true
 cpal.workspace = true
 ctr.workspace = true
 dirs.workspace = true
-futures.workspace = true
 jiff.workspace = true
 log.workspace = true
 reqwest.workspace = true
@@ -42,6 +41,7 @@ tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa.workspace = true
+futures.workspace = true
 # TODO: move to cpal's native `pipewire` backend, and drop the trip through pipewire-pulse, once a
 # cpal release sets `node.rate` (upstream commit ec35008, unreleased in 0.18) and CI builds on a
 # distro with libpipewire 0.3.53 or newer.

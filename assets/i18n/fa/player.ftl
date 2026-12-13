@@ -33,37 +33,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = { $time } باقی مانده است
 devices-this-computer = این رایانه
 devices-connecting = در حال اتصال…
-devices-jam-join = پیوستن به Jam…
-devices-jam-join-title = پیوستن به Jam
-devices-jam-join-detail = پیوندی را که دوستتان برای شما فرستاده است، جای‌گذاری کنید
-devices-jam-link-hint = پیوند Jam
-devices-jam-start = شروع Jam
-devices-jam-copy = کپی پیوند Jam
-devices-jam-code-menu = نمایش کد QR
-devices-jam-code-title = برای پیوستن به Jamِ { $host }، اسکن کنید
-devices-jam-code-title-anonymous = برای پیوستن به Jam، اسکن کنید
-devices-jam-code-close = بستن
-devices-jam-leave = ترک Jam
-devices-jam-end = پایان Jam
 devices-jam-host = میزبان
 devices-jam-you = شما
 devices-jam-remove = حذف
-devices-jam-people =
-    { $count ->
-        [one] { $count } نفر در این Jam
-       *[other] { $count } نفر در این Jam
-    }
 devices-jam-remove-member = حذف { $name }
-devices-jam-invite-title = به Jamِ { $host } بپیوندید؟
-devices-jam-invite-title-anonymous = به این Jam بپیوندید؟
-devices-jam-invite-detail =
-    { $count ->
-        [one] { $count } نفر هم‌اکنون در این Jam است.
-       *[other] { $count } نفر هم‌اکنون در این Jam هستند.
-    }
-devices-jam-invite-join = پیوستن
 player-sessions = نشست‌ها
-devices-spotify-jams = Jamهای Spotify
 devices-session-start = شروع جلسه
 devices-session-join = پیوستن به جلسه…
 devices-session-join-title = پیوستن به جلسه

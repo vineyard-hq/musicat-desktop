@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cli::commands::{
     self, Item, Kind, Level, PlaybackCommand, PlaylistCommand, ProviderCommand, QueueCommand,
@@ -79,6 +79,14 @@ enum Place {
     Queue(QueuePlacement),
 }
 
+/// Where a queue command places its fetched tracks and the single absolute deadline shared across
+/// its search, fetch and placement.
+#[derive(Clone, Copy)]
+struct QueueTarget {
+    placement: Place,
+    deadline: Deadline,
+}
+
 /// An item to queue, checked on the main thread and fetched on tokio.
 enum Source {
     Path(PathBuf),
@@ -99,6 +107,30 @@ struct Batch {
 struct Missed {
     failure: Failure,
     error: Option<anyhow::Error>,
+}
+
+/// The streaming provider and account generation a pending search or fetch started on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamingSession {
+    provider: &'static str,
+    epoch: u64,
+}
+
+/// Absolute server-side deadline for a command, set ahead of the CLI's socket receive timeout so
+/// slow searches and fetches stop cleanly instead of mutating the queue after a Unix client has
+/// already timed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Deadline(Instant);
+
+impl Deadline {
+    /// Starts a command deadline from `now` using [`wire::SERVER_TIMEOUT`].
+    fn start(now: Instant) -> Self {
+        Self(now + wire::SERVER_TIMEOUT)
+    }
+
+    fn expired_at(self, now: Instant) -> bool {
+        now >= self.0
+    }
 }
 
 impl Control {
@@ -185,17 +217,23 @@ impl Control {
     pub fn answer(
         &mut self,
         request: Request,
+        accepted: Instant,
         reply: oneshot::Sender<Reply>,
         cx: &mut Context<Self>,
     ) {
+        let deadline = Deadline::start(accepted);
+        if deadline.expired_at(Instant::now()) {
+            reply.send(Reply::Failed(Failure::TimedOut)).ok();
+            return;
+        }
         let answer = match request {
             Request::Playback(command) => self
                 .playback
                 .update(cx, |playback, cx| play(playback, command, cx)),
-            Request::Queue(command) => return self.queue(command, reply, cx),
-            Request::Playlists(command) => return self.playlists(command, reply, cx),
+            Request::Queue(command) => return self.queue(command, deadline, reply, cx),
+            Request::Playlists(command) => return self.playlists(command, deadline, reply, cx),
             Request::Provider(command) => return self.provider(command, reply, cx),
-            Request::Search(query) => return self.search(query, reply, cx),
+            Request::Search(query) => return self.search(query, deadline, reply, cx),
             Request::Session(command) => session(command, cx),
             Request::Lyrics => return lyrics(self.playback.read(cx), reply, cx),
             Request::Like(switch) => return self.like(switch, reply, cx),
@@ -272,6 +310,7 @@ impl Control {
     fn queue(
         &mut self,
         command: QueueCommand,
+        deadline: Deadline,
         reply: oneshot::Sender<Reply>,
         cx: &mut Context<Self>,
     ) {
@@ -305,12 +344,16 @@ impl Control {
                 return;
             }
         };
+        let target = QueueTarget {
+            placement,
+            deadline,
+        };
         if let [Item::Local { text, kind }] = items.as_slice() {
             let (text, kind) = (text.clone(), *kind);
-            return self.local(text, kind, placement, reply, cx);
+            return self.local(text, kind, target, reply, cx);
         }
         if !items.iter().any(|item| matches!(item, Item::Search { .. })) {
-            return self.enqueue(items, placement, reply, cx);
+            return self.enqueue(items, target, reply, cx);
         }
         // a search is queued alone, as the command line holds it to
         let Ok([Item::Search { text, kind }]) = <[Item; 1]>::try_from(items) else {
@@ -322,12 +365,20 @@ impl Control {
             kind: Some(kind),
             limit: 1,
         };
-        self.find(query, cx, move |this, found, cx| {
+        self.find(query, target.deadline, cx, move |this, found, cx| {
             let failure = match found.map(|hits| hits.into_iter().next()) {
                 Ok(Some(hit)) => {
-                    return this.enqueue(vec![Item::Link(hit.link)], placement, reply, cx);
+                    let client = this.session.read(cx).client();
+                    return this.fetch_into(
+                        vec![search_source(hit)],
+                        client,
+                        Shelf::Streaming,
+                        target,
+                        reply,
+                        cx,
+                    );
                 }
-                Ok(None) => Failure::NothingFound(text),
+                Ok(None) => Failure::NothingFound(failure_label(text)),
                 Err(failure) => failure,
             };
             reply.send(Reply::Failed(failure)).ok();
@@ -339,6 +390,7 @@ impl Control {
     fn playlists(
         &mut self,
         command: PlaylistCommand,
+        deadline: Deadline,
         reply: oneshot::Sender<Reply>,
         cx: &mut Context<Self>,
     ) {
@@ -394,6 +446,12 @@ impl Control {
             PlaylistCommand::List => unreachable!(),
         };
 
+        // Guest sets are public sources, never writable Musicat destinations.
+        if item.as_ref().is_some_and(|id| id.soundcloud_id().is_some()) {
+            reply.send(Reply::Failed(Failure::ReadOnlyPlaylist)).ok();
+            return;
+        }
+
         // These are the same conditions the library refuses a change under, so the reply says
         // busy rather than claiming an edit that never started.
         let blocked = {
@@ -412,57 +470,44 @@ impl Control {
                     let fetch_id = id.clone();
                     // `playlist_tracks` walks every page; `playlist` only returns the first one
                     // on providers that paginate, which would leave later copies behind.
-                    let fetch = Io::global(cx)
-                        .spawn(async move { client.playlist_tracks(&fetch_id).await });
+                    let fetch = Io::global(cx).spawn(async move {
+                        anyhow::Ok(
+                            run_before_deadline(deadline, client.playlist_tracks(&fetch_id)).await,
+                        )
+                    });
                     let key = self.issued;
                     self.issued += 1;
                     let task = cx.spawn(async move |this, cx| {
                         let fetched = join(fetch).await;
                         this.update(cx, |this, cx| {
-                            let wanted: HashSet<TrackId> =
-                                tracks.iter().map(TrackId::from).collect();
                             let rows = match fetched {
-                                // whole rows, so an Undo puts an outside song back as saved
-                                Ok(tracks) => Some(
-                                    tracks
-                                        .into_iter()
-                                        .filter(|track| {
-                                            track.id.as_ref().is_some_and(|id| wanted.contains(id))
-                                        })
-                                        .collect::<Vec<_>>(),
-                                ),
-                                Err(error) => {
+                                Ok(Ok(Ok(rows))) => Ok(removal_rows(&tracks, rows)),
+                                Ok(Err(timeout)) => Err(timeout),
+                                Ok(Ok(Err(error))) | Err(error) => {
                                     log::warn!(
                                         "control: cannot read a playlist before removing tracks: {error:#}"
                                     );
-                                    None
+                                    Err(Failure::Unfetched(failure_label(id)))
                                 }
                             };
-                            // The provider that answered the fetch may not be the one on duty
-                            // now, and the library writes with the account active at write time.
-                            let changed_account =
-                                this.library.read(cx).shelf_epoch(shelf) != epoch;
-                            // Without the exact rows the library would miscount repeated tracks
-                            // and undo only one copy, so refuse the edit instead.
-                            let answer = if changed_account {
-                                Reply::Failed(Failure::AccountChanged)
-                            } else {
-                                match rows {
-                                    Some(rows) if rows.is_empty() => {
-                                        Reply::Failed(Failure::NothingFound(tracks.join(" ")))
-                                    }
-                                    Some(rows) => {
-                                        let started = this.library.update(cx, |library, cx| {
-                                            library
-                                                .remove_songs_from_playlist(item.clone(), rows, cx)
-                                        });
-                                        match started {
-                                            true => Reply::Done,
-                                            false => Reply::Failed(Failure::Busy),
-                                        }
-                                    }
-                                    None => Reply::Failed(Failure::Unfetched(id)),
-                                }
+                            let session = match this.library.read(cx).shelf_epoch(shelf) == epoch {
+                                true => Ok(()),
+                                false => Err(Failure::AccountChanged),
+                            };
+                            // Count every stored copy for Undo, but never begin a late removal.
+                            let answer = match verify_before_mutation(
+                                deadline, Instant::now(), reply.is_closed(), session,
+                            ).and(rows) {
+                                Err(failure) => Reply::Failed(failure),
+                                Ok(rows) if rows.is_empty() => Reply::Failed(Failure::NothingFound(
+                                    tracks.into_iter().map(failure_label).collect::<Vec<_>>().join(" "),
+                                )),
+                                Ok(rows) => match this.library.update(cx, |library, cx| {
+                                    library.remove_songs_from_playlist(item, rows, cx)
+                                }) {
+                                    true => Reply::Done,
+                                    false => Reply::Failed(Failure::Busy),
+                                },
                             };
                             reply.send(answer).ok();
                             this.pending.remove(&key);
@@ -538,7 +583,7 @@ impl Control {
         &mut self,
         text: String,
         kind: Kind,
-        placement: Place,
+        target: QueueTarget,
         reply: oneshot::Sender<Reply>,
         cx: &mut Context<Self>,
     ) {
@@ -557,11 +602,13 @@ impl Control {
             .collect()
         };
         if sources.is_empty() {
-            reply.send(Reply::Failed(Failure::NothingFound(text))).ok();
+            reply
+                .send(Reply::Failed(Failure::NothingFound(failure_label(text))))
+                .ok();
             return;
         }
         let client = self.session.read(cx).local_client();
-        self.fetch_into(sources, client, Shelf::Local, placement, reply, cx);
+        self.fetch_into(sources, client, Shelf::Local, target, reply, cx);
     }
 
     /// Fetches every item at once and queues them together, in the order they were given. One
@@ -569,10 +616,14 @@ impl Control {
     fn enqueue(
         &mut self,
         items: Vec<Item>,
-        placement: Place,
+        target: QueueTarget,
         reply: oneshot::Sender<Reply>,
         cx: &mut Context<Self>,
     ) {
+        if items.is_empty() {
+            reply.send(Reply::Failed(Failure::Malformed)).ok();
+            return;
+        }
         let sources = items
             .into_iter()
             .map(|item| self.source(item, cx))
@@ -585,27 +636,47 @@ impl Control {
             }
         };
         let client = self.session.read(cx).client();
-        self.fetch_into(sources, client, Shelf::Streaming, placement, reply, cx);
+        self.fetch_into(sources, client, Shelf::Streaming, target, reply, cx);
     }
 
     /// Fetches what `sources` stand for, links through `client` of `shelf`, then places the
     /// tracks together and answers. One that fails refuses the whole command, so nothing is
-    /// queued half.
+    /// queued half, and work that passes `target.deadline` is stopped before mutating the queue.
     fn fetch_into(
         &mut self,
         sources: Vec<Source>,
         client: Option<Arc<dyn MusicApi>>,
         shelf: Shelf,
-        placement: Place,
+        target: QueueTarget,
         reply: oneshot::Sender<Reply>,
         cx: &mut Context<Self>,
     ) {
+        if target.deadline.expired_at(Instant::now()) || reply.is_closed() {
+            reply.send(Reply::Failed(Failure::TimedOut)).ok();
+            return;
+        }
+        let streaming_guard = match shelf == Shelf::Streaming
+            && sources
+                .iter()
+                .any(|source| matches!(source, Source::Link(_, _)))
+        {
+            true => self.streaming_session(cx),
+            false => None,
+        };
         let local = self.session.read(cx).local_provider();
+        let deadline = target.deadline;
         let fetch = Io::global(cx).spawn(async move {
             let fetches = sources
                 .into_iter()
                 .map(|source| fetch(source, &local, client.as_ref(), shelf));
-            anyhow::Ok(future::try_join_all(fetches).await)
+            let result = match run_before_deadline(deadline, future::try_join_all(fetches)).await {
+                Ok(result) => result,
+                Err(failure) => Err(Missed {
+                    failure,
+                    error: None,
+                }),
+            };
+            anyhow::Ok(result)
         });
         let key = self.issued;
         self.issued += 1;
@@ -614,8 +685,19 @@ impl Control {
             this.update(cx, |this, cx| {
                 let answer = match fetched {
                     Ok(Ok(batches)) => {
-                        this.place(batches, placement, cx);
-                        Reply::Done
+                        let still_active = match streaming_guard {
+                            Some(started) => this.verify_streaming(started, cx),
+                            None => Ok(()),
+                        };
+                        match verify_before_mutation(
+                            target.deadline,
+                            Instant::now(),
+                            reply.is_closed(),
+                            still_active,
+                        ) {
+                            Err(failure) => Reply::Failed(failure),
+                            Ok(()) => this.place(batches, target.placement, cx),
+                        }
                     }
                     Ok(Err(missed)) => {
                         if let Some(error) = &missed.error {
@@ -640,10 +722,11 @@ impl Control {
     fn search(
         &mut self,
         query: SearchQuery,
+        deadline: Deadline,
         reply: oneshot::Sender<Reply>,
         cx: &mut Context<Self>,
     ) {
-        self.find(query, cx, move |_, found, _| {
+        self.find(query, deadline, cx, move |_, found, _| {
             let answer = match found {
                 Ok(hits) => Reply::Value(Value::Hits(hits)),
                 Err(failure) => Reply::Failed(failure),
@@ -653,20 +736,29 @@ impl Control {
     }
 
     /// Searches the current provider the way the search page does, ranked against the library
-    /// alike, and hands `then` the hits that have a link to act on.
+    /// alike, and hands `then` the hits that can be acted on with the provider that ran it,
+    /// stopping at `deadline`.
     fn find(
         &mut self,
         query: SearchQuery,
+        deadline: Deadline,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Result<Vec<wire::Hit>, Failure>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.session.read(cx).client() else {
+        if deadline.expired_at(Instant::now()) {
+            return then(self, Err(Failure::TimedOut), cx);
+        }
+        let client = self.session.read(cx).client();
+        let started = self.streaming_session(cx);
+        let (Some(client), Some(started)) = (client, started) else {
             return then(self, Err(Failure::SignedOut), cx);
         };
         let fetch = {
             let client = client.clone();
             let asked = query.text.clone();
-            Io::global(cx).spawn(async move { anyhow::Ok(client.search_all(&asked).await) })
+            Io::global(cx).spawn(async move {
+                anyhow::Ok(run_before_deadline(deadline, client.search_all(&asked)).await)
+            })
         };
         let key = self.issued;
         self.issued += 1;
@@ -675,10 +767,14 @@ impl Control {
             this.update(cx, |this, cx| {
                 this.pending.remove(&key);
                 let found = match fetched {
-                    Ok(found) => this.hits(&query, found, client.as_ref(), cx),
+                    Ok(Ok(_)) if deadline.expired_at(Instant::now()) => Err(Failure::TimedOut),
+                    Ok(Ok(found)) => this
+                        .verify_streaming(started, cx)
+                        .and_then(|()| this.hits(&query, found, client.as_ref(), cx)),
+                    Ok(Err(failure)) => Err(failure),
                     Err(error) => {
                         log::warn!("control: cannot search: {error:#}");
-                        Err(Failure::Unfetched(query.text.clone()))
+                        Err(Failure::Unfetched(failure_label(query.text.clone())))
                     }
                 };
                 then(this, found, cx);
@@ -703,7 +799,7 @@ impl Control {
         {
             log::warn!("control: cannot search: {error:#}");
             noted(error, cx);
-            return Err(Failure::Unfetched(query.text.clone()));
+            return Err(Failure::Unfetched(failure_label(query.text.clone())));
         }
         let Found {
             tracks,
@@ -722,17 +818,32 @@ impl Control {
             &[library.tracks()],
             &[library.albums()],
             &[library.playlists()],
-            &[],
             &catalog,
             &HashMap::new(),
             &query.text,
         );
         Ok(ranked
             .into_iter()
-            .filter_map(|hit| wire_hit(hit, client))
+            .filter_map(|hit| wire_hit(hit, |kind, id| client.share_url(kind, id)))
             .filter(|hit| query.kind.is_none_or(|kind| hit.kind == kind))
             .take(query.limit.into())
             .collect())
+    }
+
+    /// The active streaming provider and its library account generation, when one is chosen.
+    fn streaming_session(&self, cx: &App) -> Option<StreamingSession> {
+        let provider = self.session.read(cx).provider_slug()?;
+        let epoch = self.session.read(cx).streaming_epoch()?;
+        Some(StreamingSession { provider, epoch })
+    }
+
+    /// Refuses a pending streaming search or fetch if the active provider or account changed.
+    fn verify_streaming(&self, started: StreamingSession, cx: &App) -> Result<(), Failure> {
+        let session = self.session.read(cx);
+        let current = self.streaming_session(cx);
+        verify_streaming_session(started, current, session.client().is_some(), |slug| {
+            session.account(slug).map_or(slug, |(name, _)| name)
+        })
     }
 
     /// Lists the providers or tells the current one at once. A switch answers once the session
@@ -821,31 +932,30 @@ impl Control {
             Item::Search { .. } | Item::Local { .. } => return Err(Failure::Malformed),
         };
         let session = self.session.read(cx);
-        let Some((slug, linked)) = session.read_link(&link) else {
+        let parsed = session.read_link(&link);
+        let link = failure_label(link);
+        let Some((slug, linked)) = parsed else {
             return Err(Failure::Unqueueable(link));
         };
-        let current = session.provider_slug().ok_or(Failure::SignedOut)?;
-        if slug != current {
-            let name = |slug: &'static str| session.account(slug).map_or(slug, |(name, _)| name);
-            return Err(Failure::OtherProvider {
-                link: name(slug).to_owned(),
-                current: name(current).to_owned(),
-            });
-        }
-        if session.client().is_none() {
-            return Err(Failure::SignedOut);
-        }
+        verify_provider(
+            slug,
+            session.provider_slug(),
+            session.client().is_some(),
+            |slug| session.account(slug).map_or(slug, |(name, _)| name),
+        )?;
         match linked {
-            Linked::Track(_) | Linked::Album(_) | Linked::Playlist(_) | Linked::Artist(_) => {
-                Ok(Source::Link(link, linked))
-            }
-            Linked::User(_) | Linked::Jam(_) | Linked::Short => Err(Failure::Unqueueable(link)),
+            Linked::Guest(_)
+            | Linked::Track(_)
+            | Linked::Album(_)
+            | Linked::Playlist(_)
+            | Linked::Artist(_) => Ok(Source::Link(link, linked)),
+            Linked::User(_) | Linked::Short => Err(Failure::Unqueueable(link)),
         }
     }
 
     /// Plays or queues what was fetched in one go, so the items keep their order and one toast
     /// tells of them. A lone collection keeps its origin, several mixed ones have none.
-    fn place(&self, batches: Vec<Batch>, placement: Place, cx: &mut App) {
+    fn place(&self, batches: Vec<Batch>, placement: Place, cx: &mut App) -> Reply {
         let (tracks, origin) = match <[Batch; 1]>::try_from(batches) {
             Ok([batch]) => (batch.tracks, batch.origin),
             Err(batches) => (
@@ -853,22 +963,42 @@ impl Control {
                 None,
             ),
         };
-        if tracks.is_empty() {
-            return;
-        }
-        // with nothing playing the tracks start by themselves, so only a queue that already
-        // plays is skipped forward into them
-        let playing = self.playback.read(cx).steered(cx).is_some()
-            || Sonora::global(cx).queue.read(cx).current().is_some();
-        self.playback.update(cx, |playback, cx| match placement {
-            Place::Now => {
-                playback.insert_all(tracks, 0, origin, cx);
-                if playing {
-                    playback.next(cx);
-                }
-            }
+        let Some(first) = tracks.first() else {
+            return Reply::Failed(Failure::Malformed);
+        };
+        let label = failure_label(first.name.clone());
+        let accepted = self.playback.update(cx, |playback, cx| match placement {
+            Place::Now => playback.play_queued(tracks, origin, cx),
             Place::Queue(placement) => playback.enqueue_tracks(tracks, origin, placement, cx),
         });
+        match accepted {
+            true => Reply::Done,
+            false => Reply::Failed(Failure::Unqueueable(label)),
+        }
+    }
+}
+
+/// Keep original rows and every occurrence for the removal count and Undo.
+fn removal_rows(requested: &[String], rows: Vec<Track>) -> Vec<Track> {
+    let wanted: HashSet<_> = requested
+        .iter()
+        .map(|text| TrackId::from(text).membership_key().into_owned())
+        .collect();
+    rows.into_iter()
+        .filter(|row| {
+            row.id
+                .as_ref()
+                .is_some_and(|id| wanted.contains(id.membership_key().as_ref()))
+        })
+        .collect()
+}
+
+/// Private shares can carry secrets in either the path or the query.
+/// Keep the address for resolution only, never for the CLI diagnostic.
+fn failure_label(text: String) -> String {
+    match music::link::soundcloud(&text) {
+        true => "SoundCloud link".into(),
+        false => text,
     }
 }
 
@@ -977,11 +1107,24 @@ fn typed(ids: Vec<String>) -> Vec<TrackId> {
     ids.into_iter().map(TrackId::from).collect()
 }
 
-/// A search hit as the command line lists it, or `None` for one with no link to act on, as an
-/// artist drawn from a track that names no id or a radio station.
-fn wire_hit(hit: Hit, client: &dyn MusicApi) -> Option<wire::Hit> {
+/// CLI hits normally need a link. A guest hit already identifies its public recording
+/// or collection even when its permalink was omitted or evicted.
+fn wire_hit(hit: Hit, share: impl FnOnce(MediaKind, &str) -> Option<String>) -> Option<wire::Hit> {
+    let guest = match &hit {
+        Hit::Song(track) => {
+            track.playable
+                && matches!(
+                    &track.id,
+                    Some(TrackId::Outside(song))
+                        if song.service == music::SOUNDCLOUD
+                            && music::soundcloud_track(&song.id).is_some()
+                )
+        }
+        Hit::Album(album) => album.id.soundcloud_id().is_some(),
+        Hit::Artist(artist) => artist.id.as_ref().and_then(ItemId::soundcloud_id).is_some(),
+        Hit::Playlist(playlist) => playlist.id.soundcloud_id().is_some(),
+    };
     let (kind, media, id, title, by, duration) = match hit {
-        Hit::Station(_) => return None,
         Hit::Song(track) => (
             Kind::Song,
             MediaKind::Track,
@@ -1015,7 +1158,7 @@ fn wire_hit(hit: Hit, client: &dyn MusicApi) -> Option<wire::Hit> {
             None,
         ),
     };
-    let link = client.share_url(media, &id)?;
+    let link = share(media, &id).or_else(|| guest.then(String::new))?;
     Some(wire::Hit {
         kind,
         id,
@@ -1024,6 +1167,94 @@ fn wire_hit(hit: Hit, client: &dyn MusicApi) -> Option<wire::Hit> {
         duration,
         link,
     })
+}
+
+/// A search has already identified the recording. Queue its id directly so a renamed or
+/// reused public permalink cannot change what plays between search and playback.
+fn search_source(hit: wire::Hit) -> Source {
+    let linked = match hit.kind {
+        Kind::Song => Linked::Track(hit.id),
+        Kind::Album => Linked::Album(hit.id),
+        Kind::Artist => Linked::Artist(hit.id),
+        Kind::Playlist => Linked::Playlist(hit.id),
+    };
+    Source::Link(
+        if hit.link.is_empty() {
+            hit.title
+        } else {
+            hit.link
+        },
+        linked,
+    )
+}
+
+/// Checks that streaming provider `expected` is still active and signed in, refusing with the same
+/// failure `source` gives when signed out or switched to another provider.
+fn verify_provider(
+    expected: &'static str,
+    current: Option<&'static str>,
+    has_client: bool,
+    name: impl Fn(&'static str) -> &'static str,
+) -> Result<(), Failure> {
+    let current = current.ok_or(Failure::SignedOut)?;
+    if expected != current {
+        return Err(Failure::OtherProvider {
+            link: name(expected).to_owned(),
+            current: name(current).to_owned(),
+        });
+    }
+    if !has_client {
+        return Err(Failure::SignedOut);
+    }
+    Ok(())
+}
+
+/// Checks that the active streaming provider and its account generation still match `started`,
+/// refusing with `OtherProvider`, `SignedOut` or `AccountChanged` when they drifted.
+fn verify_streaming_session(
+    started: StreamingSession,
+    current: Option<StreamingSession>,
+    has_client: bool,
+    name: impl Fn(&'static str) -> &'static str,
+) -> Result<(), Failure> {
+    verify_provider(
+        started.provider,
+        current.map(|now| now.provider),
+        has_client,
+        name,
+    )?;
+    if current.is_some_and(|now| now.epoch != started.epoch) {
+        return Err(Failure::AccountChanged);
+    }
+    Ok(())
+}
+
+/// Checks immediately before a queue or playlist change that `deadline` has not passed, the caller is
+/// still waiting on its reply channel, and any streaming session guard still holds.
+fn verify_before_mutation(
+    deadline: Deadline,
+    now: Instant,
+    reply_closed: bool,
+    streaming: Result<(), Failure>,
+) -> Result<(), Failure> {
+    if deadline.expired_at(now) || reply_closed {
+        return Err(Failure::TimedOut);
+    }
+    streaming
+}
+
+/// Runs `work` up to the absolute `deadline`, cancelling it with [`Failure::TimedOut`] when the
+/// deadline is reached or already passed.
+async fn run_before_deadline<F, T>(deadline: Deadline, work: F) -> Result<T, Failure>
+where
+    F: Future<Output = T>,
+{
+    if deadline.expired_at(Instant::now()) {
+        return Err(Failure::TimedOut);
+    }
+    tokio::time::timeout_at(deadline.0.into(), work)
+        .await
+        .map_err(|_| Failure::TimedOut)
 }
 
 /// Whether the session is on `slug` and usable, offline counting since the account is kept.
@@ -1285,7 +1516,7 @@ fn search_kind(kind: Kind) -> search::Kind {
     }
 }
 
-/// What a local match plays or queues: a song or a station as it is, an album, artist or
+/// What a local match plays or queues: a song as it is, an album, artist or
 /// playlist fetched from the local provider. An artist without an id has nothing to fetch.
 fn local_source(hit: Hit) -> Option<Source> {
     match hit {
@@ -1302,7 +1533,6 @@ fn local_source(hit: Hit) -> Option<Source> {
             playlist.name,
             Linked::Playlist(playlist.id.to_string()),
         )),
-        Hit::Station(station) => Some(Source::Track(Box::new(station.track()))),
     }
 }
 
@@ -1355,7 +1585,7 @@ async fn fetch(
                 origin: None,
             });
         }
-        Source::Link(link, linked) => (link, linked),
+        Source::Link(link, linked) => (failure_label(link), linked),
     };
     let Some(client) = client else {
         return Err(Missed {
@@ -1363,6 +1593,13 @@ async fn fetch(
             error: None,
         });
     };
+    let linked = linked
+        .resolve(client.as_ref())
+        .await
+        .ok_or_else(|| Missed {
+            failure: Failure::Unfetched(link.clone()),
+            error: None,
+        })?;
     let fetched = match linked {
         Linked::Track(id) => client.track(&id).await.map(|track| Batch {
             tracks: vec![track],
@@ -1397,20 +1634,36 @@ async fn fetch(
                 }
             })
         }
-        Linked::User(_) | Linked::Jam(_) | Linked::Short => {
+        Linked::Guest(_) | Linked::User(_) | Linked::Short => {
             return Err(Missed {
                 failure: Failure::Unqueueable(link),
                 error: None,
             });
         }
     };
-    fetched.map_err(|error| {
-        log::warn!("control: cannot fetch {link}: {error:#}");
-        Missed {
-            failure: Failure::Unfetched(link),
-            error: Some(error),
+    non_empty_batch(link, fetched)
+}
+
+/// Turns a fetched link batch into a failure when the fetch failed or resolved to no playable
+/// tracks, so an empty collection never reports success to the command line.
+fn non_empty_batch(link: String, fetched: anyhow::Result<Batch>) -> Result<Batch, Missed> {
+    let batch = match fetched {
+        Ok(batch) => batch,
+        Err(error) => {
+            log::warn!("control: cannot fetch {link}: {error:#}");
+            return Err(Missed {
+                failure: Failure::Unfetched(link),
+                error: Some(error),
+            });
         }
-    })
+    };
+    if batch.tracks.is_empty() {
+        return Err(Missed {
+            failure: Failure::Unqueueable(link),
+            error: None,
+        });
+    }
+    Ok(batch)
 }
 
 #[cfg(test)]
@@ -1418,6 +1671,153 @@ mod tests {
     use music::{LyricsLine, RomanizedText};
 
     use super::*;
+
+    #[test]
+    fn cli_removal_matches_equivalent_ids_and_keeps_every_stored_row() {
+        let legacy = TrackId::outside(music::SOUNDCLOUD, "soundcloud:tracks:42");
+        let numeric = TrackId::outside(music::SOUNDCLOUD, "42");
+        for asked in [&legacy, &numeric] {
+            let rows = [
+                legacy.clone(),
+                TrackId::Provider("42".into()),
+                numeric.clone(),
+            ]
+            .into_iter()
+            .map(|id| Track {
+                id: Some(id),
+                ..Default::default()
+            })
+            .collect();
+            let kept = removal_rows(&[asked.to_string()], rows);
+            assert_eq!(
+                kept.into_iter().filter_map(|t| t.id).collect::<Vec<_>>(),
+                [legacy.clone(), numeric.clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn private_links_never_appear_in_queue_failure_labels() {
+        for url in [
+            "https://soundcloud.com/user/title?secret_token=private",
+            "https://m.soundcloud.com/user/song/s-private",
+            "https://on.soundcloud.com/private",
+        ] {
+            assert_eq!(failure_label(url.to_owned()), "SoundCloud link");
+        }
+        assert_eq!(failure_label("song".into()), "song");
+    }
+
+    #[test]
+    fn soundcloud_only_search_queues_the_exact_outside_recording() {
+        let id = TrackId::outside(music::SOUNDCLOUD, "42");
+        let track = Track {
+            id: Some(id.clone()),
+            name: "Live set".into(),
+            playable: true,
+            ..Track::default()
+        };
+        let link = "https://soundcloud.com/artist/live-set";
+        let hit = wire_hit(Hit::Song(Box::new(track)), |kind, text| {
+            assert!(matches!(kind, MediaKind::Track));
+            assert_eq!(TrackId::from(text), id);
+            Some(link.to_owned())
+        })
+        .unwrap();
+        let Source::Link(url, Linked::Track(queued)) = search_source(hit) else {
+            panic!("expected a single playable recording")
+        };
+        assert_eq!(url, link);
+        assert_eq!(TrackId::from(queued), id);
+    }
+
+    #[test]
+    fn a_missing_permalink_does_not_drop_a_playable_guest_hit() {
+        let id = TrackId::outside(music::SOUNDCLOUD, "42");
+        let song = |playable| {
+            Hit::Song(Box::new(Track {
+                id: Some(id.clone()),
+                name: "Live set".into(),
+                playable,
+                ..Track::default()
+            }))
+        };
+        assert!(wire_hit(song(false), |_, _| None).is_none());
+        let hit = wire_hit(song(true), |_, _| None).unwrap();
+        assert!(hit.link.is_empty());
+        let Source::Link(label, Linked::Track(queued)) = search_source(hit) else {
+            panic!("expected a single playable recording")
+        };
+        assert_eq!(label, "Live set");
+        assert_eq!(TrackId::from(queued), id);
+    }
+
+    #[test]
+    fn empty_fetched_collections_fail_instead_of_reporting_done() {
+        let link = "https://soundcloud.com/artist/sets/empty".to_owned();
+        let empty = Batch {
+            tracks: Vec::new(),
+            origin: Some(Origin::playlist(ItemId::soundcloud("99"))),
+        };
+        let Err(missed) = non_empty_batch(link.clone(), Ok(empty)) else {
+            panic!("expected empty collection to be refused");
+        };
+        assert_eq!(missed.failure, Failure::Unqueueable(link));
+        assert!(missed.error.is_none());
+    }
+
+    #[test]
+    fn pending_search_queue_refuses_when_active_provider_or_account_changes() {
+        let started = StreamingSession {
+            provider: "musicat-account",
+            epoch: 3,
+        };
+        let name = |slug: &'static str| match slug {
+            "musicat-account" => "Musicat",
+            "youtube" => "YouTube Music",
+            other => other,
+        };
+
+        assert_eq!(
+            verify_streaming_session(started, Some(started), true, name),
+            Ok(())
+        );
+        assert_eq!(
+            verify_streaming_session(
+                started,
+                Some(StreamingSession {
+                    provider: "youtube",
+                    epoch: 4,
+                }),
+                true,
+                name,
+            ),
+            Err(Failure::OtherProvider {
+                link: "Musicat".to_owned(),
+                current: "YouTube Music".to_owned(),
+            })
+        );
+        assert_eq!(
+            verify_streaming_session(started, None, false, name),
+            Err(Failure::SignedOut)
+        );
+        assert_eq!(
+            verify_streaming_session(started, Some(started), false, name),
+            Err(Failure::SignedOut)
+        );
+        assert_eq!(
+            verify_streaming_session(
+                started,
+                Some(StreamingSession {
+                    provider: "musicat-account",
+                    epoch: 4,
+                }),
+                true,
+                name,
+            ),
+            Err(Failure::AccountChanged)
+        );
+    }
 
     #[test]
     fn queue_position_one_uses_the_next_placement() {
@@ -1535,5 +1935,53 @@ mod tests {
         assert!(!favorite_target(true, Switch::Off));
         assert!(favorite_target(false, Switch::Toggle));
         assert!(!favorite_target(true, Switch::Toggle));
+    }
+
+    #[tokio::test]
+    async fn a_search_cannot_restart_the_fetch_budget() {
+        let deadline = Deadline(Instant::now() + Duration::from_millis(10));
+        let fetched = run_before_deadline(deadline, std::future::pending::<()>()).await;
+        assert_eq!(fetched, Err(Failure::TimedOut));
+        let late: Result<(), _> =
+            run_before_deadline(deadline, async { panic!("expired fetch ran") }).await;
+        assert_eq!(late, Err(Failure::TimedOut));
+    }
+
+    #[test]
+    fn queue_and_playlist_changes_refuse_expired_or_closed_requests() {
+        let now = Instant::now();
+        let deadline = Deadline::start(now);
+        assert!(deadline.0 < now + wire::CLIENT_TIMEOUT);
+
+        assert_eq!(
+            verify_before_mutation(deadline, now + Duration::from_secs(1), false, Ok(())),
+            Ok(())
+        );
+        assert_eq!(
+            verify_before_mutation(deadline, now + wire::SERVER_TIMEOUT, false, Ok(())),
+            Err(Failure::TimedOut)
+        );
+        assert_eq!(
+            verify_before_mutation(
+                deadline,
+                now + wire::SERVER_TIMEOUT + Duration::from_millis(1),
+                false,
+                Ok(()),
+            ),
+            Err(Failure::TimedOut)
+        );
+        assert_eq!(
+            verify_before_mutation(deadline, now + Duration::from_secs(1), true, Ok(())),
+            Err(Failure::TimedOut)
+        );
+        assert_eq!(
+            verify_before_mutation(
+                deadline,
+                now + Duration::from_secs(1),
+                false,
+                Err(Failure::AccountChanged),
+            ),
+            Err(Failure::AccountChanged)
+        );
     }
 }

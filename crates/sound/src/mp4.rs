@@ -62,16 +62,15 @@ impl Remote {
         self
     }
 
-    /// What a seek past `main`, the download of track `id`, fetches the file through, with the
+    /// What a seek past `main` fetches the file through, with the
     /// credentials of the range requests. `None` for a file no seek can enter part way.
     pub fn file(
         self,
         name: &'static str,
-        id: &str,
         http: reqwest::Client,
         main: &Stream,
     ) -> Option<Arc<File>> {
-        let reach = Reach::new(name, id, move |_| {
+        let reach = Reach::new(name, move |_| {
             let authorization = self
                 .authorization
                 .iter()

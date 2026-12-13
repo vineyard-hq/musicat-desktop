@@ -15,8 +15,8 @@ playback:
           - crates/sound/src/sink.rs
           - crates/sound/src/equalizer/**
           - crates/sound/src/spectrum/**
-          - crates/spotify/src/playback.rs
-          - crates/spotify/src/sink.rs
+          - crates/sound/src/hls/**
+          - crates/soundcloud/src/playback.rs
           - crates/state/src/playback.rs
           - crates/views/src/shared/visualizer.rs
 
@@ -96,19 +96,13 @@ ui:
           - crates/views/src/chrome/toasts.rs
           - crates/views/src/shells/workspace.rs
 
-spotify:
+soundcloud:
   - changed-files:
-      - any-glob-to-any-file:
-          - crates/spotify/**
-          - crates/soloist/**
+      - any-glob-to-any-file: crates/soundcloud/**
 
 youtube:
   - changed-files:
       - any-glob-to-any-file: crates/youtube/**
-
-subsonic:
-  - changed-files:
-      - any-glob-to-any-file: crates/subsonic/**
 
 local:
   - changed-files:

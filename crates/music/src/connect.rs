@@ -7,6 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+/// The receiver queues each upcoming song individually after starting the first.
+pub const CAST_UPCOMING_LIMIT: usize = 50;
+
 /// The collection a track plays from, as far as the remote end needs to know it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Collection {
@@ -27,20 +30,6 @@ pub enum Repeat {
     Off,
     All,
     One,
-}
-
-/// How the app is named on the account's device list.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Naming {
-    /// The app's name alone.
-    App,
-    /// The app's name and the computer's.
-    #[default]
-    AppOnComputer,
-    /// The computer's name alone.
-    Computer,
-    /// A name the listener chose. An empty one falls back to the app's name and the computer's.
-    Custom(String),
 }
 
 /// A particular occurrence of a provider track in the queue, stable as it moves through playback.
@@ -238,42 +227,6 @@ pub struct Pairing {
     pub jkt: String,
 }
 
-/// One person in a group session.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct JamMember {
-    /// What the provider goes by to name the person, as removing them does.
-    pub id: String,
-    /// The account name, which songs they queue name them by when it differs from `id`.
-    pub username: String,
-    pub name: String,
-    /// The address of their picture, when they have one.
-    pub image: Option<String>,
-    /// Whether they own the session.
-    pub host: bool,
-    /// Whether they are the listener.
-    pub you: bool,
-}
-
-/// A group listening session the listener has joined, in which the host's playback plays here
-/// too.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Jam {
-    /// Everyone in it, the listener too, in the order the provider lists them.
-    pub members: Vec<JamMember>,
-    /// Whether the listener owns the session, which leaving ends for everyone.
-    pub owner: bool,
-    /// The link that invites others, when the listener owns the session.
-    pub link: Option<String>,
-}
-
-/// A group session a link names, read before the listener joins it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Invite {
-    /// The link to join it by, which needs no lookup of its own.
-    pub link: String,
-    pub jam: Jam,
-}
-
 pub enum Event {
     Command(Command),
     Roster(Roster),
@@ -292,31 +245,21 @@ pub enum Event {
         track: String,
         liked: bool,
     },
-    /// The group session changed: joined, updated, or `None` once it ended or was left.
-    Jam(Option<Jam>),
-    /// What `Request::Peek` found, or `None` when the link names no group session.
-    Invite(Option<Invite>),
     /// Handing playback to the device with this id failed.
     TransferFailed(String),
-    /// Starting or joining a group session failed.
-    JamFailed,
-    /// Leaving or ending the group session failed. The session as it stands follows as a `Jam`.
-    LeaveFailed,
 }
 
-/// Whether the app joins the device list or only follows the account's playback.
+/// Whether the app joins the device network.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
     Off,
-    Observe,
     Publish,
 }
 
 /// Requests sent to the provider's worker; replies arrive through `Event`.
 pub enum Request {
     Mode(Mode),
-    Rename(Naming),
     /// Publishing claims playback, so only listener-initiated playback should be reported.
     Publish(Option<std::sync::Arc<Snapshot>>),
     Transfer(String),
@@ -327,18 +270,11 @@ pub enum Request {
         track: QueuedTrack,
         forward: bool,
     },
-    Join(String),
-    Peek(String),
-    Start,
-    Leave,
-    Kick(String),
 }
 
 /// A provider-independent channel to the device worker. Dropping the last handle ends it.
 pub struct Connect {
     device: String,
-    /// Whether the network has group sessions to start and join.
-    jams: bool,
     queue_jump: bool,
     requests: UnboundedSender<Request>,
     events: Mutex<Option<UnboundedReceiver<Event>>>,
@@ -352,7 +288,6 @@ impl Connect {
         (
             Self {
                 device,
-                jams: true,
                 queue_jump: false,
                 requests,
                 events: Mutex::new(Some(events)),
@@ -375,12 +310,6 @@ impl Connect {
         &self.device
     }
 
-    /// Marks a network that has no group sessions, so the app offers none.
-    pub fn without_jams(mut self) -> Self {
-        self.jams = false;
-        self
-    }
-
     pub fn with_queue_jump(mut self) -> Self {
         self.queue_jump = true;
         self
@@ -388,9 +317,5 @@ impl Connect {
 
     pub fn queue_jump(&self) -> bool {
         self.queue_jump
-    }
-
-    pub fn jams(&self) -> bool {
-        self.jams
     }
 }

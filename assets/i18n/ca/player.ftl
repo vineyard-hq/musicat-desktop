@@ -31,35 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = Temps restant: { $time }
 devices-this-computer = Aquest ordinador
 devices-connecting = S'està connectant…
-devices-jam-join = Uneix-te a una Jam…
-devices-jam-join-title = Uneix-te a una Jam
-devices-jam-join-detail = Enganxa l'enllaç que t'han compartit
-devices-jam-link-hint = Enllaç de la Jam
-devices-jam-start = Inicia una Jam
-devices-jam-copy = Copia l'enllaç de la Jam
-devices-jam-code-menu = Mostra el codi QR
-devices-jam-code-title = Escaneja el codi per unir-te a la Jam de { $host }
-devices-jam-code-title-anonymous = Escaneja el codi per unir-te a la Jam
-devices-jam-code-close = Tanca
-devices-jam-leave = Surt de la Jam
-devices-jam-end = Finalitza la Jam
 devices-jam-host = Amfitrió
 devices-jam-you = Tu
 devices-jam-remove = Expulsa
-devices-jam-people = { $count ->
-    [one] { $count } persona en aquesta Jam
-   *[other] { $count } persones en aquesta Jam
-}
 devices-jam-remove-member = Expulsa { $name }
-devices-jam-invite-title = Vols unir-te a la Jam de { $host }?
-devices-jam-invite-title-anonymous = Vols unir-te a aquesta Jam?
-devices-jam-invite-detail = { $count ->
-    [one] Ja hi ha { $count } persona en aquesta Jam.
-   *[other] Ja hi ha { $count } persones en aquesta Jam.
-}
-devices-jam-invite-join = Uneix-t'hi
 player-sessions = Sessions
-devices-spotify-jams = Jams de Spotify
 devices-session-start = Inicia una sessió
 devices-session-join = Uneix-te a una sessió…
 devices-session-join-title = Uneix-te a una sessió

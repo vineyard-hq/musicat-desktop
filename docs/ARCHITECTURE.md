@@ -2,7 +2,7 @@
 
 Musicat is a Rust desktop app built with [GPUI](https://github.com/zed-industries/zed).
 Your Musicat account holds your playlists and library. The player browses and streams
-YouTube Music as a guest. Only the Musicat account requires sign-in.
+YouTube Music and SoundCloud as a guest. Only the Musicat account requires sign-in.
 
 ## Where to start
 
@@ -24,15 +24,26 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
 1. **Sign in.** The app opens the system browser. A temporary listener on this computer
    receives the result. The client gets the account from `GET /me` and keeps a refresh token
    in the operating system’s keychain for the next launch.
-2. **Browse.** The Musicat session uses a guest YouTube Music session for Home, search,
-   artist and album pages, public playlists and radio. It sends Musicat playlist IDs only
-   to Musicat. The guest session never receives the Musicat access token.
+2. **Browse.** Home comes from YouTube Music. Search combines its results with a
+   SoundCloud guest catalogue. Public SoundCloud links resolve directly, including
+   `soundcloud.com/<user>/likes`. Open an artist, set or likes list and choose **Create playlist**
+   to copy playable tracks into Musicat. Artist imports follow public uploads beyond
+   the preview. Uploads and likes support up to 5,000 distinct playable songs across
+   128 pages. Sets fetch up to 5,000 missing track details in batches of 50. Imports
+   that exceed those limits stop with an error. Neither guest receives Musicat credentials.
+   The Musicat API accepts both sources in playlists. Hearts, follows and cross-device
+   playback sync are limited to YouTube Music by the current API.
 3. **Play.** A view requests playback through `state::Playback`. On a Musicat account, the
    account-scoped YouTube Music guest engine (`scoped_guest_playback`) plays from the
    account’s encrypted vault shelf when cached or downloaded, and streams anonymously when
    online. When offline, `BrowserProvider::offline_playback` opens a no-network scoped
-   engine that plays only that account’s kept tracks. SoundCloud entries in saved playlists
-   can be moved or removed but cannot be played.
+   engine that plays only that account’s kept tracks. SoundCloud tracks keep their outside IDs
+   through the queue and playlist edits. The outside playback route unwraps only their
+   own IDs for a separate instance of the shared engine. It prefers clear AAC 160 HLS,
+   then other clear formats of the same track. HLS seeks use segment timestamps,
+   with bounded prefetch and an in-memory cache. No SoundCloud download is kept.
+   A song pin plays the selected recording first, then adds related tracks. Each load
+   returns a request ID so a delayed end event cannot advance a replay of the same song.
 4. **Sign out.** After confirmation, [`Session`](../crates/state/src/session.rs) sets the
    queue aside for that account and returns to the welcome screen. The app blocks further
    writes from both playback engines. Cleanup continues even if keychain removal fails.
@@ -154,7 +165,7 @@ to local-only mode without deleting remote data.
   `PATCH` every ~25 s while playing and on pause or seek. If a position update conflicts
   with another device’s progress, the client keeps the other device’s position.
 - **Exclusions.** Only eligible YouTube Music catalog tracks travel through sync; local
-  files, radio stations, live streams, outside tracks, autoplay suggestions, playlist
+  files, live streams, outside tracks, autoplay suggestions, playlist
   origins, private or credentialed artwork URLs and remote-steered sessions are excluded.
 
 ## Local development

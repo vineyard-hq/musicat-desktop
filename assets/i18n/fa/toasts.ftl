@@ -73,11 +73,7 @@ toast-open-all-failed = { $count ->
 }
 toast-open-some-failed = برخی فایل‌ها باز نشدند
 toast-keys-error = خطای کلید پخش
-toast-keys-refused = ممکن است Spotify اینجا کار نکند
 toast-why = چرا؟
-toast-soloist-refused = Soloist دیگر نمی‌تواند وارد شود
-toast-soloist-ready = Spotify حالا از طریق Soloist پخش می‌شود
-toast-soloist-remove-failed = Soloist حذف نشد
 toast-sign-in-to-play = { $name } فقط برای کاربر واردشده پخش می‌شود
 toast-plan-refused = { $name } فقط با طرح پولی موسیقی پخش می‌کند
 toast-plan-upgrade = مشاهدهٔ طرح‌ها
@@ -88,12 +84,9 @@ toast-track-unplayable = { $name } قابل پخش نیست
 toast-playback-stopped = پخش متوقف شد، چون چند آهنگ پشت سر هم پخش نشدند
 toast-track-timed-out = { $name } به‌موقع پاسخ نداد. اتصال خود را بررسی کنید
 toast-playback-timed-out = پس از اینکه چند آهنگ پشت سر هم پخش نشدند، پخش متوقف شد. آخرین آهنگ به‌موقع پخش نشد، پس اتصال خود را بررسی کنید
-toast-widevine-failed = پخش ناموفق بود
-toast-widevine-borrowed = به‌روزرسانی Widevine را امتحان کنید
 toast-throttled = { $name } فعلاً پخش را محدود کرده است. لحظه‌ای دیگر دوباره تلاش می‌شود
 toast-still-throttled = { $name } هنوز پخش را محدود می‌کند. برای تلاش دوباره دکمه پخش را بزنید
 toast-network-blocked = { $name } از شبکهٔ شما اتصال نمی‌پذیرد. اگر VPN استفاده می‌کنید، سرور دیگری را امتحان کنید یا آن را خاموش کنید
-toast-subsonic-library-failed = انتخاب کتابخانه ذخیره نشد
 toast-library-add-failed = { $name } به کتابخانه شما اضافه نشد
 toast-library-remove-failed = { $name } از کتابخانه شما حذف نشد
 toast-library-added = به کتابخانه شما اضافه شد
@@ -139,12 +132,6 @@ toast-output-default-failed = نمی‌توان دستگاه پیش‌فرض س�
 toast-output-direct-failed = نمی‌توان مستقیم روی دستگاه پخش کرد
 toast-output-rate-failed = نمی‌توان نرخ نمونه‌برداری دستگاه را تغییر داد
 toast-library-pin-failed = سنجاق به‌روز نشد.
-toast-jam-unreadable = این پیوند به یک Jam نمی‌رسد که بتوان به آن پیوست.
-toast-jam-needs-connect = برای پیوستن به Jam، در تنظیمات «نمایش به‌عنوان دستگاه Spotify» را روشن کنید
-toast-jam-failed = Jam شروع یا پیوستن به آن ممکن نشد.
-toast-jam-ended = Jam به پایان رسید
-toast-jam-left = شما Jam را ترک کردید
-toast-jam-leave-failed = Jam پایان یا ترک آن ممکن نشد.
 toast-session-needs-provider = برای شروع Session، وارد یک سرویس پخش شوید.
 toast-session-not-found = هیچ Sessionای با این کد وجود ندارد.
 toast-session-provider = این Session از { $name } پخش می‌شود. برای پیوستن به آن وارد { $name } شوید.
@@ -202,9 +189,6 @@ toast-theme-delete-failed = نمی‌توان { $name } را حذف کرد
 toast-code-copied = کد کپی شد
 toast-settings-save-failed = تنظیمات ذخیره نشد
 toast-settings-overwritten = settings.json روی دیسک تغییر کرد، پس آخرین تغییر شما ذخیره نشد
-toast-widevine-download-failed = Widevine دانلود نشد
-toast-widevine-install-failed = Widevine نصب نشد
-toast-widevine-remove-failed = Widevine حذف نشد
 toast-library-scanned =
     { $count ->
         [one] کتابخانه بررسی شد، { $count } آهنگ پیدا شد
@@ -217,16 +201,6 @@ toast-scan-issues = { $count ->
     }
 toast-folder-removed = { $name } حذف شد
 toast-folder-missing = { $name } دیگر روی دیسک نیست
-toast-station-not-saved = ایستگاه رادیویی ذخیره نشد
-toast-station-not-removed = ایستگاه رادیویی حذف نشد
-toast-stations-imported = { $count ->
-    [one] { $count } ایستگاه رادیویی وارد شد
-   *[other] { $count } ایستگاه رادیویی وارد شد
-}
-toast-stations-none-found = در این فایل ایستگاه رادیویی‌ای پیدا نشد
-toast-stations-not-imported = ایستگاه‌های رادیویی وارد نشدند
-toast-stations-exported = از ایستگاه‌های رادیویی خروجی گرفته شد
-toast-stations-not-exported = از ایستگاه‌های رادیویی خروجی گرفته نشد
 toast-history-removed =
     { $count ->
         [one] از تاریخچه حذف شد

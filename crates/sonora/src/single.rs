@@ -1,6 +1,6 @@
 use std::io::{self, BufRead as _, BufReader, ErrorKind, Read, Write};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cli::commands::{Request, Watch};
 use cli::wire::{self, Failure, Reply};
@@ -12,9 +12,6 @@ use tokio::sync::oneshot;
 /// How long the running Sonora waits for a connection to say what it wants, so a stalled peer
 /// never holds a thread for good.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// How long a command line waits for its answer. A provider switch signs in and a playlist to
-/// queue is fetched before the answer, which can take a while on a slow network.
-const ANSWER: Duration = Duration::from_secs(60);
 
 /// The reply channel for `sonora quit`, paired with a signal fired once the reply has been
 /// written to the socket so shutdown does not exit before the CLI reads it.
@@ -33,7 +30,7 @@ impl QuitReply {
 /// A command from the command line and where its answer goes.
 pub enum Asked {
     /// A command answered once.
-    Once(Request, oneshot::Sender<Reply>),
+    Once(Request, Instant, oneshot::Sender<Reply>),
     /// `sonora watch`, answered again on every change until the command line hangs up and the
     /// receiver goes with it.
     Watch(Watch, UnboundedSender<Reply>),
@@ -81,7 +78,7 @@ impl Drop for SocketOwner {
     }
 }
 
-/// `args` is every non-flag command-line argument of this launch: a lone `spotify:`/web link, or
+/// `args` is every non-flag command-line argument of this launch: a single web link, or
 /// one or more file paths from an "Open With" selection. Later launches hand their items to
 /// `sender` and their commands to `commands`.
 pub fn claim(
@@ -140,7 +137,9 @@ pub fn claim(
                 continue;
             };
             let (sender, commands) = (sender.clone(), commands.clone());
-            thread::spawn(move || serve(connection, &sender, &commands));
+            // Include worker scheduling and the UI dispatch queue in the time budget.
+            let accepted = Instant::now();
+            thread::spawn(move || serve(connection, accepted, &sender, &commands));
         }
     });
 
@@ -156,7 +155,7 @@ pub fn connect(streams: bool) -> io::Result<Stream> {
         &stream,
         match streams {
             true => None,
-            false => Some(ANSWER),
+            false => Some(wire::CLIENT_TIMEOUT),
         },
     )?;
     Ok(stream)
@@ -166,6 +165,7 @@ pub fn connect(streams: bool) -> io::Result<Stream> {
 /// the items of a launch handed over, read until the other end closes.
 fn serve(
     connection: Stream,
+    accepted: Instant,
     sender: &UnboundedSender<Vec<String>>,
     commands: &UnboundedSender<Asked>,
 ) {
@@ -178,7 +178,7 @@ fn serve(
         Err(_) => return,
     };
     if command {
-        serve_command(&mut reader, &mut &connection, commands);
+        serve_command(&mut reader, &mut &connection, commands, accepted);
         return;
     }
 
@@ -202,6 +202,7 @@ fn serve_command(
     reader: &mut impl io::BufRead,
     writer: &mut impl Write,
     commands: &UnboundedSender<Asked>,
+    accepted: Instant,
 ) {
     let mut sent = None;
     let reply = match wire::receive::<Request>(reader) {
@@ -223,7 +224,10 @@ fn serve_command(
         }
         Ok(request) => {
             let (reply, answered) = oneshot::channel();
-            if commands.send(Asked::Once(request, reply)).is_err() {
+            if commands
+                .send(Asked::Once(request, accepted, reply))
+                .is_err()
+            {
                 return;
             }
             match answered.blocking_recv() {
@@ -457,13 +461,34 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_keeps_the_socket_accept_time_for_the_command_deadline() {
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let accepted = Instant::now() - wire::SERVER_TIMEOUT;
+        let mut request = Vec::new();
+        wire::send(&mut request, &Request::Lyrics).unwrap();
+        let handle = thread::spawn(move || {
+            let mut writer = Vec::new();
+            serve_command(&mut Cursor::new(request), &mut writer, &commands, accepted);
+            writer
+        });
+        let Asked::Once(Request::Lyrics, start, reply) = received.blocking_recv().unwrap() else {
+            panic!("expected a single command");
+        };
+        assert_eq!(start, accepted);
+        reply.send(Reply::Failed(Failure::TimedOut)).unwrap();
+        let written = handle.join().unwrap();
+        let decoded: Reply = wire::receive(&mut Cursor::new(written)).unwrap();
+        assert_eq!(decoded, Reply::Failed(Failure::TimedOut));
+    }
+
+    #[test]
     fn quit_reply_stays_pending_until_done_and_signals_flush() {
         let (commands, mut received) = mpsc::unbounded_channel();
         let request = encoded_quit();
         let handle = thread::spawn(move || {
             let mut reader = Cursor::new(request);
             let mut writer = Vec::new();
-            serve_command(&mut reader, &mut writer, &commands);
+            serve_command(&mut reader, &mut writer, &commands, Instant::now());
             writer
         });
 
@@ -488,7 +513,7 @@ mod tests {
         let handle = thread::spawn(move || {
             let mut reader = Cursor::new(request);
             let mut writer = Vec::new();
-            serve_command(&mut reader, &mut writer, &commands);
+            serve_command(&mut reader, &mut writer, &commands, Instant::now());
             writer
         });
 
@@ -510,7 +535,7 @@ mod tests {
         let handle = thread::spawn(move || {
             let mut reader = Cursor::new(request);
             let mut writer = Vec::new();
-            serve_command(&mut reader, &mut writer, &commands);
+            serve_command(&mut reader, &mut writer, &commands, Instant::now());
             writer
         });
 
@@ -526,9 +551,9 @@ mod tests {
     #[test]
     fn older_protocol_quit_receives_version_failure_without_dispatching() {
         let (commands, mut received) = mpsc::unbounded_channel();
-        let mut reader = Cursor::new(br#"{"v":2,"body":"quit"}"#.to_vec());
+        let mut reader = Cursor::new(br#"{"v":3,"body":"quit"}"#.to_vec());
         let mut writer = Vec::new();
-        serve_command(&mut reader, &mut writer, &commands);
+        serve_command(&mut reader, &mut writer, &commands, Instant::now());
 
         assert!(received.try_recv().is_err());
         let decoded: Reply = wire::receive(&mut Cursor::new(writer)).unwrap();

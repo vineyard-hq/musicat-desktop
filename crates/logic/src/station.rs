@@ -129,8 +129,11 @@ pub async fn collection_radio(
             Ok((tracks, next)) if !tracks.is_empty() => {
                 return Ok((tracks, next.map(Next::Provider)));
             }
-            Ok(_) => log::warn!("station: the {seed:?} radio of {id} came back empty, blending"),
-            Err(error) => log::warn!("station: no {seed:?} radio of {id}, blending: {error:#}"),
+            Ok(_) => log::warn!("station: the requested radio came back empty, blending"),
+            Err(error) => log::warn!(
+                "station: no radio, blending: {}",
+                music::trouble::log_category(&error)
+            ),
         }
     }
     let songs = match seed {
@@ -138,17 +141,12 @@ pub async fn collection_radio(
         RadioSeed::Playlist => client.playlist_tracks(id).await?,
         RadioSeed::Artist => client.artist_tracks(id).await?,
     };
-    let mut seen = HashSet::new();
-    let mut songs = songs
-        .into_iter()
-        .filter(|song| song.playable)
-        .filter(|song| song.id.as_ref().is_some_and(|id| seen.insert(id.clone())))
-        .collect::<Vec<_>>();
+    let mut songs = distinct_seeds(songs);
     fastrand::shuffle(&mut songs);
     songs.truncate(BLEND_SEEDS);
     let seeds: Arc<[String]> = songs
         .iter()
-        .filter_map(|song| song.provider_id().map(str::to_owned))
+        .filter_map(|song| radio_id(song.id.as_ref()?))
         .collect();
     let opener = songs
         .into_iter()
@@ -242,11 +240,36 @@ async fn blend(
     Ok((deal(lanes), next))
 }
 
+/// Keep each recording's first playable row before sampling the collection.
+fn distinct_seeds(songs: Vec<Track>) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    songs
+        .into_iter()
+        .filter(|song| song.playable)
+        .filter(|song| {
+            song.id
+                .as_ref()
+                .and_then(radio_id)
+                .is_some_and(|key| seen.insert(key))
+        })
+        .collect()
+}
+
 /// Whether `track` is one of the collection's songs the radio grew from.
 fn seeded(track: &Track, seeds: &[String]) -> bool {
     track
-        .provider_id()
-        .is_some_and(|id| seeds.iter().any(|seed| seed == id))
+        .id
+        .as_ref()
+        .and_then(radio_id)
+        .is_some_and(|id| seeds.contains(&id))
+}
+
+/// The Musicat radio route also accepts fully qualified guest track ids.
+fn radio_id(id: &TrackId) -> Option<String> {
+    match id.service() {
+        Some(music::SOUNDCLOUD) => Some(id.membership_key().to_string()),
+        _ => id.provider().map(str::to_owned),
+    }
 }
 
 /// Deals the tracks of `lanes` out in turn, first of each, then second of each, leaving out any
@@ -262,7 +285,11 @@ fn deal(lanes: Vec<Vec<Track>>) -> Vec<Track> {
                 continue;
             };
             any = true;
-            if track.id.as_ref().is_none_or(|id| seen.insert(id.clone())) {
+            if track
+                .id
+                .as_ref()
+                .is_none_or(|id| seen.insert(id.membership_key().into_owned()))
+            {
                 dealt.push(track);
             }
         }
@@ -276,6 +303,34 @@ fn deal(lanes: Vec<Vec<Track>>) -> Vec<Track> {
 mod tests {
     use super::*;
     use music::ContentKind::*;
+
+    #[test]
+    fn radio_filters_legacy_soundcloud_seeds_by_recording() {
+        let seed = TrackId::outside(music::SOUNDCLOUD, "soundcloud:tracks:42");
+        let related = Track {
+            id: Some(TrackId::outside(music::SOUNDCLOUD, "42")),
+            ..Default::default()
+        };
+        assert!(seeded(&related, &[radio_id(&seed).unwrap()]));
+        assert_eq!(
+            music::ItemId::of_track(&seed),
+            music::ItemId::of_track(related.id.as_ref().unwrap())
+        );
+        let legacy = Track {
+            id: Some(seed.clone()),
+            playable: true,
+            ..Default::default()
+        };
+        let seeds = distinct_seeds(vec![
+            legacy,
+            Track {
+                playable: true,
+                ..related
+            },
+        ]);
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].id.as_ref(), Some(&seed));
+    }
 
     #[test]
     fn automatic_recommendations_prefer_confirmed_audio_before_deduplication() {

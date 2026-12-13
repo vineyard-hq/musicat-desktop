@@ -128,30 +128,6 @@ playlist-delete-title = Smazat playlist
 playlist-again-title = Přidat znovu?
 playlist-again-confirm = Tato skladba už je v playlistu „{ $name }“. Přidat další kopii?
 playlist-again-add = Přidat znovu
-station-create = Nová stanice
-station-create-title = Nová rádiová stanice
-station-edit-title = Upravit rádiovou stanici
-station-delete-title = Odebrat rádiovou stanici
-station-name = Název
-station-name-placeholder = Název stanice
-station-name-missing = Pojmenuj stanici
-station-address = Adresa streamu
-station-address-placeholder = https://example.com/stream.mp3
-station-address-wrong = Zadej adresu začínající na http:// nebo https://
-station-homepage = Web
-station-homepage-placeholder = Nepovinné
-station-cover = Logo
-station-cover-placeholder = Adresa obrázku, nepovinné
-station-cover-choose = Vybrat obrázek
-station-play = Přehrát
-station-website = Otevřít web
-station-copy-address = Kopírovat adresu streamu
-station-edit = Upravit
-station-remove = Odebrat
-stations-import = Importovat stanice
-stations-export = Exportovat stanice
-menu-import-stations = Importovat stanice…
-menu-export-stations = Exportovat stanice…
 
 # confirm
 
@@ -169,10 +145,6 @@ confirm-delete-track-files = { $count ->
     [many] { $count } souboru bude trvale smazáno z disku. Tuto akci nelze vzít zpět.
    *[other] { $count } souborů bude trvale smazáno z disku. Tuto akci nelze vzít zpět.
     }
-confirm-uninstall-widevine-title = Odinstalovat modul Widevine?
-confirm-uninstall-widevine = Sonora smaže kopii, kterou stáhla od Googlu. Skladby Apple Music přestanou přehrávat, dokud se znovu nestáhne.
-confirm-remove-soloist-title = Odebrat Soloist?
-confirm-remove-soloist = Sonora smaže program Soloist, tvůj API klíč a jeho přihlášení. Spotify se vrátí k vestavěnému přehrávači.
 confirm-remove-downloads-title = Odebrat všechny stažené skladby?
 confirm-remove-downloads = Všechny skladby, které jsi stáhl, se smažou z tohoto počítače, ze všech služeb. Budou se znovu streamovat, dokud je opět nestáhneš.
 confirm-delete-named = Smazat „{ $name }“? Tuto akci nelze vzít zpět.

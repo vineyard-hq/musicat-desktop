@@ -1,8 +1,12 @@
 use anyhow::{Context as _, Result, bail};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
+use music::equalizer::{Curve, EqualizerWriter};
 use music::features::ShelfPicks;
-use music::{GenreItem, HomeFeed, Track};
+use music::{
+    GenreItem, HomeFeed, PlaybackConfig, PlaybackEvent as Event, PlaybackFactory, Track, TrackId,
+};
 use youtube::YouTubeProvider;
 
 /// A query any catalogue answers with many songs.
@@ -103,4 +107,114 @@ async fn youtube_guest_reads_home_and_search() -> Result<()> {
 
 fn playable(track: &Track) -> bool {
     track.playable && track.provider_id().is_some()
+}
+
+/// Exercise both guest engines through the same outside-id boundary the queue uses.
+/// Requires a public SoundCloud track longer than a minute and a working audio device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "muted live playback with SOUNDCLOUD_TEST_TRACK and public YouTube Music search"]
+async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let youtube = YouTubeProvider::new().public_session();
+    let guest = soundcloud::guest();
+    let recording = TrackId::outside(music::SOUNDCLOUD, std::env::var("SOUNDCLOUD_TEST_TRACK")?);
+    let mut videos = youtube
+        .api
+        .search(QUERY)
+        .await?
+        .into_iter()
+        .filter(playable)
+        .filter_map(|track| track.id);
+    let first = videos.next().context("missing first video")?;
+    let last = videos
+        .find(|id| id != &first)
+        .context("missing second video")?;
+    let outside = music::outside::route(music::SOUNDCLOUD, guest.playback());
+    let eq = EqualizerWriter::new(true, Curve::bands(&[0.; 10]));
+    let start = |factory: &dyn PlaybackFactory| {
+        factory.start(PlaybackConfig {
+            tuning: music::Tuning {
+                normalisation: true,
+                ..Default::default()
+            },
+            gain: 0.,
+            position_interval: Duration::from_millis(100),
+            equalizer: eq.reader(),
+            meter: Default::default(),
+            analyzer: Default::default(),
+            vault: None,
+        })
+    };
+    let mut primary = start(youtube.playback.as_ref());
+    let mut secondary = start(outside.as_ref());
+    for id in [&first, &recording, &last] {
+        let (player, events) = if id == &recording {
+            &mut secondary
+        } else {
+            &mut primary
+        };
+        let started = Instant::now();
+        let request = player.load(id, Duration::ZERO, false)?;
+        tokio::time::timeout(Duration::from_secs(40), async {
+            let mut target = Duration::ZERO;
+            let mut awaiting_resume = false;
+            while let Some(event) = events.next().await {
+                match event {
+                    Event::Position {
+                        id: Some(heard),
+                        request: reported,
+                        at,
+                    } if &heard == id
+                        && reported == request
+                        && !awaiting_resume
+                        && at >= target + Duration::from_millis(300) =>
+                    {
+                        eprintln!("playing {id} at {at:?} after {:?}", started.elapsed());
+                        if id != &recording || target == Duration::from_secs(55) {
+                            return Ok(());
+                        }
+                        if target.is_zero() {
+                            target = Duration::from_secs(20);
+                            player.seek(target);
+                            continue;
+                        }
+                        player.pause();
+                        target = Duration::from_secs(55);
+                        awaiting_resume = true;
+                    }
+                    Event::Paused {
+                        id: Some(heard),
+                        request: reported,
+                        ..
+                    } if &heard == id && reported == request && awaiting_resume => {
+                        player.seek(target);
+                    }
+                    Event::Seeked {
+                        id: Some(heard),
+                        request: reported,
+                        at,
+                    } if &heard == id && reported == request && awaiting_resume && at == target => {
+                        awaiting_resume = false;
+                        player.play();
+                    }
+                    Event::Ended {
+                        request: reported, ..
+                    }
+                    | Event::Unavailable {
+                        request: reported, ..
+                    } if reported == request => bail!("playback stopped for {id}"),
+                    Event::Blocked | Event::Throttled { .. } | Event::Gated => {
+                        bail!("playback stopped for {id}")
+                    }
+                    _ => {}
+                }
+            }
+            bail!("engine closed for {id}")
+        })
+        .await??;
+        player.stop();
+    }
+    Ok(())
 }

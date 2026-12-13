@@ -607,10 +607,10 @@ fn track_card(
     track: &Track,
     plays: Option<usize>,
 ) -> AnyElement {
-    // a station opens the radio page, any other track its song page
-    let destination = track.id.as_ref().map(|id| match id {
-        TrackId::Station(_) => Destination::Radio,
-        id => Destination::Song(SharedString::from(id.to_string())),
+    // legacy radio station plays have no page to open
+    let destination = track.id.as_ref().and_then(|id| match id {
+        TrackId::Station(_) => None,
+        id => Some(Destination::Song(SharedString::from(id.to_string()))),
     });
     let meta = match plays {
         Some(plays) => t!(

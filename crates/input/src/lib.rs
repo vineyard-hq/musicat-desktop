@@ -45,7 +45,6 @@ actions!(
         OpenAlbums,
         OpenArtists,
         OpenPlaylists,
-        OpenRadio,
         NextSettingsTab,
         PreviousSettingsTab,
         ToggleFullscreen,

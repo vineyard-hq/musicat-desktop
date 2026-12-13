@@ -5,7 +5,6 @@ use std::path::{self, PathBuf};
 pub fn is_address(item: &str) -> bool {
     !item.starts_with("file://")
         && (item.contains("://")
-            || item.starts_with("spotify:")
             || item
                 .get(.."sonora:".len())
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case("sonora:")))

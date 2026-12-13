@@ -1,0 +1,587 @@
+//! SoundCloud's public web catalogue. A session has its own anonymous connection pool
+//! and remembers the public application identifier only for the life of that session.
+
+mod catalog;
+mod playback;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use bytes::{Bytes, BytesMut};
+use futures::{StreamExt as _, stream};
+use music::features::GuestCatalog;
+use reqwest::{Response, StatusCode, Url};
+use serde::de::DeserializeOwned;
+use tokio::sync::Mutex;
+
+const HOME: &str = "https://soundcloud.com/";
+const API: &str = "https://api-v2.soundcloud.com/";
+const DOCUMENT_LIMIT: usize = 8 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A guest client, created without making a request or loading any account credentials.
+pub fn guest() -> Arc<dyn GuestCatalog> {
+    Arc::new(Client::new())
+}
+
+#[derive(Clone)]
+struct Client {
+    http: reqwest::Client,
+    application: Arc<ApplicationCache>,
+    links: Arc<std::sync::Mutex<catalog::ShareUrls>>,
+}
+
+/// Separates fast synchronous reads of the cached application id from single-flight async refresh
+/// coordination so unrelated cached requests never wait behind an in-flight refresh.
+#[derive(Default)]
+struct ApplicationCache {
+    cached: std::sync::Mutex<CachedApplication>,
+    refresh: Mutex<()>,
+}
+
+#[derive(Default)]
+struct CachedApplication {
+    id: Option<String>,
+    generation: u64,
+    last_failure: Option<String>,
+}
+
+/// If the caller's request deadline interrupts a refresh, the next search must
+/// rediscover the rejected id with the full discovery budget before querying.
+struct Refresh<'a> {
+    cache: &'a ApplicationCache,
+    generation: u64,
+}
+
+impl Drop for Refresh<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .cache
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == self.generation {
+            state.id = None;
+        }
+    }
+}
+
+impl ApplicationCache {
+    /// Returns a usable cached application id without waiting on the refresh mutex, or
+    /// coordinates a single-flight discovery when no usable id is cached.
+    async fn resolve<F, Fut>(&self, rejected: Option<&str>, discover: F) -> Result<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<String>>,
+    {
+        let seen = {
+            let state = self
+                .cached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(id) = state.id.as_deref()
+                && Some(id) != rejected
+            {
+                return Ok(id.to_owned());
+            }
+            state.generation
+        };
+
+        let _refresh = self.refresh.lock().await;
+        {
+            let state = self
+                .cached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(id) = state.id.as_deref()
+                && Some(id) != rejected
+            {
+                return Ok(id.to_owned());
+            }
+            if state.generation != seen {
+                if let Some(failure) = state.last_failure.as_deref() {
+                    bail!("{failure}");
+                }
+                if let Some(id) = state.id.as_deref() {
+                    return Ok(id.to_owned());
+                }
+            }
+        }
+
+        let _refreshing = rejected.map(|_| Refresh {
+            cache: self,
+            generation: seen,
+        });
+        match tokio::time::timeout(DISCOVERY_TIMEOUT, discover())
+            .await
+            .context("timed out identifying the soundcloud guest application")?
+        {
+            Ok(id) => {
+                let mut state = self
+                    .cached
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.id = Some(id.clone());
+                state.last_failure = None;
+                state.generation = state.generation.wrapping_add(1);
+                Ok(id)
+            }
+            Err(error) => {
+                let mut state = self
+                    .cached
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.id = None;
+                state.last_failure = Some(format!("{error:#}"));
+                state.generation = state.generation.wrapping_add(1);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A missing guest resource is not evidence that the Musicat playlist
+/// receiving it has been deleted.
+#[derive(Debug)]
+struct MissingResource;
+
+impl std::fmt::Display for MissingResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("soundcloud resource unavailable")
+    }
+}
+
+impl std::error::Error for MissingResource {}
+
+impl Client {
+    fn new() -> Self {
+        let http = music::tls::preconfigure(reqwest::Client::builder())
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(8))
+            .build()
+            .expect("cannot create soundcloud client");
+        Self {
+            http,
+            application: Arc::default(),
+            links: Arc::default(),
+        }
+    }
+
+    /// One discovery per session, shared by concurrent searches. Unrelated cached requests
+    /// read the cached id directly while concurrent refusals coalesce onto a single refresh.
+    async fn application(&self, rejected: Option<&str>) -> Result<String> {
+        self.application
+            .resolve(rejected, || self.discover_application())
+            .await
+    }
+
+    async fn discover_application(&self) -> Result<String> {
+        let page = self.document(Url::parse(HOME)?).await?;
+        let home = Url::parse(HOME)?;
+        let scripts: Vec<_> = page
+            .split('"')
+            .rev()
+            .filter(|s| s.ends_with(".js"))
+            .filter_map(|s| home.join(s).ok())
+            .filter(|url| trusted(url, "a-v2.sndcdn.com") && url.path().starts_with("/assets/"))
+            .take(10)
+            .collect();
+        let mut requests = stream::iter(scripts)
+            .map(|url| self.document(url))
+            .buffer_unordered(2);
+        while let Some(script) = requests.next().await {
+            if let Ok(script) = script
+                && let Some(id) = identifier(&script)
+            {
+                return Ok(id.to_owned());
+            }
+        }
+        bail!("cannot identify the soundcloud guest application")
+    }
+
+    async fn document(&self, url: Url) -> Result<String> {
+        let data = self.bytes(url, DOCUMENT_LIMIT).await?;
+        Ok(String::from_utf8(data.to_vec())?)
+    }
+
+    async fn bytes(&self, url: Url, limit: usize) -> Result<Bytes> {
+        let response = self
+            .http
+            .get(url)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        body(response, limit).await
+    }
+
+    /// Pagination and media locators can be absolute URLs. Only the API host receives
+    /// application parameters. Never propagate an obsolete client id from a next_href.
+    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        let url = api_request_url(path, query)?;
+        let mut id = self.application(None).await?;
+        for attempt in 0..2 {
+            let mut request = url.clone();
+            request.query_pairs_mut().append_pair("client_id", &id);
+            let response = self
+                .http
+                .get(request)
+                .timeout(REQUEST_TIMEOUT)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            if attempt == 0
+                && matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                )
+            {
+                let fresh = self.application(Some(&id)).await?;
+                if fresh != id {
+                    id = fresh;
+                    continue;
+                }
+            }
+            if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+                return Err(MissingResource.into());
+            }
+            let data = body(response, DOCUMENT_LIMIT).await?;
+            return serde_json::from_slice(&data).context("cannot read soundcloud response");
+        }
+        bail!("soundcloud refused the guest request")
+    }
+
+    /// Resolve a short public link without following redirects to arbitrary hosts.
+    async fn expand(&self, mut url: Url) -> Result<Url> {
+        for redirects in 0..=4 {
+            if ["soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"]
+                .iter()
+                .any(|host| trusted(&url, host))
+            {
+                return Ok(url);
+            }
+            if redirects == 4 {
+                break;
+            }
+            ensure!(
+                trusted(&url, "on.soundcloud.com"),
+                "invalid soundcloud short link"
+            );
+            let response = self
+                .http
+                .get(url.clone())
+                .timeout(REQUEST_TIMEOUT)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            ensure!(
+                response.status().is_redirection(),
+                "unresolved soundcloud link"
+            );
+            let next = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .context("missing redirect")?;
+            url = url.join(next.to_str()?)?;
+        }
+        bail!("too many soundcloud redirects")
+    }
+}
+
+/// Resolves a SoundCloud api-v2 path or absolute URL and ensures it stays on the trusted API host.
+pub(crate) fn api_url(path: &str) -> Result<Url> {
+    let url = Url::parse(API)?.join(path)?;
+    ensure!(
+        trusted(&url, "api-v2.soundcloud.com"),
+        "invalid soundcloud endpoint"
+    );
+    Ok(url)
+}
+
+/// Builds a trusted api-v2 request URL without propagating any embedded `client_id`.
+pub(crate) fn api_request_url(path: &str, query: &[(&str, &str)]) -> Result<Url> {
+    let mut url = api_url(path)?;
+    let kept: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "client_id")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    url.set_query(None);
+    if !kept.is_empty() || !query.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(kept)
+            .extend_pairs(query.iter().copied());
+    }
+    Ok(url)
+}
+
+fn trusted(url: &Url, host: &str) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+/// Extract the public identifier without evaluating any script.
+fn identifier(script: &str) -> Option<&str> {
+    script.match_indices("client_id").find_map(|(index, key)| {
+        if script[..index].ends_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$')) {
+            return None;
+        }
+        let tail = &script[index + key.len()..];
+        let value = tail
+            .trim_start()
+            .strip_prefix([':', '='])?
+            .trim_start()
+            .strip_prefix('"')?
+            .split('"')
+            .next()?;
+        (value.len() == 32 && value.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(value)
+    })
+}
+
+/// Enforce the limit even for chunked bodies. Signed media URLs must stay out of errors.
+async fn body(mut response: Response, limit: usize) -> Result<Bytes> {
+    ensure!(
+        response.status().is_success(),
+        "soundcloud returned {}",
+        response.status()
+    );
+    let mut bytes = BytesMut::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "oversized soundcloud response"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "reads a public SoundCloud profile, uploads and likes"]
+    async fn live_collections() -> Result<()> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = Client::new();
+        let url = std::env::var("SOUNDCLOUD_TEST_ARTIST")?;
+        let found = client.search(&url).await;
+        let artists = found.artists?;
+        let artist = artists
+            .first()
+            .context("missing artist")?
+            .id
+            .soundcloud_id()
+            .context("missing profile id")?;
+        let uploads = client.artist_tracks(artist).await?;
+        let likes = client.playlist(&format!("likes:{artist}")).await?;
+        eprintln!("{} uploads, {} likes", uploads.len(), likes.tracks.len());
+        ensure!(!uploads.is_empty());
+        ensure!(
+            uploads.iter().chain(&likes.tracks).all(|track| track
+                .id
+                .as_ref()
+                .and_then(music::TrackId::service)
+                == Some(music::SOUNDCLOUD))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "queries the live public catalogue"]
+    async fn live_catalog() -> Result<()> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = Client::new();
+        let found = client.search("creative commons").await;
+        let tracks = found.tracks?;
+        let artists = found.artists?;
+        let albums = found.albums?;
+        let playlists = found.playlists?;
+        eprintln!(
+            "tracks {}, artists {}, albums {}, playlists {}",
+            tracks.len(),
+            artists.len(),
+            albums.len(),
+            playlists.len()
+        );
+        let id = tracks[0].id.as_ref().unwrap().inside().unwrap();
+        let id = id.require_provider()?;
+        let track = client.track(id).await?;
+        assert_eq!(track.id, tracks[0].id);
+        let artist = client
+            .artist(artists[0].id.soundcloud_id().unwrap())
+            .await?;
+        let album = client.album(albums[0].id.soundcloud_id().unwrap()).await?;
+        let playlist = client
+            .playlist(playlists[0].id.soundcloud_id().unwrap())
+            .await?;
+        let related = client.related(id).await?;
+        eprintln!(
+            "artist tracks {}, album tracks {}, playlist tracks {}, related {}",
+            artist.top_tracks.len(),
+            album.tracks.len(),
+            playlist.tracks.len(),
+            related.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn public_identifier_ignores_decoys() {
+        let id = "a".repeat(32);
+        let script = format!(
+            r#"old_client_id:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",client_id:"stub",client_id:"{id}""#
+        );
+        assert_eq!(identifier(&script), Some(id.as_str()));
+        assert_eq!(identifier(&format!(r#"client_id:"{id}1""#)), None);
+    }
+
+    #[tokio::test]
+    async fn cached_search_does_not_wait_for_a_refresh_or_repeat_it() {
+        let cache = ApplicationCache::default();
+        let discover = || async { Ok("original".to_owned()) };
+        cache.resolve(None, discover).await.unwrap();
+        for fresh in ["original", "updated"] {
+            // Hold one refresh open and poll the two other callers deterministically.
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let mut refresh = std::pin::pin!(cache.resolve(Some("original"), || async {
+                wait.await?;
+                Ok(fresh.to_owned())
+            }));
+            assert!(futures::poll!(&mut refresh).is_pending());
+            let unexpected = || async { bail!("unexpected second discovery") };
+            let mut refusal = std::pin::pin!(cache.resolve(Some("original"), unexpected));
+            assert!(futures::poll!(&mut refusal).is_pending());
+            let cached = std::pin::pin!(cache.resolve(None, unexpected));
+            assert_eq!(
+                futures::poll!(cached).map(Result::unwrap),
+                std::task::Poll::Ready("original".to_owned())
+            );
+            release.send(()).unwrap();
+            assert_eq!(refresh.await.unwrap(), fresh);
+            assert_eq!(refusal.await.unwrap(), fresh);
+        }
+        assert_eq!(cache.resolve(None, discover).await.unwrap(), "updated");
+    }
+
+    #[tokio::test]
+    async fn cancelled_refusal_refresh_forces_discovery_before_the_next_search() {
+        let cache = ApplicationCache::default();
+        cache
+            .resolve(None, || async { Ok("expired".to_owned()) })
+            .await
+            .unwrap();
+        let mut refresh = Box::pin(cache.resolve(Some("expired"), std::future::pending));
+        assert!(futures::poll!(&mut refresh).is_pending());
+        drop(refresh);
+        assert_eq!(
+            cache
+                .resolve(None, || async { Ok("fresh".to_owned()) })
+                .await
+                .unwrap(),
+            "fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_discovery_releases_the_next_caller() {
+        let cache = ApplicationCache::default();
+        let mut stalled = Box::pin(cache.resolve(None, std::future::pending));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        let mut next = std::pin::pin!(cache.resolve(None, || async { Ok("recovered".to_owned()) }));
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(stalled);
+        assert_eq!(next.await.unwrap(), "recovered");
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_coalesces_for_waiters_and_allows_later_retry() {
+        let cache = ApplicationCache::default();
+        let unexpected = || async { bail!("unexpected repeated discovery") };
+
+        // Cold-start failure coalesces for concurrent waiters, then recovers on a later attempt.
+        let (release_cold, wait_cold) = tokio::sync::oneshot::channel();
+        let mut cold_first = std::pin::pin!(cache.resolve(None, || async {
+            wait_cold.await?;
+            bail!("cold discovery failed")
+        }));
+        assert!(futures::poll!(&mut cold_first).is_pending());
+        let mut cold_waiter = std::pin::pin!(cache.resolve(None, unexpected));
+        assert!(futures::poll!(&mut cold_waiter).is_pending());
+        release_cold.send(()).unwrap();
+        assert!(
+            cold_first
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cold discovery failed")
+        );
+        assert!(
+            cold_waiter
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cold discovery failed")
+        );
+        assert_eq!(
+            cache
+                .resolve(None, || async { Ok("original".to_owned()) })
+                .await
+                .unwrap(),
+            "original"
+        );
+
+        // Warm-cache refusal failure coalesces while unrelated cached reads still proceed.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut first = std::pin::pin!(cache.resolve(Some("original"), || async {
+            wait.await?;
+            bail!("refresh discovery failed")
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut waiter = std::pin::pin!(cache.resolve(Some("original"), unexpected));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let cached = std::pin::pin!(cache.resolve(None, unexpected));
+        assert_eq!(
+            futures::poll!(cached).map(Result::unwrap),
+            std::task::Poll::Ready("original".to_owned())
+        );
+
+        release.send(()).unwrap();
+        assert!(
+            first
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("refresh discovery failed")
+        );
+        assert!(
+            waiter
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("refresh discovery failed")
+        );
+
+        // A later caller after the failed attempt can start a fresh refresh and recover.
+        assert_eq!(
+            cache
+                .resolve(Some("original"), || async { Ok("recovered".to_owned()) })
+                .await
+                .unwrap(),
+            "recovered"
+        );
+        assert_eq!(cache.resolve(None, unexpected).await.unwrap(), "recovered");
+    }
+}

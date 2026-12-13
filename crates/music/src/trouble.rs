@@ -85,3 +85,33 @@ pub fn busy(reason: &str) -> bool {
 pub fn blocked(reason: &str) -> bool {
     reason.to_lowercase().contains(BLOCKED)
 }
+
+/// Only return fixed diagnostic labels. Provider errors can contain signed URLs,
+/// local paths and identifiers even when their outer context looks harmless.
+pub fn log_category(error: impl std::fmt::Display) -> &'static str {
+    let reason = &format!("{error:#}");
+    if timed_out(reason) {
+        "timeout"
+    } else if offline(reason) {
+        "connection lost"
+    } else if busy(reason) {
+        "service busy"
+    } else if blocked(reason) {
+        "network blocked"
+    } else {
+        "other error"
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    #[test]
+    fn diagnostics_never_repeat_request_or_account_details() {
+        let address = "https://example.org/tracks/123?token=secret";
+        assert_eq!(super::log_category(address), "other error");
+        assert_eq!(
+            super::log_category(format!("timed out: {address}")),
+            "timeout"
+        );
+    }
+}

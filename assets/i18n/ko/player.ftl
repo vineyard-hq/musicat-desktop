@@ -33,35 +33,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = { $time } 남음
 devices-this-computer = 이 컴퓨터
 devices-connecting = 연결 중…
-devices-jam-join = Jam 참여…
-devices-jam-join-title = Jam 참여
-devices-jam-join-detail = 친구가 공유한 링크를 붙여넣으세요.
-devices-jam-link-hint = Jam 링크
-devices-jam-start = Jam 시작
-devices-jam-copy = Jam 링크 복사
-devices-jam-code-menu = QR 코드 표시
-devices-jam-code-title = 스캔하여 { $host }님의 Jam에 참여
-devices-jam-code-title-anonymous = 스캔하여 Jam에 참여
-devices-jam-code-close = 닫기
-devices-jam-leave = Jam 나가기
-devices-jam-end = Jam 종료
 devices-jam-host = 호스트
 devices-jam-you = 나
 devices-jam-remove = 내보내기
-devices-jam-people = { $count ->
-    [one] 이 Jam에 { $count }명 참여 중
-   *[other] 이 Jam에 { $count }명 참여 중
-    }
 devices-jam-remove-member = { $name } 내보내기
-devices-jam-invite-title = { $host }님의 Jam에 참여하시겠습니까?
-devices-jam-invite-title-anonymous = 이 Jam에 참여하시겠습니까?
-devices-jam-invite-detail = { $count ->
-    [one] 이미 { $count }명이 이 Jam에 참여하고 있습니다.
-   *[other] 이미 { $count }명이 이 Jam에 참여하고 있습니다.
-}
-devices-jam-invite-join = 참여
 player-sessions = 세션
-devices-spotify-jams = Spotify Jam
 devices-session-start = 세션 시작
 devices-session-join = 세션 참여…
 devices-session-join-title = 세션 참여

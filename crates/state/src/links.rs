@@ -9,9 +9,9 @@ use music::features::ServerShares;
 use music::link::{self, Linked};
 
 use crate::settings::{is_own_link, read_theme_link};
-use crate::{AppSettings, Devices, Io, Outcome, Session, SessionState, Shelf, ThemeOffer, Toasts};
+use crate::{AppSettings, Io, Outcome, Session, SessionState, Shelf, ThemeOffer, Toasts};
 
-/// A page a link asked for, for the app to navigate to. It never carries a Jam or a short link.
+/// A page a link asked for, for the app to navigate to. It never carries a short link.
 pub struct Opened(pub Linked);
 
 /// A link waiting for its provider to be the signed-in one.
@@ -23,13 +23,12 @@ struct Waiting {
     switched: bool,
 }
 
-/// Opens links to any provider's pages and Jams. A link to a provider other than the current
+/// Opens links to any provider's pages. A link to a provider other than the current
 /// one switches to it when it has an account stored, and opens once that provider is signed in.
-/// A page comes out as an `Opened` event and a Jam goes to `Devices` to be asked about. A theme
+/// A page comes out as an `Opened` event. A theme
 /// link waits in `theme_offer` until the user installs it or turns it down.
 pub struct Links {
     session: Entity<Session>,
-    devices: Entity<Devices>,
     settings: Entity<AppSettings>,
     waiting: Option<Waiting>,
     following: Option<Task<()>>,
@@ -43,7 +42,6 @@ impl EventEmitter<Opened> for Links {}
 impl Links {
     pub fn new(
         session: Entity<Session>,
-        devices: Entity<Devices>,
         settings: Entity<AppSettings>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -51,7 +49,6 @@ impl Links {
             .detach();
         Self {
             session,
-            devices,
             settings,
             waiting: None,
             following: None,
@@ -263,9 +260,26 @@ impl Links {
 
     fn deliver(&mut self, linked: Linked, cx: &mut Context<Self>) {
         match linked {
-            Linked::Jam(jam) => self
-                .devices
-                .update(cx, |devices, cx| devices.peek(&jam, cx)),
+            Linked::Guest(_) => {
+                let Some(client) = self.session.read(cx).client() else {
+                    return Toasts::show(Outcome::Failed, "toast-link-unreadable", cx);
+                };
+                let epoch = self.session.read(cx).streaming_epoch();
+                self.following = Some(Io::global(cx).load(
+                    async move { Ok(linked.resolve(client.as_ref()).await) },
+                    move |this: &mut Self, result, cx| {
+                        this.following = None;
+                        if this.session.read(cx).streaming_epoch() == epoch {
+                            match result {
+                                Ok(Some(linked)) => cx.emit(Opened(linked)),
+                                _ => Toasts::show(Outcome::Failed, "toast-link-unreadable", cx),
+                            }
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
             Linked::Short => {}
             linked => cx.emit(Opened(linked)),
         }

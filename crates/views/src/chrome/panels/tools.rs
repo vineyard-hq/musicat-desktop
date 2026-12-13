@@ -8,7 +8,7 @@ use router::{Destination, LibraryTab, NavEntry, SettingsPage, navigate, open_set
 use state::{Item, SideTab, Sonora};
 
 use crate::chrome::SidebarRight;
-use crate::shared::nav::{any_stations, entry_offered};
+use crate::shared::nav::entry_offered;
 
 /// One kind of item a bar can hold. A page item only names its page and the rest follows from
 /// it, while an item that does something else says what a press does and when it is lit.
@@ -74,7 +74,6 @@ pub(crate) fn tool(item: Item) -> &'static dyn Tool {
         Item::Albums => &Library(LibraryTab::Albums),
         Item::Artists => &Library(LibraryTab::Artists),
         Item::Playlists => &Library(LibraryTab::Playlists),
-        Item::Radio => &Radio,
         Item::Equalizer => &Equalizer,
         Item::Back => &Back,
         Item::Forward => &Forward,
@@ -224,27 +223,6 @@ impl Tool for Library {
 
     fn route(&self) -> Option<Destination> {
         Some(Destination::Library(self.0))
-    }
-}
-
-/// Radio, shown only once there is a station to play.
-struct Radio;
-
-impl Tool for Radio {
-    fn label(&self) -> &'static str {
-        NavEntry::Radio.key()
-    }
-
-    fn icon(&self) -> &'static str {
-        "icons/radio.svg"
-    }
-
-    fn route(&self) -> Option<Destination> {
-        Some(Destination::Radio)
-    }
-
-    fn present(&self, _window: &Window, cx: &App) -> bool {
-        any_stations(cx)
     }
 }
 
@@ -405,7 +383,7 @@ impl Tool for Sessions {
         let connect = devices.available();
         Some(
             sonora.listening.read(cx).room().is_some()
-                || (connect && (devices.jam().is_some() || devices.elsewhere().is_some())),
+                || (connect && devices.elsewhere().is_some()),
         )
     }
 

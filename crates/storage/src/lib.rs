@@ -133,22 +133,6 @@ const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS scrobble_backlog_service
         ON scrobble_backlog (service, id);
-    CREATE TABLE IF NOT EXISTS radio_stations (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        address TEXT NOT NULL,
-        homepage TEXT,
-        cover TEXT,
-        added_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS radio_station_covers (
-        station TEXT PRIMARY KEY,
-        cover TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS radio_station_order (
-        station TEXT PRIMARY KEY,
-        position INTEGER NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS uploads (
         id TEXT PRIMARY KEY,
         destination TEXT NOT NULL,
@@ -248,12 +232,16 @@ impl File {
             .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
         {
             Ok(mode) if mode.eq_ignore_ascii_case("wal") => true,
-            Ok(mode) => {
-                log::warn!("storage: {} stays in {mode} journal mode", self.what);
+            Ok(_) => {
+                log::warn!("storage: SQLite kept the existing journal mode instead of WAL");
                 false
             }
             Err(error) => {
-                log::warn!("storage: cannot switch {} to WAL: {error}", self.what);
+                // SQLite error messages can include the database path.
+                match error.sqlite_error_code() {
+                    Some(code) => log::warn!("storage: cannot enable WAL: {code:?}"),
+                    None => log::warn!("storage: cannot enable WAL"),
+                }
                 false
             }
         };

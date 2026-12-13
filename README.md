@@ -9,7 +9,7 @@
 
 **A desktop music player for Windows, macOS and Linux.**
 
-Search music, build playlists and follow along with synced lyrics.
+Search YouTube Music and SoundCloud together, play local files and build Musicat playlists.
 
 </div>
 

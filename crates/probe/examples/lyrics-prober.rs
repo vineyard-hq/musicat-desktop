@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use lyric_sources::{kugou, lrclib, lrcred, netease};
 use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery, MusicApi, Track, TrackKey};
-use spotify::{AuthConfig, SpotifyClient, auth};
 use youtube::YouTubeClient;
 use ytmusic::YtMusic;
 
@@ -18,9 +17,8 @@ struct Probe {
 }
 
 fn providers() -> Vec<Arc<dyn LyricsProvider>> {
-    let http = reqwest::Client::new();
+    let http = music::tls::client();
     vec![
-        Arc::new(spotify::SpotifyLyrics::from_env()),
         Arc::new(youtube::YouTubeLyrics::new()),
         Arc::new(lrcred::LrcRed::new(http.clone())),
         Arc::new(lrclib::LrcLib::new(http.clone())),
@@ -36,18 +34,18 @@ async fn main() -> Result<()> {
         .ok();
 
     let Some(link) = std::env::args().nth(1) else {
-        bail!("usage: lyrics-prober <spotify or youtube link, or a search query>");
+        bail!("usage: lyrics-prober <youtube link or search query>");
     };
 
-    let (track, provider) = resolve(&link).await?;
+    let track = resolve(&link).await?;
     let query = LyricsQuery {
         title: track.name.clone(),
         artist: track.artists.to_string(),
         album: (!track.album.is_empty()).then(|| track.album.to_string()),
         duration: track.duration,
         track: track.provider_id().map(|id| TrackKey {
-            provider,
-            kind: provider,
+            provider: "youtube",
+            kind: "youtube",
             id: id.to_owned(),
         }),
     };
@@ -60,7 +58,7 @@ async fn main() -> Result<()> {
         clock(track.duration),
         track
             .provider_id()
-            .map(|id| format!("{provider}:{id}"))
+            .map(|id| format!("youtube:{id}"))
             .unwrap_or_else(|| "no id".to_owned()),
     );
     println!();
@@ -123,37 +121,22 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn resolve(link: &str) -> Result<(Track, &'static str)> {
-    if let Some(id) = youtube_id(link) {
-        let api = Arc::new(YtMusic::anonymous());
-        let track = YouTubeClient::new(api)
-            .track(&id)
-            .await
-            .context("cannot look the video up as a guest")?;
-        return Ok((track, "youtube"));
-    }
-
-    let session = auth::restore(&AuthConfig::from_env())
-        .await
-        .context("cannot restore the cached session")?
-        .context("no cached credentials; sign in with sonora first")?;
-    let client = Arc::new(SpotifyClient::new(session));
-
-    let track = match spotify_id(link) {
+async fn resolve(link: &str) -> Result<Track> {
+    let api = Arc::new(YtMusic::anonymous());
+    let client = YouTubeClient::new(api);
+    match youtube_id(link) {
         Some(id) => client
             .track(&id)
             .await
-            .context("cannot look the track up")?,
+            .context("cannot look the video up as a guest"),
         None => client
             .search(link)
             .await
             .context("cannot search for the track")?
             .into_iter()
             .next()
-            .context("nothing found for that query")?,
-    };
-
-    Ok((track, "spotify"))
+            .context("nothing found for that query"),
+    }
 }
 
 async fn probe(query: &LyricsQuery) -> Vec<Probe> {
@@ -252,17 +235,6 @@ fn shape(lyrics: &Lyrics) -> String {
 fn clock(duration: Duration) -> String {
     let seconds = duration.as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-fn spotify_id(link: &str) -> Option<String> {
-    if let Some(rest) = link.strip_prefix("spotify:track:") {
-        return Some(rest.to_owned());
-    }
-    if let Some(rest) = link.split("open.spotify.com/track/").nth(1) {
-        return Some(cut(rest));
-    }
-    let bare = link.len() == 22 && link.chars().all(|letter| letter.is_ascii_alphanumeric());
-    bare.then(|| link.to_owned())
 }
 
 fn youtube_id(link: &str) -> Option<String> {

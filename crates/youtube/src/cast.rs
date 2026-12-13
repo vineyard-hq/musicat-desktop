@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use mdns_sd::ServiceDaemon;
 use music::connect::{
-    Command, Connect, Device, Elsewhere, Event, Invite, Mode, QueuedTrack, Request, Roster,
-    Snapshot, Start,
+    Command, Connect, Device, Elsewhere, Event, Mode, QueuedTrack, Request, Roster, Snapshot, Start,
 };
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -34,8 +33,6 @@ const MDX: &str = "urn:x-cast:com.google.youtube.mdx";
 const HERE: &str = "sonora";
 /// What the screen calls this remote.
 const REMOTE_NAME: &str = "Sonora";
-/// How many upcoming tracks a handoff carries. Each is a request of its own.
-const CARRIED: usize = 50;
 /// How long to wait before polling a screen again after the poll failed.
 const RETRY: Duration = Duration::from_secs(5);
 /// How often a bind is tried on a screen whose app was only just launched, and how long apart.
@@ -79,7 +76,7 @@ pub(crate) fn start(remote: String, account: Option<Account>) -> Arc<Connect> {
         }
         .run(requests),
     );
-    Arc::new(connect.without_jams())
+    Arc::new(connect)
 }
 
 /// What the worker and its tasks share.
@@ -250,16 +247,7 @@ impl Worker {
                 }
             }
             Request::Control(device, command) => control(&self.shared, &device, command).await?,
-            Request::Peek(_) => {
-                self.shared.out.send(Event::Invite(None::<Invite>)).ok();
-            }
-            Request::Join(_) | Request::Start => {
-                self.shared.out.send(Event::JamFailed).ok();
-            }
-            Request::Leave => {
-                self.shared.out.send(Event::LeaveFailed).ok();
-            }
-            Request::Rename(_) | Request::Kick(_) | Request::Jump { .. } => {}
+            Request::Jump { .. } => {}
         }
         Ok(())
     }
@@ -491,7 +479,7 @@ async fn hand(shared: &Arc<Shared>, device: &str, state: &Snapshot, at: Duration
         .track
         .iter()
         .chain(state.upcoming.iter())
-        .take(CARRIED + 1)
+        .take(music::connect::CAST_UPCOMING_LIMIT + 1)
         .map(|track| track.id.clone())
         .collect();
     let Some(first) = videos.first() else {

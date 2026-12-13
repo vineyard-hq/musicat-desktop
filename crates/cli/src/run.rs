@@ -301,6 +301,7 @@ fn table<const N: usize>(header: [&str; N], rows: impl Iterator<Item = [String; 
                     false => line.push_str(&format!("{cell:<width$}  ", width = widths[index])),
                 }
             }
+            line.truncate(line.trim_end().len());
             line
         })
         .collect::<Vec<_>>()
@@ -356,6 +357,7 @@ fn describe(failure: &Failure) -> String {
         Failure::QuitCancelled => {
             "shutdown was cancelled while saving pending playlist changes".to_owned()
         }
+        Failure::TimedOut => "the command timed out before it could finish".to_owned(),
     }
 }
 
@@ -520,5 +522,29 @@ mod tests {
             run(&mut cancelled_stream, &Request::Quit, Format::Text),
             ExitCode::from(FAILED)
         );
+    }
+
+    #[test]
+    fn search_hit_without_a_link_prints_cleanly_in_both_formats() {
+        let value = Value::Hits(vec![wire::Hit {
+            kind: Kind::Song,
+            id: "outside:soundcloud:42".to_owned(),
+            title: "Live set".to_owned(),
+            by: "Artist".to_owned(),
+            duration: Some(180),
+            link: String::new(),
+        }]);
+        let text = show(&value);
+        assert!(
+            text.lines().all(|line| !line.ends_with(' ')),
+            "unexpected trailing space in:\n{text}"
+        );
+        assert!(text.contains("Live set"), "{text}");
+        let printed = json(&value);
+        assert!(
+            printed.contains("\"id\":\"outside:soundcloud:42\""),
+            "{printed}"
+        );
+        assert!(printed.contains("\"link\":\"\""), "{printed}");
     }
 }

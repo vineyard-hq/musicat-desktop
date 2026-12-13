@@ -3,10 +3,10 @@ use gpui::{App, Font, FontFallbacks, SharedString, StyleRefinement, font, prelud
 use gpui::{FocusHandle, KeyContext, Pixels, Window, deferred, div};
 use input::{
     COVER_VIEWER_CONTEXT, CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenAlbums,
-    OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenRadio, OpenSearch,
-    OpenSettings, OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers,
-    Throttle as _, ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue,
-    ToggleWindowFullscreen, ZoomWindow,
+    OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenSearch, OpenSettings,
+    OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers, Throttle as _,
+    ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleWindowFullscreen,
+    ZoomWindow,
 };
 use music::TrackId;
 use music::features::Playcounts;
@@ -24,17 +24,15 @@ use ui::{
 };
 
 use crate::chrome::{
-    Busy, Chrome, JamCode, JamInvite, JamJoin, PlayerBar, SessionCode, SessionJoin, ThemeInvite,
-    TitleBar, TitleBarEvent, TitleBarOptions, ToastStack, Toolbar, Tooled,
+    Busy, Chrome, PlayerBar, SessionCode, SessionJoin, ThemeInvite, TitleBar, TitleBarEvent,
+    TitleBarOptions, ToastStack, Toolbar, Tooled,
 };
 use crate::screens::customize::{self, CustomizeView};
-use crate::screens::radio::RadioView;
 use crate::screens::search::SearchView;
 use crate::screens::settings::SettingsModal;
 use crate::shared::ambient::{self, Ambient};
 use crate::shared::confirm::Confirm;
 use crate::shared::menus::CardMenu;
-use crate::shared::nav::any_stations;
 use crate::shared::overlay::Overlays;
 use crate::shared::playlist_editor::PlaylistEditor;
 use crate::shared::powerbar::{Powerbar, PowerbarEvent};
@@ -42,11 +40,8 @@ use crate::shared::profile::ProfileDialog;
 use crate::shared::shell_swap::{Phase, ShellSwap};
 use crate::shared::shelved::routed;
 use crate::shared::smart_playlist::SmartPlaylistEditor;
-use crate::shared::soloist::SoloistSetup;
-use crate::shared::station_editor::StationEditor;
 use crate::shared::tag_editor::TagEditor;
 use crate::shared::tracks::{LIBRARY_COLUMNS, album_columns};
-use crate::shared::widevine::WidevinePrompt;
 use crate::shells::Shell;
 use crate::shells::workspace::Workspace;
 use crate::{
@@ -70,7 +65,6 @@ struct Screens {
     releases: Entity<ReleasesView>,
     customize: Entity<CustomizeView>,
     library: Entity<LibraryView>,
-    radio: Entity<RadioView>,
     artist: Option<Entity<ArtistView>>,
     artist_detail: Option<Entity<ArtistDetail>>,
     album: Option<Entity<DetailView>>,
@@ -109,13 +103,8 @@ struct Dialogs {
     playlist_editor: Entity<PlaylistEditor>,
     profile: Entity<ProfileDialog>,
     smart_playlist_editor: Entity<SmartPlaylistEditor>,
-    station_editor: Entity<StationEditor>,
     tag_editor: Entity<TagEditor>,
     confirm: Entity<Confirm>,
-    widevine: Entity<WidevinePrompt>,
-    soloist: Entity<SoloistSetup>,
-    jam_join: Entity<JamJoin>,
-    jam_code: Entity<JamCode>,
     session_join: Entity<SessionJoin>,
     session_code: Entity<SessionCode>,
 }
@@ -126,13 +115,8 @@ impl Dialogs {
             playlist_editor: PlaylistEditor::entity(cx),
             profile: ProfileDialog::entity(cx),
             smart_playlist_editor: SmartPlaylistEditor::entity(cx),
-            station_editor: StationEditor::entity(cx),
             tag_editor: TagEditor::entity(cx),
             confirm: Confirm::entity(cx),
-            widevine: cx.new(WidevinePrompt::new),
-            soloist: cx.new(SoloistSetup::new),
-            jam_join: cx.new(JamJoin::new),
-            jam_code: cx.new(JamCode::new),
             session_join: cx.new(SessionJoin::new),
             session_code: cx.new(SessionCode::new),
         }
@@ -144,13 +128,8 @@ impl Dialogs {
             overlays.mount(&self.playlist_editor, window, cx),
             overlays.mount(&self.profile, window, cx),
             overlays.mount(&self.smart_playlist_editor, window, cx),
-            overlays.mount(&self.station_editor, window, cx),
             overlays.mount(&self.tag_editor, window, cx),
             overlays.mount(&self.confirm, window, cx),
-            overlays.mount(&self.widevine, window, cx),
-            overlays.mount(&self.soloist, window, cx),
-            overlays.mount(&self.jam_join, window, cx),
-            overlays.mount(&self.jam_code, window, cx),
             overlays.mount(&self.session_join, window, cx),
             overlays.mount(&self.session_code, window, cx),
         ]
@@ -208,9 +187,6 @@ pub struct Root {
     welcome: Entity<WelcomeView>,
     title_bar: Entity<TitleBar>,
     ambient: Entity<Ambient>,
-    /// The question before a Jam link is joined, drawn over whichever shell is up so a link
-    /// opened in fullscreen is answered there.
-    jam_invite: Entity<JamInvite>,
     /// The question before a linked theme is installed, drawn over whichever shell is up.
     theme_invite: Entity<ThemeInvite>,
     /// Both shells share the title bar search field.
@@ -322,18 +298,10 @@ impl Root {
         let history = cx.new(|cx| HistoryView::new(history, playback.clone(), window, cx));
         let releases = Sonora::global(cx).releases.clone();
         let releases = cx.new(|cx| ReleasesView::new(releases, playback.clone(), cx));
-        let radio = cx.new(|cx| RadioView::new(playback.clone(), window, cx));
         let customize = cx.new(CustomizeView::new);
 
-        let stations = Sonora::global(cx).radio_stations.clone();
         let searcher = |cx: &mut Context<Search>| {
-            Search::new(
-                session.clone(),
-                library.clone(),
-                stations.clone(),
-                io.clone(),
-                cx,
-            )
+            Search::new(session.clone(), library.clone(), io.clone(), cx)
         };
         let queries = cx.new(|cx| searcher(cx).with_column_previews().with_outside_sources());
         // The quick search asks on its own, so typing in it leaves the search screen as it was.
@@ -387,10 +355,13 @@ impl Root {
         // Re-read the system preference when the window becomes active instead of keeping a
         // long-lived portal listener alive. This picks up changes after the user returns from
         // the desktop accessibility settings.
-        cx.observe_window_activation(window, |_, window, cx| {
+        cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 return;
             }
+            this.screens
+                .settings
+                .update(cx, |view, cx| view.refresh_retired_player(cx));
             // Pick up plays made on other devices while Sonora was in the background, off the
             // window coming back to the foreground rather than a poll.
             Sonora::global(cx)
@@ -478,7 +449,6 @@ impl Root {
                 releases,
                 customize,
                 library: library_view,
-                radio,
                 artist: None,
                 artist_detail: None,
                 album: None,
@@ -502,7 +472,6 @@ impl Root {
             },
             adaptive,
             ambient,
-            jam_invite: cx.new(JamInvite::new),
             theme_invite: cx.new(ThemeInvite::new),
             powerbar,
             dialogs: Dialogs::new(cx),
@@ -650,7 +619,7 @@ impl Root {
     }
 
     /// Navigates to a top-level page from a keyboard shortcut, unless sign-in or a modal has
-    /// the window, or Radio has no stations to show.
+    /// the window.
     fn open_page(&self, destination: Destination, window: &Window, cx: &mut Context<Self>) {
         if !can_open_page(
             self.signing_in,
@@ -658,9 +627,6 @@ impl Root {
             Modal::any_open(window, cx),
             &window.context_stack(),
         ) {
-            return;
-        }
-        if destination == Destination::Radio && !any_stations(cx) {
             return;
         }
         navigate(destination, cx);
@@ -860,10 +826,6 @@ impl Root {
                 let releases = Sonora::global(cx).releases.clone();
                 Box::new(move |cx| releases.read(cx).is_loading())
             }
-            Destination::Radio => {
-                let radio = self.screens.radio.clone();
-                Box::new(move |cx| radio.read(cx).is_loading(cx))
-            }
             Destination::Library(_) => {
                 let session = Sonora::global(cx).session.clone();
                 let streaming = shelf(Shelf::Streaming);
@@ -920,7 +882,6 @@ impl Root {
                 let releases = Sonora::global(cx).releases.clone();
                 releases.update(cx, |releases, cx| releases.reload(cx));
             }
-            Destination::Radio => self.screens.radio.update(cx, |radio, cx| radio.reload(cx)),
             Destination::Library(_) => {
                 library.update(cx, |library, cx| {
                     library.reload(Shelf::Streaming, cx);
@@ -1260,11 +1221,6 @@ impl Root {
                 let releases = self.screens.releases.clone();
                 releases.update(cx, |releases, cx| releases.refresh(cx));
                 releases.into()
-            }
-            Destination::Radio => {
-                let radio = self.screens.radio.clone();
-                toolbar = Some(radio.read(cx).toolbar());
-                radio.into()
             }
             Destination::Library(tab) => {
                 self.screens
@@ -1836,7 +1792,6 @@ impl Render for Root {
             // Mounted over both shells, so a menu left open while they swap draws once.
             .children(self.overlays.mount(&CardMenu::entity(cx), window, cx))
             .children(self.dialogs.mount(&mut self.overlays, window, cx))
-            .children(self.overlays.mount(&self.jam_invite, window, cx))
             .children(self.overlays.mount(&self.theme_invite, window, cx));
 
         let root = div()
@@ -1916,9 +1871,6 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &OpenPlaylists, window, cx| {
                 this.open_page(Destination::Library(LibraryTab::Playlists), window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &OpenRadio, window, cx| {
-                this.open_page(Destination::Radio, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(|this, _: &ToggleFullscreen, _, cx| this.toggle_fullscreen(cx)))

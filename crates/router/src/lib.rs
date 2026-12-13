@@ -29,7 +29,6 @@ impl LibraryTab {
 /// A row the sidebar can hide from Settings. The four library pages are rows of their own,
 /// each opening its page of the merged streaming and local library. History and Settings always
 /// sit in the account menu, so their rows are optional and stay out of the sidebar until asked for.
-/// Radio follows the library rows, but only while there is a station to play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavEntry {
     Home,
@@ -41,7 +40,6 @@ pub enum NavEntry {
     Albums,
     Artists,
     Playlists,
-    Radio,
     History,
     Releases,
     Settings,
@@ -49,7 +47,7 @@ pub enum NavEntry {
 }
 
 impl NavEntry {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::Home,
         Self::Search,
         Self::New,
@@ -60,7 +58,6 @@ impl NavEntry {
         Self::Albums,
         Self::Artists,
         Self::Playlists,
-        Self::Radio,
         Self::Pins,
     ];
 
@@ -73,7 +70,6 @@ impl NavEntry {
             Self::Albums => "albums",
             Self::Artists => "artists",
             Self::Playlists => "playlists",
-            Self::Radio => "radio",
             Self::History => "history",
             Self::Releases => "releases",
             Self::Settings => "settings",
@@ -90,7 +86,6 @@ impl NavEntry {
             Self::Albums => "nav-albums",
             Self::Artists => "nav-artists",
             Self::Playlists => "nav-playlists",
-            Self::Radio => "nav-radio",
             Self::History => "nav-history",
             Self::Releases => "nav-releases",
             Self::Settings => "nav-settings",
@@ -194,7 +189,6 @@ pub enum SettingsPage {
     Keybinds,
     LyricsSources,
     MusicFolders,
-    RadioStations,
     Accounts,
     /// The owner's tools for the library itself, in Studio.
     ManageLibrary,
@@ -204,7 +198,7 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     /// Every page, the sections first and the drill-ins after them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 19] = [
         Self::Account,
         Self::Providers,
         Self::General,
@@ -222,7 +216,6 @@ impl SettingsPage {
         Self::ManageLibrary,
         Self::LyricsSources,
         Self::MusicFolders,
-        Self::RadioStations,
         Self::Accounts,
         Self::Uploads,
     ];
@@ -245,7 +238,6 @@ impl SettingsPage {
             Self::Keybinds => "keybinds",
             Self::LyricsSources => "lyrics-sources",
             Self::MusicFolders => "music-folders",
-            Self::RadioStations => "radio-stations",
             Self::Accounts => "accounts",
             Self::ManageLibrary => "manage-library",
             Self::Uploads => "uploads",
@@ -271,7 +263,6 @@ impl SettingsPage {
             Self::Keybinds => "settings-page-keybinds",
             Self::LyricsSources => "settings-lyrics-sources",
             Self::MusicFolders => "settings-music-folders",
-            Self::RadioStations => "settings-radio-stations",
             Self::Accounts => "settings-accounts",
             Self::ManageLibrary => "settings-page-manage-library",
             Self::Uploads => "settings-uploads",
@@ -282,7 +273,7 @@ impl SettingsPage {
     pub fn parent(self) -> Option<Self> {
         match self {
             Self::LyricsSources => Some(Self::Lyrics),
-            Self::MusicFolders | Self::RadioStations | Self::Accounts => Some(Self::Providers),
+            Self::MusicFolders | Self::Accounts => Some(Self::Providers),
             Self::Uploads => Some(Self::ManageLibrary),
             _ => None,
         }
@@ -296,12 +287,9 @@ impl SettingsPage {
     pub fn tab(self) -> SettingsTab {
         match self {
             Self::Account => SettingsTab::Account,
-            Self::Providers
-            | Self::MusicFolders
-            | Self::RadioStations
-            | Self::Accounts
-            | Self::General
-            | Self::About => SettingsTab::General,
+            Self::Providers | Self::MusicFolders | Self::Accounts | Self::General | Self::About => {
+                SettingsTab::General
+            }
             Self::Appearance | Self::PlayerBar | Self::NowPlaying => SettingsTab::Appearance,
             Self::Lyrics | Self::LyricsSources => SettingsTab::Lyrics,
             Self::Playback | Self::Sound | Self::Storage => SettingsTab::Playback,
@@ -433,8 +421,6 @@ pub enum Destination {
     Picks,
     /// A shelf of the provider's home feed in full, by the provider's id of the shelf.
     Shelf(SharedString),
-    /// The internet radio stations Sonora and the signed-in server keep.
-    Radio,
     Search,
     Settings(SettingsPage),
     /// The equalizer's own settings page, opened from Sound.
@@ -455,7 +441,8 @@ impl From<&ui::Pin> for Destination {
             ui::PinKind::Folder => Destination::Folder(id),
             ui::PinKind::Song => Destination::Song(id),
             ui::PinKind::Liked => Destination::Library(LibraryTab::Songs),
-            ui::PinKind::Station => Destination::Radio,
+            // Legacy station pins are filtered out of Pins and have no page of their own.
+            ui::PinKind::Station => Destination::Home,
         }
     }
 }

@@ -195,6 +195,10 @@ impl MusicProvider for BrowserProvider {
         MUSICAT_ACCOUNT
     }
 
+    fn link(&self, link: &str) -> Option<music::link::Linked> {
+        music::link::soundcloud(link).then(|| music::link::Linked::Guest(link.trim().to_owned()))
+    }
+
     fn sign_in_options(&self) -> Vec<SignIn> {
         vec![SignIn::Default]
     }

@@ -3,10 +3,6 @@
 //! A track id names a file, so a load opens a decoder over it for the length and reads its tags
 //! for the ReplayGain, and the first open plays from that decoder. The threads, the queue, the
 //! preload, the gapless join and the loudness gain are the engine's.
-//!
-//! Internet radio stations play through this engine too, whatever the provider, since they
-//! belong to no account. A station id carries the address of its stream, which
-//! [`sound::radio`] tunes in to.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -14,25 +10,23 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use engine::{self, Fetch, Loudness};
 use music::{Ask, Encoding, PlaybackFactory, TrackId};
 use rodio::Source as _;
 use sound::aac::Aac;
 use sound::decode::{Decoded, Media};
-use sound::radio::{self, Tuned};
 
 use super::{tags, wire};
 
 /// A file that opened and decodes, how long the decoder says it is, and the ReplayGain its tags
-/// carry. A station tuned in to has its stream instead, and no length or loudness.
+/// carry.
 #[derive(Clone)]
 pub struct Loaded {
     length: Option<Duration>,
     loudness: Option<Loudness>,
     encoding: Option<Encoding>,
-    tuned: Option<Tuned>,
     /// The decoder the load built to learn the length, which the first open takes, so starting
     /// the track opens and probes nothing on the audio thread. Later opens build their own.
     decoder: Arc<Mutex<Option<Decoder>>>,
@@ -41,7 +35,7 @@ pub struct Loaded {
 /// A decoder over a local file.
 type Decoder = rodio::Decoder<'static, Media>;
 
-/// Starts the engine that plays files and radio stations, which needs no sign-in.
+/// Starts the engine that plays local files, which needs no sign-in.
 pub fn factory() -> Arc<dyn PlaybackFactory> {
     engine::factory(|_| Local)
 }
@@ -57,25 +51,12 @@ impl Fetch for Local {
     }
 
     /// Opens the file off the engine's runtime to check it decodes, and reads its length, its
-    /// ReplayGain and its encoding while it is there. A station is tuned in to instead.
+    /// ReplayGain and its encoding while it is there.
     async fn load(&self, id: &TrackId, _ask: Ask) -> Result<Loaded> {
-        let path = match id {
-            TrackId::Local(path) => path.clone(),
-            TrackId::Station(address) => {
-                let tuned = radio::tune(address).await?;
-                log::debug!("playback: tuned in to a radio station");
-                return Ok(Loaded {
-                    length: None,
-                    loudness: None,
-                    encoding: None,
-                    tuned: Some(tuned),
-                    decoder: Arc::default(),
-                });
-            }
-            TrackId::Provider(_) | TrackId::Outside(_) => {
-                bail!("the local engine plays only files and stations")
-            }
-        };
+        let path = id
+            .local()
+            .context("the local engine plays only files")?
+            .to_owned();
         tokio::task::spawn_blocking(move || {
             let decoder = decode(&path)?;
             let tagged = tags::tagged(&path);
@@ -83,7 +64,6 @@ impl Fetch for Local {
                 length: decoder.total_duration(),
                 loudness: tagged.as_ref().and_then(tags::loudness),
                 encoding: tagged.as_ref().and_then(tags::encoding),
-                tuned: None,
                 decoder: Arc::new(Mutex::new(Some(decoder))),
             })
         })
@@ -103,19 +83,8 @@ impl Fetch for Local {
         loaded.encoding
     }
 
-    fn titles(&self, loaded: &Loaded) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
-        loaded.tuned.as_ref().map(Tuned::titles)
-    }
-
-    /// Opens the file at `at`. A station always starts live, wherever `at` points, since there
-    /// is nothing to seek to that it has already sent.
+    /// Open the file at the requested position.
     fn open(&self, id: &TrackId, loaded: &Loaded, at: Duration) -> Option<Decoded> {
-        if let Some(tuned) = &loaded.tuned {
-            return tuned
-                .decode()
-                .inspect_err(|error| log::warn!("playback: cannot decode the station: {error:#}"))
-                .ok();
-        }
         let path = id.local()?;
         let loaded = loaded
             .decoder
@@ -125,14 +94,18 @@ impl Fetch for Local {
         let mut decoder = match loaded.map_or_else(|| decode(path), Ok) {
             Ok(decoder) => decoder,
             Err(error) => {
-                log::warn!("playback: cannot decode the local track {id}: {error:#}");
+                log::warn!(
+                    "playback: cannot decode the local track: {}",
+                    music::trouble::log_category(&error)
+                );
                 return None;
             }
         };
-        if !at.is_zero()
-            && let Err(error) = decoder.try_seek(at)
-        {
-            log::warn!("playback: cannot start {id} at {}s: {error}", at.as_secs());
+        if !at.is_zero() && decoder.try_seek(at).is_err() {
+            log::warn!(
+                "playback: cannot start the local track at {}s",
+                at.as_secs()
+            );
         }
         Some(Decoded::new(decoder))
     }

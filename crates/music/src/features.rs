@@ -26,15 +26,34 @@ use crate::uploads::{
 };
 use crate::{
     Arrival, ArtistCatalogue, ContentKind, Filed, GenreDetail, ImportedPlaylist, ItemId, MediaKind,
-    MusicApi, Offer, OutlineEntry, PinOutcome, PinTarget, PinTargetKind, RadioSeed, RadioStation,
-    RuleVocabulary, SkipSegment, SmartPlaylist, SmartPlaylistUpdate, SmartRules, StationDraft,
-    Track, TrackId, TrackTags,
+    MusicApi, Offer, OutlineEntry, PinOutcome, PinTarget, PinTargetKind, RadioSeed, RuleVocabulary,
+    SkipSegment, SmartPlaylist, SmartPlaylistUpdate, SmartRules, Track, TrackId, TrackTags,
 };
 
 /// A type that can sit in [`Features`]. Only the feature traits and facts of this module
 /// implement it, so handing a provider's client over without naming the trait it is offered
 /// through does not compile.
 pub trait Feature: Send + Sync + 'static {}
+
+/// A read-only public catalogue alongside the account's main catalogue. Tracks carry
+/// outside ids. The engine and the detail methods take the service's own unwrapped ids.
+#[async_trait]
+pub trait GuestCatalog: Send + Sync {
+    fn service(&self) -> &'static str;
+    fn playback(&self) -> Arc<dyn crate::PlaybackFactory>;
+    /// A public permalink seen in the catalogue. Never guess a URL from an upload title.
+    fn share_url(&self, kind: crate::MediaKind, id: &str) -> Option<String>;
+    async fn search(&self, query: &str) -> crate::Found;
+    async fn track(&self, id: &str) -> Result<Track>;
+    async fn artist(&self, id: &str) -> Result<crate::Artist>;
+    /// The artist's public uploads for a collection action, beyond the profile preview.
+    async fn artist_tracks(&self, id: &str) -> Result<Vec<Track>>;
+    async fn album(&self, id: &str) -> Result<crate::AlbumDetail>;
+    async fn playlist(&self, id: &str) -> Result<crate::PlaylistDetail>;
+    async fn related(&self, id: &str) -> Result<Vec<Track>>;
+}
+
+impl Feature for dyn GuestCatalog {}
 
 /// The features of one signed-in provider, keyed by type. The set is fixed when the provider
 /// signs in, and an empty one means nothing beyond listing and playing.
@@ -238,18 +257,21 @@ pub trait PlaylistOrder: Send + Sync {
 }
 
 /// The account's playlists hold songs of an outside service's public catalog beside its own.
-/// The account cannot look an outside song up, so each is kept by the service's own id with
-/// what the listener saw of it when they added it, and it plays through the service's guest
+/// Each song keeps its service id and the metadata the listener saw. A bare id is
+/// resolved through its own catalogue. Outside songs play through the service's guest
 /// engine. Removing one and moving it go through [`MusicApi`] and [`PlaylistOrder`] by its id.
 #[async_trait]
 pub trait OutsideInPlaylists: Send + Sync {
     /// Whether outside songs of the service of kind `service` can go in a playlist.
     fn takes(&self, service: &str) -> bool;
 
+    /// Check the proposed contents before creating a playlist that could not hold them.
+    fn validate_new_playlist(&self, tracks: &[Track]) -> Result<()>;
+
     /// Adds `tracks` to the end of a playlist in order, songs of the account and outside songs
     /// alike, each keeping its exact id. It stops at the first one refused, leaving the ones
-    /// before it in.
-    async fn add_songs(&self, playlist_id: &str, tracks: &[Track]) -> Result<()>;
+    /// before it in. Returns only the ids actually inserted, in playlist order.
+    async fn add_songs(&self, playlist_id: &str, tracks: &[Track]) -> Result<Vec<TrackId>>;
 }
 
 /// The account keeps a favorited song with the text it was shown with: its title, artists,
@@ -444,22 +466,13 @@ pub trait SmartPlaylists: Send + Sync {
     }
 }
 
-/// The account keeps internet radio stations on its server. Stations of Sonora's own play with
-/// any provider, so this only says where new ones go.
-#[async_trait]
-pub trait RadioStations: Send + Sync {
-    async fn radio_stations(&self) -> Result<Vec<RadioStation>>;
-    async fn add_radio_station(&self, draft: &StationDraft) -> Result<()>;
-
-    /// Replaces the name, address and website of the station `id`.
-    async fn edit_radio_station(&self, id: &str, draft: &StationDraft) -> Result<()>;
-    async fn remove_radio_station(&self, id: &str) -> Result<()>;
-}
-
 /// The server makes a public link to an item on request. Callers ask only when
 /// `MusicApi::share_url` has no link.
 #[async_trait]
 pub trait ServerShares: Send + Sync {
+    /// Whether a public link can be requested for this particular item.
+    fn can_share(&self, kind: MediaKind, id: &str) -> bool;
+
     /// A public link to `id`, reusing one the server already made for the same item.
     async fn server_share(&self, kind: MediaKind, id: &str) -> Result<String>;
 }
@@ -802,7 +815,6 @@ impl Feature for dyn ManagedPlaylistCovers {}
 impl Feature for dyn PlaylistFolders {}
 impl Feature for dyn FolderEdits {}
 impl Feature for dyn SmartPlaylists {}
-impl Feature for dyn RadioStations {}
 impl Feature for dyn ServerShares {}
 impl Feature for dyn EditableLibrary {}
 impl Feature for dyn TagEditing {}

@@ -152,30 +152,6 @@ playlist-again-confirm = This track is already in “{ $name }”. Add another c
 playlist-again-add = Add again
 
 # station editor
-station-create = New station
-station-create-title = New radio station
-station-edit-title = Edit radio station
-station-delete-title = Remove radio station
-station-name = Name
-station-name-placeholder = Station name
-station-name-missing = Give the station a name
-station-address = Stream address
-station-address-placeholder = https://example.com/stream.mp3
-station-address-wrong = Enter an address starting with http:// or https://
-station-homepage = Website
-station-homepage-placeholder = Optional
-station-cover = Logo
-station-cover-placeholder = Picture address, optional
-station-cover-choose = Choose picture
-station-play = Play
-station-website = Open website
-station-copy-address = Copy stream address
-station-edit = Edit
-station-remove = Remove
-stations-import = Import stations
-stations-export = Export stations
-menu-import-stations = Import stations…
-menu-export-stations = Export stations…
 
 # confirm
 
@@ -192,10 +168,6 @@ confirm-delete-track-files = { $count ->
     [one] The file will be permanently deleted from disk. This cannot be undone.
    *[other] The { $count } files will be permanently deleted from disk. This cannot be undone.
     }
-confirm-uninstall-widevine-title = Uninstall the Widevine module?
-confirm-uninstall-widevine = Musicat deletes the copy it downloaded from Google. Apple Music tracks stop playing until it is downloaded again.
-confirm-remove-soloist-title = Remove Soloist?
-confirm-remove-soloist = Musicat deletes the Soloist program, your API key and its sign-in. Spotify goes back to the built-in player.
 confirm-remove-downloads-title = Remove all downloads?
 confirm-remove-downloads = Every song you downloaded is deleted from this computer, from every service. They stream again until you download them once more.
 confirm-remove-account-downloads = Every song you downloaded on this Musicat account is deleted from this computer. They stream again until you download them once more.

@@ -7,20 +7,15 @@ pub(crate) trait Pinned {
 }
 
 impl Pinned for Track {
-    /// A song's pin, or a station's for a radio station.
+    /// A song's pin, or `None` for a legacy radio station track.
     fn pin(&self) -> Option<Pin> {
         let pin = track_pin(self)?;
-        Some(match pin.kind {
-            PinKind::Song => {
-                // Drop prior queue or playlist attribution so a dragged song is credited fresh.
-                let mut track = self.clone();
-                if track.meta.added_by.is_some() {
-                    track.meta.edit(|meta| meta.added_by = None);
-                }
-                pin.payload(Some(DragPayload::new(track)))
-            }
-            _ => pin,
-        })
+        // Drop prior queue or playlist attribution so a dragged song is credited fresh.
+        let mut track = self.clone();
+        if track.meta.added_by.is_some() {
+            track.meta.edit(|meta| meta.added_by = None);
+        }
+        Some(pin.payload(Some(DragPayload::new(track))))
     }
 }
 
@@ -28,7 +23,7 @@ impl Pinned for Track {
 pub(crate) fn track_pin(track: &Track) -> Option<Pin> {
     let id = track.id.as_ref()?;
     if id.is_station() {
-        return state::station_pin(track);
+        return None;
     }
     Some(
         Pin::new(PinKind::Song, id.to_string(), track.name.clone())
@@ -66,7 +61,6 @@ impl Pinned for Hit {
     fn pin(&self) -> Option<Pin> {
         let (kind, id, name, cover) = match self {
             Self::Song(track) => return track.pin(),
-            Self::Station(station) => return state::station_pin(&station.track()),
             Self::Artist(artist) => (
                 PinKind::Artist,
                 artist.id.clone()?,

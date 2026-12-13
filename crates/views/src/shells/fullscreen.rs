@@ -27,7 +27,7 @@ use ui::{
 
 use crate::chrome::{
     Aside, BarParts, COVER_GAP, Footing, PerchMoved, PlayerBar, SessionsButton, TitleBarOptions,
-    Volume, jam, members,
+    Volume, members,
 };
 use crate::shared::artist_links::ArtistLinks as _;
 use crate::shared::menus::{CardMenu, ItemMenu};
@@ -229,7 +229,7 @@ impl FullscreenView {
         cx.observe(&cover, |this, _, cx| this.redraw(cx)).detach();
         let library = Sonora::global(cx).library.clone();
         cx.observe(&library, |this, _, cx| this.redraw(cx)).detach();
-        // Another device steering playback, a Jam and its members, and the Sessions button.
+        // Another device steering playback, session members, and the Sessions button.
         let devices = Sonora::global(cx).devices.clone();
         cx.observe(&devices, |this, _, cx| this.redraw(cx)).detach();
         let listening = Sonora::global(cx).listening.clone();
@@ -483,10 +483,10 @@ impl FullscreenView {
 
     /// Whether anything under the pointer should hold the chrome awake. A hover flag only counts
     /// while the pointer is over the window: one set when it left stays set, and a stale flag
-    /// would keep the controls up for good. A Jam invite, a panel's track menu, an artist's menu
-    /// or the Sessions menu drawn over the view holds it too, since the pointer over any of them
-    /// never reaches the view and the cursor would hide under it. A drag holds it as well, since
-    /// one reports no hover at all and the queue it may land on has to stay reachable.
+    /// would keep the controls up for good. A panel's track menu, an artist's menu or the
+    /// Sessions menu drawn over the view holds it too, since the pointer over any of them never
+    /// reaches the view and the cursor would hide under it. A drag holds it as well, since one
+    /// reports no hover at all and the queue it may land on has to stay reachable.
     fn busy(&self, cx: &App) -> bool {
         let parked = self.volume.parked()
             || self.over_pill
@@ -505,7 +505,6 @@ impl FullscreenView {
             || crate::shared::powerbar::Powerbar::active(cx)
             || self.sessions.read(cx).open()
             || (self.panel.is_some() && self.aside.read(cx).menu_open(cx))
-            || Sonora::global(cx).devices.read(cx).invite().is_some()
     }
 
     /// Clears hover state when the fullscreen view opens or closes. Its elements report their
@@ -926,7 +925,7 @@ impl FullscreenView {
             .children(self.adder(cx))
     }
 
-    /// The button that names whoever queued the playing song in a Jam and opens their profile.
+    /// The button that names whoever queued the playing song in a session and opens their profile.
     fn adder(&self, cx: &mut Context<Self>) -> Option<Button> {
         let theme = *cx.theme();
         let added = members::picked_by(cx)?;
@@ -936,7 +935,10 @@ impl FullscreenView {
                 .ghost()
                 .small()
                 .mt_1()
-                .leading(jam::adder_face(&added, theme.text(Text::Body) * ADDER_FACE))
+                .leading(members::adder_face(
+                    &added,
+                    theme.text(Text::Body) * ADDER_FACE,
+                ))
                 .label(t!("queue-added-by", name = added.name.as_str()))
                 .tint(shared::quiet(&theme))
                 .when(ambient::shown(cx), Button::frosted)
@@ -1023,24 +1025,30 @@ impl FullscreenView {
         };
         let side = PlayerBar::cover_side(window, cx);
         let album = track.and_then(|track| track.album_id.clone());
-        // A tucked cover leaves no link or Jam stamp behind for a screen reader to find.
+        // A tucked cover leaves no link or adder stamp behind for a screen reader to find.
         let album = album.filter(|_| room > 0.);
         let named = track.map(album_name).unwrap_or_default();
-        let cover =
-            div()
-                .id("strip-artwork")
-                .flex_none()
-                .relative()
-                .when_some(album, |this, album| {
-                    this.role(Role::Link)
-                        .aria_label(named)
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| open_album(album.as_str(), cx))
-                })
-                .child(self.strip_cover(track, side, self.landing || self.panel.is_none()))
-                .children(members::picked_by(cx).filter(|_| room > 0.).map(|added| {
-                    jam::stamp("strip-adder", &added, side, theme.background, window)
-                }));
+        let cover = div()
+            .id("strip-artwork")
+            .flex_none()
+            .relative()
+            .when_some(album, |this, album| {
+                this.role(Role::Link)
+                    .aria_label(named)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| open_album(album.as_str(), cx))
+            })
+            .child(self.strip_cover(track, side, self.landing || self.panel.is_none()))
+            .children(members::picked_by(cx).filter(|_| room > 0.).map(|added| {
+                members::stamp(
+                    "strip-adder",
+                    &added,
+                    side,
+                    theme.background,
+                    theme.primary,
+                    window,
+                )
+            }));
         let cover = PlayerBar::tuck(cover, side, room, window);
         let details = PlayerBar::shows_track(window)
             .then(|| track_details(track, &self.playback, false, Self::menu_at, cx));

@@ -82,11 +82,11 @@ pub struct Cue {
     /// Samples that have reached the output since the last clear, taken in batches of
     /// `REPORT_EVERY` and whatever a chunk has left when it ends.
     played: Arc<AtomicU64>,
-    written: UnboundedSender<()>,
+    written: UnboundedSender<u32>,
 }
 
 impl Cue {
-    pub fn new() -> (Self, UnboundedReceiver<()>) {
+    pub fn new() -> (Self, UnboundedReceiver<u32>) {
         let (written, receiver) = unbounded_channel();
         let cue = Self {
             state: Arc::default(),
@@ -110,6 +110,12 @@ impl Cue {
     /// Lets writes through again and has the next one reported.
     pub fn arm(&self) {
         self.state.store(Admit::Armed as u8, Ordering::Relaxed);
+    }
+
+    /// Paused output has no first write. Acknowledge the armed decoder once, without
+    /// queuing samples or announcing it again when playback resumes.
+    pub fn ready_while_paused(&self) {
+        self.admit();
     }
 
     /// Whether a clear is still waiting for the engine to announce where it went.
@@ -147,7 +153,7 @@ impl Cue {
                     )
                     .is_ok();
                 if armed {
-                    self.written.send(()).ok();
+                    self.written.send(born).ok();
                 }
                 armed.then_some(born)
             }
@@ -155,8 +161,8 @@ impl Cue {
         }
     }
 
-    /// The generation the queue is on.
-    fn generation(&self) -> u32 {
+    /// The generation the queue is on. Earlier ready notifications are obsolete.
+    pub fn generation(&self) -> u32 {
         self.generation.load(Ordering::Acquire)
     }
 }
@@ -714,6 +720,20 @@ mod tests {
                 &alone[..6]
             );
         }
+    }
+
+    #[test]
+    fn a_late_first_write_cannot_confirm_a_newly_armed_seek() {
+        let (cue, mut ready) = Cue::new();
+        cue.arm();
+        cue.admit();
+        cue.clear();
+        cue.arm();
+        assert_ne!(ready.try_recv().unwrap(), cue.generation());
+        cue.ready_while_paused();
+        assert_eq!(ready.try_recv().unwrap(), cue.generation());
+        cue.admit();
+        assert!(ready.try_recv().is_err());
     }
 
     /// A track armed while the output is paused stays silent until it plays, even though the

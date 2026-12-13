@@ -4,11 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-# The host for the Widevine CDM, which Apple Music playback needs. Off by default: it compiles a
-# C++ shim, so it wants a C++ compiler, and nothing else in the crate wants it.
-widevine = ["widevine/cdm"]
-
 [dependencies]
 instance.workspace = true
 anyhow.workspace = true
@@ -30,7 +25,6 @@ sound.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true
-widevine.workspace = true
 
 [lints]
 workspace = true

@@ -122,30 +122,6 @@ playlist-again-confirm = این آهنگ از قبل در «{ $name }» وجود
 playlist-again-add = افزودن دوباره
 
 # station editor
-station-create = ایستگاه جدید
-station-create-title = ایستگاه رادیویی جدید
-station-edit-title = ویرایش ایستگاه رادیویی
-station-delete-title = حذف ایستگاه رادیویی
-station-name = نام
-station-name-placeholder = نام ایستگاه
-station-name-missing = برای ایستگاه نامی بگذارید
-station-address = نشانی پخش
-station-address-placeholder = https://example.com/stream.mp3
-station-address-wrong = نشانی‌ای وارد کنید که با http:// یا https:// شروع شود
-station-homepage = وب‌سایت
-station-homepage-placeholder = اختیاری
-station-cover = لوگو
-station-cover-placeholder = نشانی تصویر، اختیاری
-station-cover-choose = انتخاب تصویر
-station-play = پخش
-station-website = باز کردن وب‌سایت
-station-copy-address = کپی نشانی پخش
-station-edit = ویرایش
-station-remove = حذف
-stations-import = وارد کردن ایستگاه‌ها
-stations-export = خروجی گرفتن از ایستگاه‌ها
-menu-import-stations = وارد کردن ایستگاه‌ها…
-menu-export-stations = خروجی گرفتن از ایستگاه‌ها…
 
 # confirm
 
@@ -161,10 +137,6 @@ confirm-delete-track-files = { $count ->
     [one] فایل برای همیشه از روی دیسک حذف می‌شود. این کار قابل بازگشت نیست.
    *[other] { $count } فایل برای همیشه از روی دیسک حذف می‌شوند. این کار قابل بازگشت نیست.
     }
-confirm-uninstall-widevine-title = حذف ماژول Widevine؟
-confirm-uninstall-widevine = Sonora نسخه‌ای را که از Google دانلود کرده بود حذف می‌کند. آهنگ‌های Apple Music تا زمانی که دوباره دانلود شود پخش نمی‌شوند.
-confirm-remove-soloist-title = Soloist حذف شود؟
-confirm-remove-soloist = Sonora برنامهٔ Soloist، کلید API و ورود آن را حذف می‌کند. Spotify به پخش‌کنندهٔ داخلی برمی‌گردد.
 confirm-remove-downloads-title = همه دانلودها حذف شوند؟
 confirm-remove-downloads = همه آهنگ‌هایی که دانلود کرده‌اید از این رایانه حذف می‌شوند، از همه سرویس‌ها. تا زمانی که دوباره دانلودشان کنید، فقط به‌صورت آنلاین پخش می‌شوند.
 confirm-delete-named = «{ $name }» حذف شود؟ این کار قابل بازگشت نیست.

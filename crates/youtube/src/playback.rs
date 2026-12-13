@@ -271,7 +271,10 @@ impl Fetch for YouTube {
             );
             match opened.await {
                 Err(error) if attempt < ATTEMPTS && error.is::<tokio::time::error::Elapsed>() => {
-                    log::warn!("playback: {id} stalled, trying again: {error:#}");
+                    log::warn!(
+                        "playback: youtube track stalled, trying again: {}",
+                        music::trouble::log_category(&error)
+                    );
                     attempt += 1;
                 }
                 result => return result,
@@ -327,7 +330,7 @@ impl Fetch for YouTube {
     /// segment well past the download is read from a download of its own started at its first
     /// byte.
     fn open(&self, track: &TrackId, loaded: &Loaded, at: Duration) -> Option<Decoded> {
-        let id = track.provider()?;
+        track.provider()?;
         let priming = loaded.edit.map(|edit| edit.skip).unwrap_or_default();
         let entry = match at.is_zero() {
             true => None,
@@ -336,7 +339,7 @@ impl Fetch for YouTube {
                 .as_ref()
                 .and_then(|segments| segments.entry(at + priming)),
         };
-        let open = |reader| ranged::forward("youtube", id, reader);
+        let open = |reader| ranged::forward("youtube", reader);
         let decoder = match (entry, &loaded.reach) {
             (Some(entry), Some(reach)) => {
                 reach.exact(&loaded.stream, entry.head, entry.graft as u64, open)
@@ -371,16 +374,24 @@ impl YouTube {
         }
         let facts = serde_json::from_slice::<Facts>(&kept.facts)
             .inspect_err(|error| {
-                log::warn!("playback: the kept facts of {id} do not read: {error}")
+                log::warn!(
+                    "playback: cannot read cached metadata: {:?}",
+                    error.classify()
+                )
             })
             .ok()?;
         let stream = Stream::pulling(kept.source, Some(kept.length), Plain)
             .primed()
             .await
-            .inspect_err(|error| log::warn!("playback: the kept copy of {id} broke: {error:#}"))
+            .inspect_err(|error| {
+                log::warn!(
+                    "playback: the cached track failed: {}",
+                    music::trouble::log_category(error)
+                )
+            })
             .ok()?;
         let (segments, edit) = front(&stream);
-        log::debug!("playback: {id} started from the vault");
+        log::debug!("playback: youtube track started from the vault");
         Some(Loaded {
             stream,
             segments: segments.map(Arc::new),
@@ -439,7 +450,7 @@ async fn attempt_open(
         .context("stream preroll timed out")??;
     let (segments, edit) = front(&stream);
     log::debug!(
-        "playback: {id} started, itag {} {} {} kbps, {:.1} MiB, {} segments, in {:?}",
+        "playback: youtube track started, itag {} {} {} kbps, {:.1} MiB, {} segments, in {:?}",
         format.itag,
         format.codec,
         format.bitrate / 1000,
@@ -449,15 +460,15 @@ async fn attempt_open(
     );
     match edit {
         Some(edit) => log::debug!(
-            "playback: {id} trims {:?} of priming, plays {:?}",
+            "playback: youtube track trims {:?} of priming, plays {:?}",
             edit.skip,
             edit.take
         ),
-        None => log::debug!("playback: {id} carries no edit list"),
+        None => log::debug!("playback: youtube track carries no edit list"),
     }
     let reach = segments.is_some().then(|| {
         let media = media.clone();
-        let reach = Reach::new("youtube", id, move |_| {
+        let reach = Reach::new("youtube", move |_| {
             let (url, headers) = request(&locator.0);
             let address = Address::new("youtube", media.clone(), url)
                 .capped(ytmusic::stream::CHUNK)

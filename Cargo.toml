@@ -10,15 +10,10 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/sonorahq/sonora"
 
 [workspace.dependencies]
-num-bigint = "0.5"
-shannon = "0.2"
-tokio-util = { version = "0.7", features = ["codec"] }
 aes = "0.9"
 ctr = "0.10"
-apple = { path = "crates/apple" }
 artwork = { path = "crates/artwork" }
 cli = { path = "crates/cli" }
-deezer = { path = "crates/deezer" }
 embed = { path = "crates/embed" }
 engine = { path = "crates/engine" }
 i18n = { path = "crates/i18n" }
@@ -26,28 +21,21 @@ identity = { path = "crates/identity" }
 instance = { path = "crates/instance" }
 icons = { path = "crates/icons" }
 input = { path = "crates/input" }
-jellyfin = { path = "crates/jellyfin" }
 local = { path = "crates/local" }
 logic = { path = "crates/logic" }
 lyric-sources = { path = "crates/lyric-sources" }
 lyrics = { path = "crates/lyrics" }
 music = { path = "crates/music" }
 musicat = { path = "crates/musicat" }
-plex = { path = "crates/plex" }
 router = { path = "crates/router" }
 scrobble = { path = "crates/scrobble" }
-soloist = { path = "crates/soloist" }
 sound = { path = "crates/sound" }
-spotify = { path = "crates/spotify" }
-spotifyapis = { path = "crates/spotifyapis" }
+soundcloud = { path = "crates/soundcloud" }
 state = { path = "crates/state" }
 storage = { path = "crates/storage" }
-subsonic = { path = "crates/subsonic" }
-tidal = { path = "crates/tidal" }
 ui = { path = "crates/ui" }
 views = { path = "crates/views" }
 webview = { path = "crates/webview" }
-widevine = { path = "crates/widevine" }
 youtube = { path = "crates/youtube" }
 
 alsa = "0.11"
@@ -55,10 +43,7 @@ anyhow = "1.0"
 ardftsrc = "0.4.4"
 async-trait = "0.1"
 base64 = "0.23"
-blowfish = "0.10"
 bytes = "1"
-cbc = "0.2"
-cc = "1"
 clap = { version = "4", default-features = false, features = [
     "std",
     "help",
@@ -75,7 +60,6 @@ deunicode = "1.6"
 env_logger = "0.11"
 fastrand = "2.5"
 futures = "0.3"
-gethostname = "1.1"
 fluent-bundle = "0.16"
 gpui = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "0bb469754e04d8fdcb6e0eb8967985773c6bb0aa" }
 gpui_platform = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "0bb469754e04d8fdcb6e0eb8967985773c6bb0aa", features = [
@@ -83,7 +67,6 @@ gpui_platform = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "0
     "wayland",
     "x11",
 ] }
-http = "1.5"
 winresource = "0.1"
 x11rb = { version = "0.14", features = ["allow-unsafe-code"] }
 windows = { version = "0.62", features = [
@@ -226,7 +209,6 @@ serde-saphyr = { version = "2.2", default-features = false, features = [
 ] }
 sha1 = "0.11"
 sha2 = "0.11"
-smallvec = { version = "1.16", features = ["union"] }
 souvlaki = "0.9"
 sys-locale = "0.3"
 # `id3v2` lets the probe skip an ID3v2 tag, so an MP3 whose cover art outgrows the 1 MiB
@@ -248,13 +230,7 @@ uuid = { version = "1.29", features = ["v4"] }
 ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "f625709" }
 
 percent-encoding = "2.3"
-prost = "0.14"
-prost-types = "0.14"
 pulseaudio = "0.3.2"
-# Without a provider of its own, so reqwest stops compiling aws-lc-rs beside the ring every client
-# uses. The fork's sonora branch adds the feature, which upstream PR #12 (branch tls-features)
-# proposes, and several music folders per request (sonorahq/opensubsonic-rs, branch sonora).
-opensubsonic = { version = "0.7", default-features = false, features = ["rustls-no-provider"] }
 tokio = { version = "1.54", features = [
     "rt-multi-thread",
     "net",
@@ -294,7 +270,6 @@ symphonia-format-riff = { git = "https://github.com/sonorahq/Symphonia", rev = "
 # RustAudio/rodio#920, which moves rodio to Symphonia 0.6, with its seeks fixed to keep the channel
 # order and to end the track when a seek lands past what the demuxer can reach.
 rodio = { git = "https://github.com/sonorahq/rodio", rev = "aae5ad20127b258f293c1a073d3692bfa81c52ac" }
-opensubsonic = { git = "https://github.com/sonorahq/opensubsonic-rs", rev = "addaa7a4a17b796cc3b6d4bcdea2aa9559d6132c" }
 
 [workspace.lints.clippy]
 redundant_clone = "warn"

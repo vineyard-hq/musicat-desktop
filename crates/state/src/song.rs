@@ -6,7 +6,7 @@ use music::{AlbumDetail, ArtistProfile, Track, TrackId};
 use tokio::task::AbortHandle;
 
 use crate::catalog::SongPage;
-use crate::{Io, LyricsState, Session, SessionEvent, Shelf, Sonora, join};
+use crate::{Io, LyricsState, Session, SessionEvent, Sonora, join};
 
 /// Signals a change to the song page itself.
 pub struct SongPageChanged;
@@ -38,7 +38,17 @@ impl SongDetail {
                 this.clear();
                 Self::page_changed(cx);
             }
-            SessionEvent::Reconnected | SessionEvent::WentOffline => {}
+            SessionEvent::WentOffline => {
+                if this.loading && this.id.as_ref().is_some_and(|id| !id.is_local()) {
+                    this.cancel_load();
+                    Self::page_changed(cx);
+                }
+            }
+            SessionEvent::Reconnected => {
+                if let Some(id) = this.id.clone().filter(|id| !id.is_local()) {
+                    this.open(&id, cx);
+                }
+            }
             SessionEvent::LocalChanged => {
                 if let Some(id) = this.id.clone().filter(TrackId::is_local) {
                     this.clear();
@@ -141,8 +151,11 @@ impl SongDetail {
         }
         self.clear();
         self.id = Some(id.clone());
-        let Some(catalog) =
-            Shelf::of_track(id).and_then(|shelf| self.session.read(cx).catalog(shelf))
+        let Some(catalog) = self
+            .session
+            .read(cx)
+            .catalog_shelf(id)
+            .and_then(|shelf| self.session.read(cx).catalog(shelf))
         else {
             Self::page_changed(cx);
             return;
@@ -169,8 +182,11 @@ impl SongDetail {
     /// Fetches the song page. A `fresh` load drops the cached page first, so the provider is
     /// asked again.
     fn load(&mut self, id: TrackId, fresh: bool, cx: &mut Context<Self>) {
-        let Some(catalog) =
-            Shelf::of_track(&id).and_then(|shelf| self.session.read(cx).catalog(shelf))
+        let Some(catalog) = self
+            .session
+            .read(cx)
+            .catalog_shelf(&id)
+            .and_then(|shelf| self.session.read(cx).catalog(shelf))
         else {
             Self::page_changed(cx);
             return;
@@ -211,15 +227,19 @@ impl SongDetail {
         cx.notify();
     }
 
-    fn clear(&mut self) {
+    fn cancel_load(&mut self) {
         self.task = None;
-        self.lyrics_task = None;
+        self.loading = false;
         if let Some(request) = self.request.take() {
             request.abort();
         }
+    }
+
+    fn clear(&mut self) {
+        self.cancel_load();
+        self.lyrics_task = None;
         self.id = None;
         self.page = None;
-        self.loading = false;
         self.error = None;
     }
 }

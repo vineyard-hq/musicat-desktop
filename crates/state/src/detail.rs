@@ -114,8 +114,9 @@ impl Withheld {
                 *place = (*place).min(shown.len());
             }
         }
+        let keys: HashSet<_> = hidden.iter().map(TrackId::membership_key).collect();
         for row in rows {
-            match row.id.as_ref().is_some_and(|id| hidden.contains(id)) {
+            match has_membership_key(&keys, &row) {
                 true => self.0.push((shown.len(), row)),
                 false => shown.push(row),
             }
@@ -128,6 +129,7 @@ impl Withheld {
         if hidden.is_empty() {
             return;
         }
+        let keys: HashSet<_> = hidden.iter().map(TrackId::membership_key).collect();
         let old_shown = std::mem::take(shown);
         let old_withheld = std::mem::take(&mut self.0);
         shown.reserve(old_shown.len());
@@ -137,7 +139,7 @@ impl Withheld {
             while let Some((_, withheld_row)) = held_iter.next_if(|(place, _)| *place <= index) {
                 self.0.push((shown.len(), withheld_row));
             }
-            match row.id.as_ref().is_some_and(|id| hidden.contains(id)) {
+            match has_membership_key(&keys, &row) {
                 true => self.0.push((shown.len(), row)),
                 false => shown.push(row),
             }
@@ -159,20 +161,16 @@ impl Withheld {
         if tracks.is_empty() {
             return;
         }
+        let keys: HashSet<_> = tracks.iter().map(TrackId::membership_key).collect();
         if self.0.is_empty() {
             if dropped {
-                shown.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
+                shown.retain(|row| !has_membership_key(&keys, row));
             }
             return;
         }
-        if dropped
-            && self
-                .0
-                .iter()
-                .all(|(_, row)| row.id.as_ref().is_some_and(|id| tracks.contains(id)))
-        {
+        if dropped && self.0.iter().all(|(_, row)| has_membership_key(&keys, row)) {
             self.0.clear();
-            shown.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
+            shown.retain(|row| !has_membership_key(&keys, row));
             return;
         }
         let old_shown = std::mem::take(shown);
@@ -185,7 +183,7 @@ impl Withheld {
         let mut held_iter = old_withheld.into_iter().peekable();
         let place_withheld =
             |row: Track, shown: &mut Vec<Track>, withheld: &mut Vec<(usize, Track)>| {
-                let matches = row.id.as_ref().is_some_and(|id| tracks.contains(id));
+                let matches = has_membership_key(&keys, &row);
                 match (matches, dropped) {
                     (true, true) => {}
                     (true, false) => shown.push(row),
@@ -196,7 +194,7 @@ impl Withheld {
             while let Some((_, withheld_row)) = held_iter.next_if(|(place, _)| *place <= index) {
                 place_withheld(withheld_row, shown, &mut self.0);
             }
-            if !dropped || !row.id.as_ref().is_some_and(|id| tracks.contains(id)) {
+            if !dropped || !has_membership_key(&keys, &row) {
                 shown.push(row);
             }
         }
@@ -467,6 +465,8 @@ impl Detail {
             LibraryEvent::TracksDropped { playlist, tracks }
                 if this.id.as_ref() == Some(playlist) =>
             {
+                // `Withheld::settle` matches by `TrackId::membership_key`, so a displayed row
+                // predating a change between a numeric SoundCloud id and its URN is dropped too.
                 let dropped: HashSet<TrackId> = tracks.iter().cloned().collect();
                 let before = this.tracks.len() + this.withheld.len();
                 this.withheld.settle(&mut this.tracks, &dropped, true);
@@ -797,19 +797,21 @@ impl Detail {
             Toasts::show(Outcome::Info, "toast-playlist-load-before-removing", cx);
             return;
         }
-        let named: HashSet<&TrackId> = track_ids.iter().collect();
+        let named: HashSet<_> = track_ids.iter().map(TrackId::membership_key).collect();
         // whole rows, so the Undo can put an outside song back as the page showed it
         let mut rows: Vec<Track> = self
             .tracks
             .iter()
-            .filter(|track| track.id.as_ref().is_some_and(|id| named.contains(id)))
+            .filter(|track| has_membership_key(&named, track))
             .cloned()
             .collect();
-        let mut counted: HashSet<TrackId> =
-            rows.iter().filter_map(|track| track.id.clone()).collect();
+        let mut counted: HashSet<_> = rows
+            .iter()
+            .filter_map(|track| track.id.as_ref().map(|id| id.membership_key().into_owned()))
+            .collect();
         let unseen = track_ids
             .iter()
-            .filter(|id| counted.insert((*id).clone()))
+            .filter(|id| counted.insert(id.membership_key().into_owned()))
             .map(|id| Track {
                 id: Some(id.clone()),
                 ..Track::default()
@@ -1869,6 +1871,13 @@ fn local_read_action(
     LocalReadAction::Accept
 }
 
+/// Whether `row` shares a normalized membership key with any id in `keys`.
+fn has_membership_key(keys: &HashSet<Cow<'_, TrackId>>, row: &Track) -> bool {
+    row.id
+        .as_ref()
+        .is_some_and(|id| keys.contains(id.membership_key().as_ref()))
+}
+
 /// The downloaded copy of an album or playlist, which stands in for its page while the provider
 /// is out of reach.
 fn kept(kind: Collection, id: &ItemId, cx: &App) -> Option<Loaded> {
@@ -2335,5 +2344,47 @@ mod tests {
 
         let merged = merge_playlist_summary(Some(&shown), summary);
         assert_eq!(merged.description.as_deref(), Some("Full description"));
+    }
+
+    #[test]
+    fn withheld_matches_soundcloud_rows_across_legacy_urn_and_numeric_ids() {
+        let legacy = TrackId::outside(music::SOUNDCLOUD, "soundcloud:tracks:42");
+        let numeric = TrackId::outside(music::SOUNDCLOUD, "42");
+        let row = |id: TrackId, name: &str| Track {
+            id: Some(id),
+            name: name.into(),
+            ..Default::default()
+        };
+        let mut withheld = Withheld::default();
+        let mut shown = vec![
+            row(TrackId::from("a"), "A"),
+            row(legacy.clone(), "Legacy"),
+            row(numeric.clone(), "Numeric"),
+        ];
+        let numeric_set = HashSet::from([numeric.clone()]);
+
+        // Holding the numeric id hides both spellings while keeping their original rows for Undo.
+        withheld.hold(&mut shown, &numeric_set);
+        assert_eq!(names(&shown), ["A"]);
+        assert_eq!(withheld.len(), 2);
+
+        withheld.restore(&mut shown, &numeric_set);
+        assert_eq!(names(&shown), ["A", "Legacy", "Numeric"]);
+        assert_eq!(shown[1].id, Some(legacy.clone()));
+        assert_eq!(shown[2].id, Some(numeric));
+
+        // Settling a drop by numeric id removes a displayed legacy URN row too.
+        withheld.settle(&mut shown, &numeric_set, true);
+        assert_eq!(names(&shown), ["A"]);
+        assert!(withheld.is_empty());
+
+        // Keeping back on load hides legacy URN rows when the numeric id is withheld.
+        withheld.keep_back(
+            &mut shown,
+            vec![row(legacy, "Legacy Reload"), row(TrackId::from("b"), "B")],
+            &numeric_set,
+        );
+        assert_eq!(names(&shown), ["A", "B"]);
+        assert_eq!(withheld.len(), 1);
     }
 }

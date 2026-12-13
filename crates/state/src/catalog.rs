@@ -531,7 +531,10 @@ impl CatalogSource {
                         .await
                         .unwrap_or_else(|_| Err(anyhow!("timed out")))
                         .unwrap_or_else(|error| {
-                            log::warn!("catalog: cannot load the credits of {id}: {error:#}");
+                            log::warn!(
+                                "catalog: cannot load track credits: {}",
+                                music::trouble::log_category(&error)
+                            );
                             Vec::new()
                         })
                 };

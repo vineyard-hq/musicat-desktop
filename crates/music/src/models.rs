@@ -440,54 +440,6 @@ fn share<T: Eq + Hash + ?Sized>(seen: &mut HashSet<Arc<T>>, value: &mut Arc<T>) 
     }
 }
 
-/// An internet radio station: a name and the address of a stream that never ends. Sonora keeps
-/// stations of its own, and a server such as Navidrome can list more.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RadioStation {
-    /// Sonora's own id for a station it keeps, or the server's id for one the server lists.
-    pub id: String,
-    pub name: String,
-    /// Where the stream plays from. It may name a `.pls` or `.m3u` file that points at the
-    /// stream rather than the stream itself.
-    pub address: String,
-    /// The station's own website.
-    pub homepage: Option<String>,
-    /// A picture of the station's logo, as a web address or a `file://` path.
-    pub cover: Option<String>,
-}
-
-impl RadioStation {
-    /// The station as a playable track. It has no artist and no length, so nothing scrobbles
-    /// or seeks it.
-    pub fn track(&self) -> Track {
-        Track {
-            id: Some(TrackId::Station(self.address.clone())),
-            name: self.name.clone(),
-            cover: self.cover.as_deref().map(Arc::from),
-            playable: true,
-            ..Track::default()
-        }
-    }
-
-    /// The host of the station's website, or of its stream when it names no website.
-    pub fn caption(&self) -> Option<&str> {
-        self.homepage
-            .as_deref()
-            .and_then(crate::stations::host)
-            .or_else(|| crate::stations::host(&self.address))
-    }
-}
-
-/// What the listener typed for a station they add or change.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StationDraft {
-    pub name: String,
-    pub address: String,
-    pub homepage: Option<String>,
-    pub cover: Option<String>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Playlist {
@@ -1436,15 +1388,7 @@ mod tests {
         assert_eq!(default, Track::default());
         assert!(default.meta.0.is_none());
         assert_eq!(full, blue_monday());
-        assert_eq!(
-            station,
-            RadioStation {
-                name: "Radio".to_owned(),
-                address: "https://stream.example/radio".to_owned(),
-                ..RadioStation::default()
-            }
-            .track()
-        );
+        assert!(station.id.is_some_and(|id| id.is_station()));
         // the local index tells a current row by this key, so it is written even when empty
         assert!(
             serde_json::to_string(&default)

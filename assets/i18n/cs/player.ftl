@@ -33,38 +33,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = Zbývá { $time }
 devices-this-computer = Tento počítač
 devices-connecting = Připojuje se…
-devices-jam-join = Připojit se k Jamu…
-devices-jam-join-title = Připojit se k Jamu
-devices-jam-join-detail = Vlož odkaz, který ti poslal kamarád
-devices-jam-link-hint = Odkaz na Jam
-devices-jam-start = Spustit Jam
-devices-jam-copy = Kopírovat odkaz na Jam
-devices-jam-code-menu = Zobrazit QR kód
-devices-jam-code-title = Naskenuj a připoj se k Jamu uživatele { $host }
-devices-jam-code-title-anonymous = Naskenuj a připoj se k Jamu
-devices-jam-code-close = Zavřít
-devices-jam-leave = Opustit Jam
-devices-jam-end = Ukončit Jam
 devices-jam-host = Hostitel
 devices-jam-you = Ty
 devices-jam-remove = Odebrat
-devices-jam-people = { $count ->
-    [one] V tomto Jamu je { $count } člověk
-    [few] V tomto Jamu jsou { $count } lidé
-    [many] V tomto Jamu je { $count } člověka
-   *[other] V tomto Jamu je { $count } lidí
-    }
 devices-jam-remove-member = Odebrat { $name }
-devices-jam-invite-title = Připojit se k Jamu uživatele { $host }?
-devices-jam-invite-title-anonymous = Připojit se k tomuto Jamu?
-devices-jam-invite-detail = { $count ->
-    [one] V tomto Jamu už je { $count } člověk.
-    [few] V tomto Jamu už jsou { $count } lidé.
-   *[other] V tomto Jamu už je { $count } lidí.
-}
-devices-jam-invite-join = Připojit se
 player-sessions = Relace
-devices-spotify-jams = Jamy Spotify
 devices-session-start = Spustit Relaci
 devices-session-join = Připojit se k Relaci…
 devices-session-join-title = Připojit se k Relaci

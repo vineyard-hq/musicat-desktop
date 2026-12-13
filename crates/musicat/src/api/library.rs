@@ -442,7 +442,7 @@ fn item_id(id: &str) -> Result<&str> {
         "not an id the musicat library keeps"
     );
     anyhow::ensure!(
-        matches!(Held::read(id), Held::Catalog(_)),
+        matches!(Held::read(id), Held::Catalog(_)) && ItemId::read(id).soundcloud_id().is_none(),
         "a musicat playlist cannot be saved to the library"
     );
     Ok(id)

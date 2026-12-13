@@ -78,11 +78,7 @@ toast-open-all-failed = { $count ->
 }
 toast-open-some-failed = Některé soubory se nepodařilo otevřít
 toast-keys-error = Chyba klíče pro přehrávání
-toast-keys-refused = Spotify tu nemusí fungovat
 toast-why = Proč?
-toast-soloist-refused = Soloist se už nemůže přihlásit
-toast-soloist-ready = Spotify teď hraje přes Soloist
-toast-soloist-remove-failed = Soloist se nepodařilo odebrat
 toast-sign-in-to-play = { $name } lze streamovat jen po přihlášení
 toast-plan-refused = Služba { $name } přehrává hudbu jen s placeným předplatným
 toast-plan-upgrade = Zobrazit tarify
@@ -93,12 +89,9 @@ toast-track-unplayable = { $name } se nepodařilo přehrát
 toast-playback-stopped = Přehrávání se zastavilo, protože několik skladeb za sebou nešlo přehrát
 toast-track-timed-out = Vypršel časový limit pro { $name }. Zkontroluj připojení
 toast-playback-timed-out = Přehrávání se zastavilo, protože se nepodařilo přehrát několik skladeb po sobě. U poslední vypršel časový limit, zkontroluj proto připojení
-toast-widevine-failed = Přehrávání se nezdařilo
-toast-widevine-borrowed = Zkus aktualizovat Widevine
 toast-throttled = { $name } teď omezuje přehrávání. Za chvíli to zkusím znovu
 toast-still-throttled = { $name } stále omezuje přehrávání. Stiskni přehrát a zkus to znovu
 toast-network-blocked = { $name } odmítá připojení z tvé sítě. Pokud používáš VPN, zkus jiný server nebo ji vypni
-toast-subsonic-library-failed = Výběr knihovny se nepodařilo uložit
 toast-library-add-failed = { $name } se nepodařilo přidat do tvé knihovny
 toast-library-remove-failed = { $name } se nepodařilo odebrat z tvé knihovny
 toast-library-added = Přidáno do tvé knihovny
@@ -152,12 +145,6 @@ toast-output-default-failed = Výchozí systémové zařízení se nepodařilo v
 toast-output-direct-failed = Nelze přehrávat přímo na zařízení
 toast-output-rate-failed = Nelze změnit vzorkovací frekvenci zařízení
 toast-library-pin-failed = Připnutí se nepodařilo změnit.
-toast-jam-unreadable = Tento odkaz nevede na Jam, ke kterému by ses mohl připojit.
-toast-jam-needs-connect = Pro připojení k Jamu zapni v nastavení „Zobrazit jako zařízení Spotify“
-toast-jam-failed = Jam se nepodařilo spustit ani se k němu připojit.
-toast-jam-ended = Jam skončil
-toast-jam-left = Opustil jsi Jam
-toast-jam-leave-failed = Jam se nepodařilo ukončit ani opustit.
 toast-session-needs-provider = Pro spuštění Relace se přihlas ke streamovací službě.
 toast-session-not-found = Žádná Relace s tímto kódem neexistuje.
 toast-session-provider = Tato Relace přehrává z { $name }. Pro připojení se přihlas k { $name }.
@@ -217,9 +204,6 @@ toast-theme-delete-failed = { $name } nelze smazat
 toast-code-copied = Kód zkopírován
 toast-settings-save-failed = Nastavení se nepodařilo uložit
 toast-settings-overwritten = Soubor settings.json se na disku změnil, a tak se tvoje poslední změna neuložila
-toast-widevine-download-failed = Widevine se nepodařilo stáhnout
-toast-widevine-install-failed = Widevine se nepodařilo nainstalovat
-toast-widevine-remove-failed = Widevine se nepodařilo odebrat
 toast-library-scanned = { $count ->
     [one] Knihovna prohledána, nalezena jedna skladba
     [few] Knihovna prohledána, nalezeny { $count } skladby
@@ -234,18 +218,6 @@ toast-scan-issues = { $count ->
 }
 toast-folder-removed = Odebráno: { $name }
 toast-folder-missing = { $name } už na disku není
-toast-station-not-saved = Rádiovou stanici se nepodařilo uložit
-toast-station-not-removed = Rádiovou stanici se nepodařilo odebrat
-toast-stations-imported = { $count ->
-    [one] Importována jedna rádiová stanice
-    [few] Importovány { $count } rádiové stanice
-    [many] Importováno { $count } rádiové stanice
-   *[other] Importováno { $count } rádiových stanic
-}
-toast-stations-none-found = V tomto souboru nejsou žádné rádiové stanice
-toast-stations-not-imported = Rádiové stanice se nepodařilo importovat
-toast-stations-exported = Rádiové stanice exportovány
-toast-stations-not-exported = Rádiové stanice se nepodařilo exportovat
 toast-history-removed = { $count ->
     [one] Odebráno z historie
     [few] Z historie odebrány { $count } skladby

@@ -31,34 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = 剩余 { $time }
 devices-this-computer = 此电脑
 devices-connecting = 正在连接…
-devices-jam-join = 加入 Jam…
-devices-jam-join-title = 加入 Jam
-devices-jam-join-detail = 粘贴好友分享给你的链接
-devices-jam-link-hint = Jam 链接
-devices-jam-start = 发起 Jam
-devices-jam-copy = 复制 Jam 链接
-devices-jam-code-menu = 显示二维码
-devices-jam-code-title = 扫码加入 { $host } 的 Jam
-devices-jam-code-title-anonymous = 扫码加入 Jam
-devices-jam-code-close = 关闭
-devices-jam-leave = 退出 Jam
-devices-jam-end = 结束 Jam
 devices-jam-host = 主持人
 devices-jam-you = 你
 devices-jam-remove = 移除
-devices-jam-people = { $count ->
-   *[other] 此 Jam 中有 { $count } 人
-    }
 devices-jam-remove-member = 移除 { $name }
-devices-jam-invite-title = 加入 { $host } 的 Jam？
-devices-jam-invite-title-anonymous = 加入此 Jam？
-devices-jam-invite-detail = { $count ->
-    [one] 已有 { $count } 人在此 Jam 中。
-   *[other] 已有 { $count } 人在此 Jam 中。
-}
-devices-jam-invite-join = 加入
 player-sessions = 一起听
-devices-spotify-jams = Spotify Jam
 devices-session-start = 发起一起听
 devices-session-join = 加入一起听…
 devices-session-join-title = 加入一起听

@@ -57,6 +57,13 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 ; MultiSelectModel=Player is the key Explorer honors to invoke the app once
 ; with every selected file passed as its own argument, instead of once per file.
 [Registry]
+; Upgrades keep old registrations. Retire only Musicat's own handlers.
+Root: HKA; Subkey: "Software\Musicat\Capabilities\UrlAssociations"; ValueName: "spotify"; Flags: deletevalue
+Root: HKA; Subkey: "Software\Musicat\Capabilities\UrlAssociations"; ValueName: "deezer"; Flags: deletevalue
+Root: HKA; Subkey: "Software\Musicat\Capabilities\UrlAssociations"; ValueName: "tidal"; Flags: deletevalue
+Root: HKA; Subkey: "Software\Classes\MusicatSpotify"; Flags: deletekey
+Root: HKA; Subkey: "Software\Classes\MusicatDeezer"; Flags: deletekey
+Root: HKA; Subkey: "Software\Classes\MusicatTidal"; Flags: deletekey
 Root: HKA; Subkey: "Software\Musicat"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Musicat\Capabilities"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Musicat\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#AppName}"; Flags: uninsdeletevalue
@@ -246,24 +253,6 @@ Root: HKA; Subkey: "Software\Classes\Musicat.m3u8\shell\open\command"; ValueType
 Root: HKA; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".m3u8"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Musicat\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u8"; ValueData: "Musicat.m3u8"; Flags: uninsdeletevalue
 ; No sonora: link scheme: it is Sonora's, and uninstalling Musicat would remove Sonora's handler.
-; spotify
-Root: HKA; Subkey: "Software\Musicat\Capabilities\UrlAssociations"; ValueType: string; ValueName: "spotify"; ValueData: "MusicatSpotify"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\MusicatSpotify"; ValueType: string; ValueName: ""; ValueData: "Spotify Link"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\MusicatSpotify"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\MusicatSpotify\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"
-Root: HKA; Subkey: "Software\Classes\MusicatSpotify\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
-; deezer
-Root: HKA; Subkey: "Software\Musicat\Capabilities\UrlAssociations"; ValueType: string; ValueName: "deezer"; ValueData: "MusicatDeezer"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\MusicatDeezer"; ValueType: string; ValueName: ""; ValueData: "Deezer Link"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\MusicatDeezer"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\MusicatDeezer\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"
-Root: HKA; Subkey: "Software\Classes\MusicatDeezer\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
-; tidal
-Root: HKA; Subkey: "Software\Musicat\Capabilities\UrlAssociations"; ValueType: string; ValueName: "tidal"; ValueData: "MusicatTidal"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\MusicatTidal"; ValueType: string; ValueName: ""; ValueData: "TIDAL Link"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\MusicatTidal"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\MusicatTidal\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"
-Root: HKA; Subkey: "Software\Classes\MusicatTidal\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
 
 ; Setup runs elevated, and a [Run] entry inherits that unless it says otherwise: postinstall
 ; entries default to runasoriginaluser, the relaunch after a silent update does not, and an

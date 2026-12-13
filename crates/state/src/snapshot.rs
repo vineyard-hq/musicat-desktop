@@ -223,8 +223,9 @@ impl Snapshots {
             });
         if let Err(error) = recorded {
             log::warn!(
-                "library: cannot record the {} snapshot: {error:#}",
-                part.key()
+                "library: cannot record the {} snapshot: {}",
+                part.key(),
+                failure_kind(&error)
             );
         }
     }
@@ -262,7 +263,7 @@ impl Snapshots {
             return;
         }
         if let Err(error) = self.cache.forget(&format!("{provider}/")) {
-            log::warn!("library: cannot drop the {provider} snapshots: {error:#}");
+            log::warn!("library: cannot drop snapshots: {}", failure_kind(&error));
         }
     }
 
@@ -292,12 +293,15 @@ impl Snapshots {
             .read(&key(provider, kind, part), |value| {
                 serde_json::from_str::<Snapshot<T>>(value)
             })
-            .inspect_err(|error| log::warn!("library: cannot read a snapshot: {error:#}"))
+            .inspect_err(|error| {
+                log::warn!("library: cannot read a snapshot: {}", failure_kind(error))
+            })
             .ok()??
             .inspect_err(|error| {
                 log::debug!(
-                    "library: the {} snapshot no longer parses: {error:#}",
-                    part.key()
+                    "library: the {} snapshot no longer parses: {:?}",
+                    part.key(),
+                    error.classify()
                 );
             })
             .ok()
@@ -320,4 +324,34 @@ fn stamp() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+/// SQLite can include the database path in its message. Only log typed error categories.
+fn failure_kind(error: &anyhow::Error) -> String {
+    if let Some(code) = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+    {
+        return format!("SQLite {code:?}");
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return format!("I/O {:?}", io.kind());
+    }
+    "snapshot error".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failure_kind;
+
+    #[test]
+    fn snapshot_diagnostics_hide_paths_and_account_context() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("private-user").join("cache.sqlite");
+        let error = rusqlite::Connection::open(missing).unwrap_err();
+        let error = anyhow::Error::new(error).context("dropping snapshots for private-account");
+        assert_eq!(failure_kind(&error), "SQLite CannotOpen");
+        let unknown = anyhow::anyhow!("private-user/private-account");
+        assert_eq!(failure_kind(&unknown), "snapshot error");
+    }
 }

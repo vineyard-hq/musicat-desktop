@@ -283,29 +283,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "apple"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "engine",
- "fastrand",
- "futures",
- "jiff",
- "log",
- "music",
- "reqwest 0.13.5",
- "rodio",
- "serde",
- "serde_json",
- "sound",
- "tokio",
- "widevine",
-]
-
-[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -863,15 +840,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "block-padding"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
-dependencies = [
- "hybrid-array",
-]
-
-[[package]]
 name = "block2"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -900,16 +868,6 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
-]
-
-[[package]]
-name = "blowfish"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62ce3946557b35e71d1bbe07ec385073ce9eda05043f95de134eb578fcf1a298"
-dependencies = [
- "byteorder",
- "cipher 0.5.2",
 ]
 
 [[package]]
@@ -1029,15 +987,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
 dependencies = [
  "cipher 0.4.4",
-]
-
-[[package]]
-name = "cbc"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
-dependencies = [
- "cipher 0.5.2",
 ]
 
 [[package]]
@@ -1747,8 +1696,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4aff40ab21359b4fa3653707973f8c934e8a504233097ba733b08e878ed1de9"
 dependencies = [
  "aes 0.8.4",
- "block-padding 0.3.3",
- "cbc 0.1.2",
+ "block-padding",
+ "cbc",
  "dbus",
  "fastrand",
  "hkdf",
@@ -1757,30 +1706,6 @@ dependencies = [
  "once_cell",
  "sha2 0.10.9",
  "zeroize",
-]
-
-[[package]]
-name = "deezer"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "blowfish",
- "cbc 0.2.1",
- "engine",
- "fastrand",
- "futures",
- "jiff",
- "log",
- "md-5 0.11.0",
- "music",
- "reqwest 0.13.5",
- "rodio",
- "rustls",
- "serde",
- "serde_json",
- "sound",
- "tokio",
 ]
 
 [[package]]
@@ -3669,7 +3594,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "block-padding 0.3.3",
+ "block-padding",
  "generic-array",
 ]
 
@@ -3679,7 +3604,6 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
- "block-padding 0.4.2",
  "hybrid-array",
 ]
 
@@ -3797,45 +3721,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
-
-[[package]]
-name = "jellyfin"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "engine",
- "fastrand",
- "futures",
- "gethostname",
- "log",
- "lyrics",
- "music",
- "open",
- "percent-encoding",
- "reqwest 0.13.5",
- "rodio",
- "rustls",
- "serde",
- "serde_json",
- "sound",
- "tokio",
- "tokio-tungstenite",
-]
 
 [[package]]
 name = "jiff"
@@ -4638,7 +4527,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid 1.29.3",
- "widevine",
 ]
 
 [[package]]
@@ -4827,7 +4715,7 @@ version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
 dependencies = [
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-complex",
  "num-integer",
  "num-iter",
@@ -4840,16 +4728,6 @@ name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-bigint"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -4923,7 +4801,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
 dependencies = [
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-integer",
  "num-traits",
 ]
@@ -5359,7 +5237,7 @@ dependencies = [
  "async-io",
  "async-lock",
  "blocking",
- "cbc 0.1.2",
+ "cbc",
  "cipher 0.4.4",
  "digest 0.10.7",
  "endi",
@@ -5403,22 +5281,6 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
-
-[[package]]
-name = "opensubsonic"
-version = "0.7.0"
-source = "git+https://github.com/sonorahq/opensubsonic-rs?rev=addaa7a4a17b796cc3b6d4bcdea2aa9559d6132c#addaa7a4a17b796cc3b6d4bcdea2aa9559d6132c"
-dependencies = [
- "bytes",
- "futures-util",
- "log",
- "md-5 0.11.0",
- "rand 0.10.4",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "url",
-]
 
 [[package]]
 name = "option-ext"
@@ -5722,27 +5584,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plex"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "engine",
- "fastrand",
- "gethostname",
- "log",
- "lyrics",
- "music",
- "percent-encoding",
- "reqwest 0.13.5",
- "rodio",
- "serde",
- "serde_json",
- "sound",
- "tokio",
-]
-
-[[package]]
 name = "plotters"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5894,23 +5735,15 @@ name = "probe"
 version = "0.52.0"
 dependencies = [
  "anyhow",
- "apple",
- "deezer",
  "image",
- "jellyfin",
  "local",
  "lyric-sources",
  "lyrics",
  "music",
- "plex",
- "reqwest 0.13.5",
  "rustls",
- "serde_json",
- "spotify",
+ "soundcloud",
  "storage",
- "subsonic",
  "tempfile",
- "tidal",
  "tokio",
  "youtube",
  "ytmusic",
@@ -5990,38 +5823,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "prost"
-version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
-dependencies = [
- "bytes",
- "prost-derive",
-]
-
-[[package]]
-name = "prost-derive"
-version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
-dependencies = [
- "anyhow",
- "itertools 0.15.0",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "prost-types"
-version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
-dependencies = [
- "prost",
 ]
 
 [[package]]
@@ -6574,14 +6375,12 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
- "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams",
  "web-sys",
 ]
 
@@ -7023,7 +6822,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4d35ad99a181be0a60ffcbe85d680d98f87bdc4d7644ade319b87076b9dbfd4"
 dependencies = [
  "aes 0.8.4",
- "cbc 0.1.2",
+ "cbc",
  "futures-util",
  "generic-array",
  "hkdf",
@@ -7259,15 +7058,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shannon"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ea5b41c9427b56caa7b808cb548a04fb50bb5b9e98590b53f28064ff4174561"
-dependencies = [
- "byteorder",
-]
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7416,39 +7206,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "soloist"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "dirs 7.0.0",
- "flate2",
- "futures",
- "instance",
- "libc",
- "log",
- "music",
- "percent-encoding",
- "prost",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
 name = "sonora"
 version = "0.52.0"
 dependencies = [
  "anyhow",
- "apple",
  "block2 0.6.2",
  "bytes",
  "cli",
- "deezer",
  "dirs 7.0.0",
  "embed",
  "env_logger",
@@ -7462,7 +7226,6 @@ dependencies = [
  "input",
  "instance",
  "interprocess",
- "jellyfin",
  "ksni",
  "libc",
  "local",
@@ -7473,19 +7236,16 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
- "plex",
  "raw-window-handle",
  "reqwest 0.13.5",
  "resvg 0.50.0",
  "router",
  "rustls",
  "sha2 0.11.2",
- "spotify",
+ "soundcloud",
  "state",
  "storage",
- "subsonic",
  "tempfile",
- "tidal",
  "tokio",
  "tray-icon",
  "ui",
@@ -7534,6 +7294,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "soundcloud"
+version = "0.52.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "engine",
+ "futures",
+ "music",
+ "percent-encoding",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sound",
+ "tokio",
+]
+
+[[package]]
 name = "souvlaki"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7575,69 +7354,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags",
-]
-
-[[package]]
-name = "spotify"
-version = "0.52.0"
-dependencies = [
- "aes 0.9.4",
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "ctr",
- "dirs 7.0.0",
- "engine",
- "fastrand",
- "futures",
- "gethostname",
- "http",
- "jiff",
- "log",
- "lyrics",
- "music",
- "open",
- "percent-encoding",
- "reqwest 0.13.5",
- "ring",
- "rodio",
- "rustls",
- "serde",
- "serde_json",
- "sha1 0.11.0",
- "soloist",
- "sound",
- "spotifyapis",
- "tokio",
-]
-
-[[package]]
-name = "spotifyapis"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "bytes",
- "fastrand",
- "flate2",
- "futures",
- "log",
- "num-bigint 0.5.1",
- "percent-encoding",
- "prost",
- "prost-types",
- "reqwest 0.13.5",
- "ring",
- "roxmltree 0.21.2",
- "rustls",
- "serde",
- "serde_json",
- "shannon",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
 ]
 
 [[package]]
@@ -7693,7 +7409,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",
- "soloist",
  "souvlaki",
  "storage",
  "tempfile",
@@ -7786,29 +7501,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dcf32d66269b5fbb8558334e8d22b657b2f7af0dd2ef56c231541099a862e464"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "subsonic"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "engine",
- "fastrand",
- "futures",
- "jiff",
- "log",
- "lyrics",
- "music",
- "opensubsonic",
- "reqwest 0.13.5",
- "rodio",
- "rustls",
- "serde",
- "serde_json",
- "sound",
- "tokio",
 ]
 
 [[package]]
@@ -8194,29 +7886,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "tidal"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "engine",
- "futures",
- "log",
- "md-5 0.11.0",
- "music",
- "open",
- "reqwest 0.13.5",
- "rodio",
- "roxmltree 0.21.2",
- "serde",
- "serde_json",
- "sound",
- "tokio",
 ]
 
 [[package]]
@@ -8963,7 +8632,6 @@ dependencies = [
  "open",
  "router",
  "scrobble",
- "soloist",
  "state",
  "ui",
  "unicode-bidi",
@@ -9102,19 +8770,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wasm-streams"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
-dependencies = [
- "futures-util",
- "js-sys",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]
@@ -9519,28 +9174,6 @@ name = "widestring"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
-
-[[package]]
-name = "widevine"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "cc",
- "dirs 7.0.0",
- "flate2",
- "instance",
- "libc",
- "log",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "reqwest 0.13.5",
- "serde_json",
- "sha2 0.11.2",
- "smallvec",
- "tempfile",
- "tokio",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "winapi"

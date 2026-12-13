@@ -6,8 +6,8 @@ use anyhow::Result;
 use futures::StreamExt as _;
 use gpui::{App, Context, Entity, Task};
 use music::connect::{
-    Collection, Command, Connect, Device, Elsewhere, Event, Invite, Jam, Mode, Naming, QueuedTrack,
-    Repeat, Request, Roster, Snapshot, Start,
+    Collection, Command, Connect, Device, Elsewhere, Event, Mode, QueuedTrack, Repeat, Request,
+    Roster, Snapshot, Start,
 };
 use music::features::Radio;
 use music::{Contributor, Features, ItemId, MusicApi, Track, TrackId};
@@ -15,18 +15,18 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::queue::Reach;
 use crate::{
-    AppSettings, ConnectName, Io, Library, Origin, Outcome, Playback, Queue, QueueKind,
-    QueuePosition, QueueSections, Session, SessionEvent, Shelf, Toasts, Whence,
+    AppSettings, Io, Library, Origin, Outcome, Playback, Queue, QueueKind, QueuePosition,
+    QueueSections, Session, SessionEvent, Shelf, Toasts, Whence,
 };
 
-/// How many upcoming tracks Connect reports, few enough not to overload Spotify's web player.
+/// Maximum number of upcoming tracks in a remote playback snapshot.
 pub(crate) const UPCOMING: usize = 80;
 /// How many played tracks Connect reports. The local queue keeps a longer history of its own.
 const PREVIOUS: usize = 10;
 /// How far the clock may stray from the last report before a position report is passed on,
 /// the slack `Snapshot::change` allows.
 const REPORT_SLACK: Duration = Duration::from_secs(2);
-/// How many people read from their profiles are remembered. A Jam names a handful, and one
+/// How many people read from their profiles are remembered. One
 /// forgotten past this is only read again.
 const KEPT_PEOPLE: usize = 256;
 /// Resolving a queue should not fan out into a request for every track at once.
@@ -41,7 +41,7 @@ const HOLD: Duration = Duration::from_secs(5);
 /// How close a reported volume has to come to the one asked for to count as it.
 const VOLUME_MATCH: f32 = 0.015;
 /// How long a track change or seek asked of another device is shown before the device has
-/// reported it. Soloist can take seconds to answer a start.
+/// reported it.
 const SHIFT_HOLD: Duration = Duration::from_secs(10);
 /// How close a reported position has to come to the one asked for to count as it.
 const SEEK_MATCH: Duration = Duration::from_secs(2);
@@ -257,27 +257,11 @@ pub struct Devices {
     io: Io,
     link: Option<Arc<Connect>>,
     mode: Mode,
-    /// The name last handed to the link.
-    named: Option<Naming>,
     roster: Roster,
-    /// The group session the listener joined, if any.
-    jam: Option<Jam>,
-    /// The group session a link named, which the listener is being asked to join.
-    invite: Option<Invite>,
-    /// A Jam link asked about before there was a device network to look it up on.
-    asked: Option<String>,
-    /// Whether the listener started a Jam that is not up yet, so its code shows once it is.
-    awaiting_code: bool,
-    /// Whether the code that opens the Jam's link on a phone is on show.
-    code: bool,
-    /// Whether the dialog that takes a Jam link to join is open.
-    joining: bool,
-    /// Whether a request to leave or end the current Jam is awaiting confirmation.
-    leaving: bool,
     /// The tracks on that device's queue that are read in, by id.
     listed: HashMap<String, Track>,
     listing: Option<Task<()>>,
-    /// People who queued songs and are not in the Jam's member list, read from their profiles,
+    /// People who queued songs, read from their profiles,
     /// by the id the queue names them by.
     people: HashMap<String, Arc<Contributor>>,
     /// Queued tracks and people whose read failed, by id. They are not asked for again until the
@@ -357,15 +341,7 @@ impl Devices {
             io,
             link: None,
             mode: Mode::Off,
-            named: None,
             roster: Roster::default(),
-            jam: None,
-            invite: None,
-            asked: None,
-            awaiting_code: false,
-            code: false,
-            joining: false,
-            leaving: false,
             listed: HashMap::new(),
             listing: None,
             people: HashMap::new(),
@@ -399,16 +375,6 @@ impl Devices {
         self.link.is_some() && self.mode != Mode::Off
     }
 
-    /// Whether the device network has group sessions to start and join.
-    pub fn jams(&self) -> bool {
-        self.mode == Mode::Publish && self.link.as_ref().is_some_and(|link| link.jams())
-    }
-
-    /// Whether this app's playback is what the account's other devices are being told about.
-    pub fn publishing(&self) -> bool {
-        self.mode == Mode::Publish && self.sent.is_some()
-    }
-
     /// The account's other devices.
     pub fn devices(&self) -> &[Device] {
         &self.roster.devices
@@ -418,99 +384,6 @@ impl Devices {
     /// before the network's next roster stops naming the device it came from.
     pub fn elsewhere(&self) -> Option<&Elsewhere> {
         self.roster.elsewhere.as_ref().filter(|_| !self.claimed)
-    }
-
-    /// The group session the listener is in, if any.
-    pub fn jam(&self) -> Option<&Jam> {
-        self.jam.as_ref()
-    }
-
-    /// The group session a link named, while the listener is asked whether to join it.
-    pub fn invite(&self) -> Option<&Invite> {
-        self.invite.as_ref()
-    }
-
-    /// Looks up the group session a shared link names. It shows up on `invite()` to be accepted
-    /// or dismissed. A link asked about before the device network is up waits for it, and one
-    /// asked about while the listener keeps the app off the device list only gets a toast.
-    pub fn peek(&mut self, link: &str, cx: &mut Context<Self>) {
-        let Some(link_to) = &self.link else {
-            self.asked = Some(link.to_owned());
-            return;
-        };
-        if self.mode != Mode::Publish {
-            return Toasts::show(Outcome::Info, "toast-jam-needs-connect", cx);
-        }
-        link_to.send(Request::Peek(link.to_owned()));
-    }
-
-    /// Joins the group session the invite names.
-    pub fn accept(&mut self, cx: &mut Context<Self>) {
-        if let (Some(invite), Some(link)) = (self.invite.take(), &self.link) {
-            link.send(Request::Join(invite.link));
-            self.leaving = false;
-        }
-        cx.notify();
-    }
-
-    /// Drops the invite without joining.
-    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.invite = None;
-        cx.notify();
-    }
-
-    /// Removes a member, by `JamMember::id`, from the group session the listener owns.
-    pub fn kick(&self, member: &str) {
-        if let Some(link) = &self.link {
-            link.send(Request::Kick(member.to_owned()));
-        }
-    }
-
-    /// Starts a group session on this app. Its link to share is on `jam()` once it is up, and its
-    /// code is shown then.
-    pub fn start_jam(&mut self) {
-        if let Some(link) = &self.link {
-            link.send(Request::Start);
-            self.awaiting_code = true;
-            self.leaving = false;
-        }
-    }
-
-    /// Whether the code of the Jam's link is on show, which only a Jam with a link can have.
-    pub fn code_shown(&self) -> bool {
-        self.code && self.jam.as_ref().is_some_and(|jam| jam.link.is_some())
-    }
-
-    /// Shows or hides the code of the Jam's link.
-    pub fn show_code(&mut self, shown: bool, cx: &mut Context<Self>) {
-        self.code = shown;
-        cx.notify();
-    }
-
-    /// Whether the dialog that takes a Jam link to join is open.
-    pub fn join_shown(&self) -> bool {
-        self.joining
-    }
-
-    /// Opens or closes the dialog that takes a Jam link to join.
-    pub fn show_join(&mut self, shown: bool, cx: &mut Context<Self>) {
-        self.joining = shown;
-        cx.notify();
-    }
-
-    /// Leaves the group session, or ends it when the listener started it.
-    /// Keeps the Jam visible until the provider confirms the change.
-    pub fn leave(&mut self, cx: &mut Context<Self>) {
-        let Some(link) = self
-            .link
-            .as_ref()
-            .filter(|_| !self.leaving && self.jam.is_some())
-        else {
-            return;
-        };
-        link.send(Request::Leave);
-        self.leaving = true;
-        cx.notify();
     }
 
     /// The other device playback is on, which the player shows and steers instead of this app's
@@ -630,21 +503,6 @@ impl Devices {
         )
     }
 
-    /// The listener as the Jam's members list them, so a song they queue names them.
-    pub(crate) fn you(&self) -> Option<Arc<Contributor>> {
-        let member = self
-            .jam
-            .as_ref()?
-            .members
-            .iter()
-            .find(|member| member.you)?;
-        Some(Arc::new(Contributor {
-            id: member.id.clone(),
-            name: member.name.clone(),
-            avatar: member.image.clone(),
-        }))
-    }
-
     /// Remembers the people read from their profiles, starting over once `KEPT_PEOPLE` are
     /// known.
     fn meet(&mut self, people: impl IntoIterator<Item = (String, Arc<Contributor>)>) {
@@ -655,47 +513,8 @@ impl Devices {
         self.people.extend(people);
     }
 
-    /// The person a provider id names, by the Jam's members or a profile already read, when
-    /// either knows them.
     fn known(&self, id: &str) -> Option<Arc<Contributor>> {
-        let member = self
-            .jam
-            .iter()
-            .flat_map(|jam| &jam.members)
-            .find(|member| member.id == id || member.username == id);
-        match member {
-            Some(member) => Some(Arc::new(Contributor {
-                id: member.id.clone(),
-                name: member.name.clone(),
-                avatar: member.image.clone(),
-            })),
-            None => self.people.get(id).cloned(),
-        }
-    }
-
-    /// Whether this app follows the account's devices without being one of them, as it does
-    /// while Soloist plays for it.
-    pub fn observes(&self) -> bool {
-        self.mode == Mode::Observe
-    }
-
-    /// Brings what the other device plays into this app, which then plays it through Soloist.
-    /// Soloist is never offered as a device, so this stands in for a transfer to it.
-    pub fn take_back(&mut self, cx: &mut Context<Self>) {
-        let Some(remote) = self.steered() else {
-            return;
-        };
-        if remote.state.playing {
-            self.control(&remote.device.id, Command::Pause);
-        }
-        self.start(
-            Start {
-                state: remote.state,
-                preserve_queue: true,
-                restart: true,
-            },
-            cx,
-        );
+        self.people.get(id).cloned()
     }
 
     /// Whether Sonora itself is registered as a transfer target.
@@ -720,45 +539,19 @@ impl Devices {
         let Some(link) = self.link.clone() else {
             return;
         };
-        match self.mode {
-            // Soloist plays for this app, or nothing plays. A transfer from Soloist would carry
-            // only what Soloist holds, so the device starts this app's queue and this app pauses.
-            Mode::Observe if self.elsewhere().is_none() => {
-                if let Some(mut state) = self.snapshot(cx) {
-                    // the device knows the song by its uri alone, and a song queued by hand has
-                    // no place in the collection, so it starts on its own
-                    if let Some(track) = &mut state.track {
-                        track.uid.clear();
-                        if track.queued {
-                            state.context = None;
-                            state.index = None;
-                        }
-                    }
-                    let start = Start {
-                        state: Arc::new(state),
-                        preserve_queue: true,
-                        restart: true,
-                    };
-                    self.here(cx, |playback, cx| playback.pause(cx));
-                    link.send(Request::Control(device.to_owned(), Command::Start(start)));
-                }
-            }
-            _ => {
-                // a song that was loaded and never played is not reported, so picking a device
-                // counts as taking it, which reports it ahead of the transfer that carries it
-                // there. With nothing loaded there is nothing to take, and the device picked is
-                // where what comes next plays.
-                if self.mode == Mode::Publish
-                    && self.elsewhere().is_none()
-                    && !self.claimed
-                    && self.queue.read(cx).current().is_some()
-                {
-                    self.claimed = true;
-                    self.publish(cx);
-                }
-                link.send(Request::Transfer(device.to_owned()));
-            }
+        // a song that was loaded and never played is not reported, so picking a device
+        // counts as taking it, which reports it ahead of the transfer that carries it
+        // there. With nothing loaded there is nothing to take, and the device picked is
+        // where what comes next plays.
+        if self.mode == Mode::Publish
+            && self.elsewhere().is_none()
+            && !self.claimed
+            && self.queue.read(cx).current().is_some()
+        {
+            self.claimed = true;
+            self.publish(cx);
         }
+        link.send(Request::Transfer(device.to_owned()));
         let limit = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CONNECT_LIMIT).await;
             this.update(cx, |this, cx| {
@@ -1147,11 +940,6 @@ impl Devices {
             self.events = Some(self.listen(events, cx));
         }
         self.apply(cx);
-        if let Some(asked) = self.asked.take()
-            && self.link.is_some()
-        {
-            self.peek(&asked, cx);
-        }
         cx.notify();
     }
 
@@ -1159,14 +947,7 @@ impl Devices {
     fn reset(&mut self, link: Option<Arc<Connect>>) {
         self.link = link;
         self.mode = Mode::Off;
-        self.named = None;
         self.roster = Roster::default();
-        self.jam = None;
-        self.invite = None;
-        self.awaiting_code = false;
-        self.code = false;
-        self.joining = false;
-        self.leaving = false;
         self.listed.clear();
         self.listing = None;
         self.people.clear();
@@ -1186,50 +967,24 @@ impl Devices {
         self.held_shift = None;
     }
 
-    /// Follows the device network. While Soloist plays for this app the app only observes it,
-    /// since Soloist is the account's device on this computer.
+    /// Enable discovery and control only while casting is turned on.
     pub(crate) fn apply(&mut self, cx: &mut Context<Self>) {
         let Some(link) = self.link.clone() else {
             return;
         };
         let settings = self.settings.read(cx);
-        let wanted = if link.jams()
-            && self
-                .session
-                .read(cx)
-                .soloist_account()
-                .is_some_and(soloist::ready_for)
-        {
-            Mode::Observe
-        } else if !settings.spotify_connect() {
+        let wanted = if !settings.youtube_cast() {
             Mode::Off
         } else {
             Mode::Publish
         };
-        let naming = match settings.spotify_connect_name() {
-            ConnectName::Sonora => Naming::App,
-            ConnectName::Both => Naming::AppOnComputer,
-            ConnectName::Computer => Naming::Computer,
-            ConnectName::Custom => {
-                Naming::Custom(settings.spotify_connect_custom_name().to_owned())
-            }
-        };
-        if self.named.as_ref() != Some(&naming) {
-            link.send(Request::Rename(naming.clone()));
-            self.named = Some(naming);
-        }
         if wanted == self.mode {
             return;
         }
         if wanted == Mode::Off {
-            let named = self.named.take();
             let events = self.events.take();
             self.reset(Some(link.clone()));
-            self.named = named;
             self.events = events;
-        }
-        if wanted == Mode::Observe {
-            self.claimed = false;
         }
         self.sent = None;
         self.mode = wanted;
@@ -1272,58 +1027,12 @@ impl Devices {
                 Event::PlaylistChanged { id, revision } => {
                     playlists.insert(ItemId::provider(id), revision);
                 }
-                Event::Jam(mut jam) => {
-                    if self.leaving && jam.is_none() {
-                        self.leaving = false;
-                        let message = match self.jam.as_ref().is_some_and(|jam| jam.owner) {
-                            true => "toast-jam-ended",
-                            false => "toast-jam-left",
-                        };
-                        Toasts::show(Outcome::Done, message, cx);
-                    }
-                    // an update to a Jam the listener owns can come without its link or its owner,
-                    // which would take the code off screen and bring it back with its entrance played
-                    // again, so both carry over from what was known
-                    if let (Some(jam), Some(known)) = (jam.as_mut(), self.jam.as_ref())
-                        && known.owner
-                        && jam.link.is_none()
-                    {
-                        jam.owner = true;
-                        jam.link = known.link.clone();
-                    }
-                    // a Jam the listener started shows its code once, as it comes up
-                    if self.awaiting_code && jam.as_ref().is_some_and(|jam| jam.link.is_some()) {
-                        self.awaiting_code = false;
-                        self.code = true;
-                    }
-                    if jam.is_none() {
-                        self.code = false;
-                    }
-                    self.jam = jam;
-                    cx.notify();
-                }
-                Event::Invite(invite) => {
-                    if invite.is_none() {
-                        Toasts::show(Outcome::Failed, "toast-jam-unreadable", cx);
-                    }
-                    self.invite = invite;
-                    cx.notify();
-                }
-                Event::LeaveFailed => {
-                    self.leaving = false;
-                    Toasts::show(Outcome::Failed, "toast-jam-leave-failed", cx);
-                    cx.notify();
-                }
                 Event::TransferFailed(device) => {
                     if self.connecting() == Some(device.as_str()) {
                         self.connecting = None;
                         cx.notify();
                     }
                     Toasts::show(Outcome::Failed, "toast-transfer-failed", cx);
-                }
-                Event::JamFailed => {
-                    self.awaiting_code = false;
-                    Toasts::show(Outcome::Failed, "toast-jam-failed", cx);
                 }
             }
         }
@@ -1364,14 +1073,6 @@ impl Devices {
                         before.state.playing && before.device.id == now.device.id
                     })
             });
-        // while observing, another device taking playback, even paused, is what takes it back
-        let switched = self.mode == Mode::Observe
-            && roster.elsewhere.as_ref().is_some_and(|now| {
-                self.roster
-                    .elsewhere
-                    .as_ref()
-                    .is_none_or(|before| before.device.id != now.device.id)
-            });
         self.roster = roster;
         let taken = match (&self.connecting, &self.roster.elsewhere) {
             (Some(connecting), Some(elsewhere)) => {
@@ -1388,13 +1089,8 @@ impl Devices {
                 playback.reported_steered_volume(&device, level)
             });
         }
-        // playback taken for a local file or an outside song, or for Soloist while observing, is
-        // never reported, so the network never releases it, and another device starting to play
-        // is what takes it back
-        if (started || switched)
-            && self.claimed
-            && (self.mode == Mode::Observe || self.playback.read(cx).plays_here_only())
-        {
+        // Local files and guest recordings are never transferred to another device.
+        if started && self.claimed && self.playback.read(cx).plays_here_only() {
             self.claimed = false;
             self.here(cx, |playback, cx| playback.pause(cx));
         }
@@ -1694,7 +1390,10 @@ impl Devices {
                         library.liked_elsewhere(&TrackId::Provider(id), Some(track), cx)
                     }),
                     Err(error) => {
-                        log::warn!("connect: cannot read the liked track {id}: {error:#}")
+                        log::warn!(
+                            "connect: cannot read the liked track: {}",
+                            music::trouble::log_category(&error)
+                        )
                     }
                 }
             },
@@ -1703,31 +1402,24 @@ impl Devices {
         self.liking.insert(slot, task);
     }
 
-    /// Accepts queue edits made in another Spotify client without resetting the current song.
+    /// Accepts queue edits made in another client without resetting the current song.
     /// The history stays as it is here, since an edit only ever changes what is still to play.
     fn set_queue(&mut self, upcoming: Vec<QueuedTrack>, cx: &mut Context<Self>) {
         let Some(state) = self.snapshot(cx) else {
             return;
         };
         // the edit was made on the last report, and one made on an older queue would undo what
-        // changed here since, so it gives way to the report of what this queue holds now. An
-        // observing app reports nothing, and its edits come from the engine that plays its queue.
+        // changed here since, so it gives way to the report of what this queue holds now.
         let reported = self
             .sent
             .as_deref()
             .is_some_and(|sent| sent.same_queue(&state));
-        if !reported && !self.observes() {
+        if !reported {
             log::debug!("connect: dropping a queue edit made on an older report");
             self.sent = None;
             self.publish(cx);
             return;
         }
-        // the engine that plays an observing app's queue knows its songs only up to the first one
-        // it cannot play, so its edit stands for those and everything after them stays in place
-        let upcoming_reach = match self.observes() {
-            true => lined_up(self.queue.read(cx)),
-            false => UPCOMING,
-        };
         self.change(
             Start {
                 state: Arc::new(Snapshot { upcoming, ..state }),
@@ -1736,7 +1428,7 @@ impl Devices {
             },
             Reach::Reported {
                 past: PREVIOUS,
-                upcoming: upcoming_reach,
+                upcoming: UPCOMING,
             },
             cx,
         );
@@ -1900,16 +1592,6 @@ impl Devices {
 
     /// Tells the account's other apps what plays, when something does that this app took.
     fn publish(&mut self, cx: &mut Context<Self>) {
-        if self.mode == Mode::Observe {
-            if !self.claimed
-                && self.playback.read(cx).plays_here_only()
-                && self.playback.read(cx).wants_playing()
-            {
-                self.claimed = true;
-                self.pause_elsewhere();
-            }
-            return;
-        }
         if self.changing.is_some() || self.mode != Mode::Publish {
             return;
         }
@@ -2043,19 +1725,25 @@ pub(crate) fn collection_of(origin: &Origin) -> Option<Collection> {
     }
 }
 
-/// Builds one ordered Connect enqueue command for `tracks`, preserving repeated ids and reporting
-/// whether any local, station or outside track stayed behind.
-pub(crate) fn remote_enqueue(tracks: &[Track]) -> (Option<Command>, bool) {
-    let mut ids = Vec::new();
-    let mut kept = false;
-    for track in tracks {
-        match &track.id {
-            Some(TrackId::Provider(id)) => ids.push(id.clone()),
-            Some(TrackId::Local(_) | TrackId::Station(_) | TrackId::Outside(_)) => kept = true,
-            None => {}
-        }
+/// A Cast start and an append both require every recording to belong to the device's provider.
+pub(crate) fn remote_selection(tracks: &[Track]) -> bool {
+    !tracks.is_empty()
+        && tracks
+            .iter()
+            .all(|track| track.provider_id().is_some_and(|id| !id.is_empty()))
+}
+
+/// Builds one ordered Connect enqueue command for `tracks`, preserving repeated ids and
+/// rejecting the entire batch when any track cannot play on the remote device.
+pub(crate) fn remote_enqueue(tracks: &[Track]) -> Option<Command> {
+    if !remote_selection(tracks) {
+        return None;
     }
-    let command = match ids.len() {
+    let mut ids: Vec<_> = tracks
+        .iter()
+        .filter_map(|track| track.provider_id().map(str::to_owned))
+        .collect();
+    match ids.len() {
         0 => None,
         1 => Some(Command::Enqueue {
             id: ids.remove(0),
@@ -2065,8 +1753,7 @@ pub(crate) fn remote_enqueue(tracks: &[Track]) -> (Option<Command>, bool) {
             ids,
             added_by: None,
         }),
-    };
-    (command, kept)
+    }
 }
 
 /// Applies a loaded Connect start or queue edit, rejecting a restart whose target track cannot
@@ -2162,7 +1849,7 @@ where
             .cloned()
             .collect()
     };
-    // Spotify can return a successful but incomplete map after a metadata chunk fails.
+    // A failed metadata batch can leave gaps even when the overall read succeeded.
     // Retry only missing ids, once per distinct track, with bounded concurrency.
     let mut missing = unique_ids;
     let mut tracks = HashMap::new();
@@ -2186,7 +1873,10 @@ where
             Ok(track) => {
                 tracks.insert(id, track);
             }
-            Err(error) => log::warn!("connect: cannot queue {id}: {error:#}"),
+            Err(error) => log::warn!(
+                "connect: cannot queue track: {}",
+                music::trouble::log_category(&error)
+            ),
         }
     }
     let strangers: Vec<String> = {
@@ -2252,7 +1942,7 @@ fn resolve_enqueued(
         .collect()
 }
 
-/// The profile of someone a queue names by an id the Jam's members do not list, keyed by that id.
+/// The profile of someone a queue names by an id not seen before, keyed by that id.
 async fn person(client: &dyn MusicApi, id: String) -> Option<(String, Arc<Contributor>)> {
     match client.user(&id).await {
         Ok(user) => Some((
@@ -2568,19 +2258,16 @@ mod tests {
     }
 
     #[test]
-    fn remote_enqueue_batches_ordered_selection_with_repeats_and_local_filter() {
-        assert_eq!(remote_enqueue(&[]), (None, false));
+    fn remote_enqueue_batches_ordered_selection_with_repeats_and_rejects_mixed_batches() {
+        assert_eq!(remote_enqueue(&[]), None);
 
         let single = [provider_track("a")];
         assert_eq!(
             remote_enqueue(&single),
-            (
-                Some(Command::Enqueue {
-                    id: "a".to_owned(),
-                    added_by: None,
-                }),
-                false,
-            )
+            Some(Command::Enqueue {
+                id: "a".to_owned(),
+                added_by: None,
+            })
         );
 
         let repeated = [
@@ -2590,49 +2277,45 @@ mod tests {
         ];
         assert_eq!(
             remote_enqueue(&repeated),
-            (
-                Some(Command::EnqueueBatch {
-                    ids: vec!["a".to_owned(), "b".to_owned(), "a".to_owned()],
-                    added_by: None,
-                }),
-                false,
-            )
+            Some(Command::EnqueueBatch {
+                ids: vec!["a".to_owned(), "b".to_owned(), "a".to_owned()],
+                added_by: None,
+            })
         );
 
-        let mixed = [
-            provider_track("first"),
-            Track {
-                id: Some(TrackId::Local(PathBuf::from("/local.flac"))),
-                ..Track::default()
-            },
-            provider_track("second"),
-            Track {
-                id: Some(TrackId::Station("https://radio.example/stream".to_owned())),
-                ..Track::default()
-            },
-            Track {
-                id: Some(TrackId::outside("youtube", "abc")),
-                ..Track::default()
-            },
-            Track::default(),
-            provider_track("first"),
-        ];
-        assert_eq!(
-            remote_enqueue(&mixed),
-            (
-                Some(Command::EnqueueBatch {
-                    ids: vec!["first".to_owned(), "second".to_owned(), "first".to_owned()],
-                    added_by: None,
-                }),
-                true,
-            )
-        );
-
-        let local_only = [Track {
-            id: Some(TrackId::Local(PathBuf::from("/only.flac"))),
+        let local = Track {
+            id: Some(TrackId::Local(PathBuf::from("/local.flac"))),
             ..Track::default()
-        }];
-        assert_eq!(remote_enqueue(&local_only), (None, true));
+        };
+        let station = Track {
+            id: Some(TrackId::Station("https://radio.example/stream".to_owned())),
+            ..Track::default()
+        };
+        let guest = Track {
+            id: Some(TrackId::outside(music::SOUNDCLOUD, "42")),
+            ..Track::default()
+        };
+        let empty_id = Track {
+            id: Some(TrackId::Provider(String::new())),
+            ..Track::default()
+        };
+
+        for rejected in [
+            vec![
+                provider_track("first"),
+                local.clone(),
+                provider_track("second"),
+            ],
+            vec![provider_track("first"), station],
+            vec![provider_track("first"), guest.clone()],
+            vec![provider_track("first"), Track::default()],
+            vec![provider_track("first"), empty_id],
+            vec![local],
+            vec![guest],
+        ] {
+            assert!(!super::remote_selection(&rejected));
+            assert_eq!(remote_enqueue(&rejected), None);
+        }
     }
 
     #[test]

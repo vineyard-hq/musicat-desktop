@@ -31,38 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = Осталось { $time }
 devices-this-computer = Этот компьютер
 devices-connecting = Подключение…
-devices-jam-join = Присоединиться к Jam…
-devices-jam-join-title = Присоединиться к Jam
-devices-jam-join-detail = Вставьте ссылку, которой поделился друг
-devices-jam-link-hint = Ссылка на Jam
-devices-jam-start = Начать Jam
-devices-jam-copy = Копировать ссылку на Jam
-devices-jam-code-menu = Показать QR-код
-devices-jam-code-title = Отсканируйте, чтобы присоединиться к Jam { $host }
-devices-jam-code-title-anonymous = Отсканируйте, чтобы присоединиться к Jam
-devices-jam-code-close = Закрыть
-devices-jam-leave = Покинуть Jam
-devices-jam-end = Завершить Jam
 devices-jam-host = Организатор
 devices-jam-you = Вы
 devices-jam-remove = Убрать
-devices-jam-people = { $count ->
-    [one] { $count } человек в этом Jam
-    [few] { $count } человека в этом Jam
-    [many] { $count } человек в этом Jam
-   *[other] { $count } человека в этом Jam
-    }
 devices-jam-remove-member = Убрать { $name }
-devices-jam-invite-title = Присоединиться к Jam { $host }?
-devices-jam-invite-title-anonymous = Присоединиться к этому Jam?
-devices-jam-invite-detail = { $count ->
-    [one] В этом Jam уже { $count } человек.
-    [few] В этом Jam уже { $count } человека.
-   *[other] В этом Jam уже { $count } человек.
-}
-devices-jam-invite-join = Присоединиться
 player-sessions = Сессии
-devices-spotify-jams = Spotify Jams
 devices-session-start = Начать сессию
 devices-session-join = Присоединиться к сессии…
 devices-session-join-title = Присоединиться к сессии

@@ -18,15 +18,45 @@ const ADDRESS_END: [char; 7] = ['"', '\'', '<', '>', '\\', ' ', '`'];
 /// What a link points at, in the ids its provider's client takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Linked {
+    /// A public catalogue URL whose kind and id are known only after resolution.
+    Guest(String),
     Track(String),
     Album(String),
     Artist(String),
     Playlist(String),
     User(String),
-    /// A group session to join, kept as the whole link since the device network reads it.
-    Jam(String),
     /// A link whose destination id must be resolved from a redirect or page metadata.
     Short,
+}
+
+impl Linked {
+    /// Resolve a guest address through its session's catalogue. Never guess the kind
+    /// from the URL slug or fall back to a text search for the title.
+    pub async fn resolve(self, client: &dyn crate::MusicApi) -> Option<Self> {
+        let Self::Guest(url) = self else {
+            return Some(self);
+        };
+        let found = client.search_all(&url).await;
+        if let Some(track) = found.tracks.ok().and_then(|rows| rows.into_iter().next()) {
+            return Some(Self::Track(track.id?.to_string()));
+        }
+        if let Some(album) = found.albums.ok().and_then(|rows| rows.into_iter().next()) {
+            return Some(Self::Album(album.id.to_string()));
+        }
+        if let Some(list) = found
+            .playlists
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+        {
+            return Some(Self::Playlist(list.id.to_string()));
+        }
+        found
+            .artists
+            .ok()?
+            .into_iter()
+            .next()
+            .map(|artist| Self::Artist(artist.id.to_string()))
+    }
 }
 
 /// Where a short link led: the address it ended at and the start of the page there, since some
@@ -40,6 +70,16 @@ pub struct Followed {
 /// parse is no link at all.
 pub fn address(link: &str) -> Option<Url> {
     Url::parse(link.trim()).ok()
+}
+
+/// A pasted SoundCloud address belongs exclusively to its public catalogue.
+pub fn soundcloud(text: &str) -> bool {
+    address(text)
+        .or_else(|| address(&format!("https://{}", text.trim())))
+        .is_some_and(|url| {
+            matches!(url.scheme(), "https" | "http")
+                && matches!(host(&url), Some("soundcloud.com" | "on.soundcloud.com"))
+        })
 }
 
 /// The host of a web address without its `www.` or `m.`, so a provider matches one name.

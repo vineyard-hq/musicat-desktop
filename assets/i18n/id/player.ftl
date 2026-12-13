@@ -31,33 +31,11 @@ player-time-left = -{ $time }
 player-time-left-spoken = Tersisa { $time }
 devices-this-computer = Komputer ini
 devices-connecting = Menghubungkan…
-devices-jam-join = Gabung Jam…
-devices-jam-join-title = Gabung Jam
-devices-jam-join-detail = Tempel tautan yang dibagikan teman Anda
-devices-jam-link-hint = Tautan Jam
-devices-jam-start = Mulai Jam
-devices-jam-copy = Salin tautan Jam
-devices-jam-code-menu = Tampilkan kode QR
-devices-jam-code-title = Pindai untuk gabung Jam { $host }
-devices-jam-code-title-anonymous = Pindai untuk gabung Jam
-devices-jam-code-close = Tutup
-devices-jam-leave = Keluar dari Jam
-devices-jam-end = Akhiri Jam
 devices-jam-host = Host
 devices-jam-you = Anda
 devices-jam-remove = Keluarkan
-devices-jam-people = { $count ->
-   *[other] { $count } orang dalam Jam ini
-}
 devices-jam-remove-member = Hapus { $name }
-devices-jam-invite-title = Gabung Jam { $host }?
-devices-jam-invite-title-anonymous = Gabung Jam ini?
-devices-jam-invite-detail = { $count ->
-   *[other] { $count } orang sudah ada di Jam ini.
-}
-devices-jam-invite-join = Gabung
 player-sessions = Sesi
-devices-spotify-jams = Spotify Jams
 devices-session-start = Mulai Sesi
 devices-session-join = Bergabung dengan Sesi…
 devices-session-join-title = Bergabung dengan Sesi

@@ -70,11 +70,11 @@ impl RoutedPlayer {
 }
 
 impl Player for RoutedPlayer {
-    fn load(&self, track_id: &TrackId, at: Duration, seamless: bool) -> Result<()> {
+    fn load(&self, track_id: &TrackId, at: Duration, seamless: bool) -> Result<crate::PlayRequest> {
         self.inner.load(&self.inside(track_id)?, at, seamless)
     }
 
-    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> Result<()> {
+    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> Result<crate::PlayRequest> {
         self.inner.load_paused_at(&self.inside(track_id)?, at)
     }
 
@@ -149,7 +149,7 @@ struct RoutedEvents {
     /// The song the engine last said it was loading. The engine refuses only its current load,
     /// and says so before it announces the next one, so a refusal that names no song belongs to
     /// this one even when a newer load was already asked for.
-    loading: Option<TrackId>,
+    loading: Option<(TrackId, crate::PlayRequest)>,
 }
 
 #[async_trait]
@@ -157,9 +157,14 @@ impl PlaybackEvents for RoutedEvents {
     async fn next(&mut self) -> Option<PlaybackEvent> {
         loop {
             let event = self.inner.next().await?;
-            if let Some(event) = outward(self.service, event, self.loading.clone()) {
-                if let PlaybackEvent::Loading { id: Some(id), .. } = &event {
-                    self.loading = Some(id.clone());
+            if let Some(event) = outward(self.service, event, self.loading.as_ref()) {
+                if let PlaybackEvent::Loading {
+                    id: Some(id),
+                    request,
+                    ..
+                } = &event
+                {
+                    self.loading = Some((id.clone(), *request));
                 }
                 return Some(event);
             }
@@ -173,38 +178,69 @@ impl PlaybackEvents for RoutedEvents {
 /// the song that was asked for and no other: it fails that song, so the listener hears why and
 /// the queue moves on, and it never stops the signed-in account's own songs. A command from
 /// another app of the service has no place here.
-fn outward(service: &str, event: PlaybackEvent, asked: Option<TrackId>) -> Option<PlaybackEvent> {
+fn outward(
+    service: &str,
+    event: PlaybackEvent,
+    asked: Option<&(TrackId, crate::PlayRequest)>,
+) -> Option<PlaybackEvent> {
     let out = |id: Option<TrackId>| {
         id.and_then(|id| Some(TrackId::outside(service, id.into_provider()?)))
     };
     Some(match event {
-        PlaybackEvent::Loading { id, at } => PlaybackEvent::Loading { id: out(id), at },
-        PlaybackEvent::Playing { id, at } => PlaybackEvent::Playing { id: out(id), at },
-        PlaybackEvent::Paused { id, at } => PlaybackEvent::Paused { id: out(id), at },
-        PlaybackEvent::Position { id, at } => PlaybackEvent::Position { id: out(id), at },
-        PlaybackEvent::Seeked { id, at } => PlaybackEvent::Seeked { id: out(id), at },
+        PlaybackEvent::Loading { id, at, request } => PlaybackEvent::Loading {
+            id: out(id),
+            at,
+            request,
+        },
+        PlaybackEvent::Playing { id, request, at } => PlaybackEvent::Playing {
+            id: out(id),
+            request,
+            at,
+        },
+        PlaybackEvent::Paused { id, request, at } => PlaybackEvent::Paused {
+            id: out(id),
+            request,
+            at,
+        },
+        PlaybackEvent::Position { id, request, at } => PlaybackEvent::Position {
+            id: out(id),
+            request,
+            at,
+        },
+        PlaybackEvent::Seeked { id, request, at } => PlaybackEvent::Seeked {
+            id: out(id),
+            request,
+            at,
+        },
         PlaybackEvent::Length { id, duration } => PlaybackEvent::Length {
             id: out(id),
             duration,
         },
         PlaybackEvent::Downloaded { id } => PlaybackEvent::Downloaded { id: out(id) },
-        PlaybackEvent::Titled { id, title } => PlaybackEvent::Titled { id: out(id), title },
-        PlaybackEvent::Ended { id } => PlaybackEvent::Ended { id: out(id) },
+        PlaybackEvent::Ended { id, request } => PlaybackEvent::Ended {
+            id: out(id),
+            request,
+        },
         PlaybackEvent::SteppedBack { id } => PlaybackEvent::SteppedBack { id: out(id) },
-        PlaybackEvent::Unavailable { id, timed_out } => PlaybackEvent::Unavailable {
-            id: out(id).or(asked),
+        PlaybackEvent::Unavailable {
+            id,
+            timed_out,
+            request,
+        } => PlaybackEvent::Unavailable {
+            request,
+            id: out(id).or_else(|| asked.map(|(id, _)| id.clone())),
             timed_out,
         },
         PlaybackEvent::Throttled { id } => PlaybackEvent::Throttled {
-            id: out(id).or(asked),
+            id: out(id).or_else(|| asked.map(|(id, _)| id.clone())),
         },
-        PlaybackEvent::Refused
-        | PlaybackEvent::Gated
-        | PlaybackEvent::Unsubscribed { .. }
-        | PlaybackEvent::Blocked => PlaybackEvent::Unavailable {
-            id: Some(asked?),
-            timed_out: false,
-        },
+        PlaybackEvent::Gated | PlaybackEvent::Unsubscribed { .. } | PlaybackEvent::Blocked => {
+            PlaybackEvent::Unavailable {
+                id: Some(asked?.0.clone()),
+                request: asked?.1,
+                timed_out: false,
+            }
+        }
         PlaybackEvent::OutputChanged { heard } => PlaybackEvent::OutputChanged {
             heard: heard.and_then(|(id, at)| Some((out(Some(id))?, at))),
         },
@@ -226,19 +262,61 @@ mod tests {
 
     #[test]
     fn events_name_the_outside_song() {
-        let event = outward(
-            "youtube",
-            PlaybackEvent::Playing {
-                id: Some(video("dQw4w9WgXcQ")),
-                at: Duration::ZERO,
-            },
-            None,
-        );
-        assert!(matches!(
-            event,
-            Some(PlaybackEvent::Playing { id: Some(id), .. })
-                if id == TrackId::outside("youtube", "dQw4w9WgXcQ")
-        ));
+        let issued = crate::PlayRequest::fresh();
+        let at = Duration::from_secs(12);
+        let expected = Some(TrackId::outside("youtube", "dQw4w9WgXcQ"));
+        for (event, want) in [
+            (
+                PlaybackEvent::Playing {
+                    id: Some(video("dQw4w9WgXcQ")),
+                    request: issued,
+                    at,
+                },
+                PlaybackEvent::Playing {
+                    id: expected.clone(),
+                    request: issued,
+                    at,
+                },
+            ),
+            (
+                PlaybackEvent::Paused {
+                    id: Some(video("dQw4w9WgXcQ")),
+                    request: issued,
+                    at,
+                },
+                PlaybackEvent::Paused {
+                    id: expected.clone(),
+                    request: issued,
+                    at,
+                },
+            ),
+            (
+                PlaybackEvent::Position {
+                    id: Some(video("dQw4w9WgXcQ")),
+                    request: issued,
+                    at,
+                },
+                PlaybackEvent::Position {
+                    id: expected.clone(),
+                    request: issued,
+                    at,
+                },
+            ),
+            (
+                PlaybackEvent::Seeked {
+                    id: Some(video("dQw4w9WgXcQ")),
+                    request: issued,
+                    at,
+                },
+                PlaybackEvent::Seeked {
+                    id: expected,
+                    request: issued,
+                    at,
+                },
+            ),
+        ] {
+            assert_eq!(outward("youtube", event, None), Some(want));
+        }
     }
 
     /// A song that wants a signed-in listener fails on its own, rather than refusing every song
@@ -246,16 +324,16 @@ mod tests {
     #[test]
     fn a_refusal_fails_only_the_song_asked_for() {
         let asked = TrackId::outside("youtube", "abc");
+        let issued = crate::PlayRequest::fresh();
         for refusal in [
             PlaybackEvent::Gated,
-            PlaybackEvent::Refused,
             PlaybackEvent::Blocked,
             PlaybackEvent::Unsubscribed { upgrade: "" },
         ] {
-            let event = outward("youtube", refusal, Some(asked.clone()));
+            let event = outward("youtube", refusal, Some(&(asked.clone(), issued)));
             assert!(matches!(
                 event,
-                Some(PlaybackEvent::Unavailable { id: Some(ref id), timed_out: false }) if *id == asked
+                Some(PlaybackEvent::Unavailable { id: Some(ref id), timed_out: false, request }) if *id == asked && request == issued
             ));
         }
         assert!(outward("youtube", PlaybackEvent::Gated, None).is_none());
@@ -282,6 +360,7 @@ mod tests {
     fn a_refusal_belongs_to_the_load_announced_before_it() {
         let loading = |id: &str| PlaybackEvent::Loading {
             id: Some(video(id)),
+            request: crate::PlayRequest::fresh(),
             at: Duration::ZERO,
         };
         let mut events = RoutedEvents {
@@ -350,11 +429,11 @@ mod tests {
     struct Recording(Arc<std::sync::Mutex<Vec<(TrackId, bool)>>>);
 
     impl Player for Recording {
-        fn load(&self, _: &TrackId, _: Duration, _: bool) -> Result<()> {
-            Ok(())
+        fn load(&self, _: &TrackId, _: Duration, _: bool) -> Result<crate::PlayRequest> {
+            Ok(crate::PlayRequest::fresh())
         }
-        fn load_paused_at(&self, _: &TrackId, _: Duration) -> Result<()> {
-            Ok(())
+        fn load_paused_at(&self, _: &TrackId, _: Duration) -> Result<crate::PlayRequest> {
+            Ok(crate::PlayRequest::fresh())
         }
         fn preload(&self, id: &TrackId, segue: bool) -> Result<()> {
             self.0.lock().unwrap().push((id.clone(), segue));
@@ -369,11 +448,11 @@ mod tests {
     struct Silent;
 
     impl Player for Silent {
-        fn load(&self, _: &TrackId, _: Duration, _: bool) -> Result<()> {
-            Ok(())
+        fn load(&self, _: &TrackId, _: Duration, _: bool) -> Result<crate::PlayRequest> {
+            Ok(crate::PlayRequest::fresh())
         }
-        fn load_paused_at(&self, _: &TrackId, _: Duration) -> Result<()> {
-            Ok(())
+        fn load_paused_at(&self, _: &TrackId, _: Duration) -> Result<crate::PlayRequest> {
+            Ok(crate::PlayRequest::fresh())
         }
         fn preload(&self, _: &TrackId, _: bool) -> Result<()> {
             Ok(())

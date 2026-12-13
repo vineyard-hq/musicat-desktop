@@ -166,7 +166,10 @@ impl Cover {
                         }
                     }
                     Err(error) => {
-                        log::warn!("cover: cannot load {id}: {error:#}");
+                        log::warn!(
+                            "cover: cannot load artwork: {}",
+                            music::trouble::log_category(&error)
+                        );
                         crate::noted(&error, cx);
                     }
                 }

@@ -133,10 +133,6 @@ confirm-delete-track-files = { $count ->
     [one] Die Datei wird endgültig von der Festplatte gelöscht. Das lässt sich nicht rückgängig machen.
    *[other] Die { $count } Dateien werden endgültig von der Festplatte gelöscht. Das lässt sich nicht rückgängig machen.
     }
-confirm-uninstall-widevine-title = Widevine-Modul deinstallieren?
-confirm-uninstall-widevine = Sonora löscht die Kopie, die es von Google geladen hat. Apple-Music-Titel spielen erst wieder, wenn es erneut heruntergeladen ist.
-confirm-remove-soloist-title = Soloist entfernen?
-confirm-remove-soloist = Sonora löscht das Programm Soloist, deinen API-Schlüssel und seine Anmeldung. Spotify nutzt wieder den eingebauten Player.
 confirm-remove-downloads-title = Alle Downloads entfernen?
 confirm-remove-downloads = Alle heruntergeladenen Songs aller Dienste werden von diesem Computer gelöscht. Sie werden wieder gestreamt, bis du sie erneut herunterlädst.
 confirm-delete-named = „{ $name }“ löschen? Das lässt sich nicht rückgängig machen.

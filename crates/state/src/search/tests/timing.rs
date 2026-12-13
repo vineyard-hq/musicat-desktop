@@ -61,7 +61,6 @@ fn local_rank_timing() {
                 black_box(track_slices.as_slice()),
                 black_box(album_slices.as_slice()),
                 &[],
-                &[],
                 &catalog,
                 &portraits,
                 black_box(query),
