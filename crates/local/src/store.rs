@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use music::{ItemId, LOCAL_PLAYLIST_PREFIX, ScanReport, Track, TrackId};
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use storage::Database;
 
 pub struct Stored {
@@ -402,6 +402,52 @@ impl Store {
             .commit()
             .context("cannot add tracks to a local playlist")?;
         Ok(inserted)
+    }
+
+    /// Inserts `track_id` at the end of a playlist only when neither `track_id` nor any eligible
+    /// alias in `aliases` is already stored in that playlist, within one immediate transaction.
+    /// Returns `true` only when a new row was inserted.
+    pub fn insert_if_absent(&self, id: &str, track_id: &str, aliases: &[String]) -> Result<bool> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("cannot add a track to a local playlist")?;
+        {
+            let mut exists = transaction.prepare(
+                "SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2 LIMIT 1",
+            )?;
+            for candidate in std::iter::once(track_id).chain(aliases.iter().map(String::as_str)) {
+                if exists
+                    .query_row(params![id, candidate], |_| Ok(()))
+                    .optional()
+                    .context("cannot check a local playlist")?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let position: i64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?",
+                params![id],
+                |row| row.get(0),
+            )
+            .context("cannot place a track in a local playlist")?;
+        let inserted = transaction
+            .execute(
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
+                 VALUES (?, ?, ?)",
+                params![id, track_id, position],
+            )
+            .context("cannot add a track to a local playlist")?;
+        if inserted != 0 {
+            touch(&transaction, id)?;
+        }
+        transaction
+            .commit()
+            .context("cannot add a track to a local playlist")?;
+        Ok(inserted != 0)
     }
 
     /// Removes the track and its old aliases together, preserving unrelated playlist members.

@@ -1168,10 +1168,6 @@ impl Detail {
     /// Fetches the page from the catalog. A `fresh` load drops the cached page first, and an
     /// album's rails with it, so the provider is asked again.
     fn load(&mut self, kind: Collection, id: ItemId, fresh: bool, cx: &mut Context<Self>) {
-        let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&id)) else {
-            cx.notify();
-            return;
-        };
         self.task = None;
         if let Some(request) = self.request.take() {
             request.abort();
@@ -1179,6 +1175,23 @@ impl Detail {
         self.loading_more = false;
         self.reload_after_removal = false;
         self.reload_after_scan = false;
+        let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&id)) else {
+            if std::mem::take(&mut self.restored) {
+                self.stale = true;
+            } else if !self.loaded {
+                if let Some(kept) = kept(kind, &id, cx) {
+                    self.adopt(kept, cx);
+                } else if kind == Collection::Playlist {
+                    self.restore_unreached(&id, cx);
+                }
+            }
+            let offline = Network::lost(cx) && !id.is_local();
+            let restoring =
+                !id.is_local() && matches!(self.session.read(cx).state(), SessionState::Restoring);
+            self.loading = restoring && !offline && self.tracks.is_empty();
+            cx.notify();
+            return;
+        };
         self.reload_after_order = self.library.read(cx).reordering(&id);
 
         self.loading = true;

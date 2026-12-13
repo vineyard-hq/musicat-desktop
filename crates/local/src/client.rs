@@ -141,10 +141,20 @@ pub struct LocalClient {
     store: Store,
     /// Committed per-playlist track migrations, serialized with playlist removals.
     migrations: Mutex<MigrationState>,
+    /// Non-blocking snapshot of committed playlist migrations and the latest reconciled scan id,
+    /// updated only after SQLite writes commit so UI-thread queries never wait on store I/O.
+    published: Mutex<PublishedMigrations>,
     index: Index,
     pending_tracks: PendingSaves,
     pending_albums: PendingSaves,
     pending_artists: PendingSaves,
+}
+
+/// Non-blocking view of committed playlist migrations for UI-thread metadata reads.
+#[derive(Default)]
+struct PublishedMigrations {
+    playlists: HashMap<String, HashMap<String, String>>,
+    reconciled_scan: u64,
 }
 
 /// Per-playlist track migrations visible to one client, serialized with playlist removals.
@@ -221,6 +231,10 @@ impl LocalClient {
                 reconciled_scan: scan_id,
                 ..Default::default()
             }),
+            published: Mutex::new(PublishedMigrations {
+                reconciled_scan: scan_id,
+                ..Default::default()
+            }),
             index,
             pending_tracks: PendingSaves::default(),
             pending_albums: PendingSaves::default(),
@@ -256,9 +270,18 @@ impl LocalClient {
         for (old, guard) in previous.iter().zip(&mut pending) {
             let state = &mut **guard;
             for migration in &migrations {
-                apply_migration(state, migration, old.track_by_id(&migration.from).is_some());
+                let source = match old.track_by_id(&migration.from).is_some() {
+                    true => (!state.reused.contains(&migration.from))
+                        .then_some((migration.from.as_str(), true)),
+                    false => old
+                        .alias_owner(&migration.from, state)
+                        .filter(|owner| *owner != migration.to.as_str())
+                        .map(|owner| (owner, false)),
+                };
+                apply_migration(state, migration, source);
             }
             state.reconciled_scan = self.scan_id;
+            old.publish(state);
         }
         own.reconciled_scan = self.scan_id;
         // Carry forward still-live chained migrations from older clients in case an intermediate
@@ -283,7 +306,15 @@ impl LocalClient {
                     .insert(migration.from.clone(), migration.to.clone());
             }
         }
+        self.publish(&own);
         Ok(())
+    }
+
+    /// Publishes committed playlist migrations and the latest reconciled scan id after store I/O.
+    fn publish(&self, state: &MigrationState) {
+        let mut published = self.published.lock().unwrap_or_else(|e| e.into_inner());
+        published.playlists.clone_from(&state.playlists);
+        published.reconciled_scan = state.reconciled_scan;
     }
 
     /// Report broken references only after applying the scan's exact moves.
@@ -398,6 +429,39 @@ impl LocalClient {
                 .map(|(from, _)| from.clone()),
         );
         ids
+    }
+
+    /// The indexed track id in this client that `from` is an eligible alias of, when `from` is not
+    /// directly indexed here and has not been reused by a newer file.
+    fn alias_owner(&self, from: &str, state: &MigrationState) -> Option<&str> {
+        if self.track_by_id(from).is_some()
+            || state.reused.contains(from)
+            || state.moved_away.contains(from)
+        {
+            return None;
+        }
+        let owner = self.lookup.moved.get(from)?;
+        (owner != from && self.track_by_id(owner).is_some()).then_some(owner.as_str())
+    }
+
+    /// Unindexed, non-reused aliases of `owner` from this scan's move report.
+    fn eligible_aliases(&self, owner: &str, state: &MigrationState) -> Vec<String> {
+        if self.track_by_id(owner).is_none() {
+            return Vec::new();
+        }
+        self.scanned
+            .report
+            .moved
+            .iter()
+            .filter(|(from, to)| {
+                to == owner
+                    && from != owner
+                    && self.track_by_id(from).is_none()
+                    && !state.reused.contains(from)
+                    && !state.moved_away.contains(from)
+            })
+            .map(|(from, _)| from.clone())
+            .collect()
     }
 
     /// Whether any non-reused, unindexed alias of `owner` from this scan's move report still sits
@@ -738,11 +802,12 @@ impl MusicApi for LocalClient {
     async fn delete_playlist(&self, playlist_id: &str) -> Result<()> {
         let cover = self.store.set_cover(playlist_id, None)?;
         self.store.delete(playlist_id)?;
-        self.migrations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .playlists
-            .remove(playlist_id);
+        {
+            let mut state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
+            if state.playlists.remove(playlist_id).is_some() {
+                self.publish(&state);
+            }
+        }
         discard(cover);
         Ok(())
     }
@@ -830,6 +895,7 @@ impl MusicApi for LocalClient {
         if empty {
             state.playlists.remove(playlist_id);
         }
+        self.publish(&state);
         Ok(())
     }
 
@@ -1231,7 +1297,16 @@ impl LocalClient {
 impl music::features::PlaylistInsert for LocalClient {
     async fn insert_track(&self, playlist_id: &str, track: &TrackId) -> Result<bool> {
         let id = self.current_id(&track.to_string());
-        Ok(self.store.extend(playlist_id, &[id])? != 0)
+        let state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut aliases = self.eligible_aliases(&id, &state);
+        if let Some(target) = state
+            .playlists
+            .get(playlist_id)
+            .and_then(|playlist| playlist.get(&id))
+        {
+            aliases.push(target.clone());
+        }
+        self.store.insert_if_absent(playlist_id, &id, &aliases)
     }
 }
 
@@ -1241,7 +1316,7 @@ impl PlaylistMigrations for LocalClient {
     }
 
     fn reconciled_scan_id(&self) -> u64 {
-        self.migrations
+        self.published
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reconciled_scan
@@ -1249,8 +1324,8 @@ impl PlaylistMigrations for LocalClient {
 
     fn migrated_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId> {
         let id = track.to_string();
-        let state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
-        let target = state.playlists.get(playlist_id)?.get(&id)?;
+        let published = self.published.lock().unwrap_or_else(|e| e.into_inner());
+        let target = published.playlists.get(playlist_id)?.get(&id)?;
         (target.as_str() != id.as_str()).then(|| TrackId::from(target.as_str()))
     }
 
@@ -1460,8 +1535,14 @@ impl PlaylistFiles for LocalClient {
 /// Advances or drops one older client's tracked playlist migrations after a scan commits
 /// `migration`. A tracked target equal to `migration.from` moves to `migration.to` only in
 /// playlists where SQLite actually updated that row; in playlists where the row collided with a
-/// pre-existing target or was already gone, the tracked migration is dropped.
-fn apply_migration(state: &mut MigrationState, migration: &TrackMigration, holds_source: bool) {
+/// pre-existing target or was already gone, the tracked migration is dropped. `source` is the
+/// client-owned track id (either directly indexed or the owner of an eligible alias) paired with
+/// whether `migration.from` was directly indexed by that client.
+fn apply_migration(
+    state: &mut MigrationState,
+    migration: &TrackMigration,
+    source: Option<(&str, bool)>,
+) {
     for (playlist_id, entries) in state.playlists.iter_mut() {
         let migrated_here = migration.playlists.contains(playlist_id);
         entries.retain(|_, target| {
@@ -1477,14 +1558,16 @@ fn apply_migration(state: &mut MigrationState, migration: &TrackMigration, holds
     }
     state.playlists.retain(|_, entries| !entries.is_empty());
 
-    if holds_source && !state.reused.contains(&migration.from) {
-        state.moved_away.insert(migration.from.clone());
+    if let Some((source, direct)) = source {
+        if direct {
+            state.moved_away.insert(source.to_owned());
+        }
         for playlist_id in &migration.playlists {
             state
                 .playlists
                 .entry(playlist_id.clone())
                 .or_default()
-                .entry(migration.from.clone())
+                .entry(source.to_owned())
                 .or_insert_with(|| migration.to.clone());
         }
     }
@@ -2543,5 +2626,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(playlist_track_ids(&third, &mix).await, ["local:a"]);
+    }
+
+    #[tokio::test]
+    async fn late_alias_survives_a_second_rename_without_claiming_a_collided_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::at(dir.path().join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.path().join("cache.sqlite")));
+
+        let first = scan_tracks(&db, &index, &["local:a", "local:c"], vec![]);
+        let mix = first.create_playlist("Mix").await.unwrap();
+        let collided = first.create_playlist("Collided").await.unwrap();
+        first
+            .add_tracks_to_playlist(&mix, &["local:a".into()])
+            .await
+            .unwrap();
+        first
+            .add_tracks_to_playlist(&collided, &["local:a".into(), "local:c".into()])
+            .await
+            .unwrap();
+
+        let second = scan_tracks(
+            &db,
+            &index,
+            &["local:b", "local:c"],
+            vec![("local:a".into(), "local:b".into())],
+        );
+        second.reconcile(std::slice::from_ref(&first)).unwrap();
+
+        // Simulate late writes from `first` leaving only `local:a` (and `local:c` in `collided`)
+        // while `second` displays `local:a` as `local:b`.
+        second
+            .remove_tracks_from_playlist(&mix, &["local:b".into()])
+            .await
+            .unwrap();
+        second
+            .remove_tracks_from_playlist(&collided, &["local:b".into()])
+            .await
+            .unwrap();
+        first
+            .add_tracks_to_playlist(&mix, &["local:a".into()])
+            .await
+            .unwrap();
+        first
+            .add_tracks_to_playlist(&collided, &["local:a".into()])
+            .await
+            .unwrap();
+        assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a"]);
+        assert_eq!(
+            second.store.tracks(&collided).unwrap(),
+            ["local:c", "local:a"]
+        );
+
+        // A second rename moves B -> C; SQLite migrates the late A row to C in `mix`, while
+        // `collided` keeps its pre-existing C row and drops A.
+        let third = scan_tracks(
+            &db,
+            &index,
+            &["local:c"],
+            vec![
+                ("local:a".into(), "local:c".into()),
+                ("local:b".into(), "local:c".into()),
+            ],
+        );
+        third.reconcile(&[first, second.clone()]).unwrap();
+
+        let b = TrackId::from("local:b");
+        let c = TrackId::from("local:c");
+        let kept = second
+            .durable_playlist_tracks(&mix, &mut std::iter::once(&b))
+            .unwrap();
+        assert_eq!(kept.scan, third.scan_id());
+        assert_eq!(kept.tracks.get(&b), Some(&c));
+        assert_eq!(second.migrated_playlist_track(&mix, &b), Some(c));
+
+        let blocked = second
+            .durable_playlist_tracks(&collided, &mut std::iter::once(&b))
+            .unwrap();
+        assert_eq!(blocked.scan, third.scan_id());
+        assert!(blocked.tracks.is_empty());
+        assert_eq!(second.migrated_playlist_track(&collided, &b), None);
+
+        second
+            .remove_tracks_from_playlist(&collided, &["local:b".into()])
+            .await
+            .unwrap();
+        assert_eq!(playlist_track_ids(&third, &collided).await, ["local:c"]);
+
+        second
+            .remove_tracks_from_playlist(&mix, &["local:b".into()])
+            .await
+            .unwrap();
+        assert!(playlist_track_ids(&third, &mix).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn insert_track_treats_eligible_alias_as_existing_but_inserts_when_reused() {
+        use music::features::PlaylistInsert as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::at(dir.path().join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.path().join("cache.sqlite")));
+
+        let first = scan_tracks(&db, &index, &["local:a"], vec![]);
+        let mix = first.create_playlist("Mix").await.unwrap();
+        let second = scan_tracks(
+            &db,
+            &index,
+            &["local:b"],
+            vec![("local:a".into(), "local:b".into())],
+        );
+        second.reconcile(std::slice::from_ref(&first)).unwrap();
+
+        // Late write stores `local:a` while `second` already shows it as `local:b`.
+        first
+            .add_tracks_to_playlist(&mix, &["local:a".into()])
+            .await
+            .unwrap();
+        let b = TrackId::from("local:b");
+        assert!(!second.insert_track(&mix, &b).await.unwrap());
+        assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a"]);
+
+        // Once a later scan reuses `local:a` for a different file, inserting `local:b` must
+        // append a new row rather than treating the unrelated file at `local:a` as `local:b`.
+        let third = scan_tracks(&db, &index, &["local:a", "local:b"], vec![]);
+        third.reconcile(&[first, second.clone()]).unwrap();
+        assert!(second.insert_track(&mix, &b).await.unwrap());
+        assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a", "local:b"]);
+        assert!(!third.insert_track(&mix, &b).await.unwrap());
     }
 }
