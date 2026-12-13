@@ -842,6 +842,25 @@ impl Shelf {
         !self.paused(Place::Pinned) && (self.plain_file(id).is_some() || self.holds_sealed(id))
     }
 
+    /// Unlike a playback lookup, cleanup must distinguish absence from a locked,
+    /// paused or inaccessible shelf. Plain shelves can still contain older sealed files.
+    pub fn download_present(&self, id: &str) -> Result<bool> {
+        anyhow::ensure!(!self.paused(Place::Pinned), "download clear pending");
+        let prk = self.vault.keys.get().context("vault locked")?;
+        if self.try_plain_file(id)?.is_some() {
+            return Ok(true);
+        }
+        let (_, path) = self
+            .spot(prk, Place::Pinned, id, "")
+            .context("cannot locate download")?;
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => bail!("invalid download path"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn holds_sealed(&self, id: &str) -> bool {
         let Some(prk) = self.vault.keys.get() else {
             return false;
@@ -1325,23 +1344,38 @@ impl Shelf {
     /// The audio file of a plain download of track `id` and the facts its index carries, or
     /// `None` when there is none. An index whose file is gone is removed.
     fn plain_file(&self, id: &str) -> Option<(PathBuf, Vec<u8>)> {
+        self.try_plain_file(id).ok().flatten()
+    }
+
+    /// An unreadable index or file is not evidence that its audio is gone.
+    fn try_plain_file(&self, id: &str) -> Result<Option<(PathBuf, Vec<u8>)>> {
         if !self.plain {
-            return None;
+            return Ok(None);
         }
         let index = self.index_path(id);
-        let read = fs::read(&index).ok()?;
-        let at = read.iter().position(|byte| *byte == b'\n')?;
-        let name = std::str::from_utf8(&read[..at]).ok()?;
+        let read = match fs::read(&index) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let at = read
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .context("invalid download index")?;
+        let name = std::str::from_utf8(&read[..at])?;
         if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
-            log::warn!("vault: a download index names no usable file");
-            return None;
+            bail!("a download index names no usable file");
         }
         let path = self.downloads().join(name);
-        if !path.is_file() {
-            fs::remove_file(&index).ok();
-            return None;
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some((path, read[at + 1..].to_vec()))),
+            Ok(_) => bail!("invalid plain download path"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::remove_file(&index).ok();
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
         }
-        Some((path, read[at + 1..].to_vec()))
     }
 
     /// The plain download of track `id`, ready to play.
@@ -2612,6 +2646,27 @@ mod tests {
         assert_eq!(fs::read(base.join(OWED)).unwrap(), before);
         vault.owe_clear(Place::Cache, PROVIDER, "second").unwrap();
         assert!(vault.unlock(&KEY));
+    }
+
+    #[tokio::test]
+    async fn release_requires_a_readable_unpaused_shelf() {
+        let (_dir, vault) = unlocked_vault();
+        let shelf = vault.shelf(PROVIDER).within("owner");
+        assert!(!shelf.download_present("track").unwrap());
+        keep_download(&shelf, "track", "best", b"facts", b"audio").await;
+        let request = Path::new("clear");
+        vault.pause_audio(request, PROVIDER, &["owner".into()], false);
+        assert!(shelf.download_present("track").is_err());
+        vault.resume_downloads(request);
+        assert!(shelf.download_present("track").unwrap());
+        shelf.discard("track");
+        assert!(!shelf.download_present("track").unwrap());
+        let plain = shelf.plain();
+        let index = plain.index_path("track");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, b"damaged").unwrap();
+        assert!(plain.download_present("track").is_err());
+        assert!(index.exists());
     }
 
     #[tokio::test]

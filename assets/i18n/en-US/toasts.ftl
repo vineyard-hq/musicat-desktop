@@ -109,6 +109,7 @@ toast-plan-upgrade = See plans
 toast-restore-failed = { $name } could not sign back in, so Musicat carried on without it
 toast-sign-out-owner-unverified = Sign-out didn’t finish because Musicat couldn’t verify the saved account. Check keychain access or sign in again to refresh your saved account.
 toast-sign-out-storage-failed = Sign-out didn’t finish because Musicat couldn’t save the cleanup request. Check your storage and try again.
+toast-download-save-retrying = Musicat couldn’t save your download changes. Check your storage. Musicat will keep trying.
 toast-download-clearing = Downloads are being cleared. Try again when cleanup finishes.
 toast-download-clear-failed = Musicat couldn’t save the request to remove downloads. Check your storage and try again.
 toast-sign-out-failed = { $name } could not be forgotten on this computer, so it may sign back in next time

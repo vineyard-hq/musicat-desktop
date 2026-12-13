@@ -6078,11 +6078,14 @@ impl Playback {
             return false;
         };
         let track = TrackId::Provider(id.to_owned());
-        if engine.downloaded(&track) {
-            engine.discard(&track);
-            return false;
+        match engine.download_present(&track) {
+            Ok(false) => true,
+            Ok(true) => {
+                engine.discard(&track);
+                false
+            }
+            Err(_) => false,
         }
-        true
     }
 
     /// Removes the download of a streaming track.

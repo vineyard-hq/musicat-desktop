@@ -474,6 +474,13 @@ impl Player for Handle {
             .is_some_and(|shelf| shelf.holds(&track_id.to_string()))
     }
 
+    fn download_present(&self, track_id: &TrackId) -> Result<bool> {
+        self.shelf
+            .as_ref()
+            .context("no download shelf")?
+            .download_present(&track_id.to_string())
+    }
+
     fn unseal(&self, track_ids: Vec<TrackId>) -> BoxFuture<'static, ()> {
         let (done, answer) = oneshot::channel();
         if self.shelf.as_ref().is_some_and(Shelf::keeps_plain) {

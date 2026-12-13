@@ -996,6 +996,11 @@ pub trait Player: Send + Sync {
         false
     }
 
+    /// Checks a pending release. Only a verified absence may retire its durable record.
+    fn download_present(&self, _track_id: &TrackId) -> Result<bool> {
+        anyhow::bail!("cannot inspect this player's downloads")
+    }
+
     /// Whether a track plays with no network, which a download can, and a whole cached copy for
     /// a provider that plays those offline. While the vault is
     /// still unlocking, a player whose downloads play offline answers yes for every track, since

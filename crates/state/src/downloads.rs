@@ -430,6 +430,12 @@ pub struct Downloads {
     /// Fetches the tracks of an album or playlist asked for from a menu, which has none to hand.
     fetching: HashMap<ItemId, Task<()>>,
     restore: Option<Task<()>>,
+    /// Membership writes and their release decisions arrive in commit order.
+    notices: tokio::sync::mpsc::UnboundedSender<WriteNotice>,
+    _notices: Task<()>,
+    awaiting_release: HashSet<String>,
+    pending_releases: HashSet<String>,
+    releasing: Option<Task<()>>,
     removed_during_restore: Option<RemovedDuringRestore>,
     clearing: Option<Task<()>>,
     measure_after_clear: Option<Task<()>>,
@@ -521,6 +527,17 @@ impl Downloads {
             _ => {}
         })
         .detach();
+        let (notices, mut changes) = tokio::sync::mpsc::unbounded_channel::<WriteNotice>();
+        let listener = cx.spawn(async move |this, cx| {
+            while let Some(notice) = changes.recv().await {
+                if this
+                    .update(cx, |this, cx| this.written(notice, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let hourly = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(SYNC_EVERY).await;
@@ -559,6 +576,11 @@ impl Downloads {
             stalled: HashSet::new(),
             fetching: HashMap::new(),
             restore: None,
+            notices,
+            _notices: listener,
+            awaiting_release: HashSet::new(),
+            pending_releases: HashSet::new(),
+            releasing: None,
             removed_during_restore: None,
             clearing: None,
             measure_after_clear: None,
@@ -1146,12 +1168,8 @@ impl Downloads {
             .filter(|id| !held.contains(id))
             .filter(|id| !self.tracks.get(id).is_some_and(|entry| entry.single))
             .collect();
-        let gone = self.release_set_tracks(provider.clone(), gone, cx);
-        let id = id.to_string();
-        let target = provider.clone();
-        self.write_for(provider, move |store| {
-            store.change_set(&target, kind, &id, None, &gone)
-        });
+        self.release_set_tracks(&gone, cx);
+        self.write_set(provider, kind, id.clone(), None, gone, Vec::new());
         cx.emit(DownloadsChanged);
         cx.notify();
     }
@@ -1443,6 +1461,7 @@ impl Downloads {
             .filter(|track| {
                 track.provider_id().is_some_and(|id| {
                     !self.tracks.contains_key(id)
+                        || self.awaiting_release.contains(id)
                         || self
                             .removed_during_restore
                             .as_ref()
@@ -1463,7 +1482,7 @@ impl Downloads {
                 gone.len()
             );
         }
-        let gone = self.release_set_tracks(provider.clone(), gone, cx);
+        self.release_set_tracks(&gone, cx);
         self.persist(
             provider,
             Some((Collection::Playlist, id, fresh)),
@@ -1550,7 +1569,9 @@ impl Downloads {
         let resumed = self
             .removed_during_restore
             .as_mut()
-            .is_some_and(|removed| removed.uncertain.remove(&id));
+            .is_some_and(|removed| removed.uncertain.remove(&id))
+            | self.awaiting_release.remove(&id);
+        self.pending_releases.remove(&id);
         match self.tracks.get_mut(&id) {
             Some(entry) => {
                 entry.single |= single;
@@ -1597,13 +1618,12 @@ impl Downloads {
                 Some(entry.row(id, keep_meta.then_some(track)))
             })
             .collect();
-        let target = provider.clone();
-        self.write_for(provider, move |store| {
-            if let Some((kind, id, set)) = &set {
-                store.change_set(&target, *kind, id.as_str(), Some(set), &released)?;
-            }
-            store.save_tracks(&target, &rows)
-        });
+        if let Some((kind, id, set)) = set {
+            self.write_set(provider, kind, id, Some(set), released, rows);
+        } else {
+            let target = provider.clone();
+            self.write_for(provider, move |store| store.save_tracks(&target, &rows));
+        }
     }
 
     /// The interval the provider wants between starting downloads, zero when it takes bursts.
@@ -1652,6 +1672,7 @@ impl Downloads {
                 .removed_during_restore
                 .as_ref()
                 .is_some_and(|removed| removed.uncertain.contains(&id))
+                || self.awaiting_release.contains(&id)
                 || self.tracks.get(&id).is_none_or(|entry| entry.done)
             {
                 continue;
@@ -1882,28 +1903,100 @@ impl Downloads {
         }
     }
 
-    /// Stop fetching now. Return only tracks that still need a stored ownership check
-    /// in the same transaction as the set edit, before the initial snapshot arrives.
-    fn release_set_tracks(
-        &mut self,
-        provider: Arc<str>,
-        ids: Vec<String>,
-        cx: &mut Context<Self>,
-    ) -> Vec<String> {
-        let Some(removed) = &mut self.removed_during_restore else {
-            self.drop_tracks(provider, &ids, Removal::Unpinned, cx);
-            return Vec::new();
-        };
-        removed.awaiting_commit |= !ids.is_empty();
-        removed.uncertain.extend(ids.iter().cloned());
-        self.queue.retain(|id| !removed.uncertain.contains(id));
-        for id in &ids {
+    /// Stop fetching while SQLite checks every stored owner. Keep existing audio
+    /// until the membership transaction commits, even after the first restore.
+    fn release_set_tracks(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.awaiting_commit = true;
+            removed.uncertain.extend(ids.iter().cloned());
+        } else {
+            self.awaiting_release.extend(ids.iter().cloned());
+        }
+        self.queue.retain(|id| !ids.contains(id));
+        for id in ids {
             if let Some(run) = self.running.remove(id) {
                 self.abandoned.insert(run.serial, run.task);
             }
         }
         self.pump(cx);
-        ids
+    }
+
+    /// A restore consumes committed releases from its snapshot. Later edits notify
+    /// this entity directly so the old pin stays intact on rollback.
+    fn write_set(
+        &self,
+        provider: Arc<str>,
+        kind: Collection,
+        id: ItemId,
+        set: Option<Set>,
+        released: Vec<String>,
+        rows: Vec<DownloadRow>,
+    ) {
+        let target = provider.clone();
+        let notices = self.notices.clone();
+        let stamp = self.stamp;
+        let notify = self.removed_during_restore.is_none() && !released.is_empty();
+        self.write_for(provider, move |store| {
+            let confirmed =
+                store.commit_set(&target, kind, id.as_str(), set.as_ref(), &released, &rows)?;
+            if notify {
+                let _ = notices.send(WriteNotice {
+                    provider: target.clone(),
+                    stamp,
+                    outcome: WriteOutcome::Committed {
+                        candidates: released.clone(),
+                        confirmed,
+                    },
+                });
+            }
+            Ok(())
+        });
+    }
+
+    fn written(&mut self, notice: WriteNotice, cx: &mut Context<Self>) {
+        let WriteNotice {
+            provider,
+            stamp,
+            outcome,
+        } = notice;
+        if self.provider.as_ref() != Some(&provider)
+            || self.stamp != stamp
+            || stamp_of(&self.store.database, &provider) != stamp
+        {
+            return;
+        }
+        let WriteOutcome::Committed {
+            candidates,
+            confirmed,
+        } = outcome
+        else {
+            Toasts::post(
+                Toast::new(Outcome::Failed, "toast-download-save-retrying"),
+                cx,
+            );
+            return;
+        };
+        let held = self.held_by_sets();
+        let mut gone = Vec::new();
+        for id in candidates {
+            if !self.awaiting_release.remove(&id) {
+                continue;
+            }
+            if confirmed.contains(&id)
+                && !held.contains(&id)
+                && !self.tracks.get(&id).is_some_and(|entry| entry.single)
+            {
+                gone.push(id);
+            } else if self.tracks.get(&id).is_some_and(|entry| !entry.done)
+                && !self.queue.contains(&id)
+            {
+                self.queue.push_back(id);
+            }
+        }
+        self.release_committed(provider, gone, cx);
+        self.pump(cx);
+        cx.emit(DownloadsChanged);
+        cx.notify();
     }
 
     /// Takes tracks off the list and removes their audio. A download of one still under way is
@@ -1936,14 +2029,17 @@ impl Downloads {
             self.stalled.remove(id);
             match removal {
                 Removal::Unpinned => playback.discard(id),
+                Removal::Committed => {}
                 Removal::Revoked => playback.revoke(id),
             }
         }
         self.queue.retain(|id| !ids.contains(id));
         self.rebuild_completed();
-        let ids = ids.to_vec();
-        let target = provider.clone();
-        self.write_for(provider, move |store| store.forget(&target, &ids));
+        if !matches!(removal, Removal::Committed) {
+            let ids = ids.to_vec();
+            let target = provider.clone();
+            self.write_for(provider, move |store| store.forget(&target, &ids));
+        }
         self.pump(cx);
     }
 
@@ -2024,8 +2120,11 @@ impl Downloads {
                                 return None;
                             }
                             let (sent, done) = tokio::sync::oneshot::channel();
+                            let mut sent = Some(sent);
                             this.write_for(provider.clone(), move |_| {
-                                let _ = sent.send(());
+                                if let Some(sent) = sent.take() {
+                                    let _ = sent.send(());
+                                }
                                 Ok(())
                             });
                             Some(done)
@@ -2046,7 +2145,6 @@ impl Downloads {
                     return;
                 }
             };
-            let mut pending = Vec::new();
             this.update(cx, |this, cx| {
                 if this.provider.as_ref() != Some(&provider)
                     || this.stamp != stamp
@@ -2128,8 +2226,7 @@ impl Downloads {
                             this.queue.push_back(id);
                         }
                     }
-                    this.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
-                    pending = gone;
+                    this.release_committed(provider.clone(), gone, cx);
                 }
                 this.queue
                     .retain(|id| this.tracks.get(id).is_some_and(|entry| !entry.done));
@@ -2146,10 +2243,24 @@ impl Downloads {
                 cx.notify();
             })
             .ok();
-            // Demotion may run asynchronously, or the engine may still be starting.
-            // Keep the durable release until the engine can confirm the pin is gone.
-            delay = FIRST_RETRY;
-            while !pending.is_empty() {
+        }));
+    }
+
+    /// A durable release outlives delayed engine startup and asynchronous demotion.
+    fn release_committed(&mut self, provider: Arc<str>, gone: Vec<String>, cx: &mut Context<Self>) {
+        if gone.is_empty() {
+            return;
+        }
+        self.drop_tracks(provider.clone(), &gone, Removal::Committed, cx);
+        self.pending_releases.extend(gone);
+        if self.releasing.is_some() {
+            return;
+        }
+        let stamp = self.stamp;
+        let store = self.store.clone();
+        self.releasing = Some(cx.spawn(async move |this, cx| {
+            let mut delay = FIRST_RETRY;
+            loop {
                 cx.background_executor().timer(delay).await;
                 delay = (delay * 2).min(MAX_RETRY);
                 if !this
@@ -2171,7 +2282,7 @@ impl Downloads {
                         let held = this.held_by_sets();
                         let playback = this.playback.read(cx);
                         let mut finished = Vec::new();
-                        pending.retain(|id| {
+                        this.pending_releases.retain(|id| {
                             if this.tracks.contains_key(id) || held.contains(id) {
                                 return false;
                             }
@@ -2186,6 +2297,10 @@ impl Downloads {
                             this.write_for(provider.clone(), move |store| {
                                 store.acknowledge_releases(&target, &finished)
                             });
+                        }
+                        if this.pending_releases.is_empty() {
+                            this.releasing = None;
+                            return false;
                         }
                         true
                     })
@@ -2218,6 +2333,9 @@ impl Downloads {
         self.stalled.clear();
         self.fetching.clear();
         self.restore = None;
+        self.releasing = None;
+        self.pending_releases.clear();
+        self.awaiting_release.clear();
         self.removed_during_restore = None;
         self.unsealing = None;
         self.unsealed = false;
@@ -2276,9 +2394,25 @@ impl Downloads {
     fn write_for(
         &self,
         provider: Arc<str>,
-        edit: impl FnOnce(&Store) -> Result<()> + Send + 'static,
+        mut edit: impl FnMut(&Store) -> Result<()> + Send + 'static,
     ) {
         let store = self.store.clone();
+        let stamp = self.stamp;
+        let target = provider.clone();
+        let mut notify = Some(self.notices.clone());
+        let edit = move |store: &Store| {
+            let result = edit(store);
+            if result.is_err()
+                && let Some(sender) = notify.take()
+            {
+                let _ = sender.send(WriteNotice {
+                    provider: target.clone(),
+                    stamp,
+                    outcome: WriteOutcome::Retrying,
+                });
+            }
+            result
+        };
         if store.enqueue_write(provider, self.stamp, Box::new(edit)) {
             drop(self.io.spawn(async move {
                 retry_storage(move || !store.drain_once()).await;
@@ -2290,6 +2424,8 @@ impl Downloads {
 /// Why a download is taken out, which decides what becomes of its file.
 #[derive(Clone, Copy)]
 enum Removal {
+    /// SQLite already removed the row. The release worker checks the shelf before discarding.
+    Committed,
     /// The listener no longer wants it: the file may stay in the cache to play offline.
     Unpinned,
     /// The provider no longer serves it: the file and its cached copies go.
@@ -2743,7 +2879,22 @@ impl RemovedDuringRestore {
 }
 
 /// One edit of the downloads list, run against the store on a blocking thread.
-type Edit = Box<dyn FnOnce(&Store) -> Result<()> + Send>;
+type Edit = Box<dyn FnMut(&Store) -> Result<()> + Send>;
+
+/// A store result belongs only to the account and purge epoch that submitted it.
+struct WriteNotice {
+    provider: Arc<str>,
+    stamp: Stamp,
+    outcome: WriteOutcome,
+}
+
+enum WriteOutcome {
+    Retrying,
+    Committed {
+        candidates: Vec<String>,
+        confirmed: HashSet<String>,
+    },
+}
 
 /// One queued write for a specific provider scope and purge epoch.
 struct QueuedEdit {
@@ -2790,7 +2941,7 @@ impl Store {
         let mut deferred = VecDeque::new();
         let mut blocked: HashSet<Arc<str>> = HashSet::new();
         loop {
-            let queued = {
+            let mut queued = {
                 let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(queued) = writes.edits.pop_front() {
                     queued
@@ -2823,7 +2974,9 @@ impl Store {
                 continue;
             }
             if let Err(error) = (queued.edit)(self) {
-                log::warn!("downloads: cannot save the list: {error:#}");
+                log::warn!("downloads: cannot save the list, retrying: {error:#}");
+                blocked.insert(queued.provider.clone());
+                deferred.push_back(queued);
             }
         }
     }
@@ -2938,6 +3091,16 @@ impl Store {
     fn save_tracks(&self, provider: &str, rows: &[DownloadRow]) -> Result<()> {
         let mut connection = self.open()?;
         let transaction = connection.transaction()?;
+        Self::write_tracks(&transaction, provider, rows)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn write_tracks(
+        transaction: &rusqlite::Transaction<'_>,
+        provider: &str,
+        rows: &[DownloadRow],
+    ) -> Result<()> {
         for DownloadRow {
             id,
             single,
@@ -2966,7 +3129,6 @@ impl Store {
                 params![provider, id, single, done, added_at, track],
             )?;
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -3035,8 +3197,23 @@ impl Store {
         set: Option<&Set>,
         released: &[String],
     ) -> Result<()> {
+        self.commit_set(provider, kind, id, set, released, &[])
+            .map(drop)
+    }
+
+    /// Publish the new set, track rows and audio release decisions in one transaction.
+    fn commit_set(
+        &self,
+        provider: &str,
+        kind: Collection,
+        id: &str,
+        set: Option<&Set>,
+        released: &[String],
+        tracks: &[DownloadRow],
+    ) -> Result<HashSet<String>> {
         let mut connection = self.open()?;
         let tx = connection.transaction()?;
+        let mut confirmed = HashSet::new();
         if let Some(set) = set {
             tx.execute(
                 "INSERT OR REPLACE INTO downloaded_sets (provider, kind, set_id, value, added_at)
@@ -3079,6 +3256,7 @@ impl Store {
             )?;
             for track in candidates {
                 if remove.execute(params![provider, track])? != 0 {
+                    confirmed.insert(track.to_owned());
                     tx.execute(
                         "INSERT OR IGNORE INTO pending_download_releases (provider, track_id) VALUES (?, ?)",
                         params![provider, track],
@@ -3086,8 +3264,9 @@ impl Store {
                 }
             }
         }
+        Self::write_tracks(&tx, provider, tracks)?;
         tx.commit()?;
-        Ok(())
+        Ok(confirmed)
     }
 }
 
@@ -3831,6 +4010,111 @@ mod tests {
     }
 
     #[test]
+    fn failed_membership_delete_holds_the_restore_barrier_for_only_its_owner() {
+        let (_dir, db, store) = test_store();
+        store.enlist("a", &[("t1".into(), false, None)]).unwrap();
+        store
+            .keep_set(
+                "a",
+                Collection::Playlist,
+                "old",
+                &sample_playlist_set("old"),
+            )
+            .unwrap();
+        let conn = db.open().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_delete BEFORE DELETE ON downloaded_sets
+            BEGIN SELECT RAISE(ABORT, 'temporary failure'); END;",
+        )
+        .unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        let stamp = stamp_of(&db, "a");
+        store.enqueue_write(
+            "a".into(),
+            stamp,
+            Box::new(|store| {
+                store.change_set("a", Collection::Playlist, "old", None, &["t1".into()])
+            }),
+        );
+        store.enqueue_write(
+            "a".into(),
+            stamp,
+            Box::new(move |_| {
+                sent.send(()).unwrap();
+                Ok(())
+            }),
+        );
+        store.enqueue_write(
+            "b".into(),
+            stamp_of(&db, "b"),
+            Box::new(|store| store.enlist("b", &[("t1".into(), true, None)])),
+        );
+        assert!(store.drain_once());
+        assert!(matches!(
+            done.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        let before = store.restore("a").unwrap();
+        assert_eq!(before.sets.len(), 1);
+        assert!(before.releases.is_empty());
+        assert!(store.restore("b").unwrap().tracks[0].single);
+        conn.execute_batch("DROP TRIGGER reject_delete").unwrap();
+        assert!(!store.drain_once());
+        done.try_recv().unwrap();
+        let after = store.restore("a").unwrap();
+        assert!(after.sets.is_empty() && after.tracks.is_empty());
+        assert_eq!(after.releases, ["t1"]);
+    }
+
+    #[test]
+    fn failed_track_insert_rolls_back_membership_and_both_release_decisions() {
+        let (_dir, db, store) = test_store();
+        store
+            .enlist("owner", &[("t1".into(), false, None)])
+            .unwrap();
+        let mut playlist = sample_playlist_set("list");
+        store
+            .keep_set("owner", Collection::Playlist, "list", &playlist)
+            .unwrap();
+        let conn = db.open().unwrap();
+        conn.execute_batch(
+            "INSERT INTO pending_download_releases VALUES ('owner', 'new');
+            CREATE TRIGGER reject_insert BEFORE INSERT ON downloads
+            BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        playlist.tracks = vec![sample_track("new", "New")];
+        let row = DownloadRow {
+            id: "new".into(),
+            single: false,
+            done: false,
+            added_at: 5,
+            track: None,
+        };
+        let refresh = || {
+            store.commit_set(
+                "owner",
+                Collection::Playlist,
+                "list",
+                Some(&playlist),
+                &["t1".into()],
+                std::slice::from_ref(&row),
+            )
+        };
+        assert!(refresh().is_err());
+        let old = store.restore("owner").unwrap();
+        assert_eq!(old.sets[0].2.tracks[0].provider_id(), Some("t1"));
+        assert_eq!(old.tracks[0].id, "t1");
+        assert_eq!(old.releases, ["new"]);
+        conn.execute_batch("DROP TRIGGER reject_insert").unwrap();
+        assert_eq!(refresh().unwrap(), HashSet::from(["t1".into()]));
+        let new = store.restore("owner").unwrap();
+        assert_eq!(new.sets[0].2.tracks[0].provider_id(), Some("new"));
+        assert_eq!(new.tracks[0].id, "new");
+        assert_eq!(new.releases, ["t1"]);
+    }
+
+    #[test]
     fn requesting_a_released_track_before_restore_keeps_it_complete_after_restart() {
         let (dir, _, store) = test_store();
         let track = sample_track("t1", "Track One");
@@ -4225,7 +4509,7 @@ mod tests {
             provider_a.clone(),
             pre_purge_stamp,
             Box::new(move |store| {
-                store.enlist(&pa, &[("stale-a".to_owned(), true, Some(stale_a))])
+                store.enlist(&pa, &[("stale-a".to_owned(), true, Some(stale_a.clone()))])
             }),
         );
         let pa = provider_a.clone();
@@ -4233,7 +4517,9 @@ mod tests {
         store.enqueue_write(
             provider_a.clone(),
             post_purge_stamp,
-            Box::new(move |store| store.enlist(&pa, &[("fresh-a".to_owned(), true, Some(fa))])),
+            Box::new(move |store| {
+                store.enlist(&pa, &[("fresh-a".to_owned(), true, Some(fa.clone()))])
+            }),
         );
         let pa = provider_a.clone();
         let fa = fresh_a.clone();

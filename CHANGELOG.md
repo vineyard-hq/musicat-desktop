@@ -110,6 +110,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Signing back in during cleanup no longer lets you play audio awaiting removal.
 - Clear Cache and Remove All hide the selected account’s old audio while cleanup runs.
 - Removing a downloaded playlist during startup now finishes releasing its songs after a restart.
+- Offline playlist changes retry after storage errors without leaving a partially updated list.
 - Musicat lets you know when to retry a download requested during Remove All.
 - Removing a downloaded playlist keeps songs you downloaded separately while the list was loading.
 - Songs downloaded again while the list reloads stay available offline after restarting Musicat.
