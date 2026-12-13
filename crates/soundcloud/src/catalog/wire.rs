@@ -143,15 +143,20 @@ impl WireTrack {
                     .is_some_and(|value| value.eq_ignore_ascii_case("public")))
     }
 
-    /// Whether a stub entry inside a set could still turn into a playable public track.
-    pub(super) fn stub_may_be_playable(&self) -> bool {
-        self.numeric_id().is_some()
-            && self.is_public()
+    /// Whether this entry has not been explicitly marked private, blocked, preview-only or
+    /// unstreamable.
+    pub(super) fn may_be_playable_metadata(&self) -> bool {
+        self.is_public()
             && self.streamable != Some(false)
             && self.policy_allowed()
             && self.state_finished()
             && !self.is_preview_truncated()
             && self.duration != Some(0)
+    }
+
+    /// Whether a stub entry inside a set could still turn into a playable public track.
+    pub(super) fn stub_may_be_playable(&self) -> bool {
+        self.numeric_id().is_some() && self.may_be_playable_metadata()
     }
 
     /// Whether this track includes every metadata field required to decide public playability.

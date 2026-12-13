@@ -19,6 +19,7 @@ const HOME: &str = "https://soundcloud.com/";
 const API: &str = "https://api-v2.soundcloud.com/";
 const DOCUMENT_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A guest client, created without making a request or loading any account credentials.
 pub fn guest() -> Arc<dyn GuestCatalog> {
@@ -193,16 +194,7 @@ impl Client {
     /// Pagination and media locators can be absolute URLs. Only the API host receives
     /// application parameters. Never propagate an obsolete client id from a next_href.
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
-        let mut url = api_url(path)?;
-        let kept: Vec<_> = url
-            .query_pairs()
-            .filter(|(key, _)| key != "client_id")
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        url.set_query(None);
-        url.query_pairs_mut()
-            .extend_pairs(kept)
-            .extend_pairs(query.iter().copied());
+        let url = api_request_url(path, query)?;
         let mut id = self.application(None).await?;
         for attempt in 0..2 {
             let mut request = url.clone();
@@ -279,6 +271,23 @@ pub(crate) fn api_url(path: &str) -> Result<Url> {
         trusted(&url, "api-v2.soundcloud.com"),
         "invalid soundcloud endpoint"
     );
+    Ok(url)
+}
+
+/// Builds a trusted api-v2 request URL without propagating any embedded `client_id`.
+pub(crate) fn api_request_url(path: &str, query: &[(&str, &str)]) -> Result<Url> {
+    let mut url = api_url(path)?;
+    let kept: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "client_id")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    url.set_query(None);
+    if !kept.is_empty() || !query.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(kept)
+            .extend_pairs(query.iter().copied());
+    }
     Ok(url)
 }
 

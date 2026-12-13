@@ -158,8 +158,8 @@ impl Client {
     }
 
     async fn locate(&self, rendition: &Transcoding, grant: Option<&str>) -> Result<Url> {
-        let query = grant.map(|value| ("track_authorization", value));
-        let location: Location = self.get(&rendition.url, query.as_slice()).await?;
+        let request_url = locator_url(&rendition.url, grant)?;
+        let location: Location = self.get(request_url.as_str(), &[]).await?;
         let url = Url::parse(&location.url)?;
         ensure!(media_url(&url), "invalid soundcloud media address");
         Ok(url)
@@ -232,13 +232,7 @@ impl Client {
 impl Locator {
     async fn fresh(&self) -> Result<Url> {
         if let Some(grant) = self.initial.lock().await.take() {
-            return self
-                .client
-                .locate(
-                    &self.rendition,
-                    (!grant.is_empty()).then_some(grant.as_str()),
-                )
-                .await;
+            return self.client.locate(&self.rendition, Some(&grant)).await;
         }
         let track = self.client.recording(self.id).await?;
         let same = select_renewal(&self.rendition, &track.transcodings)?;
@@ -408,6 +402,24 @@ fn probe_progressive(id: u64, head: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Builds the trusted API locator URL for a rendition, replacing any embedded
+/// `track_authorization` when a fresh grant is supplied while preserving other parameters.
+fn locator_url(raw: &str, grant: Option<&str>) -> Result<Url> {
+    let mut url = api_url(raw)?;
+    if let Some(grant) = grant.map(str::trim).filter(|value| !value.is_empty()) {
+        let kept: Vec<_> = url
+            .query_pairs()
+            .filter(|(key, _)| key != "track_authorization")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        url.set_query(None);
+        url.query_pairs_mut()
+            .extend_pairs(kept)
+            .append_pair("track_authorization", grant);
+    }
+    Ok(url)
+}
+
 fn media_url(url: &Url) -> bool {
     url.host_str().is_some_and(|host| {
         trusted(url, host) && (host.ends_with(".sndcdn.com") || host.ends_with(".soundcloud.cloud"))
@@ -551,6 +563,73 @@ mod tests {
     }
 
     #[test]
+    fn locator_url_replaces_embedded_grant_and_preserves_other_params() {
+        let embedded = "/media/soundcloud:tracks:1/second/stream/hls?client_id=old&foo=1&track_authorization=stale&tag=a&track_authorization=older&tag=b&bar=2";
+        let built = locator_url(embedded, Some("fresh-grant")).unwrap();
+        let request = crate::api_request_url(built.as_str(), &[]).unwrap();
+        let pairs: Vec<(String, String)> = request
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("foo".to_owned(), "1".to_owned()),
+                ("tag".to_owned(), "a".to_owned()),
+                ("tag".to_owned(), "b".to_owned()),
+                ("bar".to_owned(), "2".to_owned()),
+                ("track_authorization".to_owned(), "fresh-grant".to_owned()),
+            ]
+        );
+
+        // Without an embedded grant, a fresh grant is appended alongside other params.
+        let plain =
+            "https://api-v2.soundcloud.com/media/soundcloud:tracks:1/second/stream/hls?foo=1&bar=2";
+        let appended = locator_url(plain, Some("fresh-grant")).unwrap();
+        let appended_pairs: Vec<(String, String)> = appended
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            appended_pairs,
+            vec![
+                ("foo".to_owned(), "1".to_owned()),
+                ("bar".to_owned(), "2".to_owned()),
+                ("track_authorization".to_owned(), "fresh-grant".to_owned()),
+            ]
+        );
+
+        // Without a fresh grant (or with an empty grant), any embedded grant and other params stay intact.
+        for empty in [None, Some(""), Some("   ")] {
+            let preserved = locator_url(
+                "/media/soundcloud:tracks:1/second/stream/hls?foo=1&track_authorization=embedded&bar=2",
+                empty,
+            )
+            .unwrap();
+            let preserved_pairs: Vec<(String, String)> = preserved
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(
+                preserved_pairs,
+                vec![
+                    ("foo".to_owned(), "1".to_owned()),
+                    ("track_authorization".to_owned(), "embedded".to_owned()),
+                    ("bar".to_owned(), "2".to_owned()),
+                ]
+            );
+        }
+
+        assert!(
+            locator_url(
+                "https://evil.example/media/soundcloud:tracks:1/stream/hls",
+                Some("fresh-grant"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn verified_recording_caches_canonical_public_track_permalink() {
         use music::MediaKind;
         use music::features::GuestCatalog as _;
@@ -610,16 +689,32 @@ mod tests {
         assert_eq!(client.share_url(MediaKind::Track, "292"), None);
     }
 
-    #[test]
-    fn progressive_probe_rejects_error_pages_and_accepts_audio_without_a_range_index() {
-        assert!(probe_progressive(1, b"<html>unavailable</html>".to_vec()).is_err());
+    #[tokio::test]
+    async fn unusable_preroll_falls_through_to_decodable_audio_on_the_same_track() {
+        let formats: Vec<Transcoding> = ["bad", "working"].map(|variant| {
+            serde_json::from_value(serde_json::json!({
+                "url": format!("https://api-v2.soundcloud.com/media/soundcloud:tracks:1/{variant}/stream/progressive"),
+                "preset": "mp3",
+                "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+            })).unwrap()
+        }).into();
         // Padding prevents detection by the four-byte range sniffer. The forward
         // decoder can still synchronize on the first MPEG-1 Layer III frame.
         let mut bytes = vec![0; 32];
         let mut frame = vec![0xff, 0xfb, 0x90, 0];
         frame.resize(417, 0);
         bytes.extend(frame.repeat(20));
-        probe_progressive(1, bytes).unwrap();
+        let mut responses = [b"<html>unavailable</html>".to_vec(), bytes].into_iter();
+        let picked = load_renditions(&formats, Duration::from_secs(1), |format, _| {
+            let head = responses.next().unwrap();
+            async move {
+                probe_progressive(1, head)?;
+                anyhow::Ok(&format.url)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(picked, &formats[1].url);
     }
 
     /// Decode a public recording through the same Fetch and Decoded path as the app.

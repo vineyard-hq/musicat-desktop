@@ -145,6 +145,10 @@ struct SetTrack {
 /// Transport seam separating catalog logic from live HTTP so tests run offline.
 #[async_trait]
 trait Transport: Send + Sync {
+    /// Ensures guest application credentials are ready using discovery's own bounded budget.
+    async fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Value>;
     async fn expand_short_url(&self, url: Url) -> Result<Url>;
     fn remember_share_url(&self, key: ShareKey, url: String);
@@ -159,6 +163,13 @@ impl Client {
 
 #[async_trait]
 impl Transport for Client {
+    async fn prepare(&self) -> Result<()> {
+        tokio::time::timeout(crate::DISCOVERY_TIMEOUT, self.application(None))
+            .await
+            .context("timed out identifying the soundcloud guest application")??;
+        Ok(())
+    }
+
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Value> {
         self.get(path, query).await
     }
@@ -236,20 +247,14 @@ async fn search_with_timeout(
         return empty_found();
     }
     if let Some(parsed) = links::parse_query_link(trimmed) {
-        return resolve_or_fail(
-            bounded_search(timeout, "link", async {
-                match parsed {
-                    ParsedLink::Ignored => Ok(empty_found()),
-                    ParsedLink::Canonical(link) => resolve_canonical(transport, &link).await,
-                    ParsedLink::Short(url) => expand_and_resolve(transport, url).await,
-                }
-            })
-            .await,
-        );
+        return resolve_or_fail(resolve_link(transport, parsed, timeout).await);
     }
 
     if music::link::soundcloud(trimmed) {
         return empty_found();
+    }
+    if let Err(error) = transport.prepare().await {
+        return Found::failed(error);
     }
     let (tracks, albums, playlists, artists) = futures::join!(
         bounded_search(timeout, "tracks", search_tracks(transport, trimmed)),
@@ -276,24 +281,47 @@ async fn bounded_search<T>(
     }
 }
 
-async fn expand_and_resolve(
+/// Resolves a parsed SoundCloud link while keeping guest application discovery on its own
+/// bounded budget and preserving one deadline across short-link expansion and `/resolve`.
+async fn resolve_link(
+    transport: &(impl Transport + ?Sized),
+    parsed: ParsedLink,
+    timeout: Duration,
+) -> Result<Found> {
+    let (link, remaining) = match parsed {
+        ParsedLink::Ignored => return Ok(empty_found()),
+        ParsedLink::Canonical(link) => (link, timeout),
+        ParsedLink::Short(short_url) => {
+            let started = tokio::time::Instant::now();
+            let expanded =
+                bounded_search(timeout, "link", expand_short_link(transport, short_url)).await?;
+            let remaining = timeout.saturating_sub(started.elapsed());
+            match expanded {
+                ParsedLink::Canonical(link) => (link, remaining),
+                ParsedLink::Ignored => return Ok(empty_found()),
+                ParsedLink::Short(_) => {
+                    bail!("SoundCloud short link did not expand to a public SoundCloud URL")
+                }
+            }
+        }
+    };
+    if remaining.is_zero() {
+        bail!("timed out searching SoundCloud link");
+    }
+    transport.prepare().await?;
+    bounded_search(remaining, "link", resolve_canonical(transport, &link)).await
+}
+
+async fn expand_short_link(
     transport: &(impl Transport + ?Sized),
     short_url: Url,
-) -> Result<Found> {
+) -> Result<ParsedLink> {
     let expanded = transport
         .expand_short_url(short_url)
         .await
         .context("cannot expand SoundCloud short link")?;
-    let Some(parsed) = links::parse_expanded_url(&expanded) else {
-        bail!("SoundCloud short link did not expand to a public SoundCloud URL");
-    };
-    match parsed {
-        ParsedLink::Canonical(link) => resolve_canonical(transport, &link).await,
-        ParsedLink::Ignored => Ok(empty_found()),
-        ParsedLink::Short(_) => {
-            bail!("SoundCloud short link did not expand to a public SoundCloud URL")
-        }
-    }
+    links::parse_expanded_url(&expanded)
+        .context("SoundCloud short link did not expand to a public SoundCloud URL")
 }
 
 async fn resolve_canonical(
@@ -590,7 +618,8 @@ enum Feed {
     Likes,
 }
 
-/// A broken cursor or a request limit must never turn a partial import into success.
+/// A broken cursor, incomplete row, or request limit must never turn a partial import into
+/// success.
 async fn user_tracks(
     transport: &(impl Transport + ?Sized),
     user_id: u64,
@@ -606,7 +635,9 @@ async fn user_tracks(
         &[("limit", FEED_PAGE_SIZE), ("linked_partitioning", "1")],
     )
     .await?;
-    let mut tracks = Vec::new();
+    let mut entries = Vec::new();
+    let mut pending_slots = Vec::new();
+    let mut pending_ids = Vec::new();
     let mut seen = HashSet::new();
     let mut cursors = HashSet::new();
 
@@ -623,17 +654,28 @@ async fn user_tracks(
                     )
                 }
             };
-            let (Some(id), Some(mut track)) = (wire.numeric_id(), wire.to_track()) else {
+            if !wire.may_be_playable_metadata() {
                 continue;
-            };
-            if seen.insert(id) {
+            }
+            let id = validated_track_id(&wire)?;
+            if let Some(mut track) = wire.to_track() {
+                if seen.insert(id) {
+                    anyhow::ensure!(
+                        entries.len() - pending_slots.len() < MAX_IMPORT_TRACKS,
+                        "soundcloud collection exceeds playlist capacity"
+                    );
+                    remember_track(transport, &wire);
+                    track.added_at = added_at;
+                    entries.push(Some(track));
+                }
+            } else if wire.needs_hydration() && seen.insert(id) {
                 anyhow::ensure!(
-                    tracks.len() < MAX_IMPORT_TRACKS,
-                    "soundcloud collection exceeds playlist capacity"
+                    pending_ids.len() < MAX_IMPORT_TRACKS,
+                    "too many soundcloud tracks to hydrate"
                 );
-                remember_track(transport, &wire);
-                track.added_at = added_at;
-                tracks.push(track);
+                pending_ids.push(id);
+                pending_slots.push((entries.len(), added_at));
+                entries.push(None);
             }
         }
         let Some(href) = page.next_href else { break };
@@ -645,6 +687,23 @@ async fn user_tracks(
         );
         page = fetch_collection(transport, &next, &[]).await?;
     }
+
+    let hydrated = hydrate_track_ids(transport, &pending_ids).await?;
+    for (id, (index, added_at)) in pending_ids.into_iter().zip(pending_slots) {
+        let Some(wire) = hydrated.get(&id) else {
+            continue;
+        };
+        if let Some(mut track) = wire.to_track() {
+            remember_track(transport, wire);
+            track.added_at = added_at;
+            entries[index] = Some(track);
+        }
+    }
+    let mut tracks: Vec<_> = entries.into_iter().flatten().collect();
+    anyhow::ensure!(
+        tracks.len() <= MAX_IMPORT_TRACKS,
+        "soundcloud collection exceeds playlist capacity"
+    );
     share_text(&mut tracks);
     Ok(tracks)
 }
@@ -730,6 +789,12 @@ async fn load_set(
         set.numeric_id() == Some(set_id),
         "unexpected soundcloud set"
     );
+    if let Some(declared) = set.track_count {
+        anyhow::ensure!(
+            set.tracks.len() as u64 >= u64::from(declared),
+            "incomplete soundcloud {kind} track listing"
+        );
+    }
     let hydrated = hydrate_stubs(transport, &set.tracks).await?;
     let mut tracks = Vec::with_capacity(set.tracks.len());
     for (position, entry) in set.tracks.iter().enumerate() {
@@ -756,13 +821,11 @@ async fn hydrate_stubs(
     let mut seen = HashSet::new();
     let mut stub_ids = Vec::new();
     for entry in entries {
-        if !entry.needs_hydration() {
+        if !entry.may_be_playable_metadata() {
             continue;
         }
-        let Some(id) = entry.numeric_id() else {
-            continue;
-        };
-        if seen.insert(id) {
+        let id = validated_track_id(entry)?;
+        if entry.needs_hydration() && seen.insert(id) {
             stub_ids.push(id);
             anyhow::ensure!(
                 stub_ids.len() <= MAX_IMPORT_TRACKS,
@@ -771,9 +834,21 @@ async fn hydrate_stubs(
         }
     }
 
+    hydrate_track_ids(transport, &stub_ids).await
+}
+
+/// Hydrates every unique track id in `ids`, retrying omitted ids in bounded batches and probing
+/// any remaining gaps individually so unresolved tracks fail instead of disappearing silently.
+async fn hydrate_track_ids(
+    transport: &(impl Transport + ?Sized),
+    ids: &[u64],
+) -> Result<HashMap<u64, WireTrack>> {
     let mut hydrated = HashMap::new();
+    if ids.is_empty() {
+        return Ok(hydrated);
+    }
     let mut missing = Vec::new();
-    for chunk in stub_ids.chunks(STUB_CHUNK_SIZE) {
+    for chunk in ids.chunks(STUB_CHUNK_SIZE) {
         let omitted = fetch_track_batch(transport, chunk, &mut hydrated).await?;
         missing.extend(omitted);
         anyhow::ensure!(
@@ -799,7 +874,7 @@ async fn hydrate_stubs(
             Err(error) => return Err(error.context("cannot verify omitted SoundCloud track")),
         };
         anyhow::ensure!(
-            validated_hydrated_id(&track)? == id && !track.needs_hydration(),
+            validated_track_id(&track)? == id && !track.needs_hydration(),
             "unexpected hydrated SoundCloud track"
         );
         hydrated.insert(id, track);
@@ -819,7 +894,7 @@ async fn fetch_track_batch(
         .await
         .context("cannot decode hydrated SoundCloud tracks")?;
     for track in items {
-        let id = validated_hydrated_id(&track)?;
+        let id = validated_track_id(&track)?;
         anyhow::ensure!(ids.contains(&id), "unexpected hydrated SoundCloud track");
         if !track.needs_hydration() {
             hydrated.entry(id).or_insert(track);
@@ -832,11 +907,11 @@ async fn fetch_track_batch(
         .collect())
 }
 
-fn validated_hydrated_id(track: &WireTrack) -> Result<u64> {
+fn validated_track_id(track: &WireTrack) -> Result<u64> {
     track
         .numeric_id()
         .filter(|_| track.kind.as_deref().is_none_or(|kind| kind == "track"))
-        .context("malformed hydrated SoundCloud track")
+        .context("malformed SoundCloud track")
 }
 
 async fn fetch<T: DeserializeOwned>(
@@ -1047,6 +1122,11 @@ mod tests {
 
     #[async_trait]
     impl Transport for SlowTransport {
+        async fn prepare(&self) -> Result<()> {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(())
+        }
+
         async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
             if path == self.stalled_path {
                 std::future::pending::<()>().await;
@@ -2176,5 +2256,246 @@ mod tests {
                 assert!(calls.len() <= MAX_HYDRATION_RETRY_CHUNKS + 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cold_discovery_does_not_consume_the_search_or_link_deadline() {
+        let transport = SlowTransport {
+            stalled_path: "/search/albums",
+            inner: StubTransport::new(|path, _| match path {
+                "/search/tracks" => Ok(json!({"collection":[clear_track(10,"Song",183,"Forss")]})),
+                "/resolve" => Ok(clear_track(291, "Soulhack", 183, "Forss")),
+                _ => Ok(json!({"collection":[]})),
+            })
+            .with_expand(|_| Ok(Url::parse("https://soundcloud.com/forss/soulhack").unwrap())),
+        };
+        for query in [
+            "song",
+            "https://soundcloud.com/forss/soulhack",
+            "https://on.soundcloud.com/abc123",
+        ] {
+            let found = search_with_timeout(&transport, query, Duration::from_millis(20)).await;
+            assert_eq!(found.tracks.unwrap().len(), 1, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn feed_imports_hydrate_incomplete_rows_filter_unavailable_and_fail_unrecoverable() {
+        let mut missing_title = clear_track(20, "Recovered Batch", 183, "Forss");
+        missing_title.as_object_mut().unwrap().remove("title");
+
+        let batch_calls = AtomicUsize::new(0);
+        let uploads_transport = StubTransport::new(move |path, query| match path {
+            "/users/183/tracks" => Ok(json!({
+                "collection": [
+                    clear_track(10, "First", 183, "Forss"),
+                    missing_title.clone(),
+                    { "id": 21, "kind": "track", "policy": "ALLOW" },
+                    { "id": 22, "kind": "track", "policy": "ALLOW" },
+                    { "id": 23, "kind": "track", "policy": "ALLOW" },
+                    private_track(30, "Private"),
+                    preview_track(31, "Preview"),
+                    encrypted_track(32, "Encrypted"),
+                    { "id": 33, "kind": "track", "policy": "BLOCK" },
+                    { "id": 34, "kind": "track", "streamable": false }
+                ]
+            })),
+            "/tracks" => {
+                let ids = query.iter().find(|(k, _)| *k == "ids").unwrap().1;
+                match batch_calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        assert_eq!(ids, "20,21,22,23");
+                        Ok(json!([
+                            clear_track(20, "Recovered Batch", 183, "Forss"),
+                            private_track(23, "Now Private")
+                        ]))
+                    }
+                    1 => {
+                        assert_eq!(ids, "21,22");
+                        Ok(json!([]))
+                    }
+                    other => Err(anyhow!("unexpected batch call: {other}")),
+                }
+            }
+            "/tracks/21" => {
+                let mut item = clear_track(21, "Recovered Probe", 183, "Forss");
+                item["permalink_url"] = json!("https://soundcloud.com/forss/recovered-probe");
+                Ok(item)
+            }
+            "/tracks/22" => Err(crate::MissingResource.into()),
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+
+        let uploads = user_tracks(&uploads_transport, 183, Feed::Uploads)
+            .await
+            .unwrap();
+        let names: Vec<&str> = uploads.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["First", "Recovered Batch", "Recovered Probe"]);
+        assert_eq!(
+            uploads_transport
+                .share_url(MediaKind::Track, "21")
+                .as_deref(),
+            Some("https://soundcloud.com/forss/recovered-probe")
+        );
+
+        let mut liked_missing_title = clear_track(41, "Liked Incomplete", 183, "Forss");
+        liked_missing_title.as_object_mut().unwrap().remove("title");
+        let likes_transport = StubTransport::new(move |path, query| match path {
+            "/users/183" => Ok(json!({ "id": 183, "username": "Forss" })),
+            "/users/183/track_likes" => Ok(json!({
+                "collection": [
+                    {
+                        "created_at": "2024-02-04T00:00:00Z",
+                        "track": clear_track(40, "Complete Like", 183, "Forss")
+                    },
+                    {
+                        "created_at": "2024-02-03T04:05:06Z",
+                        "track": liked_missing_title.clone()
+                    },
+                    {
+                        "created_at": "2024-02-02T00:00:00Z",
+                        "track": null
+                    },
+                    {
+                        "created_at": "2024-02-01T00:00:00Z",
+                        "track": preview_track(42, "Snipped Like")
+                    }
+                ]
+            })),
+            "/tracks" => {
+                let ids = query.iter().find(|(k, _)| *k == "ids").unwrap().1;
+                assert_eq!(ids, "41");
+                Ok(json!([clear_track(41, "Hydrated Like", 183, "Forss")]))
+            }
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+
+        let liked = likes_playlist(&likes_transport, 183).await.unwrap();
+        let liked_names: Vec<&str> = liked.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(liked_names, ["Complete Like", "Hydrated Like"]);
+        assert_eq!(liked.playlist.track_count, 2);
+        assert_eq!(
+            liked.tracks[1].added_at,
+            calendar::seconds("2024-02-03T04:05:06Z")
+        );
+
+        // Unrecoverable incomplete or malformed eligible feed rows must fail the import.
+        let mut still_missing_title = clear_track(51, "Still Incomplete", 183, "Forss");
+        still_missing_title.as_object_mut().unwrap().remove("title");
+        for feed in [Feed::Uploads, Feed::Likes] {
+            let wrap = |row: Value| match feed {
+                Feed::Uploads => row,
+                Feed::Likes => json!({ "created_at": "2024-01-01T00:00:00Z", "track": row }),
+            };
+            for (label, row, probe_response) in [
+                (
+                    "still incomplete after hydration",
+                    still_missing_title.clone(),
+                    Ok(still_missing_title.clone()),
+                ),
+                (
+                    "probe transport failure",
+                    still_missing_title.clone(),
+                    Err("upstream 503"),
+                ),
+                (
+                    "missing id on eligible row",
+                    json!({ "kind": "track", "title": "No Id", "public": true, "sharing": "public" }),
+                    Err("unexpected"),
+                ),
+            ] {
+                let row = wrap(row);
+                let first = wrap(clear_track(50, "Playable", 183, "Forss"));
+                let transport = StubTransport::new(move |path, _| match path {
+                    "/users/183/tracks" | "/users/183/track_likes" => {
+                        Ok(json!({ "collection": [first.clone(), row.clone()] }))
+                    }
+                    "/tracks" => Ok(json!([])),
+                    "/tracks/51" => match &probe_response {
+                        Ok(value) => Ok(value.clone()),
+                        Err(message) => Err(anyhow!("{message}")),
+                    },
+                    other => Err(anyhow!("unexpected path: {other}")),
+                });
+                assert!(
+                    user_tracks(&transport, 183, feed).await.is_err(),
+                    "expected error for {label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn set_detail_rejects_short_raw_listing_while_filtering_unavailable_rows() {
+        // Declared count greater than raw tracks length must fail before hydration or filtering.
+        let truncated_playlist = StubTransport::new(|path, _| match path {
+            "/playlists/700" => Ok(json!({
+                "id": 700,
+                "title": "Truncated Playlist",
+                "public": true,
+                "sharing": "public",
+                "track_count": 2,
+                "tracks": [{ "id": 1, "kind": "track", "policy": "ALLOW" }]
+            })),
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+        assert!(playlist(&truncated_playlist, "700").await.is_err());
+        assert_eq!(truncated_playlist.recorded(), ["/playlists/700"]);
+
+        let truncated_album = StubTransport::new(|path, _| match path {
+            "/playlists/701" => Ok(json!({
+                "id": 701,
+                "title": "Truncated Album",
+                "is_album": true,
+                "set_type": "album",
+                "public": true,
+                "sharing": "public",
+                "track_count": 2,
+                "tracks": []
+            })),
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+        assert!(album(&truncated_album, "701").await.is_err());
+
+        // Full raw listing passes the count check even when unavailable entries are filtered out.
+        let filtered_transport = StubTransport::new(|path, _| match path {
+            "/playlists/702" => Ok(json!({
+                "id": 702,
+                "title": "Complete With Unavailable",
+                "is_album": true,
+                "set_type": "album",
+                "public": true,
+                "sharing": "public",
+                "track_count": 3,
+                "user": { "id": 183, "username": "Forss" },
+                "tracks": [
+                    clear_track(1, "Playable", 183, "Forss"),
+                    private_track(2, "Private"),
+                    preview_track(3, "Preview")
+                ]
+            })),
+            "/playlists/703" => Ok(json!({
+                "id": 703,
+                "title": "Empty Set",
+                "public": true,
+                "sharing": "public",
+                "track_count": 0,
+                "tracks": []
+            })),
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+
+        let album_detail = album(&filtered_transport, "702").await.unwrap();
+        assert_eq!(album_detail.tracks.len(), 1);
+        assert_eq!(album_detail.album.track_count, 1);
+        assert_eq!(album_detail.tracks[0].track_number, 1);
+
+        let playlist_detail = playlist(&filtered_transport, "702").await.unwrap();
+        assert_eq!(playlist_detail.tracks.len(), 1);
+        assert_eq!(playlist_detail.playlist.track_count, 1);
+
+        let empty_detail = playlist(&filtered_transport, "703").await.unwrap();
+        assert!(empty_detail.tracks.is_empty());
+        assert_eq!(empty_detail.playlist.track_count, 0);
     }
 }
