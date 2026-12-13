@@ -198,6 +198,16 @@ impl MusicProvider for BrowserProvider {
         Account::stored_id(&self.config)
     }
 
+    fn cleanup_owner(&self) -> Result<Option<String>> {
+        Account::cleanup_owner(&self.config)
+    }
+
+    fn fence_playback(&self) {
+        for fence in self.active().fences.drain(..) {
+            fence.store(true, Ordering::Release);
+        }
+    }
+
     fn playback_account(&self) -> Option<String> {
         self.active().account.clone()
     }

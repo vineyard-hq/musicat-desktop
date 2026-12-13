@@ -283,16 +283,19 @@ impl Vault {
     /// restart, so a keychain that answers only on a later run still gets the account's files
     /// cleared.
     fn owe_clear(&self, place: Place, provider: &str, scope: &str) -> Result<()> {
-        if scope.contains(['\t', '\r', '\n']) {
-            bail!("invalid vault scope");
-        }
         let base = self.base(place);
         create_private(base)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(base.join(OWED))?;
-        writeln!(file, "{provider}\t{scope}")?;
+        // Older records never contain a second tab. Escape only scopes that would
+        // otherwise split a record, including those in already published journals.
+        if scope.contains(['\t', '\r', '\n']) {
+            writeln!(file, "{provider}\t\t{}", serde_json::to_string(scope)?)?;
+        } else {
+            writeln!(file, "{provider}\t{scope}")?;
+        }
         file.sync_all()?;
         #[cfg(unix)]
         File::open(base)?.sync_all()?;
@@ -318,6 +321,13 @@ impl Vault {
             for line in owed.lines() {
                 let Some((provider, scope)) = line.split_once('\t') else {
                     continue;
+                };
+                let decoded;
+                let scope = if let Some(encoded) = scope.strip_prefix('\t') {
+                    decoded = serde_json::from_str::<String>(encoded)?;
+                    decoded.as_str()
+                } else {
+                    scope
                 };
                 if scope.is_empty() || Path::new(provider).file_name() != Some(provider.as_ref()) {
                     continue;
@@ -2421,6 +2431,33 @@ mod tests {
         assert!(vault.unlocked());
         assert!(!vault.unlocking());
         assert!(!owed.exists());
+    }
+
+    #[tokio::test]
+    async fn deferred_clear_round_trips_scope_delimiters_without_injecting_an_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = format!("a\r\n{PROVIDER}\tb");
+        let vault = open_vault(&dir);
+        vault.unlock(&KEY);
+        for owner in [scope.as_str(), "b"] {
+            keep_download(
+                &vault.shelf(PROVIDER).within(owner),
+                "trk1",
+                "best",
+                b"a",
+                b"bytes",
+            )
+            .await;
+        }
+        let locked = open_vault(&dir);
+        locked
+            .shelf(PROVIDER)
+            .within(&scope)
+            .try_forget_downloads()
+            .unwrap();
+        assert!(locked.unlock(&KEY));
+        assert!(!locked.shelf(PROVIDER).within(scope).holds("trk1"));
+        assert!(locked.shelf(PROVIDER).within("b").holds("trk1"));
     }
 
     #[tokio::test]

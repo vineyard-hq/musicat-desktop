@@ -128,6 +128,13 @@ impl Store {
         Ok((held.epoch, record))
     }
 
+    /// Sign-out must distinguish a missing credential from a failed read or malformed record.
+    pub(crate) fn read_for_cleanup(&self) -> Result<Option<Record>> {
+        self.load(&self.held())?
+            .map(|bytes| serde_json::from_slice(&bytes).context("cannot read the kept sign-in"))
+            .transpose()
+    }
+
     /// Keeps a new sign-in only if no sign-out or replacement has overtaken it.
     pub(crate) fn replace(&self, record: &Record, epoch: u64) -> Result<Option<u64>> {
         self.save_current(record, epoch, true)
@@ -234,6 +241,15 @@ mod tests {
             subject: "subject-1".to_owned(),
             refresh_token: token.to_owned(),
         }
+    }
+
+    #[test]
+    fn cleanup_distinguishes_absent_and_unreadable_credentials() {
+        let store = Store::memory();
+        assert!(store.read_for_cleanup().unwrap().is_none());
+        store.held().memory = Some(b"{".to_vec());
+        assert!(store.read_for_cleanup().is_err());
+        assert!(store.held().memory.is_some());
     }
 
     /// A refresh that read the record before a sign-out cannot write its rotated token after

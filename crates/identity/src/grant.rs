@@ -228,6 +228,18 @@ impl Account {
         }
     }
 
+    /// A credential must be readable and belong to this service before sign-out may erase it.
+    pub fn cleanup_owner(config: &Config) -> Result<Option<String>> {
+        let Some(record) = config.store.read_for_cleanup()? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            record.binds(config),
+            "stored sign-in belongs to another service"
+        );
+        Ok(Some(record.id))
+    }
+
     /// Signs out: removes the kept sign-in and ends every account of this run, so none hands
     /// out a token again and no refresh still under way keeps its rotated token. The account
     /// is ended even when the keychain fails to remove the entry, which the error reports.

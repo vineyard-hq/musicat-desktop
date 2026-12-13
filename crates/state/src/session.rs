@@ -1546,35 +1546,57 @@ impl Session {
         if self.signing_out.is_some() {
             return;
         }
-        let accounts = self.purge_accounts(index);
-        let provider = &self.providers[index];
-        if accounts.is_empty() || !provider.is_musicat_account() {
-            self.finish_sign_out(index, accounts, leave, cx);
+        let provider = self.providers[index].clone();
+        let live = if self.active == Some(index) && !self.local_only {
+            self.account_id()
+                .map(str::to_owned)
+                .or_else(|| provider.playback_account())
+        } else {
+            None
+        };
+        if !provider.is_musicat_account() {
+            self.finish_sign_out(
+                index,
+                cleanup_owners(live, provider.stored_account()),
+                leave,
+                cx,
+            );
             return;
         }
-        let owners = accounts.clone();
         let database = self.database.clone();
         let sign_ins = self.sign_ins;
-        let request = self
-            .io
-            .spawn(crate::downloads::arm_accounts(database, owners));
+        let request = self.io.spawn(async move {
+            let reader = provider.clone();
+            let stored = join(tokio::task::spawn_blocking(move || reader.cleanup_owner())).await?;
+            let accounts = cleanup_owners(live, stored);
+            if !accounts.is_empty() {
+                crate::downloads::arm_accounts(database, accounts.clone(), move || {
+                    provider.fence_playback()
+                })
+                .await?;
+            }
+            Ok(accounts)
+        });
         self.signing_out = Some(cx.spawn(async move |this, cx| {
             let result = join(request).await;
             this.update(cx, |this, cx| {
                 this.signing_out = None;
                 let restore = std::mem::take(&mut this.restore_after_sign_out);
                 cx.notify();
-                if let Err(error) = result {
-                    log::warn!("session: cannot record download cleanup: {error:#}");
-                    Toasts::post(
-                        Toast::new(Outcome::Failed, "toast-sign-out-storage-failed"),
-                        cx,
-                    );
-                    if restore && !Network::lost(cx) && !this.settings.read(cx).offline_mode() {
-                        this.restore_if_offline(cx);
+                let accounts = match result {
+                    Ok(accounts) => accounts,
+                    Err(error) => {
+                        log::warn!("session: cannot record download cleanup: {error:#}");
+                        Toasts::post(
+                            Toast::new(Outcome::Failed, "toast-sign-out-storage-failed"),
+                            cx,
+                        );
+                        if restore && !Network::lost(cx) && !this.settings.read(cx).offline_mode() {
+                            this.restore_if_offline(cx);
+                        }
+                        return;
                     }
-                    return;
-                }
+                };
                 crate::downloads::schedule_purges(&this.io, this.database.clone());
                 // A second keychain read can transiently return no credential. Only a new
                 // session or an actual change of the live owner can supersede this sign-out.
@@ -1592,19 +1614,6 @@ impl Session {
             .ok();
         }));
         cx.notify();
-    }
-
-    /// Include both the live account and a different stored credential, if present.
-    fn purge_accounts(&self, index: usize) -> Vec<String> {
-        let provider = &self.providers[index];
-        let live = if self.active == Some(index) && !self.local_only {
-            self.account_id()
-                .map(str::to_owned)
-                .or_else(|| provider.playback_account())
-        } else {
-            None
-        };
-        cleanup_owners(live, provider.stored_account())
     }
 
     fn finish_sign_out(

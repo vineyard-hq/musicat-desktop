@@ -125,15 +125,12 @@ impl PurgeScope {
     /// the obligation itself before acknowledging it. Never infer owners from old list keys.
     fn hand_off_audio(&self, vault: &Arc<Vault>) -> Result<()> {
         match self {
-            Self::Musicat { accounts, sign_out } => {
+            Self::Musicat { accounts, .. } => {
                 for account in accounts {
                     let shelf = vault
                         .shelf(music::MUSICAT_ACCOUNT)
                         .for_account(account)
                         .context("missing account for a download clear")?;
-                    if *sign_out {
-                        shelf.try_forget_cache()?;
-                    }
                     shelf.try_forget_downloads()?;
                 }
                 Ok(())
@@ -411,6 +408,7 @@ pub struct Downloads {
     /// Fetches the tracks of an album or playlist asked for from a menu, which has none to hand.
     fetching: HashMap<ItemId, Task<()>>,
     restore: Option<Task<()>>,
+    removed_during_restore: Option<RemovedDuringRestore>,
     clearing: Option<Task<()>>,
     measure_after_clear: Option<Task<()>>,
     /// The pass rewriting downloads made before their provider kept plain files.
@@ -539,6 +537,7 @@ impl Downloads {
             stalled: HashSet::new(),
             fetching: HashMap::new(),
             restore: None,
+            removed_during_restore: None,
             clearing: None,
             measure_after_clear: None,
             unsealing: None,
@@ -1084,6 +1083,9 @@ impl Downloads {
                 (false, false) => kept.push((*kind, id.clone(), set.clone())),
             }
         }
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.sets.extend(emptied.iter().cloned());
+        }
         for key in &emptied {
             self.sets.remove(key);
         }
@@ -1111,6 +1113,9 @@ impl Downloads {
         let Some(set) = self.sets.remove(&key) else {
             return;
         };
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.sets.insert(key);
+        }
         let held = self.held_by_sets();
         let gone: Vec<String> = set
             .tracks
@@ -1145,7 +1150,7 @@ impl Downloads {
         };
         let database = self.store.database.clone();
         let target = purge.clone();
-        let request = self.io.spawn(arm_purge(database, purge));
+        let request = self.io.spawn(arm_purge(database, purge, || {}));
         self.clearing = Some(cx.spawn(async move |this, cx| {
             let result = join(request).await;
             this.update(cx, |this, cx| {
@@ -1838,6 +1843,9 @@ impl Downloads {
         if ids.is_empty() {
             return;
         }
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.tracks.extend(ids.iter().cloned());
+        }
         let playback = self.playback.read(cx);
         for id in ids {
             self.tracks.remove(id);
@@ -1920,9 +1928,10 @@ impl Downloads {
         self.stamp = stamp;
         let store = self.store.clone();
         let io = self.io.clone();
+        self.removed_during_restore = Some(RemovedDuringRestore::default());
         self.restore = Some(cx.spawn(async move |this, cx| {
             let mut delay = FIRST_RETRY;
-            let restored = loop {
+            let mut restored = loop {
                 let read = provider.clone();
                 let reader = store.clone();
                 let request = io.spawn_blocking(move || reader.restore(&read));
@@ -1942,6 +1951,9 @@ impl Downloads {
                     || stamp_of(&this.store.database, &provider) != stamp
                 {
                     return;
+                }
+                if let Some(removed) = this.removed_during_restore.take() {
+                    removed.filter(&mut restored);
                 }
                 let Restored { tracks, sets } = restored;
                 let keep_meta = this.keeps_track_metadata(cx);
@@ -2030,6 +2042,7 @@ impl Downloads {
         self.stalled.clear();
         self.fetching.clear();
         self.restore = None;
+        self.removed_during_restore = None;
         self.unsealing = None;
         self.unsealed = false;
         self.owed.clear();
@@ -2109,13 +2122,18 @@ enum Removal {
 
 /// A sign-out can cover both the stored credential and a different live account.
 /// Publish them together so a failed write cannot leave a partially armed sign-out.
-pub(crate) async fn arm_accounts(database: Database, accounts: Vec<String>) -> Result<()> {
+pub(crate) async fn arm_accounts(
+    database: Database,
+    accounts: Vec<String>,
+    fence: impl FnOnce() + Send + 'static,
+) -> Result<()> {
     arm_purge(
         database,
         PurgeScope::Musicat {
             accounts,
             sign_out: true,
         },
+        fence,
     )
     .await
 }
@@ -2167,10 +2185,14 @@ fn retire_marker(path: &Path) -> Result<()> {
 }
 
 /// Publish before touching audio. Recovery can finish either phase without a running session.
-async fn arm_purge(database: Database, scope: PurgeScope) -> Result<()> {
+async fn arm_purge(
+    database: Database,
+    scope: PurgeScope,
+    fence: impl FnOnce() + Send + 'static,
+) -> Result<()> {
     let dir = database.download_purges();
     let durable = join(tokio::task::spawn_blocking(move || {
-        publish_purge(&database, scope)
+        publish_with_sync(&database, scope, fence, sync_journal)
     }))
     .await?;
     if !durable {
@@ -2181,14 +2203,16 @@ async fn arm_purge(database: Database, scope: PurgeScope) -> Result<()> {
 }
 
 /// Only errors before publication reject the request. A false result requires a sync retry.
+#[cfg(test)]
 fn publish_purge(database: &Database, scope: PurgeScope) -> Result<bool> {
-    publish_with_sync(database, scope, sync_journal)
+    publish_with_sync(database, scope, || {}, sync_journal)
 }
 
 /// Keep post-rename sync failure distinct from a rejected request.
 fn publish_with_sync(
     database: &Database,
     scope: PurgeScope,
+    fence: impl FnOnce(),
     sync: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<bool> {
     if let PurgeScope::Musicat { accounts, .. } = &scope {
@@ -2216,6 +2240,8 @@ fn publish_with_sync(
     let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
     sync_journal(&dir)?;
     rename_marker(&staged, &path)?;
+    // No recovery worker can reach this marker until the old engine stops recording.
+    fence();
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
     if matches!(scope, PurgeScope::All) {
@@ -2240,9 +2266,30 @@ fn publish_with_sync(
 /// from clearing fresh audio after a successful handoff.
 fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) -> Result<PathBuf> {
     sync_journal(path.parent().context("missing journal directory")?)?;
-    scope.hand_off_audio(vault.context("vault is not available")?)?;
+    let vault = vault.context("vault is not available")?;
+    let pinned = path.with_extension("pinned");
+    let source = if path.extension().is_some_and(|ext| ext == "audio")
+        && let PurgeScope::Musicat {
+            accounts,
+            sign_out: true,
+        } = scope
+    {
+        for account in accounts {
+            vault
+                .shelf(music::MUSICAT_ACCOUNT)
+                .for_account(account)
+                .context("missing account for a cache clear")?
+                .try_forget_cache()?;
+        }
+        // A failed download clear must never re-clear a successor session's cache.
+        move_marker(path, &pinned)?;
+        &pinned
+    } else {
+        path
+    };
+    scope.hand_off_audio(vault)?;
     let list = path.with_extension("json");
-    move_marker(path, &list)?;
+    move_marker(source, &list)?;
     Ok(list)
 }
 
@@ -2298,7 +2345,10 @@ pub(crate) fn recover_audio(database: &Database, vault: &Arc<Vault>) -> Result<(
     };
     for entry in entries {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "audio") {
+        if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("audio" | "pinned")
+        ) {
             let scope = serde_json::from_reader(fs::File::open(&path)?)?;
             advance_audio(&path, &scope, Some(vault))?;
         }
@@ -2330,7 +2380,7 @@ fn recover(database: &Database, vault: Option<&Arc<Vault>>, provider: Option<&st
             for entry in entries {
                 let path = entry?.path();
                 let audio = match path.extension().and_then(|ext| ext.to_str()) {
-                    Some("audio") => true,
+                    Some("audio" | "pinned") => true,
                     Some("json") => false,
                     _ => continue,
                 };
@@ -2435,6 +2485,30 @@ struct RestoredTrack {
 struct Restored {
     tracks: Vec<RestoredTrack>,
     sets: Vec<(Collection, ItemId, Set)>,
+}
+
+/// Removals since adoption override stale rows until the initial read finishes.
+#[derive(Default)]
+struct RemovedDuringRestore {
+    tracks: HashSet<String>,
+    sets: HashSet<(Collection, ItemId)>,
+}
+
+impl RemovedDuringRestore {
+    fn filter(self, restored: &mut Restored) {
+        restored.tracks.retain(|row| !self.tracks.contains(&row.id));
+        restored.sets.retain_mut(|(kind, id, set)| {
+            if self.sets.contains(&(*kind, id.clone())) {
+                return false;
+            }
+            set.tracks.retain(|track| {
+                !track
+                    .provider_id()
+                    .is_some_and(|id| self.tracks.contains(id))
+            });
+            !set.tracks.is_empty()
+        });
+    }
 }
 
 /// One edit of the downloads list, run against the store on a blocking thread.
@@ -2835,9 +2909,12 @@ mod tests {
             .enlist("owner", &[("old".into(), true, None)])
             .unwrap();
         let before = stamp_of(&db, "owner");
-        let durable = publish_with_sync(&db, PurgeScope::Provider("owner".into()), |_| {
-            anyhow::bail!("injected directory sync failure")
-        })
+        let durable = publish_with_sync(
+            &db,
+            PurgeScope::Provider("owner".into()),
+            || {},
+            |_| anyhow::bail!("injected directory sync failure"),
+        )
         .unwrap();
         assert!(!durable);
         assert_ne!(stamp_of(&db, "owner"), before);
@@ -2850,9 +2927,11 @@ mod tests {
     async fn invalid_account_cannot_publish_a_partial_sign_out() {
         let (_dir, db, _) = test_store();
         assert!(
-            arm_accounts(db.clone(), vec!["owner".into(), String::new()])
-                .await
-                .is_err()
+            arm_accounts(db.clone(), vec!["owner".into(), String::new()], || panic!(
+                "early fence"
+            ))
+            .await
+            .is_err()
         );
         assert!(!db.download_purges().exists());
     }
@@ -2862,7 +2941,7 @@ mod tests {
         let (_dir, db, store) = test_store();
         fs::write(db.download_purges(), b"blocked").unwrap();
         assert!(
-            arm_accounts(db.clone(), vec!["owner".into()])
+            arm_accounts(db.clone(), vec!["owner".into()], || panic!("early fence"))
                 .await
                 .is_err()
         );
@@ -2873,6 +2952,30 @@ mod tests {
             .enlist("owner", &[("track".into(), true, None)])
             .unwrap();
         assert_eq!(store.restore("owner").unwrap().tracks.len(), 1);
+    }
+
+    #[test]
+    fn a_pinned_retry_does_not_repeat_the_sign_out_cache_clear() {
+        let (dir, db, _) = test_store();
+        let pinned = dir.path().join("pinned");
+        let cache = dir.path().join("cache");
+        let vault = Arc::new(Vault::new(cache.clone(), pinned.clone(), 0));
+        fs::write(&pinned, b"blocked").unwrap();
+        let scope = PurgeScope::Musicat {
+            accounts: vec!["owner".into()],
+            sign_out: true,
+        };
+        fs::create_dir_all(db.download_purges()).unwrap();
+        let marker = db.download_purges().join("logout.audio");
+        fs::write(&marker, serde_json::to_vec(&scope).unwrap()).unwrap();
+        assert!(recover_audio(&db, &vault).is_err());
+        assert!(marker.with_extension("pinned").exists());
+        let record = fs::read_dir(cache).unwrap().next().unwrap().unwrap().path();
+        let before = fs::read(&record).unwrap();
+        fs::remove_file(pinned).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert_eq!(fs::read(record).unwrap(), before);
+        assert!(marker.with_extension("json").exists());
     }
 
     /// Simulate interruption after publication, then again after handing a locked vault
@@ -3267,6 +3370,32 @@ mod tests {
             }),
             tracks: vec![sample_track("t1", "Track One")],
         }
+    }
+
+    #[test]
+    fn delayed_restore_skips_a_removed_playlist_and_its_tracks_only() {
+        let (_dir, _db, store) = test_store();
+        let playlist = sample_playlist_set("gone");
+        store
+            .keep_set("owner", Collection::Playlist, "gone", &playlist)
+            .unwrap();
+        store
+            .enlist(
+                "owner",
+                &[("t1".into(), false, None), ("keep".into(), true, None)],
+            )
+            .unwrap();
+        let mut snapshot = store.restore("owner").unwrap();
+        assert_eq!(snapshot.sets.len(), 1);
+        let mut removed = RemovedDuringRestore::default();
+        removed
+            .sets
+            .insert((Collection::Playlist, ItemId::provider("gone")));
+        removed.tracks.insert("t1".into());
+        removed.filter(&mut snapshot);
+        assert!(snapshot.sets.is_empty());
+        assert_eq!(snapshot.tracks.len(), 1);
+        assert_eq!(snapshot.tracks[0].id, "keep");
     }
 
     /// Owed refreshes for a playlist whose initial listing is still running stay queued without
