@@ -31,6 +31,9 @@ the app removes the saved sign-in. A network failure leaves it available for ano
 | Create a playlist | The name and a new playlist ID generated on your device. |
 | Add, remove or reorder songs | The playlist ID, its revision and the complete ordered track list. |
 | Open a playlist | Its ID. |
+| Edit a playlist’s name or description | The playlist ID, its revision and only the fields you changed (or null to clear a description). |
+| Set or remove a playlist cover | The playlist ID, its revision and WebP byte size to request an upload, the cropped square WebP image to a signed temporary Cloudflare R2 URL without account credentials, then the upload ID to attach it. Removing sends the playlist ID and revision. |
+| Delete a playlist | The playlist ID and its revision. |
 | Like a song, save an album or follow an artist | The item’s YouTube Music ID and details. Removing it sends its ID. |
 
 Track details include the service, track ID, title, artists, album, duration and cover
@@ -39,6 +42,13 @@ The app may ask YouTube Music for an item’s details before saving it.
 
 The app reads your library when you sign in or refresh it. If library sync is unavailable,
 like, save and follow controls stay hidden. Playlists still work.
+
+Playlist editing, deletion and optional private covers appear only on playlists your Musicat
+account owns when your account reports support for them. Before uploading a cover, the app
+centre-crops the chosen image locally to a square WebP (200–1024 px, at most 2 MiB) and
+strips embedded metadata. Private covers are downloaded from the Musicat API with your
+session token; playlists without a custom cover, or whose cover cannot be fetched, fall
+back to a track mosaic.
 
 Musicat does not send your private playlists, their IDs or your Musicat credentials to
 YouTube Music. Likes, saves and follows apply only to your Musicat account.
@@ -212,6 +222,12 @@ Musicat keeps up to eight Home feeds for 14 days and up to 100 playlists for 30 
 after you last open them. Each group has a 32 MB limit. Pages larger than 4 MB are
 skipped. Copies contain no pictures or audio. Editing, deleting or leaving a playlist removes its copy. Signing out removes
 that account’s copies. **Clear** in **Settings → Playback** removes all of them.
+
+Private playlist covers are cached only for the active session in a private temporary
+folder under the app’s cache directory (or the system temporary folder if unavailable),
+keyed by playlist ID and revision. Signing out, switching sessions or quitting deletes
+those files and blocks late writes. Sidebar pins for Musicat accounts are stored per
+account on this computer so one account’s pins and covers never appear under another.
 
 ## Logs
 

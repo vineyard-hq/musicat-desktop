@@ -1184,6 +1184,27 @@ impl std::fmt::Display for Gone {
 
 impl std::error::Error for Gone {}
 
+/// A provider refusing a write because what it acts on changed somewhere else since the listener
+/// read it. Whoever finds this in the error's chain refreshes what is shown and tells the
+/// listener rather than silently overwriting the newer version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conflict;
+
+impl Conflict {
+    /// Whether `error` is, or was caused by, a provider refusing a write against a stale revision.
+    pub fn of(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the item changed somewhere else since it was read")
+    }
+}
+
+impl std::error::Error for Conflict {}
+
 /// A lyrics source that is still looking for a track's lyrics and expects to have an answer
 /// later. Whoever asked finds this in the error's chain, and must not take it for a source that
 /// found nothing: asking again later may find lyrics.

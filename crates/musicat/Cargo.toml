@@ -7,12 +7,15 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+dirs.workspace = true
 identity.workspace = true
+instance.workspace = true
 log.workspace = true
 music.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 

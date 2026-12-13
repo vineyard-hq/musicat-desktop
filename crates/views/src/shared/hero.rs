@@ -375,6 +375,7 @@ pub(crate) struct PageHero {
     glyph: Option<SharedString>,
     accent: bool,
     eyebrow: Option<SharedString>,
+    description: Option<SharedString>,
     meta: Option<AnyElement>,
     actions: Option<AnyElement>,
     circle: bool,
@@ -398,6 +399,7 @@ impl PageHero {
             glyph: None,
             accent: false,
             eyebrow: None,
+            description: None,
             meta: None,
             actions: None,
             circle: false,
@@ -483,6 +485,13 @@ impl PageHero {
         self
     }
 
+    /// A summary drawn under the title and exposed to screen readers as a paragraph, such as a
+    /// playlist's description.
+    pub(crate) fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
     pub(crate) fn meta(mut self, meta: impl IntoElement) -> Self {
         self.meta = Some(meta.into_any_element());
         self
@@ -544,7 +553,7 @@ impl RenderOnce for PageHero {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h(art)
+            .min_h(art)
             .justify_end()
             .gap_2()
             .line_height(relative(LEADING))
@@ -705,6 +714,18 @@ impl RenderOnce for PageHero {
                                 )
                             }),
                     )
+                    .children(self.description.map(|description| {
+                        div()
+                            .id((self.id.clone(), "description"))
+                            .role(Role::Paragraph)
+                            .aria_label(description.clone())
+                            .w_full()
+                            .min_w_0()
+                            .text_size(theme.text(Text::Small))
+                            .text_color(theme.muted_foreground)
+                            .when_some(shadow, |this, shadow| this.text_shadow(shadow))
+                            .child(description)
+                    }))
                     .children(self.meta.map(|meta| {
                         div()
                             .when_some(shadow, |this, shadow| this.text_shadow(shadow))

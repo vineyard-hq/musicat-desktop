@@ -409,6 +409,7 @@ impl Covers {
             cover: self.of(&item, COVER),
             id: ItemId::provider(item.id),
             name: item.name.unwrap_or_default(),
+            description: None,
             owner: String::new(),
             owner_id: String::new(),
             owned: false,

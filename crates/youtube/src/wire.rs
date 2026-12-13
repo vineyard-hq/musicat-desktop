@@ -128,6 +128,7 @@ pub fn playlist(source: ytmusic::Playlist, owned: bool, public: bool) -> Playlis
         revision: None,
         id: ItemId::provider(source.id),
         name: source.title,
+        description: None,
         owner: source.author.unwrap_or_default(),
         owner_id: String::new(),
         owned: owned || source.owned,

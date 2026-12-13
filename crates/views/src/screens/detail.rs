@@ -437,6 +437,9 @@ impl DetailView {
         let title = header
             .map(|header| SharedString::from(header.title.clone()))
             .unwrap_or_default();
+        let description = header
+            .and_then(|header| header.description.clone())
+            .map(SharedString::from);
         let artist = header.and_then(|header| header.artist.clone());
         let artist_refs = header
             .map(|header| header.artist_refs.clone())
@@ -571,6 +574,7 @@ impl DetailView {
             .cover_away(self.cover_viewer.read(cx).is_open())
             .when_some(view_cover, |hero, on_cover| hero.on_cover_click(on_cover))
             .eyebrow(eyebrow)
+            .when_some(description, PageHero::description)
             .meta(strip)
             .actions(actions)
             .drag_start(move |event, window, cx| {
@@ -819,7 +823,17 @@ impl DetailView {
             Collection::Album => Item::Album(detail.album()?.clone()),
             Collection::Playlist => {
                 let saved = Sonora::global(cx).library.read(cx).playlist(&id).cloned();
-                Item::Playlist(saved.or_else(|| detail.playlist().cloned())?)
+                let shown = detail.playlist().cloned();
+                Item::Playlist(match (shown, saved) {
+                    (Some(shown), Some(saved)) => Playlist {
+                        cover: shown.cover.or(saved.cover),
+                        public: saved.public,
+                        ..shown
+                    },
+                    (Some(shown), None) => shown,
+                    (None, Some(saved)) => saved,
+                    (None, None) => return None,
+                })
             }
         };
         let menus = self.table.read(cx).delegate().source().menu();
