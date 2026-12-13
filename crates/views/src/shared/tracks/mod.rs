@@ -198,11 +198,12 @@ impl TrackTable for Entity<TableState<TrackSource>> {
                 source.playback.clone(),
             )
         };
-        let Some(track) = track.filter(|track| track.playable) else {
+        let Some(track) = track else {
             return;
         };
         let current = playback.read(cx).track();
-        let same = current.and_then(|track| track.id.as_ref()) == track.id.as_ref();
+        let same =
+            track.playable && current.and_then(|track| track.id.as_ref()) == track.id.as_ref();
         match same {
             true => playback.update(cx, |playback, cx| playback.toggle_play(cx)),
             false => self.play(display, cx),
@@ -1242,6 +1243,12 @@ impl TableSource for TrackSource {
     }
 
     fn pin(&self, row: usize, cx: &App) -> Option<Pin> {
+        let tracks = self.tracks(cx);
+        let track = tracks.get(row)?;
+        Some(crate::shared::pins::track_pin(track)?.origin(self.origin_tag(track, tracks, cx)))
+    }
+
+    fn drag_pin(&self, row: usize, cx: &App) -> Option<Pin> {
         let tracks = self.tracks(cx);
         let track = tracks.get(row)?;
         Some(track.pin()?.origin(self.origin_tag(track, tracks, cx)))

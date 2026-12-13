@@ -709,6 +709,33 @@ async fn glance_card_keeps_its_title_as_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn glance_card_omits_cover_play_button(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Card::new("album", "Abbey Road")
+            .glance()
+            .play(true, |_, _, _| {})
+            .press(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("glance-playing-card", &element)
+    });
+    let lines = rendered(&lines, "glance-playing-card");
+    let buttons: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("role=Button"))
+        .collect();
+    assert_eq!(
+        buttons.len(),
+        1,
+        "a glance card should expose only its own button, not a cover play button: {lines:?}"
+    );
+    assert!(
+        buttons[0].contains("name=Some(\"Abbey Road\")"),
+        "a playing glance card loses its title for screen readers: {lines:?}"
+    );
+}
+
+#[gpui::test]
 async fn scrubber_names_itself_and_steps(cx: &mut TestAppContext) {
     let state = ScrubberState::new("volume");
     let lines = open_probe(cx, move |window, cx| {

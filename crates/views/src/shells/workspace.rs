@@ -336,6 +336,16 @@ impl Render for Workspace {
             underlap,
             cx,
         );
+        // The sheet fill reaches the window when the bar floats. Keep the frame's own
+        // corners separate since it paints sidebar colour outside their curves.
+        let foot = crate::chrome::foot_radius(window, cx);
+        let mut fill = corners;
+        if left + overlay_width == Pixels::ZERO {
+            fill.bottom_left = fill.bottom_left.max(foot);
+        }
+        if right == Pixels::ZERO {
+            fill.bottom_right = fill.bottom_right.max(foot);
+        }
         // A cached view is laid out from the style given here and its own root
         // style is never consulted, so it can only be cached while it is in the
         // flow at a width this knows: an overlaid sidebar places itself, and a
@@ -481,6 +491,7 @@ impl Render for Workspace {
                     // stacks the alpha of every fill laid over another, so there each sidebar and
                     // the sheet paint only their own part of it.
                     .when(!theme.transparent, |this| this.bg(theme.sidebar))
+                    .rounded_b(foot)
                     // The right sidebar comes after the sheet, so a blur on the page would find
                     // nothing painted beside its right edge yet and let the desktop through
                     // there. Its fill is laid first instead.
@@ -492,6 +503,7 @@ impl Render for Workspace {
                                 .bottom_0()
                                 .right_0()
                                 .w(right)
+                                .rounded_br(foot)
                                 .bg(theme.sidebar),
                         )
                     })
@@ -510,11 +522,11 @@ impl Render for Workspace {
                             // chrome's colour instead, and takes any tint the page lays at its top.
                             .rounded_tl(corners.top_left)
                             .rounded_tr(corners.top_right)
-                            .rounded_bl(corners.bottom_left)
-                            .rounded_br(corners.bottom_right)
+                            .rounded_bl(fill.bottom_left)
+                            .rounded_br(fill.bottom_right)
                             .when(overlay, |this| this.overflow_hidden())
                             .when(covered, |this| this.hidden())
-                            .child(sheet_fill(theme.background, corners))
+                            .child(sheet_fill(theme.background, fill))
                             // A two-finger swipe across the page steps through its history,
                             // as in a browser.
                             .on_scroll({
@@ -553,13 +565,15 @@ impl Render for Workspace {
                                                 .right_0()
                                                 .top_0()
                                                 .bottom_0()
+                                                .rounded_bl(fill.bottom_left)
+                                                .rounded_br(fill.bottom_right)
                                                 .bg(backdrop)
                                                 .opacity(scrim),
                                         )
                                     }),
                             )
                             .when(floating, |this| {
-                                this.child(island_fade(bar_height, window, cx))
+                                this.child(island_fade(bar_height, fill, window, cx))
                             })
                             .child(self.swipe_cue.clone())
                             .child(sheet_frame(corners, edges, cx)),
@@ -629,16 +643,28 @@ fn slid(
 /// blurs, since its colour laid over the sheet's own fill would darken the foot into a shadow.
 /// The part as tall as the island's bar takes no hover or click, so nothing lights up around the
 /// pill, though the page still scrolls there.
-fn island_fade(bar: Pixels, window: &Window, cx: &App) -> Div {
+fn island_fade(bar: Pixels, fill: Corners<Pixels>, window: &Window, cx: &App) -> Div {
     let theme = cx.theme();
     let background = theme.background;
     let band = bar * ISLAND_FADE;
-    let edges: Vec<Pixels> = (0..=HAZE_PIECES)
+    let corners = Corners {
+        bottom_left: fill.bottom_left,
+        bottom_right: fill.bottom_right,
+        ..Corners::default()
+    };
+    let mut edges: Vec<Pixels> = (0..=HAZE_PIECES)
         .map(|piece| ui::snapped(band * (piece as f32 / HAZE_PIECES as f32), window))
         .collect();
-    let haze = |at: usize| {
-        background.opacity(ISLAND_HAZE * VeilRamp::Gentle.at(at as f32 / HAZE_PIECES as f32))
-    };
+    // A piece clamps its radius to half its own height, so the pieces along the foot merge into
+    // one tall enough to carry the corner.
+    let radius = corners.bottom_left.max(corners.bottom_right);
+    if radius > Pixels::ZERO {
+        let merged = ui::snapped(radius * 2., window).min(band);
+        edges.retain(|at| *at < band - merged);
+        edges.extend([band - merged, band]);
+    }
+    let last = edges.len() - 2;
+    let haze = |at: Pixels| background.opacity(ISLAND_HAZE * VeilRamp::Gentle.at(at / band));
     div()
         .absolute()
         .left_0()
@@ -651,28 +677,27 @@ fn island_fade(bar: Pixels, window: &Window, cx: &App) -> Div {
             band,
             ISLAND_BLUR,
             background,
-            Corners::default(),
+            corners,
             window,
         ))
         .when(!theme.transparent, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .children((0..HAZE_PIECES).map(|piece| {
-                        div()
-                            .flex_none()
-                            .w_full()
-                            .h(edges[piece + 1] - edges[piece])
-                            .bg(linear_gradient(
-                                180.,
-                                linear_color_stop(haze(piece), 0.),
-                                linear_color_stop(haze(piece + 1), 1.),
-                            ))
-                    })),
-            )
+            this.child(div().absolute().inset_0().flex().flex_col().children(
+                edges.windows(2).enumerate().map(|(piece, span)| {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .h(span[1] - span[0])
+                        .when(piece == last, |this| {
+                            this.rounded_bl(corners.bottom_left)
+                                .rounded_br(corners.bottom_right)
+                        })
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(haze(span[0]), 0.),
+                            linear_color_stop(haze(span[1]), 1.),
+                        ))
+                }),
+            ))
         })
         .child(
             div()

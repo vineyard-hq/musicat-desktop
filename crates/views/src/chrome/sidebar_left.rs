@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use ui::{
@@ -13,17 +14,19 @@ use gpui::{
     Pixels, Point, Render, ScrollHandle, SharedString, svg,
 };
 use gpui::{Window, div, px};
-use music::{ItemId, Shape, Track};
+use music::features::OutsideInPlaylists;
+use music::{ItemId, Shape, Track, TrackId};
 use router::{Destination, Navigation, NavigationEvent, navigate};
 use state::{
-    AppSettings, Leaving, Library, Origin, PinSort, Pins, Playback, Shelf, Slot, Sonora, Variant,
+    Addition, AppSettings, Leaving, Library, Origin, Outcome, PinSort, Pins, Playback, Shelf, Slot,
+    Sonora, Toast, Toasts, Variant,
 };
 
 use crate::chrome::panels;
 use crate::shared::cards::track_status;
 use crate::shared::menus::{ItemMenu, item_menu};
 use crate::shared::nav::nav_icon;
-use crate::shared::pins::leaving;
+use crate::shared::pins::{carried_track, leaving};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 use crate::shared::station_menu::tune_all;
 
@@ -528,7 +531,11 @@ impl SidebarLeft {
             // out of reach above the first entry.
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<DraggedPin>, _, cx| {
-                    if !event.bounds.contains(&event.event.position) || this.drop_gap == Some(0) {
+                    // A selection only goes into playlists, so it never takes a place in the list.
+                    if !event.bounds.contains(&event.event.position)
+                        || event.drag(cx).is_group()
+                        || this.drop_gap == Some(0)
+                    {
                         return;
                     }
                     this.drop_gap = Some(0);
@@ -668,6 +675,7 @@ impl SidebarLeft {
         let live = station.is_some();
         let (started, pressed) = (station.clone(), station);
 
+        let folded = self.folded();
         let key = format!("{}-{}", pin.kind.key(), pin.id);
         let card = Card::new(SharedString::from(format!("pinned-{key}")), pin.label())
             .aria_description(i18n::lookup(pin.kind.key(), None))
@@ -676,7 +684,7 @@ impl SidebarLeft {
             .when(pin.kind.round(), Card::circle)
             .when(pin.kind == PinKind::Liked, Card::accent)
             .when(live, Card::stops)
-            .when(self.folded(), Card::glance)
+            .when(folded, Card::glance)
             .when(pin.kind == PinKind::Folder && pin.cover.is_some(), |card| {
                 card.glyph(pin.kind.icon())
             })
@@ -708,10 +716,17 @@ impl SidebarLeft {
             .meta(caption(pin.kind.key(), marked, cx))
             .lit(active && !aimed, accent)
             .chosen(aimed)
-            .press(move |_, _, cx| match &pressed {
-                Some(track) => tune_all(track, cx),
-                None => navigate(destination.clone(), cx),
-            })
+            // A folded row is only its cover, which opens the page, so a station there takes
+            // over the play control the cover drops: a tuned one pauses or stops.
+            .press(cx.listener(move |this, _, _, cx| {
+                match &pressed {
+                    Some(_) if folded && tuned => this
+                        .playback
+                        .update(cx, |playback, cx| playback.toggle_play(cx)),
+                    Some(track) => tune_all(track, cx),
+                    None => navigate(destination.clone(), cx),
+                }
+            }))
             .menu(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 this.track_menu.reset(cx);
                 this.context_menu = Some((opened.clone(), event.position));
@@ -732,13 +747,14 @@ impl SidebarLeft {
                         }
                         return;
                     };
+                    let dragged = event.drag(cx);
                     let into = (drop_into(event.bounds, event.event.position)
-                        && this.accepts(&event.drag(cx).pin, &target, cx))
+                        && this.accepts(dragged, &target, cx))
                     .then(|| target.clone());
-                    let gap = match (&into, held) {
-                        (Some(_), _) => None,
-                        (None, true) => Some(gap),
-                        (None, false) => Some(count),
+                    let gap = match (&into, dragged.is_group(), held) {
+                        (Some(_), _, _) | (None, true, _) => None,
+                        (None, false, true) => Some(gap),
+                        (None, false, false) => Some(count),
                     };
                     if this.drop_gap != gap || this.drop_into != into {
                         this.drop_gap = gap;
@@ -762,14 +778,58 @@ impl SidebarLeft {
             .into_any_element()
     }
 
-    /// Whether `target` takes the dragged `song`: a playlist the listener may edit, on the same
-    /// shelf as the song, since a provider adds only its own tracks.
-    fn accepts(&self, song: &Pin, target: &Pin, cx: &App) -> bool {
+    /// Whether `target` takes at least one dragged song: a playlist the listener may edit, on the
+    /// same shelf as the song (or a streaming playlist that keeps its outside service).
+    fn accepts(&self, dragged: &DraggedPin, target: &Pin, cx: &App) -> bool {
+        if target.kind != PinKind::Playlist {
+            return false;
+        }
         let playlist = state::pinned_item(target);
-        song.kind == PinKind::Song
-            && target.kind == PinKind::Playlist
-            && Shelf::of_track(&state::pinned_track(song)) == Some(Shelf::of(&playlist))
-            && self.library.read(cx).is_editable(&playlist)
+        if !self.library.read(cx).is_editable(&playlist) {
+            return false;
+        }
+        let shelf = Shelf::of(&playlist);
+        let outside = Sonora::global(cx)
+            .session
+            .read(cx)
+            .features_of(Shelf::Streaming)
+            .get::<dyn OutsideInPlaylists>();
+        let pins = dragged.pins();
+        pins.iter().all(|pin| pin.kind == PinKind::Song)
+            && pins.iter().any(|song| {
+                song_accepted(song, shelf, |service| {
+                    outside.as_ref().is_some_and(|it| it.takes(service))
+                })
+            })
+    }
+
+    /// Adds a dropped selection of songs to a playlist in their order, preserving full track
+    /// metadata, leaving out songs the playlist is known to hold and repeats within the selection,
+    /// and explaining when part of the selection cannot go into this playlist.
+    fn add_all_into(&self, target: &Pin, songs: &[Pin], cx: &mut Context<Self>) {
+        let playlist = state::pinned_item(target);
+        let shelf = Shelf::of(&playlist);
+        let outside = Sonora::global(cx)
+            .session
+            .read(cx)
+            .features_of(Shelf::Streaming)
+            .get::<dyn OutsideInPlaylists>();
+        let library = self.library.read(cx);
+        let drop = prepare_playlist_drop(
+            songs,
+            shelf,
+            |service| outside.as_ref().is_some_and(|it| it.takes(service)),
+            |track| library.holds(&playlist, track) == Some(true),
+        );
+        if drop.rejected > 0 {
+            Toasts::post(
+                Toast::new(Outcome::Info, "toast-playlist-drop-partly").count(drop.rejected),
+                cx,
+            );
+        }
+        self.library.update(cx, |library, cx| {
+            library.add_tracks_to_playlist(playlist, drop.addition, cx)
+        });
     }
 
     /// Adds a dropped song to a playlist, and asks first when the playlist holds the song already.
@@ -780,9 +840,7 @@ impl SidebarLeft {
             return;
         };
         let track = state::pinned_track(song);
-        let leaving = window
-            .modifiers()
-            .shift
+        let leaving = (!track.is_outside() && window.modifiers().shift)
             .then(|| self.leaves(song, &playlist.id, cx))
             .flatten();
         match library.holds(&playlist.id, &track) == Some(true) {
@@ -790,15 +848,26 @@ impl SidebarLeft {
                 Edit::Again {
                     playlist,
                     track,
+                    song: carried_track(song).cloned().map(Box::new),
                     leaving,
                 },
                 window,
                 cx,
             ),
-            false => self.library.update(cx, |library, cx| match leaving {
-                Some(leaving) => library.move_to_playlist(playlist.id, track, leaving, cx),
-                None => library.add_to_playlist(playlist.id, track, cx),
-            }),
+            false => {
+                let full = carried_track(song).cloned();
+                self.library.update(cx, |library, cx| match leaving {
+                    Some(leaving) => library.move_to_playlist(playlist.id, track, leaving, cx),
+                    None => match full {
+                        Some(full) => library.add_tracks_to_playlist(
+                            playlist.id,
+                            Addition::Songs(vec![full]),
+                            cx,
+                        ),
+                        None => library.add_to_playlist(playlist.id, track, cx),
+                    },
+                })
+            }
         }
     }
 
@@ -831,6 +900,7 @@ impl Render for SidebarLeft {
         let theme = *cx.theme();
         let sidebar_bg = theme.sidebar;
         let sidebar_border = theme.sidebar_border;
+        let foot = super::foot_radius(window, cx);
 
         self.adapt(super::Chrome::reserved_right(cx), window, cx);
 
@@ -896,10 +966,14 @@ impl Render for SidebarLeft {
             .on_drop(cx.listener(|this, dragged: &DraggedPin, window, cx| {
                 let gap = this.drop_gap.take();
                 this.dropping = false;
-                match this.drop_into.take() {
-                    Some(playlist) => this.add_into(&playlist, &dragged.pin, window, cx),
-                    None => {
-                        let pin = dragged.pin.clone().origin(None);
+                match (this.drop_into.take(), dragged.is_group()) {
+                    (Some(playlist), true) => this.add_all_into(&playlist, &dragged.pins(), cx),
+                    (Some(playlist), false) => {
+                        this.add_into(&playlist, &dragged.pins()[0], window, cx)
+                    }
+                    (None, true) => {}
+                    (None, false) => {
+                        let pin = dragged.pin.clone().origin(None).payload(None);
                         this.pins.update(cx, |pins, cx| pins.place(pin, gap, cx));
                     }
                 }
@@ -907,6 +981,7 @@ impl Render for SidebarLeft {
             }))
             .when(!self.is_open() && !self.lingering, |this| this.hidden())
             .bg(sidebar_bg)
+            .rounded_bl(foot)
             // Beside the page the sheet's own edge parts them. An overlaid sidebar floats over
             // the page and keeps its own.
             .border_color(match overlaid {
@@ -1075,5 +1150,142 @@ fn chevron(open: bool) -> &'static str {
     match open {
         true => "icons/chevron-down.svg",
         false => "icons/chevron-right.svg",
+    }
+}
+
+/// Whether a dragged song pin can go into a playlist on `shelf`: a song on the same shelf, or an
+/// outside song whose full metadata came along when the streaming provider keeps outside songs of
+/// its service in playlists.
+fn song_accepted(song: &Pin, shelf: Shelf, takes_outside: impl Fn(&str) -> bool) -> bool {
+    if song.kind != PinKind::Song {
+        return false;
+    }
+    let id = state::pinned_track(song);
+    if Shelf::of_track(&id) == Some(shelf) {
+        return true;
+    }
+    shelf == Shelf::Streaming
+        && carried_track(song).is_some()
+        && id.service().is_some_and(takes_outside)
+}
+
+/// Result of partitioning a dropped song selection for a target playlist: the [`Addition`] to
+/// send (preserving complete track metadata and displayed order, leaving out known duplicates and
+/// repeats) and how many songs the destination could not take.
+struct PlaylistDrop {
+    addition: Addition,
+    rejected: usize,
+}
+
+/// Filters `songs` for an editable playlist on `shelf`, preserving displayed order and full track
+/// metadata whenever every accepted song carried it.
+fn prepare_playlist_drop(
+    songs: &[Pin],
+    shelf: Shelf,
+    takes_outside: impl Fn(&str) -> bool,
+    holds: impl Fn(&TrackId) -> bool,
+) -> PlaylistDrop {
+    let mut seen = HashSet::new();
+    let mut accepted = Vec::new();
+    let mut rejected = 0usize;
+    for song in songs {
+        if !song_accepted(song, shelf, &takes_outside) {
+            rejected += 1;
+            continue;
+        }
+        let id = state::pinned_track(song);
+        if holds(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        accepted.push((id, carried_track(song).cloned()));
+    }
+    let needs_songs = accepted.iter().all(|(_, track)| track.is_some())
+        || accepted.iter().any(|(id, _)| id.is_outside());
+    let addition = match needs_songs {
+        true => Addition::Songs(
+            accepted
+                .into_iter()
+                .map(|(id, track)| {
+                    track.unwrap_or_else(|| Track {
+                        id: Some(id),
+                        ..Track::default()
+                    })
+                })
+                .collect(),
+        ),
+        false => Addition::Tracks(accepted.into_iter().map(|(id, _)| id).collect()),
+    };
+    PlaylistDrop { addition, rejected }
+}
+
+#[cfg(test)]
+mod tests {
+    use music::{Track, TrackId};
+    use state::{Addition, Shelf};
+    use ui::{Pin, PinKind};
+
+    use crate::shared::pins::Pinned as _;
+
+    use super::{prepare_playlist_drop, song_accepted};
+
+    fn song(id: TrackId, name: &str) -> Pin {
+        Track {
+            id: Some(id),
+            name: name.into(),
+            album: format!("Album {name}").into(),
+            playable: true,
+            ..Track::default()
+        }
+        .pin()
+        .expect("a song with an id produces a pin")
+    }
+
+    #[test]
+    fn streaming_playlist_drop_keeps_outside_metadata_order_and_counts_rejections() {
+        let native = song(TrackId::Provider("p-1".into()), "Native");
+        let outside = song(TrackId::outside("youtube", "yt-1"), "Outside");
+        let unsupported_outside = song(TrackId::outside("soundcloud", "sc-1"), "SoundCloud");
+        let local = song(TrackId::Local("local-1".into()), "Local");
+        let already_held = song(TrackId::Provider("held".into()), "Held");
+
+        let drop = prepare_playlist_drop(
+            &[
+                outside.clone(),
+                local,
+                native,
+                outside,
+                unsupported_outside,
+                already_held,
+            ],
+            Shelf::Streaming,
+            |service| service == "youtube",
+            |id| matches!(id, TrackId::Provider(text) if text == "held"),
+        );
+
+        assert_eq!(drop.rejected, 2);
+        let Addition::Songs(tracks) = drop.addition else {
+            panic!("expected full track metadata to be preserved in Addition::Songs");
+        };
+        let names: Vec<_> = tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Outside", "Native"]);
+        assert_eq!(tracks[0].album.as_ref(), "Album Outside");
+        assert_eq!(tracks[1].album.as_ref(), "Album Native");
+    }
+
+    #[test]
+    fn local_playlist_rejects_streaming_and_outside_songs() {
+        let local = song(TrackId::Local("local-1".into()), "Local");
+        let native = song(TrackId::Provider("p-1".into()), "Native");
+        let outside = song(TrackId::outside("youtube", "yt-1"), "Outside");
+
+        assert!(song_accepted(&local, Shelf::Local, |_| true));
+        assert!(!song_accepted(&native, Shelf::Local, |_| true));
+        assert!(!song_accepted(&outside, Shelf::Local, |_| true));
+
+        let bare_outside = Pin::new(PinKind::Song, "outside:youtube:yt-1", "Bare");
+        assert!(
+            !song_accepted(&bare_outside, Shelf::Streaming, |s| s == "youtube"),
+            "an outside song without full metadata cannot be added to a playlist"
+        );
     }
 }

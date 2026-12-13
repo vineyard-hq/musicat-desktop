@@ -12,6 +12,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 
+- Use keyboard shortcuts to open Home, Recents, library pages and Radio.
+- Show a local song in its folder from the song page.
+- Drag selected songs together into a playlist or the queue.
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Search from the title bar and press Enter to browse results by song, artist, album or playlist.
 - Clear all recent searches with one click.
@@ -65,6 +68,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Single-word searches return results faster in large music libraries.
 - Quick search shows fewer repeat recordings and a wider mix of albums when you search for an artist.
 - The taller search bar stays centered in the window as you switch tabs, with its icon and text on the left.
+- Settings previews show the current song or the last song you played.
+- Open pages from compact sidebar covers and start playback from their menus.
+- The playlist editor gives the name and description more room beside the cover.
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.
 - Quick search gives songs and albums by the artist you searched for priority over unrelated results.
@@ -97,6 +103,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Undoing a playlist removal keeps the songs in their original positions.
+- Hide Remove Cover for generated Musicat playlist artwork.
+- Artist and song pages hide empty biography sections.
+- Window corners stay rounded on GNOME when the desktop leaves the frame to Musicat.
+- Restarting Musicat after reshuffling no longer adds extra copies of songs to the queue.
+- Musicat explains when a song or an entire selection is unavailable to stream.
+- Adding songs already in a local playlist no longer inflates its song count.
 - Search puts an exact artist name ahead of an equally ranked song with the same title.
 - Changing a search clears the previous results while the new ones load.
 - Escape closes Settings on the first press, and the keyboard works in Settings as soon as it opens.

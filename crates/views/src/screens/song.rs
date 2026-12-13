@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
@@ -5,14 +7,15 @@ use gpui::{
     SharedString, WeakEntity, Window, div, px,
 };
 use i18n::t;
-use music::{Credit, CreditSection, ItemId, Lyrics, Track};
+use music::features::ArtistBios;
+use music::{ArtistProfile, Credit, CreditSection, ItemId, Lyrics, Track};
 use router::{Destination, Link as _};
 use state::{
     LyricsState, Outcome, Peek, Playback, Shelf, SongDetail, SongPageChanged, Sonora, Spot, Toasts,
 };
 use ui::{
-    ActiveTheme as _, Avatar, Button, Fact, Glowing as _, InfoCard, Initials, Label, Popup,
-    Scrollbar, Skeleton, Tails as _, Text, clock,
+    ActiveTheme as _, Avatar, Button, Fact, Glowing as _, InfoCard, Initials, InlineLink,
+    InlineLinks, Label, Popup, Scrollbar, Skeleton, Tails as _, Text, clock,
 };
 
 use crate::shared::about::{AboutArtist, about_modal};
@@ -26,7 +29,7 @@ use crate::shared::hero::{
 use crate::shared::menus::ItemMenu;
 use crate::shared::page::Page;
 use crate::shared::pins::Pinned as _;
-use crate::shared::shelved::Shelved;
+use crate::shared::shelved::{Shelved, routed};
 use crate::shared::trouble;
 
 const PANEL: Pixels = px(300.);
@@ -148,12 +151,15 @@ impl SongView {
         let cover = self.cover(track, cx);
         let release = self.release_label(track, cx);
 
-        let mut meta = HeroMetaStrip::new().item(ui::InlineLinks::artists(
+        let mut meta = HeroMetaStrip::new().item(InlineLinks::artists(
             "song-artists",
             &track.artist_refs,
             track.artists.clone(),
             theme.muted_foreground,
         ));
+        if let Some(album) = self.album_link(track, cx) {
+            meta = meta.item(album);
+        }
         if let Some(release) = release {
             meta = meta.text(release);
         }
@@ -169,16 +175,7 @@ impl SongView {
                 vec![track.clone()],
                 self.playback.clone(),
             ))
-            .when_some(track.album_id.clone(), |this, album_id| {
-                this.child(
-                    Button::new("open-album")
-                        .label(t!("song-view-album"))
-                        .outline()
-                        .on_click(move |_, _, cx| {
-                            router::navigate(Destination::Album(album_id.text().into()), cx);
-                        }),
-                )
-            })
+            .children(Self::reveal_button(track))
             .when(
                 Sonora::global(cx).settings.read(cx).lyrics_enabled(),
                 |this| this.child(self.copy_lyrics_button(cx)),
@@ -217,6 +214,39 @@ impl SongView {
                 .ok();
             })
             .into_any_element()
+    }
+
+    /// The song's album on the hero's meta line, linked to its page when the provider names one.
+    /// `None` for a song on no album.
+    fn album_link(&self, track: &Track, cx: &Context<Self>) -> Option<InlineLinks> {
+        let album_name = self
+            .detail
+            .read(cx)
+            .album()
+            .map(|detail| detail.album.name.as_str());
+        let (name, id) = album_link_info(album_name, track).or_else(|| {
+            let id = track.album_id.as_ref()?;
+            Some((t!("song-view-album").to_string(), Some(id.text().into())))
+        })?;
+        let link = InlineLink::new(name.clone(), id);
+        Some(
+            InlineLinks::new("song-album", [link], name, cx.theme().muted_foreground)
+                .on_click(|id, cx| router::navigate(Destination::Album(id), cx))
+                .on_rest(|id, resting, cx| rest(Peek::Album(routed(&id)), Spot::Link, resting, cx)),
+        )
+    }
+
+    /// The button that shows a local song's file in the system's file manager. `None` for a song
+    /// that is not a file on disk.
+    fn reveal_button(track: &Track) -> Option<Button> {
+        let path = local_reveal_path(track)?.to_owned();
+        Some(
+            Button::new("song-reveal")
+                .outline()
+                .icon("icons/folder-open.svg")
+                .label(t!("song-show-in-folder"))
+                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+        )
     }
 
     fn copy_lyrics_button(&self, cx: &Context<Self>) -> Button {
@@ -601,9 +631,20 @@ impl SongView {
             .into_any_element()
     }
 
+    /// The About the artist card, left out when the song's provider keeps no biographies.
     fn artist_profile(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let detail = self.detail.read(cx);
         let artist = detail.artist()?;
+        let has_bios = Shelf::of_track(detail.id()?).is_some_and(|shelf| {
+            Sonora::global(cx)
+                .session
+                .read(cx)
+                .features_of(shelf)
+                .has::<ArtistBios>()
+        });
+        if !show_song_artist_profile(has_bios, artist) {
+            return None;
+        }
 
         Some(
             AboutArtist::new("song-artist-profile", artist.name.clone())
@@ -915,4 +956,127 @@ fn role_label(role: &str) -> String {
         _ => return role.to_owned(),
     };
     i18n::lookup(key, None).to_string()
+}
+
+/// The album name and optional route id for the song hero's meta line, or `None` when the song
+/// names no album.
+fn album_link_info(
+    album_name: Option<&str>,
+    track: &Track,
+) -> Option<(String, Option<SharedString>)> {
+    let name = album_name
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| track.album.to_string());
+    if name.trim().is_empty() {
+        return None;
+    }
+    let id = track.album_id.as_ref().map(|id| id.text().into());
+    Some((name, id))
+}
+
+/// The local file path to reveal in the system's file manager, or `None` for any track that is not
+/// a local file on disk (such as streaming tracks, outside songs, stations or managed downloads).
+fn local_reveal_path(track: &Track) -> Option<&Path> {
+    track.id.as_ref()?.local()
+}
+
+/// Whether the song page's About the artist card has anything to show: the provider keeps
+/// biographies, or the artist profile already carries one.
+fn show_song_artist_profile(has_bios: bool, artist: &ArtistProfile) -> bool {
+    has_bios
+        || artist
+            .biography
+            .as_deref()
+            .is_some_and(|biography| !biography.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use music::TrackId;
+
+    use super::*;
+
+    #[test]
+    fn reveal_path_accepts_non_ascii_and_missing_local_files() {
+        let missing = PathBuf::from("/music/Björk/Homogenic/01 Jóga (missing).flac");
+        let track = Track {
+            id: Some(TrackId::Local(missing.clone())),
+            ..Default::default()
+        };
+        assert_eq!(local_reveal_path(&track), Some(missing.as_path()));
+    }
+
+    #[test]
+    fn reveal_path_rejects_streaming_outside_and_station_tracks() {
+        let streaming = Track {
+            id: Some(TrackId::Provider("track-123".to_owned())),
+            cover: Some("file:///tmp/cache/cover.jpg".into()),
+            ..Default::default()
+        };
+        let outside = Track {
+            id: Some(TrackId::outside("youtube", "dQw4w9WgXcQ")),
+            ..Default::default()
+        };
+        let station = Track {
+            id: Some(TrackId::Station(
+                "https://stream.example.test/radio".to_owned(),
+            )),
+            ..Default::default()
+        };
+        let without_id = Track::default();
+
+        assert_eq!(local_reveal_path(&streaming), None);
+        assert_eq!(local_reveal_path(&outside), None);
+        assert_eq!(local_reveal_path(&station), None);
+        assert_eq!(local_reveal_path(&without_id), None);
+    }
+
+    #[test]
+    fn song_artist_profile_hides_when_provider_lacks_bios_and_bio_is_empty() {
+        let empty = ArtistProfile {
+            name: "Local Artist".to_owned(),
+            ..Default::default()
+        };
+        let with_bio = ArtistProfile {
+            name: "Outside Artist".to_owned(),
+            biography: Some("Short biography".to_owned()),
+            ..Default::default()
+        };
+
+        assert!(!show_song_artist_profile(false, &empty));
+        assert!(show_song_artist_profile(true, &empty));
+        assert!(show_song_artist_profile(false, &with_bio));
+    }
+
+    #[test]
+    fn album_link_prefers_album_detail_and_preserves_route_id() {
+        let track = Track {
+            album: "Track Album".into(),
+            album_id: Some(ItemId::provider("album-42")),
+            ..Default::default()
+        };
+        assert_eq!(
+            album_link_info(Some("Detail Album"), &track),
+            Some((
+                "Detail Album".to_owned(),
+                Some(SharedString::from("album-42"))
+            ))
+        );
+        assert_eq!(
+            album_link_info(None, &track),
+            Some((
+                "Track Album".to_owned(),
+                Some(SharedString::from("album-42"))
+            ))
+        );
+
+        let blank = Track {
+            album: "   ".into(),
+            ..Default::default()
+        };
+        assert_eq!(album_link_info(None, &blank), None);
+    }
 }

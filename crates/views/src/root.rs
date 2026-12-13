@@ -1,14 +1,16 @@
 use gpui::{AnyView, Context, Entity, MouseButton, NavigationDirection, Render, Task};
 use gpui::{App, Font, FontFallbacks, SharedString, StyleRefinement, font, prelude::*};
-use gpui::{FocusHandle, Pixels, Window, deferred, div};
+use gpui::{FocusHandle, KeyContext, Pixels, Window, deferred, div};
 use input::{
-    CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenFilter, OpenSearch,
-    OpenSettings, Refresh, ShowMembers, ToggleFullscreen, ToggleLyrics, TogglePowerbar,
-    ToggleQueue, ToggleWindowFullscreen, ZoomWindow,
+    COVER_VIEWER_CONTEXT, CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenAlbums,
+    OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenRadio, OpenSearch,
+    OpenSettings, OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers,
+    ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleWindowFullscreen,
+    ZoomWindow,
 };
 use music::TrackId;
 use music::features::Playcounts;
-use router::{Destination, NavigationEvent, back, forward, navigate};
+use router::{Destination, LibraryTab, NavigationEvent, back, forward, navigate};
 use state::{
     ArtistDetail, BrowsePage, Detail, FolderShuffle, GenreDetails, Genres, HistoryState, Home, Io,
     Library, LibraryState, Network, Playback, Profile, Queue, Reconnected, SYSTEM_FONT, Scan,
@@ -17,8 +19,8 @@ use state::{
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ui::WindowFrame;
 use ui::{
-    ActiveTheme as _, Dismiss, Entrance, FocusAfterFrame as _, INPUT_CONTEXT, Look, Springs,
-    Sprung, Stillness, Theme, ThemeKind, Themed, clear_listing,
+    ActiveTheme as _, Dismiss, Entrance, FORM_CONTEXT, FocusAfterFrame as _, INPUT_CONTEXT, Look,
+    Springs, Sprung, Stillness, Theme, ThemeKind, Themed, clear_listing,
 };
 
 use crate::chrome::{
@@ -32,6 +34,7 @@ use crate::screens::settings::SettingsModal;
 use crate::shared::ambient::{self, Ambient};
 use crate::shared::confirm::Confirm;
 use crate::shared::menus::CardMenu;
+use crate::shared::nav::any_stations;
 use crate::shared::playlist_editor::PlaylistEditor;
 use crate::shared::powerbar::{Powerbar, PowerbarEvent};
 use crate::shared::profile::ProfileDialog;
@@ -635,6 +638,22 @@ impl Root {
         navigate(Destination::Search, cx);
         self.pending = Some(Focus::Search);
         cx.notify();
+    }
+
+    /// Navigates to a top-level page from a keyboard shortcut, unless sign-in or a modal has
+    /// the window, or Radio has no stations to show.
+    fn open_page(&self, destination: Destination, window: &Window, cx: &mut Context<Self>) {
+        if !can_open_page(
+            self.signing_in,
+            self.screens.settings_open,
+            &window.context_stack(),
+        ) {
+            return;
+        }
+        if destination == Destination::Radio && !any_stations(cx) {
+            return;
+        }
+        navigate(destination, cx);
     }
 
     /// An empty submission clears the current results. From another page it returns to the
@@ -1868,6 +1887,27 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &OpenFilter, window, cx| this.open_filter(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSearch, _, cx| this.open_search(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
+            .on_action(cx.listener(|this, _: &OpenHome, window, cx| {
+                this.open_page(Destination::Home, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenHistory, window, cx| {
+                this.open_page(Destination::History, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenSongs, window, cx| {
+                this.open_page(Destination::Library(LibraryTab::Songs), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenAlbums, window, cx| {
+                this.open_page(Destination::Library(LibraryTab::Albums), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenArtists, window, cx| {
+                this.open_page(Destination::Library(LibraryTab::Artists), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenPlaylists, window, cx| {
+                this.open_page(Destination::Library(LibraryTab::Playlists), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenRadio, window, cx| {
+                this.open_page(Destination::Radio, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(|this, _: &ToggleFullscreen, _, cx| this.toggle_fullscreen(cx)))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
@@ -1926,6 +1966,21 @@ impl Render for Root {
         let root = root.child(WindowFrame::new());
         root
     }
+}
+
+/// Whether a page navigation shortcut may run: not during sign-in, not while settings are
+/// open, and not while a modal, form, quick search or cover viewer holds focus.
+fn can_open_page(signing_in: bool, settings_open: bool, contexts: &[KeyContext]) -> bool {
+    if signing_in || settings_open {
+        return false;
+    }
+    !contexts.iter().any(|context| {
+        context.contains(INPUT_CONTEXT)
+            || context.contains(FORM_CONTEXT)
+            || context.contains(SETTINGS_CONTEXT)
+            || context.contains(POWERBAR_CONTEXT)
+            || context.contains(COVER_VIEWER_CONTEXT)
+    })
 }
 
 /// Whether the welcome stands in for the app: signed out, a sign-in that failed, or any session
@@ -2010,5 +2065,31 @@ mod tests {
             true,
             false
         ));
+    }
+
+    fn contexts(names: &[&str]) -> Vec<KeyContext> {
+        names
+            .iter()
+            .map(|name| KeyContext::parse(name).expect("a valid context name"))
+            .collect()
+    }
+
+    #[test]
+    fn page_shortcuts_respect_sign_in_and_modal_focus() {
+        assert!(can_open_page(false, false, &contexts(&["Workspace"])));
+        assert!(!can_open_page(true, false, &contexts(&["Workspace"])));
+        assert!(!can_open_page(false, true, &contexts(&["Workspace"])));
+        for modal in [
+            INPUT_CONTEXT,
+            FORM_CONTEXT,
+            SETTINGS_CONTEXT,
+            POWERBAR_CONTEXT,
+            COVER_VIEWER_CONTEXT,
+        ] {
+            assert!(
+                !can_open_page(false, false, &contexts(&["Workspace", modal])),
+                "page shortcut should be blocked under {modal}"
+            );
+        }
     }
 }

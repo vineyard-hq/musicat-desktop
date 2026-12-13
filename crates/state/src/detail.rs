@@ -83,6 +83,68 @@ impl Reorder {
     }
 }
 
+/// The rows a playlist page leaves out while their removal waits for its toast to go, each
+/// with the place it had among the rows still shown when it left.
+#[derive(Default)]
+struct Withheld(Vec<(usize, Track)>);
+
+impl Withheld {
+    /// Whether no rows are currently held back on the page.
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Appends `rows` to `shown`, keeping back the ones whose track `hidden` names.
+    fn keep_back(
+        &mut self,
+        shown: &mut Vec<Track>,
+        rows: impl IntoIterator<Item = Track>,
+        hidden: &HashSet<TrackId>,
+    ) {
+        for row in rows {
+            match row.id.as_ref().is_some_and(|id| hidden.contains(id)) {
+                true => self.0.push((shown.len(), row)),
+                false => shown.push(row),
+            }
+        }
+    }
+
+    /// Puts the kept-back rows of `tracks` into `shown` where they were. Every row goes back,
+    /// the last one kept back first so each place counts the rows it was counted with, and the
+    /// rows of other tracks are then kept back again from the whole list. A place past the end
+    /// of `shown`, left by rows that went since, lands at the end.
+    fn restore(&mut self, shown: &mut Vec<Track>, tracks: &HashSet<TrackId>) {
+        self.settle(shown, tracks, false);
+    }
+
+    /// Rebuild positions before dropping rows. A later removal may have hidden a row
+    /// before an earlier one, changing the index where Undo should put it back.
+    fn settle(&mut self, shown: &mut Vec<Track>, tracks: &HashSet<TrackId>, dropped: bool) {
+        if dropped
+            && self
+                .0
+                .iter()
+                .all(|(_, row)| row.id.as_ref().is_some_and(|id| tracks.contains(id)))
+        {
+            self.0.clear();
+            shown.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
+            return;
+        }
+        let mut still = HashSet::new();
+        for (place, row) in self.0.drain(..).rev() {
+            if let Some(id) = row.id.as_ref().filter(|id| !tracks.contains(*id)) {
+                still.insert(id.clone());
+            }
+            shown.insert(place.min(shown.len()), row);
+        }
+        let mut rows = std::mem::take(shown);
+        if dropped {
+            rows.retain(|row| !row.id.as_ref().is_some_and(|id| tracks.contains(id)));
+        }
+        self.keep_back(shown, rows, &still);
+    }
+}
+
 pub struct Header {
     pub kind: Collection,
     /// What kind of release an album is, `None` for a playlist.
@@ -121,6 +183,8 @@ pub struct Detail {
     album: Option<Album>,
     playlist: Option<Playlist>,
     tracks: Vec<Track>,
+    /// Rows of the playlist left out of `tracks` while an Undo can still bring them back.
+    withheld: Withheld,
     continuation: Option<String>,
     playlist_revision: Option<Vec<u8>>,
     also_like: Vec<Album>,
@@ -281,12 +345,36 @@ impl Detail {
             LibraryEvent::ReorderFailed(playlist) if this.id.as_ref() == Some(playlist) => {
                 this.load(Collection::Playlist, playlist.clone(), false, cx);
             }
+            LibraryEvent::TracksHeld { playlist, tracks } if this.id.as_ref() == Some(playlist) => {
+                let held: HashSet<TrackId> = tracks.iter().cloned().collect();
+                let rows = std::mem::take(&mut this.tracks);
+                this.withheld.keep_back(&mut this.tracks, rows, &held);
+                this.sync_unlisted_count(playlist, cx);
+                cx.notify();
+            }
+            LibraryEvent::TracksRestored { playlist, tracks }
+                if this.id.as_ref() == Some(playlist) =>
+            {
+                let restored: HashSet<TrackId> = tracks.iter().cloned().collect();
+                this.withheld.restore(&mut this.tracks, &restored);
+                this.sync_unlisted_count(playlist, cx);
+                this.keep_complete(cx);
+                cx.notify();
+            }
             LibraryEvent::TracksDropped { playlist, tracks }
                 if this.id.as_ref() == Some(playlist) =>
             {
-                let dropped: HashSet<&TrackId> = tracks.iter().collect();
-                this.tracks
-                    .retain(|shown| !shown.id.as_ref().is_some_and(|id| dropped.contains(id)));
+                let dropped: HashSet<TrackId> = tracks.iter().cloned().collect();
+                this.withheld.settle(&mut this.tracks, &dropped, true);
+                this.playlist_revision = None;
+                if let Some(page) = this.playlist.as_mut() {
+                    page.revision = None;
+                }
+                this.sync_unlisted_count(playlist, cx);
+                if this.withheld.is_empty() && this.playlist_tracks_complete() {
+                    this.loading_kept = Kept::playlist(this.session.read(cx), playlist);
+                    this.keep_complete(cx);
+                }
                 cx.notify();
             }
             LibraryEvent::TracksHidden(ids) => {
@@ -359,6 +447,7 @@ impl Detail {
             album: None,
             playlist: None,
             tracks: Vec::new(),
+            withheld: Withheld::default(),
             continuation: None,
             playlist_revision: None,
             also_like: Vec::new(),
@@ -496,7 +585,7 @@ impl Detail {
                 this.request = None;
                 match loaded {
                     Ok((tracks, continuation)) => {
-                        this.tracks.extend(tracks);
+                        this.take_rows(tracks, cx);
                         this.continuation = continuation;
                         if let Some(playlist) = this.playlist.as_mut()
                             && playlist.track_count < this.tracks.len() as u32
@@ -884,24 +973,33 @@ impl Detail {
         self.kept_listed = page.listed;
         let mut playlist = page.playlist;
         playlist.cover = self.playlist_cover(&playlist, cx);
+        playlist.track_count = self.library.read(cx).adjusted_playlist_count(
+            &playlist.id,
+            playlist.track_count,
+            Some(&page.tracks),
+        );
         self.header = Some(playlist_header(&playlist));
         self.playlist = Some(playlist);
-        self.tracks = page.tracks;
+        self.tracks.clear();
+        self.withheld = Withheld::default();
+        self.take_rows(page.tracks, cx);
         self.continuation = None;
         self.loaded = true;
     }
 
     /// Keeps the open playlist for the next visit once every row of it came from the provider,
-    /// through the handle its load started with.
+    /// through the handle its load started with. A page with rows held back from the provider
+    /// waits until those rows are either restored or confirmed dropped.
     fn keep_complete(&self, cx: &App) {
-        if !self.playlist_tracks_complete() {
+        if !self.playlist_tracks_complete() || !self.withheld.is_empty() {
             return;
         }
         let (Some(kept), Some(playlist)) = (self.loading_kept.clone(), self.playlist.clone())
         else {
             return;
         };
-        if self.id.as_ref() != Some(&playlist.id) {
+        if self.id.as_ref() != Some(&playlist.id) || self.library.read(cx).reordering(&playlist.id)
+        {
             return;
         }
         let page = KeptPlaylist {
@@ -1047,13 +1145,18 @@ impl Detail {
                     Ok(Some(detail)) => {
                         this.stale = false;
                         let synced = match &detail {
-                            Loaded::Playlist(playlist) => Some(playlist.playlist.clone()),
+                            Loaded::Playlist(playlist) => Some(playlist.clone()),
                             Loaded::Album(_) => None,
                         };
                         this.adopt(detail, cx);
                         if let Some(fresh) = synced {
-                            this.library
-                                .update(cx, |library, cx| library.sync_playlist(&fresh, cx));
+                            let complete = fresh
+                                .continuation
+                                .is_none()
+                                .then_some(fresh.tracks.as_slice());
+                            this.library.update(cx, |library, cx| {
+                                library.sync_playlist_tracks(&fresh.playlist, complete, cx)
+                            });
                         }
                         this.keep_complete(cx);
                     }
@@ -1090,11 +1193,38 @@ impl Detail {
         if self.tracks.is_empty() {
             let mut playlist = batch.playlist;
             playlist.cover = self.playlist_cover(&playlist, cx);
+            playlist.track_count = self.library.read(cx).adjusted_playlist_count(
+                &playlist.id,
+                playlist.track_count,
+                None,
+            );
             self.header = Some(playlist_header(&playlist));
             self.playlist = Some(playlist);
         }
-        self.tracks.extend(batch.tracks);
+        self.take_rows(batch.tracks, cx);
         cx.notify();
+    }
+
+    /// Appends rows the provider listed for the playlist on the page, leaving out the ones
+    /// whose removal waits for its toast to go.
+    fn take_rows(&mut self, rows: impl IntoIterator<Item = Track>, cx: &App) {
+        let hidden = match self.id.as_ref() {
+            Some(id) => self.library.read(cx).withheld(id),
+            None => HashSet::new(),
+        };
+        self.withheld.keep_back(&mut self.tracks, rows, &hidden);
+    }
+
+    /// Keeps the header count of a playlist not listed in the library in step with `tracks`
+    /// once the whole list is loaded.
+    fn sync_unlisted_count(&mut self, id: &ItemId, cx: &App) {
+        if self.continuation.is_some() || self.library.read(cx).playlist(id).is_some() {
+            return;
+        }
+        if let Some(playlist) = self.playlist.as_mut() {
+            playlist.track_count = self.tracks.len() as u32;
+            self.header = Some(playlist_header(playlist));
+        }
     }
 
     /// Reuses a library cover or disk mosaic when the provider's playlist has no usable cover.
@@ -1182,12 +1312,23 @@ impl Detail {
             Loaded::Playlist(detail) => {
                 let mut playlist = detail.playlist.clone();
                 playlist.cover = self.playlist_cover(&playlist, cx);
+                let complete = detail
+                    .continuation
+                    .is_none()
+                    .then_some(detail.tracks.as_slice());
+                playlist.track_count = self.library.read(cx).adjusted_playlist_count(
+                    &playlist.id,
+                    playlist.track_count,
+                    complete,
+                );
                 if playlist.cover.is_none() {
                     self.paint_mosaic(&playlist, &detail.tracks, cx);
                 }
                 self.header = Some(playlist_header(&playlist));
                 self.playlist = Some(playlist);
-                self.tracks = detail.tracks.clone();
+                self.tracks.clear();
+                self.withheld = Withheld::default();
+                self.take_rows(detail.tracks.iter().cloned(), cx);
                 self.continuation = detail.continuation.clone();
                 self.playlist_revision.clone_from(&detail.playlist.revision);
             }
@@ -1214,6 +1355,7 @@ impl Detail {
         self.album = None;
         self.playlist = None;
         self.tracks.clear();
+        self.withheld = Withheld::default();
         self.continuation = None;
         self.playlist_revision = None;
         self.also_like.clear();
@@ -1408,6 +1550,7 @@ mod tests {
             blend: false,
             public: false,
             cover: None,
+            cover_origin: music::CoverOrigin::Unknown,
             track_count: 3,
             modified_at: None,
             read_only: false,
@@ -1441,5 +1584,120 @@ mod tests {
         let mut shared = playlist(false);
         shared.collaborative = true;
         assert_eq!(Reorder::of(Some(&shared), true, true), Reorder::On);
+    }
+
+    #[test]
+    fn an_undone_removal_puts_rows_back_in_their_places_with_metadata() {
+        let outside = TrackId::outside("youtube", "video-1");
+        let row = |id: TrackId, name: &str| Track {
+            id: Some(id),
+            name: name.into(),
+            ..Default::default()
+        };
+        fn names(rows: &[Track]) -> Vec<&str> {
+            rows.iter().map(|row| row.name.as_str()).collect()
+        }
+        let set = |ids: &[TrackId]| ids.iter().cloned().collect();
+        let mut withheld = Withheld::default();
+        let mut shown = Vec::new();
+        let listed = vec![
+            row(TrackId::from("a"), "A"),
+            row(TrackId::from("b"), "B"),
+            row(outside.clone(), "Outside Cut"),
+            row(TrackId::from("d"), "D"),
+            row(TrackId::from("e"), "E"),
+            row(outside.clone(), "Outside Cut"),
+        ];
+        withheld.keep_back(&mut shown, listed, &set(std::slice::from_ref(&outside)));
+        assert_eq!(names(&shown), ["A", "B", "D", "E"]);
+        assert!(!withheld.is_empty());
+
+        // a second removal while the toast is up, counted from the rows left by the first
+        let rows = std::mem::take(&mut shown);
+        withheld.keep_back(
+            &mut shown,
+            rows,
+            &set(&[TrackId::from("a"), TrackId::from("e")]),
+        );
+        assert_eq!(names(&shown), ["B", "D"]);
+
+        // re-adding the first removed track alone puts both copies back with their metadata
+        withheld.restore(&mut shown, &set(std::slice::from_ref(&outside)));
+        assert_eq!(names(&shown), ["B", "Outside Cut", "D", "Outside Cut"]);
+        assert_eq!(shown[1].id.as_ref(), Some(&outside));
+
+        withheld.restore(&mut shown, &set(&[TrackId::from("a"), TrackId::from("e")]));
+        assert_eq!(
+            names(&shown),
+            ["A", "B", "Outside Cut", "D", "E", "Outside Cut"]
+        );
+        assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn forgetting_confirmed_rows_drops_only_them_from_withheld() {
+        let mut withheld = Withheld::default();
+        let mut shown = Vec::new();
+        let listed = ["a", "c", "b"].map(|id| Track {
+            id: Some(TrackId::from(id)),
+            name: id.into(),
+            ..Default::default()
+        });
+        withheld.keep_back(
+            &mut shown,
+            listed,
+            &[TrackId::from("c")].into_iter().collect(),
+        );
+        let remaining = std::mem::take(&mut shown);
+        withheld.keep_back(
+            &mut shown,
+            remaining,
+            &[TrackId::from("a")].into_iter().collect(),
+        );
+        assert_eq!(shown.len(), 1);
+
+        withheld.settle(
+            &mut shown,
+            &[TrackId::from("a")].into_iter().collect(),
+            true,
+        );
+        assert!(!withheld.is_empty());
+
+        withheld.restore(
+            &mut shown,
+            &[TrackId::from("a"), TrackId::from("c")]
+                .into_iter()
+                .collect(),
+        );
+        let ids: Vec<&str> = shown.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(ids, ["c", "b"]);
+        assert!(withheld.is_empty());
+    }
+
+    #[test]
+    fn held_and_restored_events_do_not_drop_kept_pages() {
+        let playlist = ItemId::provider("mix");
+        let track = TrackId::from("a");
+        assert_eq!(
+            edited(&LibraryEvent::TracksHeld {
+                playlist: playlist.clone(),
+                tracks: vec![track.clone()],
+            }),
+            None
+        );
+        assert_eq!(
+            edited(&LibraryEvent::TracksRestored {
+                playlist: playlist.clone(),
+                tracks: vec![track.clone()],
+            }),
+            None
+        );
+        assert_eq!(
+            edited(&LibraryEvent::TracksDropped {
+                playlist: playlist.clone(),
+                tracks: vec![track],
+            }),
+            Some(&playlist)
+        );
     }
 }
