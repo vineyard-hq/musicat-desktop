@@ -785,6 +785,23 @@ fn settle(current: &mut Option<Active>, join: Joined) -> bool {
     true
 }
 
+/// A short clip can finish before the engine wakes. Its first write was sent before
+/// the join on a separate channel, so publish that start before settling the end.
+fn flush_first_write(
+    written: &mut UnboundedReceiver<u32>,
+    cue: &Cue,
+    announcing: &mut Option<PlaybackEvent>,
+    events: &UnboundedSender<PlaybackEvent>,
+) {
+    while let Ok(generation) = written.try_recv() {
+        if generation == cue.generation()
+            && let Some(event) = announcing.take()
+        {
+            events.send(event).ok();
+        }
+    }
+}
+
 /// Applies an audio-thread join or failure to the engine's active load, ignoring stale reports from
 /// an earlier load even when its replacement shares the same track id.
 fn apply_join(
@@ -957,6 +974,7 @@ async fn engine_loop<F: Fetch>(
                 let before = current.clone();
                 // A join heard while a load is fetching comes from the decoder that load stopped.
                 if inflight.is_none() {
+                    flush_first_write(&mut written, &cue, &mut announcing, &events);
                     apply_join(&mut current, &mut segued, &mut announcing, &events, request, join);
                 }
                 if current != before {
@@ -2828,6 +2846,48 @@ mod tests {
             },
         ));
         assert_eq!(current, None);
+    }
+
+    #[test]
+    fn a_short_clip_starts_before_it_ends_even_when_both_events_are_ready() {
+        let (events, mut rx) = unbounded_channel();
+        let (cue, mut written) = Cue::new();
+        let request = music::PlayRequest::fresh();
+        let mut current = Some(active(1, "clip"));
+        let id = Some(TrackId::from("clip"));
+        let mut announcing = Some(PlaybackEvent::Playing {
+            id: id.clone(),
+            at: Duration::ZERO,
+        });
+        cue.arm();
+        cue.ready_while_paused();
+        cue.clear();
+        flush_first_write(&mut written, &cue, &mut announcing, &events);
+        assert!(rx.try_recv().is_err());
+        cue.arm();
+        cue.ready_while_paused();
+        flush_first_write(&mut written, &cue, &mut announcing, &events);
+        apply_join(
+            &mut current,
+            &mut None,
+            &mut announcing,
+            &events,
+            request,
+            Joined {
+                ended: active(1, "clip"),
+                next: None,
+                failure: None,
+            },
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            PlaybackEvent::Playing {
+                id: id.clone(),
+                at: Duration::ZERO
+            }
+        );
+        assert_eq!(rx.try_recv().unwrap(), PlaybackEvent::Ended { id, request });
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
