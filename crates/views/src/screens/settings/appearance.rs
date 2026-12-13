@@ -87,9 +87,11 @@ impl SettingsView {
     /// lists in its own face.
     fn typeface_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let chosen = self.settings.read(cx).font().to_owned();
-        let bundled = chosen == SYSTEM_FONT;
-        let current = match bundled {
-            true => t!("settings-typeface-system"),
+        let current = match chosen == SYSTEM_FONT {
+            true => t!(
+                "settings-typeface-current",
+                family = crate::root::default_family()
+            ),
             false => SharedString::from(chosen.clone()),
         };
 

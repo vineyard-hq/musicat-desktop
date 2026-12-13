@@ -177,6 +177,9 @@ home-from-library = From the library
 
 # powerbar (quick search)
 powerbar-title = Quick search
+powerbar-label = Search Musicat
+powerbar-shortcut = Search Musicat ({ $shortcut })
+powerbar-all = See all results for “{ $query }”
 powerbar-open = Open
 powerbar-queue = Queue
 powerbar-song = Go to song
@@ -186,6 +189,8 @@ search-placeholder = What do you want to listen to?
 search-browse = Browse
 search-press-enter = Press Enter to see every match
 search-submit = Search
+search-filter-all = All
+search-filters = Search filters
 search-open-link = Open link in Musicat
 search-recent = Recent searches
 search-forget = Remove from history
