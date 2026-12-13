@@ -5952,8 +5952,8 @@ impl Playback {
                 let artist_pages = crate::artist_cache::forget(Some(
                     crate::artist_cache::Scope::of(provider, &account),
                 ));
-                vault.shelf(provider).within(account).forget_cache();
                 self.remove(cx, move || {
+                    vault.shelf(provider).within(account).forget_cache();
                     pages();
                     artist_pages();
                 });

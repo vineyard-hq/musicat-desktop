@@ -108,6 +108,7 @@ toast-plan-refused = { $name } only plays music on a paid plan
 toast-plan-upgrade = See plans
 toast-restore-failed = { $name } could not sign back in, so Musicat carried on without it
 toast-sign-out-storage-failed = You’re still signed in because Musicat couldn’t save the cleanup request. Check your storage and try again.
+toast-download-clearing = Downloads are being cleared. Try again when cleanup finishes.
 toast-download-clear-failed = Musicat couldn’t save the request to remove downloads. Check your storage and try again.
 toast-sign-out-failed = { $name } could not be forgotten on this computer, so it may sign back in next time
 toast-session-invalidated = Your { $name } session was invalidated

@@ -366,14 +366,15 @@ impl Vault {
                     forget_folder(&aside)?;
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            // A previous detach may have succeeded before its directory sync failed.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => drop(purges),
             Err(_) => {
                 forget_folder(&folder)?;
                 drop(purges);
             }
         }
         #[cfg(unix)]
-        File::open(base)?.sync_all()?;
+        sync_existing_directory(base)?;
         if place == Place::Cache {
             *self.used.lock().unwrap_or_else(|held| held.into_inner()) = None;
         }
@@ -513,6 +514,11 @@ impl Vault {
         let mut purges = self.purges();
         *purges.entry(self.pinned.clone()).or_default() += 1;
         forget_folder(&self.pinned)?;
+        drop(purges);
+        #[cfg(unix)]
+        if let Some(parent) = self.pinned.parent() {
+            sync_existing_directory(parent)?;
+        }
         Ok(())
     }
 
@@ -2037,6 +2043,16 @@ fn scoped_folder_in(root: &Path, prk: &hkdf::Prk, provider: &str, scope: &str) -
         .into();
     let tag = hmac::sign(&key, scope.as_bytes());
     Some(root.join(format!("{provider}-{}", hex(&tag.as_ref()[..8]))))
+}
+
+/// A missing vault has no directory entries to flush. Propagate all other failures for retry.
+#[cfg(unix)]
+fn sync_existing_directory(path: &Path) -> io::Result<()> {
+    match File::open(path) {
+        Ok(dir) => dir.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Removes a cache or downloads folder, retrying briefly when a file inside is

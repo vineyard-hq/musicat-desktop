@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use identity::{Account, Attempt, Config, Pages, Problem};
-use music::vault::Vault;
 use music::{
     InputSource, MUSICAT_ACCOUNT, MediaKind, MusicProvider, PlaybackFactory, PromptSink,
     ProviderSession, SignIn, SignInFailure, SignInProblem, SignInPrompt,
@@ -298,36 +297,16 @@ impl MusicProvider for BrowserProvider {
         }
     }
 
-    /// Ends the account for this run, fences any playback write still in flight, and purges that
-    /// account's cached audio and downloads even when the keychain keeps its entry, which the
-    /// error reports. Trying again removes the entry once the keychain lets it.
+    /// Session has already journaled the exact audio owners. Do not select them again
+    /// from the keychain or let an audio retry prevent credential removal.
     fn try_sign_out(&self) -> Result<()> {
         self.library_sync.store(false, Ordering::Release);
-        let stored = Account::stored_id(&self.config);
-        let accounts = {
+        {
             let mut active = self.active();
             for fence in active.fences.drain(..) {
                 fence.store(true, Ordering::Release);
             }
-            let mut accounts = Vec::new();
-            if let Some(account) = active.account.take() {
-                accounts.push(account);
-            }
-            if let Some(account) = stored
-                && !accounts.contains(&account)
-            {
-                accounts.push(account);
-            }
-            accounts
-        };
-        if let Some(vault) = Vault::shared() {
-            for account in &accounts {
-                let Some(shelf) = vault.shelf(MUSICAT_ACCOUNT).for_account(account) else {
-                    continue;
-                };
-                shelf.try_forget_cache()?;
-                shelf.try_forget_downloads()?;
-            }
+            active.account = None;
         }
         self.purge_covers();
         Account::forget(&self.config)

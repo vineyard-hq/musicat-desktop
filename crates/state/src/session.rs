@@ -795,6 +795,10 @@ impl Session {
     }
 
     pub fn forget(&mut self, slug: &str, cx: &mut Context<Self>) {
+        // A replacement sign-in may have persisted its credential before the UI adopts it.
+        if self.is_pending() {
+            return;
+        }
         if self.local_only && slug == self.local_slug() {
             return self.sign_out(cx);
         }
@@ -807,9 +811,6 @@ impl Session {
         };
         if self.active == Some(index) {
             return self.sign_out(cx);
-        }
-        if self.awaiting == Some(index) {
-            self.cancel_sign_in(cx);
         }
         self.prepare_sign_out(index, false, cx);
     }
@@ -1020,6 +1021,10 @@ impl Session {
                 .playback
                 .as_ref()
                 .is_none_or(|playback| playback.downloads())
+    }
+
+    pub(crate) fn signing_out(&self) -> bool {
+        self.signing_out.is_some()
     }
 
     pub fn is_pending(&self) -> bool {
@@ -1523,6 +1528,10 @@ impl Session {
 
     /// Record the account cleanup before releasing its credentials.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        // A replacement sign-in may have persisted its credential before the UI adopts it.
+        if self.is_pending() {
+            return;
+        }
         if !self.local_only
             && let Some(index) = self.active.or(self.awaiting)
         {
@@ -1548,7 +1557,7 @@ impl Session {
         let sign_ins = self.sign_ins;
         let request = self
             .io
-            .spawn_blocking(move || crate::downloads::arm_accounts(&database, owners));
+            .spawn(crate::downloads::arm_accounts(database, owners));
         self.signing_out = Some(cx.spawn(async move |this, cx| {
             let result = join(request).await;
             this.update(cx, |this, cx| {

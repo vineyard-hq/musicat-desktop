@@ -357,6 +357,13 @@ fn migrate(connection: &Connection) -> Result<()> {
              UPDATE history_sync_pending SET attempted = 1;",
         )?;
         tx.commit()?;
+    } else {
+        // An older build can send a queued play between runs without recording the
+        // attempt, even after the column was added. Only this run's new pushes are known unsent.
+        connection.execute(
+            "UPDATE history_sync_pending SET attempted = 1 WHERE kind = 'push' AND attempted = 0",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -395,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn only_pre_upgrade_requests_have_unknown_delivery() {
+    fn pushes_from_an_older_client_after_upgrade_also_have_unknown_delivery() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE downloads (track TEXT);
@@ -405,7 +412,7 @@ mod tests {
         .unwrap();
         migrate(&db).unwrap();
         db.execute(
-            "INSERT INTO history_sync_pending (kind) VALUES ('delete')",
+            "INSERT INTO history_sync_pending (kind) VALUES ('delete'), ('push')",
             [],
         )
         .unwrap();
@@ -417,7 +424,7 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(attempts, [true, false]);
+        assert_eq!(attempts, [true, false, true]);
     }
 
     /// An older state database without `downloads.track` upgrades cleanly, keeps its existing

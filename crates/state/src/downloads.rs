@@ -261,6 +261,8 @@ struct Entry {
     /// Whether the listener asked for this track on its own rather than as part of a set, which
     /// keeps it when the set goes.
     single: bool,
+    /// An explicit unpin during restore takes precedence over a stale standalone pin.
+    unpinned: bool,
     done: bool,
     /// When this download was enlisted (Unix seconds), for stable ordering of completed tracks.
     added_at: i64,
@@ -269,6 +271,16 @@ struct Entry {
     /// Persisted track metadata for a Musicat download so it stays accessible offline and under
     /// the Downloaded filter after a restart, even when the track was never liked.
     track: Option<Track>,
+}
+
+impl Entry {
+    /// A playlist may have enlisted the track while the stored list was unavailable.
+    fn merge_restored(&mut self, single: bool, track: Option<Track>) {
+        self.single |= single && !self.unpinned;
+        if self.track.is_none() {
+            self.track = track;
+        }
+    }
 }
 
 /// What a download toast names.
@@ -389,6 +401,7 @@ pub struct Downloads {
     fetching: HashMap<ItemId, Task<()>>,
     restore: Option<Task<()>>,
     clearing: Option<Task<()>>,
+    measure_after_clear: Option<Task<()>>,
     /// The pass rewriting downloads made before their provider kept plain files.
     unsealing: Option<Task<()>>,
     /// Whether that pass is owed after a sign-in, once there is an engine to run it through.
@@ -516,6 +529,7 @@ impl Downloads {
             fetching: HashMap::new(),
             restore: None,
             clearing: None,
+            measure_after_clear: None,
             unsealing: None,
             unsealed: false,
             owed: VecDeque::new(),
@@ -832,8 +846,20 @@ impl Downloads {
         })
     }
 
+    /// A request issued before publication would still carry the stamp being retired.
+    fn clearing_downloads(&self, cx: &mut Context<Self>) -> bool {
+        if self.clearing.is_none() && !self.session.read(cx).signing_out() {
+            return false;
+        }
+        Toasts::post(Toast::new(Outcome::Failed, "toast-download-clearing"), cx);
+        true
+    }
+
     /// Downloads tracks the listener picked one by one.
     pub fn download_tracks(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let Some(provider) = self.provider.clone() else {
             return;
         };
@@ -868,6 +894,9 @@ impl Downloads {
 
     /// Downloads an album whose tracks are already loaded.
     pub fn download_album(&mut self, detail: AlbumDetail, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let (id, set) = album_set(detail);
         Toasts::post(About::of(&set.head).started(), cx);
         self.download_set(Collection::Album, id, set, cx);
@@ -875,6 +904,9 @@ impl Downloads {
 
     /// Downloads a playlist whose tracks are already loaded.
     pub fn download_playlist(&mut self, detail: PlaylistDetail, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let (id, set) = playlist_set(detail);
         Toasts::post(About::of(&set.head).started(), cx);
         self.download_set(Collection::Playlist, id, set, cx);
@@ -882,6 +914,9 @@ impl Downloads {
 
     /// Downloads an album named from a menu, fetching its tracks first.
     pub fn download_album_by_id(&mut self, album: &Album, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&album.id)) else {
             return;
         };
@@ -919,6 +954,9 @@ impl Downloads {
     /// downloading as soon as it arrives, and every later page joins the download as it comes,
     /// so a long playlist does not wait for all of them.
     pub fn download_playlist_by_id(&mut self, playlist: &Playlist, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&playlist.id)) else {
             return;
         };
@@ -997,6 +1035,7 @@ impl Downloads {
         for id in &kept {
             if let Some(entry) = self.tracks.get_mut(id) {
                 entry.single = false;
+                entry.unpinned = true;
             }
             // no longer a download of its own, though its album or playlist keeps the file
             self.songs.remove(id);
@@ -1095,7 +1134,7 @@ impl Downloads {
         };
         let database = self.store.database.clone();
         let target = purge.clone();
-        let request = self.io.spawn_blocking(move || arm_purge(&database, purge));
+        let request = self.io.spawn(arm_purge(database, purge));
         self.clearing = Some(cx.spawn(async move |this, cx| {
             let result = join(request).await;
             this.update(cx, |this, cx| {
@@ -1120,10 +1159,26 @@ impl Downloads {
                         this.stamp = stamp_of(&this.store.database, provider);
                     }
                 }
-                this.playback
-                    .update(cx, |playback, cx| playback.measure_storage(cx));
+                this.measure_after_recovery(cx);
                 cx.emit(DownloadsChanged);
                 cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// The first handoff may fail. Measure once recovery has actually detached the audio.
+    fn measure_after_recovery(&mut self, cx: &mut Context<Self>) {
+        let dir = self.store.database.download_purges();
+        self.measure_after_clear = Some(cx.spawn(async move |this, cx| {
+            let mut delay = FIRST_RETRY;
+            while !fences().get(&dir).is_some_and(|state| state.recovered) {
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(MAX_RETRY);
+            }
+            this.update(cx, |this, cx| {
+                this.playback
+                    .update(cx, |playback, cx| playback.measure_storage(cx));
             })
             .ok();
         }));
@@ -1448,6 +1503,7 @@ impl Downloads {
                     id.clone(),
                     Entry {
                         single,
+                        unpinned: false,
                         done: false,
                         added_at: now(),
                         order,
@@ -1901,15 +1957,14 @@ impl Downloads {
                     let order = index as u64;
                     match this.tracks.get_mut(&id) {
                         Some(entry) => {
-                            if entry.track.is_none() {
-                                entry.track = track;
-                            }
+                            entry.merge_restored(single, track);
                         }
                         None => {
                             this.tracks.insert(
                                 id,
                                 Entry {
                                     single,
+                                    unpinned: false,
                                     done,
                                     added_at,
                                     order,
@@ -2036,7 +2091,7 @@ enum Removal {
 
 /// A sign-out can cover both the stored credential and a different live account.
 /// Publish them together so a failed write cannot leave a partially armed sign-out.
-pub(crate) fn arm_accounts(database: &Database, accounts: Vec<String>) -> Result<()> {
+pub(crate) async fn arm_accounts(database: Database, accounts: Vec<String>) -> Result<()> {
     arm_purge(
         database,
         PurgeScope::Musicat {
@@ -2044,11 +2099,12 @@ pub(crate) fn arm_accounts(database: &Database, accounts: Vec<String>) -> Result
             sign_out: true,
         },
     )
+    .await
 }
 
 /// Publication and retirement both require durable directory entries. Windows provides
 /// write-through moves, while Unix syncs the containing directory after each rename.
-fn move_marker(from: &Path, to: &Path) -> Result<()> {
+fn rename_marker(from: &Path, to: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
@@ -2064,8 +2120,17 @@ fn move_marker(from: &Path, to: &Path) -> Result<()> {
     }
     #[cfg(not(windows))]
     fs::rename(from, to)?;
+    Ok(())
+}
+
+fn move_marker(from: &Path, to: &Path) -> Result<()> {
+    rename_marker(from, to)?;
+    sync_journal(to.parent().context("missing journal directory")?)
+}
+
+fn sync_journal(_dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    fs::File::open(to.parent().context("missing journal directory")?)?.sync_all()?;
+    fs::File::open(_dir)?.sync_all()?;
     Ok(())
 }
 
@@ -2084,7 +2149,36 @@ fn retire_marker(path: &Path) -> Result<()> {
 }
 
 /// Publish before touching audio. Recovery can finish either phase without a running session.
-fn arm_purge(database: &Database, scope: PurgeScope) -> Result<()> {
+async fn arm_purge(database: Database, scope: PurgeScope) -> Result<()> {
+    let dir = database.download_purges();
+    let durable = join(tokio::task::spawn_blocking(move || {
+        publish_purge(&database, scope)
+    }))
+    .await?;
+    if !durable {
+        // A visible marker is committed. Keep the action pending until it is durable.
+        retry_storage(move || sync_journal(&dir).is_ok()).await;
+    }
+    Ok(())
+}
+
+/// Only errors before publication reject the request. A false result requires a sync retry.
+fn publish_purge(database: &Database, scope: PurgeScope) -> Result<bool> {
+    publish_with_sync(database, scope, sync_journal)
+}
+
+/// Keep post-rename sync failure distinct from a rejected request.
+fn publish_with_sync(
+    database: &Database,
+    scope: PurgeScope,
+    sync: impl FnOnce(&Path) -> Result<()>,
+) -> Result<bool> {
+    if let PurgeScope::Musicat { accounts, .. } = &scope {
+        anyhow::ensure!(
+            !accounts.is_empty() && accounts.iter().all(|id| !id.is_empty()),
+            "missing account for a download clear"
+        );
+    }
     let dir = database.download_purges();
     let audio = matches!(scope, PurgeScope::Musicat { .. } | PurgeScope::All);
     let extension = match audio {
@@ -2102,7 +2196,8 @@ fn arm_purge(database: &Database, scope: PurgeScope) -> Result<()> {
     file.as_file().sync_all()?;
     let staged = file.into_temp_path();
     let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
-    move_marker(&staged, &path)?;
+    sync_journal(&dir)?;
+    rename_marker(&staged, &path)?;
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
     if matches!(scope, PurgeScope::All) {
@@ -2113,15 +2208,20 @@ fn arm_purge(database: &Database, scope: PurgeScope) -> Result<()> {
     }
     state.recovered = false;
     drop(guard);
+    if let Err(error) = sync(&database.download_purges()) {
+        log::warn!("downloads: waiting for the published clear to sync: {error:#}");
+        return Ok(false);
+    }
     if audio && let Err(error) = advance_audio(&path, &scope, Vault::shared().as_ref()) {
         log::warn!("downloads: audio clear scheduled for retry: {error:#}");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Only the audio phase can remove files. The durable rename prevents a later list retry
 /// from clearing fresh audio after a successful handoff.
 fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) -> Result<PathBuf> {
+    sync_journal(path.parent().context("missing journal directory")?)?;
     scope.hand_off_audio(vault.context("vault is not available")?)?;
     let list = path.with_extension("json");
     move_marker(path, &list)?;
@@ -2666,7 +2766,7 @@ mod tests {
     }
 
     fn forget_provider(database: Database, provider: String) -> impl FnOnce() {
-        arm_purge(&database, PurgeScope::Provider(provider)).unwrap();
+        publish_purge(&database, PurgeScope::Provider(provider)).unwrap();
         move || {
             let _worker = download_io();
             run_pending(&database, None);
@@ -2674,10 +2774,61 @@ mod tests {
     }
 
     #[test]
-    fn journal_failure_leaves_the_current_account_writable() {
+    fn playlist_restore_preserves_a_pin_unless_explicitly_removed() {
+        let mut entry = Entry {
+            single: false,
+            unpinned: false,
+            done: false,
+            added_at: 0,
+            order: 0,
+            track: None,
+        };
+        entry.merge_restored(true, None);
+        assert!(entry.single);
+        entry.single = false;
+        entry.unpinned = true;
+        entry.merge_restored(true, None);
+        assert!(!entry.single);
+    }
+
+    #[test]
+    fn post_rename_sync_failure_fences_the_visible_clear_until_retry() {
+        let (_dir, db, store) = test_store();
+        store
+            .enlist("owner", &[("old".into(), true, None)])
+            .unwrap();
+        let before = stamp_of(&db, "owner");
+        let durable = publish_with_sync(&db, PurgeScope::Provider("owner".into()), |_| {
+            anyhow::bail!("injected directory sync failure")
+        })
+        .unwrap();
+        assert!(!durable);
+        assert_ne!(stamp_of(&db, "owner"), before);
+        assert!(!fences()[&db.download_purges()].recovered);
+        assert!(store.restore("owner").unwrap().tracks.is_empty());
+        assert_eq!(fs::read_dir(db.download_purges()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_account_cannot_publish_a_partial_sign_out() {
+        let (_dir, db, _) = test_store();
+        assert!(
+            arm_accounts(db.clone(), vec!["owner".into(), String::new()])
+                .await
+                .is_err()
+        );
+        assert!(!db.download_purges().exists());
+    }
+
+    #[tokio::test]
+    async fn journal_failure_leaves_the_current_account_writable() {
         let (_dir, db, store) = test_store();
         fs::write(db.download_purges(), b"blocked").unwrap();
-        assert!(arm_accounts(&db, vec!["owner".into()]).is_err());
+        assert!(
+            arm_accounts(db.clone(), vec!["owner".into()])
+                .await
+                .is_err()
+        );
         assert_eq!(stamp_of(&db, "owner"), Stamp::default());
         assert!(fences().get(&db.download_purges()).is_none());
         fs::remove_file(db.download_purges()).unwrap();
@@ -2738,7 +2889,7 @@ mod tests {
             BEGIN SELECT RAISE(ABORT, 'busy'); END;",
             )
             .unwrap();
-        arm_purge(&db, PurgeScope::Providers(vec!["a".into(), "b".into()])).unwrap();
+        publish_purge(&db, PurgeScope::Providers(vec!["a".into(), "b".into()])).unwrap();
         fences().remove(&db.download_purges());
         let (sent, mut attempted) = tokio::sync::mpsc::unbounded_channel();
         let worker = tokio::spawn(retry_storage(move || {
