@@ -12,7 +12,8 @@ YouTube Music as a guest. Only the Musicat account requires sign-in.
 | Screens, player controls and reusable widgets | [`views`](../crates/views/src) and [`ui`](../crates/ui/src) |
 | Sign-in and session restoration | [`identity`](../crates/identity/src) and [`state/src/session.rs`](../crates/state/src/session.rs) |
 | Playlists and library sync | [`musicat/src/api.rs`](../crates/musicat/src/api.rs) and [`library.rs`](../crates/musicat/src/api/library.rs) |
-| Search, recommendations and streams | [`youtube`](../crates/youtube/src) |
+| Title bar suggestions and search ranking | [`powerbar.rs`](../crates/views/src/shared/powerbar.rs) and [`search.rs`](../crates/state/src/search.rs) |
+| Catalogue search, recommendations and streams | [`youtube`](../crates/youtube/src) |
 | Queue order and playback | [`logic`](../crates/logic/src), [`state`](../crates/state/src), [`engine`](../crates/engine/src) and [`sound`](../crates/sound/src) |
 | Playback and history sync | [`music/src/sync.rs`](../crates/music/src/sync.rs), [`musicat/src/api/sync.rs`](../crates/musicat/src/api/sync.rs), [`state/src/history/sync.rs`](../crates/state/src/history/sync.rs) and [`state/src/playback/sync.rs`](../crates/state/src/playback/sync.rs) |
 
@@ -32,12 +33,10 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
    online. When offline, `BrowserProvider::offline_playback` opens a no-network scoped
    engine that plays only that account’s kept tracks. SoundCloud entries in saved playlists
    can be moved or removed but cannot be played.
-4. **Sign out.** The app confirms on a Musicat account, returns to the welcome screen and
-   sets the queue aside for that account. Explicit sign-out flips live and offline engine
-   write fences, purges that account’s vault cache and downloads (recording owed clears when
-   the vault is locked so they run on unlock), removes the keychain entry and arms SQLite
-   fences to purge its kept pages, artist cache and download lists even if keychain removal
-   fails. The browser session stays signed in.
+4. **Sign out.** After confirmation, [`Session`](../crates/state/src/session.rs) sets the
+   queue aside for that account and returns to the welcome screen. The app blocks further
+   writes from both playback engines. Cleanup continues even if keychain removal fails.
+   A locked vault clears the account’s audio on unlock. The browser session stays signed in.
 
 ## Offline playback, downloads and storage isolation
 
@@ -46,7 +45,7 @@ A signed-in Musicat session advertises `Keeps`, `Downloads` and `DownloadGap` (s
 encrypted in the vault under `musicat-account/<account id>`, with download lists in
 `state.sqlite` keyed to the same account scope, isolated from YouTube Music and other
 Musicat accounts. Both downloaded songs and fully cached played tracks (`cached_offline`)
-play offline without touching the network. On a Musicat session, storage usage,
+play offline. On a Musicat session, storage usage,
 `clear_cache` (and turning off Keep played tracks) and `remove_all` downloads operate under
 `StorageScope::Account`, leaving other accounts and services untouched.
 
@@ -64,10 +63,9 @@ owned Musicat playlists when `GET /me` reports `playlist_management` (names up t
 descriptions up to 500 UTF-16 units). Optional private covers require both
 `playlist_management` and `playlist_covers` (see [`covers.rs`](../crates/musicat/src/api/covers.rs)):
 the client centre-crops a local image (up to 40 MiB) to a 200–1024 px square WebP within
-2 MiB with metadata stripped, requests a single-use upload grant from the API, uploads the
-WebP directly to the validated HTTPS `*.r2.cloudflarestorage.com` URL (or loopback with a
-loopback API) without account credentials or redirects, and commits it against the current
-revision. When saving details and a cover together, details patch first and the cover step
+2 MiB with metadata stripped. It validates the temporary upload URL, sends the WebP
+without account credentials or redirects and attaches the upload to the playlist at
+the current revision. When saving details and a cover together, details patch first and the cover step
 uses the returned revision. Private covers are fetched from `GET /playlists/:id/cover`
 into a private per-session temporary cache that purges on sign-out, session replacement or
 exit; missing or failed covers fall back to the track mosaic. Musicat sidebar pins are
@@ -100,12 +98,13 @@ to local-only mode without deleting remote data.
   retrying. Pre-existing local plays are never uploaded.
 - **Playback state.** Uses a persistent random UUID v4 device ID in `state.sqlite` and
   compare-and-swap revisions (`GET`/`PUT`/`PATCH /playback`). On sign-in, reconnect or
-  toggle-on, a checkpoint from another device less than 24 hours old triggers an opt-in
-  **Continue on this device** toast that restores the queue (up to 20 past and 200 chosen
-  upcoming tracks) and seek position paused. Only intentional active playback writes back:
+  enabling sync, the app checks for a checkpoint from another device saved within the
+  last 24 hours. It offers **Continue on this device** once per checkpoint, provided
+  playback hasn’t started here. Accepting restores the queue (up to 20 past and 200
+  chosen upcoming tracks) and seek position, paused. Once playback starts, the app sends a
   full `PUT` on play start, track change or debounced (1.5 s) queue edits, and position
-  `PATCH` every ~25 s while playing and on pause or seek. Periodic and pause writes yield
-  on `409` conflicts instead of overwriting another device.
+  `PATCH` every ~25 s while playing and on pause or seek. If a position update conflicts
+  with another device’s progress, the client keeps the other device’s position.
 - **Exclusions.** Only eligible YouTube Music catalog tracks travel through sync; local
   files, radio stations, live streams, outside tracks, autoplay suggestions, playlist
   origins, private or credentialed artwork URLs and remote-steered sessions are excluded.

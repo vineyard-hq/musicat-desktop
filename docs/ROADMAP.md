@@ -19,10 +19,12 @@ for individual changes and the [desktop architecture](ARCHITECTURE.md) for how t
 | Action | Expected result |
 | --- | --- |
 | Sign in through the browser and restart Musicat | The app reopens your account without another prompt. |
-| Search for a song and start playback | The song plays without a Google sign-in. |
+| Type an artist’s name in the title bar, press Enter and filter by song | Quick search shows up to seven suggestions. A song from the results plays without a Google sign-in. |
+| Download a playlist, then edit it and wait for the new songs to download | In Offline mode, the playlist reflects the edits and the downloaded songs play. Clearing the playback cache leaves downloads playable. |
+| With sync enabled, play a song on one device and sign in on another | The second device offers **Continue on this device**. Accepting loads the queue and position paused. The play appears in history. |
 | Save the queue as a playlist and open it on a second device | The current song and upcoming songs appear in order, without duplicates or suggestions. |
 | Like a song, save an album and follow an artist | The same account shows all three after a refresh on another device. Artist links open the credited artist when an ID is available. |
-| Sign out and switch accounts | The second account sees its own library and queue. Signing back in on the original computer restores the first account’s queue. |
+| Sign out and switch accounts | Musicat asks before clearing downloads and cached data. The second account sees its own library, pins and queue. Signing back in on the original computer restores the first account’s queue. |
 
 ## Earlier builds
 
