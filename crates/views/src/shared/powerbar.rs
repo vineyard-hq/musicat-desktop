@@ -243,7 +243,12 @@ impl Powerbar {
         let search = self.search.read(cx);
         let hits = match self.recalling(cx) {
             true => recent(cx),
-            false => search.hits().iter().take(MAX_HITS).cloned().collect(),
+            false => {
+                let mut hits: Vec<_> = search.hits().iter().take(MAX_HITS).cloned().collect();
+                // Keep the ranked shortlist, with playlists after the music.
+                hits.sort_by_key(|hit| matches!(hit, Hit::Playlist(_)));
+                hits
+            }
         };
 
         // Never activate a different result when an answer replaces the selected suggestion.

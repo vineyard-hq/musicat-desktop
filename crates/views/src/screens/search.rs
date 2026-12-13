@@ -791,6 +791,8 @@ impl SearchView {
                 false => BEST_ART,
             };
         let me = cx.entity().downgrade();
+        let noun = kind.noun();
+        let meta = hit.meta(false);
         let card = cards::marked_local(Card::new("best", title), hit.marks_local(cx))
             .art(art)
             .cover(cover(hit))
@@ -802,19 +804,16 @@ impl SearchView {
                 Card::explicit,
             )
             .when(self.current(hit), |card| card.tint(theme.primary))
-            .eyebrow(kind.noun())
+            .eyebrow(noun.clone())
             .size(Text::Title)
             .weight(FontWeight::BOLD)
-            .bare_meta(
-                InlineLinks::artists(
-                    "best-artist-link",
-                    artists,
-                    hit.meta(false),
-                    theme.muted_foreground,
+            .when(meta != noun, |card| {
+                card.bare_meta(
+                    InlineLinks::artists("best-artist-link", artists, meta, theme.muted_foreground)
+                        .text_size(theme.text(Text::Small))
+                        .truncate(),
                 )
-                .text_size(theme.text(Text::Small))
-                .truncate(),
-            )
+            })
             .gap_4()
             .p_4()
             .border_1()
@@ -835,7 +834,7 @@ impl SearchView {
             .when_some(HitMenu::of(hit, cx), |card, target| {
                 card.menu(menu(target, &me))
             })
-            .aria_description(kind.noun());
+            .aria_description(noun);
 
         div()
             .flex()
