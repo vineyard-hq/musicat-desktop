@@ -321,6 +321,15 @@ pub(super) struct Refusal {
     pub(super) message: String,
 }
 
+/// How HTTP `403 Forbidden` affects the shared session's credential state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForbiddenPolicy {
+    /// `403 Forbidden` means the session's credentials were rejected, matching `401 Unauthorized`.
+    RejectCredentials,
+    /// `403 Forbidden` only disables the requested feature while leaving the session valid.
+    FeatureOnly,
+}
+
 /// Where a playlist id read at the boundary lives. A Musicat id, which is a UUID, is one of the
 /// account's own playlists and goes to the API alone. Any other id is a public playlist of the
 /// catalogue.
@@ -328,6 +337,18 @@ pub(super) struct Refusal {
 enum Held<'a> {
     Account(Uuid),
     Catalog(&'a str),
+}
+
+impl ForbiddenPolicy {
+    /// Whether `status` invalidates the shared session's credentials on receipt of response
+    /// headers.
+    fn rejects_credentials(self, status: StatusCode) -> bool {
+        match status {
+            StatusCode::UNAUTHORIZED => true,
+            StatusCode::FORBIDDEN => matches!(self, Self::RejectCredentials),
+            _ => false,
+        }
+    }
 }
 
 impl ApiClient {
@@ -486,10 +507,24 @@ impl ApiClient {
     }
 
     /// Sends `request` with the account's access token and reads the answer, turning a refusal
-    /// into an error through `on_refusal`.
+    /// into an error through `on_refusal` and treating both `401` and `403` as credential
+    /// rejection.
     pub(super) async fn send_refusing<T: DeserializeOwned>(
         &self,
         request: RequestBuilder,
+        on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
+    ) -> Result<T> {
+        self.send_refusing_with(request, ForbiddenPolicy::RejectCredentials, on_refusal)
+            .await
+    }
+
+    /// Sends `request` with the account's access token and reads the answer, marking credentials
+    /// rejected on receipt of response headers according to `forbidden` before reading any
+    /// refusal body and turning the refusal into an error through `on_refusal`.
+    pub(super) async fn send_refusing_with<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        forbidden: ForbiddenPolicy,
         on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
     ) -> Result<T> {
         let token = self.access_token().await?;
@@ -506,7 +541,7 @@ impl ApiClient {
                 .await
                 .context("cannot read the musicat api's answer");
         }
-        if status == StatusCode::UNAUTHORIZED {
+        if forbidden.rejects_credentials(status) {
             self.mark_rejected();
         }
         let refusal = response.json().await.unwrap_or_default();
@@ -2604,40 +2639,88 @@ mod tests {
         );
     }
 
+    /// `401` and ordinary credential `403` responses mark credentials rejected on receipt of
+    /// headers before a stalled body completes, while classification `403` stays feature-only.
     #[tokio::test]
-    async fn unauthorized_marks_rejected_before_stalled_body() {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    async fn credential_refusals_mark_rejected_before_stalled_body() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
         use tokio::net::TcpListener;
 
+        async fn read_request(socket: &mut tokio::net::TcpStream) {
+            let mut reader = BufReader::new(socket);
+            let mut content_length = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 0 {
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(": ")
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.parse().unwrap();
+                }
+                line.clear();
+            }
+            if content_length > 0 {
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).await.unwrap();
+            }
+        }
+
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let client = ApiClient::for_test(base, "token", false);
+            let request = client.clone();
+            let task =
+                tokio::spawn(async move { request.get::<serde_json::Value>("/playlists").await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                // Keep the body outstanding until the test cancels the request.
+                let headers = format!("HTTP/1.1 {status}\r\nContent-Length: 64\r\n\r\n");
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                while client.alive() {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!task.is_finished());
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{status} must invalidate credentials on receipt of headers")
+            });
+            assert!(!client.alive());
+        }
+
+        // Classification 403 is feature-only: neither headers nor body invalidate credentials.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let client = ApiClient::for_test(base, "token", false);
-        let request = client.clone();
-        let task =
-            tokio::spawn(async move { request.get::<serde_json::Value>("/playlists").await });
+        let client = ApiClient::with_track_classification(base, "token", true);
+        let api = classification::ClassificationApi::new(client.clone());
+        let task = tokio::spawn(async move {
+            api.classify(&[TrackId::Provider("aaaaaaaaaaa".to_owned())])
+                .await
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut lines = BufReader::new(&mut socket).lines();
-            while lines
-                .next_line()
-                .await
-                .unwrap()
-                .is_some_and(|line| !line.is_empty())
-            {}
-            // Keep the body outstanding until the resolver cancels the request.
+            read_request(&mut socket).await;
             socket
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 64\r\n\r\n")
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 64\r\n\r\n")
                 .await
                 .unwrap();
-            while client.alive() {
-                tokio::task::yield_now().await;
-            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(client.alive());
             assert!(!task.is_finished());
-            task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
+            let body = format!("{:<64}", "{}");
+            socket.write_all(body.as_bytes()).await.unwrap();
+            let error = task.await.unwrap().unwrap_err();
+            assert!(!error.is::<SignInFailure>());
         })
         .await
-        .expect("401 must invalidate credentials on receipt of headers");
-        assert!(!client.alive());
+        .expect("classification 403 must complete without invalidating credentials");
+        assert!(client.alive());
     }
 }

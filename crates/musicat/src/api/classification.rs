@@ -15,7 +15,7 @@ use music::{ContentKind, SignInFailure, SignInProblem, Throttled, TrackId};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use super::{ApiClient, Refusal, http, video_id};
+use super::{ApiClient, ForbiddenPolicy, Refusal, http, video_id};
 
 /// The most YouTube video ids accepted by one `POST /track-classifications` request.
 const MAX_BATCH_IDS: usize = 50;
@@ -76,7 +76,11 @@ impl ClassificationApi {
             .json(&ClassifyRequest { ids: chunk });
         let response: ClassifyResponse = self
             .0
-            .send_refusing(request, classification_refused)
+            .send_refusing_with(
+                request,
+                ForbiddenPolicy::FeatureOnly,
+                classification_refused,
+            )
             .await
             .context("cannot classify tracks with the musicat api")?;
         let mut remaining: HashSet<&str> = chunk.iter().copied().collect();
