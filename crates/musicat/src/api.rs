@@ -68,9 +68,9 @@ const DOWNLOAD_GAP: Duration = Duration::from_secs(2);
 /// How many private playlist covers [`AccountApi::playlists`] downloads at once.
 const COVER_FETCHES: usize = 4;
 
-/// The session cover cache handle held by [`crate::BrowserProvider`] so sign-out purges and
-/// fences cached private covers across sessions.
-#[derive(Clone)]
+/// The session cover cache owned by a live session's [`Inner`] and referenced weakly by
+/// [`crate::BrowserProvider`] so dropping the final session reference purges cached private
+/// covers automatically while sign-out or session replacement can still purge immediately.
 pub(crate) struct CoverStore(covers::CoverCache);
 
 impl CoverStore {
@@ -83,6 +83,21 @@ impl CoverStore {
     pub(crate) fn purge(&self) {
         self.0.purge();
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_dir(dir: std::path::PathBuf) -> Self {
+        Self(covers::CoverCache::with_dir(dir))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_for_test(
+        &self,
+        playlist: Uuid,
+        revision: u32,
+        bytes: &[u8],
+    ) -> Option<String> {
+        self.0.store_for_test(playlist, revision, bytes)
+    }
 }
 
 /// A signed-in session of the Musicat account over `catalog`, a guest session of the public
@@ -94,7 +109,7 @@ pub(crate) fn session(
     config: identity::Config,
     catalog: ProviderSession,
     playback: Arc<dyn PlaybackFactory>,
-    covers: CoverStore,
+    covers: Arc<CoverStore>,
 ) -> ProviderSession {
     let profile = UserProfile {
         id: account.id.clone(),
@@ -109,7 +124,7 @@ pub(crate) fn session(
         client: client.clone(),
         catalog: catalog.api,
         removed: Mutex::default(),
-        covers: covers.0,
+        covers,
     })));
     let features = register_sync(
         catalog
@@ -181,8 +196,8 @@ struct Inner {
     /// The rows this account's removals took out, kept so an Undo puts a song back exactly as it
     /// was, artist ids included, which the page's [`Track`] does not carry.
     removed: Mutex<Removed>,
-    /// Private playlist covers cached for this session, purged and fenced on sign-out.
-    covers: covers::CoverCache,
+    /// Private playlist covers cached for this session, purged and fenced on sign-out or drop.
+    covers: Arc<CoverStore>,
 }
 
 /// Rows taken out of the account's playlists, each under its playlist, at most [`REMOVED`].
@@ -1063,6 +1078,7 @@ impl PlaylistManagement for AccountApi {
             .await
             .context("musicat did not delete the playlist")?;
         anyhow::ensure!(deleted.ok, "musicat did not confirm deleting the playlist");
+        self.0.covers.0.invalidate_before_async(id, u64::MAX).await;
         Ok(())
     }
 }

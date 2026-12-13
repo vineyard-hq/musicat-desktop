@@ -8,7 +8,7 @@ use music::features::Pins as ProviderPins;
 use music::{ItemId, PinTarget, PinTargetKind, Track, TrackId};
 use ui::{Pin, PinKind};
 
-use crate::library::{Library, LibraryEvent, Shelf};
+use crate::library::{Library, LibraryEvent, LibraryPart, Shelf};
 use crate::session::{Session, SessionEvent, SessionState};
 use crate::settings::{AppSettings, PinScope};
 use crate::{Outcome, Target, Toast, Toasts};
@@ -175,13 +175,24 @@ impl Pins {
             .get_or_init(|| {
                 let mut pinned = self.dragged(cx);
                 let shelved = self.shelved(true, cx);
+                let authoritative_musicat_playlists = self.authoritative_musicat_playlists(cx);
                 for pin in &mut pinned {
-                    refresh(pin, &shelved);
+                    refresh(pin, &shelved, authoritative_musicat_playlists);
                 }
                 self.lay_out(&mut pinned, cx);
                 Rc::new(pinned)
             })
             .clone()
+    }
+
+    /// Whether the active Musicat session has an authoritative live playlist listing, so a listed
+    /// playlist with no cover genuinely has neither a custom cover nor a mosaic.
+    fn authoritative_musicat_playlists(&self, cx: &App) -> bool {
+        self.session.read(cx).on_musicat()
+            && self
+                .library
+                .read(cx)
+                .listed(Shelf::Streaming, LibraryPart::Playlists)
     }
 
     /// Everything the shelves in use hold that is not pinned: albums, artists and playlists, laid
@@ -197,6 +208,7 @@ impl Pins {
     /// and covers the sidebar shows for them.
     fn fingerprint(&self, cx: &App) -> u64 {
         let mut hasher = DefaultHasher::new();
+        self.authoritative_musicat_playlists(cx).hash(&mut hasher);
         let library = self.library.read(cx);
         for shelf in [Shelf::Streaming, Shelf::Local] {
             if !self.session.read(cx).shelf_in_use(shelf) {
@@ -680,17 +692,21 @@ pub fn station_pin(track: &Track) -> Option<Pin> {
 /// Brings a stored pin's title and cover up to date with the library row it stands for, so a
 /// cover changed since it was pinned shows. A pin the library does not list, such as a station
 /// or a row not loaded yet, keeps what was stored. So does a row with no title, or with no cover
-/// unless it is a local playlist or a folder, since a streaming playlist has none until its
-/// mosaic is drawn while the other two with nothing pictured inside truly have none.
-fn refresh(pin: &mut Pin, shelved: &[Pin]) {
+/// unless it is a local playlist, a folder, or an authoritative Musicat streaming playlist whose
+/// cover was removed with no mosaic to replace it.
+fn refresh(pin: &mut Pin, shelved: &[Pin], authoritative_streaming_playlists: bool) {
     let Some(live) = shelved.iter().find(|live| live.same(pin)) else {
         return;
     };
     if !live.title.is_empty() {
         pin.title.clone_from(&live.title);
     }
-    let local_playlist = pin.kind == PinKind::Playlist && pinned_item(pin).is_local();
-    if live.cover.is_some() || local_playlist || pin.kind == PinKind::Folder {
+    let clear_cover = match pin.kind {
+        PinKind::Folder => true,
+        PinKind::Playlist => pinned_item(pin).is_local() || authoritative_streaming_playlists,
+        _ => false,
+    };
+    if live.cover.is_some() || clear_cover {
         pin.cover.clone_from(&live.cover);
     }
 }
@@ -832,7 +848,9 @@ mod tests {
     };
     use ui::{Pin, PinKind};
 
-    use super::{STATIONS, active_scopes, pin_of, pin_scope, streaming_scope, uses_cached_account};
+    use super::{
+        STATIONS, active_scopes, pin_of, pin_scope, refresh, streaming_scope, uses_cached_account,
+    };
     use crate::session::{Failure, SessionState};
     use crate::settings::PinScope;
 
@@ -958,5 +976,52 @@ mod tests {
             UserProfile::default()
         )));
         assert!(!uses_cached_account(&SessionState::Failed(offline)));
+    }
+
+    #[test]
+    fn authoritative_musicat_refresh_clears_obsolete_cover_and_keeps_other_providers_and_mosaics() {
+        let removed_cover = Some("file:///cache/session-1/pl-2.webp".to_owned());
+        let mosaic = Some("file:///mosaics/pl-4.png".to_owned());
+
+        // An authoritative Musicat refresh clears a removed private cover with no mosaic.
+        let mut musicat_short =
+            Pin::new(PinKind::Playlist, "pl-short", "Old").cover(removed_cover.clone());
+        let live_short = vec![Pin::new(PinKind::Playlist, "pl-short", "Short")];
+        refresh(&mut musicat_short, &live_short, true);
+        assert_eq!(musicat_short.title, "Short");
+        assert_eq!(musicat_short.cover, None);
+
+        // Other providers and non-authoritative loads keep the stored streaming playlist cover.
+        let mut other_provider =
+            Pin::new(PinKind::Playlist, "pl-short", "Old").cover(removed_cover.clone());
+        refresh(&mut other_provider, &live_short, false);
+        assert_eq!(other_provider.cover, removed_cover);
+
+        // A valid mosaic from the live library row replaces or keeps the playlist cover.
+        let mut with_mosaic =
+            Pin::new(PinKind::Playlist, "pl-mosaic", "Mix").cover(removed_cover.clone());
+        let live_mosaic =
+            vec![Pin::new(PinKind::Playlist, "pl-mosaic", "Mix").cover(mosaic.clone())];
+        refresh(&mut with_mosaic, &live_mosaic, true);
+        assert_eq!(with_mosaic.cover, mosaic);
+
+        // Local playlists still clear missing covers on any provider; albums keep theirs.
+        let local_id = format!("{LOCAL_PLAYLIST_PREFIX}1");
+        let mut local_playlist = Pin::new(PinKind::Playlist, local_id.as_str(), "Local")
+            .cover(Some("file:///old.png".to_owned()));
+        refresh(
+            &mut local_playlist,
+            &[Pin::new(PinKind::Playlist, local_id.as_str(), "Local")],
+            false,
+        );
+        assert_eq!(local_playlist.cover, None);
+
+        let mut album = Pin::new(PinKind::Album, "alb-1", "Album").cover(removed_cover.clone());
+        refresh(
+            &mut album,
+            &[Pin::new(PinKind::Album, "alb-1", "Album")],
+            true,
+        );
+        assert_eq!(album.cover, removed_cover);
     }
 }

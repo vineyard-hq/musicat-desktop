@@ -788,7 +788,9 @@ impl TrackSource {
                 let Some(track) = track else {
                     return;
                 };
-                playback.update(cx, |playback, _| playback.preload(&track));
+                if playback.read(cx).unreachable_reason(&track, cx).is_none() {
+                    playback.update(cx, |playback, _| playback.preload(&track));
+                }
             }))
             .toggles(&self.playback, move |playback, cx| {
                 let from = whence.as_ref().and_then(|whence| whence(cx));
@@ -1029,14 +1031,10 @@ impl TableSource for TrackSource {
             .as_ref()
             .and_then(Shelf::of_track)
             .unwrap_or(Shelf::Streaming);
-        if self.downloads_only(shelf, cx)
-            && !track
+        !self.downloads_only(shelf, cx)
+            || track
                 .provider_id()
                 .is_some_and(|id| state::downloaded(id, cx))
-        {
-            return false;
-        }
-        true
     }
 
     /// A list that comes in the order it was added shows no Date added column, even once a

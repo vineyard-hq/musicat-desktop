@@ -125,6 +125,8 @@ impl SettingsView {
             .read(cx)
             .usage()
             .map(|(_, downloads)| downloads);
+        let has_downloads =
+            self.session.read(cx).on_musicat() && !Sonora::global(cx).downloads.read(cx).is_empty();
         let control = div()
             .flex()
             .items_center()
@@ -139,7 +141,7 @@ impl SettingsView {
                     .label(t!("settings-downloads-remove"))
                     .small()
                     .outline()
-                    .disabled(used.is_none_or(|used| used == 0))
+                    .disabled(used.is_none_or(|used| used == 0) && !has_downloads)
                     .on_click(|_, _, cx| {
                         let kind = match Sonora::global(cx).session.read(cx).on_musicat() {
                             true => Kind::AccountDownloads,

@@ -3,7 +3,7 @@
 //! account's bearer token.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -41,9 +41,46 @@ pub struct BrowserProvider {
     /// Whether the newest account to restore or sign in has its library kept by the API. It is
     /// set before that account's session is returned and cleared on sign-out.
     library_sync: AtomicBool,
-    /// The active session's cover cache, purged and fenced on sign-out or replacement so private
-    /// playlist covers never outlive the signed-in account.
-    covers: Mutex<Option<CoverStore>>,
+    /// Weak handle to the active session's cover cache, upgraded on sign-out or replacement so
+    /// private playlist covers are purged immediately and also drop on their own when the final
+    /// session reference ends.
+    covers: CoverSlot,
+}
+
+/// Holds a weak handle to the active session's cover cache so dropping the final session
+/// reference purges cached files automatically while explicit sign-out or replacement purges
+/// eagerly.
+#[derive(Default)]
+struct CoverSlot(Mutex<Weak<CoverStore>>);
+
+impl CoverSlot {
+    fn lock(&self) -> MutexGuard<'_, Weak<CoverStore>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Tracks `next` weakly and purges any prior live session cache.
+    fn replace(&self, next: &Arc<CoverStore>) {
+        let previous = {
+            let mut slot = self.lock();
+            std::mem::replace(&mut *slot, Arc::downgrade(next))
+        };
+        if let Some(previous) = previous.upgrade() {
+            previous.purge();
+        }
+    }
+
+    /// Clears the tracked handle and purges the active session cache if it is still alive.
+    fn purge(&self) {
+        let previous = {
+            let mut slot = self.lock();
+            std::mem::take(&mut *slot)
+        };
+        if let Some(covers) = previous.upgrade() {
+            covers.purge();
+        }
+    }
 }
 
 /// The account and live engine fences opened in this run.
@@ -78,7 +115,7 @@ impl BrowserProvider {
             pending: Mutex::default(),
             active: Mutex::default(),
             library_sync: AtomicBool::new(false),
-            covers: Mutex::default(),
+            covers: CoverSlot::default(),
         }
     }
 
@@ -90,12 +127,6 @@ impl BrowserProvider {
 
     fn active(&self) -> MutexGuard<'_, Active> {
         self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn covers(&self) -> MutexGuard<'_, Option<CoverStore>> {
-        self.covers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -121,15 +152,8 @@ impl BrowserProvider {
     /// to an account-scoped playback engine and a fresh [`CoverStore`].
     fn start_session(&self, account: Account) -> ProviderSession {
         let playback = self.open_playback(&account.id, true);
-        let covers = {
-            let mut slot = self.covers();
-            if let Some(previous) = slot.take() {
-                previous.purge();
-            }
-            let covers = CoverStore::new();
-            *slot = Some(covers.clone());
-            covers
-        };
+        let covers = Arc::new(CoverStore::new());
+        self.covers.replace(&covers);
         crate::api::session(
             account,
             self.config.clone(),
@@ -139,14 +163,9 @@ impl BrowserProvider {
         )
     }
 
-    /// Purges and fences the active session's cover cache, or clears any leftover disk cache when
-    /// no session is active in memory.
+    /// Purges and fences the active session's cover cache if one is still alive.
     fn purge_covers(&self) {
-        let mut slot = self.covers();
-        match slot.take() {
-            Some(covers) => covers.purge(),
-            None => CoverStore::new().purge(),
-        }
+        self.covers.purge();
     }
 }
 
@@ -342,11 +361,16 @@ fn failure(error: anyhow::Error) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
     use anyhow::anyhow;
     use identity::Problem;
     use music::{MediaKind, SignInFailure, SignInProblem};
+    use uuid::Uuid;
 
-    use super::{failure, saves};
+    use super::{CoverSlot, failure, saves};
+    use crate::api::CoverStore;
 
     fn problem(error: &anyhow::Error) -> Option<SignInProblem> {
         error
@@ -384,5 +408,48 @@ mod tests {
     fn a_rejected_sign_in_reads_as_stale_credentials() {
         let error = anyhow!("cannot read the Musicat API's account").context(Problem::Rejected);
         assert_eq!(problem(&failure(error)), Some(SignInProblem::Credentials));
+    }
+
+    /// The provider's weak cover slot lets dropping the last session reference purge cached files
+    /// automatically, upgrades to purge on replacement or sign-out, and is a no-op when empty.
+    #[test]
+    fn cover_slot_purges_on_session_drop_replacement_and_explicit_purge() {
+        const SAMPLE_WEBP: &[u8] = b"RIFF\x04\x00\x00\x00WEBPVP8L";
+        let playlist = Uuid::from_u128(1);
+        let file_of = |url: &str| PathBuf::from(url.strip_prefix("file://").unwrap());
+
+        let slot = CoverSlot::default();
+        slot.purge();
+
+        // Dropping the last strong session reference purges files even without sign-out.
+        let root_a = tempfile::tempdir().unwrap();
+        let session_a = Arc::new(CoverStore::with_dir(root_a.path().to_path_buf()));
+        slot.replace(&session_a);
+        let path_a = file_of(&session_a.store_for_test(playlist, 1, SAMPLE_WEBP).unwrap());
+        let dir_a = path_a.parent().unwrap().to_path_buf();
+        assert!(path_a.exists());
+        drop(session_a);
+        assert!(!path_a.exists());
+        assert!(!dir_a.exists());
+        slot.purge();
+
+        // Replacing a live session upgrades and purges the prior cache while keeping the new one.
+        let root_b = tempfile::tempdir().unwrap();
+        let root_c = tempfile::tempdir().unwrap();
+        let session_b = Arc::new(CoverStore::with_dir(root_b.path().to_path_buf()));
+        let session_c = Arc::new(CoverStore::with_dir(root_c.path().to_path_buf()));
+        slot.replace(&session_b);
+        let path_b = file_of(&session_b.store_for_test(playlist, 1, SAMPLE_WEBP).unwrap());
+        assert!(path_b.exists());
+        slot.replace(&session_c);
+        assert!(!path_b.exists());
+        assert_eq!(session_b.store_for_test(playlist, 2, SAMPLE_WEBP), None);
+
+        // Explicit purge upgrades and fences the live session cache.
+        let path_c = file_of(&session_c.store_for_test(playlist, 1, SAMPLE_WEBP).unwrap());
+        assert!(path_c.exists());
+        slot.purge();
+        assert!(!path_c.exists());
+        assert_eq!(session_c.store_for_test(playlist, 2, SAMPLE_WEBP), None);
     }
 }
