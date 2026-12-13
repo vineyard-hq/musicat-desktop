@@ -103,6 +103,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Cover edges no longer pick up colours from nearby artwork while scrolling.
+- Scrolling on macOS recovers more smoothly when the display falls behind.
 - Undoing a playlist removal keeps the songs in their original positions.
 - Hide Remove Cover for generated Musicat playlist artwork.
 - Artist and song pages hide empty biography sections.
