@@ -597,7 +597,26 @@ struct Readds {
     append: Vec<TrackId>,
 }
 
+/// Existing songs skipped by a batch write still belong in their original
+/// positions even when the provider rejects a later song.
+#[derive(Debug)]
+struct AlreadyPresent(Vec<TrackId>);
+
+impl std::fmt::Display for AlreadyPresent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} held songs already present", self.0.len())
+    }
+}
+
 impl Readds {
+    /// Keep the membership read separate from IDs the provider actually appended.
+    fn failed(self, error: anyhow::Error) -> anyhow::Error {
+        if self.restore.is_empty() {
+            return error;
+        }
+        error.context(AlreadyPresent(self.restore))
+    }
+
     /// Resolve every overlap in one membership read, including songs from an album.
     async fn resolve(
         songs: &mut Vec<Track>,
@@ -4930,7 +4949,11 @@ impl Library {
                 if songs.is_empty() {
                     return Ok((back, None));
                 }
-                put_songs(&client, outside.as_ref(), playlist_id.as_str(), &songs).await?;
+                if let Err(error) =
+                    put_songs(&client, outside.as_ref(), playlist_id.as_str(), &songs).await
+                {
+                    return Err(back.failed(error));
+                }
                 let addition = reconcile_addition(
                     &playlist_id,
                     song_ids(&songs),
@@ -6613,6 +6636,11 @@ impl Library {
                                 }
                             };
                             Toasts::show(Outcome::Failed, key, cx);
+                            if let Some(present) = error.downcast_ref::<AlreadyPresent>()
+                                && let [id] = invalidated.as_slice()
+                            {
+                                this.take_back_tracks(id, &present.0, before, cx);
+                            }
                             // Only cancel holds for songs the provider confirmed, even if
                             // a later song in the same addition was refused.
                             if let Some(added) = error.downcast_ref::<music::PartialAddition>()
@@ -8427,18 +8455,40 @@ mod tests {
         assert!(restored.get());
     }
 
-    #[test]
-    fn partial_add_cancels_only_confirmed_removals() {
+    #[tokio::test]
+    async fn partial_add_restores_existing_rows_and_cancels_only_confirmed_appends() {
         let mut queue = HeldQueue::default();
         let id = ItemId::provider("mix");
-        let [a, b] = ["a", "b"].map(TrackId::from);
-        let at = queue.hold(id.clone(), None, 1, vec![a.clone(), b.clone()], |_| false);
-        let error =
-            anyhow::anyhow!("second song refused").context(music::PartialAddition(vec![a.clone()]));
+        let [a, b, c] = ["a", "b", "c"].map(TrackId::from);
+        let rows = vec![a.clone(), b.clone(), c.clone()];
+        let mut songs = rows.iter().cloned().map(bare).collect();
+        queue.hold(id.clone(), None, 1, rows, |_| false);
+        let before = queue.next;
+        let back = super::Readds::resolve(&mut songs, &queue.withheld(&id, 1), async {
+            Ok([a.clone()].into_iter().collect())
+        })
+        .await
+        .unwrap();
+        assert_eq!(song_ids(&songs), [b.clone(), c.clone()]);
+        let error = back.failed(
+            anyhow::anyhow!("last song refused").context(music::PartialAddition(vec![b.clone()])),
+        );
+        let present = error.downcast_ref::<super::AlreadyPresent>().unwrap();
         let confirmed = error.downcast_ref::<music::PartialAddition>().unwrap();
-        let back = queue.take_back_tracks(&id, 1, &confirmed.0, queue.next, |_| true);
-        assert_eq!(back.rows, [a]);
-        assert_eq!(queue.items[at].rows, [b]);
+        assert_eq!(
+            queue
+                .take_back_tracks(&id, 1, &present.0, before, |_| false)
+                .rows,
+            [a]
+        );
+        assert_eq!(
+            queue
+                .take_back_tracks(&id, 1, &confirmed.0, before, |_| false)
+                .rows,
+            [b]
+        );
+        let writing = queue.start_next_waiting().unwrap();
+        assert_eq!(queue.items[writing].rows, [c]);
     }
 
     #[test]
