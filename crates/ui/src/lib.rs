@@ -114,7 +114,8 @@ pub use level_meter::LevelMeter;
 pub use linger::{Linger, lingers};
 pub use menu::{MENU_CONTEXT, Menu, MenuItem, MenuPress, MenuSearch, SubmenuState};
 pub use metrics::{
-    DEFAULT_FONT_SIZE, LEADING, Metrics, Rounding, RowSize, Text, snapped, text_width, tucked,
+    DEFAULT_FONT_SIZE, LEADING, Metrics, Rounding, RowSize, TITLE_LEADING, Text, snapped,
+    text_width, tucked,
 };
 pub use modal::{Modal, ModalFocus, corners};
 pub use motion::{

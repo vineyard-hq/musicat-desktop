@@ -236,7 +236,7 @@ pub(crate) fn verse(
                 .when(hugs_end(line.voice, mirrored), |this| {
                     this.items_end().text_right()
                 })
-                .child(primary)
+                .child(primary.optical_size(active_size))
                 .when_some(
                     selected_romanization(&line.romanized, look.scripts),
                     |this, text| this.child(romanized_lyrics_lane(text, look.lane, theme)),
