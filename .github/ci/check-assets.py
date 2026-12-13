@@ -18,7 +18,7 @@ def required():
         "assets/linux/sonora.desktop", "assets/macos/Info.plist",
         "assets/macos/sonora.entitlements", "assets/macos/Assets.car",
         "assets/macos/sonora.icns", "assets/windows/sonora.ico",
-        "assets/fonts/LICENSE.txt", "assets/icon.svg",
+        "assets/fonts/LICENSE.txt", "assets/icons/LICENSE", "assets/icon.svg",
     ):
         yield ROOT / name
     for family in ("Inter", "Vazirmatn"):
