@@ -109,26 +109,19 @@ pub fn fresh(kind: &str) -> &'static str {
 pub fn write(path: &Path, contents: &[u8]) -> Result<()> {
     let private = dirs::data_local_dir().context("cannot find a private folder for credentials")?;
     if !path.starts_with(&private) {
-        anyhow::bail!(
-            "cannot store credentials outside {}: {}",
-            private.display(),
-            path.display()
-        );
+        anyhow::bail!("cannot store credentials outside the private data folder");
     }
-    let parent = path
-        .parent()
-        .with_context(|| format!("cannot find the folder of {}", path.display()))?;
+    let parent = path.parent().context("cannot find the credential folder")?;
     create_private(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("cannot stage credentials for {}", path.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).context("cannot stage credentials")?;
     file.write_all(contents)
-        .with_context(|| format!("cannot write credentials for {}", path.display()))?;
+        .context("cannot write credentials")?;
     file.as_file()
         .sync_all()
-        .with_context(|| format!("cannot sync credentials for {}", path.display()))?;
+        .context("cannot sync credentials")?;
     file.persist(path)
         .map_err(std::io::Error::from)
-        .with_context(|| format!("cannot move credentials into {}", path.display()))?;
+        .context("cannot install credentials")?;
     sync_folder(parent);
     Ok(())
 }
@@ -141,7 +134,10 @@ pub fn secure(path: &Path) {
         if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            log::warn!("credentials: cannot restrict {}: {error}", path.display());
+            log::warn!(
+                "credentials: cannot restrict credential storage: {}",
+                error.kind()
+            );
         }
     }
     #[cfg(not(unix))]
@@ -153,7 +149,10 @@ pub fn remove(path: &Path) {
     if let Err(error) = std::fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("credentials: cannot remove {}: {error}", path.display());
+        log::warn!(
+            "credentials: cannot remove credential storage: {}",
+            error.kind()
+        );
     }
 }
 
@@ -184,13 +183,13 @@ fn migrate() {
                 .unwrap_or(false);
             if !current {
                 let moved = std::fs::read(&from)
-                    .with_context(|| format!("cannot read {}", from.display()))
+                    .context("cannot read legacy credentials")
                     .and_then(|body| write(&to, &body));
-                if let Err(error) = moved {
-                    log::warn!("credentials: cannot move {}: {error:#}", from.display());
+                if moved.is_err() {
+                    log::warn!("credentials: cannot migrate legacy credentials");
                     continue;
                 }
-                log::info!("credentials: moved {} to {}", from.display(), to.display());
+                log::info!("credentials: migrated legacy credentials");
             }
             remove(&from);
         }
@@ -209,14 +208,14 @@ fn create_private(folder: &Path) -> Result<()> {
         builder.mode(0o700);
         builder
             .create(folder)
-            .with_context(|| format!("cannot create {}", folder.display()))?;
+            .context("cannot create the credential folder")?;
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("cannot restrict {}", folder.display()))?;
+            .context("cannot restrict the credential folder")?;
     }
     #[cfg(not(unix))]
     builder
         .create(folder)
-        .with_context(|| format!("cannot create {}", folder.display()))?;
+        .context("cannot create the credential folder")?;
     Ok(())
 }
 
@@ -225,7 +224,10 @@ fn create_private(folder: &Path) -> Result<()> {
 fn sync_folder(folder: &Path) {
     #[cfg(unix)]
     if let Err(error) = std::fs::File::open(folder).and_then(|opened| opened.sync_all()) {
-        log::debug!("credentials: cannot sync {}: {error}", folder.display());
+        log::debug!(
+            "credentials: cannot sync credential storage: {}",
+            error.kind()
+        );
     }
     #[cfg(not(unix))]
     let _ = folder;
@@ -240,6 +242,14 @@ fn leak(slug: String) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_credential_location_does_not_disclose_the_path() {
+        let error = write(Path::new("private-user/account-secret"), b"").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(!message.contains("private-user"));
+        assert!(!message.contains("account-secret"));
+    }
 
     #[test]
     fn cleanup_offers_only_existing_player_folders_in_this_instance() {

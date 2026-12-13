@@ -194,7 +194,12 @@ impl YouTubeProvider {
         match serde_json::from_slice(&body) {
             Ok(saved) => Some(saved),
             Err(error) => {
-                log::warn!("youtube: cannot read the stored credentials: {error}");
+                log::warn!(
+                    "youtube: cannot read stored credentials: {:?} at line {} column {}",
+                    error.classify(),
+                    error.line(),
+                    error.column()
+                );
                 None
             }
         }
