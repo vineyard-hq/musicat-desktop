@@ -312,13 +312,21 @@ fn offset_to_utf16(text: &str, offset: usize) -> usize {
     utf16
 }
 
+/// Which metric sets a bordered field's height.
+#[derive(Clone, Copy)]
+enum Height {
+    Field,
+    Control,
+    Compact,
+}
+
 pub struct Input {
     focus_handle: FocusHandle,
     hint: SharedString,
     /// The Fluent key of what a screen reader calls the field, when that differs from its hint.
     name: Option<SharedString>,
     icon: Option<SharedString>,
-    compact: bool,
+    height: Height,
     tucked: bool,
     blurred: bool,
     /// Whether the field draws no fill or border of its own, for one that is the whole surface
@@ -362,7 +370,7 @@ impl Input {
             hint: hint.into(),
             name: None,
             icon: None,
-            compact: false,
+            height: Height::Field,
             tucked: false,
             blurred: false,
             bare: false,
@@ -393,7 +401,13 @@ impl Input {
     }
 
     pub fn compact(mut self) -> Self {
-        self.compact = true;
+        self.height = Height::Compact;
+        self
+    }
+
+    /// Matches the height of a regular button in a row of controls.
+    pub fn control(mut self) -> Self {
+        self.height = Height::Control;
         self
     }
 

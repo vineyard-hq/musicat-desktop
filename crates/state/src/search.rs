@@ -193,6 +193,16 @@ impl Hit {
         let slugs = sonora.session.read(cx).active_slugs();
         sonora.settings.read(cx).picks(&slugs)
     }
+
+    /// Drops every recent search of the providers signed in now from the search history.
+    pub fn clear_recent(cx: &mut App) {
+        let sonora = Sonora::global(cx);
+        let slugs = sonora.session.read(cx).active_slugs();
+        sonora
+            .settings
+            .clone()
+            .update(cx, |settings, cx| settings.clear_picks(&slugs, cx));
+    }
 }
 
 /// What the provider answered a search with, before it is ranked against the library.

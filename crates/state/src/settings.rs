@@ -2910,6 +2910,14 @@ impl AppSettings {
         }
     }
 
+    /// Drops every search result of the providers in `slugs` from the search history. Like
+    /// `remember_pick`, it wakes no observers.
+    pub fn clear_picks(&mut self, slugs: &[&str], cx: &mut Context<Self>) {
+        if clear_picks(&mut self.state.picks, slugs) {
+            self.save_state_quietly(cx);
+        }
+    }
+
     /// Rewrites the pins of `scopes` into `order`, leaving another provider's or account's pins
     /// in their slots. Nothing happens unless `order` holds exactly the pins already there.
     pub(crate) fn rearrange(&mut self, order: &[Pin], scopes: &[PinScope], cx: &mut Context<Self>) {
@@ -4145,6 +4153,14 @@ fn ensure_sync_device_id(slot: &mut Option<String>) -> (String, bool) {
     (generated, true)
 }
 
+/// Drops every saved search pick belonging to a provider in `slugs`, returning whether any were
+/// removed.
+fn clear_picks(picks: &mut Vec<Picked>, slugs: &[&str]) -> bool {
+    let kept = picks.len();
+    picks.retain(|picked| !slugs.contains(&picked.slug.as_str()));
+    picks.len() != kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4941,5 +4957,40 @@ mod tests {
             assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
             assert_eq!(slot.as_deref(), Some(id.as_str()));
         }
+    }
+
+    #[test]
+    fn clearing_recent_searches_reaches_older_picks_and_preserves_inactive_providers() {
+        let pick = |slug: &str, id| Picked {
+            slug: slug.to_owned(),
+            hit: Hit::Artist(crate::ArtistHit {
+                name: String::from("Artist"),
+                id: Some(id),
+                cover: None,
+                saved: 0,
+            }),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut state = StateValues::default();
+        for index in 0..PICKS - 2 {
+            state
+                .picks
+                .push(pick("youtube", music::ItemId::provider(index.to_string())));
+        }
+        state
+            .picks
+            .push(pick("spotify", music::ItemId::provider("saved")));
+        state
+            .picks
+            .push(pick("local", music::ItemId::local("last")));
+
+        let active = ["youtube", "local"];
+        assert!(clear_picks(&mut state.picks, &active));
+        assert!(!clear_picks(&mut state.picks, &active));
+        store.save(&state).unwrap();
+        let saved = store.load().unwrap().unwrap();
+        assert_eq!(saved.picks.len(), 1);
+        assert_eq!(saved.picks[0].slug, "spotify");
     }
 }

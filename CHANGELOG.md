@@ -12,6 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Search from the title bar and press Enter to browse results by song, artist, album or playlist.
+- Clear all recent searches with one click.
 - Sign in to Musicat in your browser and stay signed in between launches.
 - Sync recent listening history and resume playback across Musicat devices.
 - Turn Sync playback and history on or off per device in Settings → Account.
@@ -60,6 +61,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Single-word searches return results faster in large music libraries.
 - Quick search shows fewer repeat recordings and a wider mix of albums when you search for an artist.
+- The taller search bar stays centered in the window as you switch tabs, with its icon and text on the left.
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.
 - Quick search gives songs and albums by the artist you searched for priority over unrelated results.

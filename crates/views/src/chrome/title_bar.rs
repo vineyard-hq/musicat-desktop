@@ -4,13 +4,14 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, SharedString, Window, div, px};
 use gpui::{
-    AnyView, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Pixels, Point, Rems,
-    Render,
+    AnyView, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Pixels, Point, Render,
 };
 use ui::TrafficLightControls;
 use ui::WindowControls;
 use ui::WindowDrag as _;
-use ui::{ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popup, Slots, Spin};
+use ui::{
+    ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popup, RailScroll, Spin,
+};
 
 use crate::chrome::downloads::DownloadsButton;
 use crate::chrome::panels;
@@ -25,8 +26,9 @@ use state::{AppSettings, Item, Slot, Sonora};
 
 /// The rule between the current screen's controls and the account and sidebar segment.
 const SEGMENT_RULE: Pixels = px(1.);
-/// The room between the back, forward and refresh buttons.
-const HISTORY_GAP: Rems = Rems(0.25);
+/// Regular control widths for the five playlist tools, the account and sidebar buttons,
+/// their gaps and the divider. Keep the same allowance when a page uses fewer tools.
+const TRAILING_CONTROLS: f32 = 9.;
 /// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
 /// An empty `SONORA_BRANCH` set for the build reaches rustc as it is, so it counts as none.
 const BRANCH: Option<&str> = match option_env!("SONORA_BRANCH") {
@@ -96,8 +98,6 @@ pub(crate) struct TitleBar {
     busy: Option<Busy>,
     /// The refresh icon's turn, which springs back to rest once `busy` is gone.
     spin: Spin,
-    /// The place of the refresh button, which grows and folds as pages that reload come and go.
-    slots: Slots,
     downloads: Entity<DownloadsButton>,
     /// The account menu's group, so it closes when another of the bar's menus opens.
     popovers: Popovers,
@@ -135,7 +135,6 @@ impl TitleBar {
             options: TitleBarOptions::default(),
             busy: None,
             spin: Spin::default(),
-            slots: Slots::new(HISTORY_GAP),
             downloads: cx.new(DownloadsButton::new),
             popovers: Popovers::default(),
             context_menu: None,
@@ -169,32 +168,19 @@ impl TitleBar {
         self.spin.turn(window, cx)
     }
 
-    /// The refresh button, which grows into its place on a page that reloads and folds away on
-    /// one that does not.
-    fn refresh(
-        &mut self,
-        slot: Slot,
-        turn: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let refreshes = self.navigation.read(cx).current().refreshes();
+    /// Keep refresh in its slot on every page so navigation never moves the search field.
+    fn refresh(&self, slot: Slot, turn: f32, cx: &App) -> AnyElement {
         let id = SharedString::from(format!("{}-refresh", slot.id()));
-        let button = panels::face(Item::Refresh, slot, slot.variant(), id.clone(), cx)
+        panels::face(Item::Refresh, slot, slot.variant(), id, cx)
             .turned(turn)
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx));
-        self.slots.slot(id, refreshes, button, window, cx)
+            .disabled(!self.navigation.read(cx).current().refreshes())
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx))
+            .into_any_element()
     }
 
     /// The items of one of the bar's slots: working controls, or tiles while the bars are
     /// arranged.
-    fn items(
-        &mut self,
-        slot: Slot,
-        turn: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn items(&self, slot: Slot, turn: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let base = div()
             .id(SharedString::from(format!("titlebar-{}", slot.id())))
             .flex()
@@ -213,7 +199,7 @@ impl TitleBar {
             .into_iter()
             .map(|item| {
                 let element = match item {
-                    Item::Refresh => self.refresh(slot, turn, window, cx),
+                    Item::Refresh => Some(self.refresh(slot, turn, cx)),
                     item => panels::control(item, slot, slot.variant(), window, cx),
                 };
                 (item, element)
@@ -376,13 +362,13 @@ impl Render for TitleBar {
         let turn = self.turn(window, cx);
         let start = self.items(Slot::TitleStart, turn, window, cx);
         let end = self.items(Slot::TitleEnd, turn, window, cx);
-        self.slots.settle();
         let menu = self.menu(window, cx);
         let theme = *cx.theme();
         let height = ui::snapped(theme.metrics.title_bar, window);
         // On a narrow window the field borrows the space of the page tools while editing.
         let editing = self.powerbar.read(cx).is_open();
-        let expanded = editing && !Chrome::room(window, cx).fits(ui::Room::Roomy);
+        let wide = Chrome::room(window, cx).fits(ui::Room::Roomy);
+        let expanded = editing && !wide;
         let navigation = self.options.navigation && !expanded;
         let sidebar_right = self
             .options
@@ -415,6 +401,30 @@ impl Render for TitleBar {
         let caption = (cfg!(target_os = "windows") && decorated && traffic_light.is_none())
             .then_some(leading);
         cx.set_global(ui::CaptionButtons { leading: caption });
+
+        // The two sides share all spare width equally. Size the middle against the whole
+        // window so neither the caption buttons nor a change of page moves its midpoint.
+        let control = theme.metrics.control;
+        let caption_width = match decorated {
+            true => height * 3.,
+            false => Pixels::ZERO,
+        };
+        let side = match navigation {
+            true => control * TRAILING_CONTROLS + caption_width,
+            false => caption_width + theme.metrics.inset,
+        };
+        // On a small window the caption buttons and a full page toolbar compete for
+        // the same half. Keep the account button beside navigation at those widths.
+        let available = Chrome::window_width(window) - side * 2.;
+        let minimum = match wide {
+            true => control * 3.,
+            false => control,
+        };
+        let account_left = navigation && decorated && !leading && available < minimum;
+        let search_width = match navigation && !wide {
+            true => control,
+            false => available.max(minimum).min(Powerbar::max_width(cx)),
+        };
 
         div()
             .id("title-bar")
@@ -454,33 +464,33 @@ impl Render for TitleBar {
             .child(
                 div()
                     .flex()
-                    .flex_none()
-                    .items_center()
-                    .map(|this| match (leading, inset) {
-                        (true, _) => this.pl_2(),
-                        (false, Some(inset)) => this.pl(inset),
-                        (false, None) => this.pl_3(),
-                    })
-                    // The sidebar toggle sits as close to the history buttons as they sit to
-                    // each other.
-                    .map(|this| match navigation {
-                        true => this.pr_1(),
-                        false => this.pr_3(),
-                    })
-                    .gap_1()
-                    .when(leading, |this| {
-                        this.child(window_controls(true, traffic_light))
-                    })
-                    .when(navigation, |this| this.child(self.toggle(cx))),
-            )
-            .child(
-                div()
-                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(panels::spacing(window))
                     .items_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .map(|this| match (leading, inset) {
+                                (true, _) => this.pl_2(),
+                                (false, Some(inset)) => this.pl(inset),
+                                (false, None) => this.pl_3(),
+                            })
+                            // The sidebar toggle sits as close to the history buttons as they sit to
+                            // each other.
+                            .map(|this| match navigation {
+                                true => this.pr_1(),
+                                false => this.pr_3(),
+                            })
+                            .gap_1()
+                            .when(leading, |this| {
+                                this.child(window_controls(true, traffic_light))
+                            })
+                            .when(navigation, |this| this.child(self.toggle(cx))),
+                    )
                     .when(navigation, |this| this.child(start))
+                    .when(account_left, |this| this.child(self.account(cx)))
                     .when(!expanded && dev_badge_shown(), |this| {
                         let shift = panels::carry(Slot::TitleStart, cx);
                         this.child(
@@ -491,67 +501,99 @@ impl Render for TitleBar {
                                 })
                                 .child(dev_badge()),
                         )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .justify_center()
-                            .items_center()
-                            .when(navigation || editing, |this| {
-                                this.child(self.powerbar.clone())
-                            }),
-                    )
-                    .when(navigation, |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(self.downloads.clone()),
-                        )
-                    })
-                    .map(|this| match (navigation, content) {
-                        (true, Some(content)) => this.child(content).child(Self::segment_rule(cx)),
-                        (_, content) => this.children(content),
-                    })
-                    .map(|this| match navigation || sidebar_right.is_some() {
-                        true => this.pr_1(),
-                        false => this.pr_3(),
                     }),
             )
-            .when(navigation || sidebar_right.is_some(), |this| {
+            .when(navigation || editing, |this| {
                 this.child(
                     div()
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap_1()
-                        .pr_3()
-                        // The end slot stands right beside the account button, past the rule after
-                        // the current screen's controls, so it stays put as they come and go.
-                        .when(navigation, |this| this.child(end).child(self.account(cx)))
-                        .when_some(sidebar_right, |this, open| {
-                            this.child(self.lyrics_toggle(open, cx))
-                        }),
+                        .justify_center()
+                        .w(search_width)
+                        .child(self.powerbar.clone()),
                 )
             })
-            .when(decorated && !leading, |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .when(
-                            cfg!(target_os = "windows") && traffic_light.is_none(),
-                            |this| this.h_full().self_stretch(),
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .justify_end()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(panels::spacing(window))
+                            .when(navigation, |this| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .occlude()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(self.downloads.clone()),
+                                )
+                            })
+                            .map(|this| match (navigation && !account_left, content) {
+                                (true, Some(content)) => {
+                                    this.child(content).child(Self::segment_rule(cx))
+                                }
+                                (_, content) => this.when_some(content, |row, tools| {
+                                    row.child(div().flex().flex_none().child(tools))
+                                }),
+                            })
+                            .map(|this| match navigation || sidebar_right.is_some() {
+                                true => this.pr_1(),
+                                false => this.pr_3(),
+                            })
+                            // At the smallest window sizes a full toolbar may no longer fit
+                            // between search and the caption buttons. Keep every tool reachable.
+                            .map(|row| {
+                                RailScroll::open("title-tools", window, cx).surface(
+                                    row,
+                                    "title-tools-scroll",
+                                    Pixels::ZERO,
+                                )
+                            }),
+                    )
+                    .when(navigation || sidebar_right.is_some(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .when(!account_left || sidebar_right.is_some(), |row| row.pr_3())
+                                .when(navigation, |this| this.child(end))
+                                .when(navigation && !account_left, |this| {
+                                    this.child(self.account(cx))
+                                })
+                                .when_some(sidebar_right, |this, open| {
+                                    this.child(self.lyrics_toggle(open, cx))
+                                }),
                         )
-                        .when(
-                            !cfg!(target_os = "windows") || traffic_light.is_some(),
-                            |this| this.pr_2(),
+                    })
+                    .when(decorated && !leading, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .when(
+                                    cfg!(target_os = "windows") && traffic_light.is_none(),
+                                    |this| this.h_full().self_stretch(),
+                                )
+                                .when(
+                                    !cfg!(target_os = "windows") || traffic_light.is_some(),
+                                    |this| this.pr_2(),
+                                )
+                                .child(window_controls(false, traffic_light)),
                         )
-                        .child(window_controls(false, traffic_light)),
-                )
-            })
+                    }),
+            )
             .children(menu)
     }
 }
