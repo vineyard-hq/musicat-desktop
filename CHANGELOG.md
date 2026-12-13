@@ -60,6 +60,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.
+- Quick search gives songs and albums by the artist you searched for priority over unrelated results.
+- Find artists like Beyoncé and AC/DC by typing “beyonce” or “acdc”.
 - Search and quick search leave the album name out of song results and recent picks.
 - Manage your Musicat downloads and cached audio in Settings → Playback under Storage.
 - Logging out asks before deleting this device's downloads, cached audio and saved pages.
@@ -89,6 +91,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Search puts an exact artist name ahead of an equally ranked song with the same title.
+- Changing a search clears the previous results while the new ones load.
 - Escape closes Settings on the first press, and the keyboard works in Settings as soon as it opens.
 - Escape closes a dialog on the first press after picking from a menu or clicking away from one.
 - Signing in to another account of the same service no longer shows the previous account's library while the new one loads.
