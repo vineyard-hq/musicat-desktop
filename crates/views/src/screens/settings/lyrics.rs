@@ -174,9 +174,11 @@ impl SettingsView {
             .count();
 
         Button::new("lyrics-sources")
-            .label(t!("settings-lyrics-sources"))
-            .detail(t!("settings-lyrics-providers-selected", count = count))
-            .drill(cx)
+            .drill_with_status(
+                t!("settings-lyrics-sources"),
+                t!("settings-lyrics-providers-selected", count = count),
+                cx,
+            )
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::LyricsSources), cx))
             .into_any_element()
     }

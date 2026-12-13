@@ -78,9 +78,7 @@ impl SettingsView {
             count => t!("count-uploads-waiting", count = count),
         };
         Button::new("settings-uploads")
-            .label(t!("settings-uploads"))
-            .detail(value)
-            .drill(cx)
+            .drill_with_status(t!("settings-uploads"), value, cx)
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::Uploads), cx))
             .into_any_element()
     }

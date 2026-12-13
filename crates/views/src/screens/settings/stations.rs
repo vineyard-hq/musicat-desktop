@@ -25,9 +25,7 @@ impl SettingsView {
         };
 
         Button::new("radio-stations")
-            .label(t!("settings-radio-stations"))
-            .detail(value)
-            .drill(cx)
+            .drill_with_status(t!("settings-radio-stations"), value, cx)
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::RadioStations), cx))
             .into_any_element()
     }

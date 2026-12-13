@@ -332,16 +332,8 @@ impl SettingsView {
             count => t!("settings-local-folder-count", count = count),
         };
 
-        let label = t!("settings-music-folders");
-        // Let a long translation wrap in the space left by the count and chevron.
         Button::new("music-folders")
-            .name(label.clone())
-            .leading(Label::new(label).flex_1().min_w_0())
-            .detail(value)
-            .drill(cx)
-            .h_auto()
-            .min_h(cx.theme().metrics.list_row)
-            .py_1()
+            .drill_with_status(t!("settings-music-folders"), value, cx)
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::MusicFolders), cx))
             .into_any_element()
     }
