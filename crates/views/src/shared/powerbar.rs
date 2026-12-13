@@ -117,8 +117,8 @@ impl Powerbar {
             })
             .detach();
 
-            // An artist or album link in a result navigates on its own, so the panel goes
-            // away with any move to another page. Focus stays with the new page.
+            // An artist link in a result navigates on its own, so the panel goes away with
+            // any move to another page. Focus stays with the new page.
             cx.observe(&router::trail(cx), |this: &mut Powerbar, _, cx| {
                 this.open = false;
                 this.restore = None;

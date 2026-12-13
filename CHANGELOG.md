@@ -60,6 +60,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.
+- Search and quick search leave the album name out of song results and recent picks.
 - Manage your Musicat downloads and cached audio in Settings → Playback under Storage.
 - Logging out asks before deleting this device's downloads, cached audio and saved pages.
 - Search shows a more compact Best match with larger artwork and a three-song preview.
