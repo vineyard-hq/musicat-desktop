@@ -553,8 +553,7 @@ impl PlaylistEditor {
         let current = library.playlist(&playlist.id).unwrap_or(playlist);
         let preview = self.preview(current);
         let origin = current.cover_origin.clone();
-        let removable = cover_removable(&self.cover, &origin)
-            && (origin != CoverOrigin::Unknown || preview.is_some());
+        let removable = cover_removable(&self.cover, &origin);
         let form = match validation {
             Some(validation) => {
                 let name_error = match validation.name_problem {
@@ -968,8 +967,10 @@ mod tests {
 
         let legacy = managed_playlist("Legacy", None, 1);
         assert_eq!(legacy.cover_origin, CoverOrigin::Unknown);
+        assert_eq!(cover_preview(&CoverEdit::Keep, &legacy), None);
         assert!(cover_removable(&CoverEdit::Keep, &legacy.cover_origin));
         assert_eq!(cover_after_remove(&legacy.cover_origin), CoverEdit::Remove);
+        assert!(!cover_removable(&CoverEdit::Remove, &legacy.cover_origin));
     }
 
     #[test]

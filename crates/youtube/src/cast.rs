@@ -115,9 +115,9 @@ struct Cast {
     handed_at: Option<Instant>,
     /// Polls the screen while the lounge is bound.
     watch: Option<JoinHandle<()>>,
-    /// Queues the rest of a handoff on the screen, one track at a time.
+    /// Queues the rest of a handoff and later user enqueues on the screen, one track at a time.
     queuing: Option<JoinHandle<()>>,
-    /// Feeds `queuing`, so a song queued by hand lands behind the handoff's own.
+    /// Feeds `queuing`, so user enqueues stay serialized behind a handoff and each other.
     queue: Option<UnboundedSender<QueueItem>>,
     /// The video of a handoff of a paused song. The screen starts whatever it is handed, so it
     /// is paused again once it says it plays this one.
@@ -520,13 +520,19 @@ async fn run_queue<E: Enqueue + Send + 'static>(
                 if std::mem::take(&mut dirty) {
                     report(&owner);
                 }
-                let result = lounge.enqueue(&id).await;
-                if result.is_ok()
-                    && let Some(cast) = lock(&owner.casts).get_mut(&screen)
-                {
-                    cast.handed.push(id);
+                match lounge.enqueue(&id).await {
+                    Ok(()) => {
+                        if let Some(cast) = lock(&owner.casts).get_mut(&screen) {
+                            cast.handed.push(id);
+                        }
+                        reply.send(Ok(())).ok();
+                    }
+                    Err(error) => {
+                        if let Err(Err(error)) = reply.send(Err(error)) {
+                            log::warn!("youtube: cannot queue on the screen: {error:#}");
+                        }
+                    }
                 }
-                reply.send(result).ok();
             }
         }
         if dirty && rest.is_empty() {
@@ -744,9 +750,13 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
             let level = ((level * 100.).round() as u32).to_string();
             lounge.send("setVolume", vec![("volume", level)]).await
         }
-        Command::Enqueue { id, .. } => enqueue_one(shared, device, lounge.as_ref(), id).await,
+        Command::Enqueue { id, .. } => {
+            submit_enqueues(shared, device, lounge, vec![id]);
+            Ok(())
+        }
         Command::EnqueueBatch { ids, .. } => {
-            enqueue_batch(shared, device, lounge.as_ref(), ids).await
+            submit_enqueues(shared, device, lounge, ids);
+            Ok(())
         }
         Command::Shuffle(_)
         | Command::Repeat(_)
@@ -756,57 +766,45 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
     }
 }
 
-/// Adds videos to the screen's queue in arrival order, preserving repeats. A video that fails is
-/// left out of `handed` while later videos are still attempted, and the first error is returned.
-async fn enqueue_batch(
+/// Submits videos to the screen's serialized queue worker in arrival order, preserving repeats
+/// and returning each video's completion handle without blocking the control worker.
+fn submit_enqueues<E: Enqueue + Send + 'static>(
     shared: &Arc<Shared>,
     device: &str,
-    lounge: &impl Enqueue,
+    lounge: Arc<E>,
     ids: Vec<String>,
-) -> Result<()> {
-    let mut failed = None;
+) -> Vec<oneshot::Receiver<Result<()>>> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut casts = lock(&shared.casts);
+    let Some(cast) = casts.get_mut(device) else {
+        return Vec::new();
+    };
+    if cast.queue.as_ref().is_none_or(UnboundedSender::is_closed) {
+        if let Some(queuing) = cast.queuing.take() {
+            queuing.abort();
+        }
+        let (queue, rest) = unbounded_channel();
+        cast.queue = Some(queue);
+        cast.queuing = Some(tokio::spawn(run_queue(
+            shared.clone(),
+            device.to_owned(),
+            lounge,
+            rest,
+        )));
+    }
+    let Some(queue) = cast.queue.as_ref() else {
+        return Vec::new();
+    };
+    let mut outcomes = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Err(error) = enqueue_one(shared, device, lounge, id).await {
-            failed.get_or_insert(error);
+        let (reply, outcome) = oneshot::channel();
+        if queue.send(QueueItem::User { id, reply }).is_ok() {
+            outcomes.push(outcome);
         }
     }
-    match failed {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
-/// Adds one video to the screen's queue in arrival order, preserving repeats.
-async fn enqueue_one(
-    shared: &Arc<Shared>,
-    device: &str,
-    lounge: &impl Enqueue,
-    id: String,
-) -> Result<()> {
-    let pending = {
-        let casts = lock(&shared.casts);
-        casts.get(device).and_then(|cast| {
-            let queue = cast.queue.as_ref()?;
-            let (reply, outcome) = oneshot::channel();
-            queue
-                .send(QueueItem::User {
-                    id: id.clone(),
-                    reply,
-                })
-                .ok()?;
-            Some(outcome)
-        })
-    };
-    if let Some(outcome) = pending {
-        return outcome
-            .await
-            .context("the youtube screen queue stopped before answering")?;
-    }
-    lounge.enqueue(&id).await?;
-    if let Some(cast) = lock(&shared.casts).get_mut(device) {
-        cast.handed.push(id);
-    }
-    Ok(())
+    outcomes
 }
 
 /// Sends the devices that run YouTube, and the one whose screen plays what this app handed it.
@@ -925,54 +923,56 @@ mod tests {
         }
     }
 
+    async fn collect_outcomes(outcomes: Vec<oneshot::Receiver<Result<()>>>) -> Vec<Result<()>> {
+        let mut results = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            let result = match outcome.await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "the youtube screen queue stopped before answering"
+                )),
+            };
+            results.push(result);
+        }
+        results
+    }
+
     #[tokio::test]
     async fn enqueue_batch_continues_after_middle_failure_and_keeps_successful_handed() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
-        let (out, _events) = unbounded_channel();
-        let mut cast = Cast::new(
-            Found {
-                id: "tv-1".to_owned(),
-                name: "Living Room TV".to_owned(),
-                kind: DeviceKind::Tv,
-                address: SocketAddr::from(([127, 0, 0, 1], 8009)),
-            },
-            RECEIVERS[0],
-        );
-        cast.handed.push("seed".to_owned());
-        let shared = Arc::new(Shared {
-            out,
-            http: reqwest::Client::new(),
-            account: None,
-            remote: "remote-1".to_owned(),
-            now: Mutex::new(None),
-            casts: Mutex::new(HashMap::from([("tv-1".to_owned(), cast)])),
-            asked: Mutex::new(HashMap::new()),
-            probes: AtomicU64::new(0),
-        });
-        let lounge = FakeLounge {
+        let shared = test_shared(&["seed"], None);
+        let lounge = Arc::new(FakeLounge {
             seen: Mutex::new(Vec::new()),
             failures: HashMap::from([
                 ("b".to_owned(), "the youtube screen answered 500"),
                 ("c".to_owned(), "the youtube screen answered 503"),
             ]),
-        };
+        });
 
-        let error = enqueue_batch(
+        let outcomes = submit_enqueues(
             &shared,
             "tv-1",
-            &lounge,
+            lounge.clone(),
             Vec::from(["a", "b", "c", "d"].map(str::to_owned)),
-        )
-        .await
-        .unwrap_err();
+        );
+        let results = collect_outcomes(outcomes).await;
+
+        let queuing = {
+            let mut casts = lock(&shared.casts);
+            let cast = casts.get_mut("tv-1").unwrap();
+            cast.queue = None;
+            cast.queuing.take()
+        };
+        if let Some(queuing) = queuing {
+            queuing.await.unwrap();
+        }
 
         assert_eq!(*lock(&lounge.seen), ["a", "b", "c", "d"]);
         assert_eq!(lock(&shared.casts)["tv-1"].handed, ["seed", "a", "d"]);
-        let message = format!("{error:#}");
-        assert!(message.contains("500"));
-        assert!(!message.contains("503"));
+        assert_eq!(results.len(), 4);
+        assert!(results[0].is_ok());
+        assert!(format!("{:#}", results[1].as_ref().unwrap_err()).contains("500"));
+        assert!(format!("{:#}", results[2].as_ref().unwrap_err()).contains("503"));
+        assert!(results[3].is_ok());
     }
 
     fn test_shared(handed: &[&str], queue: Option<UnboundedSender<QueueItem>>) -> Arc<Shared> {
@@ -1024,24 +1024,25 @@ mod tests {
             rest,
         ));
 
-        let error = enqueue_batch(
+        let outcomes = submit_enqueues(
             &shared,
             "tv-1",
-            lounge.as_ref(),
+            lounge.clone(),
             Vec::from(["a", "b", "c", "d"].map(str::to_owned)),
-        )
-        .await
-        .unwrap_err();
+        );
+        let results = collect_outcomes(outcomes).await;
 
         lock(&shared.casts).get_mut("tv-1").unwrap().queue = None;
         queuing.await.unwrap();
 
         assert_eq!(*lock(&lounge.seen), ["h1", "a", "b", "c", "d"]);
         assert_eq!(lock(&shared.casts)["tv-1"].handed, ["seed", "a", "d"]);
-        let message = format!("{error:#}");
-        assert!(message.contains("500"));
-        assert!(!message.contains("503"));
-        assert!(!message.contains("handoff"));
+        assert_eq!(results.len(), 4);
+        assert!(results[0].is_ok());
+        assert!(format!("{:#}", results[1].as_ref().unwrap_err()).contains("500"));
+        assert!(format!("{:#}", results[2].as_ref().unwrap_err()).contains("503"));
+        assert!(results[3].is_ok());
+        assert!(!format!("{:#}", results[1].as_ref().unwrap_err()).contains("handoff"));
     }
 
     #[tokio::test]
@@ -1075,17 +1076,93 @@ mod tests {
             rest,
         ));
 
-        let call = tokio::spawn({
-            let shared = shared.clone();
-            let lounge = lounge.clone();
-            async move { enqueue_one(&shared, "tv-1", lounge.as_ref(), "a".to_owned()).await }
-        });
+        let outcomes = submit_enqueues(&shared, "tv-1", lounge.clone(), vec!["a".to_owned()]);
 
         entered_rx.await.unwrap();
         queuing.abort();
 
-        assert!(call.await.unwrap().is_err());
+        let results = collect_outcomes(outcomes).await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_err());
         assert_eq!(*lock(&lounge.seen), ["a"]);
         assert_eq!(lock(&shared.casts)["tv-1"].handed, ["seed"]);
+    }
+
+    #[tokio::test]
+    async fn submit_enqueues_returns_immediately_while_handoff_is_blocked_and_preserves_order() {
+        struct GatedHandoffLounge {
+            seen: Mutex<Vec<String>>,
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+
+        impl Enqueue for GatedHandoffLounge {
+            async fn enqueue(&self, video: &str) -> Result<()> {
+                lock(&self.seen).push(video.to_owned());
+                if video == "h1" {
+                    if let Some(entered) = lock(&self.entered).take() {
+                        entered.send(()).ok();
+                    }
+                    let release = lock(&self.release).take();
+                    if let Some(release) = release {
+                        release.await.ok();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (queue, rest) = unbounded_channel();
+        queue.send(QueueItem::Handoff("h1".to_owned())).unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let shared = test_shared(&["seed", "h1"], Some(queue));
+        let lounge = Arc::new(GatedHandoffLounge {
+            seen: Mutex::new(Vec::new()),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let queuing = tokio::spawn(run_queue(
+            shared.clone(),
+            "tv-1".to_owned(),
+            lounge.clone(),
+            rest,
+        ));
+
+        entered_rx.await.unwrap();
+
+        let mut outcomes = submit_enqueues(
+            &shared,
+            "tv-1",
+            lounge.clone(),
+            Vec::from(["u1", "u2"].map(str::to_owned)),
+        );
+        outcomes.extend(submit_enqueues(
+            &shared,
+            "tv-1",
+            lounge.clone(),
+            vec!["u3".to_owned()],
+        ));
+
+        // Submitting returns immediately while the preceding handoff request is still in flight.
+        assert_eq!(outcomes.len(), 3);
+        assert!(matches!(
+            outcomes[0].try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(*lock(&lounge.seen), ["h1"]);
+
+        release_tx.send(()).unwrap();
+        let results = collect_outcomes(outcomes).await;
+
+        lock(&shared.casts).get_mut("tv-1").unwrap().queue = None;
+        queuing.await.unwrap();
+
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(*lock(&lounge.seen), ["h1", "u1", "u2", "u3"]);
+        assert_eq!(
+            lock(&shared.casts)["tv-1"].handed,
+            ["seed", "h1", "u1", "u2", "u3"]
+        );
     }
 }

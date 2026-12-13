@@ -126,7 +126,7 @@ pub(crate) trait TrackTable {
     /// The songs the filters keep in display order, the queue a play from this table starts.
     fn ordered(&self, cx: &App) -> Vec<Track>;
     /// Starts the queue from the song on display row `display`, letting `Playback` reject
-    /// unavailable or offline-unreachable tracks before mutating the queue.
+    /// unavailable or offline-unreachable tracks before handing over or mutating the queue.
     fn play(&self, display: usize, cx: &mut App);
     /// Pauses or resumes when `display` is the song already playing, and plays it otherwise.
     fn play_or_toggle(&self, display: usize, cx: &mut App);

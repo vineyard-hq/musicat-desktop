@@ -31,6 +31,9 @@ const REPORT_SLACK: Duration = Duration::from_secs(2);
 const KEPT_PEOPLE: usize = 256;
 /// Resolving a queue should not fan out into a request for every track at once.
 const QUEUE_READS: usize = 8;
+/// How long a remote enqueue waits for an unknown contributor's profile before inserting the
+/// tracks without attribution so later queue requests are not held up.
+const CONTRIBUTOR_WAIT: Duration = Duration::from_millis(300);
 const REMOTE_TRACKS: usize = 25;
 /// How long a volume or a play state asked of another device is shown before the device has
 /// reported it. Reports still on their way when it was asked would otherwise undo it.
@@ -234,6 +237,14 @@ struct ResolvedEnqueue {
     known: Option<Arc<Contributor>>,
 }
 
+/// Tracks and contributor profiles resolved for one remote enqueue batch, plus any unknown
+/// contributors whose profile reads outlived `CONTRIBUTOR_WAIT`.
+struct EnqueueBatch {
+    resolved: Vec<ResolvedEnqueue>,
+    people: Vec<(String, Arc<Contributor>)>,
+    timed_out: Vec<String>,
+}
+
 /// The provider's device network as the app sees it: this app listed as a device, playback
 /// reported to the account's other apps, their commands carried out, and the account's other
 /// devices to hand playback to. Only a provider that has such a network gives it anything to do.
@@ -292,6 +303,9 @@ pub struct Devices {
     /// song plays, unless another song has taken its place by then.
     seek_due: Option<LateSeek>,
     queuing: EnqueueQueue,
+    /// Contributor profile reads that outlived a remote enqueue batch, warming `people` for later
+    /// requests without holding up the queue.
+    reading_people: HashMap<String, Task<()>>,
     liking: HashMap<String, Task<()>>,
     /// Notifies `Playback::ticks` twice a second while another device plays, so its progress is
     /// redrawn.
@@ -367,6 +381,7 @@ impl Devices {
             filling: None,
             seek_due: None,
             queuing: EnqueueQueue::default(),
+            reading_people: HashMap::new(),
             liking: HashMap::new(),
             ticking: None,
         };
@@ -1162,6 +1177,7 @@ impl Devices {
         self.changing = None;
         self.filling = None;
         self.queuing.clear();
+        self.reading_people.clear();
         self.liking.clear();
         self.ticking = None;
         self.connecting = None;
@@ -1600,13 +1616,15 @@ impl Devices {
         let Some(batch) = self.queuing.take_ready() else {
             return;
         };
+        let skip_people: HashSet<String> = self.reading_people.keys().cloned().collect();
         let task = self.io.load(
-            read_enqueues(client, batch),
+            read_enqueues(client, batch, skip_people),
             move |this, found, cx| {
                 this.queuing.finish();
-                if let Ok((tracks, people)) = found {
-                    this.meet(people);
-                    let ready = resolve_enqueued(tracks, |id| this.known(id));
+                if let Ok(found) = found {
+                    this.meet(found.people);
+                    this.warm_people(found.timed_out, cx);
+                    let ready = resolve_enqueued(found.resolved, |id| this.known(id));
                     if !ready.is_empty() {
                         this.here(cx, |playback, cx| playback.enqueue_remote(ready, cx));
                     }
@@ -1616,6 +1634,36 @@ impl Devices {
             cx,
         );
         self.queuing.start(task);
+    }
+
+    /// Finishes reading contributor profiles that outlived an enqueue batch so later requests can
+    /// name them without waiting.
+    fn warm_people(&mut self, adders: Vec<String>, cx: &mut Context<Self>) {
+        if adders.is_empty() {
+            return;
+        }
+        let Some(client) = self.session.read(cx).client() else {
+            return;
+        };
+        for adder in adders {
+            if self.known(&adder).is_some() || self.reading_people.contains_key(&adder) {
+                continue;
+            }
+            let client = client.clone();
+            let slot = adder.clone();
+            let wanted = adder.clone();
+            let task = self.io.load(
+                async move { Ok(person(&*client, wanted).await) },
+                move |this, found, _cx| {
+                    this.reading_people.remove(&adder);
+                    if let Ok(Some(found)) = found {
+                        this.meet([found]);
+                    }
+                },
+                cx,
+            );
+            self.reading_people.insert(slot, task);
+        }
     }
 
     /// Shows a like made in another of the account's apps, reading the track in first when it
@@ -2065,14 +2113,17 @@ fn apply_restart<C>(
     true
 }
 
-/// Reads unique tracks and unknown contributor profiles for an ordered remote enqueue batch,
+/// Reads unique tracks and bounded-wait contributor profiles for an ordered remote enqueue batch,
 /// then reconstructs the resolved tracks in arrival order with repeats preserved.
 async fn read_enqueues(
     client: Arc<dyn MusicApi>,
     batch: Vec<PendingEnqueue>,
-) -> Result<(Vec<ResolvedEnqueue>, Vec<(String, Arc<Contributor>)>)> {
+    skip_people: HashSet<String>,
+) -> Result<EnqueueBatch> {
     Ok(read_enqueues_with(
         batch,
+        &skip_people,
+        CONTRIBUTOR_WAIT,
         |id| {
             let client = client.clone();
             async move { client.track(&id).await }
@@ -2091,10 +2142,12 @@ async fn read_enqueues(
 
 async fn read_enqueues_with<FT, FTB, FP>(
     batch: Vec<PendingEnqueue>,
+    skip_people: &HashSet<String>,
+    contributor_wait: Duration,
     mut read_track: impl FnMut(String) -> FT,
     mut read_tracks: impl FnMut(Vec<String>) -> FTB,
     mut read_person: impl FnMut(String) -> FP,
-) -> (Vec<ResolvedEnqueue>, Vec<(String, Arc<Contributor>)>)
+) -> EnqueueBatch
 where
     FT: Future<Output = Result<Track>>,
     FTB: Future<Output = Result<HashMap<String, Track>>>,
@@ -2136,19 +2189,34 @@ where
             Err(error) => log::warn!("connect: cannot queue {id}: {error:#}"),
         }
     }
+    let strangers: Vec<String> = {
+        let mut seen = HashSet::new();
+        batch
+            .iter()
+            .filter(|item| item.known.is_none() && tracks.contains_key(&item.id))
+            .filter_map(|item| item.added_by.as_ref())
+            .filter(|adder| !skip_people.contains(adder.as_str()) && seen.insert(adder.as_str()))
+            .cloned()
+            .collect()
+    };
     let mut people = Vec::new();
-    {
-        let mut seen_strangers = HashSet::new();
-        for item in &batch {
-            if item.known.is_none()
-                && tracks.contains_key(&item.id)
-                && let Some(adder) = item.added_by.as_ref()
-                && seen_strangers.insert(adder.as_str())
-            {
-                people.extend(read_person(adder.clone()).await);
-            }
+    let timed_out = if strangers.is_empty() {
+        Vec::new()
+    } else {
+        let mut remaining = strangers.clone();
+        let deadline = tokio::time::Instant::now() + contributor_wait;
+        let mut reads = futures::stream::iter(strangers)
+            .map(move |adder| {
+                let read = read_person(adder.clone());
+                async move { (adder, read.await) }
+            })
+            .buffer_unordered(QUEUE_READS);
+        while let Ok(Some((adder, found))) = tokio::time::timeout_at(deadline, reads.next()).await {
+            remaining.retain(|id| *id != adder);
+            people.extend(found);
         }
-    }
+        remaining
+    };
     let mut resolved = Vec::with_capacity(batch.len());
     for item in batch {
         let Some(track) = tracks.get(&item.id).cloned() else {
@@ -2160,7 +2228,11 @@ where
             known: item.known,
         });
     }
-    (resolved, people)
+    EnqueueBatch {
+        resolved,
+        people,
+        timed_out,
+    }
 }
 
 /// Attaches each resolved track's contributor attribution while preserving batch order.
@@ -2464,7 +2536,7 @@ fn jumped(state: &Snapshot, row: &QueuedTrack, forward: bool) -> Option<Snapshot
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -2475,8 +2547,8 @@ mod tests {
     use music::{Contributor, Track, TrackId};
 
     use super::{
-        EnqueueQueue, PendingEnqueue, QUEUE_READS, RemoteWindow, apply_loaded, apply_restart,
-        read_enqueues_with, remote_enqueue, resolve_enqueued,
+        CONTRIBUTOR_WAIT, EnqueueBatch, EnqueueQueue, PendingEnqueue, QUEUE_READS, RemoteWindow,
+        apply_loaded, apply_restart, read_enqueues_with, remote_enqueue, resolve_enqueued,
     };
 
     fn provider_track(id: &str) -> Track {
@@ -2633,8 +2705,14 @@ mod tests {
         let batch_calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let person_calls = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        let (resolved, people) = read_enqueues_with(
+        let EnqueueBatch {
+            resolved,
+            people,
+            timed_out,
+        } = read_enqueues_with(
             batch,
+            &HashSet::new(),
+            CONTRIBUTOR_WAIT,
             {
                 let single_calls = single_calls.clone();
                 move |id| {
@@ -2675,6 +2753,7 @@ mod tests {
         )
         .await;
 
+        assert!(timed_out.is_empty());
         assert!(single_calls.lock().unwrap().is_empty());
         assert_eq!(
             *batch_calls.lock().unwrap(),
@@ -2703,7 +2782,7 @@ mod tests {
 
         // Repeated occurrences of a single track fetch once and still emit every occurrence.
         let repeat_calls = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (resolved, _) = read_enqueues_with(
+        let EnqueueBatch { resolved, .. } = read_enqueues_with(
             vec![
                 PendingEnqueue {
                     id: "same".to_owned(),
@@ -2716,6 +2795,8 @@ mod tests {
                     known: None,
                 },
             ],
+            &HashSet::new(),
+            CONTRIBUTOR_WAIT,
             {
                 let repeat_calls = repeat_calls.clone();
                 move |id| {
@@ -2738,7 +2819,7 @@ mod tests {
         );
 
         // An unavailable track is skipped without dropping or reordering surviving entries.
-        let (resolved, _) = read_enqueues_with(
+        let EnqueueBatch { resolved, .. } = read_enqueues_with(
             vec![
                 PendingEnqueue {
                     id: "first".to_owned(),
@@ -2756,6 +2837,8 @@ mod tests {
                     known: None,
                 },
             ],
+            &HashSet::new(),
+            CONTRIBUTOR_WAIT,
             |_| async { Err(anyhow!("unused")) },
             |_| async {
                 Ok(HashMap::from([
@@ -2806,8 +2889,14 @@ mod tests {
         let single_calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let person_calls = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        let (resolved, people) = read_enqueues_with(
+        let EnqueueBatch {
+            resolved,
+            people,
+            timed_out,
+        } = read_enqueues_with(
             batch,
+            &HashSet::new(),
+            CONTRIBUTOR_WAIT,
             {
                 let single_calls = single_calls.clone();
                 move |id| {
@@ -2837,6 +2926,7 @@ mod tests {
         )
         .await;
 
+        assert!(timed_out.is_empty());
         assert_eq!(single_calls.lock().unwrap().len(), 3);
         assert_eq!(*person_calls.lock().unwrap(), vec!["u1".to_owned()]);
         let known_people: HashMap<String, Arc<Contributor>> = people.into_iter().collect();
@@ -2869,8 +2959,10 @@ mod tests {
             .collect();
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let (resolved, _) = read_enqueues_with(
+        let EnqueueBatch { resolved, .. } = read_enqueues_with(
             batch,
+            &HashSet::new(),
+            CONTRIBUTOR_WAIT,
             {
                 let active = active.clone();
                 let peak = peak.clone();
@@ -2904,6 +2996,111 @@ mod tests {
             .collect();
         let kept: Vec<String> = expected.into_iter().filter(|id| id != "t2").collect();
         assert_eq!(ids, kept);
+    }
+
+    #[tokio::test]
+    async fn read_enqueues_does_not_block_on_slow_contributor_profiles() {
+        let bob = contributor("u_known", "Bob");
+        let batch = vec![
+            PendingEnqueue {
+                id: "a".to_owned(),
+                added_by: Some("u_slow".to_owned()),
+                known: None,
+            },
+            PendingEnqueue {
+                id: "b".to_owned(),
+                added_by: Some("u_fast".to_owned()),
+                known: None,
+            },
+            PendingEnqueue {
+                id: "c".to_owned(),
+                added_by: Some("u_known".to_owned()),
+                known: Some(bob),
+            },
+        ];
+
+        let found = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_enqueues_with(
+                batch,
+                &HashSet::new(),
+                Duration::from_millis(25),
+                |id| async move { Ok(provider_track(&id)) },
+                |ids| async move {
+                    Ok(ids
+                        .into_iter()
+                        .map(|id| {
+                            let track = provider_track(&id);
+                            (id, track)
+                        })
+                        .collect())
+                },
+                |adder| async move {
+                    if adder == "u_slow" {
+                        std::future::pending::<Option<(String, Arc<Contributor>)>>().await
+                    } else {
+                        let person = contributor(&adder, "Fast");
+                        Some((adder, person))
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("slow contributor lookup should not block enqueue resolution");
+
+        assert_eq!(found.timed_out, vec!["u_slow".to_owned()]);
+        let known_people: HashMap<String, Arc<Contributor>> = found.people.into_iter().collect();
+        assert!(known_people.contains_key("u_fast"));
+        assert!(!known_people.contains_key("u_slow"));
+
+        let ready = resolve_enqueued(found.resolved, |id| known_people.get(id).cloned());
+        let ids: Vec<_> = ready.iter().filter_map(Track::provider_id).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        let adders: Vec<_> = ready
+            .iter()
+            .map(|track| {
+                track
+                    .meta
+                    .added_by
+                    .as_ref()
+                    .map(|person| person.name.as_str())
+            })
+            .collect();
+        assert_eq!(adders, vec![None, Some("Fast"), Some("Bob")]);
+
+        // Strangers already warming in the background are skipped instead of delaying later batches.
+        let person_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let skip = HashSet::from(["u_slow".to_owned()]);
+        let second = read_enqueues_with(
+            vec![PendingEnqueue {
+                id: "d".to_owned(),
+                added_by: Some("u_slow".to_owned()),
+                known: None,
+            }],
+            &skip,
+            Duration::from_secs(1),
+            |id| async move { Ok(provider_track(&id)) },
+            |_| async { Err(anyhow!("unused")) },
+            {
+                let person_calls = person_calls.clone();
+                move |adder| {
+                    person_calls.lock().unwrap().push(adder);
+                    async { None }
+                }
+            },
+        )
+        .await;
+        assert!(person_calls.lock().unwrap().is_empty());
+        assert!(second.timed_out.is_empty());
+        let ready = resolve_enqueued(second.resolved, |_| None);
+        assert_eq!(
+            ready
+                .iter()
+                .filter_map(Track::provider_id)
+                .collect::<Vec<_>>(),
+            vec!["d"]
+        );
+        assert!(ready[0].meta.added_by.is_none());
     }
 
     #[test]

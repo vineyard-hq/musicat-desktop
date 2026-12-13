@@ -473,8 +473,9 @@ pub fn assign(
     id: &str,
     keystroke: &str,
 ) -> Vec<&'static Shortcut> {
-    let taken = take(overrides, id, &[keystroke]);
+    let before = overrides.clone();
     overrides.insert(id.to_owned(), vec![keystroke.to_owned()]);
+    let taken = take(&before, overrides, id, &[keystroke]);
     settle(overrides);
     taken
 }
@@ -483,15 +484,18 @@ pub fn assign(
 /// gave one of them to since. Returns the shortcuts they were taken from.
 pub fn reset(overrides: &mut BTreeMap<String, Vec<String>>, id: &str) -> Vec<&'static Shortcut> {
     let defaults = shortcut(id).map(Shortcut::defaults).unwrap_or_default();
-    let taken = take(overrides, id, &defaults);
+    let before = overrides.clone();
     overrides.remove(id);
+    let taken = take(&before, overrides, id, &defaults);
     settle(overrides);
     taken
 }
 
-/// Takes every one of `keystrokes` from each shortcut but `id` that answers to it, and returns
-/// those shortcuts.
+/// Takes every one of `keystrokes` from each shortcut but `id` that answered to it in `before`,
+/// resolving each displaced shortcut's remaining keys against `overrides`, and returns those
+/// shortcuts.
 fn take(
+    before: &BTreeMap<String, Vec<String>>,
     overrides: &mut BTreeMap<String, Vec<String>>,
     id: &str,
     keystrokes: &[&str],
@@ -499,9 +503,12 @@ fn take(
     let wanted = |key: &String| keystrokes.iter().any(|keystroke| same(key, keystroke));
     let mut taken = Vec::new();
     for other in shortcuts().filter(|other| other.id != id) {
-        let keys = other.keys(overrides);
-        if keys.iter().any(wanted) {
-            let left = keys.into_iter().filter(|key| !wanted(key)).collect();
+        if other.keys(before).iter().any(wanted) {
+            let left = other
+                .keys(overrides)
+                .into_iter()
+                .filter(|key| !wanted(key))
+                .collect();
             overrides.insert(other.id.to_owned(), left);
             taken.push(other);
         }
@@ -728,6 +735,42 @@ mod tests {
             .expect("Backspace stays bound in text fields");
         assert!(backspace > shuffle);
         assert!(backspace > repeat);
+    }
+
+    #[test]
+    fn reassigning_saved_key_releases_other_default_unless_still_claimed() {
+        let mut overrides =
+            BTreeMap::from([("toggle-shuffle".to_owned(), vec!["ctrl-1".to_owned()])]);
+
+        // Reassigning the same key leaves untouched defaults out of overrides.
+        assert!(assign(&mut overrides, "toggle-shuffle", "ctrl-1").is_empty());
+        assert!(!overrides.contains_key("open-songs"));
+
+        // Moving Shuffle from ctrl-1 to cmd-1 releases ctrl-1 back to Songs.
+        let taken = assign(&mut overrides, "toggle-shuffle", "cmd-1");
+        assert_eq!(
+            taken.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            ["open-songs"]
+        );
+        assert_eq!(
+            shortcut("toggle-shuffle").unwrap().keys(&overrides),
+            ["cmd-1"]
+        );
+        assert_eq!(shortcut("open-songs").unwrap().keys(&overrides), ["ctrl-1"]);
+        assert_eq!(shown("open-songs", &overrides).as_deref(), Some("ctrl-1"));
+
+        // Another shortcut still owning ctrl-1 keeps priority over Songs's default.
+        let mut claimed = BTreeMap::from([("toggle-repeat".to_owned(), vec!["ctrl-1".to_owned()])]);
+        let taken = assign(&mut claimed, "toggle-shuffle", "cmd-1");
+        assert_eq!(
+            taken.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            ["open-songs"]
+        );
+        assert!(shortcut("open-songs").unwrap().keys(&claimed).is_empty());
+        assert_eq!(
+            shortcut("toggle-repeat").unwrap().keys(&claimed),
+            ["ctrl-1"]
+        );
     }
 
     #[test]

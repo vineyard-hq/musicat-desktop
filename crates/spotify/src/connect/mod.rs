@@ -146,7 +146,7 @@ type PlayRead = BoxFuture<'static, (Option<Start>, Option<String>)>;
 #[derive(Default)]
 struct ClusterPlayback {
     device: String,
-    player: Option<PlayerState>,
+    player: Option<Arc<PlayerState>>,
     queue: Option<TransferQueue>,
 }
 
@@ -156,11 +156,19 @@ struct TransferQueue {
     received: Instant,
 }
 
-/// Serializes remote enqueue requests one at a time so the Connect worker can service Dealer
-/// events between and during requests.
+/// One serialized remote request driven alongside Dealer events.
+enum RemoteAction {
+    Enqueue(String),
+    Control(Command),
+    Jump { track: QueuedTrack, forward: bool },
+}
+
+/// Serializes remote enqueue requests and queue-dependent controls for the same device so the
+/// Connect worker can service Dealer events between and during requests without letting a later
+/// control overtake an earlier enqueue.
 struct EnqueueQueue<F = BoxFuture<'static, ()>> {
-    pending: VecDeque<(String, String)>,
-    in_flight: Option<F>,
+    pending: VecDeque<(String, RemoteAction)>,
+    in_flight: Option<(String, F)>,
 }
 
 impl<F> Default for EnqueueQueue<F> {
@@ -175,22 +183,51 @@ impl<F> Default for EnqueueQueue<F> {
 impl<F> EnqueueQueue<F> {
     /// Appends one or more remote track ids for `device` in arrival order.
     fn push(&mut self, device: &str, ids: impl IntoIterator<Item = String>) {
-        self.pending
-            .extend(ids.into_iter().map(|id| (device.to_owned(), id)));
+        self.pending.extend(
+            ids.into_iter()
+                .map(|id| (device.to_owned(), RemoteAction::Enqueue(id))),
+        );
     }
 
-    /// Starts the next queued request when nothing is in flight.
-    fn start_next(&mut self, start: impl FnOnce(String, String) -> F) {
-        if self.in_flight.is_none()
-            && let Some((device, id)) = self.pending.pop_front()
-        {
-            self.in_flight = Some(start(device, id));
+    /// Appends a single serialized request for `device` in arrival order.
+    fn push_action(&mut self, device: &str, action: RemoteAction) {
+        self.pending.push_back((device.to_owned(), action));
+    }
+
+    /// Whether `device` has an in-flight or queued request waiting to finish.
+    fn has_device(&self, device: &str) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|(active, _)| active == device)
+            || self.pending.iter().any(|(queued, _)| queued == device)
+    }
+
+    /// Queues `command` behind pending or in-flight requests for `device` when it depends on
+    /// queue order, returning `None` if queued or `Some(command)` if it may run immediately.
+    fn defer_control(&mut self, device: &str, command: Command) -> Option<Command> {
+        if queue_dependent(&command) && self.has_device(device) {
+            self.push_action(device, RemoteAction::Control(command));
+            None
+        } else {
+            Some(command)
         }
     }
 
-    /// The in-flight enqueue request for the worker's `select!` loop, if any.
+    /// Starts the next queued request that produces work when nothing is in flight.
+    fn start_next(&mut self, mut start: impl FnMut(&str, RemoteAction) -> Option<F>) {
+        while self.in_flight.is_none() {
+            let Some((device, action)) = self.pending.pop_front() else {
+                break;
+            };
+            if let Some(future) = start(&device, action) {
+                self.in_flight = Some((device, future));
+            }
+        }
+    }
+
+    /// The in-flight request for the worker's `select!` loop, if any.
     fn in_flight(&mut self) -> Option<&mut F> {
-        self.in_flight.as_mut()
+        self.in_flight.as_mut().map(|(_, future)| future)
     }
 
     /// Marks the current in-flight request finished so the next queued one can start.
@@ -203,6 +240,18 @@ impl<F> EnqueueQueue<F> {
         self.pending.clear();
         self.in_flight = None;
     }
+}
+
+/// Whether a remote control depends on or replaces the target device's queue order.
+fn queue_dependent(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Next
+            | Command::Previous
+            | Command::Shuffle(_)
+            | Command::Repeat(_)
+            | Command::Start(_)
+    )
 }
 
 impl Worker {
@@ -335,12 +384,26 @@ impl Worker {
             Input::Control(device, Command::EnqueueBatch { ids, .. }) => {
                 self.enqueue_remote(&device, ids)
             }
-            Input::Control(device, command) => control(&self.session, &device, command).await,
+            Input::Control(device, command) => {
+                if let Some(command) = self.enqueue.defer_control(&device, command) {
+                    control(&self.session, &device, command).await;
+                } else {
+                    self.drive_enqueue();
+                }
+            }
             Input::Jump {
                 device,
                 track,
                 forward,
-            } => self.jump(&device, &track, forward).await,
+            } => {
+                if self.enqueue.has_device(&device) {
+                    self.enqueue
+                        .push_action(&device, RemoteAction::Jump { track, forward });
+                    self.drive_enqueue();
+                } else {
+                    self.jump(&device, &track, forward).await;
+                }
+            }
         }
     }
 
@@ -350,21 +413,36 @@ impl Worker {
         self.drive_enqueue();
     }
 
-    /// Starts the next queued remote enqueue request when none is already in flight.
+    /// Starts the next queued remote request when none is already in flight.
     fn drive_enqueue(&mut self) {
         let session = &self.session;
-        self.enqueue.start_next(|device, id| {
-            let session = session.clone();
-            Box::pin(async move {
-                let connection = session.connection_id();
-                let remote =
-                    session
-                        .api()
-                        .connect_device(session.device_id(), &device, &connection);
-                if let Err(error) = remote.enqueue(&track_uri(&id)).await.map_err(sign_in_error) {
-                    log::warn!("connect: cannot control {device}: {error}");
-                }
-            })
+        let playback = &self.playback;
+        self.enqueue.start_next(|device, action| match action {
+            RemoteAction::Enqueue(id) => {
+                let session = session.clone();
+                let device = device.to_owned();
+                Some(Box::pin(async move {
+                    let connection = session.connection_id();
+                    let remote =
+                        session
+                            .api()
+                            .connect_device(session.device_id(), &device, &connection);
+                    if let Err(error) = remote.enqueue(&track_uri(&id)).await.map_err(sign_in_error)
+                    {
+                        log::warn!("connect: cannot control {device}: {error}");
+                    }
+                }))
+            }
+            RemoteAction::Control(command) => {
+                let session = session.clone();
+                let device = device.to_owned();
+                Some(Box::pin(async move {
+                    control(&session, &device, command).await;
+                }))
+            }
+            RemoteAction::Jump { track, forward } => {
+                jump_request(session, playback, device, &track, forward)
+            }
         });
     }
 
@@ -967,7 +1045,10 @@ impl Worker {
 
     fn emit_roster(&mut self, cluster: Cluster) {
         let roster = self.roster(&cluster);
-        self.playback.player = cluster.player_state.filter(|_| roster.elsewhere.is_some());
+        self.playback.player = cluster
+            .player_state
+            .filter(|_| roster.elsewhere.is_some())
+            .map(Arc::new);
         if cluster.active_device_id != self.session.device_id() {
             self.playback.queue = roster
                 .elsewhere
@@ -984,31 +1065,8 @@ impl Worker {
 
     /// Jumps to an occurrence in the current device's queue with one player command.
     async fn jump(&mut self, device: &str, track: &QueuedTrack, forward: bool) {
-        let Some(player) = self
-            .playback
-            .player
-            .as_ref()
-            .filter(|_| self.playback.device == device)
-        else {
-            return;
-        };
-        let Some((_, target)) = queue_target(player, Occurrence::from_queue(track), forward) else {
-            return;
-        };
-        let connection = self.session.connection_id();
-        let device =
-            self.session
-                .api()
-                .connect_device(self.session.device_id(), device, &connection);
-        let result = if forward {
-            device.skip_to(target).await
-        } else if target.is_queued() {
-            return;
-        } else {
-            play_history(&device, player, target).await
-        };
-        if let Err(error) = result.map_err(sign_in_error) {
-            log::warn!("connect: cannot jump in the remote queue: {error}");
+        if let Some(request) = jump_request(&self.session, &self.playback, device, track, forward) {
+            request.await;
         }
     }
 
@@ -1520,6 +1578,42 @@ async fn control(session: &Session, device: &str, command: Command) {
     if let Err(error) = result.map_err(sign_in_error) {
         log::warn!("connect: cannot control {device}: {error}");
     }
+}
+
+/// Builds a remote queue jump request against the latest known player state for `device`.
+fn jump_request(
+    session: &Session,
+    playback: &ClusterPlayback,
+    device: &str,
+    track: &QueuedTrack,
+    forward: bool,
+) -> Option<BoxFuture<'static, ()>> {
+    let player = playback
+        .player
+        .as_ref()
+        .filter(|_| playback.device == device)?;
+    let (index, target) = queue_target(player, Occurrence::from_queue(track), forward)?;
+    if !forward && target.is_queued() {
+        return None;
+    }
+    let session = session.clone();
+    let device = device.to_owned();
+    // Keep the exact snapshot that supplied the index while newer reports arrive.
+    let player = Arc::clone(player);
+    Some(Box::pin(async move {
+        let connection = session.connection_id();
+        let remote = session
+            .api()
+            .connect_device(session.device_id(), &device, &connection);
+        let result = if forward {
+            remote.skip_to(&player.next_tracks[index]).await
+        } else {
+            play_history(&remote, &player, &player.prev_tracks[index]).await
+        };
+        if let Err(error) = result.map_err(sign_in_error) {
+            log::warn!("connect: cannot jump in the remote queue: {error}");
+        }
+    }))
 }
 
 /// Prioritizes registration and playback changes over routine updates.
@@ -2394,12 +2488,16 @@ mod tests {
         let send_peak = peak.clone();
         let send_events = events.clone();
         let start_send = move |queue: &mut EnqueueQueue<BoxFuture<'static, ()>>| {
-            queue.start_next(|device, id| {
+            queue.start_next(|device, action| {
+                let RemoteAction::Enqueue(id) = action else {
+                    unreachable!("test only queues enqueues");
+                };
+                let device = device.to_owned();
                 let started_tx = started_tx.clone();
                 let active = send_active.clone();
                 let peak = send_peak.clone();
                 let events = send_events.clone();
-                Box::pin(async move {
+                Some(Box::pin(async move {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
                     let (done_tx, done_rx) = oneshot::channel();
@@ -2409,7 +2507,7 @@ mod tests {
                     done_rx.await.unwrap();
                     events.lock().unwrap().push(format!("sent:{id}"));
                     active.fetch_sub(1, Ordering::SeqCst);
-                })
+                }))
             });
         };
 
@@ -2472,6 +2570,119 @@ mod tests {
                 "dealer:during-b",
                 "sent:b",
                 "sent:c",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn enqueue_queue_serializes_next_behind_enqueue_for_same_device_while_polling_dealer() {
+        use tokio::sync::{mpsc, oneshot};
+
+        let (dealer_tx, mut dealer_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (handled_tx, mut handled_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (started_tx, mut started_rx) =
+            mpsc::unbounded_channel::<(String, oneshot::Sender<()>)>();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let mut queue = EnqueueQueue::<BoxFuture<'static, ()>>::default();
+        let send_events = events.clone();
+        let start_send = move |queue: &mut EnqueueQueue<BoxFuture<'static, ()>>| {
+            queue.start_next(|device, action| {
+                let label = match action {
+                    RemoteAction::Enqueue(id) => format!("enqueue:{id}"),
+                    RemoteAction::Control(Command::Next) => "next".to_owned(),
+                    _ => unreachable!("unexpected action in test"),
+                };
+                let device = device.to_owned();
+                let started_tx = started_tx.clone();
+                let events = send_events.clone();
+                Some(Box::pin(async move {
+                    let (done_tx, done_rx) = oneshot::channel();
+                    started_tx
+                        .send((format!("{device}:{label}"), done_tx))
+                        .unwrap();
+                    done_rx.await.unwrap();
+                    events.lock().unwrap().push(format!("sent:{label}"));
+                }))
+            });
+        };
+
+        // Enqueue a song and start it without polling the future yet, then receive Next right
+        // away for the same device as if both controls arrived before the select loop polled.
+        queue.push("spk", ["a".to_owned()]);
+        start_send(&mut queue);
+
+        assert!(queue.defer_control("spk", Command::Next).is_none());
+        assert_eq!(
+            queue.defer_control("spk", Command::Pause),
+            Some(Command::Pause)
+        );
+        assert_eq!(
+            queue.defer_control("other", Command::Next),
+            Some(Command::Next)
+        );
+        queue.push("spk", ["b".to_owned()]);
+
+        let loop_events = events.clone();
+        let worker = tokio::spawn(async move {
+            let mut handled = 0usize;
+            loop {
+                tokio::select! {
+                    Some(event) = dealer_rx.recv() => {
+                        loop_events.lock().unwrap().push(format!("dealer:{event}"));
+                        handled_tx.send(event).unwrap();
+                        handled += 1;
+                        if handled == 2 && queue.in_flight().is_none() {
+                            break;
+                        }
+                    }
+                    () = when_ready(queue.in_flight()) => {
+                        queue.finish();
+                        start_send(&mut queue);
+                        if handled == 2 && queue.in_flight().is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            queue
+        });
+
+        let (first, finish_a) = started_rx.recv().await.unwrap();
+        assert_eq!(first, "spk:enqueue:a");
+        assert!(started_rx.try_recv().is_err());
+
+        dealer_tx.send("during-enqueue").unwrap();
+        assert_eq!(handled_rx.recv().await, Some("during-enqueue"));
+        assert!(started_rx.try_recv().is_err());
+
+        finish_a.send(()).unwrap();
+        let (second, finish_next) = started_rx.recv().await.unwrap();
+        assert_eq!(second, "spk:next");
+        assert!(started_rx.try_recv().is_err());
+
+        dealer_tx.send("during-next").unwrap();
+        assert_eq!(handled_rx.recv().await, Some("during-next"));
+        assert!(started_rx.try_recv().is_err());
+
+        finish_next.send(()).unwrap();
+        let (third, finish_b) = started_rx.recv().await.unwrap();
+        assert_eq!(third, "spk:enqueue:b");
+        finish_b.send(()).unwrap();
+
+        let mut queue = worker.await.unwrap();
+        assert_eq!(
+            queue.defer_control("spk", Command::Next),
+            Some(Command::Next)
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "dealer:during-enqueue",
+                "sent:enqueue:a",
+                "dealer:during-next",
+                "sent:next",
+                "sent:enqueue:b",
             ]
         );
     }

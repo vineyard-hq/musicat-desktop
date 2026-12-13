@@ -1354,18 +1354,31 @@ impl<O: Clone + PartialEq> Order<O> {
                 (earlier, Vec::new(), known, Vec::new(), beyond)
             }
         };
-        // the occurrence a track of the window stands for here, when the queue has one
-        let mut matched = |track: &Track| {
-            let index = known.iter().position(|entry| entry.track.id == track.id)?;
-            Some(known.remove(index))
-        };
+        // Match exact row UIDs before falling back to track IDs for providers that omit them.
         let past_len = past.len();
-        let mut entries: Vec<_> = past
+        let items: Vec<_> = past.into_iter().chain(upcoming).collect();
+        let mut matched: Vec<Option<Entry<O>>> = vec![None; items.len()];
+        for (slot, (track, listed)) in matched.iter_mut().zip(&items) {
+            if !listed.uid.is_empty()
+                && let Some(index) = known
+                    .iter()
+                    .position(|entry| entry.uid == listed.uid && entry.track.id == track.id)
+            {
+                *slot = Some(known.remove(index));
+            }
+        }
+        for (slot, (track, _)) in matched.iter_mut().zip(&items) {
+            if slot.is_none()
+                && let Some(index) = known.iter().position(|entry| entry.track.id == track.id)
+            {
+                *slot = Some(known.remove(index));
+            }
+        }
+        let mut entries: Vec<_> = items
             .into_iter()
-            .chain(upcoming)
-            .map(|(track, listed)| {
+            .zip(matched)
+            .map(|((track, listed), before)| {
                 let kind = QueueKind::of(&listed);
-                let before = matched(&track);
                 let from = match kind {
                     QueueKind::Queued => None,
                     QueueKind::Context => origin.clone(),
@@ -1821,7 +1834,11 @@ impl<O: Clone + PartialEq> Order<O> {
         let first_source = entries.first().map(|entry| entry.source_uid().to_owned());
         for entry in &mut entries {
             entry.replay_of = None;
-            entry.source_id = None;
+            // A promoted row keeps its detached identity in the new cycle so removed replays
+            // referencing its old row UID stay separate.
+            if let Some(source_id) = entry.source_id.take() {
+                entry.uid = source_id;
+            }
             entry.kind = QueueKind::Context;
         }
         let result = self.fill(entries, 0);
@@ -2846,6 +2863,100 @@ mod tests {
         let mut names = ids(&order.upcoming);
         names.sort();
         assert_eq!(names, ["a", "c", "d"]);
+    }
+
+    #[test]
+    fn remote_queue_reconciliation_matches_row_uid_before_track_id() {
+        let mut order = super::Order::new(false);
+        order.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        order.set_shuffle(true);
+        order.insert([track("a")], None, super::QueuePlacement::Last);
+
+        let past_a = order.past[0].uid.clone();
+        let c_uid = order
+            .upcoming
+            .iter()
+            .find(|entry| entry.track.name == "c")
+            .unwrap()
+            .uid
+            .clone();
+        let last_a = order.upcoming.back().unwrap().uid.clone();
+        assert!(order.upcoming.back().unwrap().replay_of.is_none());
+
+        let listed = |id: &str, uid: &str, queued: bool| {
+            let mut row = music::connect::QueuedTrack::new(id.to_owned(), queued);
+            row.uid = uid.to_owned();
+            (track(id), row)
+        };
+
+        // Remotely deleting the shuffle replay must not copy its replay link onto the retained
+        // Play Last copy whose UID the provider kept.
+        order.replace_remote(
+            vec![listed("a", &past_a, false)],
+            Some(music::connect::QueuedTrack::new("b".to_owned(), false)),
+            vec![listed("c", &c_uid, false), listed("a", &last_a, false)],
+            super::Reach::Reported {
+                past: 1,
+                upcoming: 3,
+            },
+        );
+
+        assert_eq!(order.upcoming[1].uid, last_a);
+        assert!(order.upcoming[1].replay_of.is_none());
+        assert!(order.upcoming[1].manual);
+
+        order.rewind();
+        let mut names = ids(&order.upcoming);
+        names.push(order.current().unwrap().name.clone());
+        names.sort();
+        assert_eq!(names, ["a", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn rewind_with_promoted_original_keeps_removed_replay_restorable() {
+        let mut order = super::Order::new(false);
+        order.start(["x", "y", "a", "b"].map(track).to_vec(), 3, Some(()));
+        order.set_shuffle(true);
+        order.select(super::QueuePosition::Past(0));
+
+        let original_a = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.track.name == "a" && entry.replay_of.is_none())
+            .unwrap();
+        order.move_upcoming_to_gap(original_a, 0);
+
+        let replay_a = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.track.name == "a" && entry.replay_of.is_some())
+            .unwrap();
+        let replay_uid = order.upcoming[replay_a].uid.clone();
+        let removed_replay = order
+            .remove(super::QueuePosition::Upcoming(replay_a))
+            .unwrap();
+
+        assert_eq!(order.advance().unwrap().name, "a");
+        let removed_x = order.remove(super::QueuePosition::Past(0)).unwrap();
+        order.clear_upcoming();
+
+        assert_eq!(order.rewind().unwrap().name, "a");
+        order.put_back(vec![removed_replay, removed_x]);
+        assert!(order.upcoming.iter().any(|entry| entry.uid == replay_uid));
+
+        // A real replacement replay consumed on Repeat All still blocks Undo.
+        let mut replaced = super::Order::new(false);
+        replaced.start(["a", "b"].map(track).to_vec(), 1, Some(()));
+        replaced.set_shuffle(true);
+        let removed = replaced.remove(super::QueuePosition::Upcoming(0)).unwrap();
+        replaced.set_shuffle(false);
+        replaced.set_shuffle(true);
+        replaced.finish();
+        assert!(replaced.remove(super::QueuePosition::Past(0)).is_some());
+        assert!(replaced.remove(super::QueuePosition::Past(0)).is_some());
+        assert_eq!(replaced.rewind().unwrap().name, "a");
+        replaced.put_back(vec![removed]);
+        assert!(replaced.upcoming.is_empty());
     }
 
     #[test]
