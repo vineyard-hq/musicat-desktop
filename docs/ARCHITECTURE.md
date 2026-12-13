@@ -80,7 +80,13 @@ pending download or sign-out cleanup. Older builds can ignore these requests and
 audio that the account asked to remove. Returning to a newer build can then replay a
 pending clear against downloads added during the downgrade.
 
-To verify cleanup, quit the current build and check the same instance’s folders, including
+After a sign-out, first restart the current build with the keychain available and confirm
+Musicat stays signed out. A sign-out interrupted before publication may restore the original
+account. In that case, sign out again and verify the result before downgrading. A pending
+credential uses a format older builds cannot restore. If keychain access fails or Musicat
+reports a sign-out error, resolve it before switching builds.
+
+Then quit the current build and check the same instance’s folders, including
 hidden files. The directory `state.sqlite.download-purges` beside `state.sqlite` should have
 no `.audio`, `.pinned` or `.json` requests. Check both the `downloads` folder beside the
 database and the `vault` folder in the instance’s cache directory for `.owed-clears` and

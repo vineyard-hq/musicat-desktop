@@ -8,6 +8,7 @@
 //! sign-in back.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{Context as _, Result, anyhow};
@@ -33,6 +34,21 @@ pub(crate) struct Record {
     /// make the old credential eligible for automatic or offline restore.
     #[serde(default)]
     pub(crate) signing_out: bool,
+}
+
+/// A guarded entry cannot deserialize as a sign-in in an older client. Only
+/// the exact unpublished staging file permits rollback to the original record.
+#[derive(Serialize, Deserialize)]
+struct Guarded {
+    staged: PathBuf,
+    original: Record,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Saved {
+    Guarded(Guarded),
+    SignIn(Record),
 }
 
 /// Prints no field, so a record never carries its token or account into a log.
@@ -123,23 +139,50 @@ impl Store {
     /// The kept record and the epoch it was read under. An entry that cannot be read as a
     /// record counts as none.
     pub(crate) fn read(&self) -> Result<(u64, Option<Record>)> {
-        let held = self.held();
-        let record = self.load(&held)?.and_then(|bytes| {
-            serde_json::from_slice(&bytes)
-                .inspect_err(|_| log::warn!("identity: the kept sign-in cannot be read"))
-                .ok()
-        });
-        Ok((
-            held.epoch,
-            record.filter(|record: &Record| !record.signing_out),
-        ))
+        let mut held = self.held();
+        let Some(bytes) = self.load(&held)? else {
+            return Ok((held.epoch, None));
+        };
+        let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else {
+            log::warn!("identity: the kept sign-in cannot be read");
+            return Ok((held.epoch, None));
+        };
+        let record = match saved {
+            Saved::SignIn(record) => record,
+            Saved::Guarded(guard) => {
+                // The journal publishes by renaming this file. No later cleanup phase
+                // recreates it. A replacement login replaces the entire keychain entry.
+                match std::fs::symlink_metadata(&guard.staged) {
+                    Ok(meta) if meta.is_file() => {
+                        self.save(&mut held, &serde_json::to_vec(&guard.original)?)?;
+                        guard.original
+                    }
+                    Ok(_) => anyhow::bail!("invalid sign-out staging file"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok((held.epoch, None));
+                    }
+                    Err(error) => return Err(error).context("cannot check sign-out publication"),
+                }
+            }
+        };
+        Ok((held.epoch, (!record.signing_out).then_some(record)))
     }
 
     /// Sign-out must distinguish a missing credential from a failed read or malformed record.
     pub(crate) fn read_for_cleanup(&self) -> Result<Option<Record>> {
         self.load(&self.held())?
-            .map(|bytes| serde_json::from_slice(&bytes).context("cannot read the kept sign-in"))
+            .map(|bytes| Self::cleanup_record(&bytes))
             .transpose()
+    }
+
+    fn cleanup_record(bytes: &[u8]) -> Result<Record> {
+        match serde_json::from_slice(bytes).context("cannot read the kept sign-in")? {
+            Saved::SignIn(record) => Ok(record),
+            Saved::Guarded(guard) => Ok(Record {
+                signing_out: true,
+                ..guard.original
+            }),
+        }
     }
 
     /// Serialize the last owner check and journal rename with refresh and replacement.
@@ -148,6 +191,7 @@ impl Store {
         &self,
         config: &Config,
         owner: Option<&str>,
+        staged: &Path,
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut held = self.held();
@@ -157,14 +201,16 @@ impl Store {
             held.epoch += 1;
             return Ok(());
         };
-        let mut record: Record =
-            serde_json::from_slice(&original).context("cannot verify the saved sign-in")?;
+        let record = Self::cleanup_record(&original)?;
         anyhow::ensure!(
             record.binds(config) && Some(record.id.as_str()) == owner,
             "saved sign-in changed during sign-out"
         );
-        record.signing_out = true;
-        self.save(&mut held, &serde_json::to_vec(&record)?)?;
+        let guard = Guarded {
+            staged: staged.to_owned(),
+            original: record,
+        };
+        self.save(&mut held, &serde_json::to_vec(&guard)?)?;
         if let Err(error) = publish() {
             self.save(&mut held, &original)
                 .context("cannot restore the saved sign-in after a rejected clear")?;
@@ -295,22 +341,29 @@ mod tests {
             store: store.clone(),
         };
         let epoch = store.replace(&entry, 0).unwrap().unwrap();
+        let staged = std::env::current_exe()
+            .unwrap()
+            .with_extension("missing-signout-stage");
         assert!(
             store
-                .publish_sign_out(&config, Some("other"), || panic!("wrong owner"))
+                .publish_sign_out(&config, Some("other"), &staged, || panic!("wrong owner"))
                 .is_err()
         );
         assert!(
             store
-                .publish_sign_out(&config, Some(&entry.id), || anyhow::bail!("rename failed"))
+                .publish_sign_out(&config, Some(&entry.id), &staged, || anyhow::bail!(
+                    "rename failed"
+                ))
                 .is_err()
         );
         assert_eq!(store.read().unwrap().1.unwrap().refresh_token, "old");
         assert_eq!(store.epoch(), epoch);
 
         store
-            .publish_sign_out(&config, Some(&entry.id), || Ok(()))
+            .publish_sign_out(&config, Some(&entry.id), &staged, || Ok(()))
             .unwrap();
+        let guarded = store.held().memory.clone().unwrap();
+        assert!(serde_json::from_slice::<Record>(&guarded).is_err());
         assert!(store.read().unwrap().1.is_none());
         assert!(store.read_for_cleanup().unwrap().unwrap().signing_out);
         assert!(
@@ -324,6 +377,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(store.read().unwrap().1.unwrap().refresh_token, "new");
+    }
+
+    #[test]
+    fn interruption_before_publication_restores_only_the_guarded_credential() {
+        let store = Store::memory();
+        // A regular file stands in for a synced stage that was never renamed.
+        let guard = super::Guarded {
+            staged: std::env::current_exe().unwrap(),
+            original: record("original"),
+        };
+        store.held().memory = Some(serde_json::to_vec(&guard).unwrap());
+        let (epoch, restored) = store.read().unwrap();
+        assert_eq!(restored.unwrap().refresh_token, "original");
+        let bytes = store.held().memory.clone().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Record>(&bytes)
+                .unwrap()
+                .refresh_token,
+            "original"
+        );
+        store.held().memory = Some(serde_json::to_vec(&guard).unwrap());
+        store
+            .replace(&record("replacement"), epoch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.read().unwrap().1.unwrap().refresh_token,
+            "replacement"
+        );
     }
 
     #[test]

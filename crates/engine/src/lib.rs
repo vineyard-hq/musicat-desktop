@@ -529,7 +529,9 @@ impl Player for Handle {
         let kept_variant = self.kept_variant.clone();
         // asked for here, so a download asked for next keeps the file and a sign-out since
         // takes the move's copy away
-        let demotion = shelf.demotion(&id);
+        let Some(demotion) = shelf.demotion(&id) else {
+            return;
+        };
         let moving = std::thread::Builder::new()
             .name("vault-demote".into())
             .spawn(move || shelf.demote(demotion, |facts| kept_variant(facts)));

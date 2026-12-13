@@ -1648,12 +1648,21 @@ impl Downloads {
         }
         // A failed audio handoff can still replay against the original folder. Hold new
         // downloads until recovery has detached it or the locked vault owns the clear.
-        if !self.queue.is_empty()
-            && !fences()
+        if !self.queue.is_empty() {
+            let ready = fences()
                 .get(&self.store.database.download_purges())
-                .is_some_and(|state| state.audio_ready(self.provider.as_deref()))
-        {
-            return self.wake_at(Instant::now() + Duration::from_secs(1), cx);
+                .is_some_and(|state| state.audio_ready(self.provider.as_deref()));
+            // Playback lookups have a short timeout. A queued sealed download must
+            // outlast that timeout when startup recovery is still working.
+            let waiting_for_key = self.playback.read(cx).vault().unlocking()
+                && !self
+                    .session
+                    .read(cx)
+                    .features_of(Shelf::Streaming)
+                    .has::<PlainDownloads>();
+            if !ready || waiting_for_key {
+                return self.wake_at(Instant::now() + Duration::from_secs(1), cx);
+            }
         }
         if let Some(until) = self.resting.filter(|until| *until > Instant::now()) {
             return self.wake_at(until, cx);
@@ -2571,7 +2580,9 @@ fn publish_with_sync(
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     fs::File::open(dir.parent().context("missing journal parent")?)?.sync_all()?;
-    let file = tempfile::NamedTempFile::new_in(&dir)?;
+    // A guarded credential names this exact file until the atomic rename.
+    // Never reuse staging names, even after a completed clear is retired.
+    let file = tempfile::Builder::new().rand_bytes(32).tempfile_in(&dir)?;
     serde_json::to_writer(file.as_file(), &scope)?;
     file.as_file().sync_all()?;
     let staged = file.into_temp_path();
@@ -2579,7 +2590,7 @@ fn publish_with_sync(
     sync_journal(&dir)?;
     let publish = || rename_marker(&staged, &path);
     if let Some((provider, owner)) = credential {
-        provider.publish_sign_out(owner.as_deref(), Box::new(publish))?;
+        provider.publish_sign_out(owner.as_deref(), &staged, Box::new(publish))?;
     } else {
         publish()?;
     }

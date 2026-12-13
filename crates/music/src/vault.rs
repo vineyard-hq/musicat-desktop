@@ -705,6 +705,7 @@ pub struct Shelf {
 /// A download on its way into the cache, from [`Shelf::demotion`] to [`Shelf::demote`].
 #[derive(Debug)]
 pub struct Demotion {
+    shelf: Shelf,
     id: String,
     ticket: u64,
     /// The purge counts of the cache root and folder when the move was asked for, or `None`
@@ -713,6 +714,18 @@ pub struct Demotion {
     /// The track's [`Vault::generations`] count once the move was asked for, which the copy in
     /// the cache lands under, so a revoke since takes it away.
     generation: u64,
+}
+
+/// A worker that never starts drops its ticket. A later claim or revocation
+/// can already have replaced it, so only remove the original ticket.
+impl Drop for Demotion {
+    fn drop(&mut self) {
+        let key = self.shelf.track_key(&self.id);
+        let mut demoting = self.shelf.vault.demoting();
+        if demoting.get(&key) == Some(&self.ticket) {
+            demoting.remove(&key);
+        }
+    }
 }
 
 impl fmt::Debug for Shelf {
@@ -1076,11 +1089,17 @@ impl Shelf {
     /// download, before [`demote`](Self::demote) runs elsewhere. The ticket remembers the move
     /// and the cache as it is now, so a download of the track asked for since keeps the file,
     /// and a cache cleared since takes nothing from the move.
-    pub fn demotion(&self, id: &str) -> Demotion {
+    /// A retry leaves an existing move or revocation in charge of the file.
+    pub fn demotion(&self, id: &str) -> Option<Demotion> {
         let ticket = self.vault.demotions.fetch_add(1, Ordering::Relaxed);
         let generation = {
             let mut demoting = self.vault.demoting();
-            demoting.insert(self.track_key(id), ticket);
+            let std::collections::hash_map::Entry::Vacant(slot) =
+                demoting.entry(self.track_key(id))
+            else {
+                return None;
+            };
+            slot.insert(ticket);
             // a write of the track begun before this removal does not land
             self.bump(id);
             self.generation(id)
@@ -1091,12 +1110,13 @@ impl Shelf {
             .get()
             .and_then(|prk| self.cache_folder(prk))
             .map(|folder| self.vault.purged(Place::Cache, &folder));
-        Demotion {
+        Some(Demotion {
+            shelf: self.clone(),
             id: id.to_owned(),
             ticket,
             purged,
             generation,
-        }
+        })
     }
 
     /// Whether the download of track `id` is being moved into the cache, its removal under way.
@@ -2520,6 +2540,22 @@ mod tests {
         assert!(!vault.holds_downloads());
     }
 
+    #[test]
+    fn a_slow_move_keeps_its_ticket_and_a_failed_spawn_releases_it() {
+        let (_dir, vault) = unlocked_vault();
+        let shelf = vault.shelf(PROVIDER).within("owner");
+        let first = shelf.demotion("song").unwrap();
+        assert!(shelf.demotion("song").is_none());
+        drop(first);
+        let retry = shelf.demotion("song").unwrap();
+        shelf.claim("song");
+        let newer = shelf.demotion("song").unwrap();
+        drop(retry);
+        assert!(shelf.demotion("song").is_none());
+        drop(newer);
+        assert!(!shelf.demoting("song"));
+    }
+
     #[tokio::test]
     async fn scoped_purges_fence_late_writes_and_demotions_without_affecting_other_account() {
         let (_dir, vault) = unlocked_vault();
@@ -2528,8 +2564,8 @@ mod tests {
 
         keep_download(&a, "demote-me", "best", b"a-demote", b"a-demote-body").await;
         keep_download(&b, "demote-me", "best", b"b-demote", b"b-demote-body").await;
-        let demotion_a = a.demotion("demote-me");
-        let demotion_b = b.demotion("demote-me");
+        let demotion_a = a.demotion("demote-me").unwrap();
+        let demotion_b = b.demotion("demote-me").unwrap();
 
         let mut cache_a = a.keep(
             "late-cache",

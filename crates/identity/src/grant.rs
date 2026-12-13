@@ -244,9 +244,12 @@ impl Account {
     pub fn publish_sign_out(
         config: &Config,
         owner: Option<&str>,
+        staged: &std::path::Path,
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        config.store.publish_sign_out(config, owner, publish)
+        config
+            .store
+            .publish_sign_out(config, owner, staged, publish)
     }
 
     /// Signs out: removes the kept sign-in and ends every account of this run, so none hands
