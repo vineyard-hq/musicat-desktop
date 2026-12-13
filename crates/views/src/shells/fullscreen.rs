@@ -10,7 +10,7 @@ use gpui::{
     MouseUpEvent, Pixels, Point, Render, ScrollEvent, SharedString, SpringConfig, SpringState,
     Stateful, StyleRefinement, Task, TextRun, TextShadow,
 };
-use gpui::{Div, Window, anchored, canvas, div, point, px, rems};
+use gpui::{Div, Window, anchored, canvas, div, px, rems};
 use i18n::t;
 use input::{
     ToggleFullscreen, ToggleLyrics, ToggleQueue, ToggleWindowFullscreen, WORKSPACE_CONTEXT,
@@ -106,7 +106,8 @@ const TEXT_SHADOW: [f32; 2] = [2., 8.];
 /// without them, so they only hold it where something bright passes behind.
 const TEXT_SHADOW_STRENGTH: f32 = 0.45;
 /// How far the widest text shadow spreads past its glyphs: three of its deviations, as far as the
-/// renderer carries a blur. A gliding layer keeps this much room so it never cuts a shadow off.
+/// renderer carries a blur. The flying metadata layer keeps this much room so it never cuts a
+/// shadow off.
 const SHADOW_BLEED: f32 = TEXT_SHADOW[1] * 3.;
 /// How hard the docked controls blur once they are all but hidden. The dock shrinks over them as
 /// they leave, so without it the last frames show the tops of the seek row cut off by its edge.
@@ -642,7 +643,7 @@ impl FullscreenView {
         &mut self,
         layout_side: Pixels,
         raster_side: Pixels,
-        presentation_scale: f32,
+        presented_side: Pixels,
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -777,7 +778,7 @@ impl FullscreenView {
             .reports(self.cover_zoom.clone())
             .follows(self.switch.is_some())
             .reach((raster_side - layout_side) / 2. + pad)
-            .presents_at(presentation_scale)
+            .presents(presented_side, raster_side)
             .above()
     }
 
@@ -792,13 +793,7 @@ impl FullscreenView {
         cx.notify();
     }
 
-    fn meta(
-        &self,
-        hide: f32,
-        lift: Pixels,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn meta(&self, hide: f32, lift: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let frosted = ambient::shown(cx);
         let shown = self.playback.read(cx).shown_track(cx);
@@ -848,17 +843,14 @@ impl FullscreenView {
             .gap_1()
             .w_full()
             .min_w_0()
-            .map(|this| glide(this, lift, px(SHADOW_BLEED), window))
+            .top(lift)
             .child(
                 canvas(
                     move |bounds, window, _| keep(&meta_bounds, bounds, me, window),
                     |_, _, _, _| {},
                 )
                 .absolute()
-                .left_0()
-                .right_0()
-                .top(px(SHADOW_BLEED))
-                .bottom(px(SHADOW_BLEED)),
+                .inset_0(),
             )
             .child(
                 // Three-part row with equal flex sides, so the title stays truly centred:
@@ -1746,24 +1738,15 @@ impl Render for FullscreenView {
         // animate only the fixed large raster surface in the compositor.
         let side = snapped(near, window);
         let raster_side = snapped(far, window);
-        let cover_scale = presentation_scale(presented_side, raster_side);
         let staged = self.panel.is_none() || split;
         // The column settles by half of what the dock gives up and the meta by half of what the
-        // cover grows, both straight along `hide` to a rest that sits on the device grid, so
-        // neither steps a whole pixel at a time through layout in the slow tail of the spring.
+        // cover grows, both straight along `hide` to a rest that sits on the device grid.
         let settle = |rest: Pixels| snapped(rest, window) * hide;
         let shift = match staged && !narrow {
             true => settle(self.dock_natural.get() / 2.),
             false => Pixels::ZERO,
         };
         let lift = settle((far - side) / 2.);
-        // The cover grows past the column's top and the meta sinks past its bottom while the
-        // column glides, so its layer keeps room for both. A split column already fills the
-        // height and has the slack around its content to grow into.
-        let bleed = match split {
-            true => Pixels::ZERO,
-            false => snapped((far - side) / 2., window) + px(COVER_LAYER_PAD + SHADOW_BLEED),
-        };
 
         let style = self.settings.read(cx).visualizer_style();
         let visualizer_on = self
@@ -1854,7 +1837,6 @@ impl Render for FullscreenView {
             true => 1.,
             false => 1. - hide,
         };
-        let backdrops = ShellSwap::global(cx).backdrops;
         if visualizer_presence > 0. && veiled > 0. && shared::effects() {
             let band = viewport.height * VEIL;
             spectrum.push(
@@ -1864,7 +1846,7 @@ impl Render for FullscreenView {
                     .right_0()
                     .bottom_0()
                     .h(band)
-                    .opacity(backdrops * veiled * (visualizer_presence * VEIL_LEAD).min(1.))
+                    .opacity(veiled * (visualizer_presence * VEIL_LEAD).min(1.))
                     .child(veil(
                         VeilEdge::Bottom,
                         VeilRamp::Steep,
@@ -1999,19 +1981,20 @@ impl Render for FullscreenView {
                         .gap_5()
                         .min_w_0()
                         .when_else(split, |this| this.flex_1().h_full(), |this| this.w_full())
-                        .map(|this| glide(this, shift, bleed, window))
+                        .top(shift)
                         // A split column carries the pill in its dock, and its cover
                         // holds still while the panel beside it enters.
                         .when(!split, |this| this.entering(switching))
-                        .child(self.artwork(side, raster_side, cover_scale, narrow, cx))
+                        .child(self.artwork(side, raster_side, presented_side, narrow, cx))
                         // The title and artist travel with the cover when a panel
                         // comes or goes. Below `Room::Wide` the bar along the bottom carries
                         // them, and an empty line under the cover only marks where the
                         // visualizer stops.
                         .map(|this| match narrow {
                             false => this.child(lifted(
-                                Flight::new("fullscreen-meta", self.meta(hide, lift, window, cx))
+                                Flight::new("fullscreen-meta", self.meta(hide, lift, cx))
                                     .unscaled()
+                                    .reach(px(SHADOW_BLEED))
                                     .follows(self.switch.is_some()),
                                 // The column's own layer would clip the line while it
                                 // is still outside the column's new bounds.
@@ -2244,21 +2227,6 @@ fn drowse(by: f32) -> Option<Pixels> {
     (blur > DOCK_BLUR_LEAST && by < 1. && shared::effects()).then_some(blur)
 }
 
-/// Places `element` `offset` below where layout puts it: the whole device pixels through layout
-/// and the fraction through the compositor, so a slow offset glides rather than stepping a pixel
-/// at a time. An offset that sits on the device grid takes no layer. The layer clips to the
-/// element's bounds, so `bleed` pads them above and below by as far as the children paint past
-/// them, and matching negative margins give that room back to layout. The padding stays at rest
-/// too, so nothing moves when the layer comes and goes.
-fn glide<E: Styled>(element: E, offset: Pixels, bleed: Pixels, window: &Window) -> E {
-    let grid = snapped(offset, window);
-    let element = element.py(bleed).my(Pixels::ZERO - bleed).top(grid);
-    match offset == grid {
-        true => element,
-        false => element.layer_translate(point(px(0.), offset - grid)),
-    }
-}
-
 /// Keeps `value` in `cell` and renders `owner` next frame when it moved. The player reads these
 /// cells as it renders, a frame after they were measured, and nothing else would render it again.
 fn keep<T: Copy + PartialEq + 'static>(
@@ -2270,10 +2238,6 @@ fn keep<T: Copy + PartialEq + 'static>(
     if cell.replace(value) != value {
         window.on_next_frame(move |_, cx| cx.notify(owner));
     }
-}
-
-fn presentation_scale(presented: Pixels, layout: Pixels) -> f32 {
-    presented.as_f32() / layout.as_f32()
 }
 
 /// Whether the pointer is over the window, focused or not, so hovering an unfocused player still
@@ -2299,18 +2263,4 @@ fn clock_width(text: SharedString, size: Pixels, window: &Window) -> Pixels {
         .text_system()
         .shape_line(text, size, &[run], None)
         .width
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cover_spring_preserves_a_subpixel_size() {
-        let presented = px(200.25);
-        let layout = px(200.);
-        let scale = presentation_scale(presented, layout);
-
-        assert!((layout.as_f32() * scale - presented.as_f32()).abs() < 0.001);
-    }
 }
