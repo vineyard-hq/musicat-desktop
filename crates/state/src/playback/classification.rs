@@ -250,18 +250,27 @@ impl Writer {
             _ = stop_online.changed() => None,
             songs = lookup => Some(songs),
         };
-        if let Some(songs) = result
-            && !observations.has_changed().unwrap_or(true)
-        {
+        if let Some(songs) = result.and_then(|songs| stable_songs(&observations, songs)) {
             return songs;
         }
         // Consent changed or a newer explicit page arrived during the lookup.
         // Read the committed winners without issuing any more online requests.
+        let observations = self.observed.subscribe();
         if !self.flush().await {
             return Vec::new();
         }
-        resolve_in(self.cache.clone(), None, candidates, Policy::DEFAULT).await
+        let songs = resolve_in(self.cache.clone(), None, candidates, Policy::DEFAULT).await;
+        stable_songs(&observations, songs).unwrap_or_default()
     }
+}
+
+/// A buffered provider page can supersede even a cache-only read. After one
+/// retry the caller leaves the page unresolved instead of looping on writes.
+fn stable_songs(
+    observations: &tokio::sync::watch::Receiver<()>,
+    songs: Vec<Track>,
+) -> Option<Vec<Track>> {
+    (!observations.has_changed().unwrap_or(true)).then_some(songs)
 }
 
 async fn resolve_in(
@@ -648,6 +657,28 @@ mod tests {
             .iter()
             .filter_map(|track| track.id.as_ref().map(ToString::to_string))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn fallback_rejects_cached_song_when_a_video_arrives_after_flush() {
+        let (_dir, cache) = temp_cache();
+        let writer = Writer::new(cache.clone());
+        writer.enqueue(&[track("race", ContentKind::Song)]);
+        let observations = writer.observed.subscribe();
+        assert!(writer.flush().await);
+        let guard = EXPLICIT_WRITES.lock().await;
+        writer.enqueue(&[track("race", ContentKind::Video)]);
+        let songs = resolve_in(
+            cache,
+            None,
+            vec![track("race", ContentKind::Unknown)],
+            fast_policy(),
+        )
+        .await;
+        assert_eq!(track_ids(&songs), ["race"]);
+        assert!(stable_songs(&observations, songs).is_none());
+        drop(guard);
+        assert!(writer.flush().await);
     }
 
     #[tokio::test]

@@ -826,6 +826,7 @@ pub struct Playback {
     include_music_videos: bool,
     classify_online: bool,
     stop_online: tokio::sync::watch::Sender<()>,
+    allow_pending: tokio::sync::watch::Sender<()>,
     start_classification: Option<Task<()>>,
     classification: Option<Task<()>>,
     similar_classification: Option<Task<()>>,
@@ -983,7 +984,7 @@ impl Playback {
             // The online engine gives way to the one that plays downloads, picking the current
             // track up where it was. A provider with none stops streaming altogether.
             SessionEvent::WentOffline => {
-                this.cancel_pending_lookups(cx);
+                this.stop_online.send_replace(());
                 this.clear_sync(cx);
                 match session.read(cx).playback() {
                     Some(playback) if !this.on_account() => this.start_engine(playback, cx),
@@ -1077,8 +1078,10 @@ impl Playback {
             let include = settings.read(cx).include_music_videos();
             if this.include_music_videos != include {
                 this.include_music_videos = include;
-                this.cancel_pending_lookups(cx);
-                if !include {
+                if include {
+                    this.allow_pending.send_replace(());
+                    this.stop_online.send_replace(());
+                } else {
                     this.unline();
                     this.queue.update(cx, |queue, cx| queue.filter_radio(cx));
                     this.seeded = None;
@@ -1109,7 +1112,7 @@ impl Playback {
                     this.watch_sync_network(&network, cx);
                     cx.observe(&network, |this, _, cx| {
                         if Network::lost(cx) {
-                            this.cancel_pending_lookups(cx);
+                            this.stop_online.send_replace(());
                         }
                     })
                     .detach();
@@ -1155,6 +1158,7 @@ impl Playback {
             include_music_videos,
             classify_online,
             stop_online: tokio::sync::watch::channel(()).0,
+            allow_pending: tokio::sync::watch::channel(()).0,
             start_classification: None,
             classification: None,
             similar_classification: None,
@@ -2865,19 +2869,6 @@ impl Playback {
         self.resolve_pending(pending, origin, target, cx);
     }
 
-    /// An exhausted queue awaiting autoplay still holds the last track until
-    /// the lookup completes or is cancelled.
-    fn cancel_pending_lookups(&mut self, cx: &mut Context<Self>) {
-        let waiting = self.autoplay_classification.is_some()
-            || self.start_classification.is_some()
-            || self.classification.is_some();
-        self.start_classification = None;
-        self.cancel_classification();
-        if waiting && self.track.is_none() {
-            self.resume_after_lookup(cx);
-        }
-    }
-
     /// A manual addition can land after the previous track ended and before
     /// the lookup settled. Give that track precedence over autoplay.
     fn resume_after_lookup(&mut self, cx: &mut Context<Self>) {
@@ -2945,6 +2936,7 @@ impl Playback {
         };
         let queue_generation = batch_generation(self.queue.read(cx));
         let stop_online = self.stop_online.subscribe();
+        let mut allow_pending = self.allow_pending.subscribe();
         let slot = match target {
             RecommendationTarget::Start { .. } => &mut self.start_classification,
             RecommendationTarget::Similar(_) => &mut self.similar_classification,
@@ -2954,14 +2946,17 @@ impl Playback {
         *slot = Some(cx.spawn(async move |this, cx| {
             let mut tasks = tokio::task::JoinSet::new();
             tasks.spawn_on(
-                classification::resolve(service, pending, stop_online),
+                classification::resolve(service, pending.clone(), stop_online),
                 &io.handle(),
             );
-            let mut songs = tasks
-                .join_next()
-                .await
-                .and_then(Result::ok)
-                .unwrap_or_default();
+            // Keep the original page until the UI applies the result. A preference
+            // change can release it even while SQLite is busy.
+            let resolved = tokio::select! {
+                biased;
+                _ = allow_pending.changed() => None,
+                result = tasks.join_next() => Some(result.and_then(Result::ok).unwrap_or_default()),
+            };
+            drop(tasks);
             this.update(cx, |this, cx| {
                 match target {
                     RecommendationTarget::Start { .. } => this.start_classification = None,
@@ -2983,14 +2978,11 @@ impl Playback {
                     return;
                 }
                 if matches!(target, RecommendationTarget::Segue)
-                    && (stale
-                        || !this.radio
-                        || this.repeat != Repeat::Off
-                        || this.include_music_videos)
+                    && (stale || !this.radio || this.repeat != Repeat::Off)
                 {
                     return this.resume_after_lookup(cx);
                 }
-                if stale || this.include_music_videos {
+                if stale {
                     if matches!(target, RecommendationTarget::Similar(_)) {
                         this.retry_similar(cx);
                     } else {
@@ -2998,6 +2990,15 @@ impl Playback {
                     }
                     return;
                 }
+                let mut songs = match (this.include_music_videos, resolved) {
+                    (true, _) => pending,
+                    (false, Some(songs)) => songs,
+                    // A second toggle restored filtering before this callback ran.
+                    (false, None) => return this.resolve_pending(pending, &origin, target, cx),
+                };
+                // A cached verdict says nothing about whether this engine can
+                // open the recording after a network or session change.
+                songs.retain(|track| this.unreachable_reason(track, cx).is_none());
                 if let RecommendationTarget::Start {
                     next,
                     shuffled,
