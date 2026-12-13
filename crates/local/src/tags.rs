@@ -313,6 +313,16 @@ pub fn saving() -> MutexGuard<'static, ()> {
     SAVING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Fails, changing nothing, when the file at `path` cannot be opened for writing, so a save that
+/// touches other files first can stop before it does when this one would be refused.
+pub fn check_writable(path: &Path) -> Result<()> {
+    File::options()
+        .write(true)
+        .open(path)
+        .map(drop)
+        .with_context(|| format!("cannot save the tags of {}", path.display()))
+}
+
 /// Writes the editor's tags as `plan` says.
 pub fn write_planned(path: &Path, tags: &TrackTags, plan: Plan) -> Result<()> {
     let date_changed = plan.date_changed;

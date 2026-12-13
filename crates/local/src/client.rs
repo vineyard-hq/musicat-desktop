@@ -1483,6 +1483,9 @@ impl TagEditing for LocalClient {
             true => siblings,
             false => Vec::new(),
         };
+        if !siblings.is_empty() {
+            tags::check_writable(path)?;
+        }
         let mut written = Vec::new();
         let mut saved = Ok(());
         for sibling in siblings {
