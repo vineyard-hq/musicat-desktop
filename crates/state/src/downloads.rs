@@ -3616,6 +3616,7 @@ mod tests {
                 blend: false,
                 public: false,
                 cover: None,
+                cover_origin: music::CoverOrigin::Unknown,
                 track_count: 1,
                 modified_at: None,
                 read_only: false,
