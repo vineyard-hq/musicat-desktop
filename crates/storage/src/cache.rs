@@ -47,6 +47,9 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS artist_pages_scope ON artist_pages (scope);";
 
 const READ: &str = "SELECT value FROM snapshots WHERE key = ?";
+/// The largest `saved_at` under prefix `?1`, or `NULL` when none exist.
+const MAX_SAVED_AT: &str =
+    "SELECT MAX(saved_at) FROM snapshots WHERE substr(key, 1, length(?1)) = ?1";
 const WRITE: &str = "INSERT INTO snapshots (key, value, saved_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, saved_at = excluded.saved_at
      WHERE NOT ? OR excluded.saved_at > snapshots.saved_at";
@@ -152,6 +155,17 @@ impl Cache {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(values)
+    }
+
+    /// The largest `saved_at` timestamp among snapshots under `prefix`, if any. The prefix is
+    /// matched as written, never as a pattern.
+    pub fn max_saved_at(&self, prefix: &str) -> Result<Option<i64>> {
+        let connection = self.open()?;
+        connection
+            .prepare_cached(MAX_SAVED_AT)
+            .context("cannot read the latest cached timestamp")?
+            .query_row(params![prefix], |row| row.get(0))
+            .context("cannot read the latest cached timestamp")
     }
 
     pub fn write(&self, key: &str, value: &str, saved_at: i64) -> Result<()> {
@@ -515,5 +529,16 @@ mod tests {
             cache.read("a", str::to_owned).unwrap().as_deref(),
             Some("explicit")
         );
+    }
+
+    #[test]
+    fn max_saved_at_matches_exact_prefix() {
+        let cache = cache("snapshots-max-saved-at");
+        assert_eq!(cache.max_saved_at("p_/").unwrap(), None);
+        cache.write("p_/a", "1", 100).unwrap();
+        cache.write("p_/b", "2", 300).unwrap();
+        cache.write("px/c", "3", 999).unwrap();
+        assert_eq!(cache.max_saved_at("p_/").unwrap(), Some(300));
+        assert_eq!(cache.max_saved_at("other/").unwrap(), None);
     }
 }

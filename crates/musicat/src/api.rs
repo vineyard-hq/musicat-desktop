@@ -506,6 +506,9 @@ impl ApiClient {
                 .await
                 .context("cannot read the musicat api's answer");
         }
+        if status == StatusCode::UNAUTHORIZED {
+            self.mark_rejected();
+        }
         let refusal = response.json().await.unwrap_or_default();
         let error = on_refusal(status, refusal);
         // A feature may be forbidden while the account is still valid.
@@ -2599,5 +2602,42 @@ mod tests {
             music::cover::unusable(&error),
             Some(music::cover::Unusable::NotAPicture)
         );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_marks_rejected_before_stalled_body() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = ApiClient::for_test(base, "token", false);
+        let request = client.clone();
+        let task =
+            tokio::spawn(async move { request.get::<serde_json::Value>("/playlists").await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while lines
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|line| !line.is_empty())
+            {}
+            // Keep the body outstanding until the resolver cancels the request.
+            socket
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 64\r\n\r\n")
+                .await
+                .unwrap();
+            while client.alive() {
+                tokio::task::yield_now().await;
+            }
+            assert!(!task.is_finished());
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        })
+        .await
+        .expect("401 must invalidate credentials on receipt of headers");
+        assert!(!client.alive());
     }
 }

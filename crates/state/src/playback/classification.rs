@@ -82,8 +82,8 @@ impl MonotonicClock {
         }
     }
 
-    fn now(&self) -> i64 {
-        self.advance(wall_micros())
+    fn now_at_least(&self, floor: i64) -> i64 {
+        self.advance(wall_micros().max(floor))
     }
 
     fn advance(&self, wall: i64) -> i64 {
@@ -137,7 +137,7 @@ async fn resolve_in(
         service,
         candidates,
         policy,
-        || CLOCK.now(),
+        |floor| CLOCK.now_at_least(floor),
         load_verdicts,
     )
     .await
@@ -152,7 +152,7 @@ async fn resolve_with<C, R, Fut>(
     reconcile: R,
 ) -> Vec<Track>
 where
-    C: FnOnce() -> i64,
+    C: FnOnce(i64) -> i64,
     R: FnOnce(Cache, Vec<TrackId>) -> Fut,
     Fut: Future<Output = anyhow::Result<HashMap<TrackId, Verdict>>>,
 {
@@ -173,7 +173,6 @@ where
         return Vec::new();
     }
 
-    let started = now();
     let mut verdicts = HashMap::new();
     let mut lookup_ids = Vec::new();
     for (id, track) in &unique {
@@ -194,6 +193,11 @@ where
         }
     }
 
+    let started = match !lookup_ids.is_empty() && service.is_some() {
+        true => Some(next_timestamp(&cache, now).await),
+        false => None,
+    };
+
     if !lookup_ids.is_empty()
         && let Ok(cached) = load_verdicts(cache.clone(), lookup_ids.clone()).await
     {
@@ -207,7 +211,7 @@ where
         .collect();
 
     if !pending.is_empty()
-        && let Some(service) = service
+        && let (Some(service), Some(started)) = (service, started)
     {
         let mut pending_set: HashSet<TrackId> = pending.iter().cloned().collect();
         let deadline = Instant::now() + policy.total_timeout;
@@ -272,12 +276,11 @@ where
 }
 
 async fn remember_in(cache: Cache, tracks: &[Track], policy: Policy) {
-    remember_at(cache, tracks, policy, || CLOCK.now()).await;
+    remember_at(cache, tracks, policy, |floor| CLOCK.now_at_least(floor)).await;
 }
 
-async fn remember_at(cache: Cache, tracks: &[Track], policy: Policy, now: impl FnOnce() -> i64) {
+async fn remember_at(cache: Cache, tracks: &[Track], policy: Policy, now: impl FnOnce(i64) -> i64) {
     let guard = EXPLICIT_WRITES.lock().await;
-    let saved_at = now();
     let mut updates = HashMap::new();
     for track in tracks {
         let (Some(id), Some(verdict)) = (&track.id, Verdict::from_content_kind(track.content_kind))
@@ -292,8 +295,22 @@ async fn remember_at(cache: Cache, tracks: &[Track], policy: Policy, now: impl F
     if updates.is_empty() {
         return;
     }
+    let saved_at = next_timestamp(&cache, now).await;
     let entries: Vec<(TrackId, Verdict)> = updates.into_iter().collect();
     store_verdicts(cache, entries, policy, saved_at, Some(guard)).await;
+}
+
+/// Computes a monotonic write timestamp ordered strictly after every cached classification under
+/// [`CACHE_PREFIX`], so freshly written verdicts survive trimming even after a backward clock jump.
+async fn next_timestamp(cache: &Cache, now: impl FnOnce(i64) -> i64) -> i64 {
+    let cache = cache.clone();
+    let floor = tokio::task::spawn_blocking(move || cache.max_saved_at(CACHE_PREFIX))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .map_or(0, |max_saved_at| max_saved_at.saturating_add(1));
+    now(floor)
 }
 
 async fn load_verdicts(
@@ -784,7 +801,7 @@ mod tests {
             Some(service),
             candidates,
             policy,
-            || CLOCK.now(),
+            |floor| CLOCK.now_at_least(floor),
             |_, _| async { Err(anyhow::anyhow!("transient cache read failure")) },
         ));
 
@@ -853,7 +870,7 @@ mod tests {
             cache.clone(),
             &[track("future_song", ContentKind::Video)],
             policy,
-            || 1_000_000,
+            |floor| 1_000_000_i64.max(floor),
         )
         .await;
 
@@ -885,7 +902,7 @@ mod tests {
             Some(service),
             vec![track("raced", ContentKind::Unknown)],
             policy,
-            move || resolve_clock.advance(2_000_000),
+            move |floor| resolve_clock.advance(2_000_000_i64.max(floor)),
             load_verdicts,
         ));
 
@@ -895,7 +912,7 @@ mod tests {
             cache.clone(),
             &[track("raced", ContentKind::Video)],
             policy,
-            || clock.advance(1_000_000),
+            |floor| clock.advance(1_000_000_i64.max(floor)),
         )
         .await;
         release.notify_one();
@@ -911,5 +928,96 @@ mod tests {
         )
         .await;
         assert!(from_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fresh_verdicts_survive_trim_with_full_future_dated_cache() {
+        let (_dir, cache) = temp_cache();
+        let policy = Policy {
+            request_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(5),
+            ..fast_policy()
+        };
+
+        // Fill the cache to its entry cap with future-dated verdicts from before a clock correction.
+        let future_rows: Vec<(String, String)> = (0..CACHE_MAX_ENTRIES)
+            .map(|i| {
+                (
+                    cache_key(&TrackId::Provider(format!("future_{i:04}"))),
+                    "\"video\"".to_owned(),
+                )
+            })
+            .collect();
+        cache
+            .write_all_override(&future_rows, 9_000_000_000_000_000)
+            .expect("seed full future cache");
+
+        // After a backward clock correction, a newly confirmed Song must survive trimming and
+        // reconciliation.
+        let clock = Arc::new(MonotonicClock::new());
+        let song_clock = clock.clone();
+        let service = Arc::new(ScriptedClassifier::new(vec![Ok(vec![(
+            TrackId::Provider("z_fresh_song".to_owned()),
+            ContentKind::Song,
+        )])]));
+        let resolved = resolve_with(
+            cache.clone(),
+            Some(service),
+            vec![track("z_fresh_song", ContentKind::Unknown)],
+            policy,
+            move |floor| song_clock.advance(1_000_000_i64.max(floor)),
+            load_verdicts,
+        )
+        .await;
+        assert_eq!(track_ids(&resolved), vec!["z_fresh_song"]);
+
+        let from_cache = resolve_in(
+            cache.clone(),
+            None,
+            vec![track("z_fresh_song", ContentKind::Unknown)],
+            policy,
+        )
+        .await;
+        assert_eq!(track_ids(&from_cache), vec!["z_fresh_song"]);
+
+        // A newer explicit Video racing against a Song resolve must also survive trimming and win.
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let gated: Arc<dyn TrackClassification> = Arc::new(GatedClassifier {
+            started: started.clone(),
+            release: release.clone(),
+            reply: Mutex::new(Some(Ok(vec![(
+                TrackId::Provider("z_raced_video".to_owned()),
+                ContentKind::Song,
+            )]))),
+        });
+        let race_clock = clock.clone();
+        let handle = tokio::spawn(resolve_with(
+            cache.clone(),
+            Some(gated),
+            vec![track("z_raced_video", ContentKind::Unknown)],
+            policy,
+            move |floor| race_clock.advance(1_000_001_i64.max(floor)),
+            load_verdicts,
+        ));
+
+        started.notified().await;
+        remember_at(
+            cache.clone(),
+            &[track("z_raced_video", ContentKind::Video)],
+            policy,
+            |floor| clock.advance(1_000_002_i64.max(floor)),
+        )
+        .await;
+        release.notify_one();
+
+        let raced_resolved = handle.await.expect("resolve task");
+        assert!(raced_resolved.is_empty());
+
+        let raced_id = TrackId::Provider("z_raced_video".to_owned());
+        let saved = load_verdicts(cache, vec![raced_id.clone()])
+            .await
+            .expect("load raced verdict");
+        assert_eq!(saved.get(&raced_id), Some(&Verdict::Video));
     }
 }
