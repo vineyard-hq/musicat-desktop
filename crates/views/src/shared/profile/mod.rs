@@ -1019,6 +1019,12 @@ impl ProfileDialog {
     }
 }
 
+impl crate::shared::overlay::Overlay for ProfileDialog {
+    fn open(&self, _: &Window, cx: &App) -> bool {
+        self.shown && self.account(cx).is_some()
+    }
+}
+
 impl Render for ProfileDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // the dialog belongs to the account signed in when it opened

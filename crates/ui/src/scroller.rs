@@ -49,6 +49,8 @@ pub struct Scroller {
     keep: Option<usize>,
     /// Whether a mouse wheel's steps glide rather than land at once.
     wheel_glides: bool,
+    /// The key each direct child anchors its hold by, when it is not the child's position.
+    keys: Option<Vec<usize>>,
 }
 
 impl Scroller {
@@ -73,6 +75,7 @@ impl Scroller {
             reflowed: false,
             keep: None,
             wheel_glides: true,
+            keys: None,
         }
     }
 
@@ -108,6 +111,15 @@ impl Scroller {
     /// reduced motion. A trackpad's precise scroll never glides either way.
     pub fn wheel_glides(mut self, glides: bool) -> Self {
         self.wheel_glides = glides;
+        self
+    }
+
+    /// Anchors each direct child of a held region by the key at its position rather than by the
+    /// position itself, for content that stands one child for several items, such as a spacer
+    /// for a run of rows off screen. `keep` then names a key. Keys stay the same across frames
+    /// and differ between children.
+    pub fn keys(mut self, keys: Vec<usize>) -> Self {
+        self.keys = Some(keys);
         self
     }
 
@@ -229,13 +241,18 @@ impl RenderOnce for Scroller {
             reflowed,
             keep,
             wheel_glides,
+            keys,
         } = self;
         let hold = hold.filter(|_| owns_scroll);
+        let key = |place: usize| match &keys {
+            Some(keys) => keys.get(place).copied().unwrap_or(place),
+            None => place,
+        };
         let children: Vec<AnyElement> = match hold {
             Some(_) => children
                 .into_iter()
                 .enumerate()
-                .map(|(place, child)| held(child_key(place), child).into_any_element())
+                .map(|(place, child)| held(child_key(key(place)), child).into_any_element())
                 .collect(),
             None => children,
         };

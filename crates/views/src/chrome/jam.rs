@@ -20,6 +20,7 @@ use ui::{
 };
 
 use crate::shared::copy_text;
+use crate::shared::overlay::Overlay;
 
 /// The side of the Jam's QR code. It does not scale with the theme, since a code has to stay a
 /// size a camera can read.
@@ -80,6 +81,12 @@ impl JamInvite {
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.release(window, cx);
         self.devices.update(cx, |devices, cx| devices.accept(cx));
+    }
+}
+
+impl Overlay for JamInvite {
+    fn open(&self, _: &Window, cx: &App) -> bool {
+        self.devices.read(cx).invite().is_some()
     }
 }
 
@@ -173,6 +180,12 @@ impl JamJoin {
     }
 }
 
+impl Overlay for JamJoin {
+    fn open(&self, _: &Window, cx: &App) -> bool {
+        self.devices.read(cx).join_shown()
+    }
+}
+
 impl Render for JamJoin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.devices.read(cx).join_shown() {
@@ -259,6 +272,12 @@ impl JamCode {
         self.focus.release(window, cx);
         self.devices
             .update(cx, |devices, cx| devices.show_code(false, cx));
+    }
+}
+
+impl Overlay for JamCode {
+    fn open(&self, _: &Window, cx: &App) -> bool {
+        self.devices.read(cx).code_shown()
     }
 }
 
