@@ -52,6 +52,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Musicat now uses SF Pro at 15 px by default.
 - Buttons leave more room between their icon and their label.
 - Settings group each section's options on a panel under its heading, with less empty space, and pages use more of the dialog's width.
 - Settings open over the current page. Press Escape to return. Account settings are separate from streaming services.

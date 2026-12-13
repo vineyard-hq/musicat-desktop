@@ -5,6 +5,7 @@ const HEADER: f32 = 0.75;
 /// The text size the metrics below are drawn at. Another size scales each by its share of this.
 const DESIGN: f32 = 14.;
 
+pub const DEFAULT_FONT_SIZE: f32 = 15.;
 pub const LEADING: f32 = 1.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +132,7 @@ pub struct Metrics {
 
 impl Default for Metrics {
     fn default() -> Self {
-        Self::new(px(14.), RowSize::default())
+        Self::new(px(DEFAULT_FONT_SIZE), RowSize::default())
     }
 }
 
