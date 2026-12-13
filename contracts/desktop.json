@@ -1,0 +1,35 @@
+{
+  "me": {
+    "id": "b86afb74-0a68-48bf-a867-e41036872cd1",
+    "issuer": "https://issuer.example",
+    "subject": "alice",
+    "library_sync": true,
+    "playlist_management": true,
+    "playlist_covers": false,
+    "playback_sync": true
+  },
+  "patch": { "base_revision": 1, "name": "Morning" },
+  "playlist": {
+    "id": "080776ce-7302-45e2-a4d0-0a0362711afa",
+    "name": "Morning",
+    "description": "First mix",
+    "revision": 2,
+    "updated_at": "2026-01-01T00:00:00.000Z",
+    "has_cover": false,
+    "tracks": []
+  },
+  "play": {
+    "id": "3ae1993d-503a-4d3a-a9a8-264a75392436",
+    "played_at": "2026-01-01T12:00:00.125Z"
+  },
+  "track": {
+    "source": "youtube_music",
+    "provider_id": "vid00000001",
+    "title": "Daybreak",
+    "artists": "Example",
+    "artist_refs": [],
+    "album": "Dawn",
+    "duration_ms": 123000,
+    "artwork_url": null
+  }
+}

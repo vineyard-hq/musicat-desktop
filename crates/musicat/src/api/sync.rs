@@ -539,6 +539,21 @@ mod tests {
     const PLAYED_AT_MS: i64 = 1_797_119_101_045;
     const PLAYED_AT_ISO: &str = "2026-12-12T23:45:01.045Z";
 
+    #[test]
+    fn desktop_contract_preserves_history_ids_and_milliseconds() {
+        let contract = super::super::tests::desktop_contract();
+        let mut play = contract["play"].clone();
+        play["track"] = contract["track"].clone();
+        let history = json!({"generation": 1, "items": [play]});
+        let response: HistoryResponse = serde_json::from_value(history.clone()).unwrap();
+        let entry = response.items.into_iter().next().unwrap().entry().unwrap();
+        let push = PushHistoryRequest {
+            generation: response.generation.try_into().unwrap(),
+            items: vec![WireHistoryItem::of(&entry).unwrap()],
+        };
+        assert_eq!(serde_json::to_value(push).unwrap(), history);
+    }
+
     struct Captured {
         method: String,
         path: String,

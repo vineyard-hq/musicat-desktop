@@ -5,20 +5,24 @@ name: ci
 #   MUSICAT_BUILD_TARGETS  a JSON list of {target, os, arch, setup} to build, Sonora's list below
 #   MUSICAT_INSTALLER      "true" packages the Windows installer (Musicat-Setup, with Musicat's own AppId)
 
-# A change that only touches prose, issue templates or bot configuration cannot change what
-# compiles. A push to main skips the run entirely. A pull request still runs, so that `ci passed`
-# reports and the branch rules can require it, but the changes job skips the builds.
+# The packaged notices are a build input even though they are Markdown.
+# Keep ordinary documentation and bot-only pushes out of CI.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - .github/ISSUE_TEMPLATE/**
-      - .github/triage/**
-      - .github/labeler.yml
-      - .coderabbit.yaml
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "!.github/ISSUE_TEMPLATE/**"
+      - "!.github/triage/**"
+      - "!.github/labeler.yml"
+      - "!.coderabbit.yaml"
+      - "docs/THIRD-PARTY.md"
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 # A pull request event handled after the merge resolves github.ref to the base branch, so
 # grouping by ref would let a late PR run and a push to main cancel each other. The PR number
@@ -35,8 +39,8 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # Whether a pull request touches anything but the paths a push to main ignores above, or, from a
-  # release branch, anything but those and the version bump. A push or a run by hand always builds.
+  # Pull requests can skip compilation for prose and version bumps. Asset checks
+  # run independently so even a notices-only change is validated.
   changes:
     name: changes
     runs-on: ubuntu-latest
@@ -297,13 +301,21 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
 
+  assets:
+    uses: ./.github/workflows/assets.yml
+
+  audit:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/audit.yml
+
   # The one check main's branch rules require. It passes when every dependency passed or was
   # skipped on purpose (prose only, a release branch, macOS off), and fails on any failure or
   # cancellation, so the rules never need to know which jobs a given change runs.
   passed:
     name: ci passed
     if: always()
-    needs: [changes, check, windows, touches-macos, macos, build]
+    needs: [changes, check, windows, touches-macos, macos, build, assets, audit]
     runs-on: ubuntu-latest
     steps:
       - name: every job passed or was skipped
