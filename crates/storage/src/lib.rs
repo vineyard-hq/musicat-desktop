@@ -62,7 +62,8 @@ const SCHEMA: &str = "
         kind TEXT NOT NULL,
         entry_id TEXT,
         played_at INTEGER,
-        track TEXT
+        track TEXT,
+        attempted INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS history_sync_pending_scope_seq
         ON history_sync_pending (scope, seq);
@@ -110,6 +111,11 @@ const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS downloads_provider_added
         ON downloads (provider, added_at);
+    CREATE TABLE IF NOT EXISTS pending_download_releases (
+        provider TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        PRIMARY KEY (provider, track_id)
+    );
     CREATE TABLE IF NOT EXISTS downloaded_sets (
         provider TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -174,6 +180,11 @@ impl Database {
         Self {
             file: Arc::new(File::new(path, SCHEMA, Some(migrate), "app state")),
         }
+    }
+
+    /// Pending download clears live beside this database so they survive an unavailable writer.
+    pub fn download_purges(&self) -> PathBuf {
+        self.file.path.with_added_extension("download-purges")
     }
 
     /// Opens `state.sqlite` in write-ahead mode with `synchronous=NORMAL`, so a commit appends to
@@ -328,7 +339,7 @@ impl Drop for Pooled {
     }
 }
 
-/// Adds the track metadata column to an older downloads table without losing existing rows.
+/// Upgrades existing download and history rows without losing queued edits.
 fn migrate(connection: &Connection) -> Result<()> {
     let has_track: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('downloads') WHERE name = 'track')",
@@ -337,6 +348,27 @@ fn migrate(connection: &Connection) -> Result<()> {
     )?;
     if !has_track {
         connection.execute_batch("ALTER TABLE downloads ADD COLUMN track TEXT;")?;
+    }
+    let has_attempted: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('history_sync_pending') WHERE name = 'attempted')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_attempted {
+        // Old clients did not record delivery. Treat their pending requests as possibly sent.
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE history_sync_pending ADD COLUMN attempted INTEGER NOT NULL DEFAULT 0;
+             UPDATE history_sync_pending SET attempted = 1;",
+        )?;
+        tx.commit()?;
+    } else {
+        // An older build can send a queued play between runs without recording the
+        // attempt, even after the column was added. Only this run's new pushes are known unsent.
+        connection.execute(
+            "UPDATE history_sync_pending SET attempted = 1 WHERE kind = 'push' AND attempted = 0",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -372,6 +404,32 @@ mod tests {
             let _ = std::fs::remove_file(PathBuf::from(file));
         }
         path
+    }
+
+    #[test]
+    fn pushes_from_an_older_client_after_upgrade_also_have_unknown_delivery() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE downloads (track TEXT);
+             CREATE TABLE history_sync_pending (seq INTEGER PRIMARY KEY, kind TEXT);
+             INSERT INTO history_sync_pending (kind) VALUES ('push');",
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        db.execute(
+            "INSERT INTO history_sync_pending (kind) VALUES ('delete'), ('push')",
+            [],
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        let attempts = db
+            .prepare("SELECT attempted FROM history_sync_pending ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get::<_, bool>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(attempts, [true, false, true]);
     }
 
     /// An older state database without `downloads.track` upgrades cleanly, keeps its existing

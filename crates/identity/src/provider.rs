@@ -1,6 +1,8 @@
 //! Authentik as an OpenID provider: its discovery document, the authorization request with PKCE,
 //! the code exchange and the account's own claims.
 
+use std::time::{Duration, SystemTime};
+
 use anyhow::{Context as _, Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -39,12 +41,25 @@ pub(crate) struct Tokens {
     pub(crate) access_token: String,
     #[serde(default)]
     token_type: String,
-    #[serde(default)]
-    pub(crate) expires_in: Option<u64>,
+    #[serde(default, rename = "expires_in", deserialize_with = "expiry")]
+    pub(crate) expires_at: Option<SystemTime>,
     /// A new refresh token. An issuer that rotates them sends one with every refresh, and the
     /// one it replaces stops working.
     #[serde(default)]
     pub(crate) refresh_token: Option<String>,
+}
+
+/// Start the lifetime at token receipt, before the user info and account requests.
+fn expiry<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SystemTime>, D::Error> {
+    Option::<u64>::deserialize(deserializer)?
+        .map(|seconds| {
+            SystemTime::now()
+                .checked_add(Duration::from_secs(seconds))
+                .ok_or_else(|| serde::de::Error::custom("invalid token lifetime"))
+        })
+        .transpose()
 }
 
 /// The account as the issuer describes it to the holder of its access token.

@@ -107,6 +107,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- History stops loading when a refresh fails during an outage.
+- Musicat explains when it cannot verify the saved account or record cleanup before signing out.
+- Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
+- Queued downloads wait for encrypted storage to unlock during startup.
+- A delayed cleanup for one account no longer keeps other accounts’ offline audio locked.
+- Signing back in during cleanup no longer lets you play audio awaiting removal.
+- Clear Cache and Remove All hide the selected account’s old audio while cleanup runs.
+- Removing a downloaded playlist during startup now finishes releasing its songs after a restart.
+- Offline playlist changes retry after storage errors without leaving a partially updated list.
+- Musicat lets you know when to retry a download requested during Remove All.
+- Removing a downloaded playlist keeps songs you downloaded separately while the list was loading.
+- Songs downloaded again while the list reloads stay available offline after restarting Musicat.
+- Empty downloaded playlists and completed songs stay visible after the download list reloads.
+- Removing a play again after Undo keeps it out of synced history.
+- Download list cleanup resumes after a restart, and switching accounts no longer waits for it.
+- Quick picks from Home shelves refresh when you leave the page and come back.
+- A broken saved song no longer makes a Musicat library refresh look empty.
+- Removing a play from history now removes the selected entry even when the same song played twice in one second.
+- Playback sync keeps a newly started song when an older progress update conflicts with another device.
+- Editing a playlist while it downloads no longer leaves the offline copy behind.
+- Musicat retries recorded download clears before unlocking offline audio.
+- Musicat keeps your local queue and listening history when a sync response contains a broken entry.
+- Resizing search results keeps the keyboard on the same match or clears the selection if it disappears.
+- Cancelling sign-in now stops the account lookup even after the browser returns.
+- Offline playback can use another cached quality of the same song if the preferred copy is missing.
 - Search pauses outside music services in Offline Mode and resumes them when you go back online.
 - Keyboard selection follows the same search result when its position changes.
 - Deleting the current song from a saved queue leaves the next song ready to play.

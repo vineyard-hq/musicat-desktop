@@ -66,6 +66,8 @@ struct GenerationResponse {
 /// Answer to `GET /playback`.
 #[derive(Deserialize)]
 struct PlaybackResponse {
+    // An explicit null means no checkpoint. A missing field is a malformed response.
+    #[serde(deserialize_with = "Option::deserialize")]
     playback: Option<WirePlayback>,
 }
 
@@ -165,9 +167,11 @@ impl HistorySync for SyncApi {
         let items = response
             .items
             .into_iter()
-            .filter_map(WireHistoryItem::entry)
+            .filter(|item| item.track.source == super::YOUTUBE_MUSIC)
             .take(HISTORY_LIMIT)
-            .collect();
+            .map(WireHistoryItem::entry)
+            .collect::<Option<Vec<_>>>()
+            .context("the musicat api sent an invalid history entry")?;
         Ok(HistorySnapshot { generation, items })
     }
 
@@ -285,20 +289,21 @@ impl WirePlayback {
             .context("the musicat api sent an unreadable playback timestamp")?;
         let current = sync_read_track(&self.current, None)
             .context("the musicat api sent an unplayable current track")?;
-        let read_list = |songs: &[Song], limit: usize| -> Vec<Track> {
+        let read_list = |songs: &[Song], limit: usize| -> Result<Vec<Track>> {
             songs
                 .iter()
-                .filter_map(|song| sync_read_track(song, None))
                 .take(limit)
-                .collect()
+                .map(|song| sync_read_track(song, None))
+                .collect::<Option<Vec<_>>>()
+                .context("the musicat api sent an invalid queue entry")
         };
         Ok(PlaybackSnapshot {
             device_id,
             revision,
             updated_at_ms,
             current,
-            past: read_list(&self.past, PLAYBACK_PAST_LIMIT),
-            upcoming: read_list(&self.upcoming, PLAYBACK_UPCOMING_LIMIT),
+            past: read_list(&self.past, PLAYBACK_PAST_LIMIT)?,
+            upcoming: read_list(&self.upcoming, PLAYBACK_UPCOMING_LIMIT)?,
             position: Duration::from_millis(self.position_ms),
         })
     }
@@ -337,8 +342,10 @@ impl PutPlaybackRequest {
 
 /// Turns a refusal on history routes into a caller-actionable error, marking 409 as
 /// [`StaleHistory`].
-fn history_refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
-    refusal_with(status, refusal, |status, said| match status {
+fn history_refused(status: StatusCode, _: Refusal) -> anyhow::Error {
+    // A refusal may echo listening data. Only the status belongs in sync diagnostics.
+    let said = anyhow::anyhow!("the musicat history api answered {status}");
+    refusal_with(status, said, |status, said| match status {
         StatusCode::CONFLICT => said.context(StaleHistory),
         _ => said,
     })
@@ -346,8 +353,9 @@ fn history_refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
 
 /// Turns a refusal on playback routes into a caller-actionable error, marking 409 as
 /// [`StalePlayback`].
-fn playback_refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
-    refusal_with(status, refusal, |status, said| match status {
+fn playback_refused(status: StatusCode, _: Refusal) -> anyhow::Error {
+    let said = anyhow::anyhow!("the musicat playback api answered {status}");
+    refusal_with(status, said, |status, said| match status {
         StatusCode::CONFLICT => said.context(StalePlayback),
         _ => said,
     })
@@ -814,6 +822,26 @@ mod tests {
     /// Playback read, write and patch round-trip over HTTP and surface 409 as typed
     /// [`StalePlayback`].
     #[tokio::test]
+    async fn invalid_snapshots_cannot_replace_local_history_or_queue() {
+        let server = FakeServer::start(vec![
+            ("200 OK", json!({"generation": 2, "items": [
+                {"id": ENTRY_ID, "played_at": PLAYED_AT_ISO, "track": wire_song("aaaaaaaaaaa", "Valid")},
+                {"id": "invalid", "played_at": PLAYED_AT_ISO, "track": wire_song("bbbbbbbbbbb", "Other")}
+            ]})),
+            ("200 OK", json!({})),
+            ("200 OK", json!({"playback": {
+                "device_id": DEVICE_ID, "revision": 1, "updated_at": PLAYED_AT_ISO,
+                "position_ms": 0, "current": wire_song("aaaaaaaaaaa", "Current"),
+                "past": [], "upcoming": [wire_song("bbbbbbbbbbb", " "), wire_song("ccccccccccc", "Next")]
+            }})),
+        ]).await;
+        let api = server.sync();
+        assert!(api.history().await.is_err());
+        assert!(api.playback().await.is_err());
+        assert!(api.playback().await.is_err());
+    }
+
+    #[tokio::test]
     async fn playback_routes_round_trip_and_surface_typed_stale_conflict() {
         let server = FakeServer::start(vec![
             ("200 OK", json!({ "playback": null })),
@@ -1023,24 +1051,24 @@ mod tests {
     #[tokio::test]
     async fn sync_shares_auth_rejection_and_throttling_with_api_client() {
         let server = FakeServer::start(vec![
-            ("429 Too Many Requests", json!({ "error": "rate_limited" })),
-            ("401 Unauthorized", json!({ "error": "unauthorized" })),
+            (
+                "429 Too Many Requests",
+                json!({ "error": "private history" }),
+            ),
+            ("401 Unauthorized", json!({ "message": "private queue" })),
         ])
         .await;
         let client = server.client(true);
         let api = SyncApi::new(client.clone());
 
         assert!(client.alive());
-        assert!(
-            api.history()
-                .await
-                .unwrap_err()
-                .downcast_ref::<Throttled>()
-                .is_some()
-        );
+        let throttled = api.history().await.unwrap_err();
+        assert!(throttled.downcast_ref::<Throttled>().is_some());
+        assert!(!format!("{throttled:#}").contains("private history"));
         assert!(client.alive());
 
         let rejected = api.playback().await.unwrap_err();
+        assert!(!format!("{rejected:#}").contains("private queue"));
         assert_eq!(
             rejected.downcast_ref::<SignInFailure>(),
             Some(&SignInFailure(SignInProblem::Credentials))

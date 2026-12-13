@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use gpui::{App, Context, Entity, EventEmitter, SharedString, Task};
 use music::features::{DownloadGap, PlainDownloads};
+use music::vault::Vault;
 use music::{Album, AlbumDetail, Fraction, ItemId, Playlist, PlaylistDetail, Track};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -39,19 +41,33 @@ const SYNC_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long a change made in Sonora waits before its playlists are listed again, so a run of
 /// likes or adds costs one listing.
 const SYNC_SETTLE: Duration = Duration::from_secs(5);
+/// Back off persistent storage failures without occupying a blocking worker between attempts.
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const MAX_RETRY: Duration = Duration::from_secs(30);
 
-/// Serialises every SQLite read, write and purge of the downloads tables so a late write queued
-/// before an explicit sign-out or scoped removal never lands after it, and a read or write after
-/// a purge never sees or loses rows to a pending purge.
-static FENCES: Mutex<Option<Fences>> = Mutex::new(None);
-/// Counts purges so each pending purge has a unique id.
-static PURGES: AtomicU64 = AtomicU64::new(0);
+/// A recovery scan must not see a new marker before its stamp has advanced. No SQLite work or
+/// foreground account lookup takes this lock.
+static PUBLICATION: Mutex<()> = Mutex::new(());
+/// Startup and the list worker must never hand off the same marker concurrently.
+/// Publishers do not take this lock, even during recursive folder removal.
+static RECOVERY: Mutex<()> = Mutex::new(());
+/// Only blocking workers acquire this lock. A write already in progress always finishes before
+/// the purge that supersedes it, even when sign-out advances the stamp during the write.
+static DOWNLOAD_IO: Mutex<()> = Mutex::new(());
+/// Account transitions only need the stamps and pending requests, never the SQLite lock.
+static FENCES: LazyLock<Mutex<HashMap<PathBuf, Fences>>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
 struct Fences {
+    /// Detect publication while a worker is processing a snapshot outside PUBLICATION.
+    publications: u64,
     global_epoch: u64,
     provider_epochs: HashMap<String, u64>,
-    pending: Vec<PendingPurge>,
+    /// Every marker has a known scope. Individual audio handoffs may still need a retry.
+    recovered: bool,
+    blocked_audio: Vec<PurgeScope>,
+    retrying: bool,
+    pending: HashMap<PathBuf, PurgeScope>,
 }
 
 /// The purge counts for one provider list when a session adopted it, checked under [`FENCES`]
@@ -63,6 +79,15 @@ struct Stamp {
 }
 
 impl Fences {
+    /// A worker without a provider must keep retrying until every handoff succeeds.
+    fn audio_ready(&self, provider: Option<&str>) -> bool {
+        self.recovered
+            && self
+                .blocked_audio
+                .iter()
+                .all(|scope| provider.is_some_and(|owner| !scope.covers(owner)))
+    }
+
     fn stamp(&self, provider: &str) -> Stamp {
         Stamp {
             global: self.global_epoch,
@@ -71,39 +96,85 @@ impl Fences {
     }
 }
 
-struct PendingPurge {
-    id: u64,
-    database: Database,
-    provider: Option<String>,
+/// A tagged record keeps a missing or damaged account field from becoming a whole-store clear.
+#[derive(Clone, Serialize, Deserialize)]
+enum PurgeScope {
+    Provider(String),
+    Providers(Vec<String>),
+    /// Only new, explicitly scoped requests carry enough information to remove sealed audio.
+    Musicat {
+        accounts: Vec<String>,
+        sign_out: bool,
+    },
+    All,
 }
 
-impl PendingPurge {
+impl PurgeScope {
     fn covers(&self, provider: &str) -> bool {
-        self.provider.as_deref().is_none_or(|own| own == provider)
+        matches!(self, Self::All) || self.providers().iter().any(|own| own == provider)
     }
 
-    fn run(&self) -> bool {
-        let cleared = (|| -> Result<()> {
-            let connection = self
-                .database
-                .open()
-                .context("cannot open the downloads list")?;
-            match &self.provider {
-                Some(provider) => {
-                    connection.execute(
-                        "DELETE FROM downloads WHERE provider = ?",
-                        params![provider],
-                    )?;
-                    connection.execute(
-                        "DELETE FROM downloaded_sets WHERE provider = ?",
-                        params![provider],
-                    )?;
+    fn providers(&self) -> Vec<String> {
+        match self {
+            Self::All => Vec::new(),
+            Self::Provider(provider) => vec![provider.clone()],
+            Self::Providers(providers) => providers.clone(),
+            Self::Musicat { accounts, .. } => accounts
+                .iter()
+                .map(|account| format!("{}/{account}", music::MUSICAT_ACCOUNT))
+                .collect(),
+        }
+    }
+
+    /// Complete the audio phase before a list-only retry can run. A locked vault persists
+    /// the obligation itself before acknowledging it. Never infer owners from old list keys.
+    fn hand_off_audio(&self, vault: &Arc<Vault>) -> Result<()> {
+        match self {
+            Self::Musicat { accounts, .. } => {
+                for account in accounts {
+                    let shelf = vault
+                        .shelf(music::MUSICAT_ACCOUNT)
+                        .for_account(account)
+                        .context("missing account for a download clear")?;
+                    shelf.try_forget_downloads()?;
                 }
-                None => {
-                    connection
-                        .execute_batch("DELETE FROM downloads; DELETE FROM downloaded_sets;")?;
+                Ok(())
+            }
+            Self::All => vault.try_forget_downloads(),
+            Self::Provider(_) | Self::Providers(_) => anyhow::bail!("missing audio clear scope"),
+        }
+    }
+
+    fn run(&self, database: &Database) -> bool {
+        let cleared = (|| -> Result<()> {
+            let mut connection = database.open().context("cannot open the downloads list")?;
+            // The journal can only be retired after the WAL commit survives power loss.
+            connection.pragma_update(None, "synchronous", "FULL")?;
+            let transaction = connection.transaction()?;
+            match self {
+                Self::Providers(_) | Self::Provider(_) | Self::Musicat { .. } => {
+                    for provider in self.providers() {
+                        transaction.execute(
+                            "DELETE FROM downloads WHERE provider = ?",
+                            params![provider],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM pending_download_releases WHERE provider = ?",
+                            params![provider],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM downloaded_sets WHERE provider = ?",
+                            params![provider],
+                        )?;
+                    }
+                }
+                Self::All => {
+                    transaction.execute("DELETE FROM downloads", [])?;
+                    transaction.execute("DELETE FROM pending_download_releases", [])?;
+                    transaction.execute("DELETE FROM downloaded_sets", [])?;
                 }
             }
+            transaction.commit()?;
             Ok(())
         })();
         if let Err(error) = &cleared {
@@ -208,6 +279,8 @@ struct Entry {
     /// Whether the listener asked for this track on its own rather than as part of a set, which
     /// keeps it when the set goes.
     single: bool,
+    /// An explicit unpin during restore takes precedence over a stale standalone pin.
+    unpinned: bool,
     done: bool,
     /// When this download was enlisted (Unix seconds), for stable ordering of completed tracks.
     added_at: i64,
@@ -216,6 +289,28 @@ struct Entry {
     /// Persisted track metadata for a Musicat download so it stays accessible offline and under
     /// the Downloaded filter after a restart, even when the track was never liked.
     track: Option<Track>,
+}
+
+impl Entry {
+    /// A released track may already be complete even if removing its last set deleted the row.
+    fn row(&self, id: String, track: Option<Track>) -> DownloadRow {
+        DownloadRow {
+            id,
+            single: self.single,
+            done: self.done,
+            added_at: self.added_at,
+            track,
+        }
+    }
+
+    /// A playlist may have enlisted the track while the stored list was unavailable.
+    fn merge_restored(&mut self, single: bool, done: bool, track: Option<Track>) {
+        self.done |= done;
+        self.single |= single && !self.unpinned;
+        if self.track.is_none() {
+            self.track = track;
+        }
+    }
 }
 
 /// What a download toast names.
@@ -310,7 +405,7 @@ pub struct Downloads {
     running: HashMap<String, Running>,
     /// Downloads removed while they ran, by serial. An engine cannot stop a fetch it started, so
     /// each runs to its end and whatever it kept is removed then.
-    abandoned: HashMap<u64, Task<()>>,
+    abandoned: HashMap<u64, (String, Task<()>)>,
     /// The serial the next download gets.
     serial: u64,
     /// Redraws whoever shows downloads while any is under way, so their progress moves.
@@ -335,6 +430,15 @@ pub struct Downloads {
     /// Fetches the tracks of an album or playlist asked for from a menu, which has none to hand.
     fetching: HashMap<ItemId, Task<()>>,
     restore: Option<Task<()>>,
+    /// Membership writes and their release decisions arrive in commit order.
+    notices: tokio::sync::mpsc::UnboundedSender<WriteNotice>,
+    _notices: Task<()>,
+    awaiting_release: HashMap<String, Arc<()>>,
+    pending_releases: HashSet<String>,
+    releasing: Option<Task<()>>,
+    removed_during_restore: Option<RemovedDuringRestore>,
+    clearing: Option<Task<()>>,
+    measure_after_clear: Option<Task<()>>,
     /// The pass rewriting downloads made before their provider kept plain files.
     unsealing: Option<Task<()>>,
     /// Whether that pass is owed after a sign-in, once there is an engine to run it through.
@@ -366,6 +470,8 @@ impl Downloads {
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Resume even when the owner never signs back in.
+        schedule_purges(&io, database.clone());
         // The queue stops while the network is gone, and picks up again once it is back.
         cx.subscribe(network, |this, _, _: &Reconnected, cx| {
             this.resume(cx);
@@ -421,6 +527,17 @@ impl Downloads {
             _ => {}
         })
         .detach();
+        let (notices, mut changes) = tokio::sync::mpsc::unbounded_channel::<WriteNotice>();
+        let listener = cx.spawn(async move |this, cx| {
+            while let Some(notice) = changes.recv().await {
+                if this
+                    .update(cx, |this, cx| this.written(notice, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let hourly = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(SYNC_EVERY).await;
@@ -459,6 +576,14 @@ impl Downloads {
             stalled: HashSet::new(),
             fetching: HashMap::new(),
             restore: None,
+            notices,
+            _notices: listener,
+            awaiting_release: HashMap::new(),
+            pending_releases: HashSet::new(),
+            releasing: None,
+            removed_during_restore: None,
+            clearing: None,
+            measure_after_clear: None,
             unsealing: None,
             unsealed: false,
             owed: VecDeque::new(),
@@ -775,8 +900,20 @@ impl Downloads {
         })
     }
 
+    /// A request issued before publication would still carry the stamp being retired.
+    fn clearing_downloads(&self, cx: &mut Context<Self>) -> bool {
+        if self.clearing.is_none() && !self.session.read(cx).signing_out() {
+            return false;
+        }
+        Toasts::post(Toast::new(Outcome::Failed, "toast-download-clearing"), cx);
+        true
+    }
+
     /// Downloads tracks the listener picked one by one.
     pub fn download_tracks(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let Some(provider) = self.provider.clone() else {
             return;
         };
@@ -800,7 +937,7 @@ impl Downloads {
             [] => None,
             tracks => Some(About::Songs(tracks.len())),
         };
-        self.persist(provider, None, tracks, keep_meta);
+        self.persist(provider, None, tracks, keep_meta, Vec::new());
         self.pump(cx);
         if let Some(about) = about {
             Toasts::post(about.started(), cx);
@@ -811,6 +948,9 @@ impl Downloads {
 
     /// Downloads an album whose tracks are already loaded.
     pub fn download_album(&mut self, detail: AlbumDetail, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let (id, set) = album_set(detail);
         Toasts::post(About::of(&set.head).started(), cx);
         self.download_set(Collection::Album, id, set, cx);
@@ -818,6 +958,9 @@ impl Downloads {
 
     /// Downloads a playlist whose tracks are already loaded.
     pub fn download_playlist(&mut self, detail: PlaylistDetail, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let (id, set) = playlist_set(detail);
         Toasts::post(About::of(&set.head).started(), cx);
         self.download_set(Collection::Playlist, id, set, cx);
@@ -825,6 +968,9 @@ impl Downloads {
 
     /// Downloads an album named from a menu, fetching its tracks first.
     pub fn download_album_by_id(&mut self, album: &Album, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&album.id)) else {
             return;
         };
@@ -862,6 +1008,9 @@ impl Downloads {
     /// downloading as soon as it arrives, and every later page joins the download as it comes,
     /// so a long playlist does not wait for all of them.
     pub fn download_playlist_by_id(&mut self, playlist: &Playlist, cx: &mut Context<Self>) {
+        if self.clearing_downloads(cx) {
+            return;
+        }
         let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&playlist.id)) else {
             return;
         };
@@ -917,7 +1066,13 @@ impl Downloads {
                     .ok()
                     .flatten();
             }
-            this.update(cx, |this, _| this.fetching.remove(&id)).ok();
+            this.update(cx, |this, cx| {
+                this.fetching.remove(&id);
+                if this.owed.contains(&id) {
+                    this.sync(cx);
+                }
+            })
+            .ok();
         });
         self.fetching.insert(playlist.id.clone(), task);
     }
@@ -934,6 +1089,7 @@ impl Downloads {
         for id in &kept {
             if let Some(entry) = self.tracks.get_mut(id) {
                 entry.single = false;
+                entry.unpinned = true;
             }
             // no longer a download of its own, though its album or playlist keeps the file
             self.songs.remove(id);
@@ -971,6 +1127,9 @@ impl Downloads {
                 (false, false) => kept.push((*kind, id.clone(), set.clone())),
             }
         }
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.sets.extend(emptied.iter().cloned());
+        }
         for key in &emptied {
             self.sets.remove(key);
         }
@@ -998,6 +1157,9 @@ impl Downloads {
         let Some(set) = self.sets.remove(&key) else {
             return;
         };
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.sets.insert(key);
+        }
         let held = self.held_by_sets();
         let gone: Vec<String> = set
             .tracks
@@ -1006,10 +1168,8 @@ impl Downloads {
             .filter(|id| !held.contains(id))
             .filter(|id| !self.tracks.get(id).is_some_and(|entry| entry.single))
             .collect();
-        self.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
-        let id = id.to_string();
-        let target = provider.clone();
-        self.write_for(provider, move |store| store.forget_set(&target, kind, &id));
+        self.release_set_tracks(&gone, cx);
+        self.write_set(provider, kind, id.clone(), None, gone, Vec::new());
         cx.emit(DownloadsChanged);
         cx.notify();
     }
@@ -1018,33 +1178,77 @@ impl Downloads {
     /// account only that account's downloads go, leaving other accounts and services untouched.
     /// Downloads under way are fenced from landing and removed again if any finish.
     pub fn remove_all(&mut self, cx: &mut Context<Self>) {
-        match self.session.read(cx).storage_scope() {
-            StorageScope::None => return,
-            StorageScope::Account { provider, account } => {
-                let list: Arc<str> = format!("{provider}/{account}").into();
-                self.clear_active();
-                let purge = forget_provider(self.store.database.clone(), list.to_string());
-                if self.provider.as_deref() == Some(&*list) {
-                    self.stamp = stamp_of(&list);
-                }
-                self.playback.update(cx, |playback, cx| {
-                    playback.remove_account_downloads(provider, account, cx)
-                });
-                drop(self.io.spawn_blocking(purge));
-            }
-            StorageScope::All => {
-                self.clear_active();
-                let purge = forget_all(self.store.database.clone());
-                if let Some(provider) = &self.provider {
-                    self.stamp = stamp_of(provider);
-                }
-                self.playback
-                    .update(cx, |playback, cx| playback.remove_downloads(cx));
-                drop(self.io.spawn_blocking(purge));
-            }
+        if self.clearing.is_some() {
+            return;
         }
-        cx.emit(DownloadsChanged);
-        cx.notify();
+        let scope = self.session.read(cx).storage_scope();
+        let purge = match &scope {
+            StorageScope::None => return,
+            StorageScope::Account { account, .. } => PurgeScope::Musicat {
+                accounts: vec![account.clone()],
+                sign_out: false,
+            },
+            StorageScope::All => PurgeScope::All,
+        };
+        let database = self.store.database.clone();
+        let target = purge.clone();
+        let request = self.io.spawn(arm_purge(database, purge, None, || {}));
+        self.clearing = Some(cx.spawn(async move |this, cx| {
+            let result = join(request).await;
+            this.update(cx, |this, cx| {
+                this.clearing = None;
+                if let Err(error) = result {
+                    log::warn!("downloads: cannot record clear: {error:#}");
+                    Toasts::post(
+                        Toast::new(Outcome::Failed, "toast-download-clear-failed"),
+                        cx,
+                    );
+                    this.pump(cx);
+                    return;
+                }
+                schedule_purges(&this.io, this.store.database.clone());
+                // Authorizing temporarily hides the account even though its list stays selected.
+                if this
+                    .provider
+                    .as_deref()
+                    .is_some_and(|owner| target.covers(owner))
+                {
+                    this.clear_active();
+                    if let Some(provider) = &this.provider {
+                        this.stamp = stamp_of(&this.store.database, provider);
+                    }
+                }
+                this.pump(cx);
+                this.measure_after_recovery(target, cx);
+                cx.emit(DownloadsChanged);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// The first handoff may fail. Measure once recovery has actually detached the audio.
+    fn measure_after_recovery(&mut self, target: PurgeScope, cx: &mut Context<Self>) {
+        let owners = target.providers();
+        let dir = self.store.database.download_purges();
+        self.measure_after_clear = Some(cx.spawn(async move |this, cx| {
+            let mut delay = FIRST_RETRY;
+            while !fences().get(&dir).is_some_and(|state| {
+                if owners.is_empty() {
+                    state.audio_ready(None)
+                } else {
+                    owners.iter().all(|owner| state.audio_ready(Some(owner)))
+                }
+            }) {
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(MAX_RETRY);
+            }
+            this.update(cx, |this, cx| {
+                this.playback
+                    .update(cx, |playback, cx| playback.measure_storage(cx));
+            })
+            .ok();
+        }));
     }
 
     /// The ids of the downloaded playlists.
@@ -1201,24 +1405,18 @@ impl Downloads {
     }
 
     /// The next owed playlist that is still downloaded, with the catalog to list it from. When
-    /// none is left the sync ends in the same update, so a playlist owed later starts a new one.
-    /// A playlist whose first listing is still running is skipped, since that one is fresh. The
-    /// rest stay owed while the network is gone or the account is not signed in yet.
+    /// none is ready the sync ends in the same update, so a playlist owed later (or one whose
+    /// ongoing listing finishes) starts a new one. A playlist whose first listing is still running
+    /// stays owed until that listing ends, rather than being dropped or spun on. The rest stay
+    /// owed while the network is gone or the account is not signed in yet.
     fn next_owed(&mut self, cx: &mut Context<Self>) -> Option<(ItemId, Arc<CatalogSource>)> {
-        while !Network::lost(cx) {
-            let Some(id) = self.owed.pop_front() else {
-                break;
-            };
-            if !self.sets.contains_key(&(Collection::Playlist, id.clone()))
-                || self.fetching.contains_key(&id)
-            {
-                continue;
+        if !Network::lost(cx)
+            && let Some(id) = take_next_owed(&mut self.owed, &self.sets, &self.fetching)
+        {
+            match self.session.read(cx).catalog(Shelf::of(&id)) {
+                Some(catalog) => return Some((id, catalog)),
+                None => self.owed.push_front(id),
             }
-            let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&id)) else {
-                self.owed.push_front(id);
-                break;
-            };
-            return Some((id, catalog));
         }
         self.syncing = None;
         None
@@ -1261,9 +1459,14 @@ impl Downloads {
             .iter()
             .filter(|track| downloadable(track))
             .filter(|track| {
-                track
-                    .provider_id()
-                    .is_some_and(|id| !self.tracks.contains_key(id))
+                track.provider_id().is_some_and(|id| {
+                    !self.tracks.contains_key(id)
+                        || self.awaiting_release.contains_key(id)
+                        || self
+                            .removed_during_restore
+                            .as_ref()
+                            .is_some_and(|removed| removed.uncertain.contains(id))
+                })
             })
             .cloned()
             .collect();
@@ -1279,12 +1482,13 @@ impl Downloads {
                 gone.len()
             );
         }
-        self.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
+        self.release_set_tracks(&gone, cx);
         self.persist(
             provider,
             Some((Collection::Playlist, id, fresh)),
             added,
             keep_meta,
+            gone,
         );
         self.pump(cx);
         cx.emit(DownloadsChanged);
@@ -1308,7 +1512,13 @@ impl Downloads {
         }
         self.rebuild_completed();
         self.sets.insert((kind, id.clone()), set.clone());
-        self.persist(provider, Some((kind, id, set)), tracks, keep_meta);
+        self.persist(
+            provider,
+            Some((kind, id, set)),
+            tracks,
+            keep_meta,
+            Vec::new(),
+        );
         self.pump(cx);
         cx.emit(DownloadsChanged);
         cx.notify();
@@ -1342,6 +1552,7 @@ impl Downloads {
             Some((kind, id.to_owned(), set)),
             tracks,
             keep_meta,
+            Vec::new(),
         );
         self.pump(cx);
         cx.emit(DownloadsChanged);
@@ -1355,13 +1566,19 @@ impl Downloads {
             return;
         };
         let meta = keep_meta.then(|| track.clone());
+        let resumed = self
+            .removed_during_restore
+            .as_mut()
+            .is_some_and(|removed| removed.uncertain.remove(&id))
+            | self.awaiting_release.remove(&id).is_some();
+        self.pending_releases.remove(&id);
         match self.tracks.get_mut(&id) {
             Some(entry) => {
                 entry.single |= single;
                 if let Some(meta) = meta {
                     entry.track = Some(meta);
                 }
-                if !entry.done && self.failed.remove(&id) {
+                if !entry.done && (self.failed.remove(&id) || resumed) {
                     self.queue.push_back(id);
                 }
             }
@@ -1372,6 +1589,7 @@ impl Downloads {
                     id.clone(),
                     Entry {
                         single,
+                        unpinned: false,
                         done: false,
                         added_at: now(),
                         order,
@@ -1390,22 +1608,22 @@ impl Downloads {
         set: Option<(Collection, ItemId, Set)>,
         tracks: Vec<Track>,
         keep_meta: bool,
+        released: Vec<String>,
     ) {
-        let rows: Vec<(String, bool, Option<Track>)> = tracks
+        let rows: Vec<_> = tracks
             .into_iter()
             .filter_map(|track| {
                 let id = track.provider_id()?.to_owned();
                 let entry = self.tracks.get(&id)?;
-                Some((id, entry.single, keep_meta.then_some(track)))
+                Some(entry.row(id, keep_meta.then_some(track)))
             })
             .collect();
-        let target = provider.clone();
-        self.write_for(provider, move |store| {
-            if let Some((kind, id, set)) = &set {
-                store.keep_set(&target, *kind, id.as_str(), set)?;
-            }
-            store.enlist(&target, &rows)
-        });
+        if let Some((kind, id, set)) = set {
+            self.write_set(provider, kind, id, Some(set), released, rows);
+        } else {
+            let target = provider.clone();
+            self.write_for(provider, move |store| store.save_tracks(&target, &rows));
+        }
     }
 
     /// The interval the provider wants between starting downloads, zero when it takes bursts.
@@ -1421,8 +1639,30 @@ impl Downloads {
     /// to fetch through, a network to fetch from, and the engine can download at all. Soloist
     /// cannot, so what waits stays queued while it plays.
     fn pump(&mut self, cx: &mut Context<Self>) {
-        if Network::lost(cx) || self.provider.is_none() || !self.session.read(cx).downloads() {
+        if self.clearing.is_some()
+            || Network::lost(cx)
+            || self.provider.is_none()
+            || !self.session.read(cx).downloads()
+        {
             return;
+        }
+        // A failed audio handoff can still replay against the original folder. Hold new
+        // downloads until recovery has detached it or the locked vault owns the clear.
+        if !self.queue.is_empty() {
+            let ready = fences()
+                .get(&self.store.database.download_purges())
+                .is_some_and(|state| state.audio_ready(self.provider.as_deref()));
+            // Playback lookups have a short timeout. A queued sealed download must
+            // outlast that timeout when startup recovery is still working.
+            let waiting_for_key = self.playback.read(cx).vault().unlocking()
+                && !self
+                    .session
+                    .read(cx)
+                    .features_of(Shelf::Streaming)
+                    .has::<PlainDownloads>();
+            if !ready || waiting_for_key {
+                return self.wake_at(Instant::now() + Duration::from_secs(1), cx);
+            }
         }
         if let Some(until) = self.resting.filter(|until| *until > Instant::now()) {
             return self.wake_at(until, cx);
@@ -1437,7 +1677,13 @@ impl Downloads {
             let Some(id) = self.queue.pop_front() else {
                 return;
             };
-            if self.tracks.get(&id).is_none_or(|entry| entry.done) {
+            if self
+                .removed_during_restore
+                .as_ref()
+                .is_some_and(|removed| removed.uncertain.contains(&id))
+                || self.awaiting_release.contains_key(&id)
+                || self.tracks.get(&id).is_none_or(|entry| entry.done)
+            {
                 continue;
             }
             let progress = Fraction::default();
@@ -1666,6 +1912,108 @@ impl Downloads {
         }
     }
 
+    /// Stop fetching while SQLite checks every stored owner. Keep existing audio
+    /// until the membership transaction commits, even after the first restore.
+    fn release_set_tracks(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.awaiting_commit = true;
+            removed.uncertain.extend(ids.iter().cloned());
+        }
+        self.queue.retain(|id| !ids.contains(id));
+        for id in ids {
+            if let Some(run) = self.running.remove(id) {
+                self.abandoned.insert(run.serial, (id.clone(), run.task));
+            }
+        }
+        self.pump(cx);
+    }
+
+    /// A restore consumes committed releases from its snapshot. Later edits notify
+    /// this entity directly so the old pin stays intact on rollback.
+    fn write_set(
+        &mut self,
+        provider: Arc<str>,
+        kind: Collection,
+        id: ItemId,
+        set: Option<Set>,
+        released: Vec<String>,
+        rows: Vec<DownloadRow>,
+    ) {
+        let target = provider.clone();
+        let notices = self.notices.clone();
+        let stamp = self.stamp;
+        let notify = self.removed_during_restore.is_none() && !released.is_empty();
+        let ticket = Arc::new(());
+        if notify {
+            for id in &released {
+                self.awaiting_release.insert(id.clone(), ticket.clone());
+            }
+        }
+        self.write_for(provider, move |store| {
+            let confirmed =
+                store.commit_set(&target, kind, id.as_str(), set.as_ref(), &released, &rows)?;
+            if notify {
+                let _ = notices.send(WriteNotice {
+                    provider: target.clone(),
+                    stamp,
+                    outcome: WriteOutcome::Committed {
+                        ticket: ticket.clone(),
+                        candidates: released.clone(),
+                        confirmed,
+                    },
+                });
+            }
+            Ok(())
+        });
+    }
+
+    fn written(&mut self, notice: WriteNotice, cx: &mut Context<Self>) {
+        let WriteNotice {
+            provider,
+            stamp,
+            outcome,
+        } = notice;
+        if self.provider.as_ref() != Some(&provider)
+            || self.stamp != stamp
+            || stamp_of(&self.store.database, &provider) != stamp
+        {
+            return;
+        }
+        let WriteOutcome::Committed {
+            ticket,
+            candidates,
+            confirmed,
+        } = outcome
+        else {
+            Toasts::post(
+                Toast::new(Outcome::Failed, "toast-download-save-retrying"),
+                cx,
+            );
+            return;
+        };
+        let held = self.held_by_sets();
+        let mut gone = Vec::new();
+        for id in candidates {
+            if !take_release(&mut self.awaiting_release, &id, &ticket) {
+                continue;
+            }
+            if confirmed.contains(&id)
+                && !held.contains(&id)
+                && !self.tracks.get(&id).is_some_and(|entry| entry.single)
+            {
+                gone.push(id);
+            } else if self.tracks.get(&id).is_some_and(|entry| !entry.done)
+                && !self.queue.contains(&id)
+            {
+                self.queue.push_back(id);
+            }
+        }
+        self.release_committed(provider, gone, cx);
+        self.pump(cx);
+        cx.emit(DownloadsChanged);
+        cx.notify();
+    }
+
     /// Takes tracks off the list and removes their audio. A download of one still under way is
     /// left to end, and its file is removed when it does. Its place in line goes to the next
     /// track at once.
@@ -1679,25 +2027,34 @@ impl Downloads {
         if ids.is_empty() {
             return;
         }
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.tracks.extend(ids.iter().cloned());
+            for id in ids {
+                removed.uncertain.remove(id);
+            }
+        }
         let playback = self.playback.read(cx);
         for id in ids {
             self.tracks.remove(id);
             self.songs.remove(id);
             if let Some(run) = self.running.remove(id) {
-                self.abandoned.insert(run.serial, run.task);
+                self.abandoned.insert(run.serial, (id.clone(), run.task));
             }
             self.failed.remove(id);
             self.stalled.remove(id);
             match removal {
                 Removal::Unpinned => playback.discard(id),
+                Removal::Committed => {}
                 Removal::Revoked => playback.revoke(id),
             }
         }
         self.queue.retain(|id| !ids.contains(id));
         self.rebuild_completed();
-        let ids = ids.to_vec();
-        let target = provider.clone();
-        self.write_for(provider, move |store| store.forget(&target, &ids));
+        if !matches!(removal, Removal::Committed) {
+            let ids = ids.to_vec();
+            let target = provider.clone();
+            self.write_for(provider, move |store| store.forget(&target, &ids));
+        }
         self.pump(cx);
     }
 
@@ -1745,7 +2102,11 @@ impl Downloads {
 
     /// Reads the lists named `provider` from disk, unless they are the ones already up.
     fn adopt(&mut self, provider: Option<Arc<str>>, cx: &mut Context<Self>) {
-        if self.provider == provider {
+        if self.provider == provider
+            && provider
+                .as_deref()
+                .is_none_or(|owner| stamp_of(&self.store.database, owner) == self.stamp)
+        {
             return;
         }
         self.clear(cx);
@@ -1753,66 +2114,138 @@ impl Downloads {
             return;
         };
         self.provider = Some(provider.clone());
-        let stamp = stamp_of(&provider);
+        let stamp = stamp_of(&self.store.database, &provider);
         self.stamp = stamp;
         let store = self.store.clone();
-        let read = provider.clone();
-        let request = self.io.spawn_blocking(move || store.restore(&read));
+        let io = self.io.clone();
+        self.removed_during_restore = Some(RemovedDuringRestore::default());
         self.restore = Some(cx.spawn(async move |this, cx| {
-            let restored = join(request).await;
-            this.update(cx, |this, cx| {
-                if this.provider.as_ref() != Some(&provider)
-                    || this.stamp != stamp
-                    || stamp_of(&provider) != stamp
-                {
-                    return;
-                }
-                match restored {
-                    Ok(Restored { tracks, sets }) => {
-                        let keep_meta = this.keeps_track_metadata(cx);
-                        for (kind, id, set) in sets {
-                            this.sets.entry((kind, id)).or_insert(set);
-                        }
-                        for RestoredTrack {
-                            id,
-                            single,
-                            done,
-                            added_at,
-                            track,
-                        } in tracks
-                        {
-                            if !done && !this.queue.contains(&id) {
-                                this.queue.push_back(id.clone());
+            let mut delay = FIRST_RETRY;
+            let mut restored = loop {
+                let read = provider.clone();
+                let reader = store.clone();
+                let request = io.spawn_blocking(move || reader.restore(&read));
+                match join(request).await {
+                    Ok(restored) => {
+                        // A removal queued during the read may still be waiting for SQLite.
+                        // Wait behind it in the same FIFO, then read the committed releases.
+                        let Ok(wait) = this.update(cx, |this, _| {
+                            let removed = this.removed_during_restore.as_mut()?;
+                            if !std::mem::take(&mut removed.awaiting_commit) {
+                                return None;
                             }
-                            let track = keep_meta
-                                .then(|| track.or_else(|| find_in_sets(&this.sets, &id)))
-                                .flatten();
-                            let order = this.next_order;
-                            this.next_order += 1;
-                            match this.tracks.get_mut(&id) {
-                                Some(entry) => {
-                                    if entry.track.is_none() {
-                                        entry.track = track;
-                                    }
+                            let (sent, done) = tokio::sync::oneshot::channel();
+                            let mut sent = Some(sent);
+                            this.write_for(provider.clone(), move |_| {
+                                if let Some(sent) = sent.take() {
+                                    let _ = sent.send(());
                                 }
-                                None => {
-                                    this.tracks.insert(
-                                        id,
-                                        Entry {
-                                            single,
-                                            done,
-                                            added_at,
-                                            order,
-                                            track,
-                                        },
-                                    );
-                                }
-                            }
+                                Ok(())
+                            });
+                            Some(done)
+                        }) else {
+                            return;
+                        };
+                        let Some(wait) = wait else { break restored };
+                        if wait.await.is_err() {
+                            return;
                         }
-                        this.rebuild_completed();
+                        continue;
                     }
                     Err(error) => log::warn!("downloads: cannot read the list: {error:#}"),
                 }
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(MAX_RETRY);
+                if stamp_of(&store.database, &provider) != stamp {
+                    return;
+                }
+            };
+            this.update(cx, |this, cx| {
+                if this.provider.as_ref() != Some(&provider)
+                    || this.stamp != stamp
+                    || stamp_of(&this.store.database, &provider) != stamp
+                {
+                    return;
+                }
+                let mut removed = this.removed_during_restore.take().unwrap_or_default();
+                removed.filter(&mut restored);
+                let Restored {
+                    tracks,
+                    sets,
+                    releases,
+                } = restored;
+                // A request made while the read was in flight supersedes an older release.
+                let confirmed: HashSet<_> = releases.into_iter().collect();
+                removed.uncertain.extend(
+                    confirmed
+                        .iter()
+                        .filter(|id| !this.tracks.contains_key(*id))
+                        .cloned(),
+                );
+                let keep_meta = this.keeps_track_metadata(cx);
+                for (kind, id, set) in sets {
+                    this.sets.entry((kind, id)).or_insert(set);
+                }
+                let shift = tracks.len() as u64;
+                if !this.tracks.is_empty() && shift > 0 {
+                    for entry in this.tracks.values_mut() {
+                        entry.order += shift;
+                    }
+                    this.next_order += shift;
+                }
+                for (
+                    index,
+                    DownloadRow {
+                        id,
+                        single,
+                        done,
+                        added_at,
+                        track,
+                    },
+                ) in tracks.into_iter().enumerate()
+                {
+                    if !done && !this.tracks.contains_key(&id) && !this.queue.contains(&id) {
+                        this.queue.push_back(id.clone());
+                    }
+                    let track = keep_meta
+                        .then(|| track.or_else(|| find_in_sets(&this.sets, &id)))
+                        .flatten();
+                    let order = index as u64;
+                    match this.tracks.get_mut(&id) {
+                        Some(entry) => {
+                            entry.merge_restored(single, done, track);
+                        }
+                        None => {
+                            this.tracks.insert(
+                                id,
+                                Entry {
+                                    single,
+                                    unpinned: false,
+                                    done,
+                                    added_at,
+                                    order,
+                                    track,
+                                },
+                            );
+                        }
+                    }
+                }
+                this.next_order = this.next_order.max(shift);
+                if !removed.uncertain.is_empty() {
+                    let held = this.held_by_sets();
+                    let gone = removed.unowned(&this.tracks, &held, &confirmed);
+                    for id in removed.uncertain {
+                        if this.tracks.get(&id).is_some_and(|entry| !entry.done)
+                            && !this.queue.contains(&id)
+                        {
+                            this.queue.push_back(id);
+                        }
+                    }
+                    this.release_committed(provider.clone(), gone, cx);
+                }
+                this.queue
+                    .retain(|id| this.tracks.get(id).is_some_and(|entry| !entry.done));
+                this.rebuild_completed();
                 this.unsealed = this
                     .session
                     .read(cx)
@@ -1828,6 +2261,76 @@ impl Downloads {
         }));
     }
 
+    /// A durable release outlives delayed engine startup and asynchronous demotion.
+    fn release_committed(&mut self, provider: Arc<str>, gone: Vec<String>, cx: &mut Context<Self>) {
+        if gone.is_empty() {
+            return;
+        }
+        self.drop_tracks(provider.clone(), &gone, Removal::Committed, cx);
+        self.pending_releases.extend(gone);
+        if self.releasing.is_some() {
+            return;
+        }
+        let stamp = self.stamp;
+        let store = self.store.clone();
+        self.releasing = Some(cx.spawn(async move |this, cx| {
+            let mut delay = FIRST_RETRY;
+            loop {
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(MAX_RETRY);
+                if !this
+                    .update(cx, |this, cx| {
+                        if this.provider.as_ref() != Some(&provider)
+                            || stamp_of(&store.database, &provider) != stamp
+                        {
+                            return false;
+                        }
+                        // Authorizing a replacement temporarily hides the current owner.
+                        // A cancellation restores it without triggering another adoption.
+                        let session = this.session.read(cx);
+                        let Some(owner) = session.downloads_list() else {
+                            return matches!(session.state(), SessionState::Authorizing(_));
+                        };
+                        if owner != provider {
+                            return false;
+                        }
+                        let held = this.held_by_sets();
+                        let playback = this.playback.read(cx);
+                        let mut finished = Vec::new();
+                        this.pending_releases.retain(|id| {
+                            if this.tracks.contains_key(id) || held.contains(id) {
+                                return false;
+                            }
+                            // A cancelled fetch may still commit after an absence check.
+                            if this.abandoned.values().any(|(writing, _)| writing == id) {
+                                return true;
+                            }
+                            if playback.release_confirmed(id) {
+                                finished.push(id.clone());
+                                return false;
+                            }
+                            true
+                        });
+                        if !finished.is_empty() {
+                            let target = provider.clone();
+                            this.write_for(provider.clone(), move |store| {
+                                store.acknowledge_releases(&target, &finished)
+                            });
+                        }
+                        if this.pending_releases.is_empty() {
+                            this.releasing = None;
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
     /// Clears the in-memory lists and background work of the current provider while keeping
     /// `self.provider` selected, for `remove_all`.
     fn clear_active(&mut self) {
@@ -1836,8 +2339,8 @@ impl Downloads {
         self.songs.clear();
         self.sets.clear();
         self.queue.clear();
-        for (_, run) in self.running.drain() {
-            self.abandoned.insert(run.serial, run.task);
+        for (id, run) in self.running.drain() {
+            self.abandoned.insert(run.serial, (id, run.task));
         }
         self.ticker = None;
         self.resting = None;
@@ -1849,6 +2352,10 @@ impl Downloads {
         self.stalled.clear();
         self.fetching.clear();
         self.restore = None;
+        self.releasing = None;
+        self.pending_releases.clear();
+        self.awaiting_release.clear();
+        self.removed_during_restore = None;
         self.unsealing = None;
         self.unsealed = false;
         self.owed.clear();
@@ -1900,123 +2407,452 @@ impl Downloads {
 
     /// Runs one write for `provider` on a blocking thread and logs what went wrong. Writes land
     /// in the order they were asked for, since a later one may undo an earlier, and are dropped
-    /// if a purge moved `provider`'s stamp on since this session adopted it.
+    /// if a purge moved `provider`'s stamp on since this session adopted it. When a pending purge
+    /// fails transiently, valid post-purge edits stay queued and retry instead of being silently
+    /// dropped.
     fn write_for(
         &self,
         provider: Arc<str>,
-        edit: impl FnOnce(&Store) -> Result<()> + Send + 'static,
+        mut edit: impl FnMut(&Store) -> Result<()> + Send + 'static,
     ) {
-        let stamp = self.stamp;
-        let fenced = move |store: &Store| {
-            let mut guard = fences();
-            if let Some(state) = guard.as_mut() {
-                if state.stamp(&provider) != stamp {
-                    return Ok(());
-                }
-                if !run_pending(state, &provider) {
-                    return Ok(());
-                }
-            }
-            edit(store)
-        };
         let store = self.store.clone();
-        let mut writes = store.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        writes.edits.push_back(Box::new(fenced));
-        if writes.draining {
-            return;
-        }
-        writes.draining = true;
-        drop(writes);
-        self.io.spawn_blocking(move || {
-            loop {
-                let edit = {
-                    let mut writes = store.writes.lock().unwrap_or_else(PoisonError::into_inner);
-                    let Some(edit) = writes.edits.pop_front() else {
-                        writes.draining = false;
-                        return;
-                    };
-                    edit
-                };
-                if let Err(error) = edit(&store) {
-                    log::warn!("downloads: cannot save the list: {error:#}");
-                }
+        let stamp = self.stamp;
+        let target = provider.clone();
+        let mut notify = Some(self.notices.clone());
+        let edit = move |store: &Store| {
+            let result = edit(store);
+            if result.is_err()
+                && let Some(sender) = notify.take()
+            {
+                let _ = sender.send(WriteNotice {
+                    provider: target.clone(),
+                    stamp,
+                    outcome: WriteOutcome::Retrying,
+                });
             }
-        });
+            result
+        };
+        if store.enqueue_write(provider, self.stamp, Box::new(edit)) {
+            drop(self.io.spawn(async move {
+                retry_storage(move || !store.drain_once()).await;
+            }));
+        }
     }
 }
 
 /// Why a download is taken out, which decides what becomes of its file.
 #[derive(Clone, Copy)]
 enum Removal {
+    /// SQLite already removed the row. The release worker checks the shelf before discarding.
+    Committed,
     /// The listener no longer wants it: the file may stay in the cache to play offline.
     Unpinned,
     /// The provider no longer serves it: the file and its cached copies go.
     Revoked,
 }
 
-/// Arms a late-write fence for `provider` at once and returns the blocking SQLite delete of
-/// that provider's rows in `downloads` and `downloaded_sets`, leaving every other provider and
-/// account alone.
-pub(crate) fn forget_provider(
+/// The provider and verified saved owner. A live playback owner alone cannot
+/// authorize changes to a replacement credential.
+type CredentialGuard = (Arc<dyn music::MusicProvider>, Option<String>);
+
+/// A sign-out can cover both the stored credential and a different live account.
+/// Publish them together so a failed write cannot leave a partially armed sign-out.
+pub(crate) async fn arm_accounts(
     database: Database,
-    provider: String,
-) -> impl FnOnce() + Send + 'static {
-    arm_purge(database, Some(provider))
+    accounts: Vec<String>,
+    credential: Option<CredentialGuard>,
+    fence: impl FnOnce() + Send + 'static,
+) -> Result<()> {
+    arm_purge(
+        database,
+        PurgeScope::Musicat {
+            accounts,
+            sign_out: true,
+        },
+        credential,
+        fence,
+    )
+    .await
 }
 
-/// Arms a late-write fence for every provider at once and returns the blocking SQLite delete of
-/// every row in `downloads` and `downloaded_sets`.
-fn forget_all(database: Database) -> impl FnOnce() + Send + 'static {
-    arm_purge(database, None)
-}
-
-fn arm_purge(database: Database, provider: Option<String>) -> impl FnOnce() + Send + 'static {
-    let id = PURGES.fetch_add(1, Ordering::SeqCst);
+/// Publication and retirement both require durable directory entries. Windows provides
+/// write-through moves, while Unix syncs the containing directory after each rename.
+fn rename_marker(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(windows)]
     {
-        let mut guard = fences();
-        let state = guard.get_or_insert_with(Fences::default);
-        match &provider {
-            Some(provider) => {
-                *state.provider_epochs.entry(provider.clone()).or_default() += 1;
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        use windows::core::HSTRING;
+        // SAFETY: both paths are owned, nul-terminated strings for this synchronous call.
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(from),
+                &HSTRING::from(to),
+                MOVEFILE_WRITE_THROUGH,
+            )?;
+        }
+    }
+    #[cfg(not(windows))]
+    fs::rename(from, to)?;
+    Ok(())
+}
+
+fn move_marker(from: &Path, to: &Path) -> Result<()> {
+    rename_marker(from, to)?;
+    sync_journal(to.parent().context("missing journal directory")?)
+}
+
+fn sync_journal(_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(_dir)?.sync_all()?;
+    Ok(())
+}
+
+/// A completed marker can be discarded lazily. It must never look pending after a crash.
+fn retire_marker(path: &Path) -> Result<()> {
+    let retired = path.with_extension("done");
+    if path.try_exists()? {
+        move_marker(path, &retired)?;
+    } else {
+        // A prior rename could have succeeded while the directory sync failed.
+        #[cfg(unix)]
+        fs::File::open(path.parent().context("missing journal directory")?)?.sync_all()?;
+    }
+    let _ = fs::remove_file(retired);
+    Ok(())
+}
+
+/// Publish before touching audio. Recovery can finish either phase without a running session.
+async fn arm_purge(
+    database: Database,
+    scope: PurgeScope,
+    credential: Option<CredentialGuard>,
+    fence: impl FnOnce() + Send + 'static,
+) -> Result<()> {
+    let dir = database.download_purges();
+    let durable = join(tokio::task::spawn_blocking(move || {
+        publish_with_sync(
+            &database,
+            scope,
+            Vault::shared().as_ref(),
+            credential,
+            fence,
+            sync_journal,
+        )
+    }))
+    .await?;
+    if !durable {
+        // A visible marker is committed. Keep the action pending until it is durable.
+        retry_storage(move || sync_journal(&dir).is_ok()).await;
+    }
+    Ok(())
+}
+
+/// Only errors before publication reject the request. A false result requires a sync retry.
+#[cfg(test)]
+fn publish_purge(database: &Database, scope: PurgeScope) -> Result<bool> {
+    publish_with_sync(database, scope, None, None, || {}, sync_journal)
+}
+
+/// Keep post-rename sync failure distinct from a rejected request.
+fn publish_with_sync(
+    database: &Database,
+    scope: PurgeScope,
+    vault: Option<&Arc<Vault>>,
+    credential: Option<CredentialGuard>,
+    fence: impl FnOnce(),
+    sync: impl FnOnce(&Path) -> Result<()>,
+) -> Result<bool> {
+    if let PurgeScope::Musicat { accounts, .. } = &scope {
+        anyhow::ensure!(
+            !accounts.is_empty() && accounts.iter().all(|id| !id.is_empty()),
+            "missing account for a download clear"
+        );
+    }
+    let dir = database.download_purges();
+    let audio = matches!(scope, PurgeScope::Musicat { .. } | PurgeScope::All);
+    let extension = match audio {
+        true => "audio",
+        false => "json",
+    };
+    let path = dir
+        .join(uuid::Uuid::new_v4().to_string())
+        .with_extension(extension);
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    fs::File::open(dir.parent().context("missing journal parent")?)?.sync_all()?;
+    // A guarded credential names this exact file until the atomic rename.
+    // Never reuse staging names, even after a completed clear is retired.
+    let file = tempfile::Builder::new().rand_bytes(32).tempfile_in(&dir)?;
+    serde_json::to_writer(file.as_file(), &scope)?;
+    file.as_file().sync_all()?;
+    let mut staged = file.into_temp_path();
+    let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
+    sync_journal(&dir)?;
+    if let Some((provider, owner)) = credential {
+        let source = staged.to_path_buf();
+        provider.publish_sign_out(
+            owner.as_deref(),
+            &mut staged,
+            Box::new(|| rename_marker(&source, &path)),
+        )?;
+    } else {
+        rename_marker(&staged, &path)?;
+    }
+    // No recovery worker can reach this marker until the old engine stops recording.
+    fence();
+    // A post-rename sync failure still leaves a replayable cache clear. Block successor
+    // writes before any retry can release the sign-out, without waiting for folder removal.
+    if let PurgeScope::Musicat { accounts, sign_out } = &scope
+        && let Some(vault) = vault
+    {
+        vault.pause_audio(&path, music::MUSICAT_ACCOUNT, accounts, *sign_out);
+    }
+    let mut guard = fences();
+    let state = guard.entry(dir).or_default();
+    state.publications += 1;
+    if matches!(scope, PurgeScope::All) {
+        state.global_epoch += 1;
+    }
+    for provider in scope.providers() {
+        *state.provider_epochs.entry(provider).or_default() += 1;
+    }
+    state.recovered = false;
+    drop(guard);
+    if let Err(error) = sync(&database.download_purges()) {
+        log::warn!("downloads: waiting for the published clear to sync: {error:#}");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Only the audio phase can remove files. The durable rename prevents a later list retry
+/// from clearing fresh audio after a successful handoff.
+fn hand_off_marker(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) -> Result<PathBuf> {
+    let vault = vault.context("vault is not available")?;
+    let audio = path.with_extension("audio");
+    if let PurgeScope::Musicat { accounts, sign_out } = scope {
+        vault.pause_audio(&audio, music::MUSICAT_ACCOUNT, accounts, *sign_out);
+    }
+    sync_journal(path.parent().context("missing journal directory")?)?;
+    let pinned = path.with_extension("pinned");
+    let source = if path.extension().is_some_and(|ext| ext == "audio")
+        && let PurgeScope::Musicat {
+            accounts,
+            sign_out: true,
+        } = scope
+    {
+        for account in accounts {
+            vault
+                .shelf(music::MUSICAT_ACCOUNT)
+                .for_account(account)
+                .context("missing account for a cache clear")?
+                .try_forget_cache()?;
+        }
+        // A failed download clear must never re-clear a successor session's cache.
+        move_marker(path, &pinned)?;
+        &pinned
+    } else {
+        path
+    };
+    // The durable pinned phase cannot replay cache removal, even on a later retry.
+    vault.resume_caches(&audio);
+    scope.hand_off_audio(vault)?;
+    // Old downloads have detached or are owed before unlock. Even a failed marker
+    // rename can no longer expose them, and list recovery still gates new downloads.
+    vault.resume_downloads(&audio);
+    Ok(source.to_owned())
+}
+
+/// Once the vault owns cleanup, only the downloads list needs to wait for this rename.
+fn advance_list(source: PathBuf) -> Result<PathBuf> {
+    let list = source.with_extension("json");
+    move_marker(&source, &list)?;
+    Ok(list)
+}
+
+/// Keep a single recovery worker per database, even when several accounts sign out in a row.
+pub(crate) fn schedule_purges(io: &Io, database: Database) {
+    let dir = database.download_purges();
+    if std::mem::replace(&mut fences().entry(dir.clone()).or_default().retrying, true) {
+        return;
+    }
+    drop(io.spawn(async move {
+        retry_storage(move || {
+            let _worker = download_io();
+            if !run_pending(&database, None) {
+                return false;
             }
-            None => state.global_epoch += 1,
+            let mut guard = fences();
+            let state = guard.entry(dir.clone()).or_default();
+            // A new marker may have been published since run_pending scanned the directory.
+            if !state.audio_ready(None) || !state.pending.is_empty() {
+                return false;
+            }
+            state.retrying = false;
+            true
+        })
+        .await;
+    }));
+}
+
+/// Retry until the queue drains. Timers release the worker and all locks between passes.
+async fn retry_storage(work: impl Fn() -> bool + Send + Sync + 'static) {
+    let work = Arc::new(work);
+    let mut delay = FIRST_RETRY;
+    loop {
+        let pass = work.clone();
+        match tokio::task::spawn_blocking(move || pass()).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => log::warn!("downloads: storage worker failed: {error}"),
         }
-        state.pending.push(PendingPurge {
-            id,
-            database,
-            provider,
-        });
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RETRY);
     }
-    move || {
-        let mut guard = fences();
-        let Some(state) = guard.as_mut() else {
-            return;
+}
+
+/// Take a consistent snapshot of names and their publication generation. Only the
+/// recovery worker moves audio markers, so it can read and process them after unlocking.
+fn journal_snapshot(dir: &Path) -> Result<(u64, Vec<PathBuf>)> {
+    let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
+    let paths = match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let generation = fences().entry(dir.to_owned()).or_default().publications;
+    Ok((generation, paths))
+}
+
+/// Before publishing the key, replay outstanding audio requests, including those
+/// published during an earlier pass. List-only failures do not block unrelated audio.
+pub(crate) fn recover_audio(database: &Database, vault: &Arc<Vault>) -> Result<()> {
+    let _claim = RECOVERY.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = database.download_purges();
+    loop {
+        let (generation, paths) = journal_snapshot(&dir)?;
+        for path in paths {
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("audio" | "pinned")
+            ) {
+                let scope = serde_json::from_reader(fs::File::open(&path)?)?;
+                let source = match hand_off_marker(&path, &scope, Some(vault)) {
+                    Ok(source) => source,
+                    Err(error)
+                        if matches!(&scope, PurgeScope::Musicat { accounts, .. }
+                        if !accounts.is_empty() && accounts.iter().all(|owner| !owner.is_empty())) =>
+                    {
+                        // hand_off_marker paused these exact shelves before attempting any I/O.
+                        // The list worker retains the request and retries after unlock.
+                        log::warn!("downloads: scoped audio clear still pending: {error:#}");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Err(error) = advance_list(source) {
+                    log::warn!("downloads: list transition still pending: {error:#}");
+                }
+            }
+        }
+        if fences()[&dir].publications == generation {
+            return Ok(());
+        }
+    }
+}
+
+/// Merge requests left by an earlier process with any already armed in this run. A failed
+/// scan blocks access and is retried, since the unread scope might cover the requested list.
+fn recover(database: &Database, vault: Option<&Arc<Vault>>, provider: Option<&str>) -> Result<()> {
+    let dir = database.download_purges();
+    if fences()
+        .get(&dir)
+        .is_some_and(|state| state.audio_ready(provider))
+    {
+        return Ok(());
+    }
+    let _claim = RECOVERY.lock().unwrap_or_else(PoisonError::into_inner);
+    let (generation, paths) = journal_snapshot(&dir)?;
+    let mut found = HashMap::new();
+    let mut blocked = Vec::new();
+    for path in paths {
+        let audio = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("audio" | "pinned") => true,
+            Some("json") => false,
+            _ => continue,
         };
-        if let Some(at) = state.pending.iter().position(|purge| purge.id == id)
-            && state.pending[at].run()
-        {
-            state.pending.remove(at);
-        }
+        let scope = serde_json::from_reader(fs::File::open(&path)?)?;
+        let path = match audio {
+            true => match hand_off_marker(&path, &scope, vault).and_then(advance_list) {
+                Ok(list) => list,
+                Err(error) => {
+                    log::warn!("downloads: audio cleanup still pending: {error:#}");
+                    blocked.push(scope);
+                    continue;
+                }
+            },
+            false => path,
+        };
+        found.insert(path, scope);
     }
+    #[cfg(unix)]
+    if dir.try_exists()? {
+        fs::File::open(&dir)?.sync_all()?;
+    }
+    let mut guard = fences();
+    let state = guard.entry(dir).or_default();
+    state.pending.extend(found);
+    state.blocked_audio = blocked;
+    state.recovered = state.publications == generation;
+    Ok(())
 }
 
-/// Runs every pending purge covering `provider`, answering whether all of them succeeded so a
-/// following read or write is safe.
-fn run_pending(state: &mut Fences, provider: &str) -> bool {
-    state
-        .pending
-        .retain(|purge| !(purge.covers(provider) && purge.run()));
-    !state.pending.iter().any(|purge| purge.covers(provider))
+/// Called under the worker lock. Only acknowledge the exact requests that committed. Until the
+/// marker is gone, replay is safe because no newer write to its scope can pass this gate.
+fn run_pending(database: &Database, provider: Option<&str>) -> bool {
+    let dir = database.download_purges();
+    if let Err(error) = recover(database, Vault::shared().as_ref(), provider) {
+        fences().entry(dir).or_default().recovered = false;
+        log::warn!("downloads: cannot recover pending clears: {error:#}");
+        return false;
+    }
+    let (pending, mut ready) = {
+        let guard = fences();
+        let state = &guard[&dir];
+        (state.pending.clone(), state.audio_ready(provider))
+    };
+    for (path, scope) in pending {
+        if provider.is_some_and(|provider| !scope.covers(provider)) {
+            continue;
+        }
+        if !scope.run(database) {
+            ready = false;
+            continue;
+        }
+        if let Err(error) = retire_marker(&path) {
+            log::warn!("downloads: cannot retire pending clear: {error}");
+            ready = false;
+            continue;
+        }
+        fences().get_mut(&dir).unwrap().pending.remove(&path);
+    }
+    ready
 }
 
-fn stamp_of(provider: &str) -> Stamp {
+fn stamp_of(database: &Database, provider: &str) -> Stamp {
     fences()
-        .as_ref()
+        .get(&database.download_purges())
         .map_or_else(Stamp::default, |state| state.stamp(provider))
 }
 
-fn fences() -> MutexGuard<'static, Option<Fences>> {
+fn fences() -> MutexGuard<'static, HashMap<PathBuf, Fences>> {
     FENCES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn download_io() -> MutexGuard<'static, ()> {
+    DOWNLOAD_IO.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a track is downloaded, for code with no handle on the [`Downloads`] entity.
@@ -2031,8 +2867,8 @@ fn downloadable(track: &Track) -> bool {
     track.playable && track.provider_id().is_some()
 }
 
-/// One restored row from the `downloads` table.
-struct RestoredTrack {
+/// One track as written to or restored from the `downloads` table.
+struct DownloadRow {
     id: String,
     single: bool,
     done: bool,
@@ -2042,12 +2878,95 @@ struct RestoredTrack {
 
 /// What was downloaded from one provider, as read back from disk.
 struct Restored {
-    tracks: Vec<RestoredTrack>,
+    releases: Vec<String>,
+    tracks: Vec<DownloadRow>,
     sets: Vec<(Collection, ItemId, Set)>,
 }
 
+/// Removals since adoption override stale rows until the initial read finishes.
+#[derive(Default)]
+struct RemovedDuringRestore {
+    tracks: HashSet<String>,
+    sets: HashSet<(Collection, ItemId)>,
+    /// Tracks whose last visible set went away before stored ownership was known.
+    uncertain: HashSet<String>,
+    /// The current read may predate a queued ownership decision.
+    awaiting_commit: bool,
+}
+
+impl RemovedDuringRestore {
+    /// Only SQLite can confirm the last stored owner went away. An unreadable set
+    /// may still own a song even if it is missing from the visible playlists.
+    fn unowned(
+        &self,
+        tracks: &HashMap<String, Entry>,
+        held: &HashSet<String>,
+        confirmed: &HashSet<String>,
+    ) -> Vec<String> {
+        self.uncertain
+            .intersection(confirmed)
+            .filter(|id| !held.contains(*id) && !tracks.get(*id).is_some_and(|entry| entry.single))
+            .cloned()
+            .collect()
+    }
+
+    fn filter(&self, restored: &mut Restored) {
+        restored.tracks.retain(|row| !self.tracks.contains(&row.id));
+        restored.sets.retain_mut(|(kind, id, set)| {
+            if self.sets.contains(&(*kind, id.clone())) {
+                return false;
+            }
+            if set.tracks.is_empty() {
+                return true;
+            }
+            set.tracks.retain(|track| {
+                !track
+                    .provider_id()
+                    .is_some_and(|id| self.tracks.contains(id))
+            });
+            !set.tracks.is_empty()
+        });
+    }
+}
+
 /// One edit of the downloads list, run against the store on a blocking thread.
-type Edit = Box<dyn FnOnce(&Store) -> Result<()> + Send>;
+type Edit = Box<dyn FnMut(&Store) -> Result<()> + Send>;
+
+/// A store result belongs only to the account and purge epoch that submitted it.
+struct WriteNotice {
+    provider: Arc<str>,
+    stamp: Stamp,
+    outcome: WriteOutcome,
+}
+
+enum WriteOutcome {
+    Retrying,
+    Committed {
+        ticket: Arc<()>,
+        candidates: Vec<String>,
+        confirmed: HashSet<String>,
+    },
+}
+
+/// A renewed download can be removed again before the first write reports success.
+/// Only the latest removal is allowed to consume the track's pending decision.
+fn take_release(pending: &mut HashMap<String, Arc<()>>, id: &str, ticket: &Arc<()>) -> bool {
+    if !pending
+        .get(id)
+        .is_some_and(|current| Arc::ptr_eq(current, ticket))
+    {
+        return false;
+    }
+    pending.remove(id);
+    true
+}
+
+/// One queued write for a specific provider scope and purge epoch.
+struct QueuedEdit {
+    provider: Arc<str>,
+    stamp: Stamp,
+    edit: Edit,
+}
 
 #[derive(Clone)]
 struct Store {
@@ -2059,11 +2978,74 @@ struct Store {
 /// The edits waiting to be written, and whether a thread is already writing them.
 #[derive(Default)]
 struct Writes {
-    edits: VecDeque<Edit>,
+    edits: VecDeque<QueuedEdit>,
     draining: bool,
 }
 
 impl Store {
+    /// Queues one edit and returns `true` when the caller should spawn a drain pass.
+    fn enqueue_write(&self, provider: Arc<str>, stamp: Stamp, edit: Edit) -> bool {
+        let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        writes.edits.push_back(QueuedEdit {
+            provider,
+            stamp,
+            edit,
+        });
+        if writes.draining {
+            return false;
+        }
+        writes.draining = true;
+        true
+    }
+
+    /// Runs one pass over queued edits. Stale edits whose provider stamp advanced due to a purge
+    /// are discarded to preserve account boundaries. Edits blocked by a transient purge failure
+    /// stay queued in FIFO order for their provider while unrelated providers still drain. Keep
+    /// ownership of the queue until it is empty so concurrent enqueues never start a second drain.
+    fn drain_once(&self) -> bool {
+        let mut deferred = VecDeque::new();
+        let mut blocked: HashSet<Arc<str>> = HashSet::new();
+        loop {
+            let mut queued = {
+                let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(queued) = writes.edits.pop_front() {
+                    queued
+                } else {
+                    let deferred_any = !deferred.is_empty();
+                    while let Some(queued) = deferred.pop_back() {
+                        writes.edits.push_front(queued);
+                    }
+                    if !deferred_any {
+                        writes.draining = false;
+                    }
+                    return deferred_any;
+                }
+            };
+            if blocked.contains(&queued.provider) {
+                deferred.push_back(queued);
+                continue;
+            }
+            let _worker = download_io();
+            if stamp_of(&self.database, &queued.provider) != queued.stamp {
+                continue;
+            }
+            if !run_pending(&self.database, Some(&queued.provider)) {
+                blocked.insert(queued.provider.clone());
+                deferred.push_back(queued);
+                continue;
+            }
+            // A second sign-out may have joined the snapshot after the first stamp check.
+            if stamp_of(&self.database, &queued.provider) != queued.stamp {
+                continue;
+            }
+            if let Err(error) = (queued.edit)(self) {
+                log::warn!("downloads: cannot save the list, retrying: {error:#}");
+                blocked.insert(queued.provider.clone());
+                deferred.push_back(queued);
+            }
+        }
+    }
+
     fn open(&self) -> Result<Connection> {
         self.database
             .open()
@@ -2071,21 +3053,16 @@ impl Store {
     }
 
     fn restore(&self, provider: &str) -> Result<Restored> {
-        let mut guard = fences();
-        if let Some(state) = guard.as_mut()
-            && !run_pending(state, provider)
-        {
-            return Ok(Restored {
-                tracks: Vec::new(),
-                sets: Vec::new(),
-            });
+        let _worker = download_io();
+        if !run_pending(&self.database, Some(provider)) {
+            anyhow::bail!("pending purge for {provider} has not completed");
         }
         let connection = self.open()?;
         let mut statement = connection.prepare(
             "SELECT track_id, single, done, added_at, track
              FROM downloads
              WHERE provider = ?
-             ORDER BY added_at, track_id",
+             ORDER BY added_at, rowid",
         )?;
         let tracks = statement
             .query_map(params![provider], |row| {
@@ -2109,7 +3086,7 @@ impl Store {
                         .ok()
                         .filter(|track| track.provider_id() == Some(id.as_str()))
                 });
-                Some(RestoredTrack {
+                Some(DownloadRow {
                     id,
                     single,
                     done,
@@ -2119,7 +3096,7 @@ impl Store {
             })
             .collect();
         let mut statement = connection.prepare(
-            "SELECT kind, set_id, value FROM downloaded_sets WHERE provider = ? ORDER BY added_at",
+            "SELECT kind, set_id, value FROM downloaded_sets WHERE provider = ? ORDER BY added_at, rowid",
         )?;
         let sets = statement
             .query_map(params![provider], |row| {
@@ -2146,30 +3123,77 @@ impl Store {
                 Some((kind, ItemId::provider(id), set))
             })
             .collect();
-        Ok(Restored { tracks, sets })
+        let releases = connection
+            .prepare("SELECT track_id FROM pending_download_releases WHERE provider = ?")?
+            .query_map([provider], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Restored {
+            tracks,
+            sets,
+            releases,
+        })
     }
 
+    /// Seed pending entries in storage tests.
+    #[cfg(test)]
     fn enlist(&self, provider: &str, rows: &[(String, bool, Option<Track>)]) -> Result<()> {
+        let added_at = now();
+        let rows: Vec<_> = rows
+            .iter()
+            .cloned()
+            .map(|(id, single, track)| DownloadRow {
+                id,
+                single,
+                track,
+                added_at,
+                done: false,
+            })
+            .collect();
+        self.save_tracks(provider, &rows)
+    }
+
+    /// Preserve completion whether the retained entry or the database observed it first.
+    fn save_tracks(&self, provider: &str, rows: &[DownloadRow]) -> Result<()> {
         let mut connection = self.open()?;
         let transaction = connection.transaction()?;
-        let now = now();
-        for (id, single, track) in rows {
+        Self::write_tracks(&transaction, provider, rows)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn write_tracks(
+        transaction: &rusqlite::Transaction<'_>,
+        provider: &str,
+        rows: &[DownloadRow],
+    ) -> Result<()> {
+        for DownloadRow {
+            id,
+            single,
+            done,
+            added_at,
+            track,
+        } in rows
+        {
             let track = track
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()
                 .context("cannot encode downloaded track metadata")?;
             transaction.execute(
+                "DELETE FROM pending_download_releases WHERE provider = ? AND track_id = ?",
+                params![provider, id],
+            )?;
+            transaction.execute(
                 "INSERT INTO downloads (provider, track_id, single, done, added_at, track)
-                 VALUES (?1, ?2, ?3, 0, ?4, ?5)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (provider, track_id)
                  DO UPDATE SET
                      single = single OR excluded.single,
+                     done = done OR excluded.done,
                      track = COALESCE(excluded.track, downloads.track)",
-                params![provider, id, single, now, track],
+                params![provider, id, single, done, added_at, track],
             )?;
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -2198,6 +3222,17 @@ impl Store {
         Ok(())
     }
 
+    fn acknowledge_releases(&self, provider: &str, ids: &[String]) -> Result<()> {
+        let connection = self.open()?;
+        for id in ids {
+            connection.execute(
+                "DELETE FROM pending_download_releases WHERE provider = ? AND track_id = ?",
+                params![provider, id],
+            )?;
+        }
+        Ok(())
+    }
+
     fn forget(&self, provider: &str, ids: &[String]) -> Result<()> {
         let connection = self.open()?;
         for id in ids {
@@ -2210,21 +3245,93 @@ impl Store {
     }
 
     fn keep_set(&self, provider: &str, kind: Collection, id: &str, set: &Set) -> Result<()> {
-        let value = serde_json::to_string(set)?;
-        self.open()?.execute(
-            "INSERT OR REPLACE INTO downloaded_sets (provider, kind, set_id, value, added_at)
-             VALUES (?, ?, ?, ?, ?)",
-            params![provider, kind_name(kind), id, value, now()],
-        )?;
-        Ok(())
+        self.change_set(provider, kind, id, Some(set), &[])
     }
 
     fn forget_set(&self, provider: &str, kind: Collection, id: &str) -> Result<()> {
-        self.open()?.execute(
-            "DELETE FROM downloaded_sets WHERE provider = ? AND kind = ? AND set_id = ?",
-            params![provider, kind_name(kind), id],
-        )?;
-        Ok(())
+        self.change_set(provider, kind, id, None, &[])
+    }
+
+    /// Commit membership and ownership together. A restart before the UI finishes restoring
+    /// must not requeue tracks that lost their last owner when this set changed.
+    fn change_set(
+        &self,
+        provider: &str,
+        kind: Collection,
+        id: &str,
+        set: Option<&Set>,
+        released: &[String],
+    ) -> Result<()> {
+        self.commit_set(provider, kind, id, set, released, &[])
+            .map(drop)
+    }
+
+    /// Publish the new set, track rows and audio release decisions in one transaction.
+    fn commit_set(
+        &self,
+        provider: &str,
+        kind: Collection,
+        id: &str,
+        set: Option<&Set>,
+        released: &[String],
+        tracks: &[DownloadRow],
+    ) -> Result<HashSet<String>> {
+        let mut connection = self.open()?;
+        let tx = connection.transaction()?;
+        let mut confirmed = HashSet::new();
+        if let Some(set) = set {
+            tx.execute(
+                "INSERT OR REPLACE INTO downloaded_sets (provider, kind, set_id, value, added_at)
+                 VALUES (?, ?, ?, ?, ?)",
+                params![
+                    provider,
+                    kind_name(kind),
+                    id,
+                    serde_json::to_string(set)?,
+                    now()
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM downloaded_sets WHERE provider = ? AND kind = ? AND set_id = ?",
+                params![provider, kind_name(kind), id],
+            )?;
+        }
+        if !released.is_empty() {
+            let mut candidates: HashSet<&str> = released.iter().map(String::as_str).collect();
+            let mut sets = tx.prepare("SELECT value FROM downloaded_sets WHERE provider = ?")?;
+            let mut rows = sets.query([provider])?;
+            while !candidates.is_empty()
+                && let Some(row) = rows.next()?
+            {
+                let value: String = row.get(0)?;
+                let Ok(other) = serde_json::from_str::<Set>(&value) else {
+                    // Membership is unknown. Keep the tracks rather than deleting another owner's files.
+                    candidates.clear();
+                    break;
+                };
+                for track in other.tracks {
+                    if let Some(id) = track.provider_id() {
+                        candidates.remove(id);
+                    }
+                }
+            }
+            let mut remove = tx.prepare(
+                "DELETE FROM downloads WHERE provider = ? AND track_id = ? AND single = 0",
+            )?;
+            for track in candidates {
+                if remove.execute(params![provider, track])? != 0 {
+                    confirmed.insert(track.to_owned());
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pending_download_releases (provider, track_id) VALUES (?, ?)",
+                        params![provider, track],
+                    )?;
+                }
+            }
+        }
+        Self::write_tracks(&tx, provider, tracks)?;
+        tx.commit()?;
+        Ok(confirmed)
     }
 }
 
@@ -2297,6 +3404,33 @@ fn playlist_set(detail: PlaylistDetail) -> (ItemId, Set) {
     (id, set)
 }
 
+/// Picks the next owed playlist that is still downloaded and not currently being fetched.
+/// Playlists no longer in `sets` are dropped; playlists currently in `fetching` stay at the back
+/// of `owed` so their refresh runs once the ongoing listing finishes, without spinning when every
+/// owed playlist is still being fetched.
+fn take_next_owed<T>(
+    owed: &mut VecDeque<ItemId>,
+    sets: &HashMap<(Collection, ItemId), Set>,
+    fetching: &HashMap<ItemId, T>,
+) -> Option<ItemId> {
+    let mut remaining = owed.len();
+    while remaining > 0 {
+        remaining -= 1;
+        let Some(id) = owed.pop_front() else {
+            break;
+        };
+        if !sets.contains_key(&(Collection::Playlist, id.clone())) {
+            continue;
+        }
+        if fetching.contains_key(&id) {
+            owed.push_back(id);
+            continue;
+        }
+        return Some(id);
+    }
+    None
+}
+
 /// Finds a track by provider id inside any downloaded album or playlist set.
 fn find_in_sets(sets: &HashMap<(Collection, ItemId), Set>, id: &str) -> Option<Track> {
     sets.values()
@@ -2319,6 +3453,318 @@ mod tests {
             writes: Arc::default(),
         };
         (dir, database, store)
+    }
+
+    fn forget_provider(database: Database, provider: String) -> impl FnOnce() {
+        publish_purge(&database, PurgeScope::Provider(provider)).unwrap();
+        move || {
+            let _worker = download_io();
+            run_pending(&database, None);
+        }
+    }
+
+    #[test]
+    fn playlist_restore_preserves_a_pin_unless_explicitly_removed() {
+        let mut entry = Entry {
+            single: false,
+            unpinned: false,
+            done: false,
+            added_at: 0,
+            order: 0,
+            track: None,
+        };
+        entry.merge_restored(true, true, None);
+        assert!(entry.single && entry.done);
+        entry.single = false;
+        entry.unpinned = true;
+        entry.merge_restored(true, false, None);
+        assert!(!entry.single && entry.done);
+    }
+
+    #[test]
+    fn post_rename_sync_failure_fences_the_visible_clear_until_retry() {
+        let (_dir, db, store) = test_store();
+        store
+            .enlist("owner", &[("old".into(), true, None)])
+            .unwrap();
+        let before = stamp_of(&db, "owner");
+        let durable = publish_with_sync(
+            &db,
+            PurgeScope::Provider("owner".into()),
+            None,
+            None,
+            || {},
+            |_| anyhow::bail!("injected directory sync failure"),
+        )
+        .unwrap();
+        assert!(!durable);
+        assert_ne!(stamp_of(&db, "owner"), before);
+        assert!(!fences()[&db.download_purges()].recovered);
+        assert!(store.restore("owner").unwrap().tracks.is_empty());
+        assert_eq!(fs::read_dir(db.download_purges()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn publishing_during_a_claimed_snapshot_requires_another_pass() {
+        let (_dir, db, _) = test_store();
+        let dir = db.download_purges();
+        let _claim = RECOVERY.lock().unwrap_or_else(PoisonError::into_inner);
+        let (generation, snapshot) = journal_snapshot(&dir).unwrap();
+        assert!(snapshot.is_empty());
+        publish_purge(&db, PurgeScope::Provider("later".into())).unwrap();
+        let guard = fences();
+        assert_ne!(guard[&dir].publications, generation);
+        assert!(!guard[&dir].audio_ready(Some("later")));
+    }
+
+    #[test]
+    fn remove_all_hides_only_the_owners_downloads_before_the_worker_starts() {
+        let (dir, db, _) = test_store();
+        let vault = Arc::new(Vault::new(
+            dir.path().join("cache"),
+            dir.path().join("pinned"),
+            0,
+        ));
+        let owner = vault.shelf(music::MUSICAT_ACCOUNT).within("owner");
+        let other = vault.shelf(music::MUSICAT_ACCOUNT).within("other");
+        assert!(owner.may_hold("track"));
+        publish_with_sync(
+            &db,
+            PurgeScope::Musicat {
+                accounts: vec!["owner".into()],
+                sign_out: false,
+            },
+            Some(&vault),
+            None,
+            || {},
+            sync_journal,
+        )
+        .unwrap();
+        assert!(!owner.may_hold("track"));
+        assert!(!owner.cache_paused());
+        assert!(other.may_hold("track"));
+        recover_audio(&db, &vault).unwrap();
+        assert!(owner.may_hold("track"));
+    }
+
+    #[test]
+    fn publication_pauses_caching_even_when_sync_needs_a_retry_and_leaves_io_to_recovery() {
+        for fail in [true, false] {
+            let (dir, db, _) = test_store();
+            let cache = dir.path().join("cache");
+            let vault = Arc::new(Vault::new(cache.clone(), dir.path().join("pinned"), 0));
+            let shelf = vault.shelf(music::MUSICAT_ACCOUNT).within("owner");
+            let durable = publish_with_sync(
+                &db,
+                PurgeScope::Musicat {
+                    accounts: vec!["owner".into()],
+                    sign_out: true,
+                },
+                Some(&vault),
+                None,
+                || {},
+                |_| {
+                    assert!(shelf.cache_paused());
+                    anyhow::ensure!(!fail, "injected directory sync failure");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(durable, !fail);
+            assert!(shelf.cache_paused());
+            assert!(!cache.exists());
+            recover_audio(&db, &vault).unwrap();
+            assert!(!shelf.cache_paused());
+            assert!(cache.exists());
+        }
+    }
+
+    async fn assert_rejected_without_fencing(db: &Database, owners: Vec<String>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fenced = Arc::new(AtomicBool::new(false));
+        let flag = fenced.clone();
+        let result = arm_accounts(db.clone(), owners, None, move || {
+            flag.store(true, Ordering::Release)
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!fenced.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn invalid_account_cannot_publish_a_partial_sign_out() {
+        let (_dir, db, _) = test_store();
+        assert_rejected_without_fencing(&db, vec!["owner".into(), String::new()]).await;
+        assert!(!db.download_purges().exists());
+    }
+
+    #[tokio::test]
+    async fn journal_failure_leaves_the_current_account_writable() {
+        let (_dir, db, store) = test_store();
+        fs::write(db.download_purges(), b"blocked").unwrap();
+        assert_rejected_without_fencing(&db, vec!["owner".into()]).await;
+        assert_eq!(stamp_of(&db, "owner"), Stamp::default());
+        assert!(fences().get(&db.download_purges()).is_none());
+        fs::remove_file(db.download_purges()).unwrap();
+        store
+            .enlist("owner", &[("track".into(), true, None)])
+            .unwrap();
+        assert_eq!(store.restore("owner").unwrap().tracks.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_list_rename_after_handoff_allows_unlock_but_keeps_the_request() {
+        let (dir, db, _) = test_store();
+        let vault = Arc::new(Vault::new(
+            dir.path().join("cache"),
+            dir.path().join("pinned"),
+            0,
+        ));
+        let scope = PurgeScope::Musicat {
+            accounts: vec!["owner".into()],
+            sign_out: true,
+        };
+        fs::create_dir_all(db.download_purges()).unwrap();
+        let marker = db.download_purges().join("logout.pinned");
+        let list = marker.with_extension("json");
+        fs::write(&marker, serde_json::to_vec(&scope).unwrap()).unwrap();
+        fs::create_dir(&list).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert!(marker.exists());
+        assert!(vault.unlock(&Vault::new_master().unwrap()));
+        fs::remove_dir(&list).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert!(list.is_file());
+    }
+
+    #[test]
+    fn a_pinned_retry_does_not_repeat_the_sign_out_cache_clear() {
+        let (dir, db, _) = test_store();
+        let pinned = dir.path().join("pinned");
+        let cache = dir.path().join("cache");
+        let vault = Arc::new(Vault::new(cache.clone(), pinned.clone(), 0));
+        fs::write(&pinned, b"blocked").unwrap();
+        let scope = PurgeScope::Musicat {
+            accounts: vec!["owner".into()],
+            sign_out: true,
+        };
+        fs::create_dir_all(db.download_purges()).unwrap();
+        let marker = db.download_purges().join("logout.audio");
+        fs::write(&marker, serde_json::to_vec(&scope).unwrap()).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert!(
+            !vault
+                .shelf(music::MUSICAT_ACCOUNT)
+                .within("owner")
+                .may_hold("track")
+        );
+        assert!(
+            vault
+                .shelf(music::MUSICAT_ACCOUNT)
+                .within("other")
+                .may_hold("track")
+        );
+        assert!(marker.with_extension("pinned").exists());
+        let record = fs::read_dir(cache).unwrap().next().unwrap().unwrap().path();
+        let before = fs::read(&record).unwrap();
+        fs::remove_file(pinned).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert_eq!(fs::read(record).unwrap(), before);
+        assert!(marker.with_extension("json").exists());
+    }
+
+    /// Simulate interruption after publication, then again after handing a locked vault
+    /// its clear. A failed handoff must not advance the journal or remove another list.
+    #[test]
+    fn interrupted_clear_recovers_audio_before_retiring_the_list() {
+        let (dir, db, store) = test_store();
+        let owner = format!("{}/a", music::MUSICAT_ACCOUNT);
+        for list in [&*owner, "youtube"] {
+            store.enlist(list, &[("old".into(), true, None)]).unwrap();
+        }
+        let scope = PurgeScope::Musicat {
+            accounts: vec!["a".into()],
+            sign_out: false,
+        };
+        fs::create_dir_all(db.download_purges()).unwrap();
+        let intent = db.download_purges().join("interrupted.audio");
+        fs::write(&intent, serde_json::to_vec(&scope).unwrap()).unwrap();
+        let pinned = dir.path().join("pinned");
+        let vault = Arc::new(Vault::new(dir.path().join("cache"), pinned.clone(), 0));
+        fs::write(&pinned, b"unavailable").unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert!(
+            !vault
+                .shelf(music::MUSICAT_ACCOUNT)
+                .within("a")
+                .may_hold("track")
+        );
+        assert!(intent.exists());
+        {
+            let _worker = download_io();
+            recover(&db, Some(&vault), None).unwrap();
+            let guard = fences();
+            let state = &guard[&db.download_purges()];
+            assert!(!state.audio_ready(None));
+            assert!(!state.audio_ready(Some(&owner)));
+            assert!(state.audio_ready(Some("youtube")));
+        }
+        assert_eq!(store.restore("youtube").unwrap().tracks.len(), 1);
+        assert!(store.enqueue_write(
+            "youtube".into(),
+            Stamp::default(),
+            Box::new(|store| { store.enlist("youtube", &[("new".into(), true, None)]) })
+        ));
+        assert!(!store.drain_once());
+        assert_eq!(store.restore("youtube").unwrap().tracks.len(), 2);
+        fs::remove_file(&pinned).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert!(!intent.exists());
+        assert!(intent.with_extension("json").exists());
+        assert_eq!(fs::read_dir(&pinned).unwrap().count(), 1);
+        let master = Vault::new_master().unwrap();
+        assert!(vault.unlock(&master));
+        assert_eq!(fs::read_dir(&pinned).unwrap().count(), 0);
+        let relocked = Arc::new(Vault::new(dir.path().join("cache"), pinned.clone(), 0));
+        recover_audio(&db, &relocked).unwrap();
+        assert_eq!(fs::read_dir(&pinned).unwrap().count(), 0);
+        assert!(store.restore(&owner).unwrap().tracks.is_empty());
+        assert_eq!(store.restore("youtube").unwrap().tracks.len(), 2);
+        assert!(!intent.with_extension("json").exists());
+    }
+
+    /// Clearing can finish without another sign-in or edit after the database becomes writable.
+    #[tokio::test]
+    async fn recovery_retries_without_a_new_request() {
+        let (_dir, db, store) = test_store();
+        for owner in ["a", "b", "untouched"] {
+            store.enlist(owner, &[("old".into(), true, None)]).unwrap();
+        }
+        let connection = db.open().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_once BEFORE DELETE ON downloads
+            BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+            )
+            .unwrap();
+        publish_purge(&db, PurgeScope::Providers(vec!["a".into(), "b".into()])).unwrap();
+        fences().remove(&db.download_purges());
+        let (sent, mut attempted) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(retry_storage(move || {
+            let _worker = download_io();
+            let done = run_pending(&db, None);
+            sent.send(done).unwrap();
+            done
+        }));
+        assert_eq!(attempted.recv().await, Some(false));
+        connection.execute_batch("DROP TRIGGER fail_once;").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.restore("a").unwrap().tracks.is_empty());
+        assert!(store.restore("b").unwrap().tracks.is_empty());
+        assert_eq!(store.restore("untouched").unwrap().tracks.len(), 1);
     }
 
     fn sample_track(id: &str, name: &str) -> Track {
@@ -2440,7 +3886,7 @@ mod tests {
     fn fenced_purge_advances_stamp_and_runs_before_restore() {
         let (_dir, db, store) = test_store();
         let provider = "musicat/test-fence-a";
-        let before = stamp_of(provider);
+        let before = stamp_of(&store.database, provider);
         let t1 = sample_track("t1", "Fenced Track");
 
         store
@@ -2449,9 +3895,107 @@ mod tests {
         store.done(provider, "t1", Some(&t1)).unwrap();
 
         let purge = forget_provider(db, provider.to_owned());
-        assert_ne!(stamp_of(provider), before);
+        assert_ne!(stamp_of(&store.database, provider), before);
         assert!(store.restore(provider).unwrap().tracks.is_empty());
         purge();
+    }
+
+    /// A process can exit between arming a clear and scheduling its worker. Recovery must run
+    /// before the first new write, even if the account was never restored.
+    #[test]
+    fn restart_replays_only_the_requested_clear_before_writing() {
+        let (dir, db, store) = test_store();
+        let owner = "musicat/a";
+        for provider in [owner, "musicat/b", "youtube"] {
+            store
+                .enlist(provider, &[("old".into(), true, None)])
+                .unwrap();
+        }
+        drop(forget_provider(db.clone(), owner.into()));
+        fences().remove(&db.download_purges());
+        drop(store);
+        let reopened = Store {
+            database: Database::at(dir.path().join("state.sqlite")),
+            writes: Arc::default(),
+        };
+        reopened.enqueue_write(
+            owner.into(),
+            Stamp::default(),
+            Box::new(move |store| store.enlist(owner, &[("new".into(), true, None)])),
+        );
+        assert!(!reopened.drain_once());
+        fences().remove(&db.download_purges());
+        let tracks = reopened.restore(owner).unwrap().tracks;
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "new");
+        for provider in ["musicat/b", "youtube"] {
+            assert_eq!(reopened.restore(provider).unwrap().tracks[0].id, "old");
+        }
+    }
+
+    /// Hold a real write in the worker critical section while the account changes. The fence
+    /// must advance before that edit finishes, and the eventual clear must remove the edit.
+    #[test]
+    fn account_change_does_not_wait_for_an_in_flight_write() {
+        let (_dir, db, store) = test_store();
+        let owner = "musicat/busy";
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        store.enqueue_write(
+            owner.into(),
+            Stamp::default(),
+            Box::new(move |store| {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                store.enlist(owner, &[("late".into(), true, None)])
+            }),
+        );
+        std::thread::scope(|threads| {
+            let worker = threads.spawn(|| assert!(!store.drain_once()));
+            started.recv().unwrap();
+            let purge = forget_provider(db.clone(), owner.into());
+            assert_ne!(stamp_of(&db, owner), Stamp::default());
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            purge();
+        });
+        assert!(store.restore(owner).unwrap().tracks.is_empty());
+    }
+
+    #[test]
+    fn only_an_unknown_audio_scope_blocks_key_publication() {
+        let (dir, db, _) = test_store();
+        let vault = Arc::new(Vault::new(
+            dir.path().join("cache"),
+            dir.path().join("pinned"),
+            0,
+        ));
+        fs::create_dir_all(db.download_purges()).unwrap();
+        fs::write(db.download_purges().join("list.json"), b"null").unwrap();
+        for phase in ["audio", "pinned"] {
+            let path = db.download_purges().join("clear").with_extension(phase);
+            fs::write(&path, b"null").unwrap();
+            assert!(recover_audio(&db, &vault).is_err());
+            assert!(path.exists());
+            fs::remove_file(path).unwrap();
+        }
+        recover_audio(&db, &vault).unwrap();
+        assert!(vault.unlock(&Vault::new_master().unwrap()));
+    }
+
+    /// A damaged record must never turn into a global delete or let potentially stale rows out.
+    #[test]
+    fn malformed_purge_blocks_restore_without_deleting_rows() {
+        let (_dir, db, store) = test_store();
+        store
+            .enlist("youtube", &[("old".into(), true, None)])
+            .unwrap();
+        fs::create_dir_all(db.download_purges()).unwrap();
+        let path = db.download_purges().join("damaged.json");
+        fs::write(&path, b"null").unwrap();
+        assert!(store.restore("youtube").is_err());
+        fs::remove_file(path).unwrap();
+        assert_eq!(store.restore("youtube").unwrap().tracks[0].id, "old");
     }
 
     /// Corrupt metadata JSON in one row degrades to `None` without breaking restore of valid rows.
@@ -2526,5 +4070,632 @@ mod tests {
             .unwrap();
         let after = store.restore("musicat/test-legacy").unwrap();
         assert_eq!(after.tracks[0].track.as_ref(), Some(&track));
+    }
+
+    fn sample_playlist_set(id: &str) -> Set {
+        Set {
+            head: Head::Playlist(Playlist {
+                id: ItemId::provider(id),
+                name: format!("Playlist {id}"),
+                description: None,
+                owner: String::new(),
+                owner_id: String::new(),
+                owned: true,
+                collaborative: false,
+                blend: false,
+                public: false,
+                cover: None,
+                cover_origin: music::CoverOrigin::Unknown,
+                track_count: 1,
+                modified_at: None,
+                read_only: false,
+                revision: None,
+            }),
+            tracks: vec![sample_track("t1", "Track One")],
+        }
+    }
+
+    #[test]
+    fn delayed_release_cannot_consume_a_later_removal_of_the_same_track() {
+        let old = Arc::new(());
+        let next = Arc::new(());
+        let mut pending = HashMap::from([("song".into(), next.clone())]);
+        assert!(!take_release(&mut pending, "song", &old));
+        assert!(take_release(&mut pending, "song", &next));
+        assert!(!take_release(&mut pending, "song", &next));
+    }
+
+    #[test]
+    fn failed_membership_delete_holds_the_restore_barrier_for_only_its_owner() {
+        let (_dir, db, store) = test_store();
+        store.enlist("a", &[("t1".into(), false, None)]).unwrap();
+        store
+            .keep_set(
+                "a",
+                Collection::Playlist,
+                "old",
+                &sample_playlist_set("old"),
+            )
+            .unwrap();
+        let conn = db.open().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_delete BEFORE DELETE ON downloaded_sets
+            BEGIN SELECT RAISE(ABORT, 'temporary failure'); END;",
+        )
+        .unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        let stamp = stamp_of(&db, "a");
+        store.enqueue_write(
+            "a".into(),
+            stamp,
+            Box::new(|store| {
+                store.change_set("a", Collection::Playlist, "old", None, &["t1".into()])
+            }),
+        );
+        store.enqueue_write(
+            "a".into(),
+            stamp,
+            Box::new(move |_| {
+                sent.send(()).unwrap();
+                Ok(())
+            }),
+        );
+        store.enqueue_write(
+            "b".into(),
+            stamp_of(&db, "b"),
+            Box::new(|store| store.enlist("b", &[("t1".into(), true, None)])),
+        );
+        assert!(store.drain_once());
+        assert!(matches!(
+            done.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        let before = store.restore("a").unwrap();
+        assert_eq!(before.sets.len(), 1);
+        assert!(before.releases.is_empty());
+        assert!(store.restore("b").unwrap().tracks[0].single);
+        conn.execute_batch("DROP TRIGGER reject_delete").unwrap();
+        assert!(!store.drain_once());
+        done.try_recv().unwrap();
+        let after = store.restore("a").unwrap();
+        assert!(after.sets.is_empty() && after.tracks.is_empty());
+        assert_eq!(after.releases, ["t1"]);
+    }
+
+    #[test]
+    fn failed_track_insert_rolls_back_membership_and_both_release_decisions() {
+        let (_dir, db, store) = test_store();
+        store
+            .enlist("owner", &[("t1".into(), false, None)])
+            .unwrap();
+        let mut playlist = sample_playlist_set("list");
+        store
+            .keep_set("owner", Collection::Playlist, "list", &playlist)
+            .unwrap();
+        let conn = db.open().unwrap();
+        conn.execute_batch(
+            "INSERT INTO pending_download_releases VALUES ('owner', 'new');
+            CREATE TRIGGER reject_insert BEFORE INSERT ON downloads
+            BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        playlist.tracks = vec![sample_track("new", "New")];
+        let row = DownloadRow {
+            id: "new".into(),
+            single: false,
+            done: false,
+            added_at: 5,
+            track: None,
+        };
+        let refresh = || {
+            store.commit_set(
+                "owner",
+                Collection::Playlist,
+                "list",
+                Some(&playlist),
+                &["t1".into()],
+                std::slice::from_ref(&row),
+            )
+        };
+        assert!(refresh().is_err());
+        let old = store.restore("owner").unwrap();
+        assert_eq!(old.sets[0].2.tracks[0].provider_id(), Some("t1"));
+        assert_eq!(old.tracks[0].id, "t1");
+        assert_eq!(old.releases, ["new"]);
+        conn.execute_batch("DROP TRIGGER reject_insert").unwrap();
+        assert_eq!(refresh().unwrap(), HashSet::from(["t1".into()]));
+        let new = store.restore("owner").unwrap();
+        assert_eq!(new.sets[0].2.tracks[0].provider_id(), Some("new"));
+        assert_eq!(new.tracks[0].id, "new");
+        assert_eq!(new.releases, ["t1"]);
+    }
+
+    #[test]
+    fn requesting_a_released_track_before_restore_keeps_it_complete_after_restart() {
+        let (dir, _, store) = test_store();
+        let track = sample_track("t1", "Track One");
+        let mut entry = Entry {
+            single: false,
+            unpinned: false,
+            done: true,
+            added_at: 123,
+            order: 0,
+            track: Some(track.clone()),
+        };
+        store
+            .keep_set(
+                "owner",
+                Collection::Playlist,
+                "old",
+                &sample_playlist_set("old"),
+            )
+            .unwrap();
+        store
+            .save_tracks("owner", &[entry.row("t1".into(), Some(track.clone()))])
+            .unwrap();
+        store
+            .change_set("owner", Collection::Playlist, "old", None, &["t1".into()])
+            .unwrap();
+        let snapshot = store.restore("owner").unwrap();
+        assert!(snapshot.tracks.is_empty());
+        assert_eq!(snapshot.releases, ["t1"]);
+
+        // The live entry is retained until the outstanding restore resolves ownership.
+        entry.single = true;
+        store
+            .save_tracks("owner", &[entry.row("t1".into(), Some(track))])
+            .unwrap();
+        // A later pending playlist request cannot undo the completed standalone download.
+        store
+            .enlist("owner", &[("t1".into(), false, None)])
+            .unwrap();
+        drop(store);
+        let reopened = Store {
+            database: Database::at(dir.path().join("state.sqlite")),
+            writes: Arc::default(),
+        };
+        let restored = reopened.restore("owner").unwrap();
+        assert!(restored.releases.is_empty());
+        let [row] = restored.tracks.as_slice() else {
+            panic!("expected the renewed track")
+        };
+        assert!(row.done && row.single);
+        assert_eq!(row.added_at, 123);
+        assert_eq!(row.track.as_ref().unwrap().provider_id(), Some("t1"));
+    }
+
+    #[test]
+    fn cancellation_and_refresh_preserve_only_owned_tracks_across_restart() {
+        for cancel in [true, false] {
+            let (dir, _, store) = test_store();
+            let mut old = sample_playlist_set("old");
+            old.tracks = vec![
+                sample_track("single", "Pin"),
+                sample_track("t1", "Shared"),
+                sample_track("gone", "Gone"),
+            ];
+            store
+                .keep_set("owner", Collection::Playlist, "old", &old)
+                .unwrap();
+            store
+                .keep_set(
+                    "owner",
+                    Collection::Playlist,
+                    "other",
+                    &sample_playlist_set("other"),
+                )
+                .unwrap();
+            store
+                .enlist(
+                    "owner",
+                    &[
+                        ("single".into(), true, None),
+                        ("t1".into(), false, None),
+                        ("gone".into(), false, None),
+                    ],
+                )
+                .unwrap();
+            old.tracks.clear();
+            store
+                .change_set(
+                    "owner",
+                    Collection::Playlist,
+                    "old",
+                    (!cancel).then_some(&old),
+                    &["single".into(), "t1".into(), "gone".into()],
+                )
+                .unwrap();
+            drop(store);
+            let reopened = Store {
+                database: Database::at(dir.path().join("state.sqlite")),
+                writes: Arc::default(),
+            };
+            let snapshot = reopened.restore("owner").unwrap();
+            assert_eq!(snapshot.releases, ["gone"]);
+            assert!(reopened.restore("other").unwrap().releases.is_empty());
+            reopened
+                .acknowledge_releases("owner", &snapshot.releases)
+                .unwrap();
+            assert!(reopened.restore("owner").unwrap().releases.is_empty());
+            assert_eq!(snapshot.sets.len(), if cancel { 1 } else { 2 });
+            assert_eq!(
+                snapshot
+                    .tracks
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["single", "t1"]
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_playlist_prevents_both_row_and_audio_release() {
+        let (_dir, _, store) = test_store();
+        store
+            .enlist("owner", &[("t1".into(), false, None)])
+            .unwrap();
+        store
+            .keep_set(
+                "owner",
+                Collection::Playlist,
+                "other",
+                &sample_playlist_set("other"),
+            )
+            .unwrap();
+        store
+            .open()
+            .unwrap()
+            .execute(
+                "UPDATE downloaded_sets SET value = 'broken' WHERE provider = 'owner'",
+                [],
+            )
+            .unwrap();
+        store
+            .change_set(
+                "owner",
+                Collection::Playlist,
+                "removed",
+                None,
+                &["t1".into()],
+            )
+            .unwrap();
+        let restored = store.restore("owner").unwrap();
+        assert_eq!(restored.tracks.len(), 1);
+        assert!(restored.sets.is_empty());
+        let removed = RemovedDuringRestore {
+            uncertain: HashSet::from(["t1".into()]),
+            ..Default::default()
+        };
+        let confirmed = restored.releases.into_iter().collect();
+        assert!(
+            removed
+                .unowned(&HashMap::new(), &HashSet::new(), &confirmed)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cancelled_playlist_only_releases_tracks_without_another_owner_after_restore() {
+        let removed = RemovedDuringRestore {
+            uncertain: HashSet::from(["pin".into(), "shared".into(), "alone".into()]),
+            ..Default::default()
+        };
+        let mut entry = Entry {
+            single: false,
+            unpinned: false,
+            done: false,
+            added_at: 0,
+            order: 0,
+            track: None,
+        };
+        entry.merge_restored(true, true, None);
+        let tracks = HashMap::from([("pin".into(), entry)]);
+        assert_eq!(
+            removed.unowned(
+                &tracks,
+                &HashSet::from(["shared".into()]),
+                &removed.uncertain
+            ),
+            ["alone"]
+        );
+    }
+
+    #[test]
+    fn restore_keeps_an_empty_playlist_but_drops_one_emptied_by_removal() {
+        let mut empty = sample_playlist_set("empty");
+        empty.tracks.clear();
+        let mut snapshot = Restored {
+            releases: vec![],
+            tracks: vec![],
+            sets: vec![
+                (Collection::Playlist, ItemId::provider("empty"), empty),
+                (
+                    Collection::Playlist,
+                    ItemId::provider("full"),
+                    sample_playlist_set("full"),
+                ),
+            ],
+        };
+        let mut removed = RemovedDuringRestore::default();
+        removed.tracks.insert("t1".into());
+        removed.filter(&mut snapshot);
+        assert_eq!(snapshot.sets.len(), 1);
+        assert_eq!(snapshot.sets[0].1, ItemId::provider("empty"));
+    }
+
+    #[test]
+    fn delayed_restore_skips_a_removed_playlist_and_its_tracks_only() {
+        let (_dir, _db, store) = test_store();
+        let playlist = sample_playlist_set("gone");
+        store
+            .keep_set("owner", Collection::Playlist, "gone", &playlist)
+            .unwrap();
+        store
+            .enlist(
+                "owner",
+                &[("t1".into(), false, None), ("keep".into(), true, None)],
+            )
+            .unwrap();
+        let mut snapshot = store.restore("owner").unwrap();
+        assert_eq!(snapshot.sets.len(), 1);
+        let mut removed = RemovedDuringRestore::default();
+        removed
+            .sets
+            .insert((Collection::Playlist, ItemId::provider("gone")));
+        removed.tracks.insert("t1".into());
+        removed.filter(&mut snapshot);
+        assert!(snapshot.sets.is_empty());
+        assert_eq!(snapshot.tracks.len(), 1);
+        assert_eq!(snapshot.tracks[0].id, "keep");
+    }
+
+    /// Owed refreshes for a playlist whose initial listing is still running stay queued without
+    /// causing a busy loop, while ready playlists still advance and removed sets are dropped.
+    #[test]
+    fn take_next_owed_defers_fetching_playlists_without_busy_loop() {
+        let p1 = ItemId::provider("p1");
+        let p2 = ItemId::provider("p2");
+        let gone = ItemId::provider("gone");
+        let mut sets = HashMap::new();
+        sets.insert(
+            (Collection::Playlist, p1.clone()),
+            sample_playlist_set("p1"),
+        );
+        sets.insert(
+            (Collection::Playlist, p2.clone()),
+            sample_playlist_set("p2"),
+        );
+
+        let mut fetching = HashMap::new();
+        fetching.insert(p1.clone(), ());
+
+        let mut owed = VecDeque::from([p1.clone(), gone, p2.clone()]);
+        // p1 is deferred, gone is dropped, p2 is returned immediately.
+        assert_eq!(take_next_owed(&mut owed, &sets, &fetching), Some(p2));
+        assert_eq!(owed, VecDeque::from([p1.clone()]));
+
+        // With only a fetching playlist owed, take_next_owed returns None without spinning and
+        // preserves p1 in owed.
+        assert_eq!(take_next_owed(&mut owed, &sets, &fetching), None);
+        assert_eq!(owed, VecDeque::from([p1.clone()]));
+
+        // Once p1 finishes fetching, the deferred refresh is picked up.
+        fetching.remove(&p1);
+        assert_eq!(take_next_owed(&mut owed, &sets, &fetching), Some(p1));
+        assert!(owed.is_empty());
+    }
+
+    /// A purge deletes both `downloads` and `downloaded_sets` atomically, so a failure on the
+    /// second table rolls back the first instead of leaving half-purged state.
+    #[test]
+    fn purge_is_atomic_when_second_delete_fails() {
+        let (_dir, db, store) = test_store();
+        let provider = "musicat/test-atomic-a";
+        let t1 = sample_track("t1", "Atomic Track");
+        let set = sample_playlist_set("p1");
+
+        store
+            .enlist(provider, &[("t1".to_owned(), true, Some(t1.clone()))])
+            .unwrap();
+        store.done(provider, "t1", Some(&t1)).unwrap();
+        store
+            .keep_set(provider, Collection::Playlist, "p1", &set)
+            .unwrap();
+
+        store
+            .open()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_sets_delete
+                 BEFORE DELETE ON downloaded_sets
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated failure');
+                 END;",
+            )
+            .unwrap();
+
+        let purge = forget_provider(db, provider.to_owned());
+        purge();
+
+        // Both tables still have their rows intact because the transaction rolled back.
+        let conn = store.open().unwrap();
+        let track_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM downloads WHERE provider = ?",
+                params![provider],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let set_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM downloaded_sets WHERE provider = ?",
+                params![provider],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(track_count, 1);
+        assert_eq!(set_count, 1);
+
+        // Simulate losing all in-memory requests before the failed delete can retry.
+        fences().remove(&store.database.download_purges());
+        assert!(store.restore(provider).is_err());
+        // Once the transient failure clears, the pending purge drains atomically before restore.
+        conn.execute_batch("DROP TRIGGER fail_sets_delete;")
+            .unwrap();
+        drop(conn);
+
+        let restored = store.restore(provider).unwrap();
+        assert!(restored.tracks.is_empty());
+        assert!(restored.sets.is_empty());
+    }
+
+    /// A transient purge failure keeps valid post-purge edits queued in order instead of silently
+    /// dropping them, while still fencing out pre-purge edits and keeping other accounts isolated.
+    #[test]
+    fn transient_purge_failure_preserves_post_purge_edits_and_account_boundaries() {
+        let (_dir, db, store) = test_store();
+        let provider_a: Arc<str> = "musicat/test-transient-a".into();
+        let provider_b: Arc<str> = "musicat/test-transient-b".into();
+        let old_a = sample_track("old-a", "Old A");
+        let stale_a = sample_track("stale-a", "Stale Pre-Purge A");
+        let fresh_a = sample_track("fresh-a", "Fresh Post-Purge A");
+        let keep_b = sample_track("keep-b", "Account B Track");
+
+        store
+            .enlist(
+                &provider_a,
+                &[("old-a".to_owned(), true, Some(old_a.clone()))],
+            )
+            .unwrap();
+        store.done(&provider_a, "old-a", Some(&old_a)).unwrap();
+        store
+            .keep_set(
+                &provider_a,
+                Collection::Playlist,
+                "p-old",
+                &sample_playlist_set("p-old"),
+            )
+            .unwrap();
+
+        let pre_purge_stamp = stamp_of(&store.database, &provider_a);
+        let stamp_b = stamp_of(&store.database, &provider_b);
+
+        // Force the provider A purge to fail transiently on its second table delete.
+        store
+            .open()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_transient_purge
+                 BEFORE DELETE ON downloaded_sets
+                 BEGIN
+                     SELECT RAISE(ABORT, 'transient busy');
+                 END;",
+            )
+            .unwrap();
+
+        let purge = forget_provider(db, provider_a.to_string());
+        let post_purge_stamp = stamp_of(&store.database, &provider_a);
+        assert_ne!(pre_purge_stamp, post_purge_stamp);
+        purge();
+
+        // Queue: (1) stale pre-purge edit for A, (2) post-purge enlist + done for A, (3) edit for B.
+        let pa = provider_a.clone();
+        store.enqueue_write(
+            provider_a.clone(),
+            pre_purge_stamp,
+            Box::new(move |store| {
+                store.enlist(&pa, &[("stale-a".to_owned(), true, Some(stale_a.clone()))])
+            }),
+        );
+        let pa = provider_a.clone();
+        let fa = fresh_a.clone();
+        store.enqueue_write(
+            provider_a.clone(),
+            post_purge_stamp,
+            Box::new(move |store| {
+                store.enlist(&pa, &[("fresh-a".to_owned(), true, Some(fa.clone()))])
+            }),
+        );
+        let pa = provider_a.clone();
+        let fa = fresh_a.clone();
+        store.enqueue_write(
+            provider_a.clone(),
+            post_purge_stamp,
+            Box::new(move |store| store.done(&pa, "fresh-a", Some(&fa))),
+        );
+        let pb = provider_b.clone();
+        store.enqueue_write(
+            provider_b.clone(),
+            stamp_b,
+            Box::new(move |store| {
+                store.enlist(&pb, &[("keep-b".to_owned(), true, Some(keep_b.clone()))])?;
+                store.done(&pb, "keep-b", Some(&keep_b))
+            }),
+        );
+
+        // First drain pass: A's purge still fails, so stale A edit is fenced out, post-purge A
+        // edits remain deferred, and B's edit lands immediately.
+        assert!(store.drain_once());
+        assert!(store.restore(&provider_a).is_err());
+        let restored_b = store.restore(&provider_b).unwrap();
+        assert_eq!(restored_b.tracks.len(), 1);
+        assert_eq!(restored_b.tracks[0].id, "keep-b");
+
+        // Clear the transient failure and drain again: pending purge runs, then A's post-purge
+        // edits land in FIFO order (enlist followed by done).
+        store
+            .open()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_transient_purge;")
+            .unwrap();
+        assert!(!store.drain_once());
+
+        let restored_a = store.restore(&provider_a).unwrap();
+        assert!(restored_a.sets.is_empty());
+        assert_eq!(restored_a.tracks.len(), 1);
+        assert_eq!(restored_a.tracks[0].id, "fresh-a");
+        assert!(restored_a.tracks[0].done);
+        assert_eq!(restored_a.tracks[0].track.as_ref(), Some(&fresh_a));
+
+        // Account B remains intact.
+        let restored_b = store.restore(&provider_b).unwrap();
+        assert_eq!(restored_b.tracks.len(), 1);
+        assert_eq!(restored_b.tracks[0].id, "keep-b");
+    }
+
+    /// Downloads enlisted within the same second restore in exact enlistment order rather than
+    /// alphabetical `track_id` order.
+    #[test]
+    fn equal_time_downloads_restore_in_enlistment_order() {
+        let (_dir, _db, store) = test_store();
+        let provider = "musicat/test-order";
+        let z = sample_track("z-first", "First");
+        let m = sample_track("m-second", "Second");
+        let a = sample_track("a-third", "Third");
+
+        store
+            .enlist(
+                provider,
+                &[
+                    ("z-first".to_owned(), true, Some(z)),
+                    ("m-second".to_owned(), true, Some(m)),
+                    ("a-third".to_owned(), true, Some(a)),
+                ],
+            )
+            .unwrap();
+        // Force identical timestamps to simulate same-second enlistment deterministically.
+        store
+            .open()
+            .unwrap()
+            .execute(
+                "UPDATE downloads SET added_at = 1000 WHERE provider = ?",
+                params![provider],
+            )
+            .unwrap();
+
+        let restored = store.restore(provider).unwrap();
+        let ids: Vec<&str> = restored.tracks.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["z-first", "m-second", "a-third"]);
     }
 }

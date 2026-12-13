@@ -55,11 +55,15 @@ pub(crate) async fn me(http: &Client, api: &str, access_token: &str) -> Result<M
             return Err(anyhow!("the Musicat API answered {status}").context(Problem::Unreachable));
         }
     }
-    response
+    let account: Me = response
         .json()
         .await
         .context("cannot read the Musicat API's account")
-        .context(Problem::Rejected)
+        .context(Problem::Rejected)?;
+    if account.id.is_empty() {
+        return Err(anyhow!("missing Musicat account id").context(Problem::Rejected));
+    }
+    Ok(account)
 }
 
 #[cfg(test)]

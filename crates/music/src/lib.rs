@@ -996,6 +996,11 @@ pub trait Player: Send + Sync {
         false
     }
 
+    /// Checks a pending release. Only a verified absence may retire its durable record.
+    fn download_present(&self, _track_id: &TrackId) -> Result<bool> {
+        anyhow::bail!("cannot inspect this player's downloads")
+    }
+
     /// Whether a track plays with no network, which a download can, and a whole cached copy for
     /// a provider that plays those offline. While the vault is
     /// still unlocking, a player whose downloads play offline answers yes for every track, since
@@ -1589,6 +1594,26 @@ pub trait MusicProvider: Send + Sync {
     /// found before the sign-in finishes or while it cannot. `None` when the provider cannot
     /// tell.
     fn stored_account(&self) -> Option<String> {
+        None
+    }
+    /// Reads the saved owner for sign-out. An error must leave the credential in place.
+    fn cleanup_owner(&self) -> Result<Option<String>> {
+        Ok(self.stored_account())
+    }
+    /// Guard the saved credential while publishing a staged sign-out on a worker.
+    fn publish_sign_out(
+        &self,
+        _owner: Option<&str>,
+        _staged: &mut tempfile::TempPath,
+        publish: Box<dyn FnOnce() -> Result<()> + '_>,
+    ) -> Result<()> {
+        publish()
+    }
+    /// Prevent late playback writes once cleanup is committed, before detaching any cache.
+    fn fence_playback(&self, _until: std::sync::Weak<()>) {}
+    /// The owner of playback opened in this run, for scoped sign-out cleanup when the
+    /// keychain cannot answer. This does not establish that a credential is stored.
+    fn playback_account(&self) -> Option<String> {
         None
     }
     /// A short name that tells this account apart from the provider's other accounts without

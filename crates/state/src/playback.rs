@@ -1307,6 +1307,7 @@ impl Playback {
         queue: Entity<Queue>,
         settings: Entity<AppSettings>,
         equalizer: &Entity<Equalizer>,
+        database: storage::Database,
         cx: &mut Context<Self>,
     ) -> Self {
         // An engine can run a program of its own, as Soloist does. Letting go of the engine
@@ -1468,7 +1469,7 @@ impl Playback {
         let unlock = cx.spawn({
             let vault = vault.clone();
             async move |this, cx| {
-                crate::vault::unlock(vault, cx).await;
+                crate::vault::unlock(vault, database, cx).await;
                 this.update(cx, |this, cx| {
                     // Once the vault key settles, cached Musicat songs can play offline and any
                     // pending scoped storage measurement can read its account folders.
@@ -5940,28 +5941,6 @@ impl Playback {
         self.measure(cx);
     }
 
-    /// Removes every download of every provider and measures the vault again after. The lists
-    /// of what was downloaded are [`Downloads`](crate::Downloads)' to clear.
-    pub(crate) fn remove_downloads(&mut self, cx: &mut Context<Self>) {
-        let vault = self.vault.clone();
-        self.remove(cx, move || vault.forget_downloads());
-    }
-
-    /// Removes every download of `provider`'s `account` and measures the vault again after.
-    /// The lists of what was downloaded are [`Downloads`](crate::Downloads)' to clear.
-    pub(crate) fn remove_account_downloads(
-        &mut self,
-        provider: &'static str,
-        account: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.vault
-            .shelf(provider)
-            .within(account)
-            .forget_downloads();
-        self.measure(cx);
-    }
-
     /// Removes cached tracks and kept pages for the active storage scope, downloads aside, and
     /// measures the vault again after.
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
@@ -5973,8 +5952,9 @@ impl Playback {
                 let artist_pages = crate::artist_cache::forget(Some(
                     crate::artist_cache::Scope::of(provider, &account),
                 ));
-                vault.shelf(provider).within(account).forget_cache();
+                let clear = vault.shelf(provider).within(account).defer_cache_clear();
                 self.remove(cx, move || {
+                    clear();
                     pages();
                     artist_pages();
                 });
@@ -6089,6 +6069,22 @@ impl Playback {
         match self.vault.unlocking() {
             true => engine.plays_offline(&track) && crate::downloads::downloaded(id, cx),
             false => engine.plays_offline(&track),
+        }
+    }
+
+    /// Retry a delayed release only once the engine can inspect the unlocked shelf.
+    pub(crate) fn release_confirmed(&self, id: &str) -> bool {
+        let Some(engine) = self.engine.as_deref().filter(|_| self.vault.unlocked()) else {
+            return false;
+        };
+        let track = TrackId::Provider(id.to_owned());
+        match engine.download_present(&track) {
+            Ok(false) => true,
+            Ok(true) => {
+                engine.discard(&track);
+                false
+            }
+            Err(_) => false,
         }
     }
 
@@ -7022,7 +7018,8 @@ impl Playback {
 
     fn reason(&self, id: &TrackId, cx: &App) -> Option<Unreachable> {
         let offline_session = matches!(self.session.read(cx).state(), SessionState::Offline(_));
-        if id.is_local() || (!Network::lost(cx) && !offline_session) {
+        // A guest service can still be reachable when only the signed-in service is down.
+        if id.is_local() || (!Network::lost(cx) && (!offline_session || id.is_outside())) {
             return None;
         }
         // a station streams like any song, but nothing of it is ever downloaded

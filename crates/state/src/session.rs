@@ -33,6 +33,16 @@ const BACKOFF: [Duration; 5] = [
     Duration::from_secs(300),
 ];
 
+/// The saved owner could not be verified, so no cleanup or credential removal was started.
+#[derive(Debug)]
+struct UnverifiedOwner;
+
+impl std::fmt::Display for UnverifiedOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot verify the saved sign-in")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub problem: Option<SignInProblem>,
@@ -236,6 +246,8 @@ pub struct Session {
     /// Counts the restores and sign-ins begun, so a sign-out's retry button, which holds the count
     /// it was made at, does nothing once a newer credential may have taken the old one's place.
     sign_ins: u64,
+    signing_out: Option<Task<()>>,
+    restore_after_sign_out: bool,
     /// The sign-out retry toast up now, withdrawn when a sign-in or restore begins.
     retry_toast: Option<usize>,
 }
@@ -321,6 +333,8 @@ impl Session {
             libraries_task: None,
             reopened: false,
             sign_ins: 0,
+            signing_out: None,
+            restore_after_sign_out: false,
             retry_toast: None,
         };
         session.keep_spares();
@@ -791,6 +805,10 @@ impl Session {
     }
 
     pub fn forget(&mut self, slug: &str, cx: &mut Context<Self>) {
+        // A replacement sign-in may have persisted its credential before the UI adopts it.
+        if self.is_pending() {
+            return;
+        }
         if self.local_only && slug == self.local_slug() {
             return self.sign_out(cx);
         }
@@ -804,15 +822,7 @@ impl Session {
         if self.active == Some(index) {
             return self.sign_out(cx);
         }
-        if self.awaiting == Some(index) {
-            self.cancel_sign_in(cx);
-        }
-        let purges = self.purge_account_data(index);
-        self.sign_out_of(index, cx);
-        for forget in purges {
-            drop(self.io.spawn_blocking(forget));
-        }
-        cx.notify();
+        self.prepare_sign_out(index, false, cx);
     }
 
     pub fn switch(&mut self, slug: &str, cx: &mut Context<Self>) {
@@ -1023,11 +1033,16 @@ impl Session {
                 .is_none_or(|playback| playback.downloads())
     }
 
+    pub(crate) fn signing_out(&self) -> bool {
+        self.signing_out.is_some()
+    }
+
     pub fn is_pending(&self) -> bool {
-        matches!(
-            self.state,
-            SessionState::Restoring | SessionState::Authorizing(_)
-        )
+        self.signing_out.is_some()
+            || matches!(
+                self.state,
+                SessionState::Restoring | SessionState::Authorizing(_)
+            )
     }
 
     /// Tears the live session down and opens the stored sign-in again, after a change to what
@@ -1129,6 +1144,10 @@ impl Session {
     /// next provider with an account stored, so the sign-in page comes up only when there is no
     /// account at all to carry on with.
     pub fn restore(&mut self, cx: &mut Context<Self>) {
+        if self.signing_out.is_some() && matches!(self.state, SessionState::Offline(_)) {
+            self.restore_after_sign_out = true;
+            return;
+        }
         if self.is_pending() {
             return;
         }
@@ -1517,60 +1536,132 @@ impl Session {
         }
     }
 
-    /// Signs out here at once: the kept sign-in is forgotten before anything is sent, so the
-    /// sign-out is complete whether or not the service answers.
+    /// Record the account cleanup before releasing its credentials.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        // the account's kept pages, artist pages and (for Musicat) download indices go with it,
-        // whichever screens this run opened and whether it was signed in, signing back in or
-        // offline: what is asked for from now on is turned away at once, and the rows leave the
-        // disk off the main thread even if removing the keychain entry fails
-        let purges = match self.local_only {
-            true => Vec::new(),
-            false => self
-                .active
-                .or(self.awaiting)
-                .map(|index| self.purge_account_data(index))
-                .unwrap_or_default(),
-        };
-        self.leave(cx);
-        for forget in purges {
-            drop(self.io.spawn_blocking(forget));
+        // A replacement sign-in may have persisted its credential before the UI adopts it.
+        if self.is_pending() {
+            return;
+        }
+        if !self.local_only
+            && let Some(index) = self.active.or(self.awaiting)
+        {
+            self.prepare_sign_out(index, true, cx);
+        } else {
+            self.leave(cx);
         }
     }
 
-    /// Arms late-write fences for the kept pages, artist cache, and (for Musicat) download
-    /// indices of the account at `index`, returning the blocking SQLite purges to run after the
-    /// session lets go of the account.
-    fn purge_account_data(&self, index: usize) -> Vec<Purge> {
-        let provider = &self.providers[index];
-        let slug = provider.slug();
-        let mut accounts = Vec::new();
-        if self.active == Some(index)
-            && !self.local_only
-            && let Some(account) = self.saved_account()
-        {
-            accounts.push(account);
+    /// Keep the session usable if disk failure prevents recording the sign-out.
+    fn prepare_sign_out(&mut self, index: usize, leave: bool, cx: &mut Context<Self>) {
+        if self.signing_out.is_some() {
+            return;
         }
-        if let Some(stored) = provider.stored_account()
-            && !accounts.contains(&stored)
-        {
-            accounts.push(stored);
+        let provider = self.providers[index].clone();
+        let live = if self.active == Some(index) && !self.local_only {
+            self.account_id()
+                .map(str::to_owned)
+                .or_else(|| provider.playback_account())
+        } else {
+            None
+        };
+        if !provider.is_musicat_account() {
+            self.finish_sign_out(
+                index,
+                cleanup_owners(live, provider.stored_account()),
+                leave,
+                cx,
+            );
+            return;
         }
+        let database = self.database.clone();
+        let sign_ins = self.sign_ins;
+        let transition = Arc::new(());
+        let until = Arc::downgrade(&transition);
+        let request = self.io.spawn(async move {
+            let reader = provider.clone();
+            let stored = join(tokio::task::spawn_blocking(move || reader.cleanup_owner()))
+                .await
+                .map_err(|error| error.context(UnverifiedOwner))?;
+            let accounts = cleanup_owners(live, stored.clone());
+            if !accounts.is_empty() {
+                let guard = (provider.clone(), stored);
+                crate::downloads::arm_accounts(
+                    database,
+                    accounts.clone(),
+                    Some(guard),
+                    move || provider.fence_playback(until),
+                )
+                .await?;
+            }
+            Ok(accounts)
+        });
+        self.signing_out = Some(cx.spawn(async move |this, cx| {
+            let result = join(request).await;
+            this.update(cx, |this, cx| {
+                this.signing_out = None;
+                let restore = std::mem::take(&mut this.restore_after_sign_out);
+                cx.notify();
+                let accounts = match result {
+                    Ok(accounts) => accounts,
+                    Err(error) => {
+                        log::warn!("session: cannot record download cleanup: {error:#}");
+                        let message = if error.is::<UnverifiedOwner>() {
+                            "toast-sign-out-owner-unverified"
+                        } else {
+                            "toast-sign-out-storage-failed"
+                        };
+                        Toasts::post(Toast::new(Outcome::Failed, message), cx);
+                        if restore && !Network::lost(cx) && !this.settings.read(cx).offline_mode() {
+                            this.restore_if_offline(cx);
+                        }
+                        return;
+                    }
+                };
+                crate::downloads::schedule_purges(&this.io, this.database.clone());
+                // A second keychain read can transiently return no credential. Only a new
+                // session or an actual change of the live owner can supersede this sign-out.
+                if this.sign_ins != sign_ins
+                    || (this.active == Some(index)
+                        && this
+                            .account_id()
+                            .is_some_and(|id| !accounts.iter().any(|owner| owner == id)))
+                    || (leave && this.active.or(this.awaiting) != Some(index))
+                {
+                    return;
+                }
+                this.finish_sign_out(index, accounts, leave, cx);
+            })
+            .ok();
+            drop(transition);
+        }));
+        cx.notify();
+    }
+
+    fn finish_sign_out(
+        &mut self,
+        index: usize,
+        accounts: Vec<String>,
+        leave: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let slug = self.providers[index].slug();
         let mut purges: Vec<Purge> = Vec::new();
         for account in accounts {
             let scope = format!("{slug}/{account}");
-            purges.push(Box::new(crate::kept_pages::forget(Some(scope.clone()))));
+            purges.push(Box::new(crate::kept_pages::forget(Some(scope))));
             purges.push(Box::new(crate::artist_cache::forget(Some(
                 crate::artist_cache::Scope::of(slug, &account),
             ))));
-            if provider.is_musicat_account() {
-                purges.push(Box::new(crate::downloads::forget_provider(
-                    self.database.clone(),
-                    scope,
-                )));
-            }
         }
-        purges
+        if leave {
+            self.leave(cx);
+        } else {
+            self.sign_out_of(index, cx);
+        }
+        for forget in purges {
+            drop(self.io.spawn_blocking(forget));
+        }
+        cx.notify();
     }
 
     fn leave(&mut self, cx: &mut Context<Self>) {
@@ -2229,6 +2320,17 @@ fn launch_on(
     }
 }
 
+/// Keep the live playback owner even if its credential is unreadable or has changed.
+fn cleanup_owners(live: Option<String>, stored: Option<String>) -> Vec<String> {
+    let mut owners: Vec<_> = live.into_iter().collect();
+    if let Some(stored) = stored
+        && !owners.contains(&stored)
+    {
+        owners.push(stored);
+    }
+    owners
+}
+
 /// The downloads list key for the active provider: Musicat scopes to the session's trustworthy
 /// saved account and never falls back to an ownerless key, while other providers keep
 /// [`MusicProvider::stored_account`] semantics.
@@ -2294,6 +2396,18 @@ mod tests {
         ("musicat", true),
         ("musicat", false),
     ];
+
+    #[test]
+    fn offline_cleanup_retains_the_playback_owner_when_the_keychain_fails_or_changes() {
+        let live = Some("live".to_owned());
+        assert_eq!(cleanup_owners(live.clone(), None), ["live"]);
+        assert_eq!(cleanup_owners(live.clone(), live.clone()), ["live"]);
+        assert_eq!(
+            cleanup_owners(live, Some("stored".into())),
+            ["live", "stored"]
+        );
+        assert!(cleanup_owners(None, None).is_empty());
+    }
 
     #[test]
     fn a_launch_with_nothing_remembered_opens_on_musicat() {

@@ -588,10 +588,19 @@ impl Home {
             self.kept_mix = false;
             self.remix = false;
         }
-        self.merge();
         self.sections = Rc::new(pruned(&feed.sections));
+        self.refresh_shelf_picks();
+        self.merge();
         self.compose();
         self.name_playlists(feed.sections, cx);
+    }
+
+    /// Replace temporary picks only after the new shelves are accepted and out of view.
+    fn refresh_shelf_picks(&mut self) {
+        if !self.visible && provisional(&self.picks, &self.from_shelves) {
+            self.picks = Rc::new(shelf_tracks(&self.sections));
+            self.from_shelves = self.picks.clone();
+        }
     }
 
     /// Reads the editors' picks for a shelf of them, where the provider has such a page: the
@@ -765,7 +774,11 @@ impl Home {
         }
         match self.pending.take() {
             Some(pending) => self.take(pending, cx),
-            None => self.compose(),
+            None => {
+                self.refresh_shelf_picks();
+                self.merge();
+                self.compose();
+            }
         }
         cx.notify();
     }

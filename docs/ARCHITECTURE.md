@@ -37,6 +37,9 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
    queue aside for that account and returns to the welcome screen. The app blocks further
    writes from both playback engines. Cleanup continues even if keychain removal fails.
    A locked vault clears the account’s audio on unlock. The browser session stays signed in.
+   If the same account signs back in during cleanup, it cannot play audio awaiting
+   removal. Cache access resumes once the old cache is cleared. Download access resumes
+   once the old downloads are cleared.
 
 ## Automatic queues
 
@@ -66,6 +69,33 @@ Musicat accounts. Both downloaded songs and fully cached played tracks (`cached_
 play offline. On a Musicat session, storage usage,
 `clear_cache` (and turning off Keep played tracks) and `remove_all` downloads operate under
 `StorageScope::Account`, leaving other accounts and services untouched.
+
+At startup, Musicat retries reading the cleanup directory before unlocking encrypted audio.
+If the directory or an audio request is unreadable, the app cannot tell which shelves
+must be cleared, so all encrypted audio stays locked. A damaged list-only request can
+delay download lists but does not prevent the vault from unlocking.
+
+Before opening the same profile in an older build, let the current build finish any
+pending download or sign-out cleanup. Older builds can ignore these requests and play
+audio that the account asked to remove. Returning to a newer build can then replay a
+pending clear against downloads added during the downgrade.
+
+After a sign-out, first restart the current build with the keychain available and confirm
+Musicat stays signed out. A sign-out interrupted before publication may restore the original
+account. In that case, sign out again and verify the result before downgrading. A pending
+credential uses a format older builds cannot restore. If keychain access fails or Musicat
+reports a sign-out error, resolve it before switching builds.
+
+Then quit the current build and check the same instance’s folders, including
+hidden files. The directory `state.sqlite.download-purges` beside `state.sqlite` should have
+no `.audio`, `.pinned` or `.json` requests. Check both the `downloads` folder beside the
+database and the `vault` folder in the instance’s cache directory for `.owed-clears` and
+`.owed-clears-v2`. If either file or a pending request remains, reopen the current build
+and let it retry. Leave those files intact. An unreadable directory cannot confirm cleanup.
+
+If Musicat cannot read or verify a saved credential, it keeps the session and credential
+in place. Restoring keychain access can resolve a temporary read failure. A malformed
+credential or one belonging to another service requires separate recovery before sign-out.
 
 ## Playlists and library
 

@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
 use music::features::HistorySync;
-use music::sync::{HISTORY_BATCH_LIMIT, StaleHistory};
+use music::sync::{HISTORY_BATCH_LIMIT, HistorySnapshot, StaleHistory};
 
-use super::store::{Entry, InFlight, LoadMode, PendingOp, Store};
+use super::store::{Entry, LoadMode, PendingOp, Store};
 
 /// Maximum consecutive stale-generation conflict retries per sync pass before falling back to
 /// the normal retry backoff.
@@ -20,13 +20,15 @@ const MAX_STALE_RETRIES: usize = 3;
 pub(super) struct SyncOutcome {
     pub(super) entries: Vec<Entry>,
     pub(super) has_pending: bool,
+    pub(super) cancelled: bool,
 }
 
 impl SyncOutcome {
-    fn empty() -> Self {
+    fn cancelled() -> Self {
         Self {
             entries: Vec::new(),
             has_pending: false,
+            cancelled: true,
         }
     }
 }
@@ -39,12 +41,11 @@ pub(super) async fn sync_scope(
     scope: String,
     api: Arc<dyn HistorySync>,
     pull_remote: bool,
-    in_flight: InFlight,
     cancelled: Arc<AtomicBool>,
 ) -> Result<SyncOutcome> {
     let is_cancelled = || cancelled.load(Ordering::Acquire);
     if is_cancelled() {
-        return Ok(SyncOutcome::empty());
+        return Ok(SyncOutcome::cancelled());
     }
 
     blocking(&store, &scope, |store, scope| {
@@ -57,14 +58,14 @@ pub(super) async fn sync_scope(
 
     loop {
         if is_cancelled() {
-            return Ok(SyncOutcome::empty());
+            return Ok(SyncOutcome::cancelled());
         }
         let ops = blocking(&store, &scope, |store, scope| {
             store.next_pending(scope, HISTORY_BATCH_LIMIT)
         })
         .await?;
         if is_cancelled() {
-            return Ok(SyncOutcome::empty());
+            return Ok(SyncOutcome::cancelled());
         }
         let Some(first) = ops.first() else {
             break;
@@ -82,26 +83,33 @@ pub(super) async fn sync_scope(
             PendingOp::Delete { seq, id } => {
                 let seq = *seq;
                 let id = id.clone();
-                let guard = in_flight.delete_guard(id.clone());
+                let claim_id = id.clone();
+                if !blocking(&store, &scope, move |store, scope| {
+                    store.claim_delete(scope, seq, &claim_id)
+                })
+                .await?
+                {
+                    continue;
+                }
+                if is_cancelled() {
+                    return Ok(SyncOutcome::cancelled());
+                }
                 let generation = api.delete_history_entry(&id).await?;
                 blocking(&store, &scope, move |store, scope| {
                     store.ack_pending(scope, &[seq], Some(generation))
                 })
                 .await?;
-                drop(guard);
                 stale_retries = 0;
             }
             PendingOp::Push { .. } => {
-                let mut seqs = Vec::new();
-                let mut entries = Vec::new();
+                let mut candidates = Vec::new();
                 let mut ineligible = Vec::new();
                 for op in ops {
                     let PendingOp::Push { seq, entry } = op else {
                         break;
                     };
                     if api.syncs_track(&entry.track) {
-                        seqs.push(seq);
-                        entries.push(*entry);
+                        candidates.push((seq, *entry));
                     } else {
                         ineligible.push((seq, entry.id));
                     }
@@ -115,48 +123,54 @@ pub(super) async fn sync_scope(
                     })
                     .await?;
                 }
-                if entries.is_empty() {
+                if candidates.is_empty() {
                     continue;
                 }
                 let generation =
                     blocking(&store, &scope, |store, scope| store.generation(scope)).await?;
                 if is_cancelled() {
-                    return Ok(SyncOutcome::empty());
+                    return Ok(SyncOutcome::cancelled());
                 }
                 let Some(generation) = generation else {
                     let snapshot = api.history().await?;
-                    blocking(&store, &scope, move |store, scope| {
-                        store.reconcile_snapshot(scope, &snapshot)
-                    })
-                    .await?;
+                    if !reconcile_snapshot_if_active(&store, &scope, snapshot, &cancelled).await? {
+                        return Ok(SyncOutcome::cancelled());
+                    }
                     already_pulled = true;
                     continue;
                 };
-                let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
-                let guard = in_flight.push_guard(ids);
-                match api.push_history(generation, &entries).await {
+                let Some(claimed) = blocking(&store, &scope, move |store, scope| {
+                    store.claim_pushes(scope, candidates)
+                })
+                .await?
+                else {
+                    continue;
+                };
+                if is_cancelled() {
+                    return Ok(SyncOutcome::cancelled());
+                }
+                match api.push_history(generation, &claimed.entries).await {
                     Ok(new_generation) => {
                         blocking(&store, &scope, move |store, scope| {
-                            store.ack_pending(scope, &seqs, Some(new_generation))
+                            store.ack_pending(scope, &claimed.seqs, Some(new_generation))
                         })
                         .await?;
-                        drop(guard);
                         stale_retries = 0;
                     }
                     Err(error) if StaleHistory::of(&error) => {
-                        drop(guard);
                         if is_cancelled() {
-                            return Ok(SyncOutcome::empty());
+                            return Ok(SyncOutcome::cancelled());
                         }
                         stale_retries += 1;
                         if stale_retries > MAX_STALE_RETRIES {
                             return Err(error);
                         }
                         let snapshot = api.history().await?;
-                        blocking(&store, &scope, move |store, scope| {
-                            store.reconcile_snapshot(scope, &snapshot)
-                        })
-                        .await?;
+                        if !reconcile_snapshot_if_active(&store, &scope, snapshot, &cancelled)
+                            .await?
+                        {
+                            return Ok(SyncOutcome::cancelled());
+                        }
                         already_pulled = true;
                     }
                     Err(error) => return Err(error),
@@ -167,13 +181,12 @@ pub(super) async fn sync_scope(
 
     if pull_remote && !already_pulled && !is_cancelled() {
         let snapshot = api.history().await?;
-        blocking(&store, &scope, move |store, scope| {
-            store.reconcile_snapshot(scope, &snapshot)
-        })
-        .await?;
+        if !reconcile_snapshot_if_active(&store, &scope, snapshot, &cancelled).await? {
+            return Ok(SyncOutcome::cancelled());
+        }
     }
     if is_cancelled() {
-        return Ok(SyncOutcome::empty());
+        return Ok(SyncOutcome::cancelled());
     }
 
     let (loaded, has_pending) = blocking(&store, &scope, |store, scope| {
@@ -186,7 +199,32 @@ pub(super) async fn sync_scope(
     Ok(SyncOutcome {
         entries: loaded.entries,
         has_pending,
+        cancelled: false,
     })
+}
+
+/// Reconciles `snapshot` into SQLite unless `cancelled` was set while the remote read was in
+/// flight, preventing a cancelled sync from writing stale rows back over a newer delete or clear.
+async fn reconcile_snapshot_if_active(
+    store: &Store,
+    scope: &str,
+    snapshot: HistorySnapshot,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<bool> {
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    let cancelled_check = cancelled.clone();
+    blocking(store, scope, move |store, scope| {
+        if cancelled_check.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        // A concurrent clear may have advanced the generation. In that case the newer
+        // local snapshot is still a valid result and queued refreshes must run normally.
+        store.reconcile_snapshot(scope, &snapshot)?;
+        Ok(!cancelled_check.load(Ordering::Acquire))
+    })
+    .await
 }
 
 async fn blocking<T, F>(store: &Store, scope: &str, work: F) -> Result<T>
@@ -234,8 +272,13 @@ mod tests {
         /// When true, the next failed push still commits its entries on the server first,
         /// simulating a network timeout after the server accepted the write.
         commit_before_fail: bool,
+        delete_failures: VecDeque<anyhow::Error>,
+        /// When true, the next failed delete still removes the entry on the server first,
+        /// simulating a network timeout after the server accepted the delete.
+        commit_delete_before_fail: bool,
         cancel_on_syncs_track: Option<Arc<AtomicBool>>,
         cancel_on_push: Option<Arc<AtomicBool>>,
+        cancel_on_history: Option<Arc<AtomicBool>>,
     }
 
     struct MockHistorySync {
@@ -267,6 +310,12 @@ mod tests {
             state.commit_before_fail = commit_first;
         }
 
+        fn fail_next_delete(&self, error: anyhow::Error, commit_first: bool) {
+            let mut state = self.state.lock().unwrap();
+            state.delete_failures.push_back(error);
+            state.commit_delete_before_fail = commit_first;
+        }
+
         fn remote_clear(&self) {
             let mut state = self.state.lock().unwrap();
             state.generation += 1;
@@ -279,6 +328,10 @@ mod tests {
 
         fn cancel_on_next_push(&self, cancelled: Arc<AtomicBool>) {
             self.state.lock().unwrap().cancel_on_push = Some(cancelled);
+        }
+
+        fn cancel_on_next_history(&self, cancelled: Arc<AtomicBool>) {
+            self.state.lock().unwrap().cancel_on_history = Some(cancelled);
         }
     }
 
@@ -295,6 +348,9 @@ mod tests {
         async fn history(&self) -> Result<HistorySnapshot> {
             let mut state = self.state.lock().unwrap();
             state.calls.push(Call::History);
+            if let Some(cancelled) = state.cancel_on_history.take() {
+                cancelled.store(true, Ordering::Release);
+            }
             let mut items = state.items.clone();
             items.sort_by_key(|a| std::cmp::Reverse(a.played_at_ms));
             items.truncate(HISTORY_LIMIT);
@@ -330,6 +386,14 @@ mod tests {
         async fn delete_history_entry(&self, id: &str) -> Result<u64> {
             let mut state = self.state.lock().unwrap();
             state.calls.push(Call::Delete(id.to_owned()));
+            if let Some(error) = state.delete_failures.pop_front() {
+                if state.commit_delete_before_fail {
+                    state.commit_delete_before_fail = false;
+                    state.items.retain(|entry| entry.id != id);
+                    state.generation += 1;
+                }
+                return Err(error);
+            }
             state.items.retain(|entry| entry.id != id);
             state.generation += 1;
             Ok(state.generation)
@@ -369,6 +433,23 @@ mod tests {
             played_at_ms,
             track: catalog_track(video, name),
         }
+    }
+
+    fn claim_push(store: &Store, scope: &str, play: &HistoryEntry) {
+        let ops = store.next_pending(scope, 10).unwrap();
+        let seq = ops
+            .iter()
+            .find_map(|op| match op {
+                PendingOp::Push { seq, entry } if entry.id == play.id => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            store
+                .claim_pushes(scope, vec![(seq, play.clone())])
+                .unwrap()
+                .is_some()
+        );
     }
 
     fn temp_store() -> (tempfile::TempDir, Store) {
@@ -446,7 +527,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             true,
-            InFlight::default(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -486,7 +566,6 @@ mod tests {
                 scope.to_owned(),
                 api.clone(),
                 true,
-                InFlight::default(),
                 Arc::new(AtomicBool::new(false)),
             )
             .await
@@ -502,7 +581,6 @@ mod tests {
                 scope.to_owned(),
                 api.clone(),
                 true,
-                InFlight::default(),
                 Arc::new(AtomicBool::new(false)),
             )
             .await
@@ -546,7 +624,6 @@ mod tests {
             scope_a.to_owned(),
             api_a.clone(),
             true,
-            InFlight::default(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -590,7 +667,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             true,
-            InFlight::default(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -620,7 +696,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             false,
-            InFlight::default(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -677,7 +752,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             true,
-            InFlight::default(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -708,14 +782,13 @@ mod tests {
     async fn single_removal_and_undo_cover_unsent_offline_sent_and_in_flight() {
         let (_dir, store) = temp_store();
         let scope = "musicat-account:acc-1";
-        let in_flight = InFlight::default();
 
         // 1. Unsent offline push: removal cancels pending push without queueing remote delete;
         //    Undo restores the same UUID and re-queues its push.
         let unsent = synced_entry(&new_uuid().unwrap(), "unsent11111", "Unsent", 1_000);
         store.save_synced(scope, &unsent).unwrap();
         assert_eq!(
-            store.take_synced(scope, &unsent.id, &in_flight).unwrap(),
+            store.take_synced(scope, &unsent.id).unwrap(),
             RemovedSynced::CancelledPendingPush
         );
         assert!(!store.has_pending(scope).unwrap());
@@ -724,7 +797,6 @@ mod tests {
                 scope,
                 Box::new(unsent.clone()),
                 RemovedSynced::CancelledPendingPush,
-                &in_flight,
             )
             .unwrap();
         assert!(restored.needs_sync);
@@ -737,7 +809,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             true,
-            in_flight.clone(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -747,7 +818,7 @@ mod tests {
         // 2. Already synced, removed offline then undone before send: cancels queued delete with
         //    no network traffic needed.
         assert_eq!(
-            store.take_synced(scope, &unsent.id, &in_flight).unwrap(),
+            store.take_synced(scope, &unsent.id).unwrap(),
             RemovedSynced::QueuedRemoteDelete
         );
         let cancelled = store
@@ -755,7 +826,6 @@ mod tests {
                 scope,
                 Box::new(unsent.clone()),
                 RemovedSynced::QueuedRemoteDelete,
-                &in_flight,
             )
             .unwrap();
         assert!(!cancelled.needs_sync);
@@ -764,7 +834,7 @@ mod tests {
 
         // 3. Already synced, delete reaches server, then Undo mints a fresh UUID and pushes back.
         assert_eq!(
-            store.take_synced(scope, &unsent.id, &in_flight).unwrap(),
+            store.take_synced(scope, &unsent.id).unwrap(),
             RemovedSynced::QueuedRemoteDelete
         );
         sync_scope(
@@ -772,7 +842,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             false,
-            in_flight.clone(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -785,7 +854,6 @@ mod tests {
                 scope,
                 Box::new(unsent.clone()),
                 RemovedSynced::QueuedRemoteDelete,
-                &in_flight,
             )
             .unwrap();
         assert!(repushed.needs_sync);
@@ -797,7 +865,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             false,
-            in_flight.clone(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -808,23 +875,24 @@ mod tests {
         // 4. In-flight push removal queues remote delete; in-flight delete Undo mints a new UUID.
         let racing = synced_entry(&new_uuid().unwrap(), "racing11111", "Racing", 2_000);
         store.save_synced(scope, &racing).unwrap();
-        let push_guard = in_flight.push_guard(vec![racing.id.clone()]);
+        claim_push(&store, scope, &racing);
         assert_eq!(
-            store.take_synced(scope, &racing.id, &in_flight).unwrap(),
+            store.take_synced(scope, &racing.id).unwrap(),
             RemovedSynced::QueuedRemoteDeleteDuringPush
         );
-        drop(push_guard);
 
-        let delete_guard = in_flight.delete_guard(racing.id.clone());
+        let ops = store.next_pending(scope, 10).unwrap();
+        let PendingOp::Delete { seq, id } = &ops[0] else {
+            panic!("expected a delete")
+        };
+        assert!(store.claim_delete(scope, *seq, id).unwrap());
         let after_in_flight = store
             .restore_synced(
                 scope,
                 Box::new(racing.clone()),
                 RemovedSynced::QueuedRemoteDeleteDuringPush,
-                &in_flight,
             )
             .unwrap();
-        drop(delete_guard);
         assert!(after_in_flight.needs_sync);
         assert_ne!(after_in_flight.entry.id, racing.id);
     }
@@ -836,7 +904,6 @@ mod tests {
     async fn undo_after_in_flight_push_removal_requeues_same_uuid_idempotently() {
         let (_dir, store) = temp_store();
         let scope = "musicat-account:acc-1";
-        let in_flight = InFlight::default();
         store
             .reconcile_snapshot(
                 scope,
@@ -851,16 +918,22 @@ mod tests {
         //    with the same UUID so the play is not lost on the next sync pass.
         let failed = synced_entry(&new_uuid().unwrap(), "aaaaaaaaaaa", "Failed Push", 1_000);
         store.save_synced(scope, &failed).unwrap();
-        let push_guard = in_flight.push_guard(vec![failed.id.clone()]);
-        let removed = store.take_synced(scope, &failed.id, &in_flight).unwrap();
+        claim_push(&store, scope, &failed);
+        let removed = store.take_synced(scope, &failed.id).unwrap();
         assert_eq!(removed, RemovedSynced::QueuedRemoteDeleteDuringPush);
-        drop(push_guard);
 
         let restored = store
-            .restore_synced(scope, Box::new(failed.clone()), removed, &in_flight)
+            .restore_synced(scope, Box::new(failed.clone()), removed)
             .unwrap();
         assert!(restored.needs_sync);
         assert_eq!(restored.entry.id, failed.id);
+
+        // Removing again before the replay is sent must still cover the original push.
+        let again = store.take_synced(scope, &failed.id).unwrap();
+        assert_eq!(again, RemovedSynced::QueuedRemoteDeleteDuringPush);
+        store
+            .restore_synced(scope, Box::new(failed.clone()), again)
+            .unwrap();
 
         let api = MockHistorySync::new(1, Vec::new());
         let outcome = sync_scope(
@@ -868,7 +941,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             true,
-            in_flight.clone(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -884,13 +956,12 @@ mod tests {
         //    idempotent and leaves a single entry on the server with no delete sent.
         let committed = synced_entry(&new_uuid().unwrap(), "bbbbbbbbbbb", "Committed", 2_000);
         store.save_synced(scope, &committed).unwrap();
-        let push_guard = in_flight.push_guard(vec![committed.id.clone()]);
-        let removed = store.take_synced(scope, &committed.id, &in_flight).unwrap();
+        claim_push(&store, scope, &committed);
+        let removed = store.take_synced(scope, &committed.id).unwrap();
         assert_eq!(removed, RemovedSynced::QueuedRemoteDeleteDuringPush);
         let restored = store
-            .restore_synced(scope, Box::new(committed.clone()), removed, &in_flight)
+            .restore_synced(scope, Box::new(committed.clone()), removed)
             .unwrap();
-        drop(push_guard);
         assert!(restored.needs_sync);
         assert_eq!(restored.entry.id, committed.id);
 
@@ -900,7 +971,6 @@ mod tests {
             scope.to_owned(),
             committed_api.clone(),
             true,
-            in_flight,
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -989,7 +1059,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             true,
-            InFlight::default(),
             cancelled,
         )
         .await
@@ -1018,7 +1087,6 @@ mod tests {
             scope.to_owned(),
             api.clone(),
             true,
-            InFlight::default(),
             cancelled,
         )
         .await
@@ -1052,7 +1120,6 @@ mod tests {
         // 1. Stale 409 push cancelled in flight: skips recovery GET and keeps the push queued.
         let stale_api = MockHistorySync::new(5, Vec::new());
         let cancelled = Arc::new(AtomicBool::new(false));
-        let in_flight = InFlight::default();
         stale_api.cancel_on_next_push(cancelled.clone());
 
         let outcome = sync_scope(
@@ -1060,7 +1127,6 @@ mod tests {
             scope.to_owned(),
             stale_api.clone(),
             true,
-            in_flight.clone(),
             cancelled,
         )
         .await
@@ -1076,7 +1142,6 @@ mod tests {
         );
         assert!(store.has_pending(scope).unwrap());
         assert_eq!(store.generation(scope).unwrap(), Some(4));
-        assert!(!in_flight.is_pushing(&entry.id));
 
         // 2. Successful push cancelled in flight: still acks the completed push, skips final GET.
         let ok_api = MockHistorySync::new(4, Vec::new());
@@ -1088,13 +1153,13 @@ mod tests {
             scope.to_owned(),
             ok_api.clone(),
             true,
-            in_flight.clone(),
             cancelled,
         )
         .await
         .unwrap();
 
         assert!(outcome.entries.is_empty());
+        assert!(outcome.cancelled);
         assert_eq!(
             ok_api.calls(),
             vec![Call::Push {
@@ -1103,6 +1168,319 @@ mod tests {
             }]
         );
         assert!(!store.has_pending(scope).unwrap());
-        assert!(!in_flight.is_pushing(&entry.id));
+    }
+
+    /// Unique entry keys distinguish rows sharing the same track and timestamp, whether synced
+    /// plays at the exact same millisecond, local plays in the same second, or mixed kinds.
+    #[test]
+    fn entry_keys_distinguish_same_track_and_timestamp() {
+        let track = catalog_track("aaaaaaaaaaa", "Same Song");
+        let synced_a = Entry::from_synced(HistoryEntry {
+            id: new_uuid().unwrap(),
+            played_at_ms: 10_500,
+            track: track.clone(),
+        });
+        let synced_b = Entry::from_synced(HistoryEntry {
+            id: new_uuid().unwrap(),
+            played_at_ms: 10_500,
+            track: track.clone(),
+        });
+        let local_early = Entry::from_local(10_100, track.clone());
+        let local_same_ms = Entry::from_local(10_500, track.clone());
+        let unaddressable = Entry {
+            kind: crate::history::store::EntryKind::Local,
+            played_at_ms: 0,
+            track: Track {
+                added_at: None,
+                ..track
+            },
+        };
+
+        let key_a = synced_a.key().unwrap();
+        let key_b = synced_b.key().unwrap();
+        let key_early = local_early.key().unwrap();
+        let key_same_ms = local_same_ms.key().unwrap();
+
+        assert_ne!(key_a, key_b);
+        assert_ne!(key_a.row_key(), key_b.row_key());
+        assert_ne!(key_a, key_same_ms);
+        assert_ne!(key_early, key_same_ms);
+        assert!(synced_a.matches_key(&key_a));
+        assert!(!synced_a.matches_key(&key_b));
+        assert!(synced_b.matches_key(&key_b));
+        assert!(!synced_b.matches_key(&key_same_ms));
+        assert!(local_early.matches_key(&key_early));
+        assert!(!local_early.matches_key(&key_same_ms));
+        assert!(local_same_ms.matches_key(&key_same_ms));
+        assert!(!local_same_ms.matches_key(&key_a));
+        assert_eq!(unaddressable.key(), None);
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_returns_the_newer_cache_without_cancelling() {
+        let (_dir, store) = temp_store();
+        let scope = "musicat-account:acc-1";
+        let current = synced_entry(&new_uuid().unwrap(), "newtrack111", "Current", 2_000);
+        store
+            .reconcile_snapshot(
+                scope,
+                &HistorySnapshot {
+                    generation: 5,
+                    items: vec![current.clone()],
+                },
+            )
+            .unwrap();
+        let outcome = sync_scope(
+            store,
+            scope.to_owned(),
+            MockHistorySync::new(4, Vec::new()),
+            true,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].sync_id(), Some(current.id.as_str()));
+    }
+
+    /// A sync cancelled while `history()` is in flight skips `reconcile_snapshot` so stale remote
+    /// rows are never written back over a newer clear or delete, and generation never regresses.
+    #[tokio::test]
+    async fn cancellation_during_history_read_does_not_restore_cleared_rows() {
+        let (_dir, store) = temp_store();
+        let scope = "musicat-account:acc-1";
+        let stale_remote = synced_entry(&new_uuid().unwrap(), "oldtrack111", "Stale Row", 1_000);
+        // Local DB is already at generation 5 with an empty cache (e.g. after a completed clear).
+        store
+            .reconcile_snapshot(
+                scope,
+                &HistorySnapshot {
+                    generation: 5,
+                    items: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // Even if cancellation races the last flag check, the transaction must reject the
+        // earlier generation before replacing any rows.
+        assert!(
+            !store
+                .reconcile_snapshot(
+                    scope,
+                    &HistorySnapshot {
+                        generation: 4,
+                        items: vec![stale_remote.clone()],
+                    }
+                )
+                .unwrap()
+        );
+        let api = MockHistorySync::new(5, vec![stale_remote]);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        api.cancel_on_next_history(cancelled.clone());
+
+        let outcome = sync_scope(
+            store.clone(),
+            scope.to_owned(),
+            api.clone(),
+            true,
+            cancelled,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.cancelled);
+        assert!(outcome.entries.is_empty());
+        assert!(
+            store
+                .load(scope, LoadMode::Synced)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert_eq!(store.generation(scope).unwrap(), Some(5));
+    }
+
+    /// Atomic outbox claims prevent a cancelled push or an undone delete from being sent after
+    /// `next_pending` already read the row.
+    #[test]
+    fn outbox_claim_skips_cancelled_push_and_undone_delete() {
+        let (_dir, store) = temp_store();
+        let scope = "musicat-account:acc-1";
+
+        // 1. Pending push removed before claim: claim_pushes drops it.
+        let play = synced_entry(&new_uuid().unwrap(), "aaaaaaaaaaa", "Cancelled Push", 1_000);
+        store.save_synced(scope, &play).unwrap();
+        let ops = store.next_pending(scope, 10).unwrap();
+        let PendingOp::Push { seq, entry } = &ops[0] else {
+            panic!("expected pending push");
+        };
+        assert_eq!(
+            store.take_synced(scope, &play.id).unwrap(),
+            RemovedSynced::CancelledPendingPush
+        );
+        assert!(
+            store
+                .claim_pushes(scope, vec![(*seq, (**entry).clone())])
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Pending delete undone before claim: claim_delete returns false.
+        let synced = synced_entry(&new_uuid().unwrap(), "bbbbbbbbbbb", "Undone Delete", 2_000);
+        store
+            .reconcile_snapshot(
+                scope,
+                &HistorySnapshot {
+                    generation: 2,
+                    items: vec![synced.clone()],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.take_synced(scope, &synced.id).unwrap(),
+            RemovedSynced::QueuedRemoteDelete
+        );
+        let ops = store.next_pending(scope, 10).unwrap();
+        let PendingOp::Delete { seq, id } = &ops[0] else {
+            panic!("expected pending delete");
+        };
+        let restored = store
+            .restore_synced(scope, Box::new(synced), RemovedSynced::QueuedRemoteDelete)
+            .unwrap();
+        assert!(!restored.needs_sync);
+        assert!(!store.claim_delete(scope, *seq, id).unwrap());
+    }
+
+    /// Removing a play after its push timed out (when the server may have already committed it)
+    /// queues a remote delete instead of cancelling locally, so the play never reappears.
+    #[tokio::test]
+    async fn timed_out_push_followed_by_remove_queues_remote_delete() {
+        let (dir, store) = temp_store();
+        let scope = "musicat-account:acc-1";
+        store
+            .reconcile_snapshot(
+                scope,
+                &HistorySnapshot {
+                    generation: 1,
+                    items: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let play = synced_entry(&new_uuid().unwrap(), "aaaaaaaaaaa", "Timed Out Push", 1_000);
+        store.save_synced(scope, &play).unwrap();
+
+        let api = MockHistorySync::new(1, Vec::new());
+        api.fail_next_push(anyhow!("connection timed out"), true);
+        let err = sync_scope(
+            store.clone(),
+            scope.to_owned(),
+            api.clone(),
+            true,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .err()
+        .expect("timed-out push should fail");
+        assert!(music::trouble::offline(&format!("{err:#}")));
+        assert_eq!(api.server_items().len(), 1);
+
+        // Reopen offline. No in-memory request state survives the restart.
+        drop(store);
+        let store = Store::new(Database::at(dir.path().join("state.sqlite")));
+        assert_eq!(
+            store.take_synced(scope, &play.id).unwrap(),
+            RemovedSynced::QueuedRemoteDeleteDuringPush
+        );
+
+        let outcome = sync_scope(
+            store.clone(),
+            scope.to_owned(),
+            api.clone(),
+            true,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.has_pending);
+        assert!(api.server_items().is_empty());
+        assert!(outcome.entries.is_empty());
+        assert!(api.calls().contains(&Call::Delete(play.id)));
+    }
+
+    /// Undoing a removal after its delete timed out (when the server may have already deleted it)
+    /// mints a fresh UUID and keeps the old delete queued ahead of the new push, preserving
+    /// exactly one copy on the server.
+    #[tokio::test]
+    async fn timed_out_delete_followed_by_undo_mints_fresh_uuid() {
+        let (dir, store) = temp_store();
+        let scope = "musicat-account:acc-1";
+
+        let play = synced_entry(
+            &new_uuid().unwrap(),
+            "aaaaaaaaaaa",
+            "Timed Out Delete",
+            1_000,
+        );
+        let api = MockHistorySync::new(1, vec![play.clone()]);
+        store
+            .reconcile_snapshot(
+                scope,
+                &HistorySnapshot {
+                    generation: 1,
+                    items: vec![play.clone()],
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.take_synced(scope, &play.id).unwrap(),
+            RemovedSynced::QueuedRemoteDelete
+        );
+        api.fail_next_delete(anyhow!("connection timed out"), true);
+        let err = sync_scope(
+            store.clone(),
+            scope.to_owned(),
+            api.clone(),
+            false,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .err()
+        .expect("timed-out delete should fail");
+        assert!(music::trouble::offline(&format!("{err:#}")));
+        assert!(api.server_items().is_empty());
+
+        // Only the SQLite queue can tell Undo that this delete might have landed.
+        drop(store);
+        let store = Store::new(Database::at(dir.path().join("state.sqlite")));
+        let restored = store
+            .restore_synced(
+                scope,
+                Box::new(play.clone()),
+                RemovedSynced::QueuedRemoteDelete,
+            )
+            .unwrap();
+        assert!(restored.needs_sync);
+        assert_ne!(restored.entry.id, play.id);
+
+        let outcome = sync_scope(
+            store.clone(),
+            scope.to_owned(),
+            api.clone(),
+            true,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.has_pending);
+        assert_eq!(api.server_items().len(), 1);
+        assert_eq!(api.server_items()[0].id, restored.entry.id);
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(
+            outcome.entries[0].sync_id(),
+            Some(restored.entry.id.as_str())
+        );
     }
 }

@@ -114,6 +114,11 @@ pub trait Fetch: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Whether this engine can fall back to another cached quality when loading offline.
+    fn any_cached_quality(&self) -> bool {
+        false
+    }
+
     /// What a kept copy with `facts` is cached under, the way [`variant`](Self::variant) names
     /// the copy a fetch makes. A removed download is then moved to the cache rather than
     /// deleted. The default deletes it.
@@ -253,6 +258,7 @@ pub fn start<F: Fetch>(
         Arc::new(move |facts| fetch.kept_variant(facts))
     };
     let variants = fetch.variants();
+    let any_cached_quality = fetch.any_cached_quality();
     let spawned = std::thread::Builder::new()
         .name(format!("{name}-playback"))
         .spawn(move || run(fetch, config, command_rx, events, engine_spectrum));
@@ -269,6 +275,7 @@ pub fn start<F: Fetch>(
             variant,
             kept_variant,
             variants,
+            any_cached_quality,
         }),
         Box::new(Events(event_rx)),
     )
@@ -370,6 +377,7 @@ struct Handle {
     kept_variant: KeptVariant,
     /// Every variant a cached copy may be kept under, as [`Fetch::variants`] named them.
     variants: Vec<String>,
+    any_cached_quality: bool,
 }
 
 impl Player for Handle {
@@ -466,6 +474,13 @@ impl Player for Handle {
             .is_some_and(|shelf| shelf.holds(&track_id.to_string()))
     }
 
+    fn download_present(&self, track_id: &TrackId) -> Result<bool> {
+        self.shelf
+            .as_ref()
+            .context("no download shelf")?
+            .download_present(&track_id.to_string())
+    }
+
     fn unseal(&self, track_ids: Vec<TrackId>) -> BoxFuture<'static, ()> {
         let (done, answer) = oneshot::channel();
         if self.shelf.as_ref().is_some_and(Shelf::keeps_plain) {
@@ -481,16 +496,23 @@ impl Player for Handle {
         })
     }
 
-    /// A download plays offline, and so does a whole cached copy at the level tracks are
-    /// fetched at, for a provider that names one by [`Fetch::variant`].
+    /// A download or a complete cached copy the provider can use plays offline.
     fn plays_offline(&self, track_id: &TrackId) -> bool {
         let Some(shelf) = self.shelf.as_ref().filter(|_| self.offline) else {
             return false;
         };
         let id = track_id.to_string();
+        if shelf.may_hold(&id) {
+            return true;
+        }
+        if self.any_cached_quality {
+            return self
+                .variants
+                .iter()
+                .any(|variant| shelf.caches(&id, variant));
+        }
         let ask = *self.ask.lock().unwrap_or_else(PoisonError::into_inner);
-        shelf.may_hold(&id)
-            || (self.variant)(ask).is_some_and(|variant| shelf.caches(&id, &variant))
+        (self.variant)(ask).is_some_and(|variant| shelf.caches(&id, &variant))
     }
 
     /// Removes the download of a track. For a provider whose cached copies play offline, the
@@ -507,7 +529,9 @@ impl Player for Handle {
         let kept_variant = self.kept_variant.clone();
         // asked for here, so a download asked for next keeps the file and a sign-out since
         // takes the move's copy away
-        let demotion = shelf.demotion(&id);
+        let Some(demotion) = shelf.demotion(&id) else {
+            return;
+        };
         let moving = std::thread::Builder::new()
             .name("vault-demote".into())
             .spawn(move || shelf.demote(demotion, |facts| kept_variant(facts)));

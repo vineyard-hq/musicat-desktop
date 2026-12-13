@@ -56,7 +56,7 @@ impl Grant {
             config,
             provider,
             now: Mutex::new(Now {
-                expires_at: expiry(&tokens),
+                expires_at: tokens.expires_at,
                 access_token: tokens.access_token,
                 refresh_token,
                 epoch,
@@ -118,7 +118,7 @@ impl Account {
             .clone()
             .context("the issuer gave no refresh token, so the sign-in cannot be kept")?;
         let record = self.record(config, refresh_token);
-        let Some(epoch) = config.store.write(&record, None)? else {
+        let Some(epoch) = config.store.replace(&record, now.epoch)? else {
             bail!("the kept sign-in was not written");
         };
         now.epoch = epoch;
@@ -170,8 +170,7 @@ impl Account {
             refresh_token: refresh_token.clone(),
             ..record.clone()
         };
-        let unsaved = match blocking(&store, move |store| store.write(&rotated, Some(epoch))).await
-        {
+        let unsaved = match blocking(&store, move |store| store.write(&rotated, epoch)).await {
             Ok(Some(_)) => false,
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -227,6 +226,30 @@ impl Account {
                 None
             }
         }
+    }
+
+    /// A credential must be readable and belong to this service before sign-out may erase it.
+    pub fn cleanup_owner(config: &Config) -> Result<Option<String>> {
+        let Some(record) = config.store.read_for_cleanup()? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            record.binds(config),
+            "stored sign-in belongs to another service"
+        );
+        Ok(Some(record.id))
+    }
+
+    /// Prevent restoration of the verified credential across an interrupted sign-out.
+    pub fn publish_sign_out(
+        config: &Config,
+        owner: Option<&str>,
+        staged: &mut tempfile::TempPath,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        config
+            .store
+            .publish_sign_out(config, owner, staged, publish)
     }
 
     /// Signs out: removes the kept sign-in and ends every account of this run, so none hands
@@ -295,7 +318,7 @@ impl Account {
         let unsaved = match kept {
             true => {
                 let record = self.record(&grant.config, refresh_token.clone());
-                match blocking(&store, move |store| store.write(&record, Some(epoch))).await {
+                match blocking(&store, move |store| store.write(&record, epoch)).await {
                     Ok(Some(_)) => false,
                     // signed out or replaced while the refresh was out
                     Ok(None) => return Err(grant.end()),
@@ -309,7 +332,7 @@ impl Account {
             false => false,
         };
         let mut now = grant.now();
-        now.expires_at = expiry(&tokens);
+        now.expires_at = tokens.expires_at;
         now.access_token = tokens.access_token;
         now.refresh_token = Some(refresh_token);
         now.unsaved = unsaved;
@@ -341,6 +364,7 @@ impl Account {
             id: self.id.clone(),
             subject: self.subject.clone(),
             refresh_token,
+            signing_out: false,
         }
     }
 }
@@ -353,12 +377,6 @@ fn ended() -> anyhow::Error {
 /// Whether two configs sign in to the same issuer, client and API.
 fn same_service(a: &Config, b: &Config) -> bool {
     a.issuer == b.issuer && a.client_id == b.client_id && a.api == b.api
-}
-
-fn expiry(tokens: &Tokens) -> Option<SystemTime> {
-    tokens
-        .expires_in
-        .map(|seconds| SystemTime::now() + Duration::from_secs(seconds))
 }
 
 /// Removes a kept sign-in that has ended, unless a sign-out or another sign-in has moved the
