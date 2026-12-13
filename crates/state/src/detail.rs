@@ -97,6 +97,11 @@ impl Withheld {
         self.0.is_empty()
     }
 
+    /// How many rows are currently held back on the page.
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Appends `rows` to `shown`, keeping back the ones whose track `hidden` names.
     fn keep_back(
         &mut self,
@@ -258,6 +263,10 @@ pub struct Detail {
     kind: Option<Collection>,
     album: Option<Album>,
     playlist: Option<Playlist>,
+    /// The unadjusted track count last reported by the provider for the open playlist, kept
+    /// apart from `playlist.track_count` so final continuation reconciliation preserves it
+    /// without double-subtracting withheld rows.
+    provider_track_count: Option<u32>,
     tracks: Vec<Track>,
     /// Rows of the playlist left out of `tracks` while an Undo can still bring them back.
     withheld: Withheld,
@@ -440,7 +449,12 @@ impl Detail {
                 if this.id.as_ref() == Some(playlist) =>
             {
                 let dropped: HashSet<TrackId> = tracks.iter().cloned().collect();
+                let before = this.tracks.len() + this.withheld.len();
                 this.withheld.settle(&mut this.tracks, &dropped, true);
+                let removed = before.saturating_sub(this.tracks.len() + this.withheld.len()) as u32;
+                if let Some(raw) = this.provider_track_count.as_mut() {
+                    *raw = raw.saturating_sub(removed);
+                }
                 this.playlist_revision = None;
                 if let Some(page) = this.playlist.as_mut() {
                     page.revision = None;
@@ -453,10 +467,16 @@ impl Detail {
                 cx.notify();
             }
             LibraryEvent::TracksHidden(ids) => {
-                let before = this.tracks.len();
+                let before_shown = this.tracks.len();
+                let before_total = before_shown + this.withheld.len();
                 let hidden = ids.iter().cloned().collect();
                 this.withheld.settle(&mut this.tracks, &hidden, true);
-                if this.tracks.len() != before {
+                let removed =
+                    before_total.saturating_sub(this.tracks.len() + this.withheld.len()) as u32;
+                if let Some(raw) = this.provider_track_count.as_mut() {
+                    *raw = raw.saturating_sub(removed);
+                }
+                if this.tracks.len() != before_shown {
                     cx.notify();
                 }
             }
@@ -521,6 +541,7 @@ impl Detail {
             kind: None,
             album: None,
             playlist: None,
+            provider_track_count: None,
             tracks: Vec::new(),
             withheld: Withheld::default(),
             continuation: None,
@@ -670,6 +691,10 @@ impl Detail {
                     Ok((tracks, continuation)) => {
                         this.take_rows(tracks, cx);
                         this.continuation = continuation;
+                        let loaded = (this.tracks.len() + this.withheld.len()) as u32;
+                        if let Some(raw) = this.provider_track_count.as_mut() {
+                            *raw = (*raw).max(loaded);
+                        }
                         if let Some(playlist) = this.playlist.as_mut()
                             && playlist.track_count < this.tracks.len() as u32
                         {
@@ -1059,6 +1084,7 @@ impl Detail {
         self.kept_listed = page.listed;
         let mut playlist = page.playlist;
         playlist.cover = self.playlist_cover(&playlist, cx);
+        self.provider_track_count = Some(playlist.track_count);
         playlist.track_count = self.library.read(cx).adjusted_playlist_count(
             &playlist.id,
             playlist.track_count,
@@ -1290,6 +1316,7 @@ impl Detail {
         if self.tracks.is_empty() {
             let mut playlist = batch.playlist;
             playlist.cover = self.playlist_cover(&playlist, cx);
+            self.provider_track_count = Some(playlist.track_count);
             playlist.track_count = self.library.read(cx).adjusted_playlist_count(
                 &playlist.id,
                 playlist.track_count,
@@ -1312,14 +1339,19 @@ impl Detail {
         self.withheld.keep_back(&mut self.tracks, rows, &hidden);
     }
 
-    /// Keeps the header count of a playlist not listed in the library in step with `tracks`
-    /// once the whole list is loaded.
+    /// Keeps the header count of a playlist not listed in the library in step with the
+    /// provider's raw count (or loaded rows when higher) minus any rows currently withheld once
+    /// the whole list is loaded.
     fn sync_unlisted_count(&mut self, id: &ItemId, cx: &App) {
         if self.continuation.is_some() || self.library.read(cx).playlist(id).is_some() {
             return;
         }
         if let Some(playlist) = self.playlist.as_mut() {
-            playlist.track_count = self.tracks.len() as u32;
+            playlist.track_count = unlisted_track_count(
+                self.provider_track_count,
+                self.tracks.len(),
+                self.withheld.len(),
+            );
             self.header = Some(playlist_header(playlist));
         }
     }
@@ -1330,7 +1362,12 @@ impl Detail {
         let Some(playlist) = self.playlist.as_ref() else {
             return;
         };
-        let (fresh, complete) = complete_playlist_snapshot(playlist, &self.tracks, &self.withheld);
+        let (fresh, complete) = complete_playlist_snapshot(
+            playlist,
+            self.provider_track_count,
+            &self.tracks,
+            &self.withheld,
+        );
         self.library.update(cx, |library, cx| {
             library.sync_playlist_tracks(&fresh, Some(&complete), cx);
         });
@@ -1405,6 +1442,7 @@ impl Detail {
                 }
                 self.header = Some(header);
                 self.album = Some(detail.album.clone());
+                self.provider_track_count = None;
                 self.tracks = detail
                     .tracks
                     .iter()
@@ -1426,6 +1464,7 @@ impl Detail {
                     .continuation
                     .is_none()
                     .then_some(detail.tracks.as_slice());
+                self.provider_track_count = Some(playlist.track_count);
                 playlist.track_count = self.library.read(cx).adjusted_playlist_count(
                     &playlist.id,
                     playlist.track_count,
@@ -1464,6 +1503,7 @@ impl Detail {
         self.kind = None;
         self.album = None;
         self.playlist = None;
+        self.provider_track_count = None;
         self.tracks.clear();
         self.withheld = Withheld::default();
         self.continuation = None;
@@ -1629,16 +1669,30 @@ pub(crate) fn edited(event: &LibraryEvent) -> Option<&ItemId> {
     }
 }
 
+/// The unadjusted track count for a completed playlist: preserves a higher count reported by
+/// the provider when the parser skipped non-song rows, while letting the count grow if
+/// continuation pages delivered more rows than initially reported.
+fn complete_track_count(raw_track_count: Option<u32>, complete_len: usize) -> u32 {
+    raw_track_count.unwrap_or(0).max(complete_len as u32)
+}
+
+/// The displayed track count for a completed playlist not listed in the library, subtracting
+/// currently withheld rows once from the unadjusted total.
+fn unlisted_track_count(raw_track_count: Option<u32>, shown: usize, withheld: usize) -> u32 {
+    complete_track_count(raw_track_count, shown + withheld).saturating_sub(withheld as u32)
+}
+
 /// Builds the unadjusted playlist snapshot and full track list for syncing once the final
 /// continuation page arrives, including rows still held back on the page.
 fn complete_playlist_snapshot<'a>(
     playlist: &Playlist,
+    raw_track_count: Option<u32>,
     shown: &'a [Track],
     withheld: &Withheld,
 ) -> (Playlist, Cow<'a, [Track]>) {
     let complete = withheld.complete(shown);
     let mut fresh = playlist.clone();
-    fresh.track_count = complete.len() as u32;
+    fresh.track_count = complete_track_count(raw_track_count, complete.len());
     (fresh, complete)
 }
 
@@ -1947,7 +2001,7 @@ mod tests {
         let mut page = playlist(true);
         page.track_count = 3;
 
-        let (fresh, complete) = complete_playlist_snapshot(&page, &shown, &withheld);
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(7), &shown, &withheld);
         assert_eq!(fresh.track_count, 7);
         assert_eq!(
             names(&complete),
@@ -1959,12 +2013,83 @@ mod tests {
 
         // Once nothing is withheld, `complete` borrows `shown` directly.
         withheld.restore(&mut shown, &set(&["h1", "h2", "b"]));
-        let (fresh, complete) = complete_playlist_snapshot(&page, &shown, &withheld);
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(7), &shown, &withheld);
         assert!(matches!(complete, Cow::Borrowed(_)));
         assert_eq!(fresh.track_count, 7);
         assert_eq!(
             names(&complete),
             ["A", "H1", "B", "C", "H2", "D", "H1-copy"]
         );
+    }
+
+    #[test]
+    fn complete_playlist_snapshot_preserves_reported_total_when_parser_skips_a_row() {
+        let row = |index: usize| Track {
+            id: Some(TrackId::from(format!("t-{index}"))),
+            name: format!("Song {index}"),
+            ..Default::default()
+        };
+        let mut withheld = Withheld::default();
+        let mut shown: Vec<Track> = (0..101).map(row).collect();
+
+        // Provider reported 102 total, while the parser skipped one non-song row leaving 101.
+        let mut page = playlist(true);
+        page.track_count = 102;
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(102), &shown, &withheld);
+        assert_eq!(complete.len(), 101);
+        assert_eq!(fresh.track_count, 102);
+
+        // With two rows withheld, the page shows an adjusted count of 100 while the snapshot
+        // still reports the raw 102 so `sync_playlist_tracks` does not subtract twice.
+        let held: HashSet<TrackId> = [TrackId::from("t-1"), TrackId::from("t-100")]
+            .into_iter()
+            .collect();
+        withheld.hold(&mut shown, &held);
+        page.track_count = 100;
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(102), &shown, &withheld);
+        assert_eq!(shown.len(), 99);
+        assert_eq!(withheld.len(), 2);
+        assert_eq!(complete.len(), 101);
+        assert_eq!(fresh.track_count, 102);
+        assert_eq!(
+            unlisted_track_count(Some(102), shown.len(), withheld.len()),
+            100
+        );
+        assert_eq!(unlisted_track_count(Some(102), 101, 0), 102);
+    }
+
+    #[test]
+    fn complete_playlist_snapshot_allows_count_to_grow_past_initial_report() {
+        let row = |index: usize| Track {
+            id: Some(TrackId::from(format!("t-{index}"))),
+            name: format!("Song {index}"),
+            ..Default::default()
+        };
+        let mut withheld = Withheld::default();
+        let mut shown: Vec<Track> = (0..7).map(row).collect();
+        let held: HashSet<TrackId> = [TrackId::from("t-1"), TrackId::from("t-5")]
+            .into_iter()
+            .collect();
+        withheld.hold(&mut shown, &held);
+
+        // Initial page reported 5 raw tracks (adjusted to 3), then continuations brought 7.
+        let mut page = playlist(true);
+        page.track_count = 3;
+        let (fresh, complete) = complete_playlist_snapshot(&page, Some(5), &shown, &withheld);
+        assert_eq!(complete.len(), 7);
+        assert_eq!(fresh.track_count, 7);
+        assert_eq!(
+            unlisted_track_count(Some(5), shown.len(), withheld.len()),
+            5
+        );
+
+        // A provider that reported 0 initially also grows to the loaded total.
+        let (fresh, _) = complete_playlist_snapshot(&page, Some(0), &shown, &withheld);
+        assert_eq!(fresh.track_count, 7);
+        assert_eq!(
+            unlisted_track_count(Some(0), shown.len(), withheld.len()),
+            5
+        );
+        assert_eq!(unlisted_track_count(None, shown.len(), withheld.len()), 5);
     }
 }

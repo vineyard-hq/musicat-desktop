@@ -31,6 +31,7 @@ toast-playlist-conflict = This playlist changed somewhere else, so your change w
 toast-playlist-changed-elsewhere = This playlist changed somewhere else
 toast-playlist-gone = This playlist no longer exists
 toast-playlist-busy = Another change is still running
+toast-playlist-quit-pending = Musicat stayed open to finish saving playlist changes. Try quitting again later.
 toast-playlist-load-before-removing = Load the full playlist before removing tracks
 toast-playlist-signed-out = Sign in to change playlists
 toast-guest-refused = Sign in to your { $name } account to do that
