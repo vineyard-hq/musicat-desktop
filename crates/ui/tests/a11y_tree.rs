@@ -701,9 +701,11 @@ async fn glance_card_keeps_its_title_as_name(cx: &mut TestAppContext) {
     });
     let lines = rendered(&lines, "glance-card");
     assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("role=Button") && line.contains("name=Some(\"Abbey Road\")")),
+        lines.iter().any(|line| {
+            line.contains("role=Button")
+                && line.contains("name=Some(\"Abbey Road\")")
+                && line.contains("description=None")
+        }),
         "a card showing only its cover loses its title for screen readers: {lines:?}"
     );
 }
@@ -726,9 +728,70 @@ async fn playing_glance_card_keeps_its_button_role_and_name(cx: &mut TestAppCont
         lines.iter().any(|line| {
             line.contains("role=Button")
                 && line.contains("name=Some(\"Abbey Road\")")
+                && line.contains("description=Some(\"Now playing\")")
                 && line.contains("click=true")
         }),
-        "a playing glance card loses its button role, title or click action: {lines:?}"
+        "a playing glance card loses its button role, title, playing state or click action: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn playing_glance_card_keeps_caller_aria_description_with_playing_state(
+    cx: &mut TestAppContext,
+) {
+    let lines = open_probe(cx, |window, cx| {
+        let playing = Card::new("playlist", "Mix")
+            .aria_description("Playlist")
+            .glance()
+            .play(true, |_, _, _| {})
+            .press(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let idle = Card::new("playlist", "Mix")
+            .aria_description("Playlist")
+            .glance()
+            .play(false, |_, _, _| {})
+            .press(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let regular = Card::new("album", "Abbey Road")
+            .aria_description("The Beatles")
+            .play(true, |_, _, _| {})
+            .press(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        [
+            snapshot("glance-playing", &playing),
+            snapshot("glance-idle", &idle),
+            snapshot("regular-playing", &regular),
+        ]
+        .join("\n")
+    });
+    let lines = rendered(&lines, "glance-playing-description");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [playing, idle, regular] = lines[..] else {
+        panic!("expected one line per card variant: {lines:?}");
+    };
+    assert!(
+        playing.contains("role=Button")
+            && playing.contains("name=Some(\"Mix\")")
+            && playing.contains("description=Some(\"Playlist, Now playing\")")
+            && playing.contains("click=true"),
+        "a playing glance card drops its caller description or playing state: {playing}"
+    );
+    assert!(
+        idle.contains("role=Button")
+            && idle.contains("name=Some(\"Mix\")")
+            && idle.contains("description=Some(\"Playlist\")")
+            && idle.contains("click=true"),
+        "an idle glance card should not announce playing state: {idle}"
+    );
+    assert!(
+        regular.contains("role=Button")
+            && regular.contains("name=Some(\"Abbey Road\")")
+            && regular.contains("description=Some(\"The Beatles\")")
+            && regular.contains("click=true"),
+        "a regular playing card should leave playing state to its cover play control: {regular}"
     );
 }
 

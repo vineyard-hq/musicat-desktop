@@ -428,7 +428,12 @@ impl InteractiveElement for Card {
     }
 }
 
-impl StatefulInteractiveElement for Card {}
+impl StatefulInteractiveElement for Card {
+    fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
 
 impl RenderOnce for Card {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -693,17 +698,16 @@ impl RenderOnce for Card {
         };
 
         // The meta line is an element no reader can reach, so the description or the eyebrow
-        // stands in for it, and the explicit badge is read after them.
-        let about = [
-            description.or_else(|| eyebrow.clone()),
-            explicit.then(|| i18n::lookup("song-explicit", None)),
-            mark.as_ref().map(|(_, label)| label.clone()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|part| part.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+        // stands in for it, followed by any badges and—in glance mode, where no cover play
+        // control is mounted—the playing state.
+        let about = card_description(
+            description,
+            eyebrow.as_ref(),
+            explicit,
+            mark.as_ref().map(|(_, label)| label),
+            glance,
+            playing,
+        );
         let name = title.clone();
         let name_tip = title.clone();
         let title = div()
@@ -939,6 +943,32 @@ fn cover_overlay(glance: bool, playing: bool, has_play: bool) -> CoverOverlay {
     }
 }
 
+/// Builds the card's accessible description from its caption, badges and—in glance mode, where
+/// no cover play control is mounted—its playing state.
+fn card_description(
+    description: Option<SharedString>,
+    eyebrow: Option<&SharedString>,
+    explicit: bool,
+    mark: Option<&SharedString>,
+    glance: bool,
+    playing: bool,
+) -> String {
+    [
+        description
+            .filter(|text| !text.is_empty())
+            .or_else(|| eyebrow.cloned()),
+        explicit.then(|| i18n::lookup("song-explicit", None)),
+        mark.cloned(),
+        (glance && playing).then(|| i18n::lookup("queue-now-playing", None)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .map(|part| part.to_string())
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// The play control's node in the accessibility tree: a wrapper on the control's bounds with no
 /// mouse listener, so it never takes the pointer, that stays painted while the control under it
 /// is hidden until hover and so keeps the screen reader's click registered.
@@ -993,6 +1023,34 @@ mod tests {
         assert_eq!(cover_overlay(false, true, true), CoverOverlay::PlayControl);
         assert_eq!(cover_overlay(false, false, true), CoverOverlay::PlayControl);
         assert_eq!(cover_overlay(false, true, false), CoverOverlay::None);
+    }
+
+    #[test]
+    fn glance_card_description_announces_playing_state_only_while_playing() {
+        let album = SharedString::from("Album");
+        assert_eq!(
+            card_description(None, None, false, None, true, true),
+            "Now playing"
+        );
+        assert_eq!(
+            card_description(Some(album.clone()), None, false, None, true, true),
+            "Album, Now playing"
+        );
+        assert_eq!(
+            card_description(Some(SharedString::from("")), None, false, None, true, true),
+            "Now playing"
+        );
+        assert_eq!(
+            card_description(Some(album.clone()), None, false, None, true, false),
+            "Album"
+        );
+        assert_eq!(card_description(None, None, false, None, true, false), "");
+        // Regular cards mount a cover play button that announces pause or stop, so the card
+        // itself keeps only its own caption.
+        assert_eq!(
+            card_description(Some(album), None, false, None, false, true),
+            "Album"
+        );
     }
 
     #[gpui::test]
