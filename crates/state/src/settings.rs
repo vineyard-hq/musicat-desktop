@@ -1052,6 +1052,9 @@ struct StateValues {
     /// Stable random anonymous UUID v4 retained per installation for Musicat playback sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_device_id: Option<String>,
+    /// Whether the tag editor puts back the dates of the files it rewrites, as the listener
+    /// last left its checkbox.
+    keep_tag_dates: bool,
 }
 
 impl Default for StateValues {
@@ -1086,6 +1089,7 @@ impl Default for StateValues {
             theme_variants: HashMap::new(),
             picks: Vec::new(),
             sync_device_id: None,
+            keep_tag_dates: false,
         }
     }
 }
@@ -2901,6 +2905,16 @@ impl AppSettings {
         }
         self.values.silenced_requirements.push(slug.to_owned());
         self.schedule_save(cx);
+    }
+
+    /// Whether a tag edit leaves the modification time of the files it rewrites as it was.
+    pub fn keep_tag_dates(&self) -> bool {
+        self.state.keep_tag_dates
+    }
+
+    pub fn set_keep_tag_dates(&mut self, keep: bool, cx: &mut Context<Self>) {
+        self.state.keep_tag_dates = keep;
+        self.schedule_state_save(cx);
     }
 
     pub fn set_startup(&mut self, screen: impl Into<String>, cx: &mut Context<Self>) {

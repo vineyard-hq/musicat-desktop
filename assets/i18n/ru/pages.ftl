@@ -194,3 +194,4 @@ tags-composer = Композитор
 tags-publisher = Издатель
 tags-isrc = ISRC
 tags-comment = Комментарий
+tags-keep-dates = Сохранить дату файла

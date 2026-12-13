@@ -190,3 +190,4 @@ tags-composer = Kompozytor
 tags-publisher = Wydawca
 tags-isrc = ISRC
 tags-comment = Komentarz
+tags-keep-dates = Zachowaj datę pliku

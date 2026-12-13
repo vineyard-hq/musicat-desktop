@@ -657,7 +657,7 @@ impl MusicApi for LocalClient {
             })
             .cloned()
             .collect();
-        albums.sort_by_key(|album| std::cmp::Reverse(album.year));
+        albums.sort_by_key(|album| std::cmp::Reverse(album.release_date));
         Ok(Artist {
             upcoming_release: None,
             name: artist.name,
@@ -701,7 +701,7 @@ impl MusicApi for LocalClient {
             .filter(|album| guested.contains(album.id.as_str()) && !credits(&album.artist_refs))
             .cloned()
             .collect();
-        appears_on.sort_by_key(|album| std::cmp::Reverse(album.year));
+        appears_on.sort_by_key(|album| std::cmp::Reverse(album.release_date));
         Ok(ArtistCatalogue {
             appears_on,
             ..ArtistCatalogue::default()
@@ -998,7 +998,7 @@ impl MusicApi for LocalClient {
                     also_like.push(album.clone());
                 }
             }
-            also_like[from..].sort_by_key(|album| std::cmp::Reverse(album.year));
+            also_like[from..].sort_by_key(|album| std::cmp::Reverse(album.release_date));
         }
         Ok(AlbumCatalogue {
             also_like,
@@ -1454,25 +1454,61 @@ impl TagEditing for LocalClient {
         tags::read(path)
     }
 
-    async fn set_track_tags(&self, track_id: &str, updated: TrackTags) -> Result<()> {
+    async fn set_track_tags(
+        &self,
+        track_id: &str,
+        updated: TrackTags,
+        keep_dates: bool,
+    ) -> Result<()> {
         let track_id = self.current_id(track_id);
         let path = wire::path_from_track_id(&track_id)
             .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
-        let date_changed = tags::read(path)?.date != updated.date;
-        let album_tracks = date_changed.then(|| self.album_track_paths(&track_id));
-
-        tags::write(path, &updated)?;
-        let mut written = vec![path.to_path_buf()];
-        if let Some(album_tracks) = album_tracks {
-            for sibling in album_tracks.into_iter().filter(|sibling| sibling != path) {
-                tags::write_date(&sibling, &updated.date)?;
-                written.push(sibling);
+        let _saving = tags::saving();
+        let plan = tags::Plan::of(path, &updated, keep_dates)?;
+        // A link to this file reads the same tags, so it sits in the same album and is found
+        // there whatever the edit changed.
+        let album_tracks = self.album_track_paths(&track_id);
+        // The album's other files take the date before this one is saved, so a save that fails
+        // part way leaves this file's date as it was, and trying the same save again still sees
+        // the date change and carries it to every file.
+        // A sibling that is this file through a symbolic or a hard link would save it early, so
+        // it is left to the save of the file itself, and counts as written once that succeeds.
+        let file = |path: &Path| tags::identity(path).ok().map(|identity| identity.file);
+        let target = file(path);
+        let (aliases, siblings): (Vec<_>, Vec<_>) = album_tracks
+            .into_iter()
+            .filter(|sibling| sibling != path)
+            .partition(|sibling| target.is_some() && file(sibling) == target);
+        let siblings = match plan.date_changed {
+            true => siblings,
+            false => Vec::new(),
+        };
+        if !siblings.is_empty() {
+            tags::check_writable(path)?;
+        }
+        let mut written = Vec::new();
+        let mut saved = Ok(());
+        for sibling in siblings {
+            if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
+                saved = Err(error);
+                break;
+            }
+            written.push(sibling);
+        }
+        if saved.is_ok() {
+            saved = tags::write_planned(path, &updated, plan);
+            if saved.is_ok() {
+                written.push(path.to_path_buf());
+                // the file a link names may sit in the index under another album
+                written.extend(std::fs::canonicalize(path).ok().filter(|real| real != path));
+                written.extend(aliases);
             }
         }
-        // A file written in place leaves its folder's time alone, so the next scan would trust
-        // the old tags. Dropping the rows here is what makes it read them again.
+        // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
+        // would trust the old tags. Dropping the rows of every file written, even when a later
+        // one failed, is what makes it read them again.
         self.index.forget(&written);
-        Ok(())
+        saved
     }
 }
 
@@ -1483,6 +1519,9 @@ impl FileDeletion for LocalClient {
         let path = wire::path_from_track_id(&track_id)
             .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
 
+        // a tag save under way would move its copy back over the deleted file, so the delete
+        // waits for it
+        let _saving = tags::saving();
         // a file that cannot be found may sit on an unplugged drive, so its references stay
         std::fs::remove_file(path).with_context(|| format!("cannot delete {}", path.display()))?;
         self.store.forget_track(&self.aliases(&track_id, false))
@@ -2410,22 +2449,23 @@ mod tests {
             id: Some(ItemId::local("artist")),
             channel: false,
         };
-        let album = |id: &str, name: &str, year: i32| Album {
+        let album = |id: &str, name: &str, date: &str| Album {
             id: ItemId::local(id),
             name: name.to_owned(),
             artist_refs: vec![artist.clone()],
-            year,
+            release_date: music::ReleaseDate::parse(date),
             ..Album::default()
         };
         // the scan lists albums by name
         let scanned = Scanned {
             tracks: vec![],
             albums: vec![
-                album("a", "Alpha", 2001),
-                album("b", "Beta", 2019),
-                album("c", "Gamma", 0),
-                album("d", "Delta", 2010),
-                album("e", "Epsilon", 2019),
+                album("a", "Alpha", "2001"),
+                album("b", "Beta", "2019-03-01"),
+                album("c", "Gamma", ""),
+                album("d", "Delta", "2010"),
+                album("e", "Epsilon", "2019-11-02"),
+                album("f", "Zeta", "2010"),
             ],
             portraits: HashMap::new(),
             banners: HashMap::from([(
@@ -2450,16 +2490,17 @@ mod tests {
             page.banner.as_deref(),
             Some("file:///music/Artist/banner.jpg")
         );
-        // the same year keeps name order, and an album without a year goes last
+        // a full date orders releases of one year, the same date keeps name order, and an album
+        // without a date goes last
         assert_eq!(
             names(&page.albums),
-            ["Beta", "Epsilon", "Delta", "Alpha", "Gamma"]
+            ["Epsilon", "Beta", "Delta", "Zeta", "Alpha", "Gamma"]
         );
 
         let more_by = client.album_catalogue("d", None).await.unwrap();
         assert_eq!(
             names(&more_by.also_like),
-            ["Beta", "Epsilon", "Alpha", "Gamma"]
+            ["Epsilon", "Beta", "Zeta", "Alpha", "Gamma"]
         );
     }
 

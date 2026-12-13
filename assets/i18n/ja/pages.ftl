@@ -176,3 +176,4 @@ tags-composer = 作曲者
 tags-publisher = 発行元
 tags-isrc = ISRC
 tags-comment = コメント
+tags-keep-dates = ファイルの日付を保持

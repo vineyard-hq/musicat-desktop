@@ -181,3 +181,4 @@ tags-composer = Compositore
 tags-publisher = Editore
 tags-isrc = ISRC
 tags-comment = Commento
+tags-keep-dates = Mantieni data del file

@@ -175,6 +175,7 @@ tags-composer = Komposer
 tags-publisher = Penerbit
 tags-isrc = ISRC
 tags-comment = Komentar
+tags-keep-dates = Pertahankan tanggal file
 
 album-disc = Disk { $number }
 powerbar-queue = Antrekan

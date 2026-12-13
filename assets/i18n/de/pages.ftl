@@ -182,6 +182,7 @@ tags-composer = Komponist
 tags-publisher = Label
 tags-isrc = ISRC
 tags-comment = Kommentar
+tags-keep-dates = Dateidatum beibehalten
 
 # New releases
 releases-eyebrow = Von Künstlern, denen du folgst

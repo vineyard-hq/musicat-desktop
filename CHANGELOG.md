@@ -63,6 +63,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `"frame_cap"` under `appearance` in settings.json caps how many frames a second Sonora draws from the next start, to spare the GPU on a high refresh rate display, such as `"frame_cap": 120`.
 - Listens sent to ListenBrainz from a streaming service name the service and link to the song on it, and every listen carries the credited artists, the track and disc number and the MusicBrainz release group and track when they are known.
 - Opening an M3U or M3U8 playlist file plays the music files it lists, and dropping one on the queue queues them all. Sonora shows up in Open With for playlist files as well. Dropping a folder on the queue adds all the music files directly inside it.
+- Keep a file's date when editing its tags, so it holds its place.
 
 ### Changed
 
@@ -186,6 +187,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Play button on a search result now responds to accessibility actions directly, without needing a mouse hover first.
 - Song favorite buttons can be toggled with accessibility controls without hovering over the row first.
 - The heart on an album no longer shows its old tooltip after you favorite or un-favorite the album.
+- Local releases sort by their full tagged date, not only the year.
+- Editing the tags of the playing song no longer makes it skip or blip, except for a file with several hard links or one another account owns.
 
 ## [0.52.0] - 2026-12-05
 

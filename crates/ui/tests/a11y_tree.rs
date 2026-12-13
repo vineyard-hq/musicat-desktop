@@ -464,6 +464,24 @@ async fn checkbox_takes_a_name_without_a_label(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn checkbox_with_a_focus_handle_is_reached_by_the_keyboard(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let focus = cx.focus_handle();
+        let element = Checkbox::new("keep-dates", true)
+            .label("Keep file date")
+            .focus(&focus)
+            .render(window, cx)
+            .into_element();
+        snapshot("focusable-checkbox", &element)
+    });
+    let lines = rendered(&lines, "focusable-checkbox");
+    assert!(
+        lines.iter().any(|line| line.contains("focus=true")),
+        "checkbox given a focus handle cannot take focus, keyboard users cannot reach it: {lines:?}"
+    );
+}
+
+#[gpui::test]
 async fn radio_names_the_option_it_marks(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = Radio::new("quality-high", true)
