@@ -6,8 +6,8 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, FontWeight, Global, MouseButton,
-    Pixels, Point, ScrollEvent, SharedString, StyleRefinement, Subscription, Window, WindowId,
-    anchored, deferred, div, point, px,
+    Pixels, Point, ScrollEvent, SharedString, StyleRefinement, Subscription, WeakEntity, Window,
+    WindowId, anchored, deferred, div, point, px,
 };
 
 use crate::button::Button;
@@ -166,6 +166,16 @@ impl EscapeGuard {
     }
 }
 
+/// Lives in a modal's element state for as long as the modal is drawn.
+struct Drawn;
+
+/// The modals currently drawn in each window, kept as weak handles to their element state so a
+/// modal that stops rendering drops out automatically.
+#[derive(Default)]
+struct OpenModals(Vec<(WindowId, WeakEntity<Drawn>)>);
+
+impl Global for OpenModals {}
+
 #[derive(Default)]
 struct Bars(HashMap<ElementId, Entity<Scrollbar>>);
 
@@ -278,6 +288,16 @@ impl Modal {
         };
         bar.read(cx).scroll().set_offset(Point::default());
     }
+
+    /// Whether any modal is currently drawn in `window`, with or without a focus handle.
+    pub fn any_open(window: &Window, cx: &App) -> bool {
+        let window = window.window_handle().window_id();
+        cx.try_global::<OpenModals>().is_some_and(|open| {
+            open.0
+                .iter()
+                .any(|(at, drawn)| *at == window && drawn.upgrade().is_some())
+        })
+    }
 }
 
 impl Styled for Modal {
@@ -306,12 +326,18 @@ impl RenderOnce for Modal {
             pane,
         } = self;
         let outside = dismiss.clone();
+        let window_id = window.window_handle().window_id();
+        let drawn = window.use_keyed_state(
+            ElementId::NamedChild(Arc::new(id.clone()), "open".into()),
+            cx,
+            |_, _| Drawn,
+        );
+        track_open(window_id, drawn.downgrade(), cx);
         let mark = LATEST.with(|latest| {
             latest.set(latest.get() + 1);
             latest.get()
         });
         if let Some(dismiss) = dismiss.clone() {
-            let window_id = window.window_handle().window_id();
             let guard = window.use_keyed_state(
                 ElementId::NamedChild(Arc::new(id.clone()), "escape".into()),
                 cx,
@@ -594,8 +620,94 @@ fn title_band(id: &ElementId, height: Pixels, window: &mut Window, cx: &mut App)
         .into_any_element()
 }
 
+/// Records `drawn` as an open modal in `window` and prunes any modals that stopped rendering.
+fn track_open(window: WindowId, drawn: WeakEntity<Drawn>, cx: &mut App) {
+    let open = cx.default_global::<OpenModals>();
+    open.0.retain(|(_, existing)| existing.upgrade().is_some());
+    if !open
+        .0
+        .iter()
+        .any(|(at, existing)| *at == window && *existing == drawn)
+    {
+        open.0.push((window, drawn));
+    }
+}
+
 /// The corner radius of a large floating surface for a theme radius: `ROUNDING` times it, capped
 /// at what the Rounded setting gives. Dialogs, toasts and notices share it, so they round alike.
 pub fn corners(radius: Pixels) -> Pixels {
     (radius * ROUNDING).min(Rounding::Rounded.radius() * ROUNDING)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::Theme;
+
+    /// Draws up to two focusless modals while `first` and `second` are true.
+    struct Host {
+        first: bool,
+        second: bool,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .when(self.first, |this| {
+                    this.child(Modal::new("clear-history", "Clear history"))
+                })
+                .when(self.second, |this| {
+                    this.child(Modal::new("second-modal", "Second"))
+                })
+        }
+    }
+
+    #[gpui::test]
+    async fn modal_any_open_tracks_focusless_and_stacked_modals(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (host, cx) = cx.add_window_view(|_, _| Host {
+            first: false,
+            second: false,
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| Modal::any_open(window, cx)));
+
+        host.update(cx, |host, cx| {
+            host.first = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| {
+            let has_form = window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains(FORM_CONTEXT));
+            !has_form && Modal::any_open(window, cx)
+        }));
+
+        host.update(cx, |host, cx| {
+            host.second = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| Modal::any_open(window, cx)));
+
+        host.update(cx, |host, cx| {
+            host.second = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| Modal::any_open(window, cx)));
+
+        host.update(cx, |host, cx| {
+            host.first = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| Modal::any_open(window, cx)));
+    }
 }

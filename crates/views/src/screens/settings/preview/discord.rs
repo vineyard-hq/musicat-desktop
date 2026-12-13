@@ -19,7 +19,7 @@ use gpui::{
     Subscription, Window, div, px, relative, rgb, rgba, svg,
 };
 use i18n::t;
-use state::{DiscordBadge, DiscordName, Sonora};
+use state::{DiscordBadge, DiscordName, PlaybackState, Sonora};
 use ui::ActiveTheme as _;
 use ui::Glowing as _;
 use ui::{Artwork, HoverFade, Label, Menu, MenuItem, Picker, Popover, Popovers, Text, tabular};
@@ -125,6 +125,9 @@ type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub(in crate::screens::settings) struct DiscordPreview {
     /// When the card started counting, which settings opening last set.
     since: Cell<Instant>,
+    /// The playback position when the last tick was scheduled, used to detect a parked clock
+    /// while `PlaybackState::Playing` is still reported (such as an in-flight seek).
+    last_position: Cell<Option<Duration>>,
     /// The second-hand that moves the elapsed time on.
     tick: Tick,
     /// Redraws the card once the artist's picture for the badge arrives.
@@ -145,6 +148,7 @@ impl DiscordPreview {
         let portraits = Sonora::global(cx).portraits.clone();
         Self {
             since: Cell::new(Instant::now()),
+            last_position: Cell::new(None),
             tick: Tick::default(),
             _portraits: cx.observe(&portraits, |_, _, cx| cx.notify()),
         }
@@ -153,6 +157,7 @@ impl DiscordPreview {
     /// Settings opened, so the card counts from a new start.
     pub(super) fn opened(&self) {
         self.since.set(Instant::now());
+        self.last_position.set(None);
     }
 }
 
@@ -194,6 +199,7 @@ pub(in crate::screens::settings) fn preview(
     let settings = view.settings.read(cx);
     let playback = view.playback.read(cx);
     let paused = playback.track().is_some() && !playback.wants_playing();
+    let playing = matches!(playback.state(), PlaybackState::Playing);
     let position = playback.track().map(|_| playback.live_position());
     let on = settings.discord_presence();
     let name = settings.discord_name();
@@ -244,13 +250,23 @@ pub(in crate::screens::settings) fn preview(
     let elapsed = state.since.get().elapsed();
     let timing = timing(paused, hidden, sample.duration, position, elapsed);
     // the second-hand keeps step with the clock the card shows
-    let counted = match (hidden, position) {
-        (false, Some(position)) => position,
-        _ => elapsed,
-    };
     if on && !matches!(timing, Timing::Still) {
-        let next = Duration::from_secs(1) - Duration::from_nanos(u64::from(counted.subsec_nanos()));
-        state.tick.after(next, window, cx);
+        if !state.tick.is_pending() {
+            let advancing = clock_advancing(
+                playing,
+                sample.duration,
+                position,
+                state.last_position.get(),
+            );
+            state.last_position.set(match hidden {
+                true => None,
+                false => position,
+            });
+            let next = tick_delay(hidden, position, advancing, elapsed);
+            state.tick.after(next, window, cx);
+        }
+    } else {
+        state.last_position.set(None);
     }
     let art = match hidden || !public_art && !local_art {
         true => None,
@@ -792,6 +808,38 @@ fn timing(
     }
 }
 
+/// Whether `live_position()` is currently advancing rather than parked at a fixed instant
+/// (while loading, paused before state catches up, clamped at track end, or holding a seek).
+fn clock_advancing(
+    playing: bool,
+    duration: Duration,
+    position: Option<Duration>,
+    last_position: Option<Duration>,
+) -> bool {
+    let Some(position) = position else {
+        return false;
+    };
+    playing && (duration.is_zero() || position < duration) && last_position != Some(position)
+}
+
+/// How long until the card's displayed second changes. When the card follows the playback
+/// clock, it aligns to `position`'s next whole second while the clock advances, and uses a
+/// full second while the clock is parked so a fixed sub-second offset never spins.
+fn tick_delay(
+    hidden: bool,
+    position: Option<Duration>,
+    advancing: bool,
+    elapsed: Duration,
+) -> Duration {
+    match (hidden, position) {
+        (false, Some(position)) if advancing => {
+            Duration::from_secs(1) - Duration::from_nanos(u64::from(position.subsec_nanos()))
+        }
+        (false, Some(_)) => Duration::from_secs(1),
+        _ => Duration::from_secs(1) - Duration::from_nanos(u64::from(elapsed.subsec_nanos())),
+    }
+}
+
 /// Time since listening started the way Discord counts it, minutes and seconds both padded.
 fn elapsed_clock(value: Duration) -> String {
     let total = value.as_secs();
@@ -834,6 +882,67 @@ mod tests {
                 elapsed: position,
                 total: Duration::from_secs(180),
             }
+        );
+    }
+
+    #[test]
+    fn parked_playback_clock_waits_one_second_without_spinning() {
+        let near_boundary = Duration::from_millis(12_999);
+        let elapsed = Duration::from_millis(3_250);
+
+        // Advancing playback aligns to the next whole second of live_position().
+        assert!(clock_advancing(
+            true,
+            Duration::from_secs(180),
+            Some(near_boundary),
+            None,
+        ));
+        assert_eq!(
+            tick_delay(false, Some(near_boundary), true, elapsed),
+            Duration::from_millis(1)
+        );
+
+        // Non-playing states park the clock and fall back to a one-second delay.
+        assert!(!clock_advancing(
+            false,
+            Duration::from_secs(180),
+            Some(near_boundary),
+            None,
+        ));
+        assert_eq!(
+            tick_delay(false, Some(near_boundary), false, elapsed),
+            Duration::from_secs(1)
+        );
+
+        // Clamped at track end or stalled across ticks (e.g. seek in flight) is also parked.
+        assert!(!clock_advancing(
+            true,
+            near_boundary,
+            Some(near_boundary),
+            None,
+        ));
+        assert!(!clock_advancing(
+            true,
+            Duration::from_secs(180),
+            Some(near_boundary),
+            Some(near_boundary),
+        ));
+        // Live radio (zero duration) still advances while playing.
+        assert!(clock_advancing(
+            true,
+            Duration::ZERO,
+            Some(near_boundary),
+            None,
+        ));
+
+        // Hidden details or no loaded track stay aligned to elapsed time.
+        assert_eq!(
+            tick_delay(true, Some(near_boundary), false, elapsed),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            tick_delay(false, None, false, elapsed),
+            Duration::from_millis(750)
         );
     }
 }

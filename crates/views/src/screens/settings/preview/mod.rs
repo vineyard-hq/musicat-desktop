@@ -180,6 +180,11 @@ impl Sample {
 }
 
 impl Tick {
+    /// Whether a redraw timer is already scheduled.
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending.get()
+    }
+
     /// Redraws the settings view `wait` from now, or later while the window is in the
     /// background and battery saving caps its frames. A redraw already on its way stands.
     pub(super) fn after(&self, wait: Duration, window: &Window, cx: &mut Context<SettingsView>) {
