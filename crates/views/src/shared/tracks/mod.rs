@@ -1550,6 +1550,10 @@ fn track_origin_tag(
     origin: Option<&Origin>,
 ) -> Option<DragOrigin> {
     let origin = origin?;
+    // Outside songs can only be copied, even while Shift is held.
+    if track.id.as_ref()?.is_outside() {
+        return None;
+    }
     let once = origin.whence != state::Whence::Playlist
         || tracks.iter().filter(|other| other.id == track.id).count() == 1;
     once.then(|| origin_tag(origin)).flatten()
@@ -1652,6 +1656,10 @@ mod tests {
             song(Some("dup"), "Dup A"),
             song(Some("dup"), "Dup B"),
             song(None, "No Id"),
+            Track {
+                id: Some(TrackId::outside("youtube", "external")),
+                ..song(None, "Outside")
+            },
         ];
         let joined = Joined::from(tracks.as_slice());
 
@@ -1669,6 +1677,10 @@ mod tests {
         let duplicated = group_drag_pins(joined, &[1], Some(&origin));
         assert_eq!(duplicated.len(), 1);
         assert!(duplicated[0].origin.is_none());
+
+        let outside = group_drag_pins(joined, &[4], Some(&origin));
+        assert_eq!(outside.len(), 1);
+        assert!(outside[0].origin.is_none());
 
         let collapsed = group_drag_pins(joined, &[3, 0], Some(&origin));
         assert_eq!(collapsed.len(), 1);
