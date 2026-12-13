@@ -1231,6 +1231,31 @@ pub(super) mod tests {
         assert!(!is_draft(Path::new("/music/song.flac")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn keeping_dates_keeps_the_created_time() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("song.flac");
+        flac(&path, &["TITLE=Song"]);
+        let created = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let times = std::os::windows::fs::FileTimesExt::set_created(FileTimes::new(), created);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+
+        let mut tags = read(&path).unwrap();
+        tags.title = "Renamed".to_owned();
+        write(&path, &tags, true).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().created().unwrap(),
+            created
+        );
+    }
+
     #[test]
     fn saving_a_hard_linked_file_changes_every_name() {
         let root = tempfile::tempdir().unwrap();
