@@ -6877,6 +6877,9 @@ impl Playback {
         // the queue an outside song plays in is the account's, and it goes with the account
         self.outside_task = None;
         retire(self.outside_engine.take().map(|engine| engine.player));
+        // A pending pin or collection lookup belongs to the departing queue even
+        // when a local file keeps the audio device open across sign-out.
+        self.enqueue = None;
         // a check of the saved queue still out belongs to the account going
         self.vetting = None;
         self.unvetted = false;
@@ -6892,7 +6895,6 @@ impl Playback {
             self.fetch = None;
             self.sought = None;
             self.warm = None;
-            self.enqueue = None;
             self.suggest = None;
             self.seeded = None;
             self.leave_station();

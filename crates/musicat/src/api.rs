@@ -594,7 +594,7 @@ impl AccountApi {
         let Some(guest) = &self.0.guest else {
             return primary.await;
         };
-        if music::link::address(query).is_some() {
+        if web_link(query) {
             return primary.await;
         }
         let (primary, extra) = tokio::join!(primary, guest.search(query));
@@ -2022,6 +2022,12 @@ fn fit(text: &str, limit: usize) -> String {
     text.trim().to_owned()
 }
 
+/// A colon in a title can parse as an opaque URL. Only web links bypass blended search.
+fn web_link(query: &str) -> bool {
+    music::link::address(query)
+        .is_some_and(|url| matches!(url.scheme(), "https" | "http") && url.has_host())
+}
+
 /// Whether the API takes `url` as a song's artwork.
 fn artwork(url: &str) -> bool {
     url.encode_utf16().count() <= ARTWORK_LENGTH
@@ -2138,6 +2144,14 @@ fn artist_refs(credits: &[Credited]) -> Vec<ArtistRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colon_separated_searches_still_reach_both_catalogues() {
+        assert!(!web_link("Muse: Uprising"));
+        assert!(!web_link("Artist:Title"));
+        assert!(web_link("https://music.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(web_link("http://example.org/private?query=secret"));
+    }
 
     /// Shared examples exercised against the API's routes in its private CI.
     pub(super) fn desktop_contract() -> serde_json::Value {

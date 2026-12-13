@@ -324,19 +324,12 @@ impl ItemMenu {
                             let addition = addition.clone();
                             item.on_click(move |_, _, cx| {
                                 if held {
-                                    // whole songs, so the Undo puts an outside song back as it was
-                                    library.update(cx, |library, cx| match &addition {
-                                        Addition::Songs(songs) => library
-                                            .remove_songs_from_playlist(
-                                                playlist.id.clone(),
-                                                songs.clone(),
-                                                cx,
-                                            ),
-                                        _ => library.remove_tracks_from_playlist(
+                                    library.update(cx, |library, cx| {
+                                        library.remove_selection_from_playlist(
                                             playlist.id.clone(),
-                                            track_ids.clone(),
+                                            &track_ids,
                                             cx,
-                                        ),
+                                        )
                                     });
                                     return;
                                 }
