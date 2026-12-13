@@ -1,11 +1,15 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, Global, Render, SharedString, Window, div};
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable as _, Global, Render, SharedString, Window, div,
+};
 use i18n::t;
+use input::CHECKLIST_CONTEXT;
 use music::{Track, TrackTags};
 use state::{AppSettings, Io, Sonora, TagState, Tags};
 use ui::{
-    ActiveTheme as _, Button, Checkbox, Form, Input, Modal, ModalFocus, NextField, TabBar, Text,
+    Activate, ActiveTheme as _, Button, Checkbox, Form, Input, Modal, ModalFocus, NextField,
+    PreviousField, TabBar, Text,
 };
 
 use crate::shared::overlay::Overlay;
@@ -224,6 +228,9 @@ pub(crate) struct TagEditor {
     sheet: Sheet,
     filled: bool,
     focus: ModalFocus,
+    /// The "Keep file date" checkbox, which sits in the dialog's footer and comes after the
+    /// fields when Tab walks them.
+    keep_dates: FocusHandle,
 }
 
 struct Installed(Entity<TagEditor>);
@@ -254,6 +261,7 @@ impl TagEditor {
                     sheet: Sheet::Song,
                     filled: false,
                     focus: ModalFocus::new(cx),
+                    keep_dates: cx.focus_handle(),
                 }
             });
             cx.set_global(Installed(editor));
@@ -363,8 +371,8 @@ impl TagEditor {
         .name(t!("tags-edit-title"))
     }
 
-    /// The fields of the sheet on show as one form, so Tab walks them in order. Enter and Escape go
-    /// on to the dialog around it.
+    /// The fields of the sheet on show as one form, so Tab walks them in order and then reaches
+    /// the "Keep file date" checkbox. Enter and Escape go on to the dialog around it.
     fn form(&self, cx: &Context<Self>) -> Form {
         self.sheet
             .rows()
@@ -376,6 +384,7 @@ impl TagEditor {
                 })),
                 Row::Names(credit) => form.fields(self.name_fields(*credit, cx)),
             })
+            .placed([self.keep_dates.clone()])
     }
 
     /// The fields of `credit`, one per name, with a button to add another beside the label and
@@ -416,17 +425,33 @@ impl TagEditor {
             .collect()
     }
 
-    /// Puts the caret in the first field of the sheet on show, for a Tab pressed while the dialog
-    /// itself holds the focus.
-    fn focus_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let first = match self.sheet.rows().first() {
-            Some(Row::Fields(fields)) => fields.first().map(|field| &self.inputs[field.slot()]),
-            Some(Row::Names(credit)) => self.names[credit.slot()].first(),
-            None => None,
-        };
-        if let Some(first) = first {
-            first.update(cx, |input, cx| input.focus(window, cx));
-        }
+    /// Flips whether a save keeps the files' own dates.
+    fn toggle_keep_dates(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| {
+            let keep = settings.keep_tag_dates();
+            settings.set_keep_tag_dates(!keep, cx)
+        })
+    }
+
+    /// The order Tab walks: the fields of the sheet on show, then the "Keep file date" checkbox.
+    /// The form steps through it from a field; the dialog steps through it from the checkbox,
+    /// which sits outside the form, or from the dialog itself.
+    fn tab_order(&self, cx: &App) -> Vec<FocusHandle> {
+        self.sheet
+            .rows()
+            .iter()
+            .flat_map(|row| match row {
+                Row::Fields(fields) => fields
+                    .iter()
+                    .map(|field| self.inputs[field.slot()].read(cx).focus_handle(cx))
+                    .collect::<Vec<_>>(),
+                Row::Names(credit) => self.names[credit.slot()]
+                    .iter()
+                    .map(|input| input.read(cx).focus_handle(cx))
+                    .collect(),
+            })
+            .chain([self.keep_dates.clone()])
+            .collect()
     }
 }
 
@@ -466,8 +491,10 @@ impl Render for TagEditor {
             .absolute()
             .inset_0()
             .on_action(cx.listener(|this, _: &NextField, window, cx| {
-                cx.stop_propagation();
-                this.focus_first(window, cx);
+                ui::step_focus(&this.tab_order(cx), 1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousField, window, cx| {
+                ui::step_focus(&this.tab_order(cx), -1, window, cx);
             }))
             .child(
                 Modal::new("tag-editor", t!("tags-edit-title"))
@@ -491,13 +518,15 @@ impl Render for TagEditor {
                         )
                     })
                     .aside(
+                        // space ticks it rather than going on to play or pause, and enter saves
                         Checkbox::new("keep-tag-dates", keep_dates)
                             .label(t!("tags-keep-dates"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.update(cx, |settings, cx| {
-                                    settings.set_keep_tag_dates(!keep_dates, cx)
-                                })
-                            })),
+                            .focus(&self.keep_dates)
+                            .key_context(CHECKLIST_CONTEXT)
+                            .on_action(
+                                cx.listener(|this, _: &Activate, _, cx| this.toggle_keep_dates(cx)),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_keep_dates(cx))),
                     )
                     .action(
                         Button::new("cancel-tag-edit")
