@@ -557,6 +557,45 @@ async fn ensure_destination(
     Ok(false)
 }
 
+/// The destination write succeeded even though removing the source failed.
+/// Its old Undo hold must not delete the newly acknowledged copy.
+#[derive(Debug)]
+struct MoveAdded {
+    playlist: ItemId,
+    track: TrackId,
+}
+
+impl std::fmt::Display for MoveAdded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("destination saved but source removal failed")
+    }
+}
+
+/// A destination read alone does not supersede a pending removal if the source rejects the move.
+async fn transfer_song(
+    playlist: &ItemId,
+    track: &TrackId,
+    destination: impl Future<Output = anyhow::Result<bool>>,
+    ensure_unique: impl Future<Output = anyhow::Result<()>>,
+    repeats: bool,
+    remove_source: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<bool> {
+    let present = destination.await?;
+    if present && !repeats {
+        ensure_unique.await?;
+    }
+    if let Err(error) = remove_source.await {
+        if present && repeats {
+            return Err(error);
+        }
+        return Err(error.context(MoveAdded {
+            playlist: playlist.clone(),
+            track: track.clone(),
+        }));
+    }
+    Ok(present)
+}
+
 /// State of the source after a concurrent edit defeated a move.
 #[derive(Debug)]
 struct MoveRecovery {
@@ -4992,8 +5031,7 @@ impl Library {
         leaving: Leaving,
         cx: &mut Context<Self>,
     ) {
-        // The playlist task serializes writes. Leave the hold alone until the source
-        // change succeeds so a refused or failed move cannot cancel a removal.
+        // Only holds predating this move can be superseded by a destination write.
         let before = self.held_rows.next;
         let restore = self.held_rows.can_restore(
             &playlist_id,
@@ -5041,22 +5079,26 @@ impl Library {
                         ),
                     )
                 };
-                let mut present = ensure().await?;
-                // Where writes deduplicate, close the gap between the membership
-                // read and the source deletion without adding a second copy.
-                if present && !client.playlist_repeats() {
+                let mut present = transfer_song(
+                    &target,
+                    &track,
+                    ensure(),
                     client
-                        .add_tracks_to_playlist(target.as_str(), std::slice::from_ref(&track_text))
-                        .await?;
-                }
-                if let Some(from) = &from {
-                    client
-                        .remove_track_from_playlist(from.as_str(), &track_text)
-                        .await?;
-                }
-                if unlike {
-                    client.set_track_saved(&track_text, false).await?;
-                }
+                        .add_tracks_to_playlist(target.as_str(), std::slice::from_ref(&track_text)),
+                    client.playlist_repeats(),
+                    async {
+                        if let Some(from) = &from {
+                            client
+                                .remove_track_from_playlist(from.as_str(), &track_text)
+                                .await?;
+                        }
+                        if unlike {
+                            client.set_track_saved(&track_text, false).await?;
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
                 if present && (from.is_some() || unlike) {
                     present = verify_move(ensure(), async {
                         match &from {
@@ -6610,6 +6652,7 @@ impl Library {
                             && invalidated.len() == 1
                             && !error.is::<music::PartialAddition>()
                             && !error.is::<MoveRecovery>()
+                            && !error.is::<MoveAdded>()
                         {
                             Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
                             if let Some(id) = invalidated.into_iter().next() {
@@ -6635,6 +6678,12 @@ impl Library {
                                     None => "toast-playlist-failed",
                                 }
                             };
+                            let moved = error.downcast_ref::<MoveAdded>();
+                            let key = if moved.is_some() {
+                                "toast-move-added"
+                            } else {
+                                key
+                            };
                             Toasts::show(Outcome::Failed, key, cx);
                             if let Some(present) = error.downcast_ref::<AlreadyPresent>()
                                 && let [id] = invalidated.as_slice()
@@ -6643,13 +6692,20 @@ impl Library {
                             }
                             // Only cancel holds for songs the provider confirmed, even if
                             // a later song in the same addition was refused.
-                            if let Some(added) = error.downcast_ref::<music::PartialAddition>()
+                            let confirmed = if let Some(added) = moved {
+                                Some((&added.playlist, std::slice::from_ref(&added.track)))
+                            } else if let Some(added) =
+                                error.downcast_ref::<music::PartialAddition>()
                                 && let [id] = invalidated.as_slice()
                             {
-                                this.forget_replaced_rows(id, &added.0, before, cx);
+                                Some((id, added.0.as_slice()))
+                            } else {
+                                None
+                            };
+                            if let Some((id, tracks)) = confirmed {
+                                this.forget_replaced_rows(id, tracks, before, cx);
                                 this.contents.remove(id);
                                 this.reading.remove(id);
-                                this.retry_playlists(shelf, cx);
                             }
                             // Keep known failures in place. An interrupted response may
                             // follow a committed write, so read again without replaying it.
@@ -6659,6 +6715,8 @@ impl Library {
                                     this.contents.remove(id);
                                     this.reading.remove(id);
                                 }
+                            }
+                            if uncertain || confirmed.is_some() {
                                 this.retry_playlists(shelf, cx);
                             }
                             let partial = error.downcast_ref::<music::PartialRemoval>();
@@ -8419,6 +8477,43 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn failed_source_removal_protects_only_acknowledged_destination_writes() {
+        let id = ItemId::provider("target");
+        let [a, b] = ["a", "b"].map(TrackId::from);
+        for (present, repeats) in [(false, true), (true, false), (true, true)] {
+            let mut queue = HeldQueue::default();
+            queue.hold(id.clone(), None, 1, vec![a.clone(), b.clone()], |_| false);
+            let before = queue.next;
+            let error = super::transfer_song(
+                &id,
+                &a,
+                super::ensure_destination(true, async { Ok(present) }, async { Ok(()) }),
+                async { Ok(()) },
+                repeats,
+                async { anyhow::bail!("source refused removal") },
+            )
+            .await
+            .unwrap_err();
+            if let Some(added) = error.downcast_ref::<super::MoveAdded>() {
+                queue.take_back_tracks(
+                    &added.playlist,
+                    1,
+                    std::slice::from_ref(&added.track),
+                    before,
+                    |_| false,
+                );
+            }
+            let writing = queue.start_next_waiting().unwrap();
+            let expected = if present && repeats {
+                vec![a.clone(), b.clone()]
+            } else {
+                vec![b.clone()]
+            };
+            assert_eq!(queue.items[writing].rows, expected);
+        }
     }
 
     #[tokio::test]
