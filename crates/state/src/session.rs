@@ -236,6 +236,7 @@ pub struct Session {
     /// Counts the restores and sign-ins begun, so a sign-out's retry button, which holds the count
     /// it was made at, does nothing once a newer credential may have taken the old one's place.
     sign_ins: u64,
+    signing_out: Option<Task<()>>,
     /// The sign-out retry toast up now, withdrawn when a sign-in or restore begins.
     retry_toast: Option<usize>,
 }
@@ -321,6 +322,7 @@ impl Session {
             libraries_task: None,
             reopened: false,
             sign_ins: 0,
+            signing_out: None,
             retry_toast: None,
         };
         session.keep_spares();
@@ -807,12 +809,7 @@ impl Session {
         if self.awaiting == Some(index) {
             self.cancel_sign_in(cx);
         }
-        let purges = self.purge_account_data(index);
-        self.sign_out_of(index, cx);
-        for forget in purges {
-            drop(self.io.spawn_blocking(forget));
-        }
-        cx.notify();
+        self.prepare_sign_out(index, false, cx);
     }
 
     pub fn switch(&mut self, slug: &str, cx: &mut Context<Self>) {
@@ -1024,10 +1021,11 @@ impl Session {
     }
 
     pub fn is_pending(&self) -> bool {
-        matches!(
-            self.state,
-            SessionState::Restoring | SessionState::Authorizing(_)
-        )
+        self.signing_out.is_some()
+            || matches!(
+                self.state,
+                SessionState::Restoring | SessionState::Authorizing(_)
+            )
     }
 
     /// Tears the live session down and opens the stored sign-in again, after a change to what
@@ -1517,33 +1515,65 @@ impl Session {
         }
     }
 
-    /// Signs out here at once: the kept sign-in is forgotten before anything is sent, so the
-    /// sign-out is complete whether or not the service answers.
+    /// Record the account cleanup before releasing its credentials.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        // the account's kept pages, artist pages and (for Musicat) download indices go with it,
-        // whichever screens this run opened and whether it was signed in, signing back in or
-        // offline: what is asked for from now on is turned away at once, and the rows leave the
-        // disk off the main thread even if removing the keychain entry fails
-        let purges = match self.local_only {
-            true => Vec::new(),
-            false => self
-                .active
-                .or(self.awaiting)
-                .map(|index| self.purge_account_data(index))
-                .unwrap_or_default(),
-        };
-        self.leave(cx);
-        for forget in purges {
-            drop(self.io.spawn_blocking(forget));
+        if !self.local_only
+            && let Some(index) = self.active.or(self.awaiting)
+        {
+            self.prepare_sign_out(index, true, cx);
+        } else {
+            self.leave(cx);
         }
     }
 
-    /// Arms late-write fences for the kept pages, artist cache, and (for Musicat) download
-    /// indices of the account at `index`, returning the blocking SQLite purges to run after the
-    /// session lets go of the account.
-    fn purge_account_data(&self, index: usize) -> Vec<Purge> {
+    /// Keep the session usable if disk failure prevents recording the sign-out.
+    fn prepare_sign_out(&mut self, index: usize, leave: bool, cx: &mut Context<Self>) {
+        if self.signing_out.is_some() {
+            return;
+        }
+        let accounts = self.purge_accounts(index);
         let provider = &self.providers[index];
+        if accounts.is_empty() || !provider.is_musicat_account() {
+            self.finish_sign_out(index, accounts, leave, cx);
+            return;
+        }
         let slug = provider.slug();
+        let scopes = accounts.iter().map(|id| format!("{slug}/{id}")).collect();
+        let database = self.database.clone();
+        let sign_ins = self.sign_ins;
+        let request = self
+            .io
+            .spawn_blocking(move || crate::downloads::arm_accounts(&database, scopes));
+        self.signing_out = Some(cx.spawn(async move |this, cx| {
+            let result = join(request).await;
+            this.update(cx, |this, cx| {
+                this.signing_out = None;
+                cx.notify();
+                if let Err(error) = result {
+                    log::warn!("session: cannot record download cleanup: {error:#}");
+                    Toasts::post(
+                        Toast::new(Outcome::Failed, "toast-sign-out-storage-failed"),
+                        cx,
+                    );
+                    return;
+                }
+                crate::downloads::schedule_purges(&this.io, this.database.clone());
+                if this.sign_ins != sign_ins
+                    || this.purge_accounts(index) != accounts
+                    || (leave && this.active.or(this.awaiting) != Some(index))
+                {
+                    return;
+                }
+                this.finish_sign_out(index, accounts, leave, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Include both the live account and a different stored credential, if present.
+    fn purge_accounts(&self, index: usize) -> Vec<String> {
+        let provider = &self.providers[index];
         let mut accounts = Vec::new();
         if self.active == Some(index)
             && !self.local_only
@@ -1556,21 +1586,34 @@ impl Session {
         {
             accounts.push(stored);
         }
+        accounts
+    }
+
+    fn finish_sign_out(
+        &mut self,
+        index: usize,
+        accounts: Vec<String>,
+        leave: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let slug = self.providers[index].slug();
         let mut purges: Vec<Purge> = Vec::new();
         for account in accounts {
             let scope = format!("{slug}/{account}");
-            purges.push(Box::new(crate::kept_pages::forget(Some(scope.clone()))));
+            purges.push(Box::new(crate::kept_pages::forget(Some(scope))));
             purges.push(Box::new(crate::artist_cache::forget(Some(
                 crate::artist_cache::Scope::of(slug, &account),
             ))));
-            if provider.is_musicat_account() {
-                purges.push(Box::new(crate::downloads::forget_provider(
-                    self.database.clone(),
-                    scope,
-                )));
-            }
         }
-        purges
+        if leave {
+            self.leave(cx);
+        } else {
+            self.sign_out_of(index, cx);
+        }
+        for forget in purges {
+            drop(self.io.spawn_blocking(forget));
+        }
+        cx.notify();
     }
 
     fn leave(&mut self, cx: &mut Context<Self>) {

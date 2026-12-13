@@ -40,12 +40,13 @@ const SYNC_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long a change made in Sonora waits before its playlists are listed again, so a run of
 /// likes or adds costs one listing.
 const SYNC_SETTLE: Duration = Duration::from_secs(5);
-/// How many immediate backoff retries the write drain makes when a pending purge fails
-/// transiently before yielding the blocking thread and leaving the deferred edits queued.
-const PURGE_RETRY_ATTEMPTS: u32 = 4;
-/// Base delay before retrying a write blocked by a transient purge failure.
-const PURGE_RETRY_BASE: Duration = Duration::from_millis(50);
+/// Back off persistent storage failures without occupying a blocking worker between attempts.
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const MAX_RETRY: Duration = Duration::from_secs(30);
 
+/// A recovery scan must not see a new marker before its stamp has advanced. No SQLite work or
+/// foreground account lookup takes this lock.
+static PUBLICATION: Mutex<()> = Mutex::new(());
 /// Only blocking workers acquire this lock. A write already in progress always finishes before
 /// the purge that supersedes it, even when sign-out advances the stamp during the write.
 static DOWNLOAD_IO: Mutex<()> = Mutex::new(());
@@ -57,6 +58,7 @@ struct Fences {
     global_epoch: u64,
     provider_epochs: HashMap<String, u64>,
     recovered: bool,
+    retrying: bool,
     pending: HashMap<PathBuf, PurgeScope>,
 }
 
@@ -81,6 +83,7 @@ impl Fences {
 #[derive(Clone, Serialize, Deserialize)]
 enum PurgeScope {
     Provider(String),
+    Providers(Vec<String>),
     All,
 }
 
@@ -88,24 +91,37 @@ impl PurgeScope {
     fn covers(&self, provider: &str) -> bool {
         match self {
             Self::Provider(own) => own == provider,
+            Self::Providers(owners) => owners.iter().any(|own| own == provider),
             Self::All => true,
+        }
+    }
+
+    fn providers(&self) -> &[String] {
+        match self {
+            Self::All => &[],
+            Self::Provider(provider) => std::slice::from_ref(provider),
+            Self::Providers(providers) => providers,
         }
     }
 
     fn run(&self, database: &Database) -> bool {
         let cleared = (|| -> Result<()> {
             let mut connection = database.open().context("cannot open the downloads list")?;
+            // The journal can only be retired after the WAL commit survives power loss.
+            connection.pragma_update(None, "synchronous", "FULL")?;
             let transaction = connection.transaction()?;
             match self {
-                Self::Provider(provider) => {
-                    transaction.execute(
-                        "DELETE FROM downloads WHERE provider = ?",
-                        params![provider],
-                    )?;
-                    transaction.execute(
-                        "DELETE FROM downloaded_sets WHERE provider = ?",
-                        params![provider],
-                    )?;
+                Self::Providers(_) | Self::Provider(_) => {
+                    for provider in self.providers() {
+                        transaction.execute(
+                            "DELETE FROM downloads WHERE provider = ?",
+                            params![provider],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM downloaded_sets WHERE provider = ?",
+                            params![provider],
+                        )?;
+                    }
                 }
                 Self::All => {
                     transaction.execute("DELETE FROM downloads", [])?;
@@ -344,6 +360,7 @@ pub struct Downloads {
     /// Fetches the tracks of an album or playlist asked for from a menu, which has none to hand.
     fetching: HashMap<ItemId, Task<()>>,
     restore: Option<Task<()>>,
+    clearing: Option<Task<()>>,
     /// The pass rewriting downloads made before their provider kept plain files.
     unsealing: Option<Task<()>>,
     /// Whether that pass is owed after a sign-in, once there is an engine to run it through.
@@ -376,11 +393,7 @@ impl Downloads {
         cx: &mut Context<Self>,
     ) -> Self {
         // Resume even when the owner never signs back in.
-        let recovery = database.clone();
-        drop(io.spawn_blocking(move || {
-            let _worker = download_io();
-            run_pending(&recovery, None);
-        }));
+        schedule_purges(&io, database.clone());
         // The queue stops while the network is gone, and picks up again once it is back.
         cx.subscribe(network, |this, _, _: &Reconnected, cx| {
             this.resume(cx);
@@ -474,6 +487,7 @@ impl Downloads {
             stalled: HashSet::new(),
             fetching: HashMap::new(),
             restore: None,
+            clearing: None,
             unsealing: None,
             unsealed: false,
             owed: VecDeque::new(),
@@ -1039,33 +1053,50 @@ impl Downloads {
     /// account only that account's downloads go, leaving other accounts and services untouched.
     /// Downloads under way are fenced from landing and removed again if any finish.
     pub fn remove_all(&mut self, cx: &mut Context<Self>) {
-        match self.session.read(cx).storage_scope() {
+        if self.clearing.is_some() {
+            return;
+        }
+        let scope = self.session.read(cx).storage_scope();
+        let purge = match &scope {
             StorageScope::None => return,
             StorageScope::Account { provider, account } => {
-                let list: Arc<str> = format!("{provider}/{account}").into();
-                self.clear_active();
-                let purge = forget_provider(self.store.database.clone(), list.to_string());
-                if self.provider.as_deref() == Some(&*list) {
-                    self.stamp = stamp_of(&self.store.database, &list);
+                PurgeScope::Provider(format!("{provider}/{account}"))
+            }
+            StorageScope::All => PurgeScope::All,
+        };
+        let database = self.store.database.clone();
+        let request = self.io.spawn_blocking(move || arm_purge(&database, purge));
+        self.clearing = Some(cx.spawn(async move |this, cx| {
+            let result = join(request).await;
+            this.update(cx, |this, cx| {
+                this.clearing = None;
+                if let Err(error) = result {
+                    log::warn!("downloads: cannot record clear: {error:#}");
+                    Toasts::post(
+                        Toast::new(Outcome::Failed, "toast-download-clear-failed"),
+                        cx,
+                    );
+                    return;
                 }
-                self.playback.update(cx, |playback, cx| {
-                    playback.remove_account_downloads(provider, account, cx)
+                schedule_purges(&this.io, this.store.database.clone());
+                if this.session.read(cx).storage_scope() == scope {
+                    this.clear_active();
+                    if let Some(provider) = &this.provider {
+                        this.stamp = stamp_of(&this.store.database, provider);
+                    }
+                }
+                this.playback.update(cx, |playback, cx| match scope {
+                    StorageScope::Account { provider, account } => {
+                        playback.remove_account_downloads(provider, account, cx)
+                    }
+                    StorageScope::All => playback.remove_downloads(cx),
+                    StorageScope::None => {}
                 });
-                drop(self.io.spawn_blocking(purge));
-            }
-            StorageScope::All => {
-                self.clear_active();
-                let purge = forget_all(self.store.database.clone());
-                if let Some(provider) = &self.provider {
-                    self.stamp = stamp_of(&self.store.database, provider);
-                }
-                self.playback
-                    .update(cx, |playback, cx| playback.remove_downloads(cx));
-                drop(self.io.spawn_blocking(purge));
-            }
-        }
-        cx.emit(DownloadsChanged);
-        cx.notify();
+                cx.emit(DownloadsChanged);
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// The ids of the downloaded playlists.
@@ -1771,10 +1802,23 @@ impl Downloads {
         let stamp = stamp_of(&self.store.database, &provider);
         self.stamp = stamp;
         let store = self.store.clone();
-        let read = provider.clone();
-        let request = self.io.spawn_blocking(move || store.restore(&read));
+        let io = self.io.clone();
         self.restore = Some(cx.spawn(async move |this, cx| {
-            let restored = join(request).await;
+            let mut delay = FIRST_RETRY;
+            let restored = loop {
+                let read = provider.clone();
+                let reader = store.clone();
+                let request = io.spawn_blocking(move || reader.restore(&read));
+                match join(request).await {
+                    Ok(restored) => break restored,
+                    Err(error) => log::warn!("downloads: cannot read the list: {error:#}"),
+                }
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(MAX_RETRY);
+                if stamp_of(&store.database, &provider) != stamp {
+                    return;
+                }
+            };
             this.update(cx, |this, cx| {
                 if this.provider.as_ref() != Some(&provider)
                     || this.stamp != stamp
@@ -1782,62 +1826,58 @@ impl Downloads {
                 {
                     return;
                 }
-                match restored {
-                    Ok(Restored { tracks, sets }) => {
-                        let keep_meta = this.keeps_track_metadata(cx);
-                        for (kind, id, set) in sets {
-                            this.sets.entry((kind, id)).or_insert(set);
-                        }
-                        let shift = tracks.len() as u64;
-                        if !this.tracks.is_empty() && shift > 0 {
-                            for entry in this.tracks.values_mut() {
-                                entry.order += shift;
-                            }
-                            this.next_order += shift;
-                        }
-                        for (
-                            index,
-                            RestoredTrack {
-                                id,
-                                single,
-                                done,
-                                added_at,
-                                track,
-                            },
-                        ) in tracks.into_iter().enumerate()
-                        {
-                            if !done && !this.queue.contains(&id) {
-                                this.queue.push_back(id.clone());
-                            }
-                            let track = keep_meta
-                                .then(|| track.or_else(|| find_in_sets(&this.sets, &id)))
-                                .flatten();
-                            let order = index as u64;
-                            match this.tracks.get_mut(&id) {
-                                Some(entry) => {
-                                    if entry.track.is_none() {
-                                        entry.track = track;
-                                    }
-                                }
-                                None => {
-                                    this.tracks.insert(
-                                        id,
-                                        Entry {
-                                            single,
-                                            done,
-                                            added_at,
-                                            order,
-                                            track,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        this.next_order = this.next_order.max(shift);
-                        this.rebuild_completed();
-                    }
-                    Err(error) => log::warn!("downloads: cannot read the list: {error:#}"),
+                let Restored { tracks, sets } = restored;
+                let keep_meta = this.keeps_track_metadata(cx);
+                for (kind, id, set) in sets {
+                    this.sets.entry((kind, id)).or_insert(set);
                 }
+                let shift = tracks.len() as u64;
+                if !this.tracks.is_empty() && shift > 0 {
+                    for entry in this.tracks.values_mut() {
+                        entry.order += shift;
+                    }
+                    this.next_order += shift;
+                }
+                for (
+                    index,
+                    RestoredTrack {
+                        id,
+                        single,
+                        done,
+                        added_at,
+                        track,
+                    },
+                ) in tracks.into_iter().enumerate()
+                {
+                    if !done && !this.tracks.contains_key(&id) && !this.queue.contains(&id) {
+                        this.queue.push_back(id.clone());
+                    }
+                    let track = keep_meta
+                        .then(|| track.or_else(|| find_in_sets(&this.sets, &id)))
+                        .flatten();
+                    let order = index as u64;
+                    match this.tracks.get_mut(&id) {
+                        Some(entry) => {
+                            if entry.track.is_none() {
+                                entry.track = track;
+                            }
+                        }
+                        None => {
+                            this.tracks.insert(
+                                id,
+                                Entry {
+                                    single,
+                                    done,
+                                    added_at,
+                                    order,
+                                    track,
+                                },
+                            );
+                        }
+                    }
+                }
+                this.next_order = this.next_order.max(shift);
+                this.rebuild_completed();
                 this.unsealed = this
                     .session
                     .read(cx)
@@ -1935,7 +1975,9 @@ impl Downloads {
     ) {
         let store = self.store.clone();
         if store.enqueue_write(provider, self.stamp, Box::new(edit)) {
-            self.io.spawn_blocking(move || store.drain_writes());
+            drop(self.io.spawn(async move {
+                retry_storage(move || !store.drain_once()).await;
+            }));
         }
     }
 }
@@ -1949,51 +1991,71 @@ enum Removal {
     Revoked,
 }
 
-/// Arms a late-write fence for `provider` at once and returns the blocking SQLite delete of
-/// that provider's rows in `downloads` and `downloaded_sets`, leaving every other provider and
-/// account alone.
-pub(crate) fn forget_provider(
-    database: Database,
-    provider: String,
-) -> impl FnOnce() + Send + 'static {
-    arm_purge(database, PurgeScope::Provider(provider))
+/// A sign-out can cover both the stored credential and a different live account.
+/// Publish them together so a failed write cannot leave a partially armed sign-out.
+pub(crate) fn arm_accounts(database: &Database, providers: Vec<String>) -> Result<()> {
+    arm_purge(database, PurgeScope::Providers(providers))
 }
 
-/// Arms a late-write fence for every provider at once and returns the blocking SQLite delete of
-/// every row in `downloads` and `downloaded_sets`.
-fn forget_all(database: Database) -> impl FnOnce() + Send + 'static {
-    arm_purge(database, PurgeScope::All)
-}
-
-/// Stage the intent before sign-out releases the account. Publish it with the epoch change so
-/// a worker recovering the journal cannot finish this clear before old edits are fenced out.
-fn arm_purge(database: Database, scope: PurgeScope) -> impl FnOnce() + Send + 'static {
+/// Called on a blocking worker. Failed publication leaves stamps and existing downloads intact.
+fn arm_purge(database: &Database, scope: PurgeScope) -> Result<()> {
     let dir = database.download_purges();
     let path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
-    let staged = (|| -> Result<_> {
-        fs::create_dir_all(&dir)?;
-        let file = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer(file.as_file(), &scope)?;
-        file.as_file().sync_all()?;
-        Ok(file)
-    })();
-    {
-        let mut guard = fences();
-        let state = guard.entry(dir).or_default();
-        match &scope {
-            PurgeScope::Provider(provider) => {
-                *state.provider_epochs.entry(provider.clone()).or_default() += 1;
-            }
-            PurgeScope::All => state.global_epoch += 1,
-        }
-        if let Err(error) = staged.and_then(|file| Ok(file.persist(&path)?)) {
-            log::warn!("downloads: cannot persist pending clear: {error:#}");
-        }
-        state.pending.insert(path, scope);
+    fs::create_dir_all(&dir)?;
+    let file = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(file.as_file(), &scope)?;
+    file.as_file().sync_all()?;
+    let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
+    file.persist(&path)?;
+    let mut guard = fences();
+    let state = guard.entry(dir).or_default();
+    if matches!(scope, PurgeScope::All) {
+        state.global_epoch += 1;
     }
-    move || {
-        let _worker = download_io();
-        run_pending(&database, None);
+    for provider in scope.providers() {
+        *state.provider_epochs.entry(provider.clone()).or_default() += 1;
+    }
+    state.pending.insert(path, scope);
+    Ok(())
+}
+
+/// Keep a single recovery worker per database, even when several accounts sign out in a row.
+pub(crate) fn schedule_purges(io: &Io, database: Database) {
+    let dir = database.download_purges();
+    if std::mem::replace(&mut fences().entry(dir.clone()).or_default().retrying, true) {
+        return;
+    }
+    drop(io.spawn(async move {
+        retry_storage(move || {
+            let _worker = download_io();
+            if !run_pending(&database, None) {
+                return false;
+            }
+            let mut guard = fences();
+            let state = guard.entry(dir.clone()).or_default();
+            if !state.pending.is_empty() {
+                return false;
+            }
+            state.retrying = false;
+            true
+        })
+        .await;
+    }));
+}
+
+/// Retry until the queue drains. Timers release the worker and all locks between passes.
+async fn retry_storage(work: impl Fn() -> bool + Send + Sync + 'static) {
+    let work = Arc::new(work);
+    let mut delay = FIRST_RETRY;
+    loop {
+        let pass = work.clone();
+        match tokio::task::spawn_blocking(move || pass()).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => log::warn!("downloads: storage worker failed: {error}"),
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RETRY);
     }
 }
 
@@ -2004,6 +2066,7 @@ fn recover(database: &Database) -> Result<()> {
     if fences().get(&dir).is_some_and(|state| state.recovered) {
         return Ok(());
     }
+    let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
     let mut found = HashMap::new();
     match fs::read_dir(&dir) {
         Ok(entries) => {
@@ -2138,10 +2201,9 @@ impl Store {
 
     /// Runs one pass over queued edits. Stale edits whose provider stamp advanced due to a purge
     /// are discarded to preserve account boundaries. Edits blocked by a transient purge failure
-    /// stay queued in FIFO order for their provider while unrelated providers still drain. When
-    /// `stop_if_deferred` is true (or nothing was deferred), `draining` is cleared under the same
-    /// lock so no concurrent enqueue can be stranded.
-    fn drain_once(&self, stop_if_deferred: bool) -> bool {
+    /// stay queued in FIFO order for their provider while unrelated providers still drain. Keep
+    /// ownership of the queue until it is empty so concurrent enqueues never start a second drain.
+    fn drain_once(&self) -> bool {
         let mut deferred = VecDeque::new();
         let mut blocked: HashSet<Arc<str>> = HashSet::new();
         loop {
@@ -2154,7 +2216,7 @@ impl Store {
                     while let Some(queued) = deferred.pop_back() {
                         writes.edits.push_front(queued);
                     }
-                    if !deferred_any || stop_if_deferred {
+                    if !deferred_any {
                         writes.draining = false;
                     }
                     return deferred_any;
@@ -2180,20 +2242,6 @@ impl Store {
             if let Err(error) = (queued.edit)(self) {
                 log::warn!("downloads: cannot save the list: {error:#}");
             }
-        }
-    }
-
-    /// Drains queued writes, retrying transiently purge-blocked edits with bounded backoff.
-    fn drain_writes(&self) {
-        let mut attempts = 0;
-        loop {
-            let last_attempt = attempts >= PURGE_RETRY_ATTEMPTS;
-            if !self.drain_once(last_attempt) || last_attempt {
-                return;
-            }
-            let delay = PURGE_RETRY_BASE.saturating_mul(1 << attempts);
-            attempts += 1;
-            std::thread::sleep(delay);
         }
     }
 
@@ -2476,6 +2524,62 @@ mod tests {
         (dir, database, store)
     }
 
+    fn forget_provider(database: Database, provider: String) -> impl FnOnce() {
+        arm_purge(&database, PurgeScope::Provider(provider)).unwrap();
+        move || {
+            let _worker = download_io();
+            run_pending(&database, None);
+        }
+    }
+
+    #[test]
+    fn journal_failure_leaves_the_current_account_writable() {
+        let (_dir, db, store) = test_store();
+        fs::write(db.download_purges(), b"blocked").unwrap();
+        assert!(arm_accounts(&db, vec!["owner".into()]).is_err());
+        assert_eq!(stamp_of(&db, "owner"), Stamp::default());
+        assert!(fences().get(&db.download_purges()).is_none());
+        fs::remove_file(db.download_purges()).unwrap();
+        store
+            .enlist("owner", &[("track".into(), true, None)])
+            .unwrap();
+        assert_eq!(store.restore("owner").unwrap().tracks.len(), 1);
+    }
+
+    /// Clearing can finish without another sign-in or edit after the database becomes writable.
+    #[tokio::test]
+    async fn recovery_retries_without_a_new_request() {
+        let (_dir, db, store) = test_store();
+        for owner in ["a", "b", "untouched"] {
+            store.enlist(owner, &[("old".into(), true, None)]).unwrap();
+        }
+        let connection = db.open().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_once BEFORE DELETE ON downloads
+            BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+            )
+            .unwrap();
+        arm_accounts(&db, vec!["a".into(), "b".into()]).unwrap();
+        fences().remove(&db.download_purges());
+        let (sent, mut attempted) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(retry_storage(move || {
+            let _worker = download_io();
+            let done = run_pending(&db, None);
+            sent.send(done).unwrap();
+            done
+        }));
+        assert_eq!(attempted.recv().await, Some(false));
+        connection.execute_batch("DROP TRIGGER fail_once;").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.restore("a").unwrap().tracks.is_empty());
+        assert!(store.restore("b").unwrap().tracks.is_empty());
+        assert_eq!(store.restore("untouched").unwrap().tracks.len(), 1);
+    }
+
     fn sample_track(id: &str, name: &str) -> Track {
         Track {
             id: Some(TrackId::Provider(id.to_owned())),
@@ -2632,7 +2736,7 @@ mod tests {
             Stamp::default(),
             Box::new(move |store| store.enlist(owner, &[("new".into(), true, None)])),
         );
-        reopened.drain_writes();
+        assert!(!reopened.drain_once());
         fences().remove(&db.download_purges());
         let tracks = reopened.restore(owner).unwrap().tracks;
         assert_eq!(tracks.len(), 1);
@@ -2660,7 +2764,7 @@ mod tests {
             }),
         );
         std::thread::scope(|threads| {
-            let worker = threads.spawn(|| store.drain_writes());
+            let worker = threads.spawn(|| assert!(!store.drain_once()));
             started.recv().unwrap();
             let purge = forget_provider(db.clone(), owner.into());
             assert_ne!(stamp_of(&db, owner), Stamp::default());
@@ -2966,7 +3070,7 @@ mod tests {
 
         // First drain pass: A's purge still fails, so stale A edit is fenced out, post-purge A
         // edits remain deferred, and B's edit lands immediately.
-        assert!(store.drain_once(true));
+        assert!(store.drain_once());
         assert!(store.restore(&provider_a).is_err());
         let restored_b = store.restore(&provider_b).unwrap();
         assert_eq!(restored_b.tracks.len(), 1);
@@ -2979,7 +3083,7 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TRIGGER fail_transient_purge;")
             .unwrap();
-        assert!(!store.drain_once(true));
+        assert!(!store.drain_once());
 
         let restored_a = store.restore(&provider_a).unwrap();
         assert!(restored_a.sets.is_empty());

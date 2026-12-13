@@ -323,7 +323,8 @@ impl History {
             }
             return;
         }
-        if self.task.is_some() && self.loaded_live {
+        if self.loaded_live && (self.task.is_some() || self.pending_load.is_some()) {
+            self.pending_load = None;
             self.task = None;
             self.loaded_live = false;
             self.refresh(cx);
@@ -714,6 +715,19 @@ impl History {
                     old_id,
                     outcome: Ok(restored),
                 } => {
+                    if restored.entry.id != old_id {
+                        for edit in &mut self.edits {
+                            if let Edit::RemoveSynced {
+                                scope: owner,
+                                entry,
+                            } = edit
+                                && owner == &scope
+                                && entry.id == old_id
+                            {
+                                entry.id.clone_from(&restored.entry.id);
+                            }
+                        }
+                    }
                     if active_scope.as_deref() == Some(scope.as_str()) {
                         if restored.entry.id != old_id {
                             self.remap_entry_id(&old_id, &restored.entry.id);

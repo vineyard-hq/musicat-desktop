@@ -34,6 +34,19 @@ enum EntryKey {
     },
 }
 
+impl HistoryKey {
+    /// Stable table identity across refreshes, including repeated plays of one song.
+    pub fn row_key(&self) -> String {
+        match &self.0 {
+            EntryKey::Synced(id) => format!("synced:{id}"),
+            EntryKey::Local {
+                track_id,
+                played_at_ms,
+            } => format!("local:{played_at_ms}:{track_id}"),
+        }
+    }
+}
+
 /// Whether a history row comes from the local play log or from cross-device synced history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum EntryKind {
@@ -277,14 +290,14 @@ impl Store {
     /// Runs a batch of edits in order, remapping entry ids if an Undo mints a new UUID right
     /// before a subsequent removal in the same batch.
     pub(super) fn apply_batch(&self, edits: Vec<Edit>) -> Vec<Applied> {
-        let mut remapped: HashMap<String, String> = HashMap::new();
+        let mut remapped = HashMap::new();
         edits
             .into_iter()
             .map(|edit| self.apply(edit, &mut remapped))
             .collect()
     }
 
-    fn apply(&self, edit: Edit, remapped: &mut HashMap<String, String>) -> Applied {
+    fn apply(&self, edit: Edit, remapped: &mut HashMap<(String, String), String>) -> Applied {
         match edit {
             Edit::RecordLocal {
                 scope,
@@ -310,7 +323,7 @@ impl Store {
                 }
             }
             Edit::RemoveSynced { scope, mut entry } => {
-                if let Some(current) = remapped.get(&entry.id) {
+                if let Some(current) = remapped.get(&(scope.clone(), entry.id.clone())) {
                     entry.id = current.clone();
                 }
                 let outcome = self.take_synced(&scope, &entry.id);
@@ -331,7 +344,7 @@ impl Store {
                 if let Ok(restored) = &outcome
                     && restored.entry.id != old_id
                 {
-                    remapped.insert(old_id.clone(), restored.entry.id.clone());
+                    remapped.insert((scope.clone(), old_id.clone()), restored.entry.id.clone());
                 }
                 Applied::RestoredSynced {
                     scope,
@@ -602,8 +615,8 @@ impl Store {
             if removed == RemovedSynced::QueuedRemoteDeleteDuringPush {
                 transaction
                     .execute(
-                        "INSERT INTO history_sync_pending (scope, kind, entry_id, played_at, track)
-                         VALUES (?, 'push', ?, ?, ?)",
+                        "INSERT INTO history_sync_pending (scope, kind, entry_id, played_at, track, attempted)
+                         VALUES (?, 'push', ?, ?, ?, 1)",
                         params![scope, entry.id, entry.played_at_ms, track_json],
                     )
                     .context("cannot re-queue restored synced play")?;

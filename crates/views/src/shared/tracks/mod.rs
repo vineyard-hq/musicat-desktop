@@ -1232,6 +1232,9 @@ impl TableSource for TrackSource {
     }
 
     fn row_key(&self, row: usize, cx: &App) -> Option<SharedString> {
+        if let Some(history) = &self.history {
+            return Some(history.read(cx).entry_key(row)?.row_key().into());
+        }
         let id = self.tracks(cx).get(row)?.id.as_ref()?.to_string();
         Some(id.into())
     }

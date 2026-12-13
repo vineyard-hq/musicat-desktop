@@ -105,6 +105,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Musicat warns you if it cannot save a download cleanup request before signing out.
+- Removing a play again after Undo keeps it out of synced history.
 - Download list cleanup resumes after a restart, and switching accounts no longer waits for it.
 - Quick picks from Home shelves refresh when you leave the page and come back.
 - A broken saved song no longer makes a Musicat library refresh look empty.

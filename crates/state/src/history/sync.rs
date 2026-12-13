@@ -925,6 +925,13 @@ mod tests {
         assert!(restored.needs_sync);
         assert_eq!(restored.entry.id, failed.id);
 
+        // Removing again before the replay is sent must still cover the original push.
+        let again = store.take_synced(scope, &failed.id).unwrap();
+        assert_eq!(again, RemovedSynced::QueuedRemoteDeleteDuringPush);
+        store
+            .restore_synced(scope, Box::new(failed.clone()), again)
+            .unwrap();
+
         let api = MockHistorySync::new(1, Vec::new());
         let outcome = sync_scope(
             store.clone(),
@@ -1192,6 +1199,7 @@ mod tests {
         let key_same_ms = local_same_ms.key().unwrap();
 
         assert_ne!(key_a, key_b);
+        assert_ne!(key_a.row_key(), key_b.row_key());
         assert_ne!(key_a, key_same_ms);
         assert_ne!(key_early, key_same_ms);
         assert!(synced_a.matches_key(&key_a));
@@ -1236,7 +1244,7 @@ mod tests {
                 )
                 .unwrap()
         );
-        let api = MockHistorySync::new(4, vec![stale_remote]);
+        let api = MockHistorySync::new(5, vec![stale_remote]);
         let cancelled = Arc::new(AtomicBool::new(false));
         api.cancel_on_next_history(cancelled.clone());
 

@@ -108,30 +108,43 @@ enum WriteReason {
     Explicit,
 }
 
+/// A reconnect can retry a transport error but cannot take over another device's checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Claim {
+    Fresh,
+    Resume,
+    Retried,
+}
+
 /// A coalesced playback sync write waiting for an in-flight read or write to finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingWrite {
     kind: WriteKind,
     reason: WriteReason,
-    retried: bool,
+    claim: Claim,
 }
 
 impl PendingWrite {
     /// A delayed retry cannot schedule another retry or displace another device.
     fn fresh_claim(self) -> bool {
-        self.reason == WriteReason::Explicit && !self.retried
+        self.reason == WriteReason::Explicit && self.claim == Claim::Fresh
+    }
+
+    /// A missing acknowledgement can be retried once after reading back the server revision.
+    fn retryable(self) -> bool {
+        self.reason == WriteReason::Explicit && self.claim != Claim::Retried
     }
 
     fn new(kind: WriteKind, reason: WriteReason) -> Self {
         Self {
             kind,
             reason,
-            retried: false,
+            claim: Claim::Fresh,
         }
     }
 
     /// Coalesces a newer write request into an already queued one, keeping the wider payload,
-    /// stronger intent, and any prior retry flag so retries stay bounded.
+    /// stronger intent, and the retry budget of the newest explicit action.
     fn merge(self, newer: Self) -> Self {
         let kind = match (self.kind, newer.kind) {
             (WriteKind::Full, _) | (_, WriteKind::Full) => WriteKind::Full,
@@ -145,7 +158,12 @@ impl PendingWrite {
         Self {
             kind,
             reason,
-            retried: self.retried || newer.retried,
+            claim: match (self.reason, newer.reason) {
+                (_, WriteReason::Explicit) => newer.claim,
+                (WriteReason::Explicit, _) => self.claim,
+                _ if newer.claim == Claim::Retried => Claim::Retried,
+                _ => self.claim,
+            },
         }
     }
 }
@@ -675,7 +693,17 @@ impl Playback {
     ) {
         let epoch = self.sync.epoch;
         let io = Io::global(cx);
-        let request = io.spawn(async move { sync.playback().await });
+        let request = io.spawn(async move {
+            // Keep the original fetch purpose and queued intent during a transient outage.
+            // In particular a conflict must learn the new revision before another PUT.
+            match sync.playback().await {
+                Ok(snapshot) => Ok(snapshot),
+                Err(_) => {
+                    tokio::time::sleep(PROGRESS_INTERVAL).await;
+                    sync.playback().await
+                }
+            }
+        });
         let abort = AbortOnDrop(request.abort_handle());
         self.sync.fetch_task = Some(cx.spawn(async move |this, cx| {
             let _abort = abort;
@@ -707,29 +735,10 @@ impl Playback {
                 remote.and_then(|snapshot| sanitize_checkpoint(&*sync, snapshot))
             }
             Err(error) => {
-                let queued = self.sync.pending_write.take();
-                let continuing_playback = self.is_playing_eligible_sync_track(&*sync, cx);
-                let retry_on_tick = match purpose {
-                    FetchPurpose::Bootstrap => {
-                        continuing_playback
-                            && queued.map_or(!self.sync.bootstrapped, PendingWrite::fresh_claim)
-                    }
-                    FetchPurpose::Conflict { reason, retried } => {
-                        let (effective_reason, effective_retried) =
-                            conflict_intent(reason, retried, queued);
-                        continuing_playback
-                            && self.sync.active_listening
-                            && effective_reason == WriteReason::Explicit
-                            && !effective_retried
-                    }
-                };
-                if !self.sync.owned_by_self && retry_on_tick {
-                    self.sync.active_listening = true;
-                    self.sync.pending_claim = true;
-                    if self.sync.progress_task.is_none() {
-                        self.arm_sync_progress(cx);
-                    }
-                }
+                self.sync.pending_write = None;
+                self.sync.known_revision = None;
+                self.sync.owned_by_self = false;
+                self.sync.pending_claim = false;
                 log::warn!("playback sync: cannot read remote playback state: {error:#}");
                 crate::noted(&error, cx);
                 return;
@@ -814,10 +823,10 @@ impl Playback {
                                 false => WriteKind::Full,
                             },
                             reason: effective_reason,
-                            retried: true,
+                            claim: Claim::Retried,
                         };
                         let next = match queued {
-                            Some(queued) => retry.merge(queued),
+                            Some(queued) => queued.merge(retry),
                             None => retry,
                         };
                         self.dispatch_sync_write(next, cx);
@@ -1111,20 +1120,28 @@ impl Playback {
                     sync,
                     FetchPurpose::Conflict {
                         reason: request.reason,
-                        retried: request.retried,
+                        retried: request.claim != Claim::Fresh,
                     },
                     cx,
                 );
             }
             Err(error) => {
                 let queued = self.sync.pending_write.take();
-                let had_explicit =
-                    request.fresh_claim() || queued.is_some_and(PendingWrite::fresh_claim);
-                if !self.sync.owned_by_self
-                    && had_explicit
+                if let Some(fresh) = queued.filter(|write| write.fresh_claim()) {
+                    // The newer action has not been attempted yet. Reconcile the older
+                    // response before dispatching it with its own takeover budget.
+                    self.sync.known_revision = None;
+                    self.sync.pending_claim = false;
+                    self.request_sync_write_with(fresh, cx);
+                } else if !self.sync.owned_by_self
+                    && request.retryable()
                     && self.state == PlaybackState::Playing
                     && self.sync.active_listening
                 {
+                    // The server may have committed the write despite the missing reply.
+                    // Force a GET before retrying, accepting our own revision and yielding
+                    // to a different owner unless the listener makes a new explicit claim.
+                    self.sync.known_revision = None;
                     self.sync.pending_claim = true;
                     if self.sync.progress_task.is_none() {
                         self.arm_sync_progress(cx);
@@ -1194,7 +1211,7 @@ impl Playback {
                     PendingWrite {
                         kind: WriteKind::Full,
                         reason: WriteReason::Explicit,
-                        retried: true,
+                        claim: Claim::Retried,
                     },
                     cx,
                 );
@@ -1489,7 +1506,7 @@ fn decide_bootstrap_refresh(
                 write: PendingWrite {
                     kind: WriteKind::Full,
                     reason: WriteReason::Explicit,
-                    retried: true,
+                    claim: Claim::Resume,
                 },
                 resume_active: true,
             };
@@ -1592,8 +1609,8 @@ mod tests {
 
     use super::super::PlaybackState;
     use super::{
-        BootstrapOutcome, CHECKPOINT_MAX_AGE_MS, CheckpointKey, ConflictOutcome, PendingWrite,
-        ProgressAction, SyncState, WriteKind, WriteReason, build_playback_write,
+        BootstrapOutcome, CHECKPOINT_MAX_AGE_MS, CheckpointKey, Claim, ConflictOutcome,
+        PendingWrite, ProgressAction, SyncState, WriteKind, WriteReason, build_playback_write,
         can_dispatch_sync_write, conflict_intent, decide_bootstrap_refresh,
         decide_conflict_refresh, decide_progress_tick, is_eligible_track, sanitize_checkpoint,
         sanitize_track, should_offer_checkpoint,
@@ -1977,14 +1994,19 @@ mod tests {
         );
     }
 
-    /// Pending write coalescing preserves the wider payload, strongest intent, and any prior
-    /// retry flag so conflict retries stay bounded.
+    /// Only another explicit action renews the retry budget.
     #[test]
     fn pending_writes_coalesce_to_wider_kind_and_stronger_reason() {
         let periodic = PendingWrite::new(WriteKind::Position, WriteReason::Periodic);
         let pause = PendingWrite::new(WriteKind::Position, WriteReason::Pause);
         let explicit_full = PendingWrite::new(WriteKind::Full, WriteReason::Explicit);
 
+        let periodic_retry = PendingWrite {
+            claim: Claim::Retried,
+            ..periodic
+        };
+        assert_eq!(periodic.merge(periodic_retry), periodic_retry);
+        assert_eq!(periodic_retry.merge(periodic), periodic_retry);
         assert_eq!(periodic.merge(pause), pause);
         assert_eq!(pause.merge(explicit_full), explicit_full);
         assert_eq!(
@@ -1995,12 +2017,14 @@ mod tests {
         let retried_explicit = PendingWrite {
             kind: WriteKind::Full,
             reason: WriteReason::Explicit,
-            retried: true,
+            claim: Claim::Retried,
         };
         assert_eq!(retried_explicit.merge(periodic), retried_explicit);
         assert!(!retried_explicit.merge(periodic).fresh_claim());
         assert_eq!(periodic.merge(retried_explicit), retried_explicit);
-        assert_eq!(retried_explicit.merge(explicit_full), retried_explicit);
+        assert_eq!(retried_explicit.merge(pause), retried_explicit);
+        assert_eq!(retried_explicit.merge(explicit_full), explicit_full);
+        assert_eq!(explicit_full.merge(retried_explicit), retried_explicit);
     }
 
     /// A `409` conflict on an older periodic or pause `PATCH` must not swallow a newer queued
@@ -2098,6 +2122,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn missing_acknowledgement_recovers_ownership_without_stealing_a_checkpoint() {
+        let BootstrapOutcome::Write { write, .. } =
+            decide_bootstrap_refresh(None, THIS_DEVICE, NOW_MS, None, false, true, None)
+        else {
+            panic!("expected a reconnect write")
+        };
+        assert!(write.retryable());
+        assert!(!write.fresh_claim());
+        let retry = PendingWrite {
+            claim: Claim::Retried,
+            ..write
+        };
+        assert!(!retry.retryable());
+        for (device, own) in [(THIS_DEVICE, true), (OTHER_DEVICE, false)] {
+            let snapshot = snapshot_from(device, 7, NOW_MS);
+            let outcome = decide_bootstrap_refresh(
+                Some(snapshot),
+                THIS_DEVICE,
+                NOW_MS,
+                Some(retry),
+                true,
+                true,
+                None,
+            );
+            if own {
+                assert!(matches!(
+                    outcome,
+                    BootstrapOutcome::Write {
+                        revision: 7,
+                        owned_by_self: true,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    BootstrapOutcome::Idle {
+                        revision: 7,
+                        owned_by_self: false,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
     /// Reconnecting while buffered playback continues resumes syncing when this device owns the
     /// remote checkpoint or none exists, without overwriting another device's checkpoint.
     #[test]
@@ -2121,7 +2192,7 @@ mod tests {
                 write: PendingWrite {
                     kind: WriteKind::Full,
                     reason: WriteReason::Explicit,
-                    retried: true,
+                    claim: Claim::Resume,
                 },
                 resume_active: true,
             }
@@ -2150,7 +2221,7 @@ mod tests {
         let delayed_claim = PendingWrite {
             kind: WriteKind::Full,
             reason: WriteReason::Explicit,
-            retried: true,
+            claim: Claim::Retried,
         };
         assert_eq!(
             decide_bootstrap_refresh(
