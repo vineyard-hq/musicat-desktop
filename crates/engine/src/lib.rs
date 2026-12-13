@@ -905,12 +905,12 @@ fn run<F: Fetch>(
 async fn engine_loop<F: Fetch>(
     fetch: Arc<F>,
     config: PlaybackConfig,
-    mut commands: UnboundedReceiver<Command>,
+    commands: UnboundedReceiver<Command>,
     events: UnboundedSender<PlaybackEvent>,
     spectrum: Spectrum,
 ) {
-    let (cue, mut written) = Cue::new();
-    let (changed, mut gone) = unbounded_channel();
+    let (cue, written) = Cue::new();
+    let (changed, gone) = unbounded_channel();
     let heard = Heard::default();
     let heard_audio = heard.clone();
     let seek_gate = SeekGate::default();
@@ -923,7 +923,7 @@ async fn engine_loop<F: Fetch>(
         analyzer: config.analyzer.clone(),
     };
     let (jobs, job_rx) = channel::<Job<F>>();
-    let (joins, mut joined) = unbounded_channel::<Joined>();
+    let (joins, joined) = unbounded_channel::<Joined>();
 
     let audio_cue = cue.clone();
     let audio_events = events.clone();
@@ -953,10 +953,50 @@ async fn engine_loop<F: Fetch>(
         return;
     }
 
+    let audio = AudioLink {
+        cue,
+        written,
+        gone,
+        heard,
+        seek_gate,
+        jobs,
+        joined,
+    };
+    dispatch(fetch, config.tuning, commands, events, audio).await;
+}
+
+/// The command loop's side of the audio thread. Readiness comes from the cue,
+/// independently of when a provider finishes fetching the recording.
+struct AudioLink<F: Fetch> {
+    cue: Cue,
+    written: UnboundedReceiver<u32>,
+    gone: UnboundedReceiver<()>,
+    heard: Heard,
+    seek_gate: SeekGate,
+    jobs: std::sync::mpsc::Sender<Job<F>>,
+    joined: UnboundedReceiver<Joined>,
+}
+
+async fn dispatch<F: Fetch>(
+    fetch: Arc<F>,
+    tuning: Tuning,
+    mut commands: UnboundedReceiver<Command>,
+    events: UnboundedSender<PlaybackEvent>,
+    audio: AudioLink<F>,
+) {
+    let AudioLink {
+        cue,
+        mut written,
+        mut gone,
+        heard,
+        seek_gate,
+        jobs,
+        mut joined,
+    } = audio;
     // what the next admitted write means, held until the audio actually reaches the output
     let mut announcing: Option<PlaybackEvent> = None;
-    let mut ask = config.tuning.ask;
-    let mut normalise = config.tuning.normalisation;
+    let mut ask = tuning.ask;
+    let mut normalise = tuning.normalisation;
     let mut epoch = 0u64;
     let mut load_ids = LoadIds::default();
     let mut inflight: Option<AbortOnDrop> = None;
@@ -3767,9 +3807,7 @@ mod tests {
         }
 
         fn open(&self, _id: &TrackId, _loaded: &(), _at: Duration) -> Option<Decoded> {
-            let media = sound::decode::Media::new(std::io::Cursor::new(silence(CLIP)));
-            let decoder = rodio::Decoder::builder().with_data(media).build().ok()?;
-            Some(Decoded::new(decoder))
+            unreachable!("the test drives decoder readiness directly")
         }
     }
 
@@ -3786,9 +3824,45 @@ mod tests {
             gates.push_back((second_started_tx, second_release_rx));
         }
 
-        let (player, mut events) = start(fetch, config());
+        let (commands, command_rx) = unbounded_channel();
+        let (events_tx, event_rx) = unbounded_channel();
+        let mut events: Box<dyn PlaybackEvents> = Box::new(Events(event_rx));
+        let (cue, written) = Cue::new();
+        let (jobs, job_rx) = channel();
+        let (_joins, joined) = unbounded_channel();
+        let (_changed, gone) = unbounded_channel();
+        let seek_gate = SeekGate::default();
+        let audio = AudioLink {
+            cue: cue.clone(),
+            written,
+            gone,
+            heard: Heard::default(),
+            seek_gate: seek_gate.clone(),
+            jobs,
+            joined,
+        };
+        tokio::spawn(dispatch(
+            Arc::new(fetch),
+            config().tuning,
+            command_rx,
+            events_tx,
+            audio,
+        ));
         let same = TrackId::from("same");
-        let first = player.load_paused_at(&same, Duration::ZERO).unwrap();
+        let load_paused = |at| {
+            let request = PlayRequest::fresh();
+            commands
+                .send(Command::Load {
+                    request,
+                    id: same.clone(),
+                    at: Some(at),
+                    play: false,
+                    seamless: false,
+                })
+                .unwrap();
+            request
+        };
+        let first = load_paused(Duration::ZERO);
         assert_eq!(
             until(&mut events, |event| {
                 matches!(event, PlaybackEvent::Loading { .. })
@@ -3805,11 +3879,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let second = player
-            .load_paused_at(&same, Duration::from_secs(5))
-            .unwrap();
+        let second = load_paused(Duration::from_secs(5));
         assert_ne!(first, second);
-        player.seek(Duration::from_secs(12));
+        commands
+            .send(Command::Seek(Duration::from_secs(12)))
+            .unwrap();
         assert_eq!(
             until(&mut events, |event| {
                 matches!(event, PlaybackEvent::Loading { .. })
@@ -3828,6 +3902,42 @@ mod tests {
 
         let _ = first_release_tx.send(());
         let _ = second_release_tx.send(());
+
+        // Hold the decoder at the real job boundary, without opening a sound card.
+        let seq = tokio::time::timeout(PATIENCE, async {
+            loop {
+                match job_rx.try_recv() {
+                    Ok(Job::Play {
+                        active,
+                        at,
+                        playing,
+                        seq,
+                        ..
+                    }) => {
+                        assert_eq!(active.request, second);
+                        assert_eq!(at, Duration::from_secs(12));
+                        assert!(!playing);
+                        break seq;
+                    }
+                    Err(TryRecvError::Disconnected) => panic!("engine stopped"),
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // The single-thread runtime has yielded after dispatching Play. Any
+        // premature pause acknowledgement would already be in the event queue.
+        use futures::FutureExt as _;
+        assert!(
+            until(&mut events, |event| matches!(
+                event,
+                PlaybackEvent::Paused { .. }
+            ))
+            .now_or_never()
+            .is_none()
+        );
+        seek_gate.arm(seq, &cue, false);
 
         let settled = until(&mut events, |event| {
             matches!(
