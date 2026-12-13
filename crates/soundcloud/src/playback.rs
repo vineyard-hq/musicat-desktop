@@ -335,8 +335,8 @@ async fn start_within<T>(budget: Duration, open: impl Future<Output = Result<T>>
         .context("timed out starting soundcloud audio")?
 }
 
-/// Tries eligible renditions in order with one startup budget per rendition so a stalled
-/// preferred format falls back to the next rendition of the same recording.
+/// Limit each attempt and the entire startup. Allow two full HLS attempts and
+/// reserve a final attempt for progressive audio on the same recording.
 async fn load_renditions<'a, T, F, Fut>(
     transcodings: &'a [Transcoding],
     budget: Duration,
@@ -346,12 +346,21 @@ where
     F: FnMut(&'a Transcoding, Encoding) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    let start = tokio::time::Instant::now();
     let mut failure = None;
     for rendition in transcodings {
         let Some(encoding) = rendition.encoding() else {
             continue;
         };
-        match start_within(budget, open(rendition, encoding)).await {
+        let limit = match rendition.format.protocol.as_str() {
+            "hls" => budget * 2,
+            _ => budget * 3,
+        };
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            continue;
+        }
+        match start_within(budget.min(remaining), open(rendition, encoding)).await {
             Ok(loaded) => return Ok(loaded),
             Err(error) => failure = Some(error),
         }
@@ -484,6 +493,23 @@ mod tests {
             }
         ]))
         .unwrap();
+
+        let mut many = vec![formats[0].clone(); 6];
+        many.push(formats[1].clone());
+        let mut attempts = 0;
+        let chosen = load_renditions(&many, Duration::from_millis(40), |rendition, _| {
+            attempts += 1;
+            async move {
+                if rendition.format.protocol == "hls" {
+                    return std::future::pending().await;
+                }
+                Ok("progressive")
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(chosen, "progressive");
+        assert!(attempts <= 3);
 
         for manifest_ready in [false, true] {
             // Alone, a stalled HLS manifest or first segment expires with a timeout error.
