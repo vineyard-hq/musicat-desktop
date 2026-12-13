@@ -2024,7 +2024,7 @@ impl Playback {
         if let Some(track) = tracks.get(index).filter(|track| !track.playable) {
             return self.unavailable(Some(track), cx);
         }
-        self.begin(tracks, index, origin, cx);
+        self.begin(tracks, index, origin, false, cx);
     }
 
     /// Replaces the queue with `tracks` and plays the one at `index` here from `at`, as another
@@ -2070,7 +2070,7 @@ impl Playback {
         origin: Option<Origin>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = self.pick_opener(&tracks, cx) {
+        if let Some(index) = self.pick_opener(&tracks, false, cx) {
             self.start(tracks, index, origin, cx);
         }
     }
@@ -2082,15 +2082,20 @@ impl Playback {
         origin: Option<Origin>,
         cx: &mut Context<Self>,
     ) {
-        self.queue
-            .update(cx, |queue, cx| queue.set_shuffle(true, cx));
-        self.start_any(tracks, origin, cx);
+        if let Some(index) = self.pick_opener(&tracks, true, cx) {
+            self.begin(tracks, index, origin, true, cx);
+        }
     }
 
     /// Unlike preloading, an explicit play request explains why nothing can start.
     /// Prefer the offline reason for a song that would normally play.
-    fn pick_opener(&mut self, tracks: &[Track], cx: &mut Context<Self>) -> Option<usize> {
-        let shuffle = self.queue.read(cx).shuffle();
+    fn pick_opener(
+        &mut self,
+        tracks: &[Track],
+        force_shuffle: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let shuffle = force_shuffle || self.queue.read(cx).shuffle();
         if let Some(index) =
             collection_opener(tracks, shuffle, |track| self.unreachable_reason(track, cx))
         {
@@ -2129,7 +2134,7 @@ impl Playback {
         let radio = self.features(shelf, cx).get::<dyn Radio>();
 
         self.fetch = None;
-        if !self.begin(vec![seed.clone()], 0, Some(origin.clone()), cx) {
+        if !self.begin(vec![seed.clone()], 0, Some(origin.clone()), false, cx) {
             return;
         }
 
@@ -2528,15 +2533,18 @@ impl Playback {
                 items.push(WantedSong::Ready(track.clone()));
                 continue;
             }
+            // A signed-in session can still have a client after connectivity is lost.
+            if let Some(unreachable) = self.reason(&id, cx) {
+                dropped += 1;
+                reason = reason.or(Some(unreachable));
+                continue;
+            }
             match Shelf::of_track(&id).and_then(|shelf| self.client_for(shelf, cx)) {
                 Some(client) => {
                     needs_fetch = true;
                     items.push(WantedSong::Fetch(client, id.to_string()));
                 }
-                None => {
-                    dropped += 1;
-                    reason = reason.or_else(|| self.reason(&id, cx));
-                }
+                None => dropped += 1,
             }
         }
         if items.is_empty() {
@@ -3060,15 +3068,11 @@ impl Playback {
         if tracks.is_empty() && origin.is_radio() {
             return self.continue_start(origin, next, shuffled, dry, cx);
         }
-        if shuffled && !tracks.is_empty() {
-            self.queue
-                .update(cx, |queue, cx| queue.set_shuffle(true, cx));
-        }
-        let Some(index) = self.pick_opener(&tracks, cx) else {
+        let Some(index) = self.pick_opener(&tracks, shuffled, cx) else {
             return;
         };
         let station = next.map(|next| Station::of(origin.clone(), next));
-        if self.begin(tracks, index, Some(origin.clone()), cx) {
+        if self.begin(tracks, index, Some(origin.clone()), shuffled, cx) {
             self.station = station;
             self.resolve_pending(pending, &origin, RecommendationTarget::Context, cx);
         }
@@ -3195,6 +3199,7 @@ impl Playback {
         tracks: Vec<Track>,
         index: usize,
         origin: Option<Origin>,
+        force_shuffle: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let steered = self.steering(cx).is_some();
@@ -3208,6 +3213,15 @@ impl Playback {
             BeginAction::HandOver => true,
             BeginAction::Local => false,
         };
+        // Persist shuffle only after accepting the new opener. Otherwise a failed
+        // request would also scramble the queue that is still playing.
+        if force_shuffle {
+            if !hand_over && !self.accepts_transfer(&tracks[index], cx) {
+                return false;
+            }
+            self.queue
+                .update(cx, |queue, cx| queue.set_shuffle(true, cx));
+        }
         self.start_classification = None;
         self.starts += 1;
         self.fetch = None;

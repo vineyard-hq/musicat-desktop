@@ -6059,6 +6059,8 @@ impl Library {
         dropped_count: u32,
         cx: &mut Context<Self>,
     ) {
+        // Moves and their Undo bypass the held-row writer but invalidate in-flight reads too.
+        self.held_rows.record_removal(playlist_id);
         self.reading.remove(playlist_id);
         self.amend_playlist(
             playlist_id,
@@ -6416,6 +6418,7 @@ impl Library {
     ) {
         let rows = self.cancel_targets(id, tracks, targets, before, cx);
         if !rows.is_empty() {
+            self.held_rows.record_removal(id);
             cx.emit(LibraryEvent::TracksDropped {
                 playlist: id.clone(),
                 tracks: distinct(&rows),
