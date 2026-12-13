@@ -165,40 +165,47 @@ impl Hit {
             Hit::Album(album) => session.slug_for(&album.id),
             Hit::Playlist(list) => session.slug_for(&list.id),
         };
-        let Some(slug) = slug else {
+        let Some(scope) = sonora
+            .pins
+            .read(cx)
+            .scopes(cx)
+            .into_iter()
+            .find(|scope| Some(scope.slug()) == slug)
+        else {
             return;
         };
         let hit = self.clone();
         sonora
             .settings
             .clone()
-            .update(cx, |settings, cx| settings.remember_pick(slug, hit, cx));
+            .update(cx, |settings, cx| settings.remember_pick(scope, hit, cx));
     }
 
     /// Drops the hit from the search history.
     pub fn forget(&self, cx: &mut App) {
         let key = self.key();
+        let scopes = Sonora::global(cx).pins.read(cx).scopes(cx);
         Sonora::global(cx)
             .settings
             .clone()
-            .update(cx, |settings, cx| settings.forget_pick(&key, cx));
+            .update(cx, |settings, cx| settings.forget_pick(&scopes, &key, cx));
     }
 
     /// What the listener chose out of searches on the providers signed in now, newest first.
     pub fn recent(cx: &App) -> Vec<Hit> {
         let sonora = Sonora::global(cx);
-        let slugs = sonora.session.read(cx).active_slugs();
-        sonora.settings.read(cx).picks(&slugs)
+        let scopes = sonora.pins.read(cx).scopes(cx);
+        sonora.settings.read(cx).picks(&scopes)
     }
 
     /// Drops every recent search of the providers signed in now from the search history.
     pub fn clear_recent(cx: &mut App) {
         let sonora = Sonora::global(cx);
-        let slugs = sonora.session.read(cx).active_slugs();
+        let scopes = sonora.pins.read(cx).scopes(cx);
         sonora
             .settings
             .clone()
-            .update(cx, |settings, cx| settings.clear_picks(&slugs, cx));
+            .update(cx, |settings, cx| settings.clear_picks(&scopes, cx));
     }
 }
 

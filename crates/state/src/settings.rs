@@ -447,8 +447,17 @@ struct Held {
 /// A search result the listener chose, with the provider it belongs to.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Picked {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     slug: String,
     hit: Hit,
+}
+
+impl Picked {
+    /// Never assign unscoped history from an older build to a signed-in account.
+    fn belongs_to(&self, scope: &PinScope) -> bool {
+        self.slug == scope.slug && self.account == scope.account
+    }
 }
 
 /// Retired station hits must not prevent the rest of an older queue and settings from loading.
@@ -512,7 +521,8 @@ struct Values {
     equalizer_bass: f64,
     #[serde(deserialize_with = "equalizer::read_tone")]
     equalizer_treble: f64,
-    #[serde(alias = "spotify_connect")]
+    // Preserve the discovery opt-out when rolling back to an older build.
+    #[serde(rename = "spotify_connect", alias = "youtube_cast")]
     youtube_cast: bool,
     discord_presence: bool,
     discord_name: DiscordName,
@@ -2820,12 +2830,12 @@ impl AppSettings {
         self.schedule_state_save(cx);
     }
 
-    /// The search results chosen on the providers in `slugs`, newest first.
-    pub fn picks(&self, slugs: &[&str]) -> Vec<Hit> {
+    /// The search results chosen on the accounts in `scopes`, newest first.
+    pub(crate) fn picks(&self, scopes: &[PinScope]) -> Vec<Hit> {
         self.state
             .picks
             .iter()
-            .filter(|picked| slugs.contains(&picked.slug.as_str()))
+            .filter(|picked| scopes.iter().any(|scope| picked.belongs_to(scope)))
             .map(|picked| picked.hit.clone())
             .collect()
     }
@@ -2833,14 +2843,15 @@ impl AppSettings {
     /// Puts `hit` at the top of the search history, dropping an earlier copy and the oldest
     /// entry past the cap. The save skips settings observers, so the caller repaints what shows
     /// the history.
-    pub fn remember_pick(&mut self, slug: &str, hit: Hit, cx: &mut Context<Self>) {
+    pub(crate) fn remember_pick(&mut self, scope: PinScope, hit: Hit, cx: &mut Context<Self>) {
         let key = hit.key();
         let picks = &mut self.state.picks;
-        picks.retain(|picked| picked.hit.key() != key);
+        picks.retain(|picked| !picked.belongs_to(&scope) || picked.hit.key() != key);
         picks.insert(
             0,
             Picked {
-                slug: slug.to_owned(),
+                slug: scope.slug.to_owned(),
+                account: scope.account,
                 hit,
             },
         );
@@ -2850,18 +2861,20 @@ impl AppSettings {
 
     /// Drops the hit with `key` from the search history. Like `remember_pick`, it wakes no
     /// observers.
-    pub fn forget_pick(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(crate) fn forget_pick(&mut self, scopes: &[PinScope], key: &str, cx: &mut Context<Self>) {
         let kept = self.state.picks.len();
-        self.state.picks.retain(|picked| picked.hit.key() != key);
+        self.state.picks.retain(|picked| {
+            !scopes.iter().any(|scope| picked.belongs_to(scope)) || picked.hit.key() != key
+        });
         if self.state.picks.len() != kept {
             self.save_state_quietly(cx);
         }
     }
 
-    /// Drops every search result of the providers in `slugs` from the search history. Like
+    /// Drops every search result of the accounts in `scopes` from the search history. Like
     /// `remember_pick`, it wakes no observers.
-    pub fn clear_picks(&mut self, slugs: &[&str], cx: &mut Context<Self>) {
-        if clear_picks(&mut self.state.picks, slugs) {
+    pub(crate) fn clear_picks(&mut self, scopes: &[PinScope], cx: &mut Context<Self>) {
+        if clear_picks(&mut self.state.picks, scopes) {
             self.save_state_quietly(cx);
         }
     }
@@ -4170,11 +4183,11 @@ fn ensure_sync_device_id(slot: &mut Option<String>) -> (String, bool) {
     (generated, true)
 }
 
-/// Drops every saved search pick belonging to a provider in `slugs`, returning whether any were
+/// Drops every saved search pick belonging to an account in `scopes`, returning whether any were
 /// removed.
-fn clear_picks(picks: &mut Vec<Picked>, slugs: &[&str]) -> bool {
+fn clear_picks(picks: &mut Vec<Picked>, scopes: &[PinScope]) -> bool {
     let kept = picks.len();
-    picks.retain(|picked| !slugs.contains(&picked.slug.as_str()));
+    picks.retain(|picked| !scopes.iter().any(|scope| picked.belongs_to(scope)));
     picks.len() != kept
 }
 
@@ -4182,6 +4195,18 @@ fn clear_picks(picks: &mut Vec<Picked>, slugs: &[&str]) -> bool {
 mod tests {
     use super::*;
     use ui::PinKind;
+
+    #[test]
+    fn cast_opt_out_survives_a_settings_save_and_rollback() {
+        for key in ["spotify_connect", "youtube_cast"] {
+            let values: Values = serde_json::from_value(serde_json::json!({(key):false})).unwrap();
+            assert!(!values.youtube_cast);
+            assert_eq!(
+                serde_json::to_value(values).unwrap()["spotify_connect"],
+                false
+            );
+        }
+    }
 
     #[test]
     fn taskbar_progress_defaults_on_and_loads_off_from_settings_json_after_a_restart() {
@@ -5304,6 +5329,7 @@ mod tests {
     #[test]
     fn clearing_recent_searches_reaches_older_picks_and_preserves_inactive_providers() {
         let pick = |slug: &str, id| Picked {
+            account: None,
             slug: slug.to_owned(),
             hit: Hit::Artist(crate::ArtistHit {
                 name: String::from("Artist"),
@@ -5327,7 +5353,17 @@ mod tests {
             .picks
             .push(pick("local", music::ItemId::local("last")));
 
-        let active = ["youtube", "local"];
+        let owner = PinScope::account("musicat-account", "a");
+        let mut row = pick("musicat-account", music::ItemId::soundcloud("123"));
+        assert!(!row.belongs_to(&owner));
+        row.account = Some("a".into());
+        let mut history = vec![row];
+        assert!(!clear_picks(
+            &mut history,
+            &[PinScope::account("musicat-account", "b")]
+        ));
+        assert!(clear_picks(&mut history, &[owner]));
+        let active = [PinScope::provider("youtube"), PinScope::provider("local")];
         assert!(clear_picks(&mut state.picks, &active));
         assert!(!clear_picks(&mut state.picks, &active));
         store.save(&state).unwrap();

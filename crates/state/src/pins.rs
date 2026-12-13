@@ -303,7 +303,7 @@ impl Pins {
     }
 
     /// The scopes whose pins are shown: the accounts in use.
-    fn scopes(&self, cx: &App) -> Vec<PinScope> {
+    pub(crate) fn scopes(&self, cx: &App) -> Vec<PinScope> {
         let session = self.session.read(cx);
         let streaming = session
             .shelf_in_use(Shelf::Streaming)
