@@ -2588,7 +2588,7 @@ impl Playback {
             }
             return;
         }
-        if self.mixes(&outcome.ready, cx) {
+        if self.steering(cx).is_none() && self.mixes(&outcome.ready, cx) {
             return;
         }
         let skipped = outcome.rejected_offline + outcome.rejected_unavailable + unresolved;
