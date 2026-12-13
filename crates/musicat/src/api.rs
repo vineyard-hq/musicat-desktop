@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use music::features::{
     DownloadGap, Downloads, HistorySync, Keeps, ManagedPlaylistCovers, OutsideInPlaylists,
     PlaybackSync, PlaylistManagement, PlaylistOrder, PlaylistPatch, SongFavorites,
+    TrackClassification,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
@@ -38,6 +39,7 @@ use tokio::sync::{Semaphore, mpsc::Sender};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+mod classification;
 mod covers;
 mod library;
 mod sync;
@@ -126,17 +128,20 @@ pub(crate) fn session(
         removed: Mutex::default(),
         covers,
     })));
-    let features = register_sync(
-        catalog
-            .features
-            .with::<dyn OutsideInPlaylists>(api.clone())
-            .with::<dyn PlaylistOrder>(api.clone())
-            .with::<dyn SongFavorites>(api.clone())
-            .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
-            .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone())
-            .fact(Keeps)
-            .fact(Downloads)
-            .fact(DownloadGap(DOWNLOAD_GAP)),
+    let features = register_track_classification(
+        register_sync(
+            catalog
+                .features
+                .with::<dyn OutsideInPlaylists>(api.clone())
+                .with::<dyn PlaylistOrder>(api.clone())
+                .with::<dyn SongFavorites>(api.clone())
+                .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
+                .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone())
+                .fact(Keeps)
+                .fact(Downloads)
+                .fact(DownloadGap(DOWNLOAD_GAP)),
+            &client,
+        ),
         &client,
     );
     ProviderSession {
@@ -161,6 +166,17 @@ pub(super) fn register_sync(features: Features, client: &ApiClient) -> Features 
         .with::<dyn PlaybackSync>(sync)
 }
 
+/// Registers [`TrackClassification`] on `features` only when the account's API advertises
+/// `track_classification` in `GET /me`.
+pub(super) fn register_track_classification(features: Features, client: &ApiClient) -> Features {
+    if !client.track_classification() {
+        return features;
+    }
+    features.with::<dyn TrackClassification>(Arc::new(classification::ClassificationApi::new(
+        client.clone(),
+    )))
+}
+
 /// Shared authenticated transport to the Musicat API. Clones share one account and one
 /// credential-rejection flag across playlists, library and cross-device sync.
 #[derive(Clone)]
@@ -181,6 +197,7 @@ enum Credentials {
     Test {
         token: String,
         playback_sync: bool,
+        track_classification: bool,
     },
 }
 
@@ -304,6 +321,15 @@ pub(super) struct Refusal {
     pub(super) message: String,
 }
 
+/// How HTTP `403 Forbidden` affects the shared session's credential state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForbiddenPolicy {
+    /// `403 Forbidden` means the session's credentials were rejected, matching `401 Unauthorized`.
+    RejectCredentials,
+    /// `403 Forbidden` only disables the requested feature while leaving the session valid.
+    FeatureOnly,
+}
+
 /// Where a playlist id read at the boundary lives. A Musicat id, which is a UUID, is one of the
 /// account's own playlists and goes to the API alone. Any other id is a public playlist of the
 /// catalogue.
@@ -311,6 +337,18 @@ pub(super) struct Refusal {
 enum Held<'a> {
     Account(Uuid),
     Catalog(&'a str),
+}
+
+impl ForbiddenPolicy {
+    /// Whether `status` invalidates the shared session's credentials on receipt of response
+    /// headers.
+    fn rejects_credentials(self, status: StatusCode) -> bool {
+        match status {
+            StatusCode::UNAUTHORIZED => true,
+            StatusCode::FORBIDDEN => matches!(self, Self::RejectCredentials),
+            _ => false,
+        }
+    }
 }
 
 impl ApiClient {
@@ -328,6 +366,24 @@ impl ApiClient {
             credentials: Credentials::Test {
                 token: token.into(),
                 playback_sync,
+                track_classification: false,
+            },
+            base,
+            rejected: AtomicBool::new(false),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_track_classification(
+        base: String,
+        token: impl Into<String>,
+        track_classification: bool,
+    ) -> Self {
+        Self(Arc::new(ClientInner {
+            credentials: Credentials::Test {
+                token: token.into(),
+                playback_sync: false,
+                track_classification,
             },
             base,
             rejected: AtomicBool::new(false),
@@ -351,6 +407,17 @@ impl ApiClient {
             Credentials::Account(account) => account.playback_sync,
             #[cfg(test)]
             Credentials::Test { playback_sync, .. } => *playback_sync,
+        }
+    }
+
+    pub(super) fn track_classification(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.track_classification,
+            #[cfg(test)]
+            Credentials::Test {
+                track_classification,
+                ..
+            } => *track_classification,
         }
     }
 
@@ -440,10 +507,24 @@ impl ApiClient {
     }
 
     /// Sends `request` with the account's access token and reads the answer, turning a refusal
-    /// into an error through `on_refusal`.
+    /// into an error through `on_refusal` and treating both `401` and `403` as credential
+    /// rejection.
     pub(super) async fn send_refusing<T: DeserializeOwned>(
         &self,
         request: RequestBuilder,
+        on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
+    ) -> Result<T> {
+        self.send_refusing_with(request, ForbiddenPolicy::RejectCredentials, on_refusal)
+            .await
+    }
+
+    /// Sends `request` with the account's access token and reads the answer, marking credentials
+    /// rejected on receipt of response headers according to `forbidden` before reading any
+    /// refusal body and turning the refusal into an error through `on_refusal`.
+    pub(super) async fn send_refusing_with<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        forbidden: ForbiddenPolicy,
         on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
     ) -> Result<T> {
         let token = self.access_token().await?;
@@ -460,11 +541,16 @@ impl ApiClient {
                 .await
                 .context("cannot read the musicat api's answer");
         }
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if forbidden.rejects_credentials(status) {
             self.mark_rejected();
         }
         let refusal = response.json().await.unwrap_or_default();
-        Err(on_refusal(status, refusal))
+        let error = on_refusal(status, refusal);
+        // A feature may be forbidden while the account is still valid.
+        if error.is::<SignInFailure>() {
+            self.mark_rejected();
+        }
+        Err(error)
     }
 }
 
@@ -2551,5 +2637,90 @@ mod tests {
             music::cover::unusable(&error),
             Some(music::cover::Unusable::NotAPicture)
         );
+    }
+
+    /// `401` and ordinary credential `403` responses mark credentials rejected on receipt of
+    /// headers before a stalled body completes, while classification `403` stays feature-only.
+    #[tokio::test]
+    async fn credential_refusals_mark_rejected_before_stalled_body() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        async fn read_request(socket: &mut tokio::net::TcpStream) {
+            let mut reader = BufReader::new(socket);
+            let mut content_length = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 0 {
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(": ")
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.parse().unwrap();
+                }
+                line.clear();
+            }
+            if content_length > 0 {
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).await.unwrap();
+            }
+        }
+
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let client = ApiClient::for_test(base, "token", false);
+            let request = client.clone();
+            let task =
+                tokio::spawn(async move { request.get::<serde_json::Value>("/playlists").await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                // Keep the body outstanding until the test cancels the request.
+                let headers = format!("HTTP/1.1 {status}\r\nContent-Length: 64\r\n\r\n");
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                while client.alive() {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!task.is_finished());
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{status} must invalidate credentials on receipt of headers")
+            });
+            assert!(!client.alive());
+        }
+
+        // Classification 403 is feature-only: neither headers nor body invalidate credentials.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = ApiClient::with_track_classification(base, "token", true);
+        let api = classification::ClassificationApi::new(client.clone());
+        let task = tokio::spawn(async move {
+            api.classify(&[TrackId::Provider("aaaaaaaaaaa".to_owned())])
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 64\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(client.alive());
+            assert!(!task.is_finished());
+            let body = format!("{:<64}", "{}");
+            socket.write_all(body.as_bytes()).await.unwrap();
+            let error = task.await.unwrap().unwrap_err();
+            assert!(!error.is::<SignInFailure>());
+        })
+        .await
+        .expect("classification 403 must complete without invalidating credentials");
+        assert!(client.alive());
     }
 }

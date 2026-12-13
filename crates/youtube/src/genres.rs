@@ -244,7 +244,7 @@ fn page_type(renderer: &Value) -> Option<&str> {
     ])
 }
 
-fn track(item: &Value) -> Option<ytmusic::Track> {
+fn track(item: &Value) -> Option<Track> {
     let renderer = item.at(&["musicTwoRowItemRenderer"])?;
     if matches!(
         page_type(renderer),
@@ -263,16 +263,14 @@ fn track(item: &Value) -> Option<ytmusic::Track> {
     ])?;
     let video_id = endpoint.str_at(&["videoId"])?.to_owned();
     let artists = card_artists(renderer.runs(&["subtitle"]));
-    let kind = match endpoint.str_at(&[
-        "watchEndpointMusicSupportedConfigs",
-        "watchEndpointMusicConfig",
-        "musicVideoType",
-    ]) {
-        Some("MUSIC_VIDEO_TYPE_ATV") => ytmusic::TrackKind::Song,
-        _ => ytmusic::TrackKind::Video,
-    };
+    let video_type = wire::watch_endpoint_type(endpoint, Some(&video_id)).or_else(|| {
+        renderer
+            .at(&["navigationEndpoint", "watchEndpoint"])
+            .and_then(|nav| wire::watch_endpoint_type(nav, Some(&video_id)))
+    });
+    let content_kind = wire::content_kind(video_type);
 
-    Some(ytmusic::Track {
+    let source = ytmusic::Track {
         video_id: Some(video_id),
         title: renderer.run_text(&["title"])?,
         artists,
@@ -281,11 +279,12 @@ fn track(item: &Value) -> Option<ytmusic::Track> {
         thumbnails: parse::thumbnails(renderer),
         explicit: parse::explicit(renderer),
         available: true,
-        kind,
+        kind: ytmusic::TrackKind::default(),
         set_video_id: None,
         liked: None,
         views: None,
-    })
+    };
+    Some(wire::track_with_kind(source, content_kind))
 }
 
 /// The token for the next lot of shelves, wherever this page keeps it: the first page under
@@ -318,8 +317,11 @@ fn item(node: &Value) -> Option<GenreItem> {
         return Some(GenreItem::Artist(artist));
     }
 
-    let source = parse::list_item_track(node).or_else(|| track(node))?;
-    Some(GenreItem::Track(wire::track(source)))
+    if let Some(source) = parse::list_item_track(node) {
+        let kind = wire::list_item_content_kind(node, source.video_id.as_deref());
+        return Some(GenreItem::Track(wire::track_with_kind(source, kind)));
+    }
+    track(node).map(GenreItem::Track)
 }
 
 /// The artists under a song or video card. A channel with a page comes as a link; one without,
@@ -404,4 +406,58 @@ fn card(item: &Value) -> Option<Genre> {
         name: button.run_text(&["buttonText"])?,
         cover: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use music::ContentKind;
+
+    use super::*;
+
+    fn two_row_track(video_id: &str, video_type: Option<&str>) -> Value {
+        let mut watch_endpoint = json!({ "videoId": video_id });
+        if let Some(video_type) = video_type {
+            watch_endpoint["watchEndpointMusicSupportedConfigs"] = json!({
+                "watchEndpointMusicConfig": {
+                    "musicVideoType": video_type,
+                }
+            });
+        }
+        json!({
+            "musicTwoRowItemRenderer": {
+                "title": { "runs": [{ "text": "Card Title" }] },
+                "subtitle": { "runs": [{ "text": "Artist" }] },
+                "thumbnailOverlay": {
+                    "musicItemThumbnailOverlayRenderer": {
+                        "content": {
+                            "musicPlayButtonRenderer": {
+                                "playNavigationEndpoint": {
+                                    "watchEndpoint": watch_endpoint
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn two_row_track_preserves_raw_music_video_type() {
+        let song = track(&two_row_track("s1", Some("MUSIC_VIDEO_TYPE_ATV"))).unwrap();
+        assert_eq!(song.content_kind, ContentKind::Song);
+
+        let video = track(&two_row_track("v1", Some("MUSIC_VIDEO_TYPE_OMV"))).unwrap();
+        assert_eq!(video.content_kind, ContentKind::Video);
+
+        let podcast = track(&two_row_track(
+            "p1",
+            Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE"),
+        ))
+        .unwrap();
+        assert_eq!(podcast.content_kind, ContentKind::Podcast);
+
+        let missing = track(&two_row_track("m1", None)).unwrap();
+        assert_eq!(missing.content_kind, ContentKind::Unknown);
+    }
 }

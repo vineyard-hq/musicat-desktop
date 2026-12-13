@@ -89,8 +89,11 @@ fn panel(response: &Value, key: &str) -> (Vec<Track>, Option<String>) {
     let tracks = panel
         .items(&["contents"])
         .iter()
-        .filter_map(parse::panel_track)
-        .map(wire::track)
+        .filter_map(|item| {
+            let source = parse::panel_track(item)?;
+            let kind = wire::panel_item_content_kind(item, source.video_id.as_deref());
+            Some(wire::track_with_kind(source, kind))
+        })
         .collect();
     let next = panel
         .items(&["continuations"])
@@ -98,4 +101,108 @@ fn panel(response: &Value, key: &str) -> (Vec<Track>, Option<String>) {
         .find_map(|item| item.str_at(&["nextRadioContinuationData", "continuation"]))
         .map(str::to_string);
     (tracks, next)
+}
+
+#[cfg(test)]
+mod tests {
+    use music::{ContentKind, TrackId};
+
+    use super::*;
+
+    fn panel_entry(video_id: &str, title: &str, video_type: Option<&str>) -> Value {
+        let mut watch_endpoint = json!({ "videoId": video_id });
+        if let Some(video_type) = video_type {
+            watch_endpoint["watchEndpointMusicSupportedConfigs"] = json!({
+                "watchEndpointMusicConfig": {
+                    "musicVideoType": video_type,
+                }
+            });
+        }
+        json!({
+            "playlistPanelVideoRenderer": {
+                "videoId": video_id,
+                "title": { "runs": [{ "text": title }] },
+                "longBylineText": { "runs": [
+                    { "text": "Artist", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC1" } } },
+                    { "text": " • " },
+                    { "text": "Album", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_1" } } }
+                ] },
+                "navigationEndpoint": { "watchEndpoint": watch_endpoint },
+            }
+        })
+    }
+
+    #[test]
+    fn panel_preserves_raw_music_video_type_and_marks_missing_unknown() {
+        let wrapped_ugc = json!({
+            "playlistPanelVideoWrapperRenderer": {
+                "primaryRenderer": panel_entry("ugc1", "Fan Cover", Some("MUSIC_VIDEO_TYPE_UGC"))
+
+            }
+        });
+        let response = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [
+                        panel_entry("atv1", "Studio Song", Some("MUSIC_VIDEO_TYPE_ATV")),
+                        panel_entry("omv1", "Official Video", Some("MUSIC_VIDEO_TYPE_OMV")),
+                        wrapped_ugc,
+                        panel_entry("live1", "Live Session", Some("MUSIC_VIDEO_TYPE_LIVE")),
+                        panel_entry("up1", "My Upload", Some("MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK")),
+                        panel_entry("pod1", "Episode 1", Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE")),
+                        panel_entry("miss1", "No Type", None),
+                        panel_entry("other1", "Future Type", Some("MUSIC_VIDEO_TYPE_FUTURE")),
+                    ],
+                    "continuations": [
+                        { "nextRadioContinuationData": { "continuation": "tok_next" } }
+                    ]
+                }
+            }
+        });
+
+        let (tracks, next) = panel(&response, "playlistPanelRenderer");
+        assert_eq!(next.as_deref(), Some("tok_next"));
+        let kinds: Vec<(Option<&str>, ContentKind)> = tracks
+            .iter()
+            .map(|track| {
+                (
+                    track.id.as_ref().and_then(TrackId::provider),
+                    track.content_kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (Some("atv1"), ContentKind::Song),
+                (Some("omv1"), ContentKind::Video),
+                (Some("ugc1"), ContentKind::Video),
+                (Some("live1"), ContentKind::Video),
+                (Some("up1"), ContentKind::Upload),
+                (Some("pod1"), ContentKind::Podcast),
+                (Some("miss1"), ContentKind::Unknown),
+                (Some("other1"), ContentKind::Unknown),
+            ]
+        );
+    }
+
+    #[test]
+    fn continuation_panel_preserves_raw_music_video_type() {
+        let response = json!({
+            "continuationContents": {
+                "playlistPanelContinuation": {
+                    "contents": [
+                        panel_entry("vid1", "Generic Video", Some("MUSIC_VIDEO_TYPE_VIDEO")),
+                        panel_entry("atv2", "Continued Song", Some("MUSIC_VIDEO_TYPE_ATV")),
+                    ]
+                }
+            }
+        });
+
+        let (tracks, next) = panel(&response, "playlistPanelContinuation");
+        assert_eq!(next, None);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].content_kind, ContentKind::Video);
+        assert_eq!(tracks[1].content_kind, ContentKind::Song);
+    }
 }

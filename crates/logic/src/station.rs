@@ -61,6 +61,36 @@ pub fn runs_low(ahead: usize) -> bool {
     ahead < LOOKAHEAD
 }
 
+/// Only classified catalogues opt into songs-only radio. A provider that has
+/// no classification, a personal upload or a podcast keeps its old behavior.
+pub fn automatic(track: &Track, include_videos: bool) -> bool {
+    include_videos
+        || !matches!(
+            track.content_kind,
+            music::ContentKind::Video | music::ContentKind::Unknown
+        )
+}
+
+/// Filter before deduplicating so that a video cannot hide the matching song.
+/// Returns unresolved candidates separately, in recommendation order.
+pub fn recommendations(tracks: &mut Vec<Track>, include_videos: bool) -> Vec<Track> {
+    if include_videos {
+        return Vec::new();
+    }
+    let mut unknown = Vec::new();
+    let mut seen = HashSet::new();
+    tracks.retain(|track| {
+        if track.content_kind == music::ContentKind::Unknown && track.playable {
+            unknown.push(track.clone());
+        }
+        automatic(track, false)
+            && (track.content_kind == music::ContentKind::Unspecified
+                || track.id.as_ref().is_none_or(|id| seen.insert(id.clone())))
+    });
+    unknown.retain(|track| track.id.as_ref().is_some_and(|id| seen.insert(id.clone())));
+    unknown
+}
+
 /// Keeps the playable tracks that are not among `heard`, the ids a queue already holds.
 pub fn unheard(tracks: &mut Vec<Track>, heard: &HashSet<TrackId>) {
     tracks
@@ -239,5 +269,38 @@ fn deal(lanes: Vec<Vec<Track>>) -> Vec<Track> {
         if !any {
             return dealt;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use music::ContentKind::*;
+
+    #[test]
+    fn automatic_recommendations_prefer_confirmed_audio_before_deduplication() {
+        let row = |id: &str, content_kind| Track {
+            id: Some(TrackId::from(id)),
+            content_kind,
+            playable: true,
+            ..Default::default()
+        };
+        let mut rows = vec![
+            row("a", Video),
+            row("b", Unknown),
+            row("c", Unspecified),
+            row("d", Unknown),
+            row("a", Song),
+            row("b", Song),
+            row("e", Video),
+        ];
+        let all = rows.clone();
+        assert!(recommendations(&mut rows, true).is_empty());
+        assert_eq!(rows, all);
+        assert_eq!(recommendations(&mut rows, false), [row("d", Unknown)]);
+        assert_eq!(
+            rows,
+            [row("c", Unspecified), row("a", Song), row("b", Song)]
+        );
     }
 }

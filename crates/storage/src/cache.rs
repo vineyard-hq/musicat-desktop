@@ -47,9 +47,15 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS artist_pages_scope ON artist_pages (scope);";
 
 const READ: &str = "SELECT value FROM snapshots WHERE key = ?";
+/// The largest `saved_at` under prefix `?1`, or `NULL` when none exist.
+const MAX_SAVED_AT: &str =
+    "SELECT MAX(saved_at) FROM snapshots WHERE substr(key, 1, length(?1)) = ?1";
 const WRITE: &str = "INSERT INTO snapshots (key, value, saved_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, saved_at = excluded.saved_at
      WHERE NOT ? OR excluded.saved_at > snapshots.saved_at";
+const WRITE_OVERRIDE: &str = "INSERT INTO snapshots (key, value, saved_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+         saved_at = max(snapshots.saved_at, excluded.saved_at)";
 /// Drops the snapshots under prefix `?1` saved before `?2`.
 const TRIM_SNAPSHOTS_OLD: &str =
     "DELETE FROM snapshots WHERE substr(key, 1, length(?1)) = ?1 AND saved_at < ?2";
@@ -151,6 +157,17 @@ impl Cache {
         Ok(values)
     }
 
+    /// The largest `saved_at` timestamp among snapshots under `prefix`, if any. The prefix is
+    /// matched as written, never as a pattern.
+    pub fn max_saved_at(&self, prefix: &str) -> Result<Option<i64>> {
+        let connection = self.open()?;
+        connection
+            .prepare_cached(MAX_SAVED_AT)
+            .context("cannot read the latest cached timestamp")?
+            .query_row(params![prefix], |row| row.get(0))
+            .context("cannot read the latest cached timestamp")
+    }
+
     pub fn write(&self, key: &str, value: &str, saved_at: i64) -> Result<()> {
         self.write_snapshot(key, value, saved_at, false)
     }
@@ -174,6 +191,27 @@ impl Cache {
             for (key, value) in entries {
                 write
                     .execute(params![key, value, started_at, true])
+                    .context("cannot write a cached value")?;
+            }
+        }
+        transaction.commit().context("cannot save cached values")
+    }
+
+    /// Writes every `(key, value)` of `entries` in one transaction, replacing any stored value
+    /// while keeping the larger `saved_at` so a backward clock step cannot roll a key's timestamp
+    /// back below what was already stored.
+    pub fn write_all_override(&self, entries: &[(String, String)], saved_at: i64) -> Result<()> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction()
+            .context("cannot start writing cached values")?;
+        {
+            let mut write = transaction
+                .prepare_cached(WRITE_OVERRIDE)
+                .context("cannot write a cached value")?;
+            for (key, value) in entries {
+                write
+                    .execute(params![key, value, saved_at])
                     .context("cannot write a cached value")?;
             }
         }
@@ -477,5 +515,30 @@ mod tests {
         cache.forget_artist_pages(Some("s")).unwrap();
         assert!(cache.artist_page("a", 1, 24).unwrap().is_none());
         assert!(cache.artist_page("b", 1, 24).unwrap().is_some());
+    }
+
+    #[test]
+    fn snapshots_override_preserves_a_future_timestamp() {
+        let cache = cache("snapshots-newer-override");
+        cache.write("a", "old", 200).unwrap();
+        cache
+            .write_all_override(&[("a".to_owned(), "explicit".to_owned())], 50)
+            .unwrap();
+        cache.write_newer("a", "stale", 150).unwrap();
+        assert_eq!(
+            cache.read("a", str::to_owned).unwrap().as_deref(),
+            Some("explicit")
+        );
+    }
+
+    #[test]
+    fn max_saved_at_matches_exact_prefix() {
+        let cache = cache("snapshots-max-saved-at");
+        assert_eq!(cache.max_saved_at("p_/").unwrap(), None);
+        cache.write("p_/a", "1", 100).unwrap();
+        cache.write("p_/b", "2", 300).unwrap();
+        cache.write("px/c", "3", 999).unwrap();
+        assert_eq!(cache.max_saved_at("p_/").unwrap(), Some(300));
+        assert_eq!(cache.max_saved_at("other/").unwrap(), None);
     }
 }

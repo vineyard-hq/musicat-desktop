@@ -671,6 +671,7 @@ pub fn track_from_file(
     };
     Some(Tagged {
         track: Track {
+            content_kind: music::ContentKind::Unspecified,
             id: Some(track_id(path)),
             name,
             subtitle_len: 0,

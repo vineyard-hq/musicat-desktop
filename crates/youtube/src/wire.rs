@@ -2,16 +2,31 @@ use std::time::Duration;
 
 use music::features::Attributed;
 use music::{
-    Album, AlbumDetail, Artist, ArtistProfile, ArtistRef, ItemId, Playlist, PlaylistDetail,
-    ReleaseType, Track, TrackId, UserProfile,
+    Album, AlbumDetail, Artist, ArtistProfile, ArtistRef, ContentKind, ItemId, Playlist,
+    PlaylistDetail, ReleaseType, Track, TrackId, UserProfile,
 };
+use serde_json::Value;
+use ytmusic::nav::Nav as _;
 
 /// The longer edge of a large cover, wide enough for the fullscreen player on a 2x display.
 const COVER_LARGE: u32 = 1200;
+/// The path to `musicVideoType` inside a raw YouTube Music `watchEndpoint`.
+const MUSIC_VIDEO_TYPE: &[&str] = &[
+    "watchEndpointMusicSupportedConfigs",
+    "watchEndpointMusicConfig",
+    "musicVideoType",
+];
 
-/// A song as YouTube Music lists it. Only an album listing knows the song's place, so the track
-/// and disc numbers stay unknown here and [`album_detail`] sets them.
-pub fn track(mut source: ytmusic::Track) -> Track {
+/// A song as YouTube Music lists it, without raw `watchEndpoint` evidence for its content kind.
+/// Only an album listing knows the song's place, so the track and disc numbers stay unknown here
+/// and [`album_detail`] sets them.
+pub fn track(source: ytmusic::Track) -> Track {
+    track_with_kind(source, ContentKind::Unknown)
+}
+
+/// Converts a `ytmusic::Track` while preserving an explicit [`ContentKind`] read from raw
+/// YouTube Music metadata before `ytmusic` discards `musicVideoType` distinctions.
+pub(crate) fn track_with_kind(mut source: ytmusic::Track, content_kind: ContentKind) -> Track {
     album_out_of_artists(&mut source);
     let artists = source
         .artists
@@ -51,8 +66,91 @@ pub fn track(mut source: ytmusic::Track) -> Track {
         added_at: None,
         popularity: 0,
         explicit: source.explicit,
+        content_kind,
         ..Track::default()
     }
+}
+
+/// Maps a raw YouTube Music `musicVideoType` string to [`ContentKind`]. Missing or unfamiliar
+/// values become [`ContentKind::Unknown`] rather than guessing.
+pub(crate) fn content_kind(music_video_type: Option<&str>) -> ContentKind {
+    match music_video_type {
+        Some("MUSIC_VIDEO_TYPE_ATV") => ContentKind::Song,
+        Some(
+            "MUSIC_VIDEO_TYPE_OMV"
+            | "MUSIC_VIDEO_TYPE_UGC"
+            | "MUSIC_VIDEO_TYPE_VIDEO"
+            | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"
+            | "MUSIC_VIDEO_TYPE_LIVE",
+        ) => ContentKind::Video,
+        Some("MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK") => ContentKind::Upload,
+        Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE") => ContentKind::Podcast,
+        _ => ContentKind::Unknown,
+    }
+}
+
+/// Reads `musicVideoType` from a raw `watchEndpoint`, ignoring endpoints that name a different
+/// `videoId` than `expected_video_id`.
+pub(crate) fn watch_endpoint_type<'a>(
+    endpoint: &'a Value,
+    expected_video_id: Option<&str>,
+) -> Option<&'a str> {
+    if let Some(expected) = expected_video_id
+        && let Some(video_id) = endpoint.str_at(&["videoId"])
+        && video_id != expected
+    {
+        return None;
+    }
+    endpoint.str_at(MUSIC_VIDEO_TYPE)
+}
+
+/// Reads the explicit `watchEndpoint` `musicVideoType` from a raw
+/// `musicResponsiveListItemRenderer` item before `ytmusic::parse::list_item_track` discards it.
+pub(crate) fn list_item_content_kind(item: &Value, video_id: Option<&str>) -> ContentKind {
+    let renderer = item
+        .at(&["musicResponsiveListItemRenderer"])
+        .unwrap_or(item);
+    let first_column_endpoint = renderer
+        .items(&["flexColumns"])
+        .iter()
+        .find_map(|column| column.at(&["musicResponsiveListItemFlexColumnRenderer"]))
+        .and_then(|column| {
+            column.at(&["text", "runs", "0", "navigationEndpoint", "watchEndpoint"])
+        });
+    let overlay_endpoint = renderer.at(&[
+        "overlay",
+        "musicItemThumbnailOverlayRenderer",
+        "content",
+        "musicPlayButtonRenderer",
+        "playNavigationEndpoint",
+        "watchEndpoint",
+    ]);
+    let nav_endpoint = renderer.at(&["navigationEndpoint", "watchEndpoint"]);
+
+    let video_type = first_column_endpoint
+        .and_then(|endpoint| watch_endpoint_type(endpoint, video_id))
+        .or_else(|| overlay_endpoint.and_then(|endpoint| watch_endpoint_type(endpoint, video_id)))
+        .or_else(|| nav_endpoint.and_then(|endpoint| watch_endpoint_type(endpoint, video_id)));
+    content_kind(video_type)
+}
+
+/// Reads the explicit `watchEndpoint` `musicVideoType` from a raw radio panel item before
+/// `ytmusic::parse::panel_track` discards it.
+pub(crate) fn panel_item_content_kind(item: &Value, video_id: Option<&str>) -> ContentKind {
+    let renderer = item
+        .at(&["playlistPanelVideoRenderer"])
+        .or_else(|| {
+            item.at(&[
+                "playlistPanelVideoWrapperRenderer",
+                "primaryRenderer",
+                "playlistPanelVideoRenderer",
+            ])
+        })
+        .unwrap_or(item);
+    let video_type = renderer
+        .at(&["navigationEndpoint", "watchEndpoint"])
+        .and_then(|endpoint| watch_endpoint_type(endpoint, video_id));
+    content_kind(video_type)
 }
 
 /// Moves an album that a search row listed among a song's artists back to the album, since its
@@ -415,5 +513,110 @@ mod tests {
         let named = track(named);
         assert_eq!(&*named.album, "Midnights (3am Edition)");
         assert_eq!(named.album_id, Some(ItemId::provider("MPREb_own")));
+    }
+
+    #[test]
+    fn music_video_type_maps_documented_kinds_and_marks_others_unknown() {
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_ATV")),
+            ContentKind::Song
+        );
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_OMV")),
+            ContentKind::Video
+        );
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_UGC")),
+            ContentKind::Video
+        );
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_VIDEO")),
+            ContentKind::Video
+        );
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_LIVE")),
+            ContentKind::Video
+        );
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK")),
+            ContentKind::Upload
+        );
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE")),
+            ContentKind::Podcast
+        );
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_UNSPECIFIED")),
+            ContentKind::Unknown
+        );
+        assert_eq!(
+            content_kind(Some("MUSIC_VIDEO_TYPE_FUTURE")),
+            ContentKind::Unknown
+        );
+        assert_eq!(content_kind(Some("")), ContentKind::Unknown);
+        assert_eq!(content_kind(None), ContentKind::Unknown);
+    }
+
+    #[test]
+    fn track_without_raw_evidence_is_unknown_regardless_of_ytmusic_kind_or_album() {
+        let song_guess = ytmusic::Track {
+            video_id: Some("song123".to_owned()),
+            title: "Track (Official Audio)".to_owned(),
+            album: Some(ytmusic::AlbumRef {
+                name: "Some Album".to_owned(),
+                id: Some("MPREb_1".to_owned()),
+            }),
+            kind: ytmusic::TrackKind::Song,
+            ..ytmusic::Track::default()
+        };
+        let video_guess = ytmusic::Track {
+            video_id: Some("vid123".to_owned()),
+            title: "Track (Official Music Video)".to_owned(),
+            kind: ytmusic::TrackKind::Video,
+            ..ytmusic::Track::default()
+        };
+
+        assert_eq!(track(song_guess).content_kind, ContentKind::Unknown);
+        assert_eq!(track(video_guess).content_kind, ContentKind::Unknown);
+    }
+
+    #[test]
+    fn list_item_reads_watch_endpoint_and_ignores_mismatched_video_id() {
+        let overlay_fallback = serde_json::json!({
+            "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": "vid1" },
+                "flexColumns": [
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                        { "text": "Title" }
+                    ] } } }
+                ],
+                "overlay": {
+                    "musicItemThumbnailOverlayRenderer": {
+                        "content": {
+                            "musicPlayButtonRenderer": {
+                                "playNavigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "videoId": "vid1",
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            list_item_content_kind(&overlay_fallback, Some("vid1")),
+            ContentKind::Video
+        );
+        assert_eq!(
+            list_item_content_kind(&overlay_fallback, Some("other")),
+            ContentKind::Unknown
+        );
     }
 }

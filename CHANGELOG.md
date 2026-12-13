@@ -10,6 +10,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Keep music videos out of automatic queues by default, or include them in Playback settings.
+
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Search from the title bar and press Enter to browse results by song, artist, album or playlist.
 - Clear all recent searches with one click.

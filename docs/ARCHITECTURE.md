@@ -38,6 +38,24 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
    writes from both playback engines. Cleanup continues even if keychain removal fails.
    A locked vault clears the account’s audio on unlock. The browser session stays signed in.
 
+## Automatic queues
+
+The YouTube Music provider reads explicit content types from watch endpoints before
+the catalogue parser can infer a type. Other providers and older saved entries default to
+`Unspecified`. An unclassified YouTube recommendation is `Unknown`. The play order saves
+content type alongside each occurrence's queue kind and origin.
+
+Playback applies the preference to radio, autoplay and similar tracks, including the radio
+started by selecting a search result. The selection itself plays immediately. Deliberate
+album and playlist starts and hand-queued entries keep their order. Filtering precedes
+deduplication. A depleted page can fetch up to three additional pages per request.
+
+Unknown candidates stay outside the playable queue. A bounded local cache can resolve
+them. When the account advertises `track_classification` and the listener opts in, the
+Musicat provider can check unresolved IDs in batches. The result must still match the
+current play request and queue occurrence. Missing support or a failed lookup leaves the
+candidate out. No classification request is required to play a confirmed song.
+
 ## Offline playback, downloads and storage isolation
 
 A signed-in Musicat session advertises `Keeps`, `Downloads` and `DownloadGap` (starting at

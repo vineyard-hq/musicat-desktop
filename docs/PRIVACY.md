@@ -109,6 +109,18 @@ report guest tracks as played. YouTube Music is always on. Picking a service mar
 **Connection unavailable** in **Settings → General → Streaming services** saves a preference
 on this computer without contacting that service.
 
+## Music video filtering
+
+Musicat uses content types already present in YouTube Music recommendations to filter
+automatic queues. It keeps up to 4,096 song or video decisions on this device, keyed by
+video ID. This cache is shared across accounts on the device.
+
+If your server supports it, **Check unknown tracks with Musicat** in Playback settings
+lets you opt in to sending unresolved YouTube video IDs to Musicat. This is off by default.
+Requests use your account for authentication and rate limiting. The shared classification
+cache contains no account references, titles, artists, artwork or listening history.
+Confirmed results can be retained across requests. The server waits 24 hours before retrying an unresolved ID. Turning on **Include music videos in automatic queues** stops these lookups.
+
 ## Updates and installation count
 
 Musicat does not check for app updates or report installations.

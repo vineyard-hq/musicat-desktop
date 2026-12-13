@@ -25,8 +25,8 @@ use crate::uploads::{
     Committed, LibrarySong, SendFailure, UploadCommit, UploadFile, UploadGrant, UploadPart,
 };
 use crate::{
-    Arrival, ArtistCatalogue, Filed, GenreDetail, ImportedPlaylist, ItemId, MediaKind, MusicApi,
-    Offer, OutlineEntry, PinOutcome, PinTarget, PinTargetKind, RadioSeed, RadioStation,
+    Arrival, ArtistCatalogue, ContentKind, Filed, GenreDetail, ImportedPlaylist, ItemId, MediaKind,
+    MusicApi, Offer, OutlineEntry, PinOutcome, PinTarget, PinTargetKind, RadioSeed, RadioStation,
     RuleVocabulary, SkipSegment, SmartPlaylist, SmartPlaylistUpdate, SmartRules, StationDraft,
     Track, TrackId, TrackTags,
 };
@@ -509,6 +509,15 @@ pub trait AiMarks: Send + Sync {
     async fn made_by_ai(&self, tracks: &[Track]) -> Result<Vec<TrackId>>;
 }
 
+/// The service classifies track ids as songs or videos, so the app can separate music videos from
+/// studio tracks when a catalogue listing does not say.
+#[async_trait]
+pub trait TrackClassification: Send + Sync {
+    /// Classifies `ids` and returns only confirmed [`ContentKind::Song`] and
+    /// [`ContentKind::Video`] results. Unknown, pending or ineligible ids are omitted.
+    async fn classify(&self, ids: &[TrackId]) -> Result<Vec<(TrackId, ContentKind)>>;
+}
+
 /// Tracks carry a play count worth a column of its own.
 pub struct Playcounts;
 
@@ -751,6 +760,7 @@ impl Feature for dyn PlaylistFiles {}
 impl Feature for dyn SkipSegments {}
 impl Feature for dyn LibraryUploads {}
 impl Feature for dyn AiMarks {}
+impl Feature for dyn TrackClassification {}
 impl Feature for dyn ArtistProfiles {}
 impl Feature for dyn PlaylistAhead {}
 impl Feature for Playcounts {}
