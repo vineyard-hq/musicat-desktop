@@ -2920,8 +2920,10 @@ impl Library {
                 .retain(|track| !track.id.as_ref().is_some_and(|id| ids.contains(id)));
             removed || held.starred.tracks.len() != before
         };
-        if removed {
-            self.hidden_local_tracks.extend(ids.iter().cloned());
+        // Search can show a file from the local scan before the library has loaded it.
+        let before = self.hidden_local_tracks.len();
+        self.hidden_local_tracks.extend(ids.iter().cloned());
+        if removed || self.hidden_local_tracks.len() != before {
             cx.emit(LibraryEvent::TracksHidden(ids.to_vec()));
             cx.notify();
         }

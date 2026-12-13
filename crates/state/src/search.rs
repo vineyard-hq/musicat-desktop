@@ -268,6 +268,11 @@ impl Catalog {
         };
         trouble
     }
+
+    /// Drops catalog tracks whose id is hidden so an obsolete copy cannot resurface on rank.
+    fn drop_hidden_tracks(&mut self, hidden: impl Fn(&TrackId) -> bool) {
+        self.tracks.retain(|track| !is_hidden_track(track, &hidden));
+    }
 }
 
 /// One folded query term (or the whole query), paired with its separator-free compact form so
@@ -550,7 +555,11 @@ impl Search {
         })
         .detach();
 
-        cx.observe(&library, |this, _, cx| {
+        cx.observe(&library, |this, library, cx| {
+            let library = library.read(cx);
+            drop_hidden_songs(&mut this.hits, |id| library.local_track_hidden(id));
+            this.catalog
+                .drop_hidden_tracks(|id| library.local_track_hidden(id));
             this.preview_hits = None;
             this.rank(cx);
         })
@@ -922,6 +931,8 @@ impl Search {
                             for part in parts {
                                 pending.apply_part(part);
                             }
+                            let library = this.library.read(cx);
+                            pending.drop_hidden_tracks(|id| library.local_track_hidden(id));
                             Some((this.rank_generation, this.rank_job(pending, cx)))
                         });
                         let Ok(Some((generation, job))) = job else {
@@ -950,6 +961,8 @@ impl Search {
                                 return true;
                             }
                             pin_linked(&mut hits, this.linked.as_ref());
+                            let library = this.library.read(cx);
+                            drop_hidden_songs(&mut hits, |id| library.local_track_hidden(id));
                             this.portraits.fill(&mut hits);
                             this.preview_hits = Some(hits);
                             cx.notify();
@@ -1003,6 +1016,9 @@ impl Search {
                 trouble.dedup();
                 this.error =
                     (!trouble.is_empty() && this.catalog.is_empty()).then(|| trouble.join(" · "));
+                let library = this.library.read(cx);
+                this.catalog
+                    .drop_hidden_tracks(|id| library.local_track_hidden(id));
                 this.rank(cx);
             })
             .ok();
@@ -1163,8 +1179,9 @@ impl Search {
         self.ranking = None;
     }
 
-    /// Merges `found` into `catalog`, drops any streamed `preview_hits`, and clears stale `hits`
-    /// (keeping `linked`) when a retry replaces a previously populated category.
+    /// Merges `found` into `catalog`, drops any streamed `preview_hits`, and drops stale provider
+    /// `hits` (keeping local rows, stations and `linked`) when a retry replaces a previously
+    /// populated category.
     fn accept_catalog(
         catalog: &mut Catalog,
         hits: &mut Vec<Hit>,
@@ -1176,7 +1193,7 @@ impl Search {
         let trouble = catalog.merge(found);
         *preview_hits = None;
         if replaced_populated {
-            hits.clear();
+            hits.retain(|hit| hit.is_local() || matches!(hit, Hit::Station(_)));
             pin_linked(hits, linked);
         }
         trouble
@@ -1211,6 +1228,8 @@ impl Search {
                 }
                 this.ranking = None;
                 pin_linked(&mut hits, this.linked.as_ref());
+                let library = this.library.read(cx);
+                drop_hidden_songs(&mut hits, |id| library.local_track_hidden(id));
                 this.portraits.fill(&mut hits);
                 this.hits = hits;
                 if !this.loading {
@@ -1673,6 +1692,16 @@ fn pin_linked(hits: &mut Vec<Hit>, linked: Option<&Hit>) {
         hits.retain(|hit| !same_hit(hit, linked));
         hits.insert(0, linked.clone());
     }
+}
+
+fn is_hidden_track(track: &Track, hidden: &impl Fn(&TrackId) -> bool) -> bool {
+    track.id.as_ref().is_some_and(hidden)
+}
+
+/// Drops song hits whose track id is hidden so deleted local files vanish immediately and never
+/// return from an obsolete catalog copy.
+fn drop_hidden_songs(hits: &mut Vec<Hit>, hidden: impl Fn(&TrackId) -> bool) {
+    hits.retain(|hit| !matches!(hit, Hit::Song(track) if is_hidden_track(track, &hidden)));
 }
 
 /// Checks the cooperative cancellation flag every `CANCEL_STRIDE` rows.
@@ -3577,6 +3606,18 @@ mod tests {
         assert!(preview.is_none());
         assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Дорога"]);
 
+        let mut local_song = track("Local Dora", "Дора", "Local");
+        local_song.id = Some(TrackId::Local(std::path::PathBuf::from("/music/dora.flac")));
+        let local_hit = Hit::Song(Box::new(local_song));
+        let station_hit = Hit::Station(Box::new(RadioStation {
+            id: "station-1".into(),
+            name: "Dora FM".into(),
+            address: "https://radio.example/dora".into(),
+            homepage: None,
+            cover: None,
+        }));
+        hits.push(local_hit.clone());
+        hits.push(station_hit.clone());
         preview = Some(vec![Hit::Song(Box::new(dora()))]);
         let trouble = Search::accept_catalog(
             &mut catalog,
@@ -3592,7 +3633,43 @@ mod tests {
         assert!(catalog.tracks.is_empty());
         assert_eq!(catalog.albums.len(), 1);
         assert!(preview.is_none());
-        assert_eq!(hit_keys(&hits), [linked.key()]);
+        assert_eq!(
+            hit_keys(&hits),
+            [linked.key(), local_hit.key(), station_hit.key()]
+        );
+    }
+
+    #[test]
+    fn hidden_local_tracks_drop_from_hits_and_catalog() {
+        let deleted_id = TrackId::Local(std::path::PathBuf::from("/music/deleted.flac"));
+        let kept_id = TrackId::Local(std::path::PathBuf::from("/music/kept.flac"));
+        let mut deleted = track("Deleted", "Artist", "Album");
+        deleted.id = Some(deleted_id.clone());
+        let mut kept = track("Kept", "Artist", "Album");
+        kept.id = Some(kept_id);
+
+        let mut hits = vec![
+            Hit::Song(Box::new(deleted.clone())),
+            Hit::Song(Box::new(kept.clone())),
+            Hit::Song(Box::new(rhapsody())),
+        ];
+        let mut catalog = Catalog {
+            tracks: vec![deleted, kept, rhapsody()],
+            ..Catalog::default()
+        };
+
+        drop_hidden_songs(&mut hits, |id| id == &deleted_id);
+        catalog.drop_hidden_tracks(|id| id == &deleted_id);
+
+        assert_eq!(titles(&hits), ["Kept", "Bohemian Rhapsody"]);
+        assert_eq!(
+            catalog
+                .tracks
+                .iter()
+                .map(|track| track.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Kept", "Bohemian Rhapsody"]
+        );
     }
 
     #[test]
