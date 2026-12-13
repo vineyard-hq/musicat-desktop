@@ -526,6 +526,12 @@ impl Glow {
         self.hovered = hovered;
     }
 
+    /// Discards any old fade while keeping the pointer position current.
+    pub(crate) fn cancel_fade(&mut self) {
+        self.lit = 0.;
+        self.dimming = None;
+    }
+
     /// How lit the element is, from 0 to 1, counting it lit while `on` as well as under the
     /// pointer. It asks for the next frame while the fade runs and goes dark at once under
     /// reduced motion.

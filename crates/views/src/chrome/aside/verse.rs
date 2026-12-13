@@ -747,6 +747,10 @@ fn risen_row(
                     )
                 })
                 .collect();
+            // Right-to-left words already paint the fill letter by letter.
+            if rtl {
+                return row_div.children(words);
+            }
             // the sweep crosses the words of the row in one faded layer, over all of them
             let swept = looks
                 .into_iter()

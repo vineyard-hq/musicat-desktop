@@ -1076,8 +1076,8 @@ impl Viewport {
         (self.height / row).ceil().max(0.) as usize + OVERSCAN + OVERSCAN_ABOVE
     }
 
-    /// The first row to draw: the one under the top edge of the viewport â€” the head's
-    /// band counts as in view, since the head is see-through on a glass window â€” and
+    /// The first row to draw: the one under the top edge of the viewport — the head's
+    /// band counts as in view, since the head is see-through on a glass window — and
     /// `OVERSCAN_ABOVE` more before it.
     fn first(&self, head: Pixels, row: Pixels) -> usize {
         let under_edge = ((self.top - head) / row).floor().max(0.) as usize;
@@ -2525,6 +2525,9 @@ impl<S: TableSource> TableState<S> {
             moves,
             ..
         } = look.clone();
+        if selected {
+            glow.update(cx, |glow, _| glow.cancel_fade());
+        }
         let sectioned = !self.delegate.headings.is_empty();
         // A ruled row keeps its last pixel for the rule, so its cells centre their text on
         // what is left above it.
@@ -2574,10 +2577,12 @@ impl<S: TableSource> TableState<S> {
             .items_center()
             // The ground under the row draws its rule, so the row keeps the rule's room.
             .when(ruled, |this| this.pb(ROW_RULE))
-            .when(!selected, |this| {
+            .map(|this| {
                 let pulse = self.pulse.clone();
                 this.glow_for(glow, move |_, _, cx| {
-                    pulse.update(cx, |_, cx| cx.notify());
+                    if !selected {
+                        pulse.update(cx, |_, cx| cx.notify());
+                    }
                 })
             })
             .when_some(pin, |this, pin| {
@@ -3080,8 +3085,8 @@ impl<S: TableSource> Render for TableState<S> {
             .h(height)
             // Rows sit below the head rather than behind it: the band the head occupies
             // is masked out of them, so a see-through head hides what it covers as
-            // completely as an opaque one ever did â€” no ghost of artwork, no glyph the
-            // text system culled while the quad beside it survived â€” and a row under
+            // completely as an opaque one ever did — no ghost of artwork, no glyph the
+            // text system culled while the quad beside it survived — and a row under
             // there cannot be clicked either, because a content mask clips hitboxes
             // too. The inner block is offset back up by the same amount, so every row
             // keeps the position the virtualiser gave it.
@@ -3484,6 +3489,29 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn leaving_a_selected_row_does_not_replay_the_hover(cx: &mut TestAppContext) {
+        let (view, _, cx, row, head) = table(cx);
+        let second = point(px(20.), head + row * 1.5);
+        let first = point(second.x, second.y - row);
+        let plain = Modifiers::default();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_move(second, None, plain);
+        let glow = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let glow = view.read(cx).drawn_rows[&1].0.read(cx).glow.clone();
+            assert!(!glow.read(cx).dark());
+            view.update(cx, |state, cx| {
+                state.delegate.pick(1, false, false);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            glow
+        });
+        cx.simulate_mouse_move(first, None, plain);
+        cx.update(|_, cx| assert!(glow.read(cx).dark()));
+    }
+
+    #[gpui::test]
     async fn a_fading_hover_reuses_the_cells_but_a_refresh_rebuilds_them(cx: &mut TestAppContext) {
         let (view, _, cx, _, _) = table(cx);
         cx.update(|window, cx| {
@@ -3647,7 +3675,8 @@ mod tests {
         let kept = dropped.clone();
         let (probe, cx) = cx.add_window_view(move |_, cx| DropProbe {
             table: cx.new(|cx| {
-                let mut table = TableState::new(TableDelegate::new(Rows::default(), px(800.), cx), cx);
+                let mut table =
+                    TableState::new(TableDelegate::new(Rows::default(), px(800.), cx), cx);
                 table.set_viewport(seen_from(px(0.)));
                 table
             }),
@@ -3807,8 +3836,11 @@ mod tests {
         let kept = dropped.clone();
         let (probe, cx) = cx.add_window_view(move |_, cx| DropProbe {
             table: cx.new(|cx| {
-                let mut delegate =
-                    TableDelegate::new(Rows::default(), px(800.), cx).with_sort(Name, Sort::Descending, cx);
+                let mut delegate = TableDelegate::new(Rows::default(), px(800.), cx).with_sort(
+                    Name,
+                    Sort::Descending,
+                    cx,
+                );
                 delegate.set_query("odd", cx);
                 let mut table = TableState::new(delegate, cx);
                 table.set_viewport(seen_from(px(0.)));
@@ -3857,7 +3889,8 @@ mod tests {
         let kept = dropped.clone();
         let (probe, cx) = cx.add_window_view(move |_, cx| DropProbe {
             table: cx.new(|cx| {
-                let mut table = TableState::new(TableDelegate::new(Rows::default(), px(800.), cx), cx);
+                let mut table =
+                    TableState::new(TableDelegate::new(Rows::default(), px(800.), cx), cx);
                 table.set_viewport(seen_from(px(0.)));
                 table
             }),
