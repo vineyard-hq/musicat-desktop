@@ -9,13 +9,9 @@
 
 **A desktop music player for Windows, macOS and Linux.**
 
-Search YouTube Music, build playlists and follow along with synced lyrics.
+Search music, build playlists and follow along with synced lyrics.
 
 </div>
-
-Sign in to Musicat in your browser. You can listen without a Google account.
-Your playlists, liked songs, saved albums and followed artists go with your Musicat account.
-Your queue stays on this computer.
 
 ## Run locally
 
