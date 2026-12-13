@@ -98,6 +98,8 @@ pub struct Toast {
     expired: Option<Run>,
     /// How long the toast stays while nobody holds it, or `None` to stay until dismissed.
     linger: Option<Duration>,
+    /// A separate local cleanup action that stays available across account switches.
+    device_retry: bool,
     /// When the clock last started running.
     rest: Instant,
     /// Time the clock already ran before it was last paused.
@@ -121,6 +123,7 @@ impl Toast {
             dismissed: None,
             expired: None,
             single_line: false,
+            device_retry: false,
             linger: match outcome {
                 Outcome::Loading => None,
                 _ => Some(LINGER),
@@ -247,6 +250,13 @@ impl Toast {
         self
     }
 
+    /// Keeps a device-local cleanup retry across sign-out and separate from other batches.
+    /// The callback must capture its original owner and never act on a different account.
+    pub fn device_retry(mut self) -> Self {
+        self.device_retry = true;
+        self
+    }
+
     /// How long a running clock still has to go, or `None` for a toast that never expires.
     fn left(&self) -> Option<Duration> {
         let ran = self.spent + self.rest.elapsed();
@@ -256,14 +266,16 @@ impl Toast {
     /// Whether the toast can act on or lead into the account it was shown for. A loading toast
     /// counts because whatever settles it may add an Undo.
     fn bound(&self) -> bool {
-        self.action.is_some()
+        (self.action.is_some() && !self.device_retry)
             || self.cancel.is_some()
             || self.target.is_some()
             || self.outcome == Outcome::Loading
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.outcome == other.outcome
+        !self.device_retry
+            && !other.device_retry
+            && self.outcome == other.outcome
             && self.key == other.key
             && self.name == other.name
             && self.count == other.count
@@ -518,5 +530,38 @@ impl Toasts {
             .ok();
         });
         self.clocks.insert(id, clock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lasting_retries_for_distinct_batches_do_not_coalesce() {
+        let retry = || {
+            Toast::new(Outcome::Failed, "toast-local-delete-cleanup-failed")
+                .count(1)
+                .action("trouble-retry", |_| {})
+                .device_retry()
+                .lasting()
+        };
+        assert!(!retry().same(&retry()));
+        assert!(!retry().bound());
+        assert!(
+            Toast::new(Outcome::Failed, "failure")
+                .action("trouble-retry", |_| {})
+                .bound()
+        );
+    }
+
+    #[test]
+    fn repeated_playback_warnings_with_settings_actions_coalesce() {
+        let warning = || {
+            Toast::new(Outcome::Failed, "toast-widevine-failed")
+                .open("nav-settings", Target::PlaybackSettings)
+                .lasting()
+        };
+        assert!(warning().same(&warning()));
     }
 }

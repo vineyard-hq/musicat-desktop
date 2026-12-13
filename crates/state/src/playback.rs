@@ -88,10 +88,17 @@ impl Start {
 
 /// What the user asked for last. It moves the moment they act, while `PlaybackState` waits for
 /// the engine to confirm, so a control can follow the intent without waiting on the network.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Intent {
     Play,
     Pause,
+}
+
+impl Intent {
+    /// While a file check holds the load, the engine cannot yet reflect the latest press.
+    fn overtakes(self, reported: Self, deferred: bool, elapsed: Option<Duration>) -> bool {
+        self != reported && (deferred || elapsed.is_some_and(|age| age < ECHO_WINDOW))
+    }
 }
 
 use crate::on_air::OnAir;
@@ -848,6 +855,255 @@ impl Unread {
 /// anything that draws or counts the position observes both.
 pub struct PositionTick;
 
+/// The session scope that initiated a local file deletion, so late reconciliation checks only
+/// affect the queue or saved resume belonging to that account.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeletionOwner(DeletionScope);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DeletionScope {
+    /// A known provider and account, which identifies its own live queue and saved resume even
+    /// across sign-out and account switches.
+    Identified {
+        provider: &'static str,
+        account: String,
+    },
+    /// An ambiguous or signed-out session without both a provider slug and account id, scoped to
+    /// the sign-out generation so signing out isolates it from any later session.
+    Session {
+        provider: Option<&'static str>,
+        generation: u64,
+    },
+}
+
+impl DeletionOwner {
+    fn from_parts(
+        provider: Option<&'static str>,
+        account: Option<String>,
+        generation: u64,
+    ) -> Self {
+        match (provider, account.filter(|account| !account.is_empty())) {
+            (Some(provider), Some(account)) => {
+                Self(DeletionScope::Identified { provider, account })
+            }
+            (provider, _) => Self(DeletionScope::Session {
+                provider,
+                generation,
+            }),
+        }
+    }
+
+    fn identified(&self) -> Option<(&'static str, &str)> {
+        match &self.0 {
+            DeletionScope::Identified { provider, account } => Some((*provider, account.as_str())),
+            DeletionScope::Session { .. } => None,
+        }
+    }
+
+    /// Resolves the active owner for a deletion check, preserving `retained` across a sign-out
+    /// that kept local rows and preserving `current` while an interactive sign-in is open.
+    fn active(
+        scope: (Option<&'static str>, Option<String>),
+        generation: u64,
+        retained: Option<&Self>,
+        current: &Self,
+        authorizing: bool,
+    ) -> Self {
+        if let Some(owner) = retained {
+            return owner.clone();
+        }
+        if authorizing {
+            return current.clone();
+        }
+        Self::from_parts(scope.0, scope.1, generation)
+    }
+}
+
+/// Tracks local track ids whose on-disk replacement check is still in flight, counted per
+/// [`DeletionOwner`] so overlapping batches do not release each other's shield early and
+/// different sessions never interfere.
+#[derive(Default)]
+struct PendingDeletions {
+    counts: HashMap<DeletionOwner, HashMap<TrackId, usize>>,
+}
+
+impl PendingDeletions {
+    fn begin(&mut self, owner: &DeletionOwner, ids: &[TrackId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let entries = self.counts.entry(owner.clone()).or_default();
+        for id in ids {
+            *entries.entry(id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    fn release(&mut self, owner: &DeletionOwner, ids: &[TrackId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(entries) = self.counts.get_mut(owner) else {
+            return;
+        };
+        for id in ids {
+            if let Some(count) = entries.get_mut(id) {
+                if *count <= 1 {
+                    entries.remove(id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        if entries.is_empty() {
+            self.counts.remove(owner);
+        }
+    }
+
+    fn has_owner(&self, owner: &DeletionOwner) -> bool {
+        self.counts.contains_key(owner)
+    }
+
+    fn contains(&self, owner: &DeletionOwner, id: &TrackId) -> bool {
+        self.counts
+            .get(owner)
+            .is_some_and(|entries| entries.contains_key(id))
+    }
+
+    fn is_track_pending(&self, owner: &DeletionOwner, track: &Track) -> bool {
+        track.id.as_ref().is_some_and(|id| self.contains(owner, id))
+    }
+
+    fn is_selectable(&self, owner: &DeletionOwner, track: &Track) -> bool {
+        track.playable && !self.is_track_pending(owner, track)
+    }
+
+    fn prune_session_before(&mut self, generation: u64) {
+        self.prune_session_before_keeping(generation, None);
+    }
+
+    fn prune_session_before_keeping(&mut self, generation: u64, keep: Option<&DeletionOwner>) {
+        self.counts.retain(|owner, _| {
+            keep == Some(owner)
+                || !matches!(
+                    owner.0,
+                    DeletionScope::Session { generation: g, .. } if g < generation
+                )
+        });
+    }
+}
+
+/// Updates deletion ownership on sign-out. When `retained_local` is true, the live queue kept
+/// local rows via `Order::purge`, so the previous owner stays active and unpruned while
+/// `generation` still advances so any later replacement account starts isolated.
+fn deletion_owner_on_sign_out(
+    generation: &mut u64,
+    retained: &mut Option<DeletionOwner>,
+    current: &mut DeletionOwner,
+    pending: &mut PendingDeletions,
+    scope: (Option<&'static str>, Option<String>),
+    retained_local: bool,
+) {
+    let previous = current.clone();
+    *generation = generation.wrapping_add(1);
+    if retained_local {
+        *retained = Some(previous.clone());
+        pending.prune_session_before_keeping(*generation, Some(&previous));
+        *current = previous;
+    } else {
+        *retained = None;
+        pending.prune_session_before(*generation);
+        *current = DeletionOwner::from_parts(scope.0, scope.1, *generation);
+    }
+}
+
+/// Updates deletion ownership on sign-in, releasing any retained pre-sign-out owner and advancing
+/// `generation` on a fresh sign-in without a prior sign-out so an unidentified replacement
+/// account never collides with pending deletions from the previous session.
+fn deletion_owner_on_sign_in(
+    generation: &mut u64,
+    retained: &mut Option<DeletionOwner>,
+    current: &mut DeletionOwner,
+    pending: &mut PendingDeletions,
+    scope: (Option<&'static str>, Option<String>),
+    reopened: bool,
+) {
+    let had_retained = retained.take().is_some();
+    if !reopened && !had_retained {
+        *generation = generation.wrapping_add(1);
+    }
+    pending.prune_session_before(*generation);
+    *current = DeletionOwner::from_parts(scope.0, scope.1, *generation);
+}
+
+/// Releases a retained pre-sign-out deletion owner once the live queue has emptied.
+fn deletion_owner_on_queue_empty(
+    generation: u64,
+    retained: &mut Option<DeletionOwner>,
+    current: &mut DeletionOwner,
+    pending: &mut PendingDeletions,
+    scope: (Option<&'static str>, Option<String>),
+) {
+    if retained.take().is_some() {
+        pending.prune_session_before(generation);
+        *current = DeletionOwner::from_parts(scope.0, scope.1, generation);
+    }
+}
+
+/// Identifies the playback request and current queue occurrence that an automatic advance was
+/// deferred from, so unrelated queue edits or metadata refreshes do not cancel it while a new
+/// playback request or a change to the current occurrence does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredAdvance {
+    starts: u64,
+    current_uid: Option<String>,
+}
+
+impl DeferredAdvance {
+    fn capture(starts: u64, current_uid: Option<&str>) -> Self {
+        Self {
+            starts,
+            current_uid: current_uid.map(str::to_owned),
+        }
+    }
+
+    fn matches(&self, starts: u64, current_uid: Option<&str>) -> bool {
+        self.starts == starts && self.current_uid.as_deref() == current_uid
+    }
+}
+
+/// What automatic advancement should do next while local file deletion checks may be in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdvanceStep {
+    /// Advance to the next playable upcoming track without skipping any pending playable song.
+    Next,
+    /// Wrap to the start of the queue under `Repeat::All`.
+    Wrap,
+    /// Hold the cursor in place until the blocking pending deletion check finishes.
+    Defer,
+    /// No playable track can follow.
+    Stop,
+}
+
+/// Decides the next automatic advance step without skipping past a pending playable song.
+fn automatic_advance_step<O: Clone + PartialEq>(
+    order: &Order<O>,
+    repeat: Repeat,
+    pending: &PendingDeletions,
+    owner: &DeletionOwner,
+) -> AdvanceStep {
+    let wrap = repeat == Repeat::All && order.ahead() == 0;
+    match order.upcoming().find(|track| !wrap && track.playable) {
+        Some(track) if pending.is_track_pending(owner, track) => AdvanceStep::Defer,
+        Some(_) => AdvanceStep::Next,
+        None if repeat == Repeat::All => match order.rewind_tracks().find(|track| track.playable) {
+            Some(track) if pending.is_track_pending(owner, track) => AdvanceStep::Defer,
+            Some(_) => AdvanceStep::Wrap,
+            None => AdvanceStep::Stop,
+        },
+        None => AdvanceStep::Stop,
+    }
+}
+
 /// Everything the UI knows about what is playing, and the only thing that drives an engine.
 /// Holds one engine for the streaming provider and one for local files, a `Queue` for what
 /// comes next, and a clock for the position between the engine's reports. Views act through
@@ -1003,6 +1259,10 @@ pub struct Playback {
     sleep_task: Option<Task<()>>,
     /// The task still reading files, which the next batch waits for.
     pending_open: Option<Task<()>>,
+    /// Disk reads can discover a replacement before the next library scan.
+    opened_files: u64,
+    /// The exact queue occurrence requested by the OS and the playback request it belongs to.
+    deferred_open: Option<(String, u64)>,
     /// Set while the files of an open have not yet started anything, so the first readable
     /// batch of the burst plays even when it arrives as a tail.
     opening: bool,
@@ -1024,6 +1284,19 @@ pub struct Playback {
     lead_in: Option<(String, Duration)>,
     /// Cross-device playback state sync over [`music::features::PlaybackSync`].
     sync: sync::SyncState,
+    /// Bumped on every sign-out so ambiguous deletion owners never carry across sessions.
+    deletion_generation: u64,
+    /// Owner carried across a sign-out whose queue retained local rows, cleared once the queue
+    /// empties or another session signs in.
+    retained_owner: Option<DeletionOwner>,
+    /// Cached active deletion owner for methods that cannot read `Session` (such as `preload`).
+    current_owner: DeletionOwner,
+    /// Deleted local tracks awaiting on-disk replacement checks, counted per initiating owner.
+    pending_deletions: PendingDeletions,
+    /// Playback request and current occurrence when automatic advance had to wait for file checks.
+    deferred_advance: Option<DeferredAdvance>,
+    /// A selected file waiting for verification before the engine can load it.
+    deferred_load: Option<TrackId>,
 }
 
 impl EventEmitter<PlaybackEvent> for Playback {}
@@ -1047,6 +1320,22 @@ impl Playback {
         .detach();
         cx.subscribe(&session, |this, session, event, cx| match event {
             SessionEvent::SignedIn => {
+                let (slug, account, reopened) = {
+                    let session = session.read(cx);
+                    (
+                        session.playback_slug(),
+                        session.saved_account(),
+                        session.reopened(),
+                    )
+                };
+                deletion_owner_on_sign_in(
+                    &mut this.deletion_generation,
+                    &mut this.retained_owner,
+                    &mut this.current_owner,
+                    &mut this.pending_deletions,
+                    (slug, account),
+                    reopened,
+                );
                 let Some(playback) = session.read(cx).playback() else {
                     if session.read(cx).local_only() {
                         this.adopt(cx);
@@ -1075,10 +1364,26 @@ impl Playback {
                 this.vet(cx);
                 this.on_sync_reconnected(cx);
             }
-            SessionEvent::SignedOut => this.teardown(cx),
+            SessionEvent::SignedOut => {
+                let (slug, account) = {
+                    let session = session.read(cx);
+                    (session.playback_slug(), session.saved_account())
+                };
+                let retained_local = !this.queue.read(cx).is_empty();
+                deletion_owner_on_sign_out(
+                    &mut this.deletion_generation,
+                    &mut this.retained_owner,
+                    &mut this.current_owner,
+                    &mut this.pending_deletions,
+                    (slug, account),
+                    retained_local,
+                );
+                this.teardown(cx);
+            }
             // The online engine gives way to the one that plays downloads, picking the current
             // track up where it was. A provider with none stops streaming altogether.
             SessionEvent::WentOffline => {
+                this.current_owner = this.deletion_owner(cx);
                 this.stop_online.send_replace(());
                 this.clear_sync(cx);
                 match session.read(cx).playback() {
@@ -1100,11 +1405,27 @@ impl Playback {
         // An account out of reach still plays its downloads, through an engine the session builds
         // from the stored sign-in alone.
         cx.observe(&session, |this, session, cx| {
-            let session = session.read(cx);
-            if this.engine.is_none()
-                && matches!(session.state(), SessionState::Offline(_))
-                && let Some(playback) = session.playback()
-            {
+            let (sync, offline_playback) = {
+                let session = session.read(cx);
+                let sync = matches!(
+                    session.state(),
+                    SessionState::SignedIn(_) | SessionState::Offline(_)
+                );
+                let offline_playback = (this.engine.is_none()
+                    && matches!(session.state(), SessionState::Offline(_)))
+                .then(|| session.playback())
+                .flatten();
+                (sync, offline_playback)
+            };
+            if sync {
+                // Restoring an offline account can bypass SignedIn.
+                if this.retained_owner.take().is_some() {
+                    this.pending_deletions
+                        .prune_session_before(this.deletion_generation);
+                }
+                this.current_owner = this.deletion_owner(cx);
+            }
+            if let Some(playback) = offline_playback {
                 this.start_engine(playback, cx);
                 // the stored account's own queue, so what it kept can be played again offline
                 this.adopt(cx);
@@ -1112,6 +1433,19 @@ impl Playback {
         })
         .detach();
         cx.observe(&queue, |this, _, cx| {
+            if this.retained_owner.is_some() && this.queue.read(cx).is_empty() {
+                let (slug, account) = {
+                    let session = this.session.read(cx);
+                    (session.playback_slug(), session.saved_account())
+                };
+                deletion_owner_on_queue_empty(
+                    this.deletion_generation,
+                    &mut this.retained_owner,
+                    &mut this.current_owner,
+                    &mut this.pending_deletions,
+                    (slug, account),
+                );
+            }
             this.continue_station(cx);
             this.suggest_similar(false, cx);
             if let Some(engine) = this.active_engine() {
@@ -1216,6 +1550,10 @@ impl Playback {
                 .ok();
         });
 
+        let current_owner = {
+            let session = session.read(cx);
+            DeletionOwner::from_parts(session.playback_slug(), session.saved_account(), 0)
+        };
         let mut playback = Self {
             state: PlaybackState::Idle,
             position: Duration::ZERO,
@@ -1299,6 +1637,8 @@ impl Playback {
             sleep: None,
             sleep_task: None,
             pending_open: None,
+            opened_files: 0,
+            deferred_open: None,
             opening: false,
             devices: None,
             local: false,
@@ -1307,6 +1647,12 @@ impl Playback {
             ends: 0,
             lead_in: None,
             sync: sync::SyncState::new(playback_sync),
+            deletion_generation: 0,
+            retained_owner: None,
+            current_owner,
+            pending_deletions: PendingDeletions::default(),
+            deferred_advance: None,
+            deferred_load: None,
         };
         // Start the local engine at startup so files can play before the first scan.
         if let Some(factory) = playback.session.read(cx).local_playback() {
@@ -1779,6 +2125,9 @@ impl Playback {
     /// Fetches a track ahead, as when the pointer rests on its row, so playing it starts at
     /// once. Asked once per track; the current track is never preloaded.
     pub fn preload(&mut self, track: &Track) {
+        if self.is_track_pending(track) {
+            return;
+        }
         self.preload_internal(track, false);
     }
 
@@ -1881,6 +2230,9 @@ impl Playback {
     /// Validates `track` against every synchronous load gate before changing shuffle, queue or
     /// current playback.
     fn accepts_transfer(&mut self, track: &Track, cx: &mut Context<Self>) -> bool {
+        if self.is_track_pending(track) {
+            return false;
+        }
         if let Err(reason) = self.check_load(track, cx) {
             self.reject_start_load(track, reason, cx);
             return false;
@@ -1951,6 +2303,13 @@ impl Playback {
             false => Duration::ZERO,
         };
         let lane = Lane::of(&id);
+        if self.is_track_pending(track) {
+            if self.track.as_ref().and_then(|current| current.id.as_ref()) == Some(&id) {
+                self.load = None;
+                self.wait_for_file(id, at, cx);
+            }
+            return false;
+        }
         if lane == Lane::Outside && !self.ensure_outside(&id, cx) {
             self.halt();
             self.pass_over(track, "toast-track-unplayable", start, cx);
@@ -1968,6 +2327,9 @@ impl Playback {
         }
 
         // a station tuned in again starts bare, rather than as the song it last named
+        self.deferred_load = None;
+        self.deferred_advance = None;
+        self.deferred_open = None;
         self.track = Some(self.on_air.reset(track));
         self.state = PlaybackState::Loading;
         self.position = at;
@@ -1994,6 +2356,9 @@ impl Playback {
                 // the switch may have turned off while the load waited, so it is asked again here
                 if !may_request(&id, this.outside_allowed) {
                     return this.pass_over(&track, "toast-track-outside-off", start, cx);
+                }
+                if this.is_track_pending(&track) {
+                    return this.wait_for_file(id, at, cx);
                 }
                 if this.intent == Intent::Pause {
                     return this.hold(at, cx);
@@ -2023,6 +2388,12 @@ impl Playback {
     ) {
         if let Some(track) = tracks.get(index).filter(|track| !track.playable) {
             return self.unavailable(Some(track), cx);
+        }
+        if tracks
+            .get(index)
+            .is_some_and(|track| self.is_track_pending(track))
+        {
+            return;
         }
         self.begin(tracks, index, origin, false, cx);
     }
@@ -2113,6 +2484,9 @@ impl Playback {
     pub fn play_radio(&mut self, seed: &Track, cx: &mut Context<Self>) {
         if !seed.playable {
             return self.unavailable(Some(seed), cx);
+        }
+        if self.is_track_pending(seed) {
+            return;
         }
         let Some(id) = seed.id.clone() else {
             return self.failed(format!("{} has no track id", seed.name), cx);
@@ -2450,6 +2824,7 @@ impl Playback {
                     if tracks.is_empty() {
                         return;
                     }
+                    this.opened_files = this.opened_files.wrapping_add(1);
                     match drop {
                         Some(drop) => {
                             let gap = drop.resolve(this.queue.read(cx));
@@ -2458,11 +2833,22 @@ impl Playback {
                         None => this.locally(cx, |this, cx| {
                             let play = this.opening || this.track.is_none();
                             let at = this.queue.read(cx).manual_end();
-                            let first = tracks.iter().position(|track| track.playable);
+                            let first = tracks.iter().position(|track| this.is_selectable(track));
+                            let pending = tracks.iter().position(|track| track.playable);
                             this.queue.update(cx, |queue, cx| {
                                 queue.insert(tracks, None, QueuePlacement::End, cx)
                             });
-                            if play && let Some(first) = first {
+                            if play
+                                && first.is_none()
+                                && let Some(index) = pending
+                            {
+                                this.opening = false;
+                                this.deferred_open = this
+                                    .queue
+                                    .read(cx)
+                                    .uid(QueuePosition::Upcoming(at + index))
+                                    .map(|uid| (uid.to_owned(), this.starts));
+                            } else if play && let Some(first) = first {
                                 this.opening = false;
                                 this.fetch = None;
                                 let track = this.queue.update(cx, |queue, cx| {
@@ -3170,6 +3556,12 @@ impl Playback {
     /// Validates the opener of an ordered start against every synchronous load gate before
     /// replacing the queue, reporting any refusal or missing track.
     fn accept_ordered_start(&mut self, tracks: &[Track], cx: &mut Context<Self>) -> bool {
+        if tracks
+            .first()
+            .is_some_and(|track| self.is_track_pending(track))
+        {
+            return false;
+        }
         match check_ordered_start(
             tracks,
             self.refused,
@@ -3213,6 +3605,9 @@ impl Playback {
             BeginAction::HandOver => true,
             BeginAction::Local => false,
         };
+        if !hand_over && self.is_track_pending(&tracks[index]) {
+            return false;
+        }
         // Persist shuffle only after accepting the new opener. Otherwise a failed
         // request would also scramble the queue that is still playing.
         if force_shuffle {
@@ -3366,12 +3761,11 @@ impl Playback {
             return;
         }
         self.cancel_collection_start(cx);
+        // A successful load clears the deferred advance. A blocked skip must leave it armed.
         let start = self.burst();
         // Next on the last song of a repeating queue wraps like the end of the song does
-        if self.repeat_in_effect() == Repeat::All && self.queue.read(cx).ahead() == 0 {
-            if let Some(track) = self.queue.update(cx, |queue, cx| queue.rewind(cx)) {
-                self.follow_after(track, start, cx);
-            }
+        if self.repeat_in_effect() == Repeat::All && self.repeat_all_wraps(cx) {
+            self.rewind_if_playable(start, cx);
             return;
         }
         self.follow_queue(start, cx);
@@ -3610,6 +4004,216 @@ impl Playback {
             .flatten()
     }
 
+    /// Changes when the OS opens or drops readable files, invalidating older path checks.
+    pub fn opened_files_revision(&self) -> u64 {
+        self.opened_files
+    }
+
+    /// Captures the active session's ownership scope before a local file deletion begins.
+    pub fn deletion_owner(&self, cx: &App) -> DeletionOwner {
+        let session = self.session.read(cx);
+        let authorizing = matches!(session.state(), SessionState::Authorizing(_));
+        let retained = self.retained_owner.as_ref().filter(|_| {
+            !matches!(
+                session.state(),
+                SessionState::SignedIn(_) | SessionState::Offline(_)
+            )
+        });
+        DeletionOwner::active(
+            (session.playback_slug(), session.saved_account()),
+            self.deletion_generation,
+            retained,
+            &self.current_owner,
+            authorizing,
+        )
+    }
+
+    /// Shields `ids` from queue advancement, direct jumps and preloading while their on-disk
+    /// replacement checks are in flight for `owner`. Unlines any preloaded track that is now
+    /// shielded when `owner` is still active; other sessions are unaffected.
+    pub fn begin_deletion_check(
+        &mut self,
+        owner: &DeletionOwner,
+        ids: &[TrackId],
+        cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        self.pending_deletions.begin(owner, ids);
+        self.current_owner = self.deletion_owner(cx);
+        if *owner != self.current_owner {
+            return;
+        }
+        let next_shielded = self
+            .queue
+            .read(cx)
+            .upcoming()
+            .next()
+            .and_then(|track| track.id.as_ref())
+            .is_some_and(|id| ids.contains(id));
+        let lined_up = self
+            .preloaded
+            .as_ref()
+            .is_some_and(|held| ids.contains(&held.id));
+        if next_shielded || lined_up {
+            self.unline();
+        }
+    }
+
+    /// Releases `checked` from the pending deletion shield for `owner` and removes confirmed
+    /// `missing` tracks in one batch. When `owner` still matches the active session, removal
+    /// applies to the live queue; otherwise, an identified owner updates only its saved resume so
+    /// another account's live queue is never touched.
+    pub fn finish_deletion_check(
+        &mut self,
+        owner: &DeletionOwner,
+        checked: &[TrackId],
+        missing: &[TrackId],
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_deletions.release(owner, checked);
+        self.current_owner = self.deletion_owner(cx);
+        // A returning account can be waiting for provider metadata with its live queue still empty.
+        if !missing.is_empty()
+            && let Some((provider, account)) = owner.identified()
+        {
+            self.settings.update(cx, |settings, cx| {
+                settings.remove_deleted_from_resume(provider, account, missing, cx);
+            });
+        }
+        if *owner != self.current_owner {
+            return;
+        }
+        let waiting = self.track.is_none()
+            && self.intent == Intent::Play
+            && self.deferred_advance.as_ref().is_some_and(|deferred| {
+                deferred.matches(self.starts, self.queue.read(cx).uid(QueuePosition::Current))
+            });
+        self.deferred_advance = None;
+        if waiting {
+            // The song already ended. A manual skip would pause it and lose the automatic
+            // advance if the next file is still being checked by a different batch.
+            if !missing.is_empty() {
+                self.queue
+                    .update(cx, |queue, cx| queue.remove_tracks(missing, cx));
+            }
+            self.advance(None, cx);
+        } else if !missing.is_empty() {
+            self.remove_from_queue(missing, cx);
+        }
+        if let Some(id) = &self.deferred_load
+            && !self.pending_deletions.contains(owner, id)
+        {
+            let selected = self.track.as_ref().and_then(|track| track.id.as_ref()) == Some(id);
+            self.deferred_load = None;
+            if selected && self.intent == Intent::Play {
+                self.reload_and_seek(self.position, cx);
+            }
+        }
+        if let Some((uid, starts)) = self.deferred_open.take()
+            && starts == self.starts
+            && let Some(position @ QueuePosition::Upcoming(_)) = self.queue.read(cx).position(&uid)
+        {
+            if self.queue_position_pending_deletion(position, cx) {
+                self.deferred_open = Some((uid, starts));
+            } else {
+                self.locally(cx, |this, cx| this.play_queue(&uid, cx));
+            }
+        }
+    }
+
+    /// Keep the listener's last transport request while holding the engine load.
+    fn wait_for_file(&mut self, id: TrackId, at: Duration, cx: &mut Context<Self>) {
+        let intent = self.intent;
+        self.hold(at, cx);
+        self.intent = intent;
+        self.deferred_load = Some(id);
+    }
+
+    /// Records the playback request and current queue occurrence waiting on an in-flight file
+    /// check so automatic advance can resume once verification finishes.
+    fn defer_advance(&mut self, cx: &App) {
+        let deferred =
+            DeferredAdvance::capture(self.starts, self.queue.read(cx).uid(QueuePosition::Current));
+        self.deferred_advance = Some(deferred);
+    }
+
+    fn has_pending_deletions(&self) -> bool {
+        self.pending_deletions.has_owner(&self.current_owner)
+    }
+
+    fn is_track_pending(&self, track: &Track) -> bool {
+        self.pending_deletions
+            .is_track_pending(&self.current_owner, track)
+    }
+
+    fn is_selectable(&self, track: &Track) -> bool {
+        self.pending_deletions
+            .is_selectable(&self.current_owner, track)
+    }
+
+    /// Whether `Repeat::All` wraps now: at the end of the queue normally, or when every remaining
+    /// upcoming track is shielded by an in-flight deletion check.
+    fn repeat_all_wraps(&self, cx: &App) -> bool {
+        let queue = self.queue.read(cx);
+        queue.ahead() == 0
+            || (self.has_pending_deletions()
+                && !queue.upcoming().any(|track| self.is_selectable(track)))
+    }
+
+    /// Rewinds the queue unless an in-flight deletion check leaves no selectable track to land on,
+    /// or blocks the first playable target of an automatic `Repeat::All` wrap.
+    fn rewind_if_playable(&mut self, start: Start, cx: &mut Context<Self>) {
+        if self.has_pending_deletions() {
+            if start == Start::Segue {
+                let first_pending = self
+                    .queue
+                    .read(cx)
+                    .rewind_tracks()
+                    .find(|track| track.playable)
+                    .map(|track| self.is_track_pending(track));
+                match first_pending {
+                    Some(true) => {
+                        if self.track.is_none() {
+                            self.defer_advance(cx);
+                        }
+                        return;
+                    }
+                    None => return,
+                    Some(false) => {}
+                }
+            } else {
+                let has_target = self
+                    .queue
+                    .read(cx)
+                    .rewind_tracks()
+                    .any(|track| self.is_selectable(track));
+                if !has_target {
+                    return;
+                }
+            }
+        }
+        if let Some(track) = self.queue.update(cx, |queue, cx| queue.rewind(cx)) {
+            self.follow_after(track, start, cx);
+        }
+    }
+
+    /// Whether the queue entry at `position` is currently shielded by an in-flight deletion check
+    /// for the active session's owner.
+    fn queue_position_pending_deletion(&self, position: QueuePosition, cx: &App) -> bool {
+        if !self.has_pending_deletions() {
+            return false;
+        }
+        let queue = self.queue.read(cx);
+        let track = match position {
+            QueuePosition::Past(index) => queue.past().nth(index),
+            QueuePosition::Current => queue.current(),
+            QueuePosition::Upcoming(index) => queue.upcoming().nth(index),
+        };
+        track.is_some_and(|track| self.is_track_pending(track))
+    }
+
     /// Removes `ids` from the queue. When the current track goes, the next one takes its place,
     /// playing only if the removed one was meant to be.
     pub fn remove_from_queue(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
@@ -3676,6 +4280,7 @@ impl Playback {
     /// Asks the engine to fetch the next track, borrowing it from the queue.
     /// With `segue` it also queues that track for gapless playback near the end of the current track.
     fn preload_upcoming(&mut self, segue: bool, cx: &Context<Self>) {
+        let has_pending = self.has_pending_deletions();
         let queue = self.queue.clone();
         let queue = queue.read(cx);
         let next = match self.repeat {
@@ -3686,7 +4291,12 @@ impl Playback {
             Repeat::All if queue.ahead() == 0 => queue
                 .past()
                 .chain(queue.current())
-                .find(|track| track.playable),
+                .find(|track| track.playable)
+                .filter(|track| !self.is_track_pending(track)),
+            _ if has_pending => queue
+                .upcoming()
+                .find(|track| track.playable)
+                .filter(|track| !self.is_track_pending(track)),
             _ => queue.upcoming().next(),
         };
         let Some(next) = next else {
@@ -4040,16 +4650,42 @@ impl Playback {
             return self.segue_queue(cx);
         }
         match self.repeat {
-            Repeat::One => match ended {
-                Some(track) => self.load_after(&track, Start::Segue, cx),
-                None => self.segue_queue(cx),
-            },
-            Repeat::All if self.queue.read(cx).ahead() == 0 => {
-                self.fetch = None;
-                if let Some(track) = self.queue.update(cx, |queue, cx| queue.rewind(cx)) {
-                    self.follow_after(track, Start::Segue, cx);
+            Repeat::One => {
+                let repeat_track = ended.or_else(|| self.queue.read(cx).current().cloned());
+                match repeat_track {
+                    Some(track) if track.playable && self.is_track_pending(&track) => {
+                        if self.track.is_none() {
+                            self.defer_advance(cx);
+                        }
+                    }
+                    Some(track) if track.playable => self.load_after(&track, Start::Segue, cx),
+                    _ => self.segue_queue(cx),
                 }
             }
+            Repeat::All if !self.has_pending_deletions() && self.repeat_all_wraps(cx) => {
+                self.fetch = None;
+                self.rewind_if_playable(Start::Segue, cx);
+            }
+            Repeat::All if self.has_pending_deletions() => match automatic_advance_step(
+                std::ops::Deref::deref(self.queue.read(cx)),
+                Repeat::All,
+                &self.pending_deletions,
+                &self.current_owner,
+            ) {
+                AdvanceStep::Defer => {
+                    if self.track.is_none() {
+                        self.defer_advance(cx);
+                    }
+                }
+                AdvanceStep::Wrap => {
+                    self.fetch = None;
+                    self.rewind_if_playable(Start::Segue, cx);
+                }
+                AdvanceStep::Next => self.segue_queue(cx),
+                AdvanceStep::Stop => {
+                    self.fetch = None;
+                }
+            },
             // The station's next stretch is on its way; playing resumes when it lands.
             _ if (self.topping.is_some()
                 || self.classification.is_some()
@@ -4160,36 +4796,63 @@ impl Playback {
     }
 
     fn follow_queue(&mut self, start: Start, cx: &mut Context<Self>) {
+        if start == Start::Segue
+            && self.has_pending_deletions()
+            && automatic_advance_step(
+                std::ops::Deref::deref(self.queue.read(cx)),
+                Repeat::Off,
+                &self.pending_deletions,
+                &self.current_owner,
+            ) == AdvanceStep::Defer
+        {
+            if self.track.is_none() {
+                self.defer_advance(cx);
+            }
+            return;
+        }
         let Some(track) = self.playable_next(cx) else {
             return self.finish_queue(cx);
         };
         self.load_after(&track, start, cx);
     }
 
-    /// The next playable track the queue has, dropping the ones that are not. Reaching the
-    /// suggestions means radio has taken over from the station the queue was playing.
+    /// The next playable track the queue has, dropping the ones that are not and skipping any
+    /// shielded by an in-flight deletion check for the active owner. Reaching the suggestions
+    /// means radio has taken over from the station the queue was playing.
     fn playable_next(&mut self, cx: &mut Context<Self>) -> Option<Track> {
+        if self.has_pending_deletions()
+            && !self
+                .queue
+                .read(cx)
+                .upcoming()
+                .any(|track| self.is_selectable(track))
+        {
+            return None;
+        }
         loop {
             let suggested = self.queue.read(cx).next_is_suggested();
             let track = self.queue.update(cx, |queue, cx| queue.next(cx))?;
             if suggested {
                 self.leave_station();
             }
-            if track.playable {
+            if self.is_selectable(&track) {
                 return Some(track);
             }
         }
     }
 
     fn follow_after(&mut self, track: Track, start: Start, cx: &mut Context<Self>) {
-        let track = match track.playable {
-            true => Some(track),
-            false => self.playable_next(cx),
-        };
-        let Some(track) = track else {
+        if self.is_selectable(&track) {
+            self.load_after(&track, start, cx);
             return;
-        };
-        self.load_after(&track, start, cx);
+        }
+        if start == Start::Segue {
+            self.follow_queue(start, cx);
+            return;
+        }
+        if let Some(track) = self.playable_next(cx) {
+            self.load_after(&track, start, cx);
+        }
     }
 
     pub fn has_previous(&self, cx: &App) -> bool {
@@ -4246,6 +4909,8 @@ impl Playback {
     /// Stops a station rather than pausing it. Its stream is dropped, so nothing piles up while
     /// it is silent, and play tunes in again where the broadcast is by then.
     fn stop_live(&mut self, cx: &mut Context<Self>) {
+        self.deferred_advance = None;
+        self.deferred_open = None;
         self.intent = Intent::Pause;
         self.pressed = Some(Instant::now());
         if let Some(engine) = self.active_engine() {
@@ -4314,10 +4979,21 @@ impl Playback {
             return self.last_station(cx);
         }
         let start = self.burst();
-        let Some(track) = self.queue.update(cx, |queue, cx| queue.previous(cx)) else {
+        if self.has_pending_deletions()
+            && !self
+                .queue
+                .read(cx)
+                .past()
+                .any(|track| self.is_selectable(track))
+        {
             return;
-        };
-        self.load_after(&track, start, cx);
+        }
+        while let Some(track) = self.queue.update(cx, |queue, cx| queue.previous(cx)) {
+            if !self.is_track_pending(&track) {
+                self.load_after(&track, start, cx);
+                return;
+            }
+        }
     }
 
     /// Jumps within the queue of the device that still owns the displayed playback.
@@ -4352,6 +5028,9 @@ impl Playback {
             }
             QueuePick::Select(position) => position,
         };
+        if self.queue_position_pending_deletion(position, cx) {
+            return;
+        }
         self.fetch = None;
         self.start_classification = None;
         self.starts += 1;
@@ -4413,9 +5092,18 @@ impl Playback {
             return;
         }
         if self.can_restart_queue(cx) {
-            if let Some(track) = self.queue.update(cx, |queue, cx| queue.rewind(cx)) {
-                self.follow_after(track, Start::Pick, cx);
-            }
+            self.rewind_if_playable(Start::Pick, cx);
+            return;
+        }
+        if let Some(id) = self
+            .track
+            .as_ref()
+            .filter(|track| self.is_track_pending(track))
+            .and_then(|track| track.id.clone())
+        {
+            request_pending_play(&mut self.intent, &mut self.deferred_load, &self.state, id);
+            self.pressed = Some(Instant::now());
+            cx.notify();
             return;
         }
         self.intent = Intent::Play;
@@ -4463,6 +5151,9 @@ impl Playback {
         let Some(track) = self.track.clone() else {
             return;
         };
+        if self.is_track_pending(&track) {
+            return;
+        }
         // A station held paused would download the broadcast the whole time, so play tunes in
         let Some(id) = track
             .id
@@ -4535,10 +5226,23 @@ impl Playback {
             move |this: &mut Self, read, cx| {
                 this.vetting = None;
                 let session = this.session.read(cx);
-                let same = session.saved_account() == account;
+                let same =
+                    session.playback_slug() == Some(slug) && session.saved_account() == account;
                 if !same || this.track.is_some() || !this.queue.read(cx).is_empty() {
                     return;
                 }
+                // A deletion check may have pruned or emptied this resume while metadata loaded.
+                let Some(resume) = this
+                    .settings
+                    .read(cx)
+                    .resume()
+                    .filter(|latest| {
+                        latest.provider == resume.provider && latest.account == resume.account
+                    })
+                    .cloned()
+                else {
+                    return;
+                };
                 let whole = session.answers_whole();
                 match read {
                     Ok(read) if whole || !read.is_empty() => {
@@ -4694,10 +5398,14 @@ impl Playback {
         if !self.listen_mode().holds_place() {
             return self.stop_live(cx);
         }
+        self.deferred_advance = None;
+        self.deferred_open = None;
         self.intent = Intent::Pause;
         self.pressed = Some(Instant::now());
         if let Some(engine) = self.active_engine() {
             engine.pause();
+            cx.notify();
+        } else if self.deferred_load.is_some() {
             cx.notify();
         }
     }
@@ -4784,16 +5492,17 @@ impl Playback {
         cx.notify();
     }
 
-    /// Whether the user wants the current track playing, whatever the engine has managed so
-    /// far. A transport control reads this; anything that follows the sound reads `state`.
     /// Whether the engine reporting `reported` answers a press the user has since reversed.
     fn overtaken(&self, reported: Intent) -> bool {
-        reported != self.intent
-            && self
-                .pressed
-                .is_some_and(|pressed| pressed.elapsed() < ECHO_WINDOW)
+        self.intent.overtakes(
+            reported,
+            self.deferred_load.is_some(),
+            self.pressed.map(|pressed| pressed.elapsed()),
+        )
     }
 
+    /// Whether the user wants the current track playing, whatever the engine has managed so
+    /// far. A transport control reads this; anything that follows the sound reads `state`.
     pub fn wants_playing(&self) -> bool {
         self.intent == Intent::Play && self.track.is_some()
     }
@@ -5788,27 +6497,32 @@ impl Playback {
             && track.playable
             && let Some(id) = track.id.as_ref()
         {
-            let playing = self.intent == Intent::Play
-                && matches!(self.state, PlaybackState::Playing | PlaybackState::Loading);
             self.load = None;
             self.seek_in_flight = None;
             self.seek_next = None;
             self.seek_target = None;
-            self.intent = match playing {
-                true => Intent::Play,
-                false => Intent::Pause,
-            };
-            self.resume_ready = !playing;
-            self.clock.reset(self.position, false);
-            if let Some(engine) = self.engine_for(id) {
-                let reopened = match playing {
-                    true => engine.load(id, self.position, false),
-                    false => engine.load_paused_at(id, self.position),
+            if self.is_track_pending(&track) {
+                self.halt();
+                self.wait_for_file(id.clone(), self.position, cx);
+            } else {
+                let playing = self.intent == Intent::Play
+                    && matches!(self.state, PlaybackState::Playing | PlaybackState::Loading);
+                self.intent = match playing {
+                    true => Intent::Play,
+                    false => Intent::Pause,
                 };
-                if let Err(error) = reopened {
-                    self.track = Some(track);
-                    return self
-                        .failed(format!("cannot reopen a moved local track: {error:#}"), cx);
+                self.resume_ready = !playing;
+                self.clock.reset(self.position, false);
+                if let Some(engine) = self.engine_for(id) {
+                    let reopened = match playing {
+                        true => engine.load(id, self.position, false),
+                        false => engine.load_paused_at(id, self.position),
+                    };
+                    if let Err(error) = reopened {
+                        self.track = Some(track);
+                        return self
+                            .failed(format!("cannot reopen a moved local track: {error:#}"), cx);
+                    }
                 }
             }
         }
@@ -6132,6 +6846,9 @@ impl Playback {
     /// Drops the streaming engine and everything derived from its session on sign-out. A local
     /// track keeps playing.
     fn teardown(&mut self, cx: &mut Context<Self>) {
+        self.deferred_open = None;
+        self.deferred_advance = None;
+        self.deferred_load = None;
         self.start_classification = None;
         self.cancel_classification();
         self.clear_sync(cx);
@@ -7165,6 +7882,22 @@ fn invalidate_playlist_reads<T>(
     }
 }
 
+/// Records a play request for a currently selected track shielded by a pending deletion check.
+/// Sets `intent` to `Intent::Play` and arms `deferred_load` whenever the engine is not already
+/// playing, so completion loads the track unless the listener pauses first.
+fn request_pending_play(
+    intent: &mut Intent,
+    deferred_load: &mut Option<TrackId>,
+    state: &PlaybackState,
+    id: TrackId,
+) {
+    // A Pause can still be in flight while the engine reports Playing.
+    if *intent == Intent::Pause || *state != PlaybackState::Playing {
+        *deferred_load = Some(id);
+    }
+    *intent = Intent::Play;
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -7174,13 +7907,16 @@ mod tests {
     use music::{ItemId, Track, TrackId};
 
     use super::{
-        BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME, Lane, LibraryEvent, LiveClock,
-        LoadRejection, MuteMemory, Origin, PlaylistInvalidation, QueuePick, QueuePosition, Refusal,
-        Sought, StartRejection, SwitchedOff, Unreachable, VOLUME_STEP, Warm, begin_action,
-        check_load_gate, check_ordered_start, check_start, collection_opener, drop_withheld, gain,
-        invalidate_playlist_reads, is_withheld, may_request, partition_dropped_songs,
-        playlist_enqueue_stale, queue_pick, reloads_after_retune, reloads_without,
-        resolve_collection_source, seek_target, switched_off, unavailable_toast, volume_after,
+        AdvanceStep, BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME, DeferredAdvance,
+        DeletionOwner, Intent, Lane, LibraryEvent, LiveClock, LoadRejection, MuteMemory, Origin,
+        PendingDeletions, PlaybackState, PlaylistInvalidation, QueuePick, QueuePosition, Refusal,
+        Repeat, Sought, StartRejection, SwitchedOff, Unreachable, VOLUME_STEP, Warm,
+        automatic_advance_step, begin_action, check_load_gate, check_ordered_start, check_start,
+        collection_opener, deletion_owner_on_queue_empty, deletion_owner_on_sign_in,
+        deletion_owner_on_sign_out, drop_withheld, gain, invalidate_playlist_reads, is_withheld,
+        may_request, partition_dropped_songs, playlist_enqueue_stale, queue_pick,
+        reloads_after_retune, reloads_without, request_pending_play, resolve_collection_source,
+        seek_target, switched_off, unavailable_toast, volume_after,
     };
 
     #[test]
@@ -8180,5 +8916,531 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(seek_target(Duration::from_secs(98), total, true), total);
+    }
+
+    #[test]
+    fn deferred_advance_survives_metadata_refresh_and_skips_a_verified_deletion() {
+        let owner = DeletionOwner::from_parts(Some("local"), None, 0);
+        let song = |name: &str| music::Track {
+            id: Some(TrackId::Local(name.into())),
+            playable: true,
+            ..Default::default()
+        };
+        let mut current = song("a");
+        let next = song("b");
+        let ids = [current.id.clone().unwrap(), next.id.clone().unwrap()];
+        let mut order = logic::queue::Order::new(false);
+        order.start(vec![current.clone(), next], 0, Some("album"));
+        let generation = order.generation();
+        let mut pending = PendingDeletions::default();
+        pending.begin(&owner, &ids);
+        assert!(
+            !order
+                .current()
+                .into_iter()
+                .chain(order.upcoming())
+                .any(|track| pending.is_selectable(&owner, track))
+        );
+        current.name = "Updated".into();
+        assert!(order.refresh(|id| (Some(id) == current.id.as_ref()).then_some(&current)));
+        assert_eq!(generation, order.generation());
+
+        let mut separate = logic::queue::Order::new(false);
+        separate.start(vec![current, song("b")], 0, Some("album"));
+        pending.release(&owner, &ids[..1]);
+        assert!(separate.remove_tracks(&ids[..1]));
+        assert!(
+            !separate
+                .upcoming()
+                .any(|track| pending.is_selectable(&owner, track))
+        );
+        pending.release(&owner, &ids[1..]);
+        assert!(
+            separate
+                .upcoming()
+                .any(|track| pending.is_selectable(&owner, track))
+        );
+        order.remove_tracks(&ids[1..]);
+        order.finish();
+        assert!(order.current().is_none() && order.has_previous());
+    }
+
+    #[test]
+    fn deletion_owner_isolates_accounts_and_unidentified_sessions() {
+        let acct_a = DeletionOwner::from_parts(Some("musicat"), Some("acct-a".into()), 0);
+        let acct_b = DeletionOwner::from_parts(Some("musicat"), Some("acct-b".into()), 0);
+        let acct_a_later = DeletionOwner::from_parts(Some("musicat"), Some("acct-a".into()), 3);
+        let anon_0 = DeletionOwner::from_parts(Some("musicat"), None, 0);
+        let anon_1 = DeletionOwner::from_parts(Some("musicat"), None, 1);
+
+        assert_ne!(acct_a, acct_b);
+        assert_eq!(acct_a, acct_a_later);
+        assert_ne!(anon_0, anon_1);
+        assert_ne!(anon_0, acct_a);
+        assert_eq!(acct_a.identified(), Some(("musicat", "acct-a")));
+        assert!(anon_0.identified().is_none());
+    }
+
+    #[test]
+    fn pending_deletions_count_overlapping_batches_and_isolate_owners() {
+        use music::Track;
+
+        let acct_a = DeletionOwner::from_parts(Some("musicat"), Some("acct-a".into()), 0);
+        let acct_b = DeletionOwner::from_parts(Some("musicat"), Some("acct-b".into()), 0);
+        let anon_0 = DeletionOwner::from_parts(Some("musicat"), None, 0);
+        let a = TrackId::Local("/music/a.flac".into());
+        let b = TrackId::Local("/music/b.flac".into());
+        let c = TrackId::Local("/music/c.flac".into());
+        let track = |id: &TrackId| Track {
+            id: Some(id.clone()),
+            playable: true,
+            ..Track::default()
+        };
+        let upcoming = [track(&a), track(&b), track(&c)];
+
+        let mut pending = PendingDeletions::default();
+        pending.begin(&acct_a, &[a.clone(), b.clone()]);
+        pending.begin(&acct_a, &[b.clone(), c.clone()]);
+        pending.begin(&anon_0, std::slice::from_ref(&a));
+
+        // acct_a skips shielded tracks; acct_b on the same provider is unaffected.
+        assert_eq!(
+            upcoming.iter().find(|t| pending.is_selectable(&acct_a, t)),
+            None
+        );
+        assert_eq!(
+            upcoming
+                .iter()
+                .find(|t| pending.is_selectable(&acct_b, t))
+                .and_then(|t| t.id.as_ref()),
+            Some(&a)
+        );
+
+        // Finishing the first overlapping batch unshields `a` while `b` stays shielded.
+        pending.release(&acct_a, &[a.clone(), b.clone()]);
+        assert!(pending.is_selectable(&acct_a, &upcoming[0]));
+        assert!(!pending.is_selectable(&acct_a, &upcoming[1]));
+        assert!(!pending.is_selectable(&acct_a, &upcoming[2]));
+
+        // Sign-out pruning drops stale anonymous sessions without touching identified owners.
+        pending.prune_session_before(1);
+        assert!(!pending.contains(&anon_0, &a));
+        assert!(pending.contains(&acct_a, &b));
+
+        // Finishing the second batch unshields `b` and `c`.
+        pending.release(&acct_a, &[b, c]);
+        assert!(pending.is_selectable(&acct_a, &upcoming[1]));
+        assert!(pending.is_selectable(&acct_a, &upcoming[2]));
+    }
+
+    #[test]
+    fn sign_out_retaining_local_rows_keeps_pending_owner_while_isolating_replacement_accounts() {
+        let local_a = TrackId::Local("/music/a.flac".into());
+        let local_b = TrackId::Local("/music/b.flac".into());
+
+        // Local-only sign-out that retains local rows keeps the local owner active and shielded
+        // until a replacement account (identified or unidentified) signs in.
+        let mut generation = 0;
+        let mut retained = None;
+        let mut current = DeletionOwner::from_parts(Some("local"), Some("local".into()), 0);
+        let local_owner = current.clone();
+        let mut pending = PendingDeletions::default();
+        pending.begin(&local_owner, std::slice::from_ref(&local_a));
+
+        deletion_owner_on_sign_out(
+            &mut generation,
+            &mut retained,
+            &mut current,
+            &mut pending,
+            (None, None),
+            true,
+        );
+        assert_eq!(current, local_owner);
+        assert_eq!(retained.as_ref(), Some(&local_owner));
+        assert_eq!(
+            DeletionOwner::active((None, None), generation, retained.as_ref(), &current, false),
+            local_owner
+        );
+        assert!(pending.contains(&current, &local_a));
+
+        // Signing into an unidentified replacement account drops the retained owner and isolates it.
+        deletion_owner_on_sign_in(
+            &mut generation,
+            &mut retained,
+            &mut current,
+            &mut pending,
+            (Some("spotify"), None),
+            false,
+        );
+        assert!(retained.is_none());
+        assert_ne!(current, local_owner);
+        assert!(!pending.contains(&current, &local_a));
+
+        // An unidentified session whose sign-out retains local rows stays shielded while signed out,
+        // then yields to a new generation when another unidentified account signs in on the same provider.
+        let anon_owner = current.clone();
+        pending.begin(&anon_owner, std::slice::from_ref(&local_b));
+        deletion_owner_on_sign_out(
+            &mut generation,
+            &mut retained,
+            &mut current,
+            &mut pending,
+            (Some("spotify"), None),
+            true,
+        );
+        assert_eq!(current, anon_owner);
+        assert!(pending.contains(&current, &local_b));
+
+        deletion_owner_on_sign_in(
+            &mut generation,
+            &mut retained,
+            &mut current,
+            &mut pending,
+            (Some("spotify"), None),
+            true,
+        );
+        assert!(retained.is_none());
+        assert_ne!(current, anon_owner);
+        assert!(!pending.contains(&anon_owner, &local_b));
+        assert!(!pending.contains(&current, &local_b));
+
+        // Emptying a retained queue while signed out releases the retained owner and prunes stale
+        // anonymous pending deletions.
+        let signed_out_anon = current.clone();
+        pending.begin(&signed_out_anon, std::slice::from_ref(&local_b));
+        deletion_owner_on_sign_out(
+            &mut generation,
+            &mut retained,
+            &mut current,
+            &mut pending,
+            (None, None),
+            true,
+        );
+        assert_eq!(current, signed_out_anon);
+        assert!(pending.contains(&current, &local_b));
+
+        deletion_owner_on_queue_empty(
+            generation,
+            &mut retained,
+            &mut current,
+            &mut pending,
+            (None, None),
+        );
+        assert!(retained.is_none());
+        assert_ne!(current, signed_out_anon);
+        assert!(!pending.contains(&signed_out_anon, &local_b));
+    }
+
+    #[test]
+    fn previous_requires_a_playable_nonpending_history_target() {
+        let owner = DeletionOwner::from_parts(Some("local"), None, 0);
+        let song = |name: &str, playable: bool| Track {
+            id: Some(TrackId::Local(name.into())),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let unplayable = song("unplayable", false);
+        let pending_song = song("pending", true);
+        let current = song("current", true);
+        let pending_id = pending_song.id.clone().unwrap();
+
+        let mut order = Order::<Origin>::new(false);
+        order.start(vec![unplayable, pending_song.clone(), current], 2, None);
+        let rev = order.revision();
+
+        let mut pending = PendingDeletions::default();
+        pending.begin(&owner, std::slice::from_ref(&pending_id));
+
+        // An unplayable non-pending entry in history does not satisfy the previous guard.
+        assert!(
+            !order
+                .past()
+                .any(|track| pending.is_selectable(&owner, track))
+        );
+        assert_eq!(order.revision(), rev);
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("current"));
+
+        // When an earlier playable non-pending entry exists, previous skips the pending one.
+        let earlier = song("earlier", true);
+        let mut order = Order::<Origin>::new(false);
+        order.start(vec![earlier, pending_song, song("now", true)], 2, None);
+        assert!(
+            order
+                .past()
+                .any(|track| pending.is_selectable(&owner, track))
+        );
+        let landed = std::iter::from_fn(|| order.previous())
+            .find(|track| !pending.is_track_pending(&owner, track));
+        assert_eq!(landed.as_ref().map(|t| t.name.as_str()), Some("earlier"));
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("earlier"));
+    }
+
+    #[test]
+    fn pending_play_sets_intent_arms_deferred_load_and_allows_pause() {
+        let id = TrackId::Local("/music/pending.flac".into());
+
+        // Resuming a paused deferred load sets play intent while keeping it armed for completion.
+        let mut intent = Intent::Pause;
+        let mut deferred_load = Some(id.clone());
+        request_pending_play(
+            &mut intent,
+            &mut deferred_load,
+            &PlaybackState::Paused,
+            id.clone(),
+        );
+        assert_eq!(intent, Intent::Play);
+        assert_eq!(deferred_load.as_ref(), Some(&id));
+
+        // A subsequent pause clears the play intent without disturbing the deferred load slot.
+        intent = Intent::Pause;
+        assert_eq!(intent, Intent::Pause);
+        assert_eq!(deferred_load.as_ref(), Some(&id));
+
+        // Resuming a paused pending track that was not yet deferred arms deferred_load too.
+        let mut deferred_load = None;
+        request_pending_play(
+            &mut intent,
+            &mut deferred_load,
+            &PlaybackState::Paused,
+            id.clone(),
+        );
+        assert_eq!(intent, Intent::Play);
+        assert_eq!(deferred_load.as_ref(), Some(&id));
+
+        // Play before the engine acknowledges Pause must still resume after verification.
+        intent = Intent::Pause;
+        let mut deferred_load = None;
+        request_pending_play(
+            &mut intent,
+            &mut deferred_load,
+            &PlaybackState::Playing,
+            id.clone(),
+        );
+        assert_eq!(deferred_load.as_ref(), Some(&id));
+
+        // Verification outlives the usual echo window. A late acknowledgement cannot
+        // undo the newer request, in either direction, until the hold is released.
+        let late = Some(super::ECHO_WINDOW + Duration::from_secs(1));
+        assert!(intent.overtakes(Intent::Pause, deferred_load.is_some(), late));
+        assert!(!intent.overtakes(Intent::Pause, false, late));
+        assert!(Intent::Pause.overtakes(Intent::Play, true, late));
+        assert!(!intent.overtakes(Intent::Play, true, late));
+
+        // A play press while already playing keeps play intent without arming an unnecessary reload.
+        let mut deferred_load = None;
+        request_pending_play(&mut intent, &mut deferred_load, &PlaybackState::Playing, id);
+        assert_eq!(intent, Intent::Play);
+        assert!(deferred_load.is_none());
+    }
+
+    #[test]
+    fn deferred_advance_survives_unrelated_row_removal_and_yields_to_user_intervention() {
+        let song = |name: &str| Track {
+            id: Some(TrackId::Local(name.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let past = song("past");
+        let mut current = song("current");
+        let pending_next = song("pending");
+        let unrelated = song("unrelated");
+
+        let mut order = Order::new(false);
+        order.start(
+            vec![past, current.clone(), pending_next, unrelated],
+            1,
+            Some("album"),
+        );
+        let starts = 4;
+        let deferred = DeferredAdvance::capture(starts, order.uid(QueuePosition::Current));
+        let generation = order.generation();
+
+        // Metadata refresh keeps the blocked advance valid.
+        current.name = "current (edited)".into();
+        assert!(order.refresh(|id| (Some(id) == current.id.as_ref()).then_some(&current)));
+        assert!(deferred.matches(starts, order.uid(QueuePosition::Current)));
+
+        // Removing an unrelated upcoming or past row bumps queue generation/revision
+        // without cancelling the blocked advance for the current occurrence.
+        assert!(order.remove(QueuePosition::Upcoming(1)).is_some());
+        assert_ne!(order.generation(), generation);
+        assert!(deferred.matches(starts, order.uid(QueuePosition::Current)));
+
+        assert!(order.remove(QueuePosition::Past(0)).is_some());
+        assert!(deferred.matches(starts, order.uid(QueuePosition::Current)));
+
+        // A newer playback request or removing the current occurrence cancels it.
+        assert!(!deferred.matches(starts + 1, order.uid(QueuePosition::Current)));
+        assert!(order.remove_tracks(current.id.as_slice()));
+        assert!(!deferred.matches(starts, order.uid(QueuePosition::Current)));
+    }
+
+    #[test]
+    fn automatic_advance_defers_for_pending_upcoming_song_instead_of_skipping_past_it() {
+        let owner = DeletionOwner::from_parts(Some("local"), None, 0);
+        let song = |name: &str, playable: bool| Track {
+            id: Some(TrackId::Local(name.into())),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let a = song("a", true);
+        let unplayable = song("unplayable", false);
+        let b = song("b", true);
+        let c = song("c", true);
+        let d = song("d", true);
+        let b_id = b.id.clone().unwrap();
+        let c_id = c.id.clone().unwrap();
+
+        // A pending playable upcoming song blocks automatic advance even when later songs are ready.
+        let mut order = Order::new(false);
+        order.start(vec![a, unplayable, b, c, d], 0, Some("album"));
+        let mut pending = PendingDeletions::default();
+        pending.begin(&owner, std::slice::from_ref(&b_id));
+        pending.begin(&owner, std::slice::from_ref(&c_id));
+
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::Off, &pending, &owner),
+            AdvanceStep::Defer
+        );
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("a"));
+
+        // When batch 1 confirms `b` missing while batch 2 still checks `c`, advance stays deferred
+        // instead of skipping past `c` to `d`.
+        pending.release(&owner, std::slice::from_ref(&b_id));
+        order.remove_tracks(std::slice::from_ref(&b_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::Off, &pending, &owner),
+            AdvanceStep::Defer
+        );
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("a"));
+
+        // Once batch 2 verifies `c` is still on disk, advance resumes in order at `c`.
+        pending.release(&owner, std::slice::from_ref(&c_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::Off, &pending, &owner),
+            AdvanceStep::Next
+        );
+        let next = std::iter::from_fn(|| order.advance()).find(|track| track.playable);
+        assert_eq!(next.as_ref().map(|t| t.name.as_str()), Some("c"));
+        assert_eq!(order.upcoming().next().map(|t| t.name.as_str()), Some("d"));
+    }
+
+    #[test]
+    fn automatic_advance_repeat_all_defers_for_pending_upcoming_and_wrap_targets() {
+        let owner = DeletionOwner::from_parts(Some("local"), None, 0);
+        let song = |name: &str| Track {
+            id: Some(TrackId::Local(name.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let a = song("a");
+        let b = song("b");
+        let c = song("c");
+        let d = song("d");
+        let a_id = a.id.clone().unwrap();
+        let b_id = b.id.clone().unwrap();
+        let c_id = c.id.clone().unwrap();
+
+        // A pending upcoming song under Repeat::All defers instead of wrapping prematurely.
+        let mut order = Order::new(false);
+        order.start(vec![a.clone(), b.clone(), c.clone()], 1, Some("album"));
+        let mut pending = PendingDeletions::default();
+        pending.begin(&owner, std::slice::from_ref(&c_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Defer
+        );
+        pending.release(&owner, std::slice::from_ref(&c_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Next
+        );
+        order.remove_tracks(std::slice::from_ref(&c_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Wrap
+        );
+
+        // At the end of a Repeat::All queue, pending tracks at the start of history defer across
+        // separate batches instead of wrapping past them to later songs.
+        let mut wrap_order = Order::new(false);
+        wrap_order.start(vec![a, b, c, d], 3, Some("album"));
+        pending.begin(&owner, std::slice::from_ref(&a_id));
+        pending.begin(&owner, std::slice::from_ref(&b_id));
+        assert_eq!(
+            automatic_advance_step(&wrap_order, Repeat::All, &pending, &owner),
+            AdvanceStep::Defer
+        );
+
+        pending.release(&owner, std::slice::from_ref(&a_id));
+        wrap_order.remove_tracks(std::slice::from_ref(&a_id));
+        assert_eq!(
+            automatic_advance_step(&wrap_order, Repeat::All, &pending, &owner),
+            AdvanceStep::Defer
+        );
+
+        pending.release(&owner, std::slice::from_ref(&b_id));
+        assert_eq!(
+            automatic_advance_step(&wrap_order, Repeat::All, &pending, &owner),
+            AdvanceStep::Wrap
+        );
+        assert_eq!(
+            wrap_order.rewind().as_ref().map(|t| t.name.as_str()),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn automatic_advance_repeat_all_ignores_filtered_history_on_wrap() {
+        let owner = DeletionOwner::from_parts(Some("local"), None, 0);
+        let song = |name: &str| Track {
+            id: Some(TrackId::Local(name.into())),
+            name: name.into(),
+            playable: true,
+            ..Track::default()
+        };
+        let a = song("a");
+        let b = song("b");
+        let c = song("c");
+        let a_id = a.id.clone().unwrap();
+        let b_id = b.id.clone().unwrap();
+
+        let mut order = Order::new(false);
+        order.start(vec![a, b, c], 2, Some("album"));
+        order.filter_matching(|entry| entry.track.id.as_ref() == Some(&a_id));
+
+        // A pending filtered-out history row does not block wrapping to the first kept row.
+        let mut pending = PendingDeletions::default();
+        pending.begin(&owner, std::slice::from_ref(&a_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Wrap
+        );
+        pending.release(&owner, std::slice::from_ref(&a_id));
+
+        // A non-pending filtered-out history row does not mask a pending first kept row.
+        pending.begin(&owner, std::slice::from_ref(&b_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Defer
+        );
+
+        pending.release(&owner, std::slice::from_ref(&b_id));
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Wrap
+        );
+        assert_eq!(order.rewind().as_ref().map(|t| t.name.as_str()), Some("b"));
+
+        // When every remaining row is filtered out, Repeat::All stops instead of wrapping.
+        order.filter_matching(|_| true);
+        assert_eq!(
+            automatic_advance_step(&order, Repeat::All, &pending, &owner),
+            AdvanceStep::Stop
+        );
     }
 }

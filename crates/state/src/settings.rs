@@ -27,7 +27,7 @@ use gpui::{
     WindowBounds, point, px, size,
 };
 use lyrics::LOCAL;
-use music::{Codec, Quality, Transcode, WritingSystem};
+use music::{Codec, ItemId, Quality, Track, TrackId, Transcode, WritingSystem};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -41,9 +41,9 @@ use self::equalizer::Profile;
 use crate::equalizer::DeviceRule;
 use crate::panels::{Item, Panels, StoredPanels};
 use crate::pins::PinSort;
-use crate::queue::{Resume, gap_target};
+use crate::queue::{QueueKind, Resume, Stub, gap_target};
 use crate::updates::{Channel, updates_itself};
-use crate::{Hit, Outcome, Repeat, Sonora, Toasts};
+use crate::{Hit, Outcome, Repeat, Sonora, Toasts, Whence};
 
 /// How Sonora is named on the device list of the provider's apps. `Both` is the app's name with
 /// the computer's in brackets, so two machines on one account tell apart.
@@ -2732,6 +2732,28 @@ impl AppSettings {
         owned
     }
 
+    /// Drops deleted local files from saved queues owned by `account` on `provider`, without
+    /// touching another account's or an unowned queue. Saves quietly only when anything changed.
+    pub(crate) fn remove_deleted_from_resume(
+        &mut self,
+        provider: &str,
+        account: &str,
+        ids: &[TrackId],
+        cx: &mut Context<Self>,
+    ) {
+        let include_music_videos = self.include_music_videos();
+        if remove_deleted_from_resumes(
+            &mut self.state.resume,
+            &mut self.state.shelved,
+            provider,
+            account,
+            ids,
+            include_music_videos,
+        ) {
+            self.save_state_quietly(cx);
+        }
+    }
+
     /// Saves quietly, since playback calls this every few seconds while it plays. Only the
     /// position is written, not the whole state with the queue it carries.
     pub fn set_resume_position(&mut self, position: f32, cx: &mut Context<Self>) {
@@ -3979,6 +4001,84 @@ fn carry(previous: Option<&Resume>, next: &mut Resume) {
         .map_or(0., |old| old.position);
 }
 
+/// Removes deleted files only from the originating account, including a queue put aside at sign-out.
+fn remove_deleted_from_resumes(
+    active: &mut Option<Resume>,
+    shelved: &mut Vec<Resume>,
+    provider: &str,
+    account: &str,
+    ids: &[TrackId],
+    include_music_videos: bool,
+) -> bool {
+    if provider.is_empty() || account.is_empty() || ids.is_empty() {
+        return false;
+    }
+    let deleted = |id: &TrackId| id.is_local() && ids.contains(id);
+    let mut changed = false;
+    let mut prune = |resume: &mut Resume| {
+        if resume.provider != provider
+            || resume.account.as_deref() != Some(account)
+            || !resume.ids().any(deleted)
+        {
+            return false;
+        }
+        changed = true;
+        let lost_current = resume.current.as_ref().is_some_and(|row| deleted(&row.id));
+        // Legacy resumes store a count which is skipped on save. Migrate before filtering.
+        for row in resume.upcoming.iter_mut().take(resume.manual) {
+            row.kind = QueueKind::Queued;
+            row.manual = true;
+        }
+        resume.manual = 0;
+        resume.keep(|id| !deleted(id));
+        if lost_current
+            && let Some(index) = resume
+                .upcoming
+                .iter()
+                .position(|row| !is_filtered_resume_stub(resume, row, include_music_videos))
+        {
+            resume.current = Some(resume.upcoming.remove(index));
+        }
+        resume.ids().next().is_none()
+    };
+    if active.as_mut().is_some_and(&mut prune) {
+        *active = None;
+    }
+    shelved.retain_mut(|resume| !prune(resume));
+    changed
+}
+
+/// Whether a saved upcoming stub would be excluded by radio video filtering on restore, so
+/// pruning a deleted current track does not promote it into `current`.
+fn is_filtered_resume_stub(resume: &Resume, stub: &Stub, include_music_videos: bool) -> bool {
+    if include_music_videos || stub.manual {
+        return false;
+    }
+    let automatic = match stub.kind {
+        QueueKind::Queued => false,
+        QueueKind::Suggested => true,
+        QueueKind::Context => {
+            let origin = resume
+                .origin
+                .as_ref()
+                .or_else(|| stub.from.and_then(|index| resume.origins.get(index)));
+            origin.is_some_and(|origin| {
+                origin.is_radio()
+                    && !(origin.whence == Whence::Radio
+                        && ItemId::of_track(&stub.id).as_ref() == Some(&origin.id))
+            })
+        }
+    };
+    automatic
+        && !logic::station::automatic(
+            &Track {
+                content_kind: stub.content_kind,
+                ..Track::default()
+            },
+            false,
+        )
+}
+
 /// Inserts or moves `pin` in `scope` into the `gap`th slot among the pins of `scopes`. `None` or
 /// a gap past the end means the end. Returns false when nothing moved.
 fn place(
@@ -4193,7 +4293,6 @@ fn clear_picks(picks: &mut Vec<Picked>, slugs: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::Stub;
     use ui::PinKind;
 
     #[test]
@@ -4527,6 +4626,304 @@ mod tests {
         carry(None, &mut next);
 
         assert_eq!(next.position, 0.);
+    }
+
+    #[test]
+    fn deleted_local_files_are_removed_only_from_the_matching_accounts_resume() {
+        let gone = TrackId::Local("/music/gone.mp3".into());
+        let remote = TrackId::Provider("remote".into());
+        let stub = |id| Stub {
+            id,
+            ..Stub::default()
+        };
+        let queue = |provider: &str, account: Option<&str>| Resume {
+            provider: provider.to_owned(),
+            account: account.map(str::to_owned),
+            position: 42.,
+            current: Some(stub(gone.clone())),
+            ..Resume::default()
+        };
+        let mut owner = queue("musicat", Some("first"));
+        owner.past.push(stub(gone.clone()));
+        owner.upcoming.push(stub(remote.clone()));
+        let other = queue("spotify", Some("first"));
+        let mut shelved = vec![owner, other.clone()];
+        let mut active = Some(queue("musicat", Some("second")));
+        let ids = [gone.clone(), remote.clone()];
+        let prune = |active: &mut Option<Resume>, shelved: &mut Vec<Resume>| {
+            remove_deleted_from_resumes(active, shelved, "musicat", "first", &ids, false)
+        };
+        assert!(prune(&mut active, &mut shelved));
+        assert!(!prune(&mut active, &mut shelved));
+        assert_eq!(active, Some(queue("musicat", Some("second"))));
+        let restored = unshelve(&mut shelved, "musicat", "first").unwrap();
+        assert_eq!(shelved, [other]);
+        assert_eq!(restored.position, 0.);
+        assert_eq!(
+            restored.current.as_ref().map(|stub| &stub.id),
+            Some(&remote)
+        );
+        assert!(restored.upcoming.is_empty());
+        assert_eq!(restored.ids().collect::<Vec<_>>(), [&remote]);
+
+        active = Some(queue("musicat", None));
+        assert!(!prune(&mut active, &mut shelved));
+        active = Some(queue("musicat", Some("first")));
+        assert!(prune(&mut active, &mut shelved));
+        assert!(active.is_none());
+    }
+
+    #[test]
+    fn pruning_saved_current_promotes_first_surviving_upcoming_and_preserves_order() {
+        let gone_current = TrackId::Local("/music/gone-current.mp3".into());
+        let gone_next = TrackId::Local("/music/gone-next.mp3".into());
+        let past = TrackId::Provider("past".into());
+        let first_upcoming = TrackId::Provider("first-upcoming".into());
+        let second_upcoming = TrackId::Provider("second-upcoming".into());
+        let stub = |id: &TrackId, occurrence: Option<usize>| Stub {
+            id: id.clone(),
+            occurrence,
+            ..Stub::default()
+        };
+
+        let mut active = Some(Resume {
+            provider: "musicat".to_owned(),
+            account: Some("first".to_owned()),
+            position: 42.,
+            past: vec![stub(&past, Some(0)), stub(&gone_current, None)],
+            current: Some(stub(&gone_current, None)),
+            upcoming: vec![
+                stub(&gone_next, None),
+                stub(&first_upcoming, Some(1)),
+                stub(&second_upcoming, Some(2)),
+            ],
+            manual: 2,
+            ..Resume::default()
+        });
+        let prune = |resume: &mut Option<Resume>, deleted: &[TrackId]| {
+            assert!(remove_deleted_from_resumes(
+                resume,
+                &mut Vec::new(),
+                "musicat",
+                "first",
+                deleted,
+                false,
+            ));
+        };
+        let mut idle = active.clone();
+        idle.as_mut().unwrap().current = None;
+        prune(&mut idle, std::slice::from_ref(&gone_next));
+        let idle = idle.unwrap();
+        assert!(idle.current.is_none());
+        assert!(idle.upcoming[0].manual);
+        assert!(!idle.upcoming[1].manual);
+
+        let mut surviving = active.clone();
+        prune(&mut surviving, std::slice::from_ref(&gone_next));
+        assert_eq!(surviving.unwrap().position, 42.);
+
+        prune(&mut active, &[gone_current, gone_next]);
+        let restored = active.unwrap();
+        assert_eq!(restored.position, 0.);
+        assert_eq!(restored.manual, 0);
+        let current = restored.current.as_ref().unwrap();
+        assert_eq!(
+            (current.kind, current.manual, current.occurrence),
+            (QueueKind::Queued, true, Some(1))
+        );
+        for shuffle in [false, true] {
+            let mut order = logic::queue::Order::<crate::Origin>::new(shuffle);
+            order.revive(restored.clone());
+            order.set_shuffle(false);
+            assert_eq!(
+                order.current().and_then(|track| track.id.as_ref()),
+                Some(&first_upcoming)
+            );
+            assert_eq!(
+                order
+                    .past()
+                    .filter_map(|track| track.id.as_ref())
+                    .collect::<Vec<_>>(),
+                [&past]
+            );
+            assert_eq!(
+                order
+                    .upcoming()
+                    .filter_map(|track| track.id.as_ref())
+                    .collect::<Vec<_>>(),
+                [&second_upcoming]
+            );
+        }
+    }
+
+    #[test]
+    fn pruning_saved_current_skips_filtered_automatic_videos() {
+        let gone = TrackId::Local("/music/gone.mp3".into());
+        let seed_id = TrackId::Provider("seed-video".into());
+        let auto_video = TrackId::Provider("auto-video".into());
+        let suggested_video = TrackId::Provider("suggested-video".into());
+        let manual_video = TrackId::Provider("manual-video".into());
+        let next_song = TrackId::Provider("next-song".into());
+        let radio = crate::Origin::radio(&seed_id);
+        let stub = |id: &TrackId, content_kind, kind, manual, from| Stub {
+            id: id.clone(),
+            content_kind,
+            kind,
+            manual,
+            from,
+            ..Stub::default()
+        };
+        let make = |upcoming: Vec<Stub>| {
+            Some(Resume {
+                provider: "musicat".to_owned(),
+                account: Some("first".to_owned()),
+                origins: vec![radio.clone()],
+                current: Some(stub(
+                    &gone,
+                    music::ContentKind::Unspecified,
+                    QueueKind::Context,
+                    false,
+                    None,
+                )),
+                upcoming,
+                ..Resume::default()
+            })
+        };
+
+        // Filtered automatic radio and suggested videos are skipped in favor of the next song.
+        let mut active = make(vec![
+            stub(
+                &auto_video,
+                music::ContentKind::Video,
+                QueueKind::Context,
+                false,
+                Some(0),
+            ),
+            stub(
+                &suggested_video,
+                music::ContentKind::Video,
+                QueueKind::Suggested,
+                false,
+                Some(0),
+            ),
+            stub(
+                &next_song,
+                music::ContentKind::Song,
+                QueueKind::Context,
+                false,
+                Some(0),
+            ),
+        ]);
+        assert!(remove_deleted_from_resumes(
+            &mut active,
+            &mut Vec::new(),
+            "musicat",
+            "first",
+            std::slice::from_ref(&gone),
+            false,
+        ));
+        assert_eq!(
+            active.unwrap().current.as_ref().map(|row| &row.id),
+            Some(&next_song)
+        );
+
+        // When only filtered automatic videos remain, none is promoted into current.
+        let mut videos_only = make(vec![stub(
+            &auto_video,
+            music::ContentKind::Video,
+            QueueKind::Context,
+            false,
+            Some(0),
+        )]);
+        assert!(remove_deleted_from_resumes(
+            &mut videos_only,
+            &mut Vec::new(),
+            "musicat",
+            "first",
+            std::slice::from_ref(&gone),
+            false,
+        ));
+        assert!(videos_only.unwrap().current.is_none());
+
+        // Manual videos and explicit track radio seeds stay exempt and can be promoted.
+        let mut manual_exempt = make(vec![
+            stub(
+                &auto_video,
+                music::ContentKind::Video,
+                QueueKind::Context,
+                false,
+                Some(0),
+            ),
+            stub(
+                &manual_video,
+                music::ContentKind::Video,
+                QueueKind::Context,
+                true,
+                Some(0),
+            ),
+        ]);
+        assert!(remove_deleted_from_resumes(
+            &mut manual_exempt,
+            &mut Vec::new(),
+            "musicat",
+            "first",
+            std::slice::from_ref(&gone),
+            false,
+        ));
+        assert_eq!(
+            manual_exempt.unwrap().current.as_ref().map(|row| &row.id),
+            Some(&manual_video)
+        );
+
+        let mut seed_exempt = make(vec![
+            stub(
+                &auto_video,
+                music::ContentKind::Video,
+                QueueKind::Context,
+                false,
+                Some(0),
+            ),
+            stub(
+                &seed_id,
+                music::ContentKind::Video,
+                QueueKind::Context,
+                false,
+                Some(0),
+            ),
+        ]);
+        assert!(remove_deleted_from_resumes(
+            &mut seed_exempt,
+            &mut Vec::new(),
+            "musicat",
+            "first",
+            std::slice::from_ref(&gone),
+            false,
+        ));
+        assert_eq!(
+            seed_exempt.unwrap().current.as_ref().map(|row| &row.id),
+            Some(&seed_id)
+        );
+
+        // With music videos enabled, the automatic video is promoted normally.
+        let mut allowed = make(vec![stub(
+            &auto_video,
+            music::ContentKind::Video,
+            QueueKind::Context,
+            false,
+            Some(0),
+        )]);
+        assert!(remove_deleted_from_resumes(
+            &mut allowed,
+            &mut Vec::new(),
+            "musicat",
+            "first",
+            std::slice::from_ref(&gone),
+            true,
+        ));
+        assert_eq!(
+            allowed.unwrap().current.as_ref().map(|row| &row.id),
+            Some(&auto_video)
+        );
     }
 
     fn spotify_scopes() -> [PinScope; 2] {

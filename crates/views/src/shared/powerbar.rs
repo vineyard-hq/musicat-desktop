@@ -47,8 +47,14 @@ pub(crate) struct Powerbar {
 
 /// What the quick search asks of the window around it.
 pub(crate) enum PowerbarEvent {
-    /// Hand the submitted text to the search page, including an empty field.
+    /// Hand a query from outside the quick search (such as a toast) to the search page.
     Search(String),
+    /// Hand an explicit quick-search submission to the search page, with the quick search entity
+    /// so its completed results can be adopted directly.
+    Submit {
+        query: String,
+        quick: Entity<Search>,
+    },
 }
 
 struct Installed(Entity<Powerbar>);
@@ -317,7 +323,10 @@ impl Powerbar {
         let query = self.input.read(cx).text().trim().to_owned();
         let links = Sonora::global(cx).links.clone();
         if !links.update(cx, |links, cx| links.open(&query, cx)) {
-            cx.emit(PowerbarEvent::Search(query));
+            cx.emit(PowerbarEvent::Submit {
+                query,
+                quick: self.search.clone(),
+            });
         }
         self.close(window, cx);
     }

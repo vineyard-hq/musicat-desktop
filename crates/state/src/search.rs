@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::mem::DropGuard;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -13,12 +14,13 @@ use music::{
     Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use unicode_normalization::char::decompose_canonical;
 
 use crate::{
-    Io, Library, Network, Outside, Peek, RadioStations, Session, SessionEvent, Shelf, Sonora,
-    YOUTUBE_SOURCE, join,
+    Io, Library, LibraryPart, Network, Outside, Peek, RadioStations, Session, SessionEvent, Shelf,
+    Sonora, YOUTUBE_SOURCE, join,
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
@@ -27,6 +29,8 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 const OUTSIDE_WAIT: Duration = Duration::from_secs(10);
 /// How many artists' portraits are remembered between searches.
 const KEPT_PORTRAITS: usize = 512;
+/// How many rows a background rank scans between cancellation checks.
+const CANCEL_STRIDE: usize = 256;
 const LIMIT: usize = 20;
 const EXACT: u32 = 100;
 const PREFIX: u32 = 80;
@@ -41,6 +45,9 @@ const TOP: u32 = 95;
 const TAIL: u32 = 35;
 const DERIVED: u32 = 80;
 const MINE: u32 = 60;
+/// Monotonic counter stamped when a provider search request starts, so a late older quick result
+/// never overwrites a fresher full-page answer (complete or partial) for the same query.
+static ANSWER_REVISION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -215,13 +222,59 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    fn clear(&mut self) {
-        self.tracks.clear();
-        self.albums.clear();
-        self.playlists.clear();
-        self.artists.clear();
+    /// A credit without an ID joins the first streaming artist with that name, as in Tallies.
+    fn credits_artist(&self, artist: &ArtistHit) -> bool {
+        let named = self
+            .artists
+            .iter()
+            .find(|row| row.name == artist.name && !row.id.is_local());
+        self.tracks
+            .iter()
+            .flat_map(|track| track.artist_refs.iter())
+            .any(|credit| {
+                !credit.channel
+                    && match &credit.id {
+                        Some(id) => artist.id.as_ref() == Some(id),
+                        None => {
+                            credit.name == artist.name
+                                && named.map(|row| &row.id) == artist.id.as_ref()
+                        }
+                    }
+            })
     }
 
+    /// Whether a preview row is backed by the final catalog, including album and artist credits.
+    fn confirms(&self, hit: &Hit) -> bool {
+        match hit {
+            Hit::Song(track) => self.tracks.iter().any(|row| match (&track.id, &row.id) {
+                (Some(left), Some(right)) => left == right,
+                (None, None) => {
+                    row.name == track.name
+                        && row.artists == track.artists
+                        && row.album == track.album
+                }
+                _ => false,
+            }),
+            Hit::Album(album) => {
+                self.albums.iter().any(|row| row.id == album.id)
+                    || self
+                        .tracks
+                        .iter()
+                        .any(|track| track.album_id.as_ref() == Some(&album.id))
+            }
+            Hit::Playlist(list) => self.playlists.iter().any(|row| row.id == list.id),
+            Hit::Artist(artist) => {
+                artist
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| self.artists.iter().any(|row| &row.id == id))
+                    || self.credits_artist(artist)
+            }
+            Hit::Station(_) => false,
+        }
+    }
+
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.tracks.is_empty()
             && self.albums.is_empty()
@@ -237,6 +290,14 @@ impl Catalog {
             SearchPart::Artists(rows) => self.artists = rows,
             SearchPart::Playlists(rows) => self.playlists = rows,
         }
+    }
+
+    /// Whether `found` successfully replaces at least one category that already holds rows.
+    fn replaces_populated(&self, found: &Found) -> bool {
+        (!self.tracks.is_empty() && found.tracks.is_ok())
+            || (!self.albums.is_empty() && found.albums.is_ok())
+            || (!self.playlists.is_empty() && found.playlists.is_ok())
+            || (!self.artists.is_empty() && found.artists.is_ok())
     }
 
     /// Replaces each category that answered and keeps the current rows for any that failed,
@@ -256,6 +317,11 @@ impl Catalog {
             artists: salvaged(found.artists, artists, &mut trouble),
         };
         trouble
+    }
+
+    /// Drops catalog tracks whose id is hidden so an obsolete copy cannot resurface on rank.
+    fn drop_hidden_tracks(&mut self, hidden: impl Fn(&TrackId) -> bool) {
+        self.tracks.retain(|track| !is_hidden_track(track, &hidden));
     }
 }
 
@@ -340,6 +406,7 @@ impl Query {
 struct Scored<T = Hit> {
     score: u32,
     popularity: u32,
+    from_library: bool,
     hit: T,
 }
 
@@ -348,6 +415,7 @@ impl<T> Scored<T> {
         Scored {
             score: self.score,
             popularity: self.popularity,
+            from_library: self.from_library,
             hit: into(self.hit),
         }
     }
@@ -404,6 +472,12 @@ impl Portraits {
         self.urls.clear();
         self.oldest_first.clear();
     }
+
+    /// Fills missing `Hit::Artist` covers from cached non-empty portrait URLs, keeping any
+    /// existing provider cover. Returns whether any hit was updated.
+    fn fill(&self, hits: &mut [Hit]) -> bool {
+        fill_portraits(hits, &self.urls)
+    }
 }
 
 /// The lists to rank, with one slice per library shelf.
@@ -411,6 +485,94 @@ struct SearchRows<'a> {
     tracks: &'a [&'a [Track]],
     albums: &'a [&'a [Album]],
     playlists: &'a [&'a [Playlist]],
+}
+
+/// The ordered hits from one ranking pass alongside the keys of hits backed by the listener's
+/// library, so catalog retries can drop superseded provider-only rows without scanning the
+/// library on the UI thread.
+#[derive(Default)]
+struct Ranked {
+    hits: Vec<Hit>,
+    library_keys: HashSet<String>,
+}
+
+impl Ranked {
+    /// Keep visible rows across a shelf change, but retire their old saved status when the
+    /// base rank finishes before the refreshed preview.
+    fn refresh_library_keys(&mut self, preview: u64, base: u64, keys: &HashSet<String>) {
+        if preview != base {
+            self.library_keys.clone_from(keys);
+        }
+    }
+}
+
+/// Shared snapshots of the ready library shelves, any separate streaming favorite tracks,
+/// stations and catalog for one background ranking pass.
+struct RankJob {
+    tracks: Vec<Arc<Vec<Track>>>,
+    favorite_tracks: Option<Arc<Vec<Track>>>,
+    /// Songs still on screen that may be absent from this catalog.
+    visible_songs: Vec<(TrackId, String)>,
+    albums: Vec<Arc<Vec<Album>>>,
+    playlists: Vec<Arc<Vec<Playlist>>>,
+    stations: Vec<RadioStation>,
+    catalog: Arc<Catalog>,
+    asked: String,
+}
+
+impl RankJob {
+    /// Ranks the snapshotted library, stations and catalog off the UI thread, returning
+    /// `None` if `stop` is raised before completion.
+    fn run(&self, stop: Option<&AtomicBool>) -> Option<Ranked> {
+        let tracks: Vec<&[Track]> = self.tracks.iter().map(|rows| rows.as_slice()).collect();
+        let albums: Vec<&[Album]> = self.albums.iter().map(|rows| rows.as_slice()).collect();
+        let playlists: Vec<&[Playlist]> =
+            self.playlists.iter().map(|rows| rows.as_slice()).collect();
+        let stations: Vec<&RadioStation> = self.stations.iter().collect();
+        let candidates = || {
+            self.catalog
+                .tracks
+                .iter()
+                .filter_map(|track| track.id.as_ref())
+                .chain(self.visible_songs.iter().map(|(id, _)| id))
+        };
+        let kept = kept_catalog_ids(&tracks, candidates(), stop)?;
+        let mut ranked = rank_kept(
+            SearchRows {
+                tracks: &tracks,
+                albums: &albums,
+                playlists: &playlists,
+            },
+            &|id| kept.contains(id),
+            &stations,
+            &self.catalog,
+            &self.asked,
+            stop,
+        )?;
+        if let Some(favorites) = self.favorite_tracks.as_deref() {
+            let favorited = kept_catalog_ids(&[favorites.as_slice()], candidates(), stop)?;
+            for (id, key) in &self.visible_songs {
+                if favorited.contains(id) {
+                    ranked.library_keys.insert(key.clone());
+                }
+            }
+            if !favorited.is_empty() {
+                for hit in &ranked.hits {
+                    if let Hit::Song(track) = hit
+                        && track.id.as_ref().is_some_and(|id| favorited.contains(id))
+                    {
+                        ranked.library_keys.insert(hit.key());
+                    }
+                }
+            }
+        }
+        for (id, key) in &self.visible_songs {
+            if kept.contains(id) {
+                ranked.library_keys.insert(key.clone());
+            }
+        }
+        Some(ranked)
+    }
 }
 
 /// What one outside service has answered for the query so far.
@@ -438,14 +600,19 @@ pub struct Section {
 pub struct Search {
     query: String,
     served: Option<String>,
+    /// Monotonic revision of the latest provider answer (complete or partial) held for `query`.
+    answer_revision: Option<u64>,
     /// The typed query or the linked item's name used to rank matching results.
     matching: String,
     /// The resolved item kept ahead of ordinary matches for the same name.
     linked: Option<Hit>,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     portraits: Portraits,
     hits: Vec<Hit>,
-    preview_hits: Option<Vec<Hit>>,
+    /// Keys of hits in `hits` that came from the listener's library during the last rank.
+    library_keys: HashSet<String>,
+    preview_hits: Option<Ranked>,
+    preview_generation: u64,
     preview_columns: bool,
     loading: bool,
     error: Option<String>,
@@ -454,15 +621,22 @@ pub struct Search {
     stations: Entity<RadioStations>,
     io: Io,
     task: Option<Task<()>>,
+    ranking: Option<Task<()>>,
+    page_refresh: Option<Task<()>>,
+    /// Monotonic counter bumped whenever ranking starts or cancels so stale jobs (including
+    /// A-B-A queries) never overwrite newer hits.
+    rank_generation: u64,
+    /// Signals an in-flight preview loop to rerank its pending parts after a shelf update.
+    preview_refresh: Arc<Notify>,
     faces: Option<Task<()>>,
     /// Whether this search also asks the outside services' catalogs.
     asks_outside: bool,
     /// The outside services' catalogs, read from the session the first time they are asked.
     catalogs: Option<Vec<(Outside, Arc<dyn MusicApi>)>>,
     sections: Vec<Section>,
-    /// One request per outside service, each answering on its own.
-    outside_tasks: Vec<Task<()>>,
-    /// Whether the setting let the outside catalogs be asked when it was last read.
+    /// One request per outside service, keyed by service kind, each answering on its own.
+    outside_tasks: HashMap<&'static str, Task<()>>,
+    /// Whether settings permitted asking outside catalogs when they were last read.
     outside_allowed: bool,
 }
 
@@ -489,36 +663,103 @@ impl Search {
                 this.forget_results();
                 this.ask(&pending, cx);
             }
-            SessionEvent::Reconnected | SessionEvent::WentOffline | SessionEvent::LocalChanged => {}
+            SessionEvent::WentOffline => {
+                this.clear_outside(cx);
+            }
+            SessionEvent::Reconnected => {
+                let query = this.query.clone();
+                this.ask_outside_with_debounce(&query, false, !this.sections.is_empty(), cx);
+            }
+            SessionEvent::LocalChanged => {}
         })
         .detach();
 
-        cx.observe(&library, |this, _, cx| this.rank(cx)).detach();
-        // turning the outside catalogs off takes their sections down at once, and turning them
-        // back on asks them for what is typed
-        let settings = Sonora::global(cx).settings.clone();
-        let outside_allowed = settings.read(cx).outside_search();
-        cx.observe(&settings, |this, settings, cx| {
-            let allowed = settings.read(cx).outside_search();
-            if allowed == this.outside_allowed {
-                return;
+        cx.observe(&library, |this, library, cx| {
+            let library = library.read(cx);
+            drop_hidden_songs(&mut this.hits, |id| library.local_track_hidden(id));
+            if let Some(preview) = &mut this.preview_hits {
+                drop_hidden_songs(&mut preview.hits, |id| library.local_track_hidden(id));
             }
-            this.outside_allowed = allowed;
-            let query = this.query.clone();
-            this.ask_outside(&query, cx);
+            Self::filter_hidden(&mut this.catalog, library);
+            // Avoid pinning every intermediate Vec while a burst of pages is appended.
+            // The last page refreshes immediately, as do explicit searches.
+            if !this.matching.is_empty()
+                && [
+                    LibraryPart::Tracks,
+                    LibraryPart::Albums,
+                    LibraryPart::Playlists,
+                ]
+                .into_iter()
+                .any(|part| library.loading(Shelf::Streaming, part))
+            {
+                if this.page_refresh.is_none() {
+                    this.cancel_ranking();
+                    this.page_refresh = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(DEBOUNCE).await;
+                        this.update(cx, |this, cx| this.refresh_shelves(cx)).ok();
+                    }));
+                } else {
+                    // A provider part may have started a preview between pages.
+                    this.rank_generation = this.rank_generation.wrapping_add(1);
+                }
+                cx.notify();
+            } else {
+                this.refresh_shelves(cx);
+            }
         })
         .detach();
-        cx.observe(&stations, |this, _, cx| this.rank(cx)).detach();
+        // turning the outside catalogs off or enabling Offline Mode takes their sections down at
+        // once, and turning them back on asks them for what is typed
+        let settings = Sonora::global(cx).settings.clone();
+        let outside_allowed = {
+            let settings = settings.read(cx);
+            outside_permitted(settings.outside_search(), settings.offline_mode())
+        };
+        cx.observe(&settings, |this, settings, cx| {
+            let settings = settings.read(cx);
+            let (allowed, action) = outside_setting_action(
+                this.outside_allowed,
+                settings.outside_search(),
+                settings.offline_mode(),
+            );
+            this.outside_allowed = allowed;
+            match action {
+                OutsideAction::Keep => {}
+                OutsideAction::Clear => this.clear_outside(cx),
+                OutsideAction::Ask => {
+                    let query = this.query.clone();
+                    this.ask_outside(&query, cx);
+                }
+            }
+        })
+        .detach();
+        cx.observe(&stations, |this, stations, cx| {
+            let stations = stations.read(cx).stations();
+            let kept = |station: &RadioStation| {
+                stations
+                    .iter()
+                    .any(|listed| listed.station.address == station.address)
+            };
+            drop_removed_stations(&mut this.hits, kept);
+            if let Some(preview) = &mut this.preview_hits {
+                drop_removed_stations(&mut preview.hits, kept);
+            }
+            this.refresh_shelves(cx);
+        })
+        .detach();
 
         Self {
             query: String::new(),
             served: None,
+            answer_revision: None,
             matching: String::new(),
             linked: None,
-            catalog: Catalog::default(),
+            catalog: Arc::default(),
             portraits: Portraits::default(),
             hits: Vec::new(),
+            library_keys: HashSet::new(),
             preview_hits: None,
+            preview_generation: 0,
             preview_columns: false,
             loading: false,
             error: None,
@@ -527,11 +768,15 @@ impl Search {
             stations,
             io,
             task: None,
+            ranking: None,
+            page_refresh: None,
+            rank_generation: 0,
+            preview_refresh: Arc::new(Notify::new()),
             faces: None,
             asks_outside: false,
             catalogs: None,
             sections: Vec::new(),
-            outside_tasks: Vec::new(),
+            outside_tasks: HashMap::new(),
             outside_allowed,
         }
     }
@@ -582,7 +827,10 @@ impl Search {
 
     /// Gives wide-layout columns their early results, excluding a leading hit already shown above.
     pub fn column_hits(&self) -> &[Hit] {
-        let hits = self.preview_hits.as_deref().unwrap_or(&self.hits);
+        let hits = self
+            .preview_hits
+            .as_ref()
+            .map_or(self.hits.as_slice(), |preview| preview.hits.as_slice());
         if let Some((first, rest)) = hits.split_first()
             && self.best().is_some_and(|best| same_hit(first, best))
         {
@@ -600,26 +848,32 @@ impl Search {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loading
+        self.loading || self.ranking.is_some() || self.page_refresh.is_some()
     }
 
     /// A provider failure replaces the results page only if no source has usable matches.
     pub fn error(&self) -> Option<&str> {
-        self.error
-            .as_deref()
-            .filter(|_| !has_matches(&self.hits, &self.sections))
+        visible_error(
+            self.error.as_deref(),
+            self.ranking.is_some() || self.page_refresh.is_some(),
+            &self.hits,
+            &self.sections,
+        )
     }
 
     fn forget_results(&mut self) {
         self.task = None;
+        self.cancel_ranking();
         self.faces = None;
         self.query.clear();
         self.served = None;
+        self.answer_revision = None;
         self.matching.clear();
         self.linked = None;
-        self.catalog.clear();
+        self.catalog = Arc::default();
         self.portraits.clear();
         self.hits.clear();
+        self.library_keys.clear();
         self.preview_hits = None;
         self.loading = false;
         self.error = None;
@@ -628,12 +882,13 @@ impl Search {
     }
 
     /// Accepts `raw` as the next query, returning the trimmed query when a search should run.
-    /// Changing the query clears the previous query's catalog and served state; retrying the
-    /// same unfinished query keeps its salvaged catalog.
+    /// Changing the query clears the previous query's hits, catalog and served state; retrying
+    /// the same unfinished query keeps its salvaged catalog and current hits.
     fn begin_query(
         current: &mut String,
         served: &mut Option<String>,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
+        hits: &mut Vec<Hit>,
         loading: bool,
         raw: &str,
     ) -> Option<String> {
@@ -644,7 +899,8 @@ impl Search {
         }
         if query != *current {
             *served = None;
-            catalog.clear();
+            *catalog = Arc::default();
+            hits.clear();
             *current = query.clone();
         }
         Some(query)
@@ -653,15 +909,102 @@ impl Search {
     /// Debounces text searches and resolves active-provider links into metadata and name searches.
     /// Changing the query cancels pending work and signing out clears the results.
     pub fn ask(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.ask_with_debounce(query, true, cx);
+    }
+
+    /// Submits `query` immediately without typing debounce. When `quick` already holds a
+    /// completed, ranked plain-text answer for the same query in the same session, adopts it
+    /// directly instead of re-fetching from the provider, unless this search already holds a
+    /// same-query answer that is at least as fresh. On an explicit same-query submission, any
+    /// failed outside sections are retried while successful and in-flight ones are preserved.
+    pub fn submit(&mut self, query: &str, quick: Option<&Entity<Self>>, cx: &mut Context<Self>) {
+        let trimmed = query.trim();
+        let same_query = self.query == trimmed;
+        let is_link = self.session.read(cx).read_link(trimmed).is_some();
+        if let Some(source) = quick
+            && source.entity_id() != cx.entity_id()
+            && !is_link
+        {
+            let adopted = {
+                let from = source.read(cx);
+                let same_session = self.session == from.session
+                    && self.library == from.library
+                    && self.stations == from.stations;
+                if same_session
+                    && from.is_ready_for(trimmed)
+                    && can_adopt_answer(self.answer_revision_for(trimmed), from.answer_revision)
+                {
+                    self.task = None;
+                    self.faces = None;
+                    self.cancel_ranking();
+                    self.query = trimmed.to_owned();
+                    self.served = Some(trimmed.to_owned());
+                    self.answer_revision = from.answer_revision;
+                    self.matching = trimmed.to_owned();
+                    self.linked = None;
+                    self.catalog = from.catalog.clone();
+                    self.hits = from.hits.clone();
+                    self.library_keys = from.library_keys.clone();
+                    self.preview_hits = None;
+                    self.loading = false;
+                    self.error = None;
+                    adopt_portraits(&mut self.portraits, &from.portraits, &mut self.hits);
+                    true
+                } else {
+                    false
+                }
+            };
+            if adopted {
+                self.fetch_portraits(cx);
+                self.ask_outside_with_debounce(
+                    trimmed,
+                    false,
+                    same_query && !self.sections.is_empty(),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
+        if !self.ask_with_debounce(trimmed, false, cx) && same_query {
+            self.ask_outside_with_debounce(trimmed, false, !self.sections.is_empty(), cx);
+        }
+    }
+
+    /// The revision of this search's latest plain-text provider answer (complete or partial) for
+    /// `trimmed`, if any, including while a retry or background rank is still running.
+    fn answer_revision_for(&self, trimmed: &str) -> Option<u64> {
+        (self.query == trimmed && self.linked.is_none())
+            .then_some(self.answer_revision)
+            .flatten()
+    }
+
+    /// Whether this search holds a fully served, ranked plain-text answer for `trimmed`.
+    fn is_ready_for(&self, trimmed: &str) -> bool {
+        !trimmed.is_empty()
+            && self.served.as_deref() == Some(trimmed)
+            && self.answer_revision_for(trimmed).is_some()
+            && !self.is_loading()
+    }
+
+    fn ask_with_debounce(&mut self, query: &str, debounce: bool, cx: &mut Context<Self>) -> bool {
+        let same_query = self.query == query.trim();
         let Some(query) = Self::begin_query(
             &mut self.query,
             &mut self.served,
             &mut self.catalog,
+            &mut self.hits,
             self.loading,
             query,
         ) else {
-            return;
+            return false;
         };
+        if !same_query {
+            self.answer_revision = None;
+        }
+        if self.hits.is_empty() {
+            self.library_keys.clear();
+        }
         self.preview_hits = None;
         self.matching = query.clone();
         self.linked = None;
@@ -669,27 +1012,26 @@ impl Search {
         self.task = None;
         let linked = self.session.read(cx).read_link(&query);
         // a pasted link names one of the account's own items, which no other service holds
-        self.ask_outside(
-            match linked {
-                Some(_) => "",
-                None => &query,
-            },
+        self.ask_outside_with_debounce(
+            &query,
+            debounce,
+            same_query && !self.sections.is_empty(),
             cx,
         );
         if linked.is_some() {
             self.matching.clear();
-            self.catalog.clear();
+            self.catalog = Arc::default();
             self.faces = None;
             self.portraits.clear();
         }
 
         if query.is_empty() {
             self.task = None;
-            self.catalog.clear();
+            self.catalog = Arc::default();
             self.served = Some(String::new());
             self.loading = false;
             self.rank(cx);
-            return;
+            return true;
         }
 
         self.rank(cx);
@@ -697,7 +1039,7 @@ impl Search {
         let Some(client) = self.session.read(cx).browsing_client() else {
             self.loading = false;
             cx.notify();
-            return;
+            return true;
         };
         // an offline run searches the local files, which say nothing about the network
         let local = self.session.read(cx).local_only();
@@ -707,15 +1049,21 @@ impl Search {
         {
             self.loading = false;
             cx.notify();
-            return;
+            return true;
         }
         self.loading = true;
         cx.notify();
 
         let io = self.io.clone();
         let preview_columns = self.preview_columns;
+        let preview_refresh = Arc::new(Notify::new());
+        self.preview_refresh = Arc::clone(&preview_refresh);
+        // A queued quick search is older than an immediate submission during its debounce.
+        let revision = next_answer_revision();
         self.task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(DEBOUNCE).await;
+            if debounce {
+                cx.background_executor().timer(DEBOUNCE).await;
+            }
 
             let mut asked = query.clone();
             if let Some((slug, mut linked)) = linked {
@@ -763,7 +1111,7 @@ impl Search {
             }
 
             let (preview, mut updates) = tokio::sync::mpsc::channel(4);
-            let request = io.spawn(async move {
+            let mut request = io.spawn(async move {
                 if preview_columns {
                     client.search_with_preview(&asked, preview).await
                 } else {
@@ -773,110 +1121,250 @@ impl Search {
             });
             let _abort =
                 DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
-            let mut pending = None;
-            while let Some(part) = updates.recv().await {
-                let current = this.update(cx, |this, cx| {
-                    if this.query != query {
-                        return false;
+            let found = {
+                let preview_loop = async {
+                    let mut pending = None;
+                    let mut updates_open = true;
+                    loop {
+                        let mut parts = Vec::new();
+                        tokio::select! {
+                            biased;
+                            () = preview_refresh.notified(), if pending.is_some() => {}
+                            part = updates.recv(), if updates_open => match part {
+                                Some(part) => parts.push(part),
+                                None => {
+                                    updates_open = false;
+                                    if pending.is_none() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            },
+                        }
+                        if updates_open {
+                            while let Ok(more) = updates.try_recv() {
+                                parts.push(more);
+                            }
+                        }
+                        let job = this.update(cx, |this, cx| {
+                            if this.query != query {
+                                return None;
+                            }
+                            let pending = pending.get_or_insert_with(|| this.catalog.clone());
+                            for part in parts {
+                                Arc::make_mut(pending).apply_part(part);
+                            }
+                            let library = this.library.read(cx);
+                            Self::filter_hidden(pending, library);
+                            Some((this.rank_generation, this.rank_job(pending, cx)))
+                        });
+                        let Ok(Some((generation, job))) = job else {
+                            return false;
+                        };
+                        let Some(job) = job else {
+                            continue;
+                        };
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let worker_stop = Arc::clone(&stop);
+                        let _cancel = DropGuard::new(stop, |flag: Arc<AtomicBool>| {
+                            flag.store(true, Ordering::Relaxed);
+                        });
+                        let Some(mut ranked) = cx
+                            .background_executor()
+                            .spawn(async move { job.run(Some(&worker_stop)) })
+                            .await
+                        else {
+                            return false;
+                        };
+                        let current = this.update(cx, |this, cx| {
+                            if this.query != query {
+                                return false;
+                            }
+                            if this.rank_generation != generation {
+                                // The shelf changed; its queued notification drives the rerank.
+                                return true;
+                            }
+                            let library = this.library.read(cx);
+                            finalize_hits(
+                                &mut ranked.hits,
+                                this.linked.as_ref(),
+                                library,
+                                &this.portraits,
+                            );
+                            this.preview_hits = Some(ranked);
+                            this.preview_generation = generation;
+                            cx.notify();
+                            true
+                        });
+                        if !current.unwrap_or(false) {
+                            return false;
+                        }
                     }
-                    let pending = pending.get_or_insert_with(|| this.catalog.clone());
-                    pending.apply_part(part);
-                    let mut hits = this.ranked(pending, cx);
-                    if let Some(linked) = &this.linked {
-                        hits.retain(|hit| !same_hit(hit, linked));
-                        hits.insert(0, linked.clone());
-                    }
-                    this.preview_hits = Some(hits);
-                    cx.notify();
                     true
-                });
-                if !current.unwrap_or(false) {
-                    return;
+                };
+                tokio::select! {
+                    biased;
+                    result = &mut request => result,
+                    keep_waiting = preview_loop => {
+                        if !keep_waiting {
+                            return;
+                        }
+                        request.await
+                    },
                 }
             }
-            let found = request
-                .await
-                .unwrap_or_else(|error| Found::failed(error.into()));
+            .unwrap_or_else(|error| Found::failed(error.into()));
 
             this.update(cx, |this, cx| {
                 if this.query != query {
                     return;
                 }
                 this.loading = false;
-                this.preview_hits = None;
 
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
                 // answered, so asking it again fetches the rest
-                let mut trouble = this.catalog.merge(found);
+                record_answer(
+                    &query,
+                    revision,
+                    &found,
+                    &mut this.served,
+                    &mut this.answer_revision,
+                );
+                let library = this.library.read(cx);
+                let trouble = Self::accept_catalog(
+                    Arc::make_mut(&mut this.catalog),
+                    &mut this.hits,
+                    &this.library_keys,
+                    &mut this.preview_hits,
+                    this.linked.as_ref(),
+                    |id| library.local_track_hidden(id),
+                    found,
+                );
                 match trouble.first() {
                     Some(reason) if !local => Network::failed(reason, cx),
                     Some(_) => {}
-                    None => {
-                        if !local {
-                            Network::reached(cx);
-                        }
-                        this.served = Some(query);
-                    }
+                    None if !local => Network::reached(cx),
+                    None => {}
                 }
-                trouble.dedup();
-                this.error =
-                    (!trouble.is_empty() && this.catalog.is_empty()).then(|| trouble.join(" · "));
+                this.error = catalog_error(trouble);
                 this.rank(cx);
             })
             .ok();
         }));
+        true
     }
 
     /// Asks each outside service's catalog for `query` on its own, after the same pause the
-    /// account's search waits. What answered for an earlier query is dropped at once, and an
-    /// answer that lands after the query changed is thrown away.
+    /// account's search waits. When sections already exist for the current query, only failed
+    /// ones are retried.
     fn ask_outside(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.ask_outside_with_debounce(query, true, !self.sections.is_empty(), cx);
+    }
+
+    /// Cancels queued and in-flight outside requests and drops their sections.
+    fn clear_outside(&mut self, cx: &mut Context<Self>) {
+        let had_sections = !self.sections.is_empty();
         self.outside_tasks.clear();
         self.sections.clear();
+        if had_sections {
+            cx.notify();
+        }
+    }
+
+    /// Whether outside catalogs may be queried for `query` in the current session and settings.
+    fn can_ask_outside(&self, query: &str, cx: &App) -> bool {
         // the outside catalogs receive the query, so the listener can keep search to their own
-        let allowed = Sonora::global(cx).settings.read(cx).outside_search();
+        let settings = Sonora::global(cx).settings.read(cx);
         let session = self.session.read(cx);
-        if !self.asks_outside || !allowed || query.is_empty() || session.local_only() {
+        self.asks_outside
+            && !query.trim().is_empty()
+            && settings.outside_search()
+            && outside_online(
+                settings.offline_mode(),
+                session.local_only(),
+                session.client().is_some(),
+            )
+            && session.read_link(query).is_none()
+    }
+
+    /// Queries eligible outside services for `query`. When `retry_failed` is set, only failed
+    /// eligible sections are reset and restarted while successful and in-flight ones stand.
+    fn ask_outside_with_debounce(
+        &mut self,
+        query: &str,
+        debounce: bool,
+        retry_failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_ask_outside(query, cx) {
+            self.clear_outside(cx);
             return;
         }
+        let had_sections = !self.sections.is_empty();
+        let session = self.session.read(cx);
         let active = session.provider_kind();
         // a Musicat account searches YouTube Music natively, as its own catalog, so a section
         // of the same service beside it would only repeat those songs
         let native = session.on_musicat();
-        let catalogs = match &self.catalogs {
-            Some(catalogs) => catalogs.clone(),
-            None => {
-                let catalogs = session.catalogs();
-                self.catalogs = Some(catalogs.clone());
-                catalogs
-            }
-        };
+        let catalogs = self
+            .catalogs
+            .get_or_insert_with(|| session.catalogs())
+            .clone();
         let profiles = session
             .features_of(Shelf::Streaming)
             .get::<dyn ArtistProfiles>();
+        if !retry_failed {
+            self.outside_tasks.clear();
+            self.sections.clear();
+        }
+        let mut changed = !retry_failed && had_sections;
         for (outside, api) in catalogs {
             if Some(outside.kind) == active || (native && outside.kind == YOUTUBE_SOURCE) {
                 continue;
             }
+            if retry_failed {
+                if !retry_outside_section(&mut self.sections, outside) {
+                    continue;
+                }
+            } else {
+                self.sections.push(Section {
+                    outside,
+                    answer: Answer::Waiting,
+                });
+            }
+            changed = true;
             let profiles = profiles.clone();
-            self.sections.push(Section {
-                outside,
-                answer: Answer::Waiting,
-            });
             let io = self.io.clone();
             let query = query.to_owned();
-            self.outside_tasks.push(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(DEBOUNCE).await;
+            let task = cx.spawn(async move |this, cx| {
+                if debounce {
+                    cx.background_executor().timer(DEBOUNCE).await;
+                }
+                let ready = this
+                    .update(cx, |this, cx| {
+                        this.query == query
+                            && this.can_ask_outside(&query, cx)
+                            && this
+                                .sections
+                                .iter()
+                                .any(|section| section.outside == outside)
+                    })
+                    .unwrap_or(false);
+                if !ready {
+                    return;
+                }
                 let asked = query.clone();
-                let found = join(io.spawn(async move {
+                let request = io.spawn(async move {
                     tokio::time::timeout(OUTSIDE_WAIT, api.search(&asked))
                         .await
                         .context("the service took too long")?
-                }))
-                .await;
+                });
+                let _abort =
+                    DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
+                let found = join(request).await;
                 this.update(cx, |this, cx| {
-                    if this.query != query {
+                    if this.query != query || !this.can_ask_outside(&query, cx) {
                         return;
                     }
                     let Some(section) = this
@@ -904,9 +1392,12 @@ impl Search {
                     cx.notify();
                 })
                 .ok();
-            }));
+            });
+            self.outside_tasks.insert(outside.kind, task);
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Fetches the portraits of the artist hits that have none, each from the client of the
@@ -956,68 +1447,262 @@ impl Search {
             }
 
             this.update(cx, |this, cx| {
-                for (asked, found) in answered {
-                    for id in asked {
-                        if !found.contains_key(&id) && !this.portraits.urls.contains_key(&id) {
-                            this.portraits.remember(id, String::new());
-                        }
-                    }
-                    for (id, url) in found {
-                        this.portraits.remember(id, url);
-                    }
+                if apply_portraits(
+                    &mut this.portraits,
+                    answered,
+                    &mut this.hits,
+                    this.preview_hits
+                        .as_mut()
+                        .map(|preview| preview.hits.as_mut_slice()),
+                ) {
+                    cx.notify();
                 }
-                this.rank(cx);
             })
             .ok();
         }));
     }
 
-    fn rank(&mut self, cx: &mut Context<Self>) {
-        let query = self.matching.trim();
-        if query.is_empty() {
-            self.hits.clear();
-            cx.notify();
-            return;
+    /// Cancels any in-flight background ranking job and invalidates its generation so a
+    /// queued completion cannot overwrite newer results.
+    fn cancel_ranking(&mut self) {
+        self.page_refresh = None;
+        self.rank_generation = self.rank_generation.wrapping_add(1);
+        self.ranking = None;
+    }
+
+    /// Merges `found` into `catalog`, drops hidden tracks before retaining confirmed
+    /// `preview_hits` until the final rank publishes, and withdraws stale provider `hits`
+    /// from replaced categories while preserving library hits, local rows, stations, `linked`
+    /// and rows still backed by unchanged failed categories. When a fresher preview exists,
+    /// its `library_keys` govern library retention so obsolete provider rows cannot survive
+    /// from stale base `library_keys`.
+    fn accept_catalog(
+        catalog: &mut Catalog,
+        hits: &mut Vec<Hit>,
+        library_keys: &HashSet<String>,
+        preview_hits: &mut Option<Ranked>,
+        linked: Option<&Hit>,
+        hidden: impl Fn(&TrackId) -> bool,
+        found: Found,
+    ) -> Vec<String> {
+        let tracks_failed = found.tracks.is_err();
+        let albums_failed = found.albums.is_err();
+        let playlists_failed = found.playlists.is_err();
+        let artists_failed = found.artists.is_err();
+        let replaced_populated = catalog.replaces_populated(&found);
+        let trouble = catalog.merge(found);
+        catalog.drop_hidden_tracks(&hidden);
+
+        let salvaged_tracks = tracks_failed && !catalog.tracks.is_empty();
+        let salvaged_albums = albums_failed && !catalog.albums.is_empty();
+        let salvaged_playlists = playlists_failed && !catalog.playlists.is_empty();
+        let salvaged_artists = artists_failed && !catalog.artists.is_empty();
+        let effective_library_keys = preview_hits
+            .as_ref()
+            .map_or(library_keys, |preview| &preview.library_keys);
+
+        if replaced_populated {
+            hits.retain(|hit| {
+                hit.is_local()
+                    || matches!(hit, Hit::Station(_))
+                    || effective_library_keys.contains(&hit.key())
+                    || match hit {
+                        Hit::Song(_) => salvaged_tracks,
+                        Hit::Playlist(_) => salvaged_playlists,
+                        Hit::Album(album) => {
+                            (salvaged_albums && catalog.albums.iter().any(|row| row.id == album.id))
+                                || (salvaged_tracks
+                                    && catalog
+                                        .tracks
+                                        .iter()
+                                        .any(|track| track.album_id.as_ref() == Some(&album.id)))
+                        }
+                        Hit::Artist(artist) => {
+                            (salvaged_artists
+                                && artist.id.as_ref().is_some_and(|id| {
+                                    catalog.artists.iter().any(|row| &row.id == id)
+                                }))
+                                || (salvaged_tracks && catalog.credits_artist(artist))
+                        }
+                        Hit::Station(_) => true,
+                    }
+            });
+            pin_linked(hits, linked);
+        } else if let Some(preview) = preview_hits.as_ref() {
+            hits.retain(|hit| {
+                hit.is_local()
+                    || matches!(hit, Hit::Station(_))
+                    || catalog.confirms(hit)
+                    || linked.is_some_and(|pin| same_hit(hit, pin))
+                    || !library_keys.contains(&hit.key())
+                    || preview.library_keys.contains(&hit.key())
+            });
+        }
+        drop_hidden_songs(hits, &hidden);
+
+        if let Some(preview) = preview_hits {
+            let mut confirmed = false;
+            let preview_library_keys = &preview.library_keys;
+            preview.hits.retain(|hit| {
+                if matches!(hit, Hit::Song(track) if is_hidden_track(track, &hidden)) {
+                    return false;
+                }
+                let in_catalog = catalog.confirms(hit);
+                let in_library = preview_library_keys.contains(&hit.key());
+                if in_catalog && !in_library {
+                    confirmed = true;
+                }
+                in_catalog
+                    || hit.is_local()
+                    || matches!(hit, Hit::Station(_))
+                    || in_library
+                    || linked.is_some_and(|pin| same_hit(hit, pin))
+            });
+            if confirmed {
+                pin_linked(&mut preview.hits, linked);
+                drop_hidden_songs(&mut preview.hits, &hidden);
+            } else {
+                *preview_hits = None;
+            }
         }
 
-        self.hits = self.ranked(&self.catalog, cx);
-        if let Some(linked) = &self.linked {
-            self.hits.retain(|hit| !same_hit(hit, linked));
-            self.hits.insert(0, linked.clone());
+        trouble
+    }
+
+    /// Copy a shared provider answer only when a deletion actually changes it.
+    fn filter_hidden(catalog: &mut Arc<Catalog>, library: &Library) {
+        let hidden = |id: &TrackId| library.local_track_hidden(id);
+        if library.has_hidden_local_tracks()
+            && catalog
+                .tracks
+                .iter()
+                .any(|track| is_hidden_track(track, &hidden))
+        {
+            Arc::make_mut(catalog).drop_hidden_tracks(hidden);
         }
-        self.fetch_portraits(cx);
+    }
+
+    /// Refresh both the base results and any provider preview from the same shelves.
+    fn refresh_shelves(&mut self, cx: &mut Context<Self>) {
+        self.rank(cx);
+        if self.loading {
+            self.preview_refresh.notify_one();
+        }
+    }
+
+    fn rank(&mut self, cx: &mut Context<Self>) {
+        self.cancel_ranking();
+        let Some(job) = self.rank_job(&self.catalog, cx) else {
+            self.hits.clear();
+            self.library_keys.clear();
+            self.preview_hits = None;
+            cx.notify();
+            return;
+        };
+
+        let generation = self.rank_generation;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        self.ranking = Some(cx.spawn(async move |this, cx| {
+            let _cancel = DropGuard::new(stop, |flag: Arc<AtomicBool>| {
+                flag.store(true, Ordering::Relaxed);
+            });
+            let Some(mut ranked) = cx
+                .background_executor()
+                .spawn(async move { job.run(Some(&worker_stop)) })
+                .await
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if this.rank_generation != generation {
+                    return;
+                }
+                this.ranking = None;
+                let library = this.library.read(cx);
+                finalize_hits(
+                    &mut ranked.hits,
+                    this.linked.as_ref(),
+                    library,
+                    &this.portraits,
+                );
+                this.hits = ranked.hits;
+                this.library_keys = ranked.library_keys;
+                if !this.loading {
+                    this.preview_hits = None;
+                } else if let Some(preview) = &mut this.preview_hits {
+                    preview.refresh_library_keys(
+                        this.preview_generation,
+                        generation,
+                        &this.library_keys,
+                    );
+                }
+                this.fetch_portraits(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
-    /// Ranks `catalog` against the library and the radio stations. A streaming run reaches the
-    /// local files too, so a local song turns up beside the provider's.
-    fn ranked(&self, catalog: &Catalog, cx: &Context<Self>) -> Vec<Hit> {
+    /// Snapshots the ready library shelves, any separate streaming favorite tracks, radio
+    /// stations and catalog so ranking runs off the UI thread without cloning or indexing the
+    /// library. A streaming run reaches the local files too, so a local song turns up beside the
+    /// provider's.
+    fn rank_job(&self, catalog: &Arc<Catalog>, cx: &Context<Self>) -> Option<RankJob> {
+        let asked = self.matching.trim();
+        if asked.is_empty() {
+            return None;
+        }
         let held = self.library.read(cx);
         let local_only = self.session.read(cx).local_only();
-        let shelves = match local_only {
-            true => vec![held.state(Shelf::Local)],
-            false => vec![held.state(Shelf::Streaming), held.state(Shelf::Local)],
+        let shelves: &[Shelf] = match local_only {
+            true => &[Shelf::Local],
+            false => &[Shelf::Streaming, Shelf::Local],
         };
-        let tracks: Vec<&[Track]> = shelves.iter().map(|state| state.tracks()).collect();
-        let albums: Vec<&[Album]> = shelves.iter().map(|state| state.albums()).collect();
-        let playlists: Vec<&[Playlist]> = shelves.iter().map(|state| state.playlists()).collect();
-        let stations = self.stations.read(cx).stations();
-        let stations: Vec<&RadioStation> = stations.iter().map(|listed| &listed.station).collect();
-        let kept = |id: &TrackId| {
-            (!local_only || Shelf::of_track(id) == Some(Shelf::Local)) && held.track_in_library(id)
+        let mut tracks = Vec::with_capacity(shelves.len());
+        let mut albums = Vec::with_capacity(shelves.len());
+        let mut playlists = Vec::with_capacity(shelves.len());
+        for &shelf in shelves {
+            if let Some(ready) = held.state(shelf).ready() {
+                tracks.push(ready.tracks.share());
+                albums.push(ready.albums.share());
+                playlists.push(ready.playlists.share());
+            }
+        }
+        let favorite_tracks = match local_only {
+            true => None,
+            false => held.starred_tracks(Shelf::Streaming),
         };
-        rank_kept(
-            SearchRows {
-                tracks: &tracks,
-                albums: &albums,
-                playlists: &playlists,
+        let stations = self
+            .stations
+            .read(cx)
+            .stations()
+            .iter()
+            .map(|listed| listed.station.clone())
+            .collect();
+        Some(RankJob {
+            tracks,
+            favorite_tracks,
+            visible_songs: if self.loading && self.preview_columns {
+                self.preview_hits
+                    .iter()
+                    .flat_map(|preview| &preview.hits)
+                    .chain(&self.hits)
+                    .filter_map(|hit| match hit {
+                        Hit::Song(track) => Some((track.id.clone()?, hit.key())),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             },
-            &kept,
-            &stations,
-            catalog,
-            &self.portraits.urls,
-            self.matching.trim(),
-        )
+            albums,
+            playlists,
+            stations,
+            catalog: catalog.clone(),
+            asked: asked.to_owned(),
+        })
     }
 }
 
@@ -1095,6 +1780,106 @@ fn has_matches(hits: &[Hit], sections: &[Section]) -> bool {
         || sections
             .iter()
             .any(|section| matches!(&section.answer, Answer::Found(tracks) if !tracks.is_empty()))
+}
+
+/// Joins failed category errors for Retry, leaving [`Search::error`] to hide them while matches
+/// remain visible.
+fn catalog_error(mut trouble: Vec<String>) -> Option<String> {
+    trouble.dedup();
+    (!trouble.is_empty()).then(|| trouble.join(" · "))
+}
+
+/// Exposes a stored category failure only once ranking has settled and no matches remain.
+fn visible_error<'a>(
+    error: Option<&'a str>,
+    ranking: bool,
+    hits: &[Hit],
+    sections: &[Section],
+) -> Option<&'a str> {
+    error.filter(|_| !ranking && !has_matches(hits, sections))
+}
+
+fn next_answer_revision() -> u64 {
+    ANSWER_REVISION.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Records the request's start `revision` whenever at least one category in `found` succeeded
+/// (even empty), and marks `served` only when every category succeeded.
+fn record_answer(
+    query: &str,
+    revision: u64,
+    found: &Found,
+    served: &mut Option<String>,
+    answer_revision: &mut Option<u64>,
+) {
+    let any_ok = found.tracks.is_ok()
+        || found.albums.is_ok()
+        || found.playlists.is_ok()
+        || found.artists.is_ok();
+    let all_ok = found.tracks.is_ok()
+        && found.albums.is_ok()
+        && found.playlists.is_ok()
+        && found.artists.is_ok();
+    if any_ok {
+        *answer_revision = Some(answer_revision.map_or(revision, |current| current.max(revision)));
+    }
+    if all_ok {
+        *served = Some(query.to_owned());
+    }
+}
+
+/// Whether a completed answer at `incoming` should replace `current`.
+fn can_adopt_answer(current: Option<u64>, incoming: Option<u64>) -> bool {
+    incoming.is_some_and(|incoming| current.is_none_or(|current| incoming > current))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutsideAction {
+    Keep,
+    Clear,
+    Ask,
+}
+
+/// Whether settings permit asking outside catalogs (opted in and not in explicit Offline Mode).
+fn outside_permitted(outside_search: bool, offline_mode: bool) -> bool {
+    outside_search && !offline_mode
+}
+
+/// Decides how a settings change affects outside catalog searches: disabling outside search or
+/// turning on Offline Mode clears them, re-enabling both re-requests them, and unrelated changes
+/// avoid duplicate work.
+fn outside_setting_action(
+    was_allowed: bool,
+    outside_search: bool,
+    offline_mode: bool,
+) -> (bool, OutsideAction) {
+    let allowed = outside_permitted(outside_search, offline_mode);
+    let action = match (was_allowed, allowed) {
+        (_, false) => OutsideAction::Clear,
+        (false, true) => OutsideAction::Ask,
+        (true, true) => OutsideAction::Keep,
+    };
+    (allowed, action)
+}
+
+/// Sign-in can restore a client while Offline Mode is still enabled.
+fn outside_online(offline_mode: bool, local_only: bool, has_client: bool) -> bool {
+    !offline_mode && !local_only && has_client
+}
+/// Resets `outside`'s section back to `Waiting` if it failed, leaving successful and
+/// in-flight sections untouched.
+fn retry_outside_section(sections: &mut [Section], outside: Outside) -> bool {
+    let Some(section) = sections
+        .iter_mut()
+        .find(|section| section.outside == outside)
+    else {
+        return false;
+    };
+    if !matches!(section.answer, Answer::Failed) {
+        return false;
+    }
+    section.answer = Answer::Waiting;
+    true
 }
 
 /// Whether `hit` belongs to the listener's own library, favorites or saved radio stations.
@@ -1422,6 +2207,76 @@ fn same_hit(left: &Hit, right: &Hit) -> bool {
     }
 }
 
+/// Keeps a resolved link hit at the front of `hits` without duplicating it.
+fn pin_linked(hits: &mut Vec<Hit>, linked: Option<&Hit>) {
+    if let Some(linked) = linked {
+        hits.retain(|hit| !same_hit(hit, linked));
+        hits.insert(0, linked.clone());
+    }
+}
+
+fn is_hidden_track(track: &Track, hidden: &impl Fn(&TrackId) -> bool) -> bool {
+    track.id.as_ref().is_some_and(hidden)
+}
+
+/// Drops song hits whose track id is hidden so deleted local files vanish immediately and never
+/// return from an obsolete catalog copy.
+fn drop_hidden_songs(hits: &mut Vec<Hit>, hidden: impl Fn(&TrackId) -> bool) {
+    hits.retain(|hit| !matches!(hit, Hit::Song(track) if is_hidden_track(track, &hidden)));
+}
+
+/// Drops station hits that are no longer in the listener's saved stations so deleted stations
+/// vanish immediately before background ranking finishes.
+fn drop_removed_stations(hits: &mut Vec<Hit>, kept: impl Fn(&RadioStation) -> bool) {
+    hits.retain(|hit| !matches!(hit, Hit::Station(station) if !kept(station)));
+}
+
+/// Applies post-ranking adjustments to `hits` on the UI thread: keeps any resolved link at the
+/// front, removes hidden local tracks and fills cached artist portraits.
+fn finalize_hits(
+    hits: &mut Vec<Hit>,
+    linked: Option<&Hit>,
+    library: &Library,
+    portraits: &Portraits,
+) {
+    pin_linked(hits, linked);
+    drop_hidden_songs(hits, |id| library.local_track_hidden(id));
+    portraits.fill(hits);
+}
+
+/// Checks the cooperative cancellation flag every `CANCEL_STRIDE` rows.
+fn cancelled(stop: Option<&AtomicBool>, step: usize) -> bool {
+    step.is_multiple_of(CANCEL_STRIDE) && stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Finds which catalog track ids already appear in `library` in a single pass, avoiding
+/// per-catalog scans and O(library) index allocations on background ranks.
+fn kept_catalog_ids<'a>(
+    library: &[&'a [Track]],
+    candidates: impl Iterator<Item = &'a TrackId>,
+    stop: Option<&AtomicBool>,
+) -> Option<HashSet<&'a TrackId>> {
+    let mut wanted: HashSet<&'a TrackId> = candidates.collect();
+    if wanted.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut found = HashSet::with_capacity(wanted.len());
+    for (step, track) in library.iter().copied().flatten().enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
+        if let Some(id) = track.id.as_ref()
+            && wanted.remove(id)
+        {
+            found.insert(id);
+            if wanted.is_empty() {
+                break;
+            }
+        }
+    }
+    Some(found)
+}
+
 /// The hits for `asked`, best first: the provider's `catalog`, what the library holds that fits
 /// and the listener's radio `stations`, artists drawn from the first two. The library comes as
 /// one list per shelf. The command line ranks with this too, so it finds what the search page
@@ -1435,7 +2290,7 @@ pub(crate) fn rank(
     portraits: &HashMap<String, String>,
     asked: &str,
 ) -> Vec<Hit> {
-    rank_kept(
+    let mut hits = rank_kept(
         SearchRows {
             tracks: library,
             albums,
@@ -1444,52 +2299,79 @@ pub(crate) fn rank(
         &|id| kept(library, id),
         stations,
         catalog,
-        portraits,
         asked,
+        None,
     )
+    .map(|ranked| ranked.hits)
+    .unwrap_or_default();
+    fill_portraits(&mut hits, portraits);
+    hits
 }
 
-/// Ranks search hits using `kept` to skip provider songs the library already holds.
+/// Ranks search hits using `kept` to skip provider songs the library already holds, stopping
+/// early if `stop` is raised.
 fn rank_kept(
     rows: SearchRows<'_>,
     kept: &dyn Fn(&TrackId) -> bool,
     stations: &[&RadioStation],
     catalog: &Catalog,
-    portraits: &HashMap<String, String>,
     asked: &str,
-) -> Vec<Hit> {
+    stop: Option<&AtomicBool>,
+) -> Option<Ranked> {
     let query = Query::new(asked);
     if query.terms.is_empty() {
-        return Vec::new();
+        return Some(Ranked::default());
     }
 
     let mut folded = Folded::default();
-    let mut all = songs(rows.tracks, kept, &catalog.tracks, &query, &mut folded);
+    let mut all = songs(
+        rows.tracks,
+        kept,
+        &catalog.tracks,
+        &query,
+        &mut folded,
+        stop,
+    )?;
     all.extend(artists(
         rows.tracks,
         catalog,
         rows.albums,
-        portraits,
         &query,
         &mut folded,
-    ));
+        stop,
+    )?);
     all.extend(albums_of(
         rows.albums,
         rows.tracks,
         catalog,
         &query,
         &mut folded,
-    ));
+        stop,
+    )?);
     all.extend(playlists_of(
         rows.playlists,
         &catalog.playlists,
         &query,
         &mut folded,
-    ));
-    all.extend(stations_of(stations, &query, &mut folded));
+        stop,
+    )?);
+    all.extend(stations_of(stations, &query, &mut folded, stop)?);
+    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return None;
+    }
     order(&mut all, &query);
 
-    all.into_iter().map(|scored| scored.hit).collect()
+    let mut library_keys = HashSet::new();
+    let hits = all
+        .into_iter()
+        .map(|scored| {
+            if scored.from_library {
+                library_keys.insert(scored.hit.key());
+            }
+            scored.hit
+        })
+        .collect();
+    Some(Ranked { hits, library_keys })
 }
 
 /// The hits of `kind` for `asked` in the local library alone, best first and at most `take` of
@@ -1524,11 +2406,15 @@ fn songs(
     catalog: &[Track],
     query: &Query,
     folded: &mut Folded,
-) -> Vec<Scored> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
     let mut scored = Vec::new();
     let mut artist = CachedField::new(ARTIST);
     let mut album = CachedField::new(ALBUM);
-    for (track, rank) in sources(library, catalog) {
+    for (step, (track, rank)) in sources(library, catalog).enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         if rank.is_some() && track.id.as_ref().is_some_and(kept) {
             continue;
         }
@@ -1560,14 +2446,17 @@ fn songs(
         scored.push(Scored {
             score,
             popularity: track.popularity,
+            from_library: rank.is_none(),
             hit: track,
         });
     }
 
-    capped(scored)
-        .into_iter()
-        .map(|scored| scored.map(|track| Hit::Song(Box::new(track.clone()))))
-        .collect()
+    Some(
+        capped(scored)
+            .into_iter()
+            .map(|scored| scored.map(|track| Hit::Song(Box::new(track.clone()))))
+            .collect(),
+    )
 }
 
 /// Caches the last raw field value and weighted single-term score (including `0` misses) so
@@ -1634,7 +2523,8 @@ fn albums_of(
     catalog: &Catalog,
     query: &Query,
     folded: &mut Folded,
-) -> Vec<Scored> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
     let saved = albums.iter().copied().flatten().map(|album| AlbumRow {
         id: &album.id,
         name: &album.name,
@@ -1675,7 +2565,10 @@ fn albums_of(
 
     let mut scored = Vec::new();
     let mut seen: HashSet<&ItemId> = HashSet::new();
-    for row in saved.chain(found).chain(derived) {
+    for (step, row) in saved.chain(found).chain(derived).enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         // an album already listed stays as it was first found, however this row fits
         if !seen.is_empty() && seen.contains(row.id) {
             continue;
@@ -1690,14 +2583,17 @@ fn albums_of(
         scored.push(Scored {
             score,
             popularity: row.popularity,
+            from_library: row.rank.is_none(),
             hit: row,
         });
     }
 
-    capped(scored)
-        .into_iter()
-        .map(|scored| scored.map(|row| row.hit()))
-        .collect()
+    Some(
+        capped(scored)
+            .into_iter()
+            .map(|scored| scored.map(|row| row.hit()))
+            .collect(),
+    )
 }
 
 fn playlists_of(
@@ -1705,7 +2601,8 @@ fn playlists_of(
     catalog: &[Playlist],
     query: &Query,
     folded: &mut Folded,
-) -> Vec<Scored> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
     let total = catalog.len();
     let saved = playlists
         .iter()
@@ -1719,7 +2616,10 @@ fn playlists_of(
 
     let mut scored = Vec::new();
     let mut seen: HashSet<&ItemId> = HashSet::new();
-    for (playlist, rank) in saved.chain(found) {
+    for (step, (playlist, rank)) in saved.chain(found).enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         if !seen.is_empty() && seen.contains(&playlist.id) {
             continue;
         }
@@ -1735,30 +2635,41 @@ fn playlists_of(
         scored.push(Scored {
             score,
             popularity: 0,
+            from_library: rank.is_none(),
             hit: playlist,
         });
     }
 
-    capped(scored)
-        .into_iter()
-        .map(|scored| {
-            scored.map(|playlist| {
-                Hit::Playlist(PlaylistHit {
-                    id: playlist.id.clone(),
-                    name: playlist.name.clone(),
-                    owner: playlist.owner.clone(),
-                    cover: playlist.cover.clone(),
+    Some(
+        capped(scored)
+            .into_iter()
+            .map(|scored| {
+                scored.map(|playlist| {
+                    Hit::Playlist(PlaylistHit {
+                        id: playlist.id.clone(),
+                        name: playlist.name.clone(),
+                        owner: playlist.owner.clone(),
+                        cover: playlist.cover.clone(),
+                    })
                 })
             })
-        })
-        .collect()
+            .collect(),
+    )
 }
 
 /// The `stations` that fit `query` by name, or by the host of their website or stream. They are
 /// the listener's own, so they rank as the library does.
-fn stations_of(stations: &[&RadioStation], query: &Query, folded: &mut Folded) -> Vec<Scored> {
+fn stations_of(
+    stations: &[&RadioStation],
+    query: &Query,
+    folded: &mut Folded,
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
     let mut scored = Vec::new();
-    for &station in stations {
+    for (step, &station) in stations.iter().enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         let fields = [
             (TITLE, station.name.as_str()),
             (ALBUM, station.caption().unwrap_or_default()),
@@ -1769,14 +2680,26 @@ fn stations_of(stations: &[&RadioStation], query: &Query, folded: &mut Folded) -
         scored.push(Scored {
             score,
             popularity: 0,
+            from_library: true,
             hit: station,
         });
     }
 
-    capped(scored)
-        .into_iter()
-        .map(|scored| scored.map(|station| Hit::Station(Box::new(station.clone()))))
-        .collect()
+    Some(
+        capped(scored)
+            .into_iter()
+            .map(|scored| scored.map(|station| Hit::Station(Box::new(station.clone()))))
+            .collect(),
+    )
+}
+
+/// Where an artist credit came from during ranking, separating library provenance from the
+/// saved-track count shown on artist hits.
+#[derive(Clone, Copy)]
+enum ArtistSource {
+    Catalog,
+    LibraryTrack,
+    LibraryAlbum,
 }
 
 /// One artist `artists` has gathered so far, borrowed from the rows that credit it until it
@@ -1837,8 +2760,10 @@ impl<'a> Tallies<'a> {
         cover: Option<&'a str>,
         score: u32,
         popularity: u32,
-        mine: usize,
+        source: ArtistSource,
     ) {
+        let mine = usize::from(matches!(source, ArtistSource::LibraryTrack));
+        let from_library = !matches!(source, ArtistSource::Catalog);
         let Some(at) = self.find(name, id) else {
             let at = self.rows.len();
             match id {
@@ -1850,6 +2775,7 @@ impl<'a> Tallies<'a> {
             self.rows.push(Scored {
                 score,
                 popularity,
+                from_library,
                 hit: Tally {
                     name,
                     id,
@@ -1863,6 +2789,7 @@ impl<'a> Tallies<'a> {
         let row = &mut self.rows[at];
         row.score = row.score.max(score);
         row.popularity = row.popularity.max(popularity);
+        row.from_library |= from_library;
         row.hit.saved += mine;
         row.hit.cover = row.hit.cover.or(cover);
         if let Some(id) = id
@@ -1894,12 +2821,14 @@ fn artists(
     library: &[&[Track]],
     catalog: &Catalog,
     albums: &[&[Album]],
-    portraits: &HashMap<String, String>,
     query: &Query,
     folded: &mut Folded,
-) -> Vec<Scored> {
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<Scored>> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return None;
+    }
     let mut tallies = Tallies::default();
-    let face = |face, id| pictured(face, id, portraits);
     let mut scores: HashMap<&str, Option<u32>> = HashMap::new();
     let mut score_name = |name| {
         *scores
@@ -1914,53 +2843,45 @@ fn artists(
             continue;
         };
         let id = Some(&found.id);
-        let cover = face(found.cover.as_ref(), id);
-        tallies.record(&found.name, id, cover, score, 0, 0);
+        let cover = found.cover.as_deref().filter(|url| !url.is_empty());
+        tallies.record(&found.name, id, cover, score, 0, ArtistSource::Catalog);
     }
-    for (track, rank) in sources(library, &catalog.tracks) {
+    for (step, (track, rank)) in sources(library, &catalog.tracks).enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         for artist in track.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(score_name(artist.name.as_str()), rank).max(inherited(rank))
             else {
                 continue;
             };
             let id = artist.id.as_ref();
-            let mine = usize::from(rank.is_none());
-            tallies.record(
-                &artist.name,
-                id,
-                face(None, id),
-                score,
-                track.popularity,
-                mine,
-            );
+            let source = match rank {
+                Some(_) => ArtistSource::Catalog,
+                None => ArtistSource::LibraryTrack,
+            };
+            tallies.record(&artist.name, id, None, score, track.popularity, source);
         }
     }
-    for album in albums.iter().copied().flatten() {
+    for (step, album) in albums.iter().copied().flatten().enumerate() {
+        if cancelled(stop, step) {
+            return None;
+        }
         for artist in album.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(score_name(artist.name.as_str()), None) else {
                 continue;
             };
             let id = artist.id.as_ref();
-            tallies.record(&artist.name, id, face(None, id), score, 0, 0);
+            tallies.record(&artist.name, id, None, score, 0, ArtistSource::LibraryAlbum);
         }
     }
 
-    capped(tallies.rows)
-        .into_iter()
-        .map(|scored| scored.map(|tally| tally.hit()))
-        .collect()
-}
-
-/// The picture of an artist credit: the one it came with, else the portrait fetched for its id.
-/// An empty address counts as none.
-fn pictured<'a>(
-    face: Option<&'a String>,
-    id: Option<&ItemId>,
-    portraits: &'a HashMap<String, String>,
-) -> Option<&'a str> {
-    face.or_else(|| id.and_then(|id| portraits.get(id.as_str())))
-        .filter(|url| !url.is_empty())
-        .map(String::as_str)
+    Some(
+        capped(tallies.rows)
+            .into_iter()
+            .map(|scored| scored.map(|tally| tally.hit()))
+            .collect(),
+    )
 }
 
 fn sources<'a>(
@@ -2411,6 +3332,66 @@ fn is_ignored_char(ch: char) -> bool {
 
 fn named(value: &str, query: &Query, folded: &mut Folded) -> Option<u32> {
     fit(&[(NAME, value)], query, folded)
+}
+
+/// Fills missing `Hit::Artist` covers from non-empty cached portrait URLs, keeping any
+/// existing provider cover. Returns whether any hit was updated.
+fn fill_portraits(hits: &mut [Hit], portraits: &HashMap<String, String>) -> bool {
+    let mut changed = false;
+    for hit in hits {
+        if let Hit::Artist(artist) = hit
+            && artist.cover.is_none()
+            && let Some(id) = &artist.id
+            && let Some(url) = portraits.get(id.as_str()).filter(|url| !url.is_empty())
+        {
+            artist.cover = Some(url.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Records fetched portrait answers and fills missing `Hit::Artist` covers in `hits` and
+/// `preview_hits` in place, returning whether any visible cover changed.
+fn apply_portraits(
+    portraits: &mut Portraits,
+    answered: Vec<(Vec<String>, HashMap<String, String>)>,
+    hits: &mut [Hit],
+    preview_hits: Option<&mut [Hit]>,
+) -> bool {
+    for (asked, found) in answered {
+        for id in asked {
+            if !found.contains_key(&id) && !portraits.urls.contains_key(&id) {
+                portraits.remember(id, String::new());
+            }
+        }
+        for (id, url) in found {
+            if !url.is_empty() || !portraits.urls.contains_key(&id) {
+                portraits.remember(id, url);
+            }
+        }
+    }
+    let mut changed = portraits.fill(hits);
+    if let Some(preview) = preview_hits {
+        changed |= portraits.fill(preview);
+    }
+    changed
+}
+
+/// Copies non-empty cached portrait URLs for artist hits from `src` into `dst` and fills
+/// missing covers in `hits` from the merged cache, skipping unrelated artists and empty misses
+/// so full results can retry them.
+fn adopt_portraits(dst: &mut Portraits, src: &Portraits, hits: &mut [Hit]) {
+    for hit in hits.iter() {
+        if let Hit::Artist(artist) = hit
+            && let Some(id) = &artist.id
+            && let Some(url) = src.urls.get(id.as_str()).filter(|url| !url.is_empty())
+            && dst.urls.get(id.as_str()) != Some(url)
+        {
+            dst.remember(id.as_str().to_owned(), url.clone());
+        }
+    }
+    dst.fill(hits);
 }
 
 #[cfg(test)]
@@ -3011,17 +3992,33 @@ mod tests {
     fn changed_query_resets_catalog_and_served_across_a_b_a() {
         let mut current = "queen".to_owned();
         let mut served = Some("queen".to_owned());
-        let mut catalog = Catalog {
+        let mut catalog = Arc::new(Catalog {
             tracks: vec![rhapsody()],
             albums: vec![local_album("a", "A Night at the Opera", "Queen")],
             ..Catalog::default()
-        };
+        });
+        let mut hits = vec![Hit::Song(Box::new(rhapsody()))];
 
-        let same = Search::begin_query(&mut current, &mut served, &mut catalog, false, "  queen  ");
+        let same = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "  queen  ",
+        );
         assert!(same.is_none());
-        let next = Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody"]);
+        let next = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "дора",
+        );
         assert_eq!(next.as_deref(), Some("дора"));
-        assert!(served.is_none() && catalog.is_empty());
+        assert!(served.is_none() && catalog.is_empty() && hits.is_empty());
         let local = super::rank(
             &[&[dora()]],
             &[],
@@ -3032,13 +4029,30 @@ mod tests {
             &current,
         );
         assert_eq!(titles(&local), ["Дорога"]);
+        hits = local;
 
         // rapid A -> B -> A resets served, and an unfinished A stays retryable
-        let back = Search::begin_query(&mut current, &mut served, &mut catalog, true, "queen");
+        let back = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            true,
+            "queen",
+        );
         assert_eq!(back.as_deref(), Some("queen"));
-        assert!(served.is_none());
-        let retry = Search::begin_query(&mut current, &mut served, &mut catalog, false, "queen");
+        assert!(served.is_none() && hits.is_empty());
+        hits = vec![Hit::Song(Box::new(rhapsody()))];
+        let retry = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "queen",
+        );
         assert_eq!(retry.as_deref(), Some("queen"));
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody"]);
     }
 
     #[test]
@@ -3059,31 +4073,226 @@ mod tests {
     }
 
     #[test]
+    fn same_query_adoption_prefers_strictly_newer_revision() {
+        let all_ok = || Found {
+            tracks: Ok(Vec::new()),
+            albums: Ok(Vec::new()),
+            playlists: Ok(Vec::new()),
+            artists: Ok(Vec::new()),
+        };
+
+        // An older quick request that finishes late must not overwrite a newer full-page
+        // answer (partial or complete) that started after it.
+        let older_quick_start = next_answer_revision();
+        let page_start = next_answer_revision();
+        let mut page_query = "queen".to_owned();
+        let mut page_served = None;
+        let mut page_rev = None;
+        let mut catalog = Arc::<Catalog>::default();
+        let mut hits = Vec::new();
+        record_answer(
+            "queen",
+            page_start,
+            &Found {
+                tracks: Ok(Vec::new()),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+            &mut page_served,
+            &mut page_rev,
+        );
+        assert!(page_served.is_none());
+
+        let mut quick_served = None;
+        let mut quick_rev = None;
+        record_answer(
+            "queen",
+            older_quick_start,
+            &all_ok(),
+            &mut quick_served,
+            &mut quick_rev,
+        );
+        assert_eq!(quick_served.as_deref(), Some("queen"));
+        assert!(can_adopt_answer(None, quick_rev));
+        assert!(!can_adopt_answer(quick_rev, quick_rev));
+        assert!(!can_adopt_answer(None, None));
+        assert!(page_rev > quick_rev);
+        assert!(!can_adopt_answer(page_rev, quick_rev));
+
+        // Retrying the same unfinished query stays allowed and a complete failure preserves the
+        // partial answer's revision.
+        assert_eq!(
+            Search::begin_query(
+                &mut page_query,
+                &mut page_served,
+                &mut catalog,
+                &mut hits,
+                false,
+                "queen",
+            )
+            .as_deref(),
+            Some("queen")
+        );
+        let preserved = page_rev;
+        let failed_retry_start = next_answer_revision();
+        record_answer(
+            "queen",
+            failed_retry_start,
+            &Found::failed(anyhow::anyhow!("offline")),
+            &mut page_served,
+            &mut page_rev,
+        );
+        assert!(page_served.is_none());
+        assert_eq!(page_rev, preserved);
+        assert!(!can_adopt_answer(page_rev, quick_rev));
+
+        // A full page answer also blocks a late older quick answer.
+        let full_page_start = next_answer_revision();
+        let mut full_served = None;
+        let mut full_rev = None;
+        record_answer(
+            "queen",
+            full_page_start,
+            &all_ok(),
+            &mut full_served,
+            &mut full_rev,
+        );
+        assert_eq!(full_served.as_deref(), Some("queen"));
+        assert!(!can_adopt_answer(full_rev, quick_rev));
+
+        // A strictly newer completed quick request started later can still be adopted.
+        let newer_quick_start = next_answer_revision();
+        record_answer(
+            "queen",
+            newer_quick_start,
+            &all_ok(),
+            &mut quick_served,
+            &mut quick_rev,
+        );
+        assert!(quick_rev > page_rev);
+        assert!(can_adopt_answer(page_rev, quick_rev));
+        assert!(can_adopt_answer(full_rev, quick_rev));
+    }
+
+    #[test]
+    fn outside_retry_resets_only_failed_sections() {
+        let outside = |kind, name| Outside { kind, name };
+        let mut sections = vec![
+            Section {
+                outside: outside("found", "Found"),
+                answer: Answer::Found(vec![rhapsody()]),
+            },
+            Section {
+                outside: outside("waiting", "Waiting"),
+                answer: Answer::Waiting,
+            },
+            Section {
+                outside: outside("failed", "Failed"),
+                answer: Answer::Failed,
+            },
+        ];
+
+        assert!(!retry_outside_section(
+            &mut sections,
+            outside("found", "Found")
+        ));
+        assert!(!retry_outside_section(
+            &mut sections,
+            outside("waiting", "Waiting")
+        ));
+        assert!(!retry_outside_section(
+            &mut sections,
+            outside("missing", "Missing")
+        ));
+        assert!(retry_outside_section(
+            &mut sections,
+            outside("failed", "Failed")
+        ));
+        assert!(!retry_outside_section(
+            &mut sections,
+            outside("failed", "Failed")
+        ));
+        assert!(matches!(&sections[0].answer, Answer::Found(tracks) if tracks.len() == 1));
+        assert!(matches!(&sections[1].answer, Answer::Waiting));
+        assert!(matches!(&sections[2].answer, Answer::Waiting));
+    }
+
+    #[test]
+    fn outside_search_requires_online_client_even_after_authorization() {
+        assert!(outside_online(false, false, true));
+        assert!(!outside_online(true, false, true));
+        assert!(!outside_online(false, false, false));
+        assert!(!outside_online(false, true, true));
+    }
+
+    #[test]
+    fn outside_setting_action_re_requests_when_offline_mode_turns_off() {
+        // Offline Mode turning on clears sections, and turning it off re-requests when opted in.
+        let (allowed, action) = outside_setting_action(true, true, true);
+        assert_eq!((allowed, action), (false, OutsideAction::Clear));
+        let (allowed, action) = outside_setting_action(allowed, true, false);
+        assert_eq!((allowed, action), (true, OutsideAction::Ask));
+        // Unrelated setting changes avoid duplicate outside requests.
+        assert_eq!(
+            outside_setting_action(allowed, true, false),
+            (true, OutsideAction::Keep)
+        );
+        // Privacy is respected when Offline Mode turns off while outside search is disabled.
+        assert_eq!(
+            outside_setting_action(false, false, false),
+            (false, OutsideAction::Clear)
+        );
+        // Opting in while still in Offline Mode waits until Offline Mode turns off.
+        assert_eq!(
+            outside_setting_action(false, true, true),
+            (false, OutsideAction::Clear)
+        );
+        // Turning outside search off while online clears immediately.
+        assert_eq!(
+            outside_setting_action(true, false, false),
+            (false, OutsideAction::Clear)
+        );
+    }
+    #[test]
     fn changed_query_isolates_previews_and_failed_categories() {
         let mut current = "queen".to_owned();
         let mut served = Some("queen".to_owned());
-        let mut catalog = Catalog {
+        let mut catalog = Arc::new(Catalog {
             tracks: vec![rhapsody()],
             albums: vec![local_album("a", "A Night at the Opera", "Queen")],
             ..Catalog::default()
-        };
+        });
+        let mut hits = Vec::new();
 
-        Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
-        let mut pending = catalog.clone();
+        Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "дора",
+        );
+        let mut pending = (*catalog).clone();
         pending.apply_part(SearchPart::Tracks(vec![dora()]));
         let preview = super::rank(&[], &[], &[], &[], &pending, &HashMap::new(), &current);
         assert!(pending.albums.is_empty());
         assert_eq!(titles(&preview), ["Дорога"]);
 
-        let trouble = catalog.merge(Found {
+        let trouble = Arc::make_mut(&mut catalog).merge(Found {
             tracks: Ok(vec![dora()]),
             ..Found::failed(anyhow::anyhow!("failed"))
         });
         assert_eq!((trouble.len(), catalog.tracks.len()), (3, 1));
         assert!(catalog.albums.is_empty());
 
-        Search::begin_query(&mut current, &mut served, &mut catalog, false, "radiohead");
-        let failed = catalog.merge(Found::failed(anyhow::anyhow!("offline")));
+        Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "radiohead",
+        );
+        let failed = Arc::make_mut(&mut catalog).merge(Found::failed(anyhow::anyhow!("offline")));
         assert!(!failed.is_empty() && catalog.is_empty());
     }
 
@@ -3091,16 +4300,51 @@ mod tests {
     fn retrying_same_query_preserves_and_salvages_current_query_catalog() {
         let mut current = "дора".to_owned();
         let mut served = None;
-        let mut catalog = Catalog::default();
-
-        catalog.merge(Found {
-            tracks: Ok(vec![dora()]),
-            ..Found::failed(anyhow::anyhow!("failed"))
+        let mut catalog = Arc::<Catalog>::default();
+        let mut hits = vec![Hit::Song(Box::new(rhapsody()))];
+        let mut preview = Some(Ranked {
+            hits: vec![Hit::Song(Box::new(dora()))],
+            library_keys: HashSet::new(),
         });
-        let retry = Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
+        let linked = artist_hit("Дора", Some(ItemId::provider("dora")));
+
+        let empty = HashSet::new();
+        let trouble = Search::accept_catalog(
+            Arc::make_mut(&mut catalog),
+            &mut hits,
+            &empty,
+            &mut preview,
+            Some(&linked),
+            |_| false,
+            Found {
+                tracks: Ok(vec![dora()]),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert_eq!(trouble.len(), 3);
+        let retained = preview
+            .as_ref()
+            .expect("confirmed preview track should stay selectable until final rank");
+        assert!(
+            retained
+                .hits
+                .first()
+                .is_some_and(|hit| same_hit(hit, &linked))
+        );
+        assert_eq!(titles(&retained.hits), ["Дорога"]);
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody"]);
+
+        let retry = Search::begin_query(
+            &mut current,
+            &mut served,
+            &mut catalog,
+            &mut hits,
+            false,
+            "дора",
+        );
         assert_eq!(retry.as_deref(), Some("дора"));
 
-        let mut pending = catalog.clone();
+        let mut pending = (*catalog).clone();
         pending.apply_part(SearchPart::Albums(vec![local_album(
             "a",
             "Дорадура",
@@ -3108,12 +4352,180 @@ mod tests {
         )]));
         assert_eq!((pending.tracks.len(), pending.albums.len()), (1, 1));
 
-        let trouble = catalog.merge(Found {
-            albums: Ok(vec![local_album("a", "Дорадура", "Дора")]),
-            ..Found::failed(anyhow::anyhow!("failed"))
+        hits.push(Hit::Song(Box::new(dora())));
+        preview = Some(Ranked {
+            hits: vec![Hit::Song(Box::new(dora()))],
+            library_keys: HashSet::new(),
         });
+        let trouble = Search::accept_catalog(
+            Arc::make_mut(&mut catalog),
+            &mut hits,
+            &empty,
+            &mut preview,
+            Some(&linked),
+            |_| false,
+            Found {
+                albums: Ok(vec![local_album("a", "Дорадура", "Дора")]),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
         assert_eq!((trouble.len(), catalog.albums.len()), (3, 1));
         assert_eq!(catalog.tracks[0].name, "Дорога");
+        let retained = preview
+            .as_ref()
+            .expect("salvaged catalog track should stay selectable until final rank");
+        assert!(
+            retained
+                .hits
+                .first()
+                .is_some_and(|hit| same_hit(hit, &linked))
+        );
+        assert_eq!(titles(&retained.hits), ["Дорога"]);
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Дорога"]);
+
+        // Retrying a populated category keeps library hits (including saved streaming songs both
+        // shared with the catalog and absent from it), local rows, stations and the linked pin,
+        // while dropping superseded provider-only hits.
+        let shared_song = track("Дорадура", "Дора", "Дорадура");
+        let saved_only = track("Дора Saved", "Дора", "Saved");
+        let mut local_song = track("Local Dora", "Дора", "Local");
+        local_song.id = Some(TrackId::Local(std::path::PathBuf::from("/music/dora.flac")));
+        let station = RadioStation {
+            id: "station-1".into(),
+            name: "Дора FM".into(),
+            address: "https://radio.example/dora".into(),
+            homepage: None,
+            cover: None,
+        };
+        Arc::make_mut(&mut catalog).tracks.push(shared_song.clone());
+        let Ranked {
+            mut hits,
+            library_keys,
+        } = RankJob {
+            tracks: vec![Arc::new(vec![
+                shared_song.clone(),
+                saved_only.clone(),
+                local_song.clone(),
+            ])],
+            favorite_tracks: None,
+            visible_songs: Vec::new(),
+            albums: Vec::new(),
+            playlists: Vec::new(),
+            stations: vec![station.clone()],
+            catalog: catalog.clone(),
+            asked: "дора".to_owned(),
+        }
+        .run(None)
+        .expect("uncancelled job should finish");
+        assert!(titles(&hits).contains(&"Дорога"));
+
+        preview = Some(Ranked {
+            hits: vec![Hit::Song(Box::new(dora()))],
+            library_keys: library_keys.clone(),
+        });
+        let trouble = Search::accept_catalog(
+            Arc::make_mut(&mut catalog),
+            &mut hits,
+            &library_keys,
+            &mut preview,
+            Some(&linked),
+            |_| false,
+            Found {
+                tracks: Ok(Vec::new()),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert_eq!(trouble.len(), 3);
+        assert!(catalog.tracks.is_empty());
+        assert_eq!(catalog.albums.len(), 1);
+        assert!(preview.is_none());
+        assert!(hits.first().is_some_and(|hit| same_hit(hit, &linked)));
+        let remaining_songs = titles(&hits);
+        assert!(remaining_songs.contains(&shared_song.name.as_str()));
+        assert!(remaining_songs.contains(&saved_only.name.as_str()));
+        assert!(remaining_songs.contains(&local_song.name.as_str()));
+        assert!(!remaining_songs.contains(&"Дорога"));
+        assert!(
+            hits.iter()
+                .any(|hit| matches!(hit, Hit::Station(found) if found.address == station.address))
+        );
+    }
+
+    #[test]
+    fn mixed_partial_retry_preserves_salvaged_categories_and_withdraws_replaced_rows() {
+        let artist = SavedArtist {
+            id: ItemId::provider("dora"),
+            name: "Дора".into(),
+            ..Default::default()
+        };
+        let mut catalog = Catalog {
+            artists: vec![artist.clone()],
+            tracks: vec![dora()],
+            albums: vec![Album {
+                id: ItemId::provider("studio"),
+                name: "Дора Studio".into(),
+                ..Default::default()
+            }],
+            ..Catalog::default()
+        };
+        let mut hits = super::rank(&[], &[], &[], &[], &catalog, &HashMap::new(), "дора");
+        assert_eq!(titles(&hits), ["Дорога"]);
+        assert_eq!(count(&hits, Kind::Album), 2);
+
+        // The album response drops the studio album. Tracks failed, so the song and
+        // the album and artist credited on that song still belong to the answer.
+        Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &HashSet::new(),
+            &mut None,
+            None,
+            |_| false,
+            Found {
+                albums: Ok(Vec::new()),
+                artists: Ok(vec![artist]),
+                ..Found::failed(anyhow::anyhow!("offline"))
+            },
+        );
+        assert_eq!(titles(&hits), ["Дорога"]);
+        assert_eq!(count(&hits, Kind::Album), 1);
+        assert!(
+            hits.iter()
+                .any(|hit| matches!(hit, Hit::Album(album) if album.name == "Дорадура"))
+        );
+        assert_eq!(count(&hits, Kind::Artist), 1);
+    }
+    #[test]
+    fn hidden_local_tracks_drop_from_hits_and_catalog() {
+        let deleted_id = TrackId::Local(std::path::PathBuf::from("/music/deleted.flac"));
+        let kept_id = TrackId::Local(std::path::PathBuf::from("/music/kept.flac"));
+        let mut deleted = track("Deleted", "Artist", "Album");
+        deleted.id = Some(deleted_id.clone());
+        let mut kept = track("Kept", "Artist", "Album");
+        kept.id = Some(kept_id);
+
+        let mut hits = vec![
+            Hit::Song(Box::new(deleted.clone())),
+            Hit::Song(Box::new(kept.clone())),
+            Hit::Song(Box::new(rhapsody())),
+        ];
+        let mut catalog = Catalog {
+            tracks: vec![deleted, kept, rhapsody()],
+            ..Catalog::default()
+        };
+
+        drop_hidden_songs(&mut hits, |id| id == &deleted_id);
+        catalog.drop_hidden_tracks(|id| id == &deleted_id);
+
+        assert_eq!(titles(&hits), ["Kept", "Bohemian Rhapsody"]);
+        assert_eq!(
+            catalog
+                .tracks
+                .iter()
+                .map(|track| track.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Kept", "Bohemian Rhapsody"]
+        );
     }
 
     #[test]
@@ -3127,7 +4539,7 @@ mod tests {
         for asked in ["live", "beyonce", "acdc", "black", "a", "missing"] {
             let query = Query::new(asked);
             let mut folded = Folded::default();
-            let hits = songs(&[&tracks], &|_| false, &[], &query, &mut folded);
+            let hits = songs(&[&tracks], &|_| false, &[], &query, &mut folded, None).unwrap();
             for track in &tracks {
                 let fields = [
                     (TITLE, track.name.as_str()),
@@ -3210,5 +4622,472 @@ mod tests {
         ] {
             assert!(!same_recording(&left, &right));
         }
+    }
+
+    #[test]
+    fn quick_results_keep_cached_portraits_and_accept_late_artwork_in_place() {
+        fn cover(hit: &Hit) -> Option<&str> {
+            let Hit::Artist(artist) = hit else {
+                panic!("expected artist")
+            };
+            artist.cover.as_deref()
+        }
+
+        let mut quick = Portraits::default();
+        quick.remember("queen".into(), "quick".into());
+        quick.remember("muse".into(), String::new());
+        quick.remember("blur".into(), String::new());
+        let mut page = Portraits::default();
+        page.remember("muse".into(), "cached".into());
+        let artist = |name: &str| artist_hit(name, Some(ItemId::provider(name)));
+        let mut hits = [artist("queen"), artist("muse"), artist("blur")];
+        let mut preview = [artist("blur")];
+        let keys = hit_keys(&hits);
+
+        adopt_portraits(&mut page, &quick, &mut hits);
+        assert_eq!(
+            hits.each_ref().map(cover),
+            [Some("quick"), Some("cached"), None]
+        );
+        assert!(!page.urls.contains_key("blur"));
+
+        let found = HashMap::from([
+            ("blur".into(), "late".into()),
+            ("queen".into(), "other".into()),
+        ]);
+        let answers = vec![(vec!["blur".into(), "queen".into()], found)];
+        assert!(apply_portraits(
+            &mut page,
+            answers,
+            &mut hits,
+            Some(&mut preview)
+        ));
+        assert_eq!(
+            hits.each_ref().map(cover),
+            [Some("quick"), Some("cached"), Some("late")]
+        );
+        assert_eq!(cover(&preview[0]), Some("late"));
+        assert_eq!(hit_keys(&hits), keys);
+    }
+
+    #[test]
+    fn rank_job_matches_sync_rank_and_deduplicates_catalog_tracks() {
+        let saved = rhapsody();
+        let other = track("Another One Bites the Dust", "Queen", "The Game");
+        let library = vec![saved.clone()];
+        let albums = vec![local_album("opera", "A Night at the Opera", "Queen")];
+        let catalog = Catalog {
+            tracks: vec![saved, other],
+            ..Catalog::default()
+        };
+        let portraits = HashMap::new();
+
+        let job = RankJob {
+            tracks: vec![Arc::new(library.clone())],
+            favorite_tracks: None,
+            visible_songs: Vec::new(),
+            albums: vec![Arc::new(albums.clone())],
+            playlists: Vec::new(),
+            stations: Vec::new(),
+            catalog: Arc::new(catalog.clone()),
+            asked: "queen".to_owned(),
+        };
+        let expected = super::rank(
+            &[&library],
+            &[&albums],
+            &[],
+            &[],
+            &catalog,
+            &portraits,
+            "queen",
+        );
+        let actual = job.run(None).expect("uncancelled job should finish");
+        assert_eq!(hit_keys(&actual.hits), hit_keys(&expected));
+        assert_eq!(
+            titles(&actual.hits),
+            ["Bohemian Rhapsody", "Another One Bites the Dust"]
+        );
+        assert!(
+            actual
+                .library_keys
+                .contains(&Hit::Song(Box::new(rhapsody())).key())
+        );
+        assert!(
+            !actual
+                .library_keys
+                .contains(&Hit::Song(Box::new(catalog.tracks[1].clone())).key())
+        );
+    }
+
+    #[test]
+    fn rank_job_marks_catalog_favorite_tracks_for_retry_without_changing_ranking() {
+        let favorite = track("Дорадура", "Дора", "Дорадура");
+
+        let mut catalog = Catalog {
+            tracks: vec![favorite.clone(), dora()],
+            ..Catalog::default()
+        };
+        let mut job = RankJob {
+            tracks: Vec::new(),
+            favorite_tracks: None,
+            visible_songs: Vec::new(),
+            albums: Vec::new(),
+            playlists: Vec::new(),
+            stations: Vec::new(),
+            catalog: Arc::new(catalog.clone()),
+            asked: "дора".to_owned(),
+        };
+        let baseline = job.run(None).unwrap();
+        let preview_only = track("Preview", "Дора", "Other");
+        let preview_key = Hit::Song(Box::new(preview_only.clone())).key();
+        job.visible_songs
+            .push((preview_only.id.clone().unwrap(), preview_key.clone()));
+        job.favorite_tracks = Some(Arc::new(vec![favorite.clone(), preview_only]));
+        let mut ranked = job.run(None).unwrap();
+        assert!(ranked.library_keys.contains(&preview_key));
+        assert_eq!(hit_keys(&ranked.hits), hit_keys(&baseline.hits));
+        assert_eq!(titles(&ranked.hits).len(), 2);
+        let mut preview = None;
+        Search::accept_catalog(
+            &mut catalog,
+            &mut ranked.hits,
+            &ranked.library_keys,
+            &mut preview,
+            None,
+            |_| false,
+            Found {
+                tracks: Ok(Vec::new()),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert_eq!(titles(&ranked.hits), [favorite.name.as_str()]);
+    }
+
+    #[test]
+    fn rank_job_stops_when_cancelled() {
+        let stop = AtomicBool::new(true);
+        let job = RankJob {
+            tracks: vec![Arc::new(vec![rhapsody()])],
+            favorite_tracks: None,
+            visible_songs: Vec::new(),
+            albums: Vec::new(),
+            playlists: Vec::new(),
+            stations: Vec::new(),
+            catalog: Arc::new(Catalog {
+                tracks: vec![dora()],
+                ..Catalog::default()
+            }),
+            asked: "queen".to_owned(),
+        };
+        assert!(job.run(Some(&stop)).is_none());
+
+        let library_only = RankJob {
+            catalog: Arc::default(),
+            ..job
+        };
+        assert!(library_only.run(Some(&stop)).is_none());
+    }
+
+    #[test]
+    fn removed_stations_drop_while_preserving_kept_stations_and_songs() {
+        let kept = RadioStation {
+            id: "station-kept".into(),
+            name: "Kept FM".into(),
+            address: "https://radio.example/kept".into(),
+            homepage: None,
+            cover: None,
+        };
+        let removed = RadioStation {
+            id: "station-removed".into(),
+            name: "Removed FM".into(),
+            address: "https://radio.example/removed".into(),
+            homepage: None,
+            cover: None,
+        };
+        let mut hits = vec![
+            Hit::Station(Box::new(removed)),
+            Hit::Song(Box::new(dora())),
+            Hit::Station(Box::new(kept.clone())),
+        ];
+
+        drop_removed_stations(&mut hits, |station| station.address == kept.address);
+
+        assert_eq!(titles(&hits), ["Дорога"]);
+        assert!(
+            hits.iter()
+                .any(|hit| matches!(hit, Hit::Station(station) if station.address == kept.address))
+        );
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn accept_catalog_retains_confirmed_preview_and_drops_superseded_or_hidden_rows() {
+        let kept = track("Kept", "Artist", "Album");
+        let superseded = track("Superseded", "Artist", "Album");
+        let library_song = track("Saved", "Artist", "Album");
+        let deleted_id = TrackId::Local(std::path::PathBuf::from("/music/deleted.flac"));
+        let mut deleted = track("Deleted", "Artist", "Album");
+        deleted.id = Some(deleted_id.clone());
+        let station = RadioStation {
+            id: "station-1".into(),
+            name: "Artist FM".into(),
+            address: "https://radio.example/artist".into(),
+            homepage: None,
+            cover: None,
+        };
+        let linked = artist_hit("Artist", Some(ItemId::provider("artist")));
+
+        let library_hit = Hit::Song(Box::new(library_song));
+        let library_keys = HashSet::from([library_hit.key()]);
+        let mut catalog = Catalog::default();
+        let mut hits = vec![
+            linked.clone(),
+            library_hit.clone(),
+            Hit::Song(Box::new(deleted.clone())),
+            Hit::Station(Box::new(station.clone())),
+        ];
+        let mut preview = Some(Ranked {
+            hits: vec![
+                linked.clone(),
+                library_hit.clone(),
+                Hit::Song(Box::new(kept.clone())),
+                Hit::Song(Box::new(superseded.clone())),
+                Hit::Song(Box::new(deleted.clone())),
+                Hit::Station(Box::new(station.clone())),
+            ],
+            library_keys: library_keys.clone(),
+        });
+
+        Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &library_keys,
+            &mut preview,
+            Some(&linked),
+            |id| id == &deleted_id,
+            Found {
+                tracks: Ok(vec![kept.clone(), deleted]),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        let retained = preview
+            .as_ref()
+            .expect("confirmed preview track should stay selectable until final rank");
+        assert!(
+            retained
+                .hits
+                .first()
+                .is_some_and(|hit| same_hit(hit, &linked))
+        );
+        assert_eq!(titles(&retained.hits), ["Saved", "Kept"]);
+        assert!(
+            retained
+                .hits
+                .iter()
+                .any(|hit| matches!(hit, Hit::Station(found) if found.address == station.address))
+        );
+        assert_eq!(titles(&hits), ["Saved"]);
+        assert_eq!(
+            catalog
+                .tracks
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Kept"]
+        );
+
+        // Stale or empty previews without confirmed catalog rows clear to None so library hits stand.
+        preview = Some(Ranked {
+            hits: vec![library_hit, Hit::Song(Box::new(superseded))],
+            library_keys: library_keys.clone(),
+        });
+        Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &library_keys,
+            &mut preview,
+            Some(&linked),
+            |_| false,
+            Found {
+                tracks: Ok(Vec::new()),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert!(preview.is_none());
+
+        preview = Some(Ranked::default());
+        Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &library_keys,
+            &mut preview,
+            Some(&linked),
+            |_| false,
+            Found {
+                tracks: Ok(vec![kept]),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert!(preview.is_none());
+    }
+
+    #[test]
+    fn deleted_only_local_scan_with_failed_playlists_reports_error_for_retry() {
+        let deleted_id = TrackId::Local(std::path::PathBuf::from("/music/deleted.flac"));
+        let mut deleted = track("Deleted", "Artist", "Album");
+        deleted.id = Some(deleted_id.clone());
+
+        let mut catalog = Catalog::default();
+        let mut hits = vec![Hit::Song(Box::new(deleted.clone()))];
+        let mut preview = Some(Ranked {
+            hits: vec![Hit::Song(Box::new(deleted.clone()))],
+            library_keys: HashSet::new(),
+        });
+        let trouble = Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &HashSet::new(),
+            &mut preview,
+            None,
+            |id| id == &deleted_id,
+            Found {
+                tracks: Ok(vec![deleted]),
+                albums: Ok(Vec::new()),
+                artists: Ok(Vec::new()),
+                playlists: Err(anyhow::anyhow!("playlists failed")),
+            },
+        );
+        let error = catalog_error(trouble);
+
+        assert!(catalog.is_empty());
+        assert!(hits.is_empty());
+        assert!(preview.is_none());
+        assert_eq!(error.as_deref(), Some("playlists failed"));
+    }
+
+    #[test]
+    fn stored_category_error_surfaces_retry_after_last_match_is_deleted() {
+        let kept_id = TrackId::Local(std::path::PathBuf::from("/music/only.flac"));
+        let mut only = track("Only", "Artist", "Album");
+        only.id = Some(kept_id.clone());
+
+        let mut catalog = Catalog::default();
+        let mut hits = vec![Hit::Song(Box::new(only.clone()))];
+        let mut preview = None;
+        let trouble = Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &HashSet::new(),
+            &mut preview,
+            None,
+            |_| false,
+            Found {
+                tracks: Ok(vec![only]),
+                albums: Ok(Vec::new()),
+                artists: Ok(Vec::new()),
+                playlists: Err(anyhow::anyhow!("playlists failed")),
+            },
+        );
+        let error = catalog_error(trouble);
+        assert!(!catalog.is_empty());
+        assert_eq!(error.as_deref(), Some("playlists failed"));
+        assert_eq!(visible_error(error.as_deref(), false, &hits, &[]), None);
+
+        drop_hidden_songs(&mut hits, |id| id == &kept_id);
+        catalog.drop_hidden_tracks(|id| id == &kept_id);
+        assert!(hits.is_empty() && catalog.is_empty());
+        assert_eq!(visible_error(error.as_deref(), true, &hits, &[]), None);
+        assert_eq!(
+            visible_error(error.as_deref(), false, &hits, &[]),
+            Some("playlists failed")
+        );
+
+        let outside = [Section {
+            outside: Outside {
+                kind: "guest",
+                name: "Guest",
+            },
+            answer: Answer::Found(vec![rhapsody()]),
+        }];
+        assert_eq!(
+            visible_error(error.as_deref(), false, &hits, &outside),
+            None
+        );
+    }
+
+    #[test]
+    fn accept_catalog_uses_the_newest_library_snapshot_in_either_completion_order() {
+        let superseded = track("Superseded", "Artist", "Album");
+        let confirmed = track("Confirmed", "Artist", "Album");
+        let saved = track("Saved", "Artist", "Album");
+        let superseded_hit = Hit::Song(Box::new(superseded.clone()));
+        let confirmed_hit = Hit::Song(Box::new(confirmed.clone()));
+        let saved_hit = Hit::Song(Box::new(saved));
+        let stale_base_keys = HashSet::from([superseded_hit.key(), saved_hit.key()]);
+        let fresh_preview_keys = HashSet::from([saved_hit.key()]);
+
+        // Either worker can finish first after the listener unsaves a song.
+        for (generation, preview_keys, base_keys) in [
+            (2, &fresh_preview_keys, &stale_base_keys),
+            (1, &stale_base_keys, &fresh_preview_keys),
+        ] {
+            let mut catalog = Catalog {
+                tracks: vec![superseded.clone()],
+                ..Catalog::default()
+            };
+            let mut hits = vec![superseded_hit.clone(), saved_hit.clone()];
+            let mut preview = Some(Ranked {
+                hits: vec![
+                    superseded_hit.clone(),
+                    saved_hit.clone(),
+                    confirmed_hit.clone(),
+                ],
+                library_keys: preview_keys.clone(),
+            });
+            preview
+                .as_mut()
+                .unwrap()
+                .refresh_library_keys(generation, 2, base_keys);
+            Search::accept_catalog(
+                &mut catalog,
+                &mut hits,
+                base_keys,
+                &mut preview,
+                None,
+                |_| false,
+                Found {
+                    tracks: Ok(vec![confirmed.clone()]),
+                    ..Found::failed(anyhow::anyhow!("failed"))
+                },
+            );
+            let retained = preview
+                .as_ref()
+                .expect("confirmed preview track should stay selectable until final rank");
+            assert_eq!(titles(&retained.hits), ["Saved", "Confirmed"]);
+            assert_eq!(titles(&hits), ["Saved"]);
+        }
+
+        // Falling back to base hits when preview has no confirmed provider row must not let
+        // obsolete provider rows survive via stale base library_keys.
+        let mut catalog = Catalog::default();
+        let mut hits = vec![superseded_hit.clone(), saved_hit.clone()];
+        let mut preview = Some(Ranked {
+            hits: vec![superseded_hit, saved_hit],
+            library_keys: fresh_preview_keys,
+        });
+        Search::accept_catalog(
+            &mut catalog,
+            &mut hits,
+            &stale_base_keys,
+            &mut preview,
+            None,
+            |_| false,
+            Found {
+                tracks: Ok(Vec::new()),
+                ..Found::failed(anyhow::anyhow!("failed"))
+            },
+        );
+        assert!(preview.is_none());
+        assert_eq!(titles(&hits), ["Saved"]);
     }
 }

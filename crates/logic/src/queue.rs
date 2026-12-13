@@ -716,12 +716,19 @@ impl<O: Clone + PartialEq> Order<O> {
                     entry.kind = QueueKind::Context;
                 }
             }
-            false => restore(
-                &mut self.upcoming,
-                &self.source,
-                self.current.as_ref(),
-                self.rebuild,
-            ),
+            false => {
+                // A manual song has no collection position. Resume the collection after the
+                // last context song instead of replaying history when shuffle is turned off.
+                let anchor = match &self.current {
+                    Some(entry) if entry.manual && !known.contains(entry.source_uid()) => self
+                        .past
+                        .iter()
+                        .rev()
+                        .find(|row| known.contains(row.source_uid())),
+                    current => current.as_ref(),
+                };
+                restore(&mut self.upcoming, &self.source, anchor, self.rebuild);
+            }
         }
         manual.append(&mut self.upcoming);
         self.upcoming = manual;
@@ -1808,11 +1815,9 @@ impl<O: Clone + PartialEq> Order<O> {
         self.changed();
     }
 
-    /// Starts the queue over from its first song, for repeat all. What was queued by hand joins
-    /// the collection it played in, so the next loop has no stale hand-queued run.
-    pub fn rewind(&mut self) -> Option<Track> {
-        let has_kept = self
-            .past
+    /// Entries eligible for [`Self::rewind`], in the order it replays them.
+    fn rewind_entries(&self) -> impl Iterator<Item = &Entry<O>> {
+        self.past
             .iter()
             .chain(self.current.as_ref())
             .chain(
@@ -1820,10 +1825,18 @@ impl<O: Clone + PartialEq> Order<O> {
                     .iter()
                     .filter(|entry| entry.kind != QueueKind::Suggested),
             )
-            .any(|entry| !entry.filtered);
-        if !has_kept {
-            return None;
-        }
+            .filter(|entry| !entry.filtered)
+    }
+
+    /// Tracks eligible to play when [`Self::rewind`] restarts the queue, in rewind order.
+    pub fn rewind_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.rewind_entries().map(|entry| entry.track.as_ref())
+    }
+
+    /// Starts the queue over from its first song, for repeat all. What was queued by hand joins
+    /// the collection it played in, so the next loop has no stale hand-queued run.
+    pub fn rewind(&mut self) -> Option<Track> {
+        self.rewind_entries().next()?;
         self.drop_suggested();
         let mut entries = std::mem::take(&mut self.past);
         entries.extend(self.current.take());

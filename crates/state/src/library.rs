@@ -251,6 +251,14 @@ impl Held {
         }
     }
 
+    /// Shared snapshot of this shelf's separate favorite tracks on a `Shape::Catalog` shelf,
+    /// when any are loaded. Returns `None` on `Shape::Saved` shelves where `state` already holds
+    /// the favorites.
+    fn starred_tracks(&self) -> Option<Arc<Vec<Track>>> {
+        (self.shape.is_catalog() && !self.starred.tracks.is_empty())
+            .then(|| self.starred.tracks.share())
+    }
+
     /// The favorites of each kind, wherever the shape keeps them.
     fn favorites(&self) -> Option<Favorites<'_>> {
         match self.shape {
@@ -430,6 +438,14 @@ impl Landed {
             Self::Artists(result) => result.as_ref().err()?,
         };
         Some(format!("{error:#}"))
+    }
+
+    /// Drops tracks whose ids are in `hidden` before the batch is placed on the local shelf.
+    fn without_hidden(mut self, hidden: &HashSet<TrackId>) -> Self {
+        if let Self::Tracks(Ok(tracks)) = &mut self {
+            filter_hidden_tracks(tracks, hidden);
+        }
+        self
     }
 }
 
@@ -2285,6 +2301,14 @@ fn adjusted_track_count_ids(
     provider_count.saturating_sub(drop)
 }
 
+/// Drops tracks whose ids are in `hidden`.
+fn filter_hidden_tracks(tracks: &mut Vec<Track>, hidden: &HashSet<TrackId>) {
+    if hidden.is_empty() {
+        return;
+    }
+    tracks.retain(|track| !track.id.as_ref().is_some_and(|id| hidden.contains(id)));
+}
+
 /// Puts one part onto the shelf whole: its rows, then the word that it is complete.
 fn place(
     state: &mut LibraryState,
@@ -3249,7 +3273,7 @@ pub struct Rows<T> {
 
 impl<T> Rows<T> {
     /// The rows as they stand, shared rather than copied.
-    fn share(&self) -> Arc<Vec<T>> {
+    pub(crate) fn share(&self) -> Arc<Vec<T>> {
         Arc::clone(&self.rows)
     }
 
@@ -3786,8 +3810,10 @@ impl Library {
                     );
                     return;
                 }
-                let held = this.held_mut(shelf);
-                if !matches!(held.state, LibraryState::Empty | LibraryState::Loading) {
+                if !matches!(
+                    this.held(shelf).state,
+                    LibraryState::Empty | LibraryState::Loading
+                ) {
                     return;
                 }
                 let Remembered {
@@ -3795,14 +3821,19 @@ impl Library {
                     shape,
                     totals,
                     parts,
-                    tracks,
+                    mut tracks,
                     playlists,
                     albums,
                     artists,
-                    starred_tracks,
+                    mut starred_tracks,
                     starred_albums,
                     starred_artists,
                 } = remembered;
+                if shelf.local() {
+                    filter_hidden_tracks(&mut tracks, &this.hidden_local_tracks);
+                    filter_hidden_tracks(&mut starred_tracks, &this.hidden_local_tracks);
+                }
+                let held = this.held_mut(shelf);
                 log::debug!(
                     "library: the {} shelf starts from a snapshot of {} songs, {} playlists, \
                      {} albums and {} artists",
@@ -4086,6 +4117,13 @@ impl Library {
 
     pub fn state(&self, shelf: Shelf) -> &LibraryState {
         &self.held(shelf).state
+    }
+
+    /// Shared snapshot of `shelf`'s separate favorite tracks on a `Shape::Catalog` shelf, when
+    /// any are loaded. Returns `None` on `Shape::Saved` shelves where `state(shelf)` already
+    /// holds the favorites.
+    pub(crate) fn starred_tracks(&self, shelf: Shelf) -> Option<Arc<Vec<Track>>> {
+        self.held(shelf).starred_tracks()
     }
 
     /// How `shelf` files its playlists into folders.
@@ -4400,6 +4438,10 @@ impl Library {
         self.hidden_local_tracks.extend(deleted);
         cx.emit(LibraryEvent::TracksHidden(ids.to_vec()));
         cx.notify();
+    }
+
+    pub(crate) fn has_hidden_local_tracks(&self) -> bool {
+        !self.hidden_local_tracks.is_empty()
     }
 
     pub fn local_track_hidden(&self, id: &TrackId) -> bool {
@@ -6483,7 +6525,7 @@ impl Library {
     }
 
     /// Monotonic counter incremented whenever a new local scan or root set is installed.
-    pub(crate) fn local_scan(&self) -> u64 {
+    pub fn local_scan(&self) -> u64 {
         self.local_scan
     }
 
@@ -8599,14 +8641,15 @@ impl Library {
                 let landed = match page {
                     Ok(Page { total, items }) => {
                         let placed = this.update(cx, |this, cx| {
-                            let held = this.held_mut(shelf);
-                            if held.stale.contains(&part) {
+                            if this.held(shelf).stale.contains(&part) {
                                 return Some(items);
                             }
+                            let landed = this.filter_local(shelf, wrap(Ok(items)));
+                            let held = this.held_mut(shelf);
                             if let Some(total) = total {
                                 held.expected.insert(part, total);
                             }
-                            extend(&mut held.state, wrap(Ok(items)));
+                            extend(&mut held.state, landed);
                             cx.notify();
                             None
                         });
@@ -8625,10 +8668,11 @@ impl Library {
             }
             this.update(cx, |this, cx| {
                 let trim = held_back.len() >= TRIM_ROWS;
+                let landed = this.filter_local(shelf, wrap(Ok(held_back)));
                 let held = this.held_mut(shelf);
                 held.expected.remove(&part);
                 shed(&mut held.state, &mut held.stale, part);
-                extend(&mut held.state, wrap(Ok(held_back)));
+                extend(&mut held.state, landed);
                 // the primed rows this swap dropped are a burst worth handing back
                 if trim {
                     this.io.trim_heap_after_burst();
@@ -8645,7 +8689,16 @@ impl Library {
         })
     }
 
+    /// Drops hidden local tracks from a landed batch before placing it on the local shelf.
+    fn filter_local(&self, shelf: Shelf, landed: Landed) -> Landed {
+        match shelf.local() {
+            true => landed.without_hidden(&self.hidden_local_tracks),
+            false => landed,
+        }
+    }
+
     fn land(&mut self, shelf: Shelf, landed: Landed, cx: &mut Context<Self>) {
+        let landed = self.filter_local(shelf, landed);
         if !shelf.local() {
             match landed.reason() {
                 Some(reason) => Network::failed(&reason, cx),
@@ -8709,6 +8762,7 @@ impl Library {
     }
 
     fn land_starred(&mut self, shelf: Shelf, landed: Landed, cx: &mut Context<Self>) {
+        let landed = self.filter_local(shelf, landed);
         let part = landed.part();
         let held = &mut self.shelves[shelf.slot()];
         if part == LibraryPart::Tracks {
@@ -8845,15 +8899,16 @@ mod tests {
         PlaylistMigrations, PlaylistPatch,
     };
     use music::{
-        Conflict, CoverOrigin, Features, ItemId, Playlist, PlaylistDetail, Track, TrackId,
+        Catalog, Conflict, CoverOrigin, Features, ItemId, Playlist, PlaylistDetail, Shape, Track,
+        TrackId,
     };
 
     use super::{
-        Addition, CoverEdit, HeldQueue, LocalCoverUpdate, LocalHold, ManagedEdit,
-        ManagedPlaylistOutcome, Outcome, PlaylistAddition, QueuePlan, Stage, adjusted_track_count,
-        bare, distinct, downgrade_provider_cover_if_attempted, keeps_shown,
-        managed_edit_done_toast, merged_playlist, partial_cover_toast, read_local_cover,
-        reconcile_addition, run_playlist_cover_edit, song_ids, whole,
+        Addition, CoverEdit, Held, HeldQueue, Landed, LibraryPart, LibraryState, LocalCoverUpdate,
+        LocalHold, ManagedEdit, ManagedPlaylistOutcome, Outcome, PlaylistAddition, QueuePlan,
+        Stage, adjusted_track_count, bare, distinct, downgrade_provider_cover_if_attempted, extend,
+        keeps_shown, managed_edit_done_toast, merged_playlist, partial_cover_toast,
+        read_local_cover, reconcile_addition, run_playlist_cover_edit, shed, song_ids, star, whole,
     };
 
     type CoverCall = (Option<Vec<u8>>, Option<Vec<u8>>);
@@ -9348,6 +9403,49 @@ mod tests {
             ),
             "toast-playlist-updated"
         );
+    }
+
+    #[test]
+    fn hidden_local_tracks_are_filtered_from_pending_and_held_back_loads() {
+        let deleted = TrackId::Local("C:/music/deleted.flac".into());
+        let kept = TrackId::Local("C:/music/kept.flac".into());
+        let hidden = HashSet::from([deleted.clone()]);
+
+        let page = || Landed::Tracks(Ok(vec![bare(deleted.clone()), bare(kept.clone())]));
+        let mut state = LibraryState::Loading;
+        extend(&mut state, page().without_hidden(&hidden));
+        assert_eq!(song_ids(state.tracks()), std::slice::from_ref(&kept));
+
+        // A replacement batch can already be buffered when the deletion succeeds.
+        let mut stale = HashSet::from([LibraryPart::Tracks]);
+        let buffered = page();
+        shed(&mut state, &mut stale, LibraryPart::Tracks);
+        extend(&mut state, buffered.without_hidden(&hidden));
+        assert_eq!(song_ids(state.tracks()), [kept]);
+    }
+
+    #[test]
+    fn starred_tracks_snapshot_shares_only_loaded_catalog_favorites() {
+        let favorite = TrackId::from("fav-1");
+
+        let mut saved = Held::empty(Shape::Saved);
+        extend(
+            &mut saved.state,
+            Landed::Tracks(Ok(vec![bare(favorite.clone())])),
+        );
+        assert!(saved.starred_tracks().is_none());
+
+        let mut catalog = Held::empty(Shape::Catalog(Catalog::Fixed));
+        assert!(catalog.starred_tracks().is_none());
+        assert!(star(
+            &mut catalog,
+            Landed::Tracks(Ok(vec![bare(favorite.clone())]))
+        ));
+        let shared = catalog
+            .starred_tracks()
+            .expect("catalog shelf should share loaded favorite tracks");
+        assert_eq!(song_ids(&shared), [favorite]);
+        assert!(Arc::ptr_eq(&shared, &catalog.starred.tracks.share()));
     }
 
     #[tokio::test]

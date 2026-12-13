@@ -65,6 +65,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Improve small text readability on Windows and tighten the spacing between track titles and artists.
+- Pressing Enter opens full results immediately when quick search has finished.
+- Search stays responsive while matching songs in large libraries.
 - Single-word searches return results faster in large music libraries.
 - Quick search shows fewer repeat recordings and a wider mix of albums when you search for an artist.
 - The taller search bar stays centered in the window as you switch tabs, with its icon and text on the left.
@@ -103,6 +105,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Search pauses outside music services in Offline Mode and resumes them when you go back online.
+- Keyboard selection follows the same search result when its position changes.
+- Deleting the current song from a saved queue leaves the next song ready to play.
+- If Musicat cannot verify a deleted file after a rescan, you can retry updating the library and queue.
+- Switching accounts during file cleanup leaves the new account’s queue untouched.
 - Musicat keeps a window available if pending playlist changes prevent it from quitting.
 - Repeat All keeps songs moved by hand from the shuffled queue to Play Next.
 - Cover edges no longer pick up colours from nearby artwork while scrolling.
