@@ -144,6 +144,7 @@ pub use wake::Wake;
 pub use window_shape::{apply_window_rounding, install_rounded_window_hook};
 
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -300,6 +301,13 @@ pub(crate) fn settled<T>(result: Result<T>, cx: &mut gpui::App) -> std::result::
     }
 }
 
+type QuitCancelled = Rc<dyn Fn(&mut App)>;
+
+/// Callback installed by the binary to keep or restore a window if shutdown is cancelled.
+struct QuitCancelledHook(QuitCancelled);
+
+impl Global for QuitCancelledHook {}
+
 pub struct Sonora {
     pub session: Entity<Session>,
     /// Reads the page of the link the pointer rests on before it is pressed.
@@ -357,9 +365,36 @@ impl Sonora {
             .update(cx, |library, cx| library.quit(cx));
     }
 
+    /// Whether shutting down will wait to drain deferred playlist removals before exiting.
+    pub fn has_pending_quit(cx: &App) -> bool {
+        Self::global(cx).library.read(cx).has_pending_quit()
+    }
+
+    /// Registers the callback that restores or activates a window when a quit request is cancelled.
+    pub fn on_quit_cancelled(show: impl Fn(&mut App) + 'static, cx: &mut App) {
+        cx.set_global(QuitCancelledHook(Rc::new(show)));
+    }
+
     pub fn global(cx: &App) -> &Self {
         cx.global()
     }
+}
+
+/// Runs the quit-cancelled hook after the current entity update finishes, so reopening a window
+/// never reads an entity that is still leased.
+pub(crate) fn quit_cancelled(cx: &mut App) {
+    if !cx.has_global::<QuitCancelledHook>() {
+        return;
+    }
+    cx.defer(|cx| {
+        let Some(hook) = cx
+            .try_global::<QuitCancelledHook>()
+            .map(|hook| Rc::clone(&hook.0))
+        else {
+            return;
+        };
+        hook(cx);
+    });
 }
 
 pub fn init(

@@ -1190,6 +1190,30 @@ impl std::fmt::Display for Gone {
 
 impl std::error::Error for Gone {}
 
+/// Songs a provider confirmed before refusing the rest of a playlist addition.
+#[derive(Debug)]
+pub struct PartialAddition(pub Vec<TrackId>);
+
+impl std::fmt::Display for PartialAddition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "added {} songs before the playlist write failed",
+            self.0.len()
+        )
+    }
+}
+
+/// A write was sent but its result could not be confirmed. Check the playlist before retrying.
+#[derive(Debug)]
+pub struct UnconfirmedPlaylistWrite;
+
+impl std::fmt::Display for UnconfirmedPlaylistWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot confirm the playlist write")
+    }
+}
+
 /// How many leading track IDs a sequential playlist removal committed before failing.
 #[derive(Clone, Copy, Debug)]
 pub struct PartialRemoval(pub usize);

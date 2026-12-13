@@ -703,10 +703,11 @@ impl MusicApi for LocalClient {
             .iter()
             .flat_map(|id| {
                 let current = self.current_id(id);
-                match moves.get(&current) {
-                    Some(new) => vec![new.clone()],
-                    None => self.aliases(&current, false),
+                let mut ids = self.aliases(&current, false);
+                if let Some(new) = moves.get(&current) {
+                    ids.push(new.clone());
                 }
+                ids
             })
             .collect();
         self.store.remove(playlist_id, &ids)
@@ -1403,9 +1404,14 @@ mod tests {
         let new = scan("local:b", vec![("local:a".into(), "local:b".into())]);
         new.reconcile(std::slice::from_ref(&old)).unwrap();
         assert_eq!(new.playlist(&id).await.unwrap().tracks.len(), 1);
+        // The old client can still add the previous ID until the scan is installed.
+        old.add_tracks_to_playlist(&id, &["local:a".into()])
+            .await
+            .unwrap();
         old.remove_tracks_from_playlist(&id, &["local:a".into()])
             .await
             .unwrap();
+        assert!(old.playlist(&id).await.unwrap().tracks.is_empty());
         assert!(new.playlist(&id).await.unwrap().tracks.is_empty());
     }
 

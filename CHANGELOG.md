@@ -103,6 +103,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Musicat keeps a window available if pending playlist changes prevent it from quitting.
+- Repeat All keeps songs moved by hand from the shuffled queue to Play Next.
 - Cover edges no longer pick up colours from nearby artwork while scrolling.
 - Scrolling on macOS recovers more smoothly when the display falls behind.
 - Undoing a playlist removal keeps the songs in their original positions.

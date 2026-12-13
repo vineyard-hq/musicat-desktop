@@ -295,6 +295,8 @@ pub struct Detail {
     /// Whether a load of the playlist was put off while its new order waits to be written, so it
     /// runs once the order is written.
     reload_after_order: bool,
+    /// Retry an ambiguous paged count once the removal settles.
+    reload_after_removal: bool,
     /// Where the open playlist is kept between visits.
     kept: Option<Kept>,
     /// Where the load under way keeps the playlist once it is whole: a handle made as the load
@@ -488,6 +490,10 @@ impl Detail {
             let Some(id) = this.id.clone() else {
                 return;
             };
+            if this.reload_after_removal && !library.read(cx).defer_partial_count(&id) {
+                this.load(Collection::Playlist, id, true, cx);
+                return;
+            }
             let Some(mut playlist) = library.read(cx).playlist(&id).cloned() else {
                 // a kept copy of a playlist a full listing no longer holds goes
                 let gone = this.kept_listed
@@ -565,6 +571,7 @@ impl Detail {
             release: None,
             release_tries: 0,
             reload_after_order: false,
+            reload_after_removal: false,
             kept: None,
             loading_kept: None,
             restoring: None,
@@ -1150,6 +1157,7 @@ impl Detail {
             request.abort();
         }
         self.loading_more = false;
+        self.reload_after_removal = false;
         self.reload_after_order = self.library.read(cx).reordering(&id);
 
         self.loading = true;
@@ -1216,7 +1224,9 @@ impl Detail {
             while let Some(batch) = batches.recv().await {
                 if this
                     .update(cx, |this, cx| {
-                        if this.library.read(cx).removal_generation(&id) == generation {
+                        if this.library.read(cx).removal_generation(&id) == generation
+                            && !this.library.read(cx).defer_partial_count(&id)
+                        {
                             this.preview_playlist(batch, cx);
                         }
                     })
@@ -1266,6 +1276,14 @@ impl Detail {
                 }
                 match crate::settled(loaded, cx) {
                     Ok(Some(detail)) => {
+                        if matches!(&detail, Loaded::Playlist(page) if page.continuation.is_some())
+                            && this.library.read(cx).defer_partial_count(&id)
+                        {
+                            this.reload_after_removal = true;
+                            this.loading = true;
+                            cx.notify();
+                            return;
+                        }
                         this.stale = false;
                         let synced = match &detail {
                             Loaded::Playlist(playlist) => Some(playlist.clone()),
@@ -1488,6 +1506,7 @@ impl Detail {
 
     fn clear(&mut self) {
         self.task = None;
+        self.reload_after_removal = false;
         self.fill = None;
         if let Some(request) = self.request.take() {
             request.abort();

@@ -630,7 +630,12 @@ impl AccountApi {
                 },
             )
             .await
-            .context("musicat did not save the playlist")?;
+            .map_err(|error| match error.downcast_ref::<reqwest::Error>() {
+                Some(cause) if !cause.is_connect() && !cause.is_builder() => {
+                    error.context(music::UnconfirmedPlaylistWrite)
+                }
+                _ => error.context("musicat did not save the playlist"),
+            })?;
         Ok(())
     }
 
@@ -730,6 +735,10 @@ impl AccountApi {
             self.rewrite(playlist_id, |held| Ok(appended(held, rows)))
                 .await?;
             self.removed().forget(playlist, &back);
+            if let Some(error) = refused {
+                let confirmed = back.iter().filter_map(Row::track_id).collect();
+                return Err(error.context(music::PartialAddition(confirmed)));
+            }
         }
         refused.map_or(Ok(()), Err)
     }

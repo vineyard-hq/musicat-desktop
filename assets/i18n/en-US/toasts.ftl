@@ -26,11 +26,14 @@ toast-playlist-drop-partly = { $count ->
     [one] 1 song could not be added to this playlist
    *[other] { $count } songs could not be added to this playlist
 }
+toast-move-restored = Move failed. The song is back in its original collection, but its position may have changed.
+toast-move-unconfirmed = Move failed. Musicat could not confirm the song is in either collection. Check both before trying again.
 toast-playlist-failed = That change could not be saved
 toast-playlist-conflict = This playlist changed somewhere else, so your change was not saved
 toast-playlist-changed-elsewhere = This playlist changed somewhere else
 toast-playlist-gone = This playlist no longer exists
 toast-playlist-busy = Another change is still running
+toast-playlist-restart-pending = Musicat will restart once pending playlist changes finish.
 toast-playlist-quit-pending = Musicat stayed open to finish saving playlist changes. Try quitting again later.
 toast-playlist-load-before-removing = Load the full playlist before removing tracks
 toast-playlist-signed-out = Sign in to change playlists

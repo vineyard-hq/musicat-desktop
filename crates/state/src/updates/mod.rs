@@ -455,7 +455,10 @@ impl Updates {
     fn finish(&mut self, applied: Result<()>, cx: &mut Context<Self>) {
         self.task = None;
         match applied {
-            Ok(()) => crate::Sonora::quit(cx),
+            Ok(()) => crate::Sonora::global(cx)
+                .library
+                .clone()
+                .update(cx, |library, cx| library.quit_after_update(cx)),
             Err(error) => {
                 log::warn!("updates: cannot install the new version: {error:#}");
                 self.state = UpdateState::Failed;

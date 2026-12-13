@@ -251,7 +251,7 @@ fn main() -> ExitCode {
         let lingers = tray::install(show_window, toggle_window, cx);
         // The last-window handler drains pending playlist removals before quitting.
         cx.set_quit_mode(QuitMode::Explicit);
-        actions::register(lingers, cx);
+        actions::register(lingers, show_window, cx);
         #[cfg(target_os = "macos")]
         gestures::install(cx);
         memory::watch(cx);
@@ -523,6 +523,7 @@ fn open_window(cx: &mut App) {
             #[cfg(windows)]
             window_title::install(window.window_handle(), cx);
             state::remember_window(window, cx);
+            actions::guard_window_close(window, cx);
             cx.new(|cx| Root::new(session, library, playback, queue, window, cx))
         },
     )

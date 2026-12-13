@@ -1,4 +1,4 @@
-use gpui::{App, Context, Global, Menu, MenuItem, OsAction};
+use gpui::{App, Context, Global, Menu, MenuItem, OsAction, Window};
 use i18n::t;
 use input::{
     CloseWindow, CycleRepeat, DecreaseFontSize, Hide, HideOthers, IncreaseFontSize, MinimizeWindow,
@@ -21,6 +21,55 @@ struct HidingToTray;
 
 impl Global for HidingToTray {}
 
+/// Whether the desktop hosts a tray that can bring a windowless process back.
+struct TrayHosted(bool);
+
+impl Global for TrayHosted {}
+
+/// What a window close request does before the platform removes the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowClose {
+    Allow,
+    DrainQuit,
+}
+
+/// What happens once the last window has closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastWindow {
+    HideToTray,
+    Quit,
+}
+
+/// The state inspected when a window close request arrives.
+#[derive(Clone, Copy)]
+struct CloseCheck {
+    last_window: bool,
+    lingers: bool,
+    hiding: bool,
+    close_to_tray: bool,
+    pending_quit: bool,
+}
+
+impl CloseCheck {
+    /// Whether the close request may remove the window or must keep it open while draining
+    /// pending playlist removals at quit.
+    fn action(self) -> WindowClose {
+        let quits = self.last_window
+            && last_window_action(self.lingers, self.hiding, self.close_to_tray)
+                == LastWindow::Quit;
+        match quits && self.pending_quit {
+            true => WindowClose::DrainQuit,
+            false => WindowClose::Allow,
+        }
+    }
+}
+
+/// Keeps the last window open while a shutdown drains pending playlist removals, so a failed or
+/// slow write never strands the app without a window or tray.
+pub fn guard_window_close(window: &Window, cx: &App) {
+    window.on_window_should_close(cx, |_, cx| should_close_window(cx));
+}
+
 /// Closes the window into the tray. Sonora keeps running whatever the close to tray setting says,
 /// since the tray it was hidden from brings it back.
 #[cfg(target_os = "linux")]
@@ -34,8 +83,10 @@ pub fn hide_to_tray(cx: &mut App) {
         .ok();
 }
 
-pub fn register(lingers: bool, cx: &mut App) {
+pub fn register(lingers: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
     bind_keys(cx);
+    cx.set_global(TrayHosted(lingers));
+    Sonora::on_quit_cancelled(show, cx);
 
     cx.on_action(|_: &Quit, cx: &mut App| state::Sonora::quit(cx));
     cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
@@ -50,14 +101,14 @@ pub fn register(lingers: bool, cx: &mut App) {
         if hiding {
             cx.remove_global::<HidingToTray>();
         }
-        let close_to_tray = hiding || Sonora::global(cx).settings.read(cx).close_to_tray();
-        match lingers && close_to_tray {
+        let close_to_tray = Sonora::global(cx).settings.read(cx).close_to_tray();
+        match last_window_action(lingers, hiding, close_to_tray) {
             // Nothing draws a cover in the tray, so their pixels go until a window opens again.
-            true => {
+            LastWindow::HideToTray => {
                 ui::clear_artwork_cache(cx);
                 crate::dock::show(false);
             }
-            false => state::Sonora::quit(cx),
+            LastWindow::Quit => state::Sonora::quit(cx),
         }
     })
     .detach();
@@ -271,4 +322,116 @@ fn change_font_size(
         )
     };
     Theme::set(look, &overrides, cx);
+}
+
+/// Evaluates an OS close request on a live window, starting the quit drain without removing the
+/// final window when pending playlist removals must finish first.
+fn should_close_window(cx: &mut App) -> bool {
+    let check = CloseCheck {
+        last_window: cx.windows().len() <= 1,
+        lingers: cx.try_global::<TrayHosted>().is_some_and(|hosted| hosted.0),
+        hiding: cx.has_global::<HidingToTray>(),
+        close_to_tray: Sonora::global(cx).settings.read(cx).close_to_tray(),
+        pending_quit: Sonora::has_pending_quit(cx),
+    };
+    match check.action() {
+        WindowClose::Allow => true,
+        WindowClose::DrainQuit => {
+            Sonora::quit(cx);
+            false
+        }
+    }
+}
+
+/// Decides what runs once the last window has closed.
+fn last_window_action(lingers: bool, hiding: bool, close_to_tray: bool) -> LastWindow {
+    match lingers && (hiding || close_to_tray) {
+        true => LastWindow::HideToTray,
+        false => LastWindow::Quit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_last_window_without_tray_keeps_window_while_draining_quit() {
+        let check = CloseCheck {
+            last_window: true,
+            lingers: false,
+            hiding: false,
+            close_to_tray: true,
+            pending_quit: true,
+        };
+        assert_eq!(check.action(), WindowClose::DrainQuit);
+        assert_eq!(last_window_action(false, false, true), LastWindow::Quit);
+    }
+
+    #[test]
+    fn normal_quit_without_pending_writes_allows_window_close() {
+        let check = CloseCheck {
+            last_window: true,
+            lingers: false,
+            hiding: false,
+            close_to_tray: false,
+            pending_quit: false,
+        };
+        assert_eq!(check.action(), WindowClose::Allow);
+        assert_eq!(last_window_action(false, false, false), LastWindow::Quit);
+    }
+
+    #[test]
+    fn hide_to_tray_allows_closing_even_with_pending_writes() {
+        let setting = CloseCheck {
+            last_window: true,
+            lingers: true,
+            hiding: false,
+            close_to_tray: true,
+            pending_quit: true,
+        };
+        assert_eq!(setting.action(), WindowClose::Allow);
+        assert_eq!(
+            last_window_action(true, false, true),
+            LastWindow::HideToTray
+        );
+
+        let tray_click = CloseCheck {
+            last_window: true,
+            lingers: true,
+            hiding: true,
+            close_to_tray: false,
+            pending_quit: true,
+        };
+        assert_eq!(tray_click.action(), WindowClose::Allow);
+        assert_eq!(
+            last_window_action(true, true, false),
+            LastWindow::HideToTray
+        );
+    }
+
+    #[test]
+    fn closing_with_close_to_tray_off_keeps_last_window_while_draining_quit() {
+        let check = CloseCheck {
+            last_window: true,
+            lingers: true,
+            hiding: false,
+            close_to_tray: false,
+            pending_quit: true,
+        };
+        assert_eq!(check.action(), WindowClose::DrainQuit);
+        assert_eq!(last_window_action(true, false, false), LastWindow::Quit);
+    }
+
+    #[test]
+    fn closing_non_last_window_is_never_blocked() {
+        let check = CloseCheck {
+            last_window: false,
+            lingers: false,
+            hiding: false,
+            close_to_tray: false,
+            pending_quit: true,
+        };
+        assert_eq!(check.action(), WindowClose::Allow);
+    }
 }

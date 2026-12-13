@@ -557,6 +557,18 @@ async fn ensure_destination(
     Ok(false)
 }
 
+/// State of the source after a concurrent edit defeated a move.
+#[derive(Debug)]
+struct MoveRecovery {
+    restored: bool,
+}
+
+impl std::fmt::Display for MoveRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "move failed, source restored: {}", self.restored)
+    }
+}
+
 /// A concurrent edit can remove a verified copy while the source write runs.
 /// Repair the destination or put the source back before reporting the failure.
 async fn verify_move(
@@ -566,10 +578,13 @@ async fn verify_move(
     match verify.await {
         Ok(present) => Ok(present),
         Err(error) => {
-            if let Err(rollback) = restore_source.await {
+            let result = restore_source.await;
+            if let Err(rollback) = &result {
                 log::error!("library: cannot restore the source of a failed move: {rollback:#}");
             }
-            Err(error)
+            Err(error.context(MoveRecovery {
+                restored: result.is_ok(),
+            }))
         }
     }
 }
@@ -1242,6 +1257,12 @@ impl HeldQueue {
     /// Whether `playlist_id` has any held removal not yet confirmed by the provider.
     fn has_pending(&self, playlist_id: &ItemId) -> bool {
         self.items.iter().any(|held| held.playlist == *playlist_id)
+    }
+
+    fn writing_playlist(&self, id: &ItemId) -> bool {
+        self.items
+            .iter()
+            .any(|held| held.stage == Stage::Writing && held.playlist == *id)
     }
 
     fn is_writing(&self) -> bool {
@@ -2807,6 +2828,8 @@ pub struct Library {
     epochs: [u64; 2],
     /// A rescan of the same roots still writes to the same local playlists.
     local_roots: HashSet<PathBuf>,
+    /// Every installed scan replaces the client, even when the folder set stays the same.
+    local_scan: u64,
     sweeps: HashMap<usize, Sweep>,
     /// The sweep each family is gathering this turn's removals into.
     gathering: HashMap<Family, usize>,
@@ -2816,6 +2839,8 @@ pub struct Library {
     held_rows: HeldQueue,
     /// Normal quits allow accepted removals to finish before GPUI's short shutdown window.
     quitting: Option<Task<()>>,
+    /// An installed update has a relaunch helper waiting for process exit.
+    restarting: bool,
     /// Waits for the change running now before the next held row removal is written.
     rows_timer: Option<Task<()>>,
     /// The smart playlist the rules editor has open, once `open_smart_playlist` answers.
@@ -2923,6 +2948,7 @@ impl Library {
             SessionEvent::WentOffline => {}
             SessionEvent::Reconnected => this.refresh(Shelf::Streaming, cx),
             SessionEvent::LocalChanged => {
+                this.local_scan += 1;
                 let roots = session.read(cx).local_roots();
                 if this.local_roots != roots || session.read(cx).client_of(Shelf::Local).is_none() {
                     this.local_roots = roots;
@@ -2997,12 +3023,14 @@ impl Library {
             asked: [None, None],
             epochs: [0, 0],
             local_roots,
+            local_scan: 0,
             sweeps: HashMap::new(),
             gathering: HashMap::new(),
             next_sweep: 0,
             raised: HashMap::new(),
             held_rows: HeldQueue::default(),
             quitting: None,
+            restarting: false,
             rows_timer: None,
             smart_editing: None,
             smart_opening: 0,
@@ -4875,7 +4903,8 @@ impl Library {
             .playlist(&playlist_id)
             .map(|playlist| playlist.name.clone());
         let target = Some(Target::Playlist(SharedString::from(playlist_id.text())));
-        let epoch = self.epochs[Shelf::Local.slot()];
+        let epoch = self.epochs[shelf.slot()];
+        let scan = self.local_scan;
         self.mutate_playlist(
             PlaylistMutation {
                 action: "add track to playlist",
@@ -4922,7 +4951,7 @@ impl Library {
                     this.forget_replaced_rows(&added, &back.append, before, cx);
                 }
                 if let Some(addition) = addition {
-                    this.note_added(&added, addition, epoch, cx);
+                    this.note_added(&added, addition, scan, cx);
                 }
                 this.write_held_rows(cx);
             },
@@ -4963,7 +4992,7 @@ impl Library {
             liked.is_some(),
         );
         let shelf = Shelf::of(&playlist_id);
-        let epoch = self.epochs[Shelf::Local.slot()];
+        let scan = self.local_scan;
         self.mutate_playlist(
             PlaylistMutation {
                 action: "move track to playlist",
@@ -4990,6 +5019,13 @@ impl Library {
                     )
                 };
                 let mut present = ensure().await?;
+                // Where writes deduplicate, close the gap between the membership
+                // read and the source deletion without adding a second copy.
+                if present && !client.playlist_repeats() {
+                    client
+                        .add_tracks_to_playlist(target.as_str(), std::slice::from_ref(&track_text))
+                        .await?;
+                }
                 if let Some(from) = &from {
                     client
                         .remove_track_from_playlist(from.as_str(), &track_text)
@@ -5042,7 +5078,7 @@ impl Library {
                                 cx,
                             );
                         }
-                        this.note_added(&playlist_id, addition, epoch, cx);
+                        this.note_added(&playlist_id, addition, scan, cx);
                         !restore && held
                     }
                 };
@@ -5152,7 +5188,7 @@ impl Library {
             origin.clone(),
             liked.clone(),
         );
-        let epoch = self.epochs[Shelf::Local.slot()];
+        let scan = self.local_scan;
         self.mutate_playlist(
             PlaylistMutation {
                 action: "undo a move",
@@ -5187,7 +5223,7 @@ impl Library {
             },
             move |this, restored, cx| {
                 if let Some((origin, addition)) = origin.zip(restored) {
-                    this.note_added(&origin, addition, epoch, cx);
+                    this.note_added(&origin, addition, scan, cx);
                 }
                 if let Some(track) = liked {
                     this.set_saved(track, true);
@@ -5207,7 +5243,7 @@ impl Library {
         &mut self,
         playlist_id: &ItemId,
         addition: PlaylistAddition,
-        epoch: u64,
+        scan: u64,
         cx: &mut Context<Self>,
     ) {
         self.reading.remove(playlist_id);
@@ -5236,7 +5272,7 @@ impl Library {
                 modified_at,
                 mut membership,
                 tracks,
-            } if self.epochs[Shelf::Local.slot()] == epoch => {
+            } if self.local_scan == scan => {
                 self.reconcile_holds(playlist_id, &tracks, cx);
                 let withheld = self.withheld(playlist_id);
                 let track_count = adjusted_track_count(
@@ -5407,6 +5443,11 @@ impl Library {
         self.held_rows.withheld_count(playlist_id, epoch)
     }
 
+    /// Without a previous count a partial page cannot tell whether the write landed.
+    pub(crate) fn defer_partial_count(&self, id: &ItemId) -> bool {
+        self.held_rows.writing_playlist(id) && self.playlist(id).is_none()
+    }
+
     /// Adjusts `provider_count` for rows currently withheld from `playlist_id`. Passing the full
     /// track list in `complete_tracks` avoids subtracting twice when the snapshot already excludes
     /// a withheld row.
@@ -5417,6 +5458,12 @@ impl Library {
         complete_tracks: Option<&[Track]>,
     ) -> u32 {
         let epoch = self.epochs[Shelf::of(playlist_id).slot()];
+        if complete_tracks.is_none()
+            && self.held_rows.writing_playlist(playlist_id)
+            && let Some(current) = self.playlist(playlist_id)
+        {
+            return current.track_count;
+        }
         let withheld = self.held_rows.withheld(playlist_id, epoch);
         let withheld_rows = self.held_rows.withheld_count(playlist_id, epoch);
         adjusted_track_count(provider_count, &withheld, withheld_rows, complete_tracks)
@@ -5652,6 +5699,18 @@ impl Library {
         }
     }
 
+    /// Whether shutting down has deferred playlist removals to drain before exiting.
+    pub(crate) fn has_pending_quit(&self) -> bool {
+        self.quitting.is_some() || !self.held_rows.items.is_empty()
+    }
+
+    /// The installer is already committed. Keep waiting for the serialized writer
+    /// even after the normal interactive quit timeout.
+    pub(crate) fn quit_after_update(&mut self, cx: &mut Context<Self>) {
+        self.restarting = true;
+        self.quit(cx);
+    }
+
     /// Drain pending removals through the normal serialized writer. A stalled provider
     /// cancels the quit request so later removals are never silently abandoned.
     pub(crate) fn quit(&mut self, cx: &mut Context<Self>) {
@@ -5668,8 +5727,12 @@ impl Library {
                 .await;
             log::warn!("library: timed out waiting for playlist removals at quit");
             this.update(cx, |this, cx| {
-                this.quitting = None;
-                Toasts::show(Outcome::Info, "toast-playlist-quit-pending", cx);
+                if this.restarting {
+                    Toasts::show(Outcome::Info, "toast-playlist-restart-pending", cx);
+                } else if this.quitting.take().is_some() {
+                    Toasts::show(Outcome::Info, "toast-playlist-quit-pending", cx);
+                    crate::quit_cancelled(cx);
+                }
             })
             .ok();
         }));
@@ -5724,6 +5787,7 @@ impl Library {
         // away for an unwritten order must not see it.
         let order = self.reorders.remove(&playlist_id);
         let written = playlist_id.clone();
+        let scan = self.local_scan;
         let started = self.mutate_playlist_result(
             PlaylistMutation {
                 action: "remove track from playlist",
@@ -5739,7 +5803,7 @@ impl Library {
                     .await?;
                 Ok(read_local_cover(&written, client.playlist(written.as_str())).await)
             },
-            move |this, result, cx| this.held_rows_written(hold, result, cx),
+            move |this, result, cx| this.held_rows_written(hold, result, scan, cx),
             cx,
         );
         if started && let Some(order) = order {
@@ -5755,6 +5819,7 @@ impl Library {
         &mut self,
         hold: usize,
         written: Result<LocalCoverUpdate, ()>,
+        scan: u64,
         cx: &mut Context<Self>,
     ) {
         if let Some(held) = self.held_rows.finish(hold)
@@ -5764,15 +5829,18 @@ impl Library {
                 Ok(cover) => {
                     let tracks = distinct(&held.rows);
                     self.note_removed(&held.playlist, tracks, 0, cx);
-                    self.apply_local_cover(&held.playlist, cover, held.epoch, cx);
+                    self.apply_local_cover(&held.playlist, cover, scan, cx);
                 }
                 Err(()) => {
                     // Keep the restored rows and the provider failure visible at quit.
-                    self.quitting = None;
+                    let cancelled = !self.restarting && self.quitting.take().is_some();
                     if self.reorders.remove(&held.playlist).is_some() {
                         cx.emit(LibraryEvent::ReorderFailed(held.playlist.clone()));
                     }
                     self.restore_rows(held.playlist, &held.rows, cx);
+                    if cancelled {
+                        crate::quit_cancelled(cx);
+                    }
                 }
             }
         }
@@ -5875,9 +5943,9 @@ impl Library {
         let Some(PendingOrder { base, wanted }) = self.reorders.remove(&id) else {
             return;
         };
-        let epoch = self.epochs[Shelf::Local.slot()];
+        let scan = self.local_scan;
         if base == wanted {
-            self.reordered(id, Ok((wanted, LocalCoverUpdate::Unchanged)), epoch, cx);
+            self.reordered(id, Ok((wanted, LocalCoverUpdate::Unchanged)), scan, cx);
             return;
         }
         let changed = id.clone();
@@ -5910,7 +5978,7 @@ impl Library {
                 };
                 Ok(outcome)
             },
-            move |this, written, cx| this.reordered(changed, written, epoch, cx),
+            move |this, written, cx| this.reordered(changed, written, scan, cx),
             cx,
         );
         if !started && let Some(id) = self.writing_order.take() {
@@ -5927,7 +5995,7 @@ impl Library {
         &mut self,
         id: &ItemId,
         cover: LocalCoverUpdate,
-        epoch: u64,
+        scan: u64,
         cx: &mut Context<Self>,
     ) {
         match cover {
@@ -5936,7 +6004,7 @@ impl Library {
                 cover,
                 cover_origin,
                 modified_at,
-            } if self.epochs[Shelf::Local.slot()] == epoch => {
+            } if self.local_scan == scan => {
                 let found = self.amend_playlist_quietly(id, |row| {
                     row.cover = cover;
                     row.cover_origin = cover_origin;
@@ -5961,7 +6029,7 @@ impl Library {
         &mut self,
         id: ItemId,
         written: anyhow::Result<(Vec<TrackId>, LocalCoverUpdate)>,
-        epoch: u64,
+        scan: u64,
         cx: &mut Context<Self>,
     ) {
         self.writing_order = None;
@@ -5970,7 +6038,7 @@ impl Library {
                 if let Some(next) = self.reorders.get_mut(&id) {
                     next.base = order;
                 }
-                self.apply_local_cover(&id, cover, epoch, cx);
+                self.apply_local_cover(&id, cover, scan, cx);
                 self.refresh_managed_revision(&id, cx);
                 cx.emit(LibraryEvent::PlaylistReordered(id));
             }
@@ -6489,6 +6557,7 @@ impl Library {
             invalidated.iter().for_each(|id| catalog.forget_ahead(id));
         }
         let stale = invalidated.clone();
+        let before = self.held_rows.next;
         let io = self.io.clone();
         self.playlist_task = Some(cx.spawn(async move |this, cx| {
             let result = join(io.spawn(async move {
@@ -6514,13 +6583,23 @@ impl Library {
                     }
                     Err(error) => {
                         log::warn!("library: cannot {action}: {error:#}");
-                        if music::Gone::of(&error) && invalidated.len() == 1 {
+                        if music::Gone::of(&error)
+                            && invalidated.len() == 1
+                            && !error.is::<music::PartialAddition>()
+                            && !error.is::<MoveRecovery>()
+                        {
                             Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
                             if let Some(id) = invalidated.into_iter().next() {
                                 this.forget_playlist(&id, cx);
                             }
                         } else {
-                            let key = if music::Conflict::of(&error) {
+                            let key = if let Some(recovery) = error.downcast_ref::<MoveRecovery>() {
+                                if recovery.restored {
+                                    "toast-move-restored"
+                                } else {
+                                    "toast-move-unconfirmed"
+                                }
+                            } else if music::Conflict::of(&error) {
                                 if shelf == Shelf::Streaming && !invalidated.is_empty() {
                                     let changed =
                                         invalidated.iter().cloned().map(|id| (id, None)).collect();
@@ -6534,8 +6613,26 @@ impl Library {
                                 }
                             };
                             Toasts::show(Outcome::Failed, key, cx);
-                            // A deferred removal restores its rows in place on failure.
-                            // Reloading here would invalidate the offline page.
+                            // Only cancel holds for songs the provider confirmed, even if
+                            // a later song in the same addition was refused.
+                            if let Some(added) = error.downcast_ref::<music::PartialAddition>()
+                                && let [id] = invalidated.as_slice()
+                            {
+                                this.forget_replaced_rows(id, &added.0, before, cx);
+                                this.contents.remove(id);
+                                this.reading.remove(id);
+                                this.retry_playlists(shelf, cx);
+                            }
+                            // Keep known failures in place. An interrupted response may
+                            // follow a committed write, so read again without replaying it.
+                            let uncertain = error.is::<music::UnconfirmedPlaylistWrite>();
+                            if uncertain {
+                                for id in &invalidated {
+                                    this.contents.remove(id);
+                                    this.reading.remove(id);
+                                }
+                                this.retry_playlists(shelf, cx);
+                            }
                             let partial = error.downcast_ref::<music::PartialRemoval>();
                             if let Some(partial) = partial
                                 && let Some((id, removed)) =
@@ -6546,6 +6643,7 @@ impl Library {
                                 this.read_playlists(shelf, cx);
                             }
                             if !this.held_rows.is_writing()
+                                || uncertain
                                 || music::Conflict::of(&error)
                                 || partial.is_some()
                             {
@@ -6685,7 +6783,11 @@ impl Library {
             self.reconcile_holds(&fresh.id, tracks, cx);
         }
         let mut adjusted = fresh.clone();
-        adjusted.track_count = self.adjusted_playlist_count(&fresh.id, fresh.track_count, None);
+        if complete_tracks.is_none() && self.defer_partial_count(&fresh.id) {
+            return;
+        }
+        adjusted.track_count =
+            self.adjusted_playlist_count(&fresh.id, fresh.track_count, complete_tracks);
         self.sync_playlist_adjusted(&adjusted, replace_cover, cx);
     }
 
@@ -6804,12 +6906,14 @@ impl Library {
             Some(mut track) => {
                 track.added_at = Some(stamp());
                 self.set_saved(track, true);
+                cx.emit(LibraryEvent::TrackSaved);
             }
             None => {
-                let Some(track) = <Track as Savable>::saved_now(self, id) else {
-                    return;
-                };
-                self.set_saved(track, false);
+                if let Some(track) = <Track as Savable>::saved_now(self, id) {
+                    self.set_saved(track, false);
+                }
+                // A warmed collection may contain a song the shelf hasn't loaded yet.
+                cx.emit(LibraryEvent::TrackUnsaved);
             }
         }
         cx.notify();
@@ -8302,8 +8406,39 @@ mod tests {
         let failed = super::ensure_destination(true, async { Ok(false) }, async {
             anyhow::bail!("write failed")
         });
-        assert!(super::verify_move(failed, rollback()).await.is_err());
+        let error = super::verify_move(failed, rollback()).await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<super::MoveRecovery>()
+                .unwrap()
+                .restored
+        );
+        let error = super::verify_move(async { anyhow::bail!("destination missing") }, async {
+            anyhow::bail!("source unavailable")
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            !error
+                .downcast_ref::<super::MoveRecovery>()
+                .unwrap()
+                .restored
+        );
         assert!(restored.get());
+    }
+
+    #[test]
+    fn partial_add_cancels_only_confirmed_removals() {
+        let mut queue = HeldQueue::default();
+        let id = ItemId::provider("mix");
+        let [a, b] = ["a", "b"].map(TrackId::from);
+        let at = queue.hold(id.clone(), None, 1, vec![a.clone(), b.clone()], |_| false);
+        let error =
+            anyhow::anyhow!("second song refused").context(music::PartialAddition(vec![a.clone()]));
+        let confirmed = error.downcast_ref::<music::PartialAddition>().unwrap();
+        let back = queue.take_back_tracks(&id, 1, &confirmed.0, queue.next, |_| true);
+        assert_eq!(back.rows, [a]);
+        assert_eq!(queue.items[at].rows, [b]);
     }
 
     #[test]
@@ -8400,6 +8535,7 @@ mod tests {
         assert!(!queue.overlaps_write(&id, queue.generation));
         assert!(queue.last_removal[&id] > during);
         assert_eq!(queue.summary_count(&id, before, || None, || 2), None);
+        assert!(!queue.writing_playlist(&id));
         assert_eq!(queue.summary_count(&id, before, || Some(1), || 2), Some(1));
         assert_eq!(
             queue.summary_count(&id, queue.generation, || None, || 1),
