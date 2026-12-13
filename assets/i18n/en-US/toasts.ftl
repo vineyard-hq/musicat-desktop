@@ -26,7 +26,6 @@ toast-playlist-drop-partly = { $count ->
     [one] 1 song could not be added to this playlist
    *[other] { $count } songs could not be added to this playlist
 }
-toast-move-added = Song added to the destination playlist. Musicat could not confirm removal from the original collection.
 toast-move-restored = Move failed. The song is back in its original collection, but its position may have changed.
 toast-move-unconfirmed = Move failed. Musicat could not confirm the song is in either collection. Check both before trying again.
 toast-playlist-failed = That change could not be saved

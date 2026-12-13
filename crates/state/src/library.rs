@@ -557,17 +557,36 @@ async fn ensure_destination(
     Ok(false)
 }
 
-/// The destination write succeeded even though removing the source failed.
-/// Its old Undo hold must not delete the newly acknowledged copy.
+/// The destination may have been written. Retire any older delete before
+/// refreshing membership, even if verification or source recovery also failed.
 #[derive(Debug)]
-struct MoveAdded {
+struct DestinationWrite {
     playlist: ItemId,
     track: TrackId,
 }
 
-impl std::fmt::Display for MoveAdded {
+impl std::fmt::Display for DestinationWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("destination saved but source removal failed")
+        f.write_str("destination membership needs reconciliation")
+    }
+}
+
+impl DestinationWrite {
+    /// A rejected write leaves the original hold intact. A lost reply does not
+    /// prove the provider rejected it, so give the newer add priority.
+    fn reconcile(
+        error: anyhow::Error,
+        playlist: &ItemId,
+        track: &TrackId,
+        acknowledged: bool,
+    ) -> anyhow::Error {
+        if acknowledged || error.is::<music::UnconfirmedPlaylistWrite>() {
+            return error.context(Self {
+                playlist: playlist.clone(),
+                track: track.clone(),
+            });
+        }
+        error
     }
 }
 
@@ -580,18 +599,18 @@ async fn transfer_song(
     repeats: bool,
     remove_source: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<bool> {
-    let present = destination.await?;
+    let failed_add = |error| DestinationWrite::reconcile(error, playlist, track, false);
+    let present = destination.await.map_err(failed_add)?;
     if present && !repeats {
-        ensure_unique.await?;
+        ensure_unique.await.map_err(failed_add)?;
     }
     if let Err(error) = remove_source.await {
+        // An uncertain source removal alone says nothing about a destination
+        // we only read.
         if present && repeats {
             return Err(error);
         }
-        return Err(error.context(MoveAdded {
-            playlist: playlist.clone(),
-            track: track.clone(),
-        }));
+        return Err(DestinationWrite::reconcile(error, playlist, track, true));
     }
     Ok(present)
 }
@@ -630,30 +649,29 @@ async fn verify_move(
 
 /// A held song still at the provider can return in place. A missing one must be
 /// appended and its old position discarded only after the write succeeds.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Readds {
     restore: Vec<TrackId>,
     append: Vec<TrackId>,
 }
 
-/// Existing songs skipped by a batch write still belong in their original
-/// positions even when the provider rejects a later song.
-#[derive(Debug)]
-struct AlreadyPresent(Vec<TrackId>);
-
-impl std::fmt::Display for AlreadyPresent {
+impl std::fmt::Display for Readds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} held songs already present", self.0.len())
+        f.write_str("reconciling held songs after an interrupted addition")
     }
 }
 
 impl Readds {
-    /// Keep the membership read separate from IDs the provider actually appended.
-    fn failed(self, error: anyhow::Error) -> anyhow::Error {
-        if self.restore.is_empty() {
+    /// Keep existing copies in place. If the reply was lost, cancel older deletes
+    /// of attempted appends too, without claiming that those songs were saved.
+    fn failed(mut self, error: anyhow::Error) -> anyhow::Error {
+        if !error.is::<music::UnconfirmedPlaylistWrite>() {
+            self.append.clear();
+        }
+        if self.restore.is_empty() && self.append.is_empty() {
             return error;
         }
-        error.context(AlreadyPresent(self.restore))
+        error.context(self)
     }
 
     /// Resolve every overlap in one membership read, including songs from an album.
@@ -1715,7 +1733,14 @@ fn extend(state: &mut LibraryState, landed: Landed) {
                 .into_iter()
                 .filter(|track| track.playable || track.id.as_ref().is_some_and(TrackId::is_local)),
         ),
-        Landed::Playlists(result) => playlists.extend(take(part, result, problems)),
+        // Playlist responses are complete snapshots, including recovery reads.
+        Landed::Playlists(result) => {
+            let arrived = result.is_ok();
+            let rows = take(part, result, problems);
+            if arrived {
+                *playlists = rows.into();
+            }
+        }
         Landed::Albums(result) => albums.extend(take(part, result, problems)),
         Landed::Artists(result) => artists.extend(take(part, result, problems)),
     }
@@ -5113,7 +5138,15 @@ impl Library {
                             None => client.set_track_saved(&track_text, true).await,
                         }
                     })
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        DestinationWrite::reconcile(
+                            error,
+                            &target,
+                            &track,
+                            !client.playlist_repeats(),
+                        )
+                    })?;
                 }
                 Ok(match present {
                     true => None,
@@ -6652,7 +6685,7 @@ impl Library {
                             && invalidated.len() == 1
                             && !error.is::<music::PartialAddition>()
                             && !error.is::<MoveRecovery>()
-                            && !error.is::<MoveAdded>()
+                            && !error.is::<DestinationWrite>()
                         {
                             Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
                             if let Some(id) = invalidated.into_iter().next() {
@@ -6678,21 +6711,25 @@ impl Library {
                                     None => "toast-playlist-failed",
                                 }
                             };
-                            let moved = error.downcast_ref::<MoveAdded>();
-                            let key = if moved.is_some() {
-                                "toast-move-added"
+                            let moved = error.downcast_ref::<DestinationWrite>();
+                            let key = if moved.is_some() && !error.is::<MoveRecovery>() {
+                                "toast-move-unconfirmed"
                             } else {
                                 key
                             };
                             Toasts::show(Outcome::Failed, key, cx);
-                            if let Some(present) = error.downcast_ref::<AlreadyPresent>()
+                            if let Some(back) = error.downcast_ref::<Readds>()
                                 && let [id] = invalidated.as_slice()
                             {
-                                this.take_back_tracks(id, &present.0, before, cx);
+                                if !back.restore.is_empty() {
+                                    this.take_back_tracks(id, &back.restore, before, cx);
+                                }
+                                if !back.append.is_empty() {
+                                    this.forget_replaced_rows(id, &back.append, before, cx);
+                                }
                             }
-                            // Only cancel holds for songs the provider confirmed, even if
-                            // a later song in the same addition was refused.
-                            let confirmed = if let Some(added) = moved {
+                            // Protect the destination independently of the source outcome.
+                            let protected = if let Some(added) = moved {
                                 Some((&added.playlist, std::slice::from_ref(&added.track)))
                             } else if let Some(added) =
                                 error.downcast_ref::<music::PartialAddition>()
@@ -6702,7 +6739,7 @@ impl Library {
                             } else {
                                 None
                             };
-                            if let Some((id, tracks)) = confirmed {
+                            if let Some((id, tracks)) = protected {
                                 this.forget_replaced_rows(id, tracks, before, cx);
                                 this.contents.remove(id);
                                 this.reading.remove(id);
@@ -6716,7 +6753,7 @@ impl Library {
                                     this.reading.remove(id);
                                 }
                             }
-                            if uncertain || confirmed.is_some() {
+                            if uncertain || protected.is_some() {
                                 this.retry_playlists(shelf, cx);
                             }
                             let partial = error.downcast_ref::<music::PartialRemoval>();
@@ -8479,6 +8516,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn recovery_listing_replaces_playlists_only_on_success() {
+        let mut state = super::LibraryState::Ready(super::Ready::default());
+        for count in [2, 3] {
+            let playlist = music::Playlist {
+                id: ItemId::provider("mix"),
+                track_count: count,
+                ..Default::default()
+            };
+            super::extend(&mut state, super::Landed::Playlists(Ok(vec![playlist])));
+        }
+        super::extend(
+            &mut state,
+            super::Landed::Playlists(Err(anyhow::anyhow!("offline"))),
+        );
+        assert_eq!(state.playlists().len(), 1);
+        assert_eq!(state.playlists()[0].track_count, 3);
+        super::extend(&mut state, super::Landed::Playlists(Ok(Vec::new())));
+        assert!(state.playlists().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_add_response_retires_only_overlapping_holds() {
+        let id = ItemId::provider("target");
+        let [a, b] = ["a", "b"].map(TrackId::from);
+        let lost = || anyhow::anyhow!("interrupted").context(music::UnconfirmedPlaylistWrite);
+        let mut songs = vec![bare(a.clone())];
+        let back = super::Readds::resolve(
+            &mut songs,
+            &[a.clone(), b.clone()].into_iter().collect(),
+            async { Ok(Default::default()) },
+        )
+        .await
+        .unwrap();
+        let error = back.failed(lost());
+        let protected = &error.downcast_ref::<super::Readds>().unwrap().append;
+        assert_eq!(protected, std::slice::from_ref(&a));
+        let error = super::transfer_song(
+            &id,
+            &a,
+            async { Err(lost()) },
+            async { Ok(()) },
+            false,
+            async { panic!("source must remain untouched") },
+        )
+        .await
+        .unwrap_err();
+        let moved = error.downcast_ref::<super::DestinationWrite>().unwrap();
+        for rows in [protected.as_slice(), std::slice::from_ref(&moved.track)] {
+            let mut queue = HeldQueue::default();
+            queue.hold(id.clone(), None, 1, vec![a.clone(), b.clone()], |_| false);
+            queue.take_back_tracks(&id, 1, rows, queue.next, |_| false);
+            let writing = queue.start_next_waiting().unwrap();
+            assert_eq!(queue.items[writing].rows, std::slice::from_ref(&b));
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_failure_keeps_destination_protected_even_if_rollback_fails() {
+        let id = ItemId::provider("target");
+        let a = TrackId::from("a");
+        for restored in [true, false] {
+            let error = super::verify_move(async { anyhow::bail!("read failed") }, async {
+                anyhow::ensure!(restored, "cannot restore");
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            let error = super::DestinationWrite::reconcile(error, &id, &a, true);
+            assert_eq!(
+                error
+                    .downcast_ref::<super::MoveRecovery>()
+                    .unwrap()
+                    .restored,
+                restored
+            );
+            assert_eq!(
+                error
+                    .downcast_ref::<super::DestinationWrite>()
+                    .unwrap()
+                    .track,
+                a
+            );
+        }
+    }
+
     #[tokio::test]
     async fn failed_source_removal_protects_only_acknowledged_destination_writes() {
         let id = ItemId::provider("target");
@@ -8497,7 +8620,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            if let Some(added) = error.downcast_ref::<super::MoveAdded>() {
+            if let Some(added) = error.downcast_ref::<super::DestinationWrite>() {
                 queue.take_back_tracks(
                     &added.playlist,
                     1,
@@ -8568,11 +8691,11 @@ mod tests {
         let error = back.failed(
             anyhow::anyhow!("last song refused").context(music::PartialAddition(vec![b.clone()])),
         );
-        let present = error.downcast_ref::<super::AlreadyPresent>().unwrap();
+        let present = error.downcast_ref::<super::Readds>().unwrap();
         let confirmed = error.downcast_ref::<music::PartialAddition>().unwrap();
         assert_eq!(
             queue
-                .take_back_tracks(&id, 1, &present.0, before, |_| false)
+                .take_back_tracks(&id, 1, &present.restore, before, |_| false)
                 .rows,
             [a]
         );
