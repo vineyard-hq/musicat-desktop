@@ -154,6 +154,10 @@ impl PurgeScope {
                             params![provider],
                         )?;
                         transaction.execute(
+                            "DELETE FROM pending_download_releases WHERE provider = ?",
+                            params![provider],
+                        )?;
+                        transaction.execute(
                             "DELETE FROM downloaded_sets WHERE provider = ?",
                             params![provider],
                         )?;
@@ -161,6 +165,7 @@ impl PurgeScope {
                 }
                 Self::All => {
                     transaction.execute("DELETE FROM downloads", [])?;
+                    transaction.execute("DELETE FROM pending_download_releases", [])?;
                     transaction.execute("DELETE FROM downloaded_sets", [])?;
                 }
             }
@@ -2013,6 +2018,7 @@ impl Downloads {
                     return;
                 }
             };
+            let mut pending = Vec::new();
             this.update(cx, |this, cx| {
                 if this.provider.as_ref() != Some(&provider)
                     || this.stamp != stamp
@@ -2020,9 +2026,19 @@ impl Downloads {
                 {
                     return;
                 }
-                let removed = this.removed_during_restore.take().unwrap_or_default();
+                let mut removed = this.removed_during_restore.take().unwrap_or_default();
                 removed.filter(&mut restored);
-                let Restored { tracks, sets } = restored;
+                let Restored {
+                    tracks,
+                    sets,
+                    releases,
+                } = restored;
+                // A request made while the read was in flight supersedes an older release.
+                removed.uncertain.extend(
+                    releases
+                        .into_iter()
+                        .filter(|id| !this.tracks.contains_key(id)),
+                );
                 let keep_meta = this.keeps_track_metadata(cx);
                 for (kind, id, set) in sets {
                     this.sets.entry((kind, id)).or_insert(set);
@@ -2083,6 +2099,7 @@ impl Downloads {
                         }
                     }
                     this.drop_tracks(provider.clone(), &gone, Removal::Unpinned, cx);
+                    pending = gone;
                 }
                 this.queue
                     .retain(|id| this.tracks.get(id).is_some_and(|entry| !entry.done));
@@ -2099,6 +2116,46 @@ impl Downloads {
                 cx.notify();
             })
             .ok();
+            // Demotion may run asynchronously, or the engine may still be starting.
+            // Keep the durable release until the engine can confirm the pin is gone.
+            delay = FIRST_RETRY;
+            while !pending.is_empty() {
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(MAX_RETRY);
+                if !this
+                    .update(cx, |this, cx| {
+                        if this.provider.as_ref() != Some(&provider)
+                            || this.session.read(cx).downloads_list().as_ref() != Some(&provider)
+                            || stamp_of(&store.database, &provider) != stamp
+                        {
+                            return false;
+                        }
+                        let held = this.held_by_sets();
+                        let playback = this.playback.read(cx);
+                        let mut finished = Vec::new();
+                        pending.retain(|id| {
+                            if this.tracks.contains_key(id) || held.contains(id) {
+                                return false;
+                            }
+                            if playback.release_confirmed(id) {
+                                finished.push(id.clone());
+                                return false;
+                            }
+                            true
+                        });
+                        if !finished.is_empty() {
+                            let target = provider.clone();
+                            this.write_for(provider.clone(), move |store| {
+                                store.acknowledge_releases(&target, &finished)
+                            });
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
         }));
     }
 
@@ -2332,13 +2389,10 @@ fn publish_with_sync(
     fence();
     // A post-rename sync failure still leaves a replayable cache clear. Block successor
     // writes before any retry can release the sign-out, without waiting for folder removal.
-    if let PurgeScope::Musicat {
-        accounts,
-        sign_out: true,
-    } = &scope
+    if let PurgeScope::Musicat { accounts, sign_out } = &scope
         && let Some(vault) = vault
     {
-        vault.pause_audio(&path, music::MUSICAT_ACCOUNT, accounts);
+        vault.pause_audio(&path, music::MUSICAT_ACCOUNT, accounts, *sign_out);
     }
     let mut guard = fences();
     let state = guard.entry(dir).or_default();
@@ -2359,15 +2413,11 @@ fn publish_with_sync(
 
 /// Only the audio phase can remove files. The durable rename prevents a later list retry
 /// from clearing fresh audio after a successful handoff.
-fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) -> Result<PathBuf> {
+fn hand_off_marker(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) -> Result<PathBuf> {
     let vault = vault.context("vault is not available")?;
     let audio = path.with_extension("audio");
-    if let PurgeScope::Musicat {
-        accounts,
-        sign_out: true,
-    } = scope
-    {
-        vault.pause_audio(&audio, music::MUSICAT_ACCOUNT, accounts);
+    if let PurgeScope::Musicat { accounts, sign_out } = scope {
+        vault.pause_audio(&audio, music::MUSICAT_ACCOUNT, accounts, *sign_out);
     }
     sync_journal(path.parent().context("missing journal directory")?)?;
     let pinned = path.with_extension("pinned");
@@ -2396,8 +2446,13 @@ fn advance_audio(path: &Path, scope: &PurgeScope, vault: Option<&Arc<Vault>>) ->
     // Old downloads have detached or are owed before unlock. Even a failed marker
     // rename can no longer expose them, and list recovery still gates new downloads.
     vault.resume_downloads(&audio);
-    let list = path.with_extension("json");
-    move_marker(source, &list)?;
+    Ok(source.to_owned())
+}
+
+/// Once the vault owns cleanup, only the downloads list needs to wait for this rename.
+fn advance_list(source: PathBuf) -> Result<PathBuf> {
+    let list = source.with_extension("json");
+    move_marker(&source, &list)?;
     Ok(list)
 }
 
@@ -2458,7 +2513,10 @@ pub(crate) fn recover_audio(database: &Database, vault: &Arc<Vault>) -> Result<(
             Some("audio" | "pinned")
         ) {
             let scope = serde_json::from_reader(fs::File::open(&path)?)?;
-            advance_audio(&path, &scope, Some(vault))?;
+            let source = hand_off_marker(&path, &scope, Some(vault))?;
+            if let Err(error) = advance_list(source) {
+                log::warn!("downloads: list transition still pending: {error:#}");
+            }
         }
     }
     Ok(())
@@ -2494,7 +2552,7 @@ fn recover(database: &Database, vault: Option<&Arc<Vault>>, provider: Option<&st
                 };
                 let scope = serde_json::from_reader(fs::File::open(&path)?)?;
                 let path = match audio {
-                    true => match advance_audio(&path, &scope, vault) {
+                    true => match hand_off_marker(&path, &scope, vault).and_then(advance_list) {
                         Ok(list) => list,
                         Err(error) => {
                             log::warn!("downloads: audio cleanup still pending: {error:#}");
@@ -2591,6 +2649,7 @@ struct DownloadRow {
 
 /// What was downloaded from one provider, as read back from disk.
 struct Restored {
+    releases: Vec<String>,
     tracks: Vec<DownloadRow>,
     sets: Vec<(Collection, ItemId, Set)>,
 }
@@ -2796,7 +2855,15 @@ impl Store {
                 Some((kind, ItemId::provider(id), set))
             })
             .collect();
-        Ok(Restored { tracks, sets })
+        let releases = connection
+            .prepare("SELECT track_id FROM pending_download_releases WHERE provider = ?")?
+            .query_map([provider], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Restored {
+            tracks,
+            sets,
+            releases,
+        })
     }
 
     /// Seed pending entries in storage tests.
@@ -2835,6 +2902,10 @@ impl Store {
                 .transpose()
                 .context("cannot encode downloaded track metadata")?;
             transaction.execute(
+                "DELETE FROM pending_download_releases WHERE provider = ? AND track_id = ?",
+                params![provider, id],
+            )?;
+            transaction.execute(
                 "INSERT INTO downloads (provider, track_id, single, done, added_at, track)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (provider, track_id)
@@ -2868,6 +2939,17 @@ impl Store {
         for id in ids {
             connection.execute(
                 "UPDATE downloads SET single = 0 WHERE provider = ? AND track_id = ?",
+                params![provider, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn acknowledge_releases(&self, provider: &str, ids: &[String]) -> Result<()> {
+        let connection = self.open()?;
+        for id in ids {
+            connection.execute(
+                "DELETE FROM pending_download_releases WHERE provider = ? AND track_id = ?",
                 params![provider, id],
             )?;
         }
@@ -2946,7 +3028,12 @@ impl Store {
                 "DELETE FROM downloads WHERE provider = ? AND track_id = ? AND single = 0",
             )?;
             for track in candidates {
-                remove.execute(params![provider, track])?;
+                if remove.execute(params![provider, track])? != 0 {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pending_download_releases (provider, track_id) VALUES (?, ?)",
+                        params![provider, track],
+                    )?;
+                }
             }
         }
         tx.commit()?;
@@ -3123,6 +3210,35 @@ mod tests {
     }
 
     #[test]
+    fn remove_all_hides_only_the_owners_downloads_before_the_worker_starts() {
+        let (dir, db, _) = test_store();
+        let vault = Arc::new(Vault::new(
+            dir.path().join("cache"),
+            dir.path().join("pinned"),
+            0,
+        ));
+        let owner = vault.shelf(music::MUSICAT_ACCOUNT).within("owner");
+        let other = vault.shelf(music::MUSICAT_ACCOUNT).within("other");
+        assert!(owner.may_hold("track"));
+        publish_with_sync(
+            &db,
+            PurgeScope::Musicat {
+                accounts: vec!["owner".into()],
+                sign_out: false,
+            },
+            Some(&vault),
+            || {},
+            sync_journal,
+        )
+        .unwrap();
+        assert!(!owner.may_hold("track"));
+        assert!(!owner.cache_paused());
+        assert!(other.may_hold("track"));
+        recover_audio(&db, &vault).unwrap();
+        assert!(owner.may_hold("track"));
+    }
+
+    #[test]
     fn publication_pauses_caching_even_when_sync_needs_a_retry_and_leaves_io_to_recovery() {
         for fail in [true, false] {
             let (dir, db, _) = test_store();
@@ -3184,6 +3300,31 @@ mod tests {
             .enlist("owner", &[("track".into(), true, None)])
             .unwrap();
         assert_eq!(store.restore("owner").unwrap().tracks.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_list_rename_after_handoff_allows_unlock_but_keeps_the_request() {
+        let (dir, db, _) = test_store();
+        let vault = Arc::new(Vault::new(
+            dir.path().join("cache"),
+            dir.path().join("pinned"),
+            0,
+        ));
+        let scope = PurgeScope::Musicat {
+            accounts: vec!["owner".into()],
+            sign_out: true,
+        };
+        fs::create_dir_all(db.download_purges()).unwrap();
+        let marker = db.download_purges().join("logout.pinned");
+        let list = marker.with_extension("json");
+        fs::write(&marker, serde_json::to_vec(&scope).unwrap()).unwrap();
+        fs::create_dir(&list).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert!(marker.exists());
+        assert!(vault.unlock(&Vault::new_master().unwrap()));
+        fs::remove_dir(&list).unwrap();
+        recover_audio(&db, &vault).unwrap();
+        assert!(list.is_file());
     }
 
     #[test]
@@ -3652,7 +3793,9 @@ mod tests {
         store
             .change_set("owner", Collection::Playlist, "old", None, &["t1".into()])
             .unwrap();
-        assert!(store.restore("owner").unwrap().tracks.is_empty());
+        let snapshot = store.restore("owner").unwrap();
+        assert!(snapshot.tracks.is_empty());
+        assert_eq!(snapshot.releases, ["t1"]);
 
         // The live entry is retained until the outstanding restore resolves ownership.
         entry.single = true;
@@ -3669,6 +3812,7 @@ mod tests {
             writes: Arc::default(),
         };
         let restored = reopened.restore("owner").unwrap();
+        assert!(restored.releases.is_empty());
         let [row] = restored.tracks.as_slice() else {
             panic!("expected the renewed track")
         };
@@ -3724,6 +3868,12 @@ mod tests {
                 writes: Arc::default(),
             };
             let snapshot = reopened.restore("owner").unwrap();
+            assert_eq!(snapshot.releases, ["gone"]);
+            assert!(reopened.restore("other").unwrap().releases.is_empty());
+            reopened
+                .acknowledge_releases("owner", &snapshot.releases)
+                .unwrap();
+            assert!(reopened.restore("owner").unwrap().releases.is_empty());
             assert_eq!(snapshot.sets.len(), if cancel { 1 } else { 2 });
             assert_eq!(
                 snapshot
@@ -3763,6 +3913,7 @@ mod tests {
         let mut empty = sample_playlist_set("empty");
         empty.tracks.clear();
         let mut snapshot = Restored {
+            releases: vec![],
             tracks: vec![],
             sets: vec![
                 (Collection::Playlist, ItemId::provider("empty"), empty),

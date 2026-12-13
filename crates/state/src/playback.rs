@@ -5952,8 +5952,9 @@ impl Playback {
                 let artist_pages = crate::artist_cache::forget(Some(
                     crate::artist_cache::Scope::of(provider, &account),
                 ));
+                let clear = vault.shelf(provider).within(account).defer_cache_clear();
                 self.remove(cx, move || {
-                    vault.shelf(provider).within(account).forget_cache();
+                    clear();
                     pages();
                     artist_pages();
                 });
@@ -6069,6 +6070,19 @@ impl Playback {
             true => engine.plays_offline(&track) && crate::downloads::downloaded(id, cx),
             false => engine.plays_offline(&track),
         }
+    }
+
+    /// Retry a delayed release only once the engine can inspect the unlocked shelf.
+    pub(crate) fn release_confirmed(&self, id: &str) -> bool {
+        let Some(engine) = self.engine.as_deref().filter(|_| self.vault.unlocked()) else {
+            return false;
+        };
+        let track = TrackId::Provider(id.to_owned());
+        if engine.downloaded(&track) {
+            engine.discard(&track);
+            return false;
+        }
+        true
     }
 
     /// Removes the download of a streaming track.

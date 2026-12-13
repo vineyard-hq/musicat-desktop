@@ -108,6 +108,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Signing back in during cleanup no longer lets you play audio awaiting removal.
+- Clear Cache and Remove All hide the selected account’s old audio while cleanup runs.
+- Removing a downloaded playlist during startup now finishes releasing its songs after a restart.
 - Musicat lets you know when to retry a download requested during Remove All.
 - Removing a downloaded playlist keeps songs you downloaded separately while the list was loading.
 - Songs downloaded again while the list reloads stay available offline after restarting Musicat.

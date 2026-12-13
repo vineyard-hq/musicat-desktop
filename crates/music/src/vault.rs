@@ -130,6 +130,7 @@ pub struct Vault {
     unlocking_key: Mutex<()>,
     /// Shelves still subject to a replayable clear, keyed by cleanup request.
     audio_pauses: Mutex<HashMap<PathBuf, AudioPause>>,
+    cache_clears: Mutex<HashMap<(&'static str, String), usize>>,
     /// Turns true once the vault has its key or will not get one this session.
     settled: watch::Sender<bool>,
     /// What the cache takes on disk, once a sweep has counted it.
@@ -168,6 +169,27 @@ impl fmt::Debug for Vault {
     }
 }
 
+/// Keeps a scoped cache hidden from the moment Clear is requested through worker completion.
+struct CacheClear(Shelf);
+
+impl Drop for CacheClear {
+    fn drop(&mut self) {
+        let mut clears = self
+            .0
+            .vault
+            .cache_clears
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        let key = (self.0.provider, self.0.scope.clone());
+        if let Some(count) = clears.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                clears.remove(&key);
+            }
+        }
+    }
+}
+
 /// A sign-out blocks both stores until the cache and downloads detach in turn.
 struct AudioPause {
     cache: bool,
@@ -187,6 +209,7 @@ impl Vault {
             owed: Mutex::new(0),
             unlocking_key: Mutex::new(()),
             audio_pauses: Mutex::default(),
+            cache_clears: Mutex::default(),
             settled: watch::Sender::new(false),
             used: Mutex::new(None),
             wanted: Mutex::new(HashMap::new()),
@@ -377,8 +400,13 @@ impl Vault {
                     return Ok(());
                 }
                 fs::remove_file(list)?;
-                #[cfg(unix)]
-                File::open(base)?.sync_all()?;
+            }
+            // A previous attempt may have unlinked the list but failed to sync the directory.
+            #[cfg(unix)]
+            match File::open(base) {
+                Ok(dir) => dir.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
@@ -386,7 +414,13 @@ impl Vault {
 
     /// Hide the old audio from a returning session immediately, even before the worker
     /// starts. Retrying the download phase must not pause a fresh cache again.
-    pub fn pause_audio(&self, request: &Path, provider: &'static str, accounts: &[String]) {
+    pub fn pause_audio(
+        &self,
+        request: &Path,
+        provider: &'static str,
+        accounts: &[String],
+        cache: bool,
+    ) {
         self.audio_pauses
             .lock()
             .unwrap_or_else(|held| held.into_inner())
@@ -394,7 +428,7 @@ impl Vault {
             .or_insert_with(|| AudioPause {
                 provider,
                 accounts: accounts.to_vec(),
-                cache: true,
+                cache,
             });
     }
 
@@ -901,6 +935,16 @@ impl Shelf {
     }
 
     fn paused(&self, place: Place) -> bool {
+        if place == Place::Cache
+            && self
+                .vault
+                .cache_clears
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .contains_key(&(self.provider, self.scope.clone()))
+        {
+            return true;
+        }
         self.vault
             .audio_pauses
             .lock()
@@ -911,6 +955,22 @@ impl Shelf {
                     && pause.provider == self.provider
                     && pause.accounts.contains(&self.scope)
             })
+    }
+
+    /// Hide the old cache immediately and return its blocking cleanup for a worker.
+    pub fn defer_cache_clear(self) -> impl FnOnce() + Send + 'static {
+        *self
+            .vault
+            .cache_clears
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .entry((self.provider, self.scope.clone()))
+            .or_default() += 1;
+        let clear = CacheClear(self);
+        move || {
+            clear.0.forget_cache();
+            drop(clear);
+        }
     }
 
     /// Removes what this shelf cached, for its own scope alone, and at once refuses what its
@@ -2550,6 +2610,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_cache_clears_hide_only_the_selected_cache() {
+        let (_dir, vault) = unlocked_vault();
+        let a = vault.shelf(PROVIDER).within("a");
+        let b = vault.shelf(PROVIDER).within("b");
+        for shelf in [&a, &b] {
+            keep_cached(shelf, "cached", "best", b"facts", b"cached").await;
+        }
+        keep_download(&a, "pinned", "best", b"facts", b"pinned").await;
+        let first = a.clone().defer_cache_clear();
+        let second = a.clone().defer_cache_clear();
+        assert!(a.find("cached", "best").await.is_none());
+        assert!(b.find("cached", "best").await.is_some());
+        assert!(a.open_pinned("pinned").is_some());
+        first();
+        assert!(a.cache_paused());
+        second();
+        assert!(!a.cache_paused());
+        assert!(a.find("cached", "best").await.is_none());
+    }
+
+    #[tokio::test]
     async fn returning_owner_cannot_open_attached_audio_while_sign_out_waits() {
         let (_dir, vault) = unlocked_vault();
         for owner in ["a", "b"] {
@@ -2558,7 +2639,7 @@ mod tests {
             keep_download(&shelf, "pinned", "best", b"facts", b"pinned").await;
         }
         let request = Path::new("logout");
-        vault.pause_audio(request, PROVIDER, &["a".into()]);
+        vault.pause_audio(request, PROVIDER, &["a".into()], true);
         let a = vault.shelf(PROVIDER).within("a");
         let b = vault.shelf(PROVIDER).within("b");
         assert!(!a.caches("cached", "best") && !a.may_hold("pinned"));
@@ -2570,7 +2651,7 @@ mod tests {
 
         a.try_forget_cache().unwrap();
         vault.resume_caches(request);
-        vault.pause_audio(request, PROVIDER, &["a".into()]);
+        vault.pause_audio(request, PROVIDER, &["a".into()], true);
         keep_cached(&a, "fresh", "best", b"facts", b"new").await;
         assert!(a.find("fresh", "best").await.is_some());
         assert!(a.open_pinned("pinned").is_none());
@@ -2595,7 +2676,7 @@ mod tests {
                 .is_some()
         };
         for request in ["first", "second"] {
-            vault.pause_audio(Path::new(request), PROVIDER, &["a".into()]);
+            vault.pause_audio(Path::new(request), PROVIDER, &["a".into()], true);
         }
         vault.resume_caches(Path::new("first"));
         assert!(!can_cache(&a));

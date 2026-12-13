@@ -111,6 +111,11 @@ const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS downloads_provider_added
         ON downloads (provider, added_at);
+    CREATE TABLE IF NOT EXISTS pending_download_releases (
+        provider TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        PRIMARY KEY (provider, track_id)
+    );
     CREATE TABLE IF NOT EXISTS downloaded_sets (
         provider TEXT NOT NULL,
         kind TEXT NOT NULL,
