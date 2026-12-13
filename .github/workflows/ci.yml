@@ -20,6 +20,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # A pull request event handled after the merge resolves github.ref to the base branch, so
 # grouping by ref would let a late PR run and a push to main cancel each other. The PR number
 # keeps the two apart. A new push to a pull request supersedes its last run, but a push to main
@@ -310,8 +313,6 @@ jobs:
   audit:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    permissions:
-      contents: read
     uses: ./.github/workflows/audit.yml
 
   # The one check main's branch rules require. It passes when every dependency passed or was
