@@ -284,6 +284,9 @@ pub struct Removed<O> {
     entry: Entry<O>,
     index: usize,
     batch: u64,
+    /// The rebuild generation when this removal happened, to distinguish later regenerated
+    /// replays from distinct rows that already coexisted in the queue.
+    generation: u64,
     /// The revision when this removal happened, to detect later consumption of a replacement.
     revision: u64,
     /// Whether the track came out of the queue history rather than what is still to come.
@@ -574,6 +577,9 @@ pub struct Order<O> {
     station_generation: u64,
     /// Counts the times the suggestions were replaced or dropped.
     suggested: u64,
+    /// Counts the times upcoming was rebuilt from `source`, so Undo only deduplicates
+    /// replacements created by a later rebuild rather than distinct rows from one snapshot.
+    generation: u64,
     /// The revision when an occurrence of a source entry was last moved from upcoming to current
     /// or past.
     consumed: HashMap<String, u64>,
@@ -593,6 +599,7 @@ impl<O: Clone + PartialEq> Order<O> {
             generation: 0,
             station_generation: 0,
             suggested: 0,
+            generation: 0,
             consumed: HashMap::new(),
         }
     }
@@ -627,6 +634,7 @@ impl<O: Clone + PartialEq> Order<O> {
     /// on again reshuffles the whole queue. Unshuffling queues every song the collection lacks
     /// by hand again, ahead of the collection.
     fn reorder(&mut self) {
+        self.generation += 1;
         let shuffle = self.shuffle;
         let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
         let mut suggested = VecDeque::new();
@@ -731,6 +739,7 @@ impl<O: Clone + PartialEq> Order<O> {
             entry.manual = true;
         }
         self.suggested += 1;
+        self.generation += 1;
         self.consumed.clear();
         if let Some(origin) = resume.origin {
             self.past
@@ -768,6 +777,7 @@ impl<O: Clone + PartialEq> Order<O> {
     pub fn empty(&mut self) {
         self.suggested += 1;
         self.bump_generation();
+        self.generation += 1;
         self.consumed.clear();
         if sift(
             &mut self.past,
@@ -1118,6 +1128,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let mut removed = Vec::new();
         let mut kept = 0;
         let batch = self.suggested;
+        let generation = self.generation;
         let revision = self.revision.wrapping_add(1);
         self.upcoming.retain(|entry| {
             if entry.kind == QueueKind::Suggested {
@@ -1128,6 +1139,7 @@ impl<O: Clone + PartialEq> Order<O> {
                 entry: entry.clone(),
                 index: kept,
                 batch,
+                generation,
                 revision,
                 played: false,
             });
@@ -1192,6 +1204,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let mut past = entries;
         self.upcoming = past.split_off(index + 1).into();
         self.suggested += 1;
+        self.generation += 1;
         self.current = past.pop();
         let listening =
             crate::live::ListenMode::of(self.current.as_ref().map(|entry| entry.track.as_ref()));
@@ -1216,6 +1229,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let mut past = source;
         self.upcoming = past.split_off(split).into();
         self.suggested += 1;
+        self.generation += 1;
         if self.shuffle {
             self.reorder();
             past.clear();
@@ -1544,6 +1558,7 @@ impl<O: Clone + PartialEq> Order<O> {
             entry,
             index,
             batch: self.suggested,
+            generation: self.generation,
             revision: self.revision,
             played,
         })
@@ -1551,7 +1566,7 @@ impl<O: Clone + PartialEq> Order<O> {
 
     /// Whether an upcoming removal can still be put back without duplicating an occurrence that
     /// was already consumed after it was removed.
-    fn can_restore_upcoming(&self, taken: &Removed<O>) -> bool {
+    fn can_restore_upcoming(&self, taken: &Removed<O>, heard: &HashSet<&str>) -> bool {
         if taken.played
             || (taken.entry.kind == QueueKind::Suggested && taken.batch != self.suggested)
         {
@@ -1565,11 +1580,7 @@ impl<O: Clone + PartialEq> Order<O> {
         {
             return false;
         }
-        !self
-            .past
-            .iter()
-            .chain(&self.current)
-            .any(|seen| seen.uid == taken.entry.uid)
+        !heard.contains(taken.entry.uid.as_str())
     }
 
     /// Restores removals newest first, clamping positions to today's queue. Occurrences already
@@ -1586,23 +1597,36 @@ impl<O: Clone + PartialEq> Order<O> {
         removed: Vec<Removed<O>>,
         exclude: impl Fn(QueueEntry<'_, O>) -> bool,
     ) {
-        let eligible: Vec<bool> = removed
-            .iter()
-            .map(|taken| !exclude(taken.entry.view()) && self.can_restore_upcoming(taken))
-            .collect();
-        // A reset or shuffle may have restored the same occurrence already, possibly under a
-        // fresh replay uid. Source identities distinguish those from separate additions of the
-        // same song.
-        let restoring: HashSet<&str> = removed
-            .iter()
-            .zip(&eligible)
-            .filter_map(|(taken, &ok)| ok.then_some(taken.entry.source_uid()))
-            .collect();
         let before_upcoming = self.upcoming.len();
-        self.upcoming
-            .retain(|entry| !restoring.contains(entry.source_uid()));
+        let heard: HashSet<&str> = self
+            .past
+            .iter()
+            .chain(&self.current)
+            .map(|entry| entry.uid.as_str())
+            .collect();
+        // Prefer the newest rebuild for each source, keeping every distinct row that
+        // coexisted there. A history selection can line up both an original and its replay.
+        let mut sources = HashMap::with_capacity(removed.len());
+        let mut restoring = HashSet::with_capacity(removed.len());
+        let mut eligible = vec![false; removed.len()];
+        for (taken, ok) in removed.iter().zip(&mut eligible).rev() {
+            if exclude(taken.entry.view()) || !self.can_restore_upcoming(taken, &heard) {
+                continue;
+            }
+            let newest = sources
+                .entry(taken.entry.source_uid())
+                .or_insert(taken.generation);
+            *ok = *newest == taken.generation && restoring.insert(taken.entry.uid.as_str());
+        }
+        // Only a rebuild can recreate a removed occurrence under a fresh row UID.
+        self.upcoming.retain(|entry| {
+            !restoring.contains(entry.uid.as_str())
+                && sources
+                    .get(entry.source_uid())
+                    .is_none_or(|&generation| generation == self.generation)
+        });
+        self.upcoming.reserve(restoring.len());
         let mut changed = self.upcoming.len() != before_upcoming;
-        drop(restoring);
         for (
             Removed {
                 mut entry,
@@ -1624,12 +1648,7 @@ impl<O: Clone + PartialEq> Order<O> {
                 }
                 continue;
             }
-            if !ok
-                || self
-                    .upcoming
-                    .iter()
-                    .any(|queued| queued.source_uid() == entry.source_uid())
-            {
+            if !ok {
                 continue;
             }
             self.upcoming.insert(index.min(self.upcoming.len()), entry);
@@ -2778,5 +2797,136 @@ mod tests {
         order.put_back(vec![removed]);
 
         assert!(!ids(&order.upcoming).contains(&"a".to_owned()));
+    }
+
+    #[test]
+    fn clear_and_undo_restores_original_and_replay_from_the_same_snapshot() {
+        let mut order = super::Order::new(false);
+        order.start(["x", "a", "b"].map(track).to_vec(), 2, Some(()));
+        order.set_shuffle(true);
+        order.select(super::QueuePosition::Past(0));
+
+        assert_eq!(order.current().unwrap().name, "x");
+        let before_names = ids(&order.upcoming);
+        let before_uids: Vec<String> = order
+            .upcoming
+            .iter()
+            .map(|entry| entry.uid.clone())
+            .collect();
+        let a_rows: Vec<&Entry<()>> = order
+            .upcoming
+            .iter()
+            .filter(|entry| entry.track.name == "a")
+            .collect();
+        assert_eq!(a_rows.len(), 2);
+        assert_ne!(a_rows[0].uid, a_rows[1].uid);
+        assert_eq!(a_rows[0].source_uid(), a_rows[1].source_uid());
+
+        let removed = order.clear_upcoming();
+        assert!(order.upcoming.is_empty());
+
+        order.put_back(removed);
+        assert_eq!(ids(&order.upcoming), before_names);
+        assert_eq!(
+            order
+                .upcoming
+                .iter()
+                .map(|entry| entry.uid.as_str())
+                .collect::<Vec<_>>(),
+            before_uids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        // Removing only the original row and undoing keeps the coexisting replay intact.
+        let original = order.remove(super::QueuePosition::Upcoming(0)).unwrap();
+        order.put_back(vec![original]);
+        assert_eq!(ids(&order.upcoming), before_names);
+        assert_eq!(
+            order
+                .upcoming
+                .iter()
+                .map(|entry| entry.uid.as_str())
+                .collect::<Vec<_>>(),
+            before_uids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        // Toggling shuffle after Clear still reconciles regenerated rows without duplicating them.
+        let removed = order.clear_upcoming();
+        order.set_shuffle(false);
+        order.set_shuffle(true);
+        order.put_back(removed);
+        assert_eq!(ids(&order.upcoming), before_names);
+        assert_eq!(
+            order
+                .upcoming
+                .iter()
+                .map(|entry| entry.uid.as_str())
+                .collect::<Vec<_>>(),
+            before_uids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn undo_deduplicates_replays_removed_across_shuffle_rebuilds() {
+        let mut order = super::Order::new(false);
+        order.start(["a", "b", "c"].map(track).to_vec(), 1, Some(()));
+        order.set_shuffle(true);
+
+        let replay = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.replay_of.is_some())
+            .unwrap();
+        let first = order
+            .remove(super::QueuePosition::Upcoming(replay))
+            .unwrap();
+
+        order.set_shuffle(false);
+        order.set_shuffle(true);
+        let regenerated = order
+            .upcoming
+            .iter()
+            .position(|entry| entry.replay_of.is_some())
+            .unwrap();
+        let regenerated_uid = order.upcoming[regenerated].uid.clone();
+        let second = order
+            .remove(super::QueuePosition::Upcoming(regenerated))
+            .unwrap();
+
+        order.put_back(vec![first, second]);
+
+        let restored: Vec<&Entry<()>> = order
+            .upcoming
+            .iter()
+            .filter(|entry| entry.track.name == "a")
+            .collect();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].uid, regenerated_uid);
+
+        order.set_shuffle(false);
+        assert_eq!(ids(&order.upcoming), ["c"]);
+    }
+
+    #[test]
+    fn clear_and_undo_restores_large_queue_in_order() {
+        let mut order = super::Order::<()>::new(false);
+        let tracks: Vec<Track> = (0..=20_000)
+            .map(|index| track(&index.to_string()))
+            .collect();
+        order.start(tracks, 0, None);
+        assert_eq!(order.upcoming.len(), 20_000);
+
+        let removed = order.clear_upcoming();
+        assert_eq!(removed.len(), 20_000);
+        assert!(order.upcoming.is_empty());
+
+        order.put_back(removed);
+        assert_eq!(order.upcoming.len(), 20_000);
+        assert!(
+            order
+                .upcoming
+                .iter()
+                .enumerate()
+                .all(|(index, entry)| entry.track.name == (index + 1).to_string())
+        );
     }
 }
