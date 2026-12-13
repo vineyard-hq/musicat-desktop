@@ -192,14 +192,20 @@ mod tests {
     /// values.
     #[test]
     fn utc_millis_round_trips_and_rejects_invalid_timestamps() {
-        assert_eq!(format_utc_millis(0).as_deref(), Some("1970-01-01T00:00:00.000Z"));
+        assert_eq!(
+            format_utc_millis(0).as_deref(),
+            Some("1970-01-01T00:00:00.000Z")
+        );
         assert_eq!(parse_utc_millis("1970-01-01T00:00:00.000Z"), Some(0));
 
         let sample = 1_797_119_101_045;
         let iso = format_utc_millis(sample).unwrap();
         assert_eq!(iso, "2026-12-12T23:45:01.045Z");
         assert_eq!(parse_utc_millis(&iso), Some(sample));
-        assert_eq!(parse_utc_millis("2026-12-12T20:45:01.045-03:00"), Some(sample));
+        assert_eq!(
+            parse_utc_millis("2026-12-12T20:45:01.045-03:00"),
+            Some(sample)
+        );
 
         for bad in [
             "",

@@ -409,7 +409,7 @@ impl History {
                             plays = loaded.entries;
                         } else {
                             plays.extend(loaded.entries);
-                            plays.sort_by(|a, b| b.played_at_ms.cmp(&a.played_at_ms));
+                            plays.sort_by_key(|a| std::cmp::Reverse(a.played_at_ms));
                         }
                         dedupe_entries(&mut plays);
                         let entries = match mode {

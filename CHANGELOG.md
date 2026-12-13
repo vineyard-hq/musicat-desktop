@@ -11,8 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Sign in to Musicat in your browser and stay signed in between launches.
-- Sync up to 5,000 recent listening history plays and offer to continue your queue and playback position across Musicat devices.
-- Turn Sync playback and history on or off for this device under Settings → Account.
+- Sync recent listening history and resume playback across Musicat devices.
+- Turn Sync playback and history on or off per device in Settings → Account.
 - Album and playlist pages show their blurred cover behind the header.
 - Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
 - Open Profile from the account menu to edit your details and arrange listening cards. Changes last until you quit. Friends and requests are a demo.

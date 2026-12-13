@@ -130,18 +130,11 @@ impl SyncApi {
         refuse: fn(StatusCode, Refusal) -> anyhow::Error,
         context: &'static str,
     ) -> Result<T> {
-        self.0
-            .send_refusing(request, refuse)
-            .await
-            .context(context)
+        self.0.send_refusing(request, refuse).await.context(context)
     }
 
     /// Sends a history mutation and validates the returned positive generation.
-    async fn send_generation(
-        &self,
-        request: RequestBuilder,
-        context: &'static str,
-    ) -> Result<u64> {
+    async fn send_generation(&self, request: RequestBuilder, context: &'static str) -> Result<u64> {
         let response: GenerationResponse = self.send(request, history_refused, context).await?;
         check_i32(response.generation, 1, "history generation").map(u64::from)
     }
@@ -507,8 +500,18 @@ fn is_public_host(host: &str) -> bool {
 /// Whether a URL query parameter name commonly carries a credential, token or session secret.
 fn is_secret_query_key(key: &str) -> bool {
     const NEEDLES: &[&str] = &[
-        "token", "secret", "password", "apikey", "api_key", "api-key", "cookie", "session",
-        "credential", "bearer", "signature", "authorization",
+        "token",
+        "secret",
+        "password",
+        "apikey",
+        "api_key",
+        "api-key",
+        "cookie",
+        "session",
+        "credential",
+        "bearer",
+        "signature",
+        "authorization",
     ];
     let lower = key.to_ascii_lowercase();
     matches!(
@@ -700,8 +703,8 @@ mod tests {
     /// [`StaleHistory`].
     #[tokio::test]
     async fn history_routes_round_trip_and_surface_typed_stale_conflict() {
-        let valid_wire = serde_json::to_value(sync_song(&catalog_track("aaaaaaaaaaa")).unwrap())
-            .unwrap();
+        let valid_wire =
+            serde_json::to_value(sync_song(&catalog_track("aaaaaaaaaaa")).unwrap()).unwrap();
         let server = FakeServer::start(vec![
             (
                 "200 OK",
@@ -730,7 +733,10 @@ mod tests {
         assert_eq!(snapshot.items[0].id, ENTRY_ID);
         assert_eq!(snapshot.items[0].played_at_ms, PLAYED_AT_MS);
         assert_eq!(snapshot.items[0].track.added_at, Some(PLAYED_AT_MS / 1_000));
-        assert_eq!(&*snapshot.items[0].track.artists, "Tyler, The Creator & Guest");
+        assert_eq!(
+            &*snapshot.items[0].track.artists,
+            "Tyler, The Creator & Guest"
+        );
 
         let entry = HistoryEntry {
             id: ENTRY_ID.to_owned(),
@@ -740,19 +746,41 @@ mod tests {
                 ..catalog_track("aaaaaaaaaaa")
             },
         };
-        assert_eq!(api.push_history(4, std::slice::from_ref(&entry)).await.unwrap(), 5);
-        let stale = api.push_history(4, std::slice::from_ref(&entry)).await.unwrap_err();
+        assert_eq!(
+            api.push_history(4, std::slice::from_ref(&entry))
+                .await
+                .unwrap(),
+            5
+        );
+        let stale = api
+            .push_history(4, std::slice::from_ref(&entry))
+            .await
+            .unwrap_err();
         assert!(StaleHistory::of(&stale) && !StalePlayback::of(&stale));
-        assert_eq!(api.delete_history_entry(&ENTRY_ID.to_ascii_uppercase()).await.unwrap(), 6);
+        assert_eq!(
+            api.delete_history_entry(&ENTRY_ID.to_ascii_uppercase())
+                .await
+                .unwrap(),
+            6
+        );
         assert_eq!(api.clear_history().await.unwrap(), 7);
 
         let requests = server.requests();
         assert_eq!(requests.len(), 5);
-        assert_eq!(requests[0].authorization.as_deref(), Some("Bearer access-sync"));
-        assert_eq!((requests[0].method.as_str(), requests[0].path.as_str()), ("GET", "/history"));
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer access-sync")
+        );
+        assert_eq!(
+            (requests[0].method.as_str(), requests[0].path.as_str()),
+            ("GET", "/history")
+        );
         let pushed: Value = serde_json::from_str(&requests[1].body).unwrap();
         assert_eq!(
-            (pushed["generation"].as_u64(), pushed["items"][0]["id"].as_str()),
+            (
+                pushed["generation"].as_u64(),
+                pushed["items"][0]["id"].as_str()
+            ),
             (Some(4), Some(ENTRY_ID))
         );
         assert_eq!(pushed["items"][0]["played_at"], PLAYED_AT_ISO);
@@ -762,7 +790,10 @@ mod tests {
             (requests[3].method.as_str(), requests[3].path.as_str()),
             ("DELETE", format!("/history/{ENTRY_ID}").as_str())
         );
-        assert_eq!((requests[4].method.as_str(), requests[4].path.as_str()), ("DELETE", "/history"));
+        assert_eq!(
+            (requests[4].method.as_str(), requests[4].path.as_str()),
+            ("DELETE", "/history")
+        );
     }
 
     /// Playback read, write and patch round-trip over HTTP and surface 409 as typed
@@ -823,13 +854,27 @@ mod tests {
         assert_eq!(api.patch_playback(&progress).await.unwrap(), 2);
         let stale_put = api.put_playback(&write).await.unwrap_err();
         assert!(StalePlayback::of(&stale_put) && !StaleHistory::of(&stale_put));
-        assert!(StalePlayback::of(&api.patch_playback(&progress).await.unwrap_err()));
+        assert!(StalePlayback::of(
+            &api.patch_playback(&progress).await.unwrap_err()
+        ));
 
         let requests = server.requests();
         assert_eq!(requests.len(), 6);
         let put_body: Value = serde_json::from_str(&requests[1].body).unwrap();
-        assert_eq!((put_body["device_id"].as_str(), put_body["base_revision"].as_u64()), (Some(DEVICE_ID), Some(0)));
-        assert_eq!((put_body["position_ms"].as_u64(), put_body["current"]["provider_id"].as_str()), (Some(42_500), Some("aaaaaaaaaaa")));
+        assert_eq!(
+            (
+                put_body["device_id"].as_str(),
+                put_body["base_revision"].as_u64()
+            ),
+            (Some(DEVICE_ID), Some(0))
+        );
+        assert_eq!(
+            (
+                put_body["position_ms"].as_u64(),
+                put_body["current"]["provider_id"].as_str()
+            ),
+            (Some(42_500), Some("aaaaaaaaaaa"))
+        );
         let patch_body: Value = serde_json::from_str(&requests[3].body).unwrap();
         assert_eq!(
             patch_body,
@@ -865,8 +910,20 @@ mod tests {
             (over_i32, vec![entry.clone()]),
             (1, Vec::new()),
             (1, vec![entry.clone(); HISTORY_BATCH_LIMIT + 1]),
-            (1, vec![HistoryEntry { id: "../me".to_owned(), ..entry.clone() }]),
-            (1, vec![HistoryEntry { played_at_ms: -1, ..entry.clone() }]),
+            (
+                1,
+                vec![HistoryEntry {
+                    id: "../me".to_owned(),
+                    ..entry.clone()
+                }],
+            ),
+            (
+                1,
+                vec![HistoryEntry {
+                    played_at_ms: -1,
+                    ..entry.clone()
+                }],
+            ),
         ];
         for (generation, items) in bad_pushes {
             assert!(api.push_history(generation, &items).await.is_err());
@@ -874,25 +931,55 @@ mod tests {
         assert!(api.delete_history_entry("../me").await.is_err());
 
         let mut bad_writes = vec![
-            PlaybackWrite { device_id: "not-a-uuid".to_owned(), ..base_write.clone() },
-            PlaybackWrite { base_revision: over_i32, ..base_write.clone() },
-            PlaybackWrite { past: vec![valid.clone(); PLAYBACK_PAST_LIMIT + 1], ..base_write.clone() },
-            PlaybackWrite { upcoming: vec![valid.clone(); PLAYBACK_UPCOMING_LIMIT + 1], ..base_write.clone() },
+            PlaybackWrite {
+                device_id: "not-a-uuid".to_owned(),
+                ..base_write.clone()
+            },
+            PlaybackWrite {
+                base_revision: over_i32,
+                ..base_write.clone()
+            },
+            PlaybackWrite {
+                past: vec![valid.clone(); PLAYBACK_PAST_LIMIT + 1],
+                ..base_write.clone()
+            },
+            PlaybackWrite {
+                upcoming: vec![valid.clone(); PLAYBACK_UPCOMING_LIMIT + 1],
+                ..base_write.clone()
+            },
         ];
         for bad_id in [
             TrackId::Local("/home/user/track.flac".into()),
             TrackId::Station("https://radio.example/live".to_owned()),
             TrackId::outside("spotify", "aaaaaaaaaaa"),
         ] {
-            let track = Track { id: Some(bad_id), ..valid.clone() };
+            let track = Track {
+                id: Some(bad_id),
+                ..valid.clone()
+            };
             assert!(
-                api.push_history(1, &[HistoryEntry { track: track.clone(), ..entry.clone() }])
-                    .await
-                    .is_err()
+                api.push_history(
+                    1,
+                    &[HistoryEntry {
+                        track: track.clone(),
+                        ..entry.clone()
+                    }]
+                )
+                .await
+                .is_err()
             );
-            bad_writes.push(PlaybackWrite { current: track.clone(), ..base_write.clone() });
-            bad_writes.push(PlaybackWrite { past: vec![track.clone()], ..base_write.clone() });
-            bad_writes.push(PlaybackWrite { upcoming: vec![track], ..base_write.clone() });
+            bad_writes.push(PlaybackWrite {
+                current: track.clone(),
+                ..base_write.clone()
+            });
+            bad_writes.push(PlaybackWrite {
+                past: vec![track.clone()],
+                ..base_write.clone()
+            });
+            bad_writes.push(PlaybackWrite {
+                upcoming: vec![track],
+                ..base_write.clone()
+            });
         }
         for write in bad_writes {
             assert!(api.put_playback(&write).await.is_err());
@@ -910,7 +997,10 @@ mod tests {
         assert!(disabled.history().await.is_err());
         assert!(disabled.clear_history().await.is_err());
         assert!(disabled.playback().await.is_err());
-        assert!(server.requests().is_empty(), "nothing should have been sent");
+        assert!(
+            server.requests().is_empty(),
+            "nothing should have been sent"
+        );
     }
 
     /// 401 marks the shared client rejected with credential failure, 429 surfaces [`Throttled`],
@@ -926,7 +1016,13 @@ mod tests {
         let api = SyncApi::new(client.clone());
 
         assert!(client.alive());
-        assert!(api.history().await.unwrap_err().downcast_ref::<Throttled>().is_some());
+        assert!(
+            api.history()
+                .await
+                .unwrap_err()
+                .downcast_ref::<Throttled>()
+                .is_some()
+        );
         assert!(client.alive());
 
         let rejected = api.playback().await.unwrap_err();
@@ -938,7 +1034,9 @@ mod tests {
 
         for bad_gen in [0u64, i32::MAX as u64 + 1] {
             server.enqueue("200 OK", json!({ "generation": bad_gen, "items": [] }));
-            assert!(!StaleHistory::of(&server.sync().history().await.unwrap_err()));
+            assert!(!StaleHistory::of(
+                &server.sync().history().await.unwrap_err()
+            ));
         }
     }
 
@@ -952,10 +1050,16 @@ mod tests {
             "https://i.ytimg.com/vi/aaaaaaaaaaa/sddefault.jpg?sqp=-oaymwEWCJADEOEB&rs=AMzJL3abc",
             "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj",
         ] {
-            let track = Track { cover: Some(kept.into()), ..catalog_track("aaaaaaaaaaa") };
+            let track = Track {
+                cover: Some(kept.into()),
+                ..catalog_track("aaaaaaaaaaa")
+            };
             let encoded = sync_song(&track).unwrap();
             assert_eq!(encoded.artwork_url.as_deref(), Some(kept), "{kept}");
-            assert_eq!(sync_read_track(&encoded, None).unwrap().cover.as_deref(), Some(kept));
+            assert_eq!(
+                sync_read_track(&encoded, None).unwrap().cover.as_deref(),
+                Some(kept)
+            );
         }
 
         for stripped in [
@@ -973,14 +1077,24 @@ mod tests {
             "https://nas.local/art.jpg",
             "https://home.example.com:8096/art.jpg",
         ] {
-            let track = Track { cover: Some(stripped.into()), ..catalog_track("aaaaaaaaaaa") };
+            let track = Track {
+                cover: Some(stripped.into()),
+                ..catalog_track("aaaaaaaaaaa")
+            };
             let mut encoded = sync_song(&track).unwrap();
             assert_eq!(encoded.artwork_url, None, "write should strip {stripped}");
             encoded.artwork_url = Some(stripped.to_owned());
-            assert_eq!(sync_read_track(&encoded, None).unwrap().cover, None, "read {stripped}");
+            assert_eq!(
+                sync_read_track(&encoded, None).unwrap().cover,
+                None,
+                "read {stripped}"
+            );
         }
 
-        assert_eq!(position_ms(Duration::from_millis(u64::MAX)), i32::MAX as u32);
+        assert_eq!(
+            position_ms(Duration::from_millis(u64::MAX)),
+            i32::MAX as u32
+        );
         let huge_duration = Track {
             duration: Duration::from_millis(i32::MAX as u64 + 1),
             ..catalog_track("aaaaaaaaaaa")
@@ -1004,7 +1118,10 @@ mod tests {
             name: "\"\\한".repeat(TITLE_LENGTH),
             artists: "한\"".repeat(TITLE_LENGTH).into(),
             artist_refs: vec![
-                credit(&"한\\\"".repeat(ARTIST_LENGTH), Some(ItemId::provider(CHANNEL)));
+                credit(
+                    &"한\\\"".repeat(ARTIST_LENGTH),
+                    Some(ItemId::provider(CHANNEL))
+                );
                 ARTISTS
             ]
             .into(),
