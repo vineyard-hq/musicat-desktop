@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, Weak};
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
-    FileDeletion, PlaylistArrival, PlaylistCovers, PlaylistFiles, PlaylistOrder, TagEditing,
+    FileDeletion, PlaylistArrival, PlaylistCovers, PlaylistFiles, PlaylistMigrations,
+    PlaylistOrder, TagEditing,
 };
 use music::{
     Arrival, Catalog, Features, InputSource, MusicProvider, PlaybackFactory, PromptSink,
@@ -106,6 +107,7 @@ impl LocalProvider {
             // it went into a playlist, but a playlist only ever grows at its end.
             features: Features::default()
                 .with::<dyn PlaylistCovers>(client.clone())
+                .with::<dyn PlaylistMigrations>(client.clone())
                 .with::<dyn PlaylistOrder>(client.clone())
                 .with::<dyn TagEditing>(client.clone())
                 .with::<dyn FileDeletion>(client.clone())

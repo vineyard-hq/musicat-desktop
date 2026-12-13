@@ -178,6 +178,14 @@ pub async fn current_cover<A: MusicApi + ?Sized>(api: &A, playlist_id: &str) -> 
         .and_then(|detail| detail.playlist.cover)
 }
 
+/// The provider rewrites stored playlist rows when tracks move, and records which playlists
+/// actually migrated each old track id instead of dropping it on collision with an existing row.
+pub trait PlaylistMigrations: Send + Sync {
+    /// The track id `track` actually migrated to in `playlist_id`, or `None` when `playlist_id`
+    /// kept a pre-existing target row or did not migrate `track`.
+    fn migrated_playlist_track(&self, playlist_id: &str, track: &TrackId) -> Option<TrackId>;
+}
+
 /// The listener can move tracks within an owned playlist, and the provider keeps the order.
 #[async_trait]
 pub trait PlaylistOrder: Send + Sync {
@@ -744,6 +752,7 @@ impl Feature for dyn EditorsPicks {}
 impl Feature for dyn ShelfPages {}
 impl Feature for dyn Pins {}
 impl Feature for dyn PlaylistCovers {}
+impl Feature for dyn PlaylistMigrations {}
 impl Feature for dyn PlaylistOrder {}
 impl Feature for dyn OutsideInPlaylists {}
 impl Feature for dyn SongFavorites {}

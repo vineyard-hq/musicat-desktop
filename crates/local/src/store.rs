@@ -40,6 +40,14 @@ impl Starred {
     }
 }
 
+/// One exact track move applied during [`Store::reconcile`], with the playlists whose stored row
+/// actually updated to the new track id rather than colliding with an existing row.
+pub struct TrackMigration {
+    pub from: String,
+    pub to: String,
+    pub playlists: HashSet<String>,
+}
+
 pub struct Store {
     database: Database,
 }
@@ -54,15 +62,11 @@ impl Store {
     }
 
     /// Repairs durable references only for exact moves whose old paths are no longer indexed.
-    /// Returns the committed track moves for clients still using the previous paths.
-    pub fn reconcile<'a>(
-        &self,
-        report: &'a ScanReport,
-        tracks: &[Track],
-    ) -> Result<HashMap<&'a str, &'a str>> {
-        let mut moved = HashMap::new();
+    /// Returns each applied track move with the playlists whose stored rows actually migrated.
+    pub fn reconcile(&self, report: &ScanReport, tracks: &[Track]) -> Result<Vec<TrackMigration>> {
+        let mut migrated = Vec::new();
         if report.moved.is_empty() && report.moved_albums.is_empty() {
-            return Ok(moved);
+            return Ok(migrated);
         }
         let ids: HashSet<&TrackId> = tracks
             .iter()
@@ -76,33 +80,56 @@ impl Store {
         let transaction = connection
             .transaction()
             .context("cannot repair moved music references")?;
-        for (from, to) in &report.moved {
-            if ids.contains(&TrackId::from(from.as_str()))
-                || !ids.contains(&TrackId::from(to.as_str()))
-            {
-                continue;
-            }
-            moved.insert(from.as_str(), to.as_str());
-            transaction.execute(
-                "UPDATE OR IGNORE playlist_tracks SET track_id = ?2 WHERE track_id = ?1",
-                params![from, to],
+        {
+            let mut seen = HashSet::new();
+            let mut migrate = transaction.prepare(
+                "UPDATE OR IGNORE playlist_tracks SET track_id = ?2 WHERE track_id = ?1 RETURNING playlist_id",
             )?;
-            transaction.execute("DELETE FROM playlist_tracks WHERE track_id = ?1", [from])?;
-            transaction.execute("INSERT OR IGNORE INTO favorites (track_id, added_at) SELECT ?2, added_at FROM favorites WHERE track_id = ?1", params![from, to])?;
-            transaction.execute("DELETE FROM favorites WHERE track_id = ?1", [from])?;
-            transaction.execute("UPDATE OR REPLACE plays SET track_id = ?2 WHERE provider = 'local' AND track_id = ?1", params![from, to])?;
+            let mut drop_collided =
+                transaction.prepare("DELETE FROM playlist_tracks WHERE track_id = ?1")?;
+            let mut migrate_fav = transaction.prepare(
+                "INSERT OR IGNORE INTO favorites (track_id, added_at) SELECT ?2, added_at FROM favorites WHERE track_id = ?1",
+            )?;
+            let mut drop_fav = transaction.prepare("DELETE FROM favorites WHERE track_id = ?1")?;
+            let mut migrate_plays = transaction.prepare(
+                "UPDATE OR REPLACE plays SET track_id = ?2 WHERE provider = 'local' AND track_id = ?1",
+            )?;
+            // Apply newest moves first so a fresher path migrates before an older alias collides.
+            for (from, to) in report.moved.iter().rev() {
+                if !seen.insert(from.as_str())
+                    || ids.contains(&TrackId::from(from.as_str()))
+                    || !ids.contains(&TrackId::from(to.as_str()))
+                {
+                    continue;
+                }
+                let playlists: HashSet<String> = migrate
+                    .query_map(params![from, to], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                drop_collided.execute([from])?;
+                migrate_fav.execute(params![from, to])?;
+                drop_fav.execute([from])?;
+                migrate_plays.execute(params![from, to])?;
+                migrated.push(TrackMigration {
+                    from: from.clone(),
+                    to: to.clone(),
+                    playlists,
+                });
+            }
         }
         for (from, to) in &report.moved_albums {
             if albums.contains(from.as_str()) || !albums.contains(to.as_str()) {
                 continue;
             }
-            transaction.execute("INSERT OR IGNORE INTO favorite_albums (album_id, added_at) SELECT ?2, added_at FROM favorite_albums WHERE album_id = ?1", params![from, to])?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO favorite_albums (album_id, added_at) SELECT ?2, added_at FROM favorite_albums WHERE album_id = ?1",
+                params![from, to],
+            )?;
             transaction.execute("DELETE FROM favorite_albums WHERE album_id = ?1", [from])?;
         }
         transaction
             .commit()
             .context("cannot commit moved music references")?;
-        Ok(moved)
+        Ok(migrated)
     }
 
     /// Drops a deleted track, under each of its ids, from every playlist and from the favorites,
