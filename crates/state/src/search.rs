@@ -14,6 +14,7 @@ use music::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
+use unicode_normalization::char::decompose_canonical;
 
 use crate::{
     Io, Library, Network, Outside, Peek, RadioStations, Session, SessionEvent, Shelf, Sonora,
@@ -31,6 +32,7 @@ const EXACT: u32 = 100;
 const PREFIX: u32 = 80;
 const WORD: u32 = 60;
 const INSIDE: u32 = 40;
+const LOOSE_PENALTY: u32 = 2;
 const TITLE: u32 = 3;
 const ARTIST: u32 = 2;
 const ALBUM: u32 = 1;
@@ -216,21 +218,110 @@ impl Catalog {
             && self.playlists.is_empty()
             && self.artists.is_empty()
     }
+
+    /// Replaces one category with a streamed preview part.
+    fn apply_part(&mut self, part: SearchPart) {
+        match part {
+            SearchPart::Tracks(rows) => self.tracks = rows,
+            SearchPart::Albums(rows) => self.albums = rows,
+            SearchPart::Artists(rows) => self.artists = rows,
+            SearchPart::Playlists(rows) => self.playlists = rows,
+        }
+    }
+
+    /// Replaces each category that answered and keeps the current rows for any that failed,
+    /// returning the failure messages in category order.
+    fn merge(&mut self, found: Found) -> Vec<String> {
+        let mut trouble = Vec::new();
+        let Catalog {
+            tracks,
+            albums,
+            playlists,
+            artists,
+        } = std::mem::take(self);
+        *self = Catalog {
+            tracks: salvaged(found.tracks, tracks, &mut trouble),
+            albums: salvaged(found.albums, albums, &mut trouble),
+            playlists: salvaged(found.playlists, playlists, &mut trouble),
+            artists: salvaged(found.artists, artists, &mut trouble),
+        };
+        trouble
+    }
 }
 
-/// A typed query lowercased and split into the terms that each have to fit.
+/// One folded query term (or the whole query), paired with its separator-free compact form so
+/// ranking prefers literal folded matches before falling back to punctuation- and
+/// spacing-tolerant word-start matches.
+struct Term {
+    folded: String,
+    compact: String,
+    ascii: bool,
+    single_direct: bool,
+}
+
+impl Term {
+    fn new(raw: &str) -> Self {
+        let mut folded = String::new();
+        fold_into(raw, &mut folded);
+        Self::from_folded(folded)
+    }
+
+    fn from_folded(folded: String) -> Self {
+        let compact: String = folded.chars().filter(|&ch| !is_ignored_char(ch)).collect();
+        let ascii = match compact.is_empty() {
+            true => folded.is_ascii(),
+            false => compact.is_ascii(),
+        };
+        let single_direct = folded == compact && compact.chars().count() == 1;
+        Self {
+            folded,
+            compact,
+            ascii,
+            single_direct,
+        }
+    }
+}
+
+/// A typed query folded and split into the terms that each have to fit.
 struct Query {
-    terms: Vec<String>,
-    whole: String,
+    terms: Vec<Term>,
+    whole: Term,
 }
 
 impl Query {
     fn new(query: &str) -> Self {
-        let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        Self {
-            whole: terms.join(" "),
-            terms,
+        let mut terms: Vec<Term> = query
+            .split_whitespace()
+            .map(Term::new)
+            .filter(|term| !term.folded.is_empty())
+            .collect();
+        let mut whole = String::new();
+        for (at, term) in terms.iter().enumerate() {
+            if at > 0 {
+                whole.push(' ');
+            }
+            whole.push_str(&term.folded);
         }
+        // Keep punctuation in the literal phrase, but don't require a slash in "AC / DC".
+        // Punctuation may itself be a name, as in "!!!".
+        let whole = Term::from_folded(whole);
+        if !whole.compact.is_empty() {
+            terms.retain(|term| !term.compact.is_empty());
+        }
+        Self { whole, terms }
+    }
+
+    /// Whether `name` is an exact match for the whole query under the same case, accent,
+    /// punctuation and spacing rules as ranking.
+    fn exact_artist(&self, name: &str) -> bool {
+        if self.whole.folded.is_empty() {
+            return false;
+        }
+        let mut folded = String::new();
+        fold_into(name, &mut folded);
+        folded == self.whole.folded
+            || (!self.whole.compact.is_empty()
+                && score_compact(&folded, &self.whole.compact) == EXACT)
     }
 }
 
@@ -252,33 +343,22 @@ impl<T> Scored<T> {
     }
 }
 
-/// Buffers that hold the fields of one row trimmed and lowercased, reused from row to row so a
-/// search over the library does not allocate for every field it compares.
+/// Buffers that hold the fields of one row folded, reused from row to row so a search over the
+/// library does not allocate for every field it compares.
 #[derive(Default)]
 struct Folded {
     fields: Vec<String>,
 }
 
 impl Folded {
-    /// Trims and lowercases each of `values` exactly as `str::to_lowercase` would, returning
-    /// them in the same order.
+    /// Folds each of `values` into its reusable buffer, returning them in the same order.
     fn fold<'a>(&mut self, values: impl ExactSizeIterator<Item = &'a str>) -> &[String] {
         let count = values.len();
         if self.fields.len() < count {
             self.fields.resize_with(count, String::new);
         }
         for (value, into) in values.zip(&mut self.fields) {
-            let value = value.trim();
-            into.clear();
-            if value.is_ascii() {
-                into.push_str(value);
-                into.make_ascii_lowercase();
-            } else if value.contains('Σ') {
-                // only a capital sigma lowercases by its place in a word
-                into.push_str(&value.to_lowercase());
-            } else {
-                into.extend(value.chars().flat_map(char::to_lowercase));
-            }
+            fold_into(value, into);
         }
         &self.fields[..count]
     }
@@ -476,10 +556,18 @@ impl Search {
         &self.hits
     }
 
-    /// The title bar's suggestions. Playlists in the library compete for a place as usual.
+    /// The title bar's suggestions. Playlists in the library compete for a place as usual, and an
+    /// unambiguous exact artist query promotes playable songs and albums credited to that artist
+    /// ahead of unrelated catalog hits.
     pub fn quick_hits(&self, limit: usize, cx: &App) -> Vec<Hit> {
         let library = self.library.read(cx);
-        shortlist(&self.hits, limit, |id| library.playlist(id).is_some())
+        let asked = match self.linked.is_some() {
+            true => "",
+            false => self.matching.trim(),
+        };
+        shortlist(&self.hits, limit, asked, &self.catalog.albums, |hit| {
+            in_library(hit, library)
+        })
     }
 
     /// Gives wide-layout columns their early results, excluding a leading hit already shown above.
@@ -505,8 +593,11 @@ impl Search {
         self.loading
     }
 
+    /// A provider failure replaces the results page only if no source has usable matches.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error
+            .as_deref()
+            .filter(|_| !has_matches(&self.hits, &self.sections))
     }
 
     fn forget_results(&mut self) {
@@ -526,15 +617,41 @@ impl Search {
         self.outside_tasks.clear();
     }
 
+    /// Accepts `raw` as the next query, returning the trimmed query when a search should run.
+    /// Changing the query clears the previous query's catalog and served state; retrying the
+    /// same unfinished query keeps its salvaged catalog.
+    fn begin_query(
+        current: &mut String,
+        served: &mut Option<String>,
+        catalog: &mut Catalog,
+        loading: bool,
+        raw: &str,
+    ) -> Option<String> {
+        let query = raw.trim().to_owned();
+        let answered = loading || served.as_deref() == Some(query.as_str());
+        if query == *current && answered {
+            return None;
+        }
+        if query != *current {
+            *served = None;
+            catalog.clear();
+            *current = query.clone();
+        }
+        Some(query)
+    }
+
     /// Debounces text searches and resolves active-provider links into metadata and name searches.
     /// Changing the query cancels pending work and signing out clears the results.
     pub fn ask(&mut self, query: &str, cx: &mut Context<Self>) {
-        let query = query.trim().to_owned();
-        let answered = self.loading || self.served.as_deref() == Some(query.as_str());
-        if query == self.query && answered {
+        let Some(query) = Self::begin_query(
+            &mut self.query,
+            &mut self.served,
+            &mut self.catalog,
+            self.loading,
+            query,
+        ) else {
             return;
-        }
-        self.query = query.clone();
+        };
         self.preview_hits = None;
         self.matching = query.clone();
         self.linked = None;
@@ -653,12 +770,7 @@ impl Search {
                         return false;
                     }
                     let pending = pending.get_or_insert_with(|| this.catalog.clone());
-                    match part {
-                        SearchPart::Tracks(rows) => pending.tracks = rows,
-                        SearchPart::Albums(rows) => pending.albums = rows,
-                        SearchPart::Artists(rows) => pending.artists = rows,
-                        SearchPart::Playlists(rows) => pending.playlists = rows,
-                    }
+                    pending.apply_part(part);
                     let mut hits = this.ranked(pending, cx);
                     if let Some(linked) = &this.linked {
                         hits.retain(|hit| !same_hit(hit, linked));
@@ -686,19 +798,7 @@ impl Search {
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
                 // answered, so asking it again fetches the rest
-                let mut trouble = Vec::new();
-                let Catalog {
-                    tracks,
-                    albums: kept_albums,
-                    playlists: kept_playlists,
-                    artists: kept_artists,
-                } = std::mem::take(&mut this.catalog);
-                this.catalog = Catalog {
-                    tracks: salvaged(found.tracks, tracks, &mut trouble),
-                    albums: salvaged(found.albums, kept_albums, &mut trouble),
-                    playlists: salvaged(found.playlists, kept_playlists, &mut trouble),
-                    artists: salvaged(found.artists, kept_artists, &mut trouble),
-                };
+                let mut trouble = this.catalog.merge(found);
                 match trouble.first() {
                     Some(reason) if !local => Network::failed(reason, cx),
                     Some(_) => {}
@@ -979,25 +1079,135 @@ pub(crate) fn outside_song(
     Some(track)
 }
 
+/// A late outside response can make a search usable even after the account search failed.
+fn has_matches(hits: &[Hit], sections: &[Section]) -> bool {
+    !hits.is_empty()
+        || sections
+            .iter()
+            .any(|section| matches!(&section.answer, Answer::Found(tracks) if !tracks.is_empty()))
+}
+
+/// Whether `hit` belongs to the listener's own library, favorites or saved radio stations.
+fn in_library(hit: &Hit, library: &Library) -> bool {
+    match hit {
+        Hit::Song(track) => track
+            .id
+            .as_ref()
+            .is_some_and(|id| library.track_in_library(id) || library.saved(id)),
+        Hit::Artist(artist) => {
+            artist.saved > 0
+                || artist
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| library.saved_artist(id) || library.artist(id).is_some())
+        }
+        Hit::Album(album) => library.in_library(&album.id) || library.saved_album(&album.id),
+        Hit::Playlist(list) => library.playlist(&list.id).is_some(),
+        Hit::Station(_) => true,
+    }
+}
+
+/// The top artist's id when `hits` leads with an unambiguous exact openable artist for `asked`.
+fn top_exact_artist<'a>(hits: &'a [Hit], asked: &str) -> Option<&'a ItemId> {
+    let Some(Hit::Artist(artist)) = hits.first() else {
+        return None;
+    };
+    let artist_id = artist.id.as_ref()?;
+    let asked = asked.trim();
+    if asked.is_empty() {
+        return None;
+    }
+    let query = Query::new(asked);
+    if query.terms.is_empty() || !query.exact_artist(&artist.name) {
+        return None;
+    }
+    if ambiguous_artist(&hits[1..], artist_id, &query) {
+        return None;
+    }
+    Some(artist_id)
+}
+
+/// Whether `hits` also contains another artist with a different (or missing) id whose name
+/// matches `query` as an exact artist, including distinct local and streaming ids.
+fn ambiguous_artist(hits: &[Hit], artist_id: &ItemId, query: &Query) -> bool {
+    hits.iter().any(|hit| match hit {
+        Hit::Artist(other) => {
+            other.id.as_ref() != Some(artist_id) && query.exact_artist(&other.name)
+        }
+        Hit::Song(track) => has_other_exact_artist(&track.artist_refs, artist_id, query),
+        Hit::Album(album) => has_other_exact_artist(&album.artist_refs, artist_id, query),
+        Hit::Playlist(_) | Hit::Station(_) => false,
+    })
+}
+
+fn has_other_exact_artist(credits: &[ArtistRef], artist_id: &ItemId, query: &Query) -> bool {
+    credits.iter().any(|credit| {
+        !credit.channel
+            && credit.id.as_ref().is_some_and(|id| id != artist_id)
+            && query.exact_artist(&credit.name)
+    })
+}
+
+/// Whether `hit` is a playable song or an album credited to `artist_id` through a typed artist
+/// reference rather than a video channel or plain name.
+fn credited_to(hit: &Hit, artist_id: &ItemId, albums: &[Album]) -> bool {
+    match hit {
+        Hit::Song(track) => track.playable && has_artist(&track.artist_refs, artist_id),
+        // A derived album carries the track's display credits, even on compilations.
+        Hit::Album(hit) => albums
+            .iter()
+            .any(|album| album.id == hit.id && has_artist(&album.artist_refs, artist_id)),
+        Hit::Artist(_) | Hit::Playlist(_) | Hit::Station(_) => false,
+    }
+}
+
+fn has_artist(credits: &[ArtistRef], artist_id: &ItemId) -> bool {
+    credits
+        .iter()
+        .any(|credit| !credit.channel && credit.id.as_ref() == Some(artist_id))
+}
+
 /// Let one unsaved playlist compete for a row. Take more in rank order only when
 /// music and saved playlists would otherwise leave the dropdown short.
-fn shortlist(hits: &[Hit], limit: usize, saved: impl Fn(&ItemId) -> bool) -> Vec<Hit> {
-    let unsaved = |hit: &Hit| matches!(hit, Hit::Playlist(list) if !saved(&list.id));
+fn shortlist(
+    hits: &[Hit],
+    limit: usize,
+    asked: &str,
+    albums: &[Album],
+    saved: impl Fn(&Hit) -> bool,
+) -> Vec<Hit> {
+    if limit == 0 || hits.is_empty() {
+        return Vec::new();
+    }
+    let unsaved = |hit: &Hit| matches!(hit, Hit::Playlist(_)) && !saved(hit);
     let others = hits.iter().filter(|hit| !unsaved(hit)).take(limit).count();
     let slots = (limit - others).max(1);
     let mut seen = 0;
-    let mut picks: Vec<_> = hits
-        .iter()
-        .filter(|hit| {
-            if !unsaved(hit) {
-                return true;
-            }
-            seen += 1;
-            seen <= slots
-        })
-        .take(limit)
-        .cloned()
-        .collect();
+    let keep = |hit: &&Hit| {
+        if !unsaved(hit) {
+            return true;
+        }
+        seen += 1;
+        seen <= slots
+    };
+    let mut picks: Vec<_> = match top_exact_artist(hits, asked) {
+        Some(artist_id) => std::iter::once(&hits[0])
+            .chain(
+                hits[1..]
+                    .iter()
+                    .filter(|hit| saved(hit) || credited_to(hit, artist_id, albums)),
+            )
+            .chain(
+                hits[1..]
+                    .iter()
+                    .filter(|hit| !saved(hit) && !credited_to(hit, artist_id, albums)),
+            )
+            .filter(keep)
+            .take(limit)
+            .cloned()
+            .collect(),
+        None => hits.iter().filter(keep).take(limit).cloned().collect(),
+    };
     picks.sort_by_key(|hit| matches!(hit, Hit::Playlist(_)));
     picks
 }
@@ -1554,7 +1764,7 @@ fn favored(score: Option<u32>, rank: Option<u32>) -> Option<u32> {
 fn order(scored: &mut [Scored], query: &Query) {
     let exact_artist = |row: &Scored| {
         matches!(&row.hit, Hit::Artist(artist)
-            if artist.id.is_some() && artist.name.trim().to_lowercase() == query.whole)
+            if artist.id.is_some() && query.exact_artist(&artist.name))
     };
     scored.sort_by(|left, right| {
         ahead(left, right).then_with(|| exact_artist(right).cmp(&exact_artist(left)))
@@ -1607,8 +1817,18 @@ fn kept(library: &[&[Track]], id: &TrackId) -> bool {
         .any(|kept| kept.id.as_ref() == Some(id))
 }
 
-/// How well a trimmed, lowercased `value` fits `term`. Every closer fit also contains the term,
-/// so a value without it is turned away before the costlier checks.
+/// How well a trimmed, folded `field` fits `term`. Direct matches on folded text outrank
+/// punctuation- and spacing-tolerant word-start matches so exact punctuation keeps priority.
+fn score_field(field: &str, term: &Term) -> u32 {
+    let direct = score(field, &term.folded);
+    if direct == EXACT || term.compact.is_empty() || (direct == 0 && term.single_direct) {
+        return direct;
+    }
+    direct.max(score_compact(field, &term.compact).saturating_sub(LOOSE_PENALTY))
+}
+
+/// How well a trimmed, folded `value` fits `term`. Every closer fit also contains the term, so a
+/// value without it is turned away before the costlier checks.
 fn score(value: &str, term: &str) -> u32 {
     if !value.contains(term) {
         return 0;
@@ -1625,21 +1845,89 @@ fn score(value: &str, term: &str) -> u32 {
     }
 }
 
+/// Scores `needle` (already folded and stripped of ignored separators) against a folded `field`
+/// at word starts while skipping whitespace, apostrophes, and separator punctuation, so
+/// `"daftpunk"` matches `"Daft Punk"` and `"Best of Daft Punk"` without `"daft"` spanning
+/// `"Red Afternoon"`.
+fn score_compact(field: &str, needle: &str) -> u32 {
+    if field.len() < needle.len() {
+        return 0;
+    }
+    let mut chars = needle.chars();
+    let Some(first) = chars.next() else {
+        return 0;
+    };
+    let tail = chars.as_str();
+    let mut at_word = true;
+    let mut seen_content = false;
+    for (index, ch) in field.char_indices() {
+        if ch == '\'' {
+            continue;
+        }
+        if ch.is_whitespace() || is_separator_punctuation(ch) {
+            at_word = true;
+            continue;
+        }
+        if at_word {
+            if ch == first && field.len() - index >= needle.len() {
+                let after = &field[index + ch.len_utf8()..];
+                let rest = match tail.is_empty() {
+                    true => Some(after),
+                    false => strip_compact_prefix(after, tail),
+                };
+                if let Some(rest) = rest {
+                    if seen_content {
+                        return WORD;
+                    }
+                    return match rest.chars().any(|ch| !is_ignored_char(ch)) {
+                        true => PREFIX,
+                        false => EXACT,
+                    };
+                }
+            }
+            at_word = false;
+        }
+        seen_content = true;
+    }
+    0
+}
+
+/// If `field` starts with `needle` when ignored characters are skipped, returns the remaining
+/// suffix of `field` right after the last matched character.
+fn strip_compact_prefix<'a>(field: &'a str, needle: &str) -> Option<&'a str> {
+    let mut want = needle.chars();
+    let mut next = want.next()?;
+    for (index, ch) in field.char_indices() {
+        if is_ignored_char(ch) {
+            continue;
+        }
+        if ch != next {
+            return None;
+        }
+        match want.next() {
+            Some(ch) => next = ch,
+            None => return Some(&field[index + ch.len_utf8()..]),
+        }
+    }
+    None
+}
+
 fn fit(fields: &[(u32, &str)], query: &Query, folded: &mut Folded) -> Option<u32> {
     let ceiling = fields.iter().map(|(weight, _)| *weight).max()? * EXACT;
-    // every term has to fit, so a row the first one cannot is turned away before lowercasing
-    if !fields
+    // every term has to fit, so a row that cannot hold them all is turned away before folding
+    if !query
+        .terms
         .iter()
-        .any(|(_, value)| may_hold(value, &query.terms[0]))
+        .all(|term| fields.iter().any(|(_, value)| may_hold(value, term)))
     {
         return None;
     }
     let values = folded.fold(fields.iter().map(|(_, value)| *value));
-    let best = |term: &str| {
+    let best = |term: &Term| {
         fields
             .iter()
             .zip(values)
-            .map(|((weight, _), value)| weight * score(value, term))
+            .map(|((weight, _), value)| weight * score_field(value, term))
             .max()
             .unwrap_or(0)
     };
@@ -1658,24 +1946,225 @@ fn fit(fields: &[(u32, &str)], query: &Query, folded: &mut Folded) -> Option<u32
     Some(mean.max(whole).min(100))
 }
 
-/// Whether `value` lowercased could contain the lowercased `term`, told without lowercasing it.
-/// An ASCII term can only lie in the ASCII runs of the value, since outside ASCII only `İ` and the
-/// Kelvin sign lowercase to ASCII letters. A term with other letters never lies in an ASCII value.
-fn may_hold(value: &str, term: &str) -> bool {
-    match (term.is_ascii(), value.is_ascii()) {
-        (true, true) => holds_ascii(value, term),
-        (true, false) => value.contains(['\u{130}', '\u{212A}']) || holds_ascii(value, term),
-        (false, true) => false,
-        (false, false) => true,
+/// Whether `value` could match `term`, told without folding `value` on the fast path.
+/// A non-ASCII `term` never lies in an ASCII `value`.
+fn may_hold(value: &str, term: &Term) -> bool {
+    if !term.ascii {
+        return !value.is_ascii();
     }
+    if term.compact.is_empty() {
+        return !value.is_ascii() || holds_ascii(value.as_bytes(), term.folded.as_bytes());
+    }
+    may_hold_ascii_compact(value, term.compact.as_bytes())
+}
+
+/// Whether `value` could match lowercased, separator-free ASCII `needle` after folding.
+/// Checks ASCII runs directly and tests non-ASCII characters with `fold_non_ascii`, leaving
+/// uncertain Unicode continuations to full folding.
+fn may_hold_ascii_compact(value: &str, needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return false;
+    };
+    let bytes = value.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte.is_ascii() {
+            at += 1;
+            if byte.eq_ignore_ascii_case(&first)
+                && (rest.is_empty() || ascii_compact_tail(&bytes[at..], rest))
+            {
+                return true;
+            }
+            continue;
+        }
+        let Some(ch) = value[at..].chars().next() else {
+            break;
+        };
+        let mut starts = false;
+        fold_non_ascii(ch, |part| {
+            if part == char::from(first) {
+                starts = true;
+            }
+        });
+        if starts {
+            return true;
+        }
+        at += ch.len_utf8();
+    }
+    false
+}
+
+/// Whether `tail` could continue a compact match for lowercased ASCII `rest`, stopping at
+/// the first non-ASCII byte so folding decides uncertain Unicode continuations.
+fn ascii_compact_tail(tail: &[u8], rest: &[u8]) -> bool {
+    let mut need = 0;
+    for &byte in tail {
+        if !byte.is_ascii() {
+            return true;
+        }
+        if byte.eq_ignore_ascii_case(&rest[need]) {
+            need += 1;
+            if need == rest.len() {
+                return true;
+            }
+        } else if !is_ascii_ignored(byte) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether `value` contains the ASCII `term`, ignoring ASCII case.
-fn holds_ascii(value: &str, term: &str) -> bool {
-    value
-        .as_bytes()
-        .windows(term.len())
-        .any(|window| window.eq_ignore_ascii_case(term.as_bytes()))
+fn holds_ascii(value: &[u8], term: &[u8]) -> bool {
+    !term.is_empty()
+        && value
+            .windows(term.len())
+            .any(|window| window.eq_ignore_ascii_case(term))
+}
+
+/// Trims `value`, lowercases it, normalizes common Unicode apostrophes and dashes, and strips
+/// combining diacritical marks after canonical decomposition into `into`, copying ASCII runs
+/// in bulk.
+fn fold_into(value: &str, into: &mut String) {
+    let value = value.trim();
+    into.clear();
+    if value.is_ascii() {
+        into.push_str(value);
+        into.make_ascii_lowercase();
+        return;
+    }
+    let lowered: Cow<'_, str> = match value.contains('Σ') {
+        true => Cow::Owned(value.to_lowercase()),
+        false => Cow::Borrowed(value),
+    };
+    let bytes = lowered.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii() {
+            let start = at;
+            at += 1;
+            while at < bytes.len() && bytes[at].is_ascii() {
+                at += 1;
+            }
+            let out_start = into.len();
+            into.push_str(&lowered[start..at]);
+            into[out_start..].make_ascii_lowercase();
+            continue;
+        }
+        let Some(ch) = lowered[at..].chars().next() else {
+            break;
+        };
+        fold_non_ascii(ch, |part| {
+            // Drop accents on Latin bases but keep marks that distinguish letters like й and и.
+            if !is_diacritic(part) || into.ends_with(|base: char| !base.is_ascii_alphabetic()) {
+                into.push(part);
+            }
+        });
+        at += ch.len_utf8();
+    }
+}
+
+/// Emits the lowercase canonical parts of one character for both folding and fast rejection.
+fn fold_non_ascii(ch: char, mut emit: impl FnMut(char)) {
+    if let Some(ascii) = normalize_punctuation(ch) {
+        emit(ascii);
+        return;
+    }
+    for lower in ch.to_lowercase() {
+        if lower.is_ascii() {
+            emit(lower);
+        } else {
+            decompose_canonical(lower, &mut emit);
+        }
+    }
+}
+
+/// Maps common Unicode apostrophes and dashes to their ASCII equivalents.
+fn normalize_punctuation(ch: char) -> Option<char> {
+    match ch {
+        '\u{2018}' | '\u{2019}' | '\u{02BC}' | '\u{02B9}' | '\u{2032}' | '\u{FF07}' => Some('\''),
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' | '\u{FE63}' | '\u{FF0D}' => Some('-'),
+        _ => None,
+    }
+}
+
+/// Combining accents eligible for removal after a Latin base.
+fn is_diacritic(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+/// ASCII punctuation treated as word separators in compact matching, leaving meaningful
+/// symbols like `+`, `#`, `$`, `&`, and `=` intact.
+fn is_ascii_separator(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'.' | b','
+            | b'/'
+            | b'\\'
+            | b'-'
+            | b'_'
+            | b':'
+            | b';'
+            | b'"'
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'!'
+            | b'?'
+    )
+}
+
+fn is_ascii_ignored(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == b'\'' || is_ascii_separator(byte)
+}
+
+fn is_separator_punctuation(ch: char) -> bool {
+    if ch.is_ascii() {
+        return is_ascii_separator(ch as u8);
+    }
+    matches!(
+        ch,
+        '\u{201C}'
+            | '\u{201D}'
+            | '\u{2026}'
+            | '\u{00B7}'
+            | '\u{2022}'
+            | '\u{2027}'
+            | '\u{30FB}'
+            | '\u{00A1}'
+            | '\u{00BF}'
+            | '\u{00AB}'
+            | '\u{00BB}'
+            | '\u{3001}'
+            | '\u{3002}'
+            | '\u{FF0C}'
+            | '\u{FF0E}'
+            | '\u{FF01}'
+            | '\u{FF1F}'
+            | '\u{FF1A}'
+            | '\u{FF1B}'
+            | '\u{FF0F}'
+            | '\u{FF08}'
+            | '\u{FF09}'
+    )
+}
+
+fn is_ignored_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        return is_ascii_ignored(ch as u8);
+    }
+    ch.is_whitespace() || is_separator_punctuation(ch)
 }
 
 fn named(value: &str, query: &Query, folded: &mut Folded) -> Option<u32> {
@@ -1762,6 +2251,25 @@ mod tests {
         })
     }
 
+    fn artist_hit(name: &str, id: Option<ItemId>) -> Hit {
+        Hit::Artist(ArtistHit {
+            name: name.to_owned(),
+            id,
+            cover: None,
+            saved: 0,
+        })
+    }
+
+    fn credited_song(name: &str, artist: &str, id: Option<&ItemId>) -> Hit {
+        let mut song = track(name, artist, "Album");
+        Arc::make_mut(&mut song.artist_refs)[0].id = id.cloned();
+        Hit::Song(Box::new(song))
+    }
+
+    fn hit_keys(hits: &[Hit]) -> Vec<String> {
+        hits.iter().map(Hit::key).collect()
+    }
+
     #[test]
     fn quick_search_reaches_past_matching_playlists_for_music() {
         let playlists = ["a", "b", "c", "d", "e"];
@@ -1769,13 +2277,13 @@ mod tests {
         let mut hits = Vec::from(playlists.map(playlist));
         hits.extend(songs.map(|name| Hit::Song(Box::new(track(name, "Daft Punk", "Discovery")))));
 
-        let picks = shortlist(&hits, 7, |_| false);
+        let picks = shortlist(&hits, 7, "", &[], |_| false);
         assert_eq!(picks.len(), 7);
         assert_eq!(titles(&picks), songs[..6]);
         assert!(same_hit(&picks[6], &hits[0]));
 
         hits.rotate_left(playlists.len());
-        let picks = shortlist(&hits, 7, |_| false);
+        let picks = shortlist(&hits, 7, "", &[], |_| false);
         assert_eq!(picks.len(), 7);
         assert_eq!(titles(&picks), songs);
     }
@@ -1790,25 +2298,252 @@ mod tests {
             Hit::Song(Box::new(rhapsody())),
         ];
         let saved = [ItemId::provider("c"), ItemId::provider("d")];
+        let is_saved = |hit: &Hit| matches!(hit, Hit::Playlist(list) if saved.contains(&list.id));
         let keys = |picks: Vec<Hit>| picks.iter().map(Hit::key).collect::<Vec<_>>();
         assert_eq!(
-            keys(shortlist(&hits, 4, |id| saved.contains(id))),
+            keys(shortlist(&hits, 4, "", &[], is_saved)),
             [4, 0, 2, 3].map(|i| hits[i].key())
         );
         assert_eq!(
-            keys(shortlist(&hits, 4, |_| false)),
+            keys(shortlist(&hits, 4, "", &[], |_| false)),
             [4, 0, 1, 2].map(|i| hits[i].key())
         );
         assert_eq!(
-            keys(shortlist(&hits[..4], 7, |_| false)),
+            keys(shortlist(&hits[..4], 7, "", &[], |_| false)),
             [0, 1, 2, 3].map(|i| hits[i].key())
         );
+    }
+
+    #[test]
+    fn quick_search_promotes_credited_playable_songs_and_album_for_exact_artist() {
+        let dp = ItemId::provider("daft-punk");
+        let other = ItemId::provider("other");
+        let custom = |name, artists, edit: fn(&mut Track)| {
+            let mut song = track(name, artists, "Album");
+            Arc::make_mut(&mut song.artist_refs)[0].id = Some(dp.clone());
+            edit(&mut song);
+            Hit::Song(Box::new(song))
+        };
+        let album = AlbumHit {
+            id: ItemId::provider("discovery"),
+            name: "Discovery".to_owned(),
+            artists: "Daft Punk".to_owned(),
+            artist_refs: vec![ArtistRef {
+                name: "Daft Punk".to_owned(),
+                id: Some(dp.clone()),
+                channel: false,
+            }],
+            cover: None,
+            year: 2001,
+        };
+        let catalog = [Album {
+            id: album.id.clone(),
+            artist_refs: album.artist_refs.clone(),
+            ..Album::default()
+        }];
+        let hits = [
+            artist_hit("Daft Punk", Some(dp.clone())),
+            credited_song("Daft Punk", "Pentatonix", Some(&other)),
+            playlist("daft-mix"),
+            custom("Unplayable", "Daft Punk", |t| t.playable = false),
+            credited_song("Name Only", "Daft Punk", None),
+            custom("Fan Upload", "Daft Punk", |t| {
+                Arc::make_mut(&mut t.artist_refs)[0].channel = true;
+            }),
+            custom("Get Lucky", "Daft Punk, Pharrell", |t| {
+                Arc::make_mut(&mut t.artist_refs)[1].id = Some(ItemId::provider("pharrell"));
+            }),
+            Hit::Album(album),
+            credited_song("One More Time", "Daft Punk", Some(&dp)),
+        ];
+
+        // Without an album response the displayed credits can come from just one track.
+        assert_eq!(
+            hit_keys(&shortlist(&hits, 4, "daft punk", &[], |_| false)),
+            [0, 6, 8, 1].map(|i| hits[i].key())
+        );
+        assert_eq!(
+            hit_keys(&shortlist(&hits, 4, "daft punk", &catalog, |_| false)),
+            [0, 6, 7, 8].map(|i| hits[i].key())
+        );
+    }
+
+    #[test]
+    fn quick_search_keeps_saved_library_hits_ahead_of_promoted_catalog_items() {
+        let dp = ItemId::provider("daft-punk");
+        let other = ItemId::provider("other");
+        let hits = [
+            artist_hit("Daft Punk", Some(dp.clone())),
+            credited_song("Daft Punk", "Pentatonix", Some(&other)),
+            playlist("saved-list"),
+            credited_song("Music", "Stardust", Some(&other)),
+            credited_song("One", "Daft Punk", Some(&dp)),
+            credited_song("Two", "Daft Punk", Some(&dp)),
+        ];
+
+        let picks = shortlist(&hits, 4, "daft punk", &[], |hit| {
+            same_hit(hit, &hits[1]) || same_hit(hit, &hits[2])
+        });
+        assert_eq!(hit_keys(&picks), [0, 1, 4, 2].map(|i| hits[i].key()));
+    }
+
+    #[test]
+    fn quick_search_guards_ambiguous_artists_and_non_exact_top_hits() {
+        let (e1, e2) = (ItemId::provider("echo-1"), ItemId::provider("echo-2"));
+        let (dp, local_dp) = (ItemId::provider("daft-punk"), ItemId::local("daft-punk"));
+        let other = ItemId::provider("other");
+        let cover = credited_song("Daft Punk", "Pentatonix", Some(&other));
+        let lucky = credited_song("Get Lucky", "Daft Punk", Some(&dp));
+        let cases = [
+            (
+                "echo",
+                vec![
+                    artist_hit("Echo", Some(e1.clone())),
+                    credited_song("Echo", "Other", Some(&other)),
+                    artist_hit("Echo", Some(e2)),
+                    credited_song("Song", "Echo", Some(&e1)),
+                ],
+            ),
+            (
+                "daft punk",
+                vec![
+                    artist_hit("Daft Punk", Some(local_dp.clone())),
+                    cover.clone(),
+                    artist_hit("Daft Punk", Some(dp.clone())),
+                    credited_song("Local", "Daft Punk", Some(&local_dp)),
+                ],
+            ),
+            (
+                "daft",
+                vec![
+                    artist_hit("Daft Punk", Some(dp)),
+                    cover.clone(),
+                    lucky.clone(),
+                ],
+            ),
+            (
+                "daft punk",
+                vec![artist_hit("Daft Punk", None), cover, lucky],
+            ),
+        ];
+        for (asked, hits) in cases {
+            assert_eq!(
+                hit_keys(&shortlist(&hits, hits.len(), asked, &[], |_| false)),
+                hit_keys(&hits)
+            );
+        }
     }
 
     #[test]
     fn whole_string_query_matches() {
         let hits = rank(&[rhapsody()], &[], &[], "bohemian rhapsody");
         assert_eq!(titles(&hits), ["Bohemian Rhapsody"]);
+    }
+
+    #[test]
+    fn accents_and_decomposed_unicode_match() {
+        let library = [
+            track("Halo", "Beyoncé", "I Am... Sasha Fierce"),
+            track("Single Ladies", "Beyonce\u{0301}", "I Am... Sasha Fierce"),
+            track("Hyperballad", "Björk", "Post"),
+        ];
+        for (query, expected) in [
+            ("beyonce", &["Halo", "Single Ladies"][..]),
+            ("Beyonce\u{0301}", &["Halo", "Single Ladies"]),
+            ("bjork", &["Hyperballad"]),
+        ] {
+            assert_eq!(titles(&rank(&library, &[], &[], query)), expected);
+        }
+    }
+
+    #[test]
+    fn punctuation_spacing_apostrophes_and_dashes_match() {
+        let library = [
+            track("Back in Black", "AC/DC", "Back in Black"),
+            track("Get Lucky", "Daft Punk", "Random Access Memories"),
+            track("Don\u{2019}t Stop Me Now", "Queen", "Jazz"),
+            track("99 Problems", "Jay\u{2013}Z", "The Black Album"),
+            track("Red Afternoon", "Nobody", "Album"),
+        ];
+        // compact matching stays aligned to word starts, so "daft" never spans "Red Afternoon"
+        for (query, expected) in [
+            ("acdc", "Back in Black"),
+            ("ac dc", "Back in Black"),
+            ("ac/dc", "Back in Black"),
+            ("daftpunk", "Get Lucky"),
+            ("daft", "Get Lucky"),
+            ("don't stop", "Don\u{2019}t Stop Me Now"),
+            ("dont stop", "Don\u{2019}t Stop Me Now"),
+            ("jay-z", "99 Problems"),
+            ("jay z", "99 Problems"),
+            ("jayz", "99 Problems"),
+        ] {
+            assert_eq!(titles(&rank(&library, &[], &[], query)), [expected]);
+        }
+    }
+
+    #[test]
+    fn meaningful_symbols_punctuation_only_native_scripts_and_exact_priority() {
+        let library = [
+            track("When Your Heart Stops Beating", "+44", "Album"),
+            track("44 More", "Logic", "Bobby Tarantino II"),
+            track("Me and Giuliani", "!!!", "Louden Up Now"),
+            track("AC/DC", "Artist", "One"),
+            track("ACDC", "Artist", "Two"),
+            track("がっこう", "Artist", "Three"),
+            track("かっこう", "Artist", "Four"),
+            dora(),
+            rhapsody(),
+        ];
+        for (query, expected) in [
+            ("+44", &["When Your Heart Stops Beating"][..]),
+            ("!!!", &["Me and Giuliani"]),
+            ("ac/dc", &["AC/DC", "ACDC"]),
+            ("acdc", &["ACDC", "AC/DC"]),
+            ("ac / dc", &["AC/DC", "ACDC"]),
+            ("дорога", &["Дорога"]),
+            ("か\u{3099}っこう", &["がっこう"]),
+        ] {
+            assert_eq!(titles(&rank(&library, &[], &[], query)), expected);
+        }
+    }
+
+    #[test]
+    fn cyrillic_short_i_keeps_its_breve_in_both_unicode_forms() {
+        let library = [track("Мои", "Artist", ""), track("Мой", "Artist", "")];
+        for query in ["Мой", "Мои\u{306}"] {
+            assert_eq!(titles(&rank(&library, &[], &[], query)), ["Мой"]);
+        }
+    }
+
+    #[test]
+    fn exact_artist_tie_breaker_handles_accents_and_punctuation() {
+        let names = ["Beyoncé", "AC/DC", "+44", "!!!"];
+        let catalog = Catalog {
+            tracks: Vec::from(names.map(|name| track(name, "Cover Band", "Covers"))),
+            artists: names
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| SavedArtist {
+                    id: ItemId::provider(format!("artist-{i}")),
+                    name: name.into(),
+                    cover: None,
+                    added_at: None,
+                })
+                .collect(),
+            ..Catalog::default()
+        };
+        for (query, expected) in [
+            ("beyonce", "Beyoncé"),
+            ("Beyonce\u{0301}", "Beyoncé"),
+            ("acdc", "AC/DC"),
+            ("ac dc", "AC/DC"),
+            ("+44", "+44"),
+            ("!!!", "!!!"),
+        ] {
+            let hits = super::rank(&[], &[], &[], &[], &catalog, &HashMap::new(), query);
+            assert!(matches!(hits.first(), Some(Hit::Artist(artist)) if artist.name == expected));
+        }
     }
 
     #[test]
@@ -2025,5 +2760,114 @@ mod tests {
         assert!(matching(&library, &albums, &[], "zzzz", Kind::Song, 20).is_empty());
         assert!(matching(&library, &albums, &[], "zzzz", Kind::Album, 20).is_empty());
         assert!(matching(&library, &albums, &[], "zzzz", Kind::Artist, 20).is_empty());
+    }
+
+    #[test]
+    fn changed_query_resets_catalog_and_served_across_a_b_a() {
+        let mut current = "queen".to_owned();
+        let mut served = Some("queen".to_owned());
+        let mut catalog = Catalog {
+            tracks: vec![rhapsody()],
+            albums: vec![local_album("a", "A Night at the Opera", "Queen")],
+            ..Catalog::default()
+        };
+
+        let same = Search::begin_query(&mut current, &mut served, &mut catalog, false, "  queen  ");
+        assert!(same.is_none());
+        let next = Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
+        assert_eq!(next.as_deref(), Some("дора"));
+        assert!(served.is_none() && catalog.is_empty());
+        let local = super::rank(
+            &[&[dora()]],
+            &[],
+            &[],
+            &[],
+            &catalog,
+            &HashMap::new(),
+            &current,
+        );
+        assert_eq!(titles(&local), ["Дорога"]);
+
+        // rapid A -> B -> A resets served, and an unfinished A stays retryable
+        let back = Search::begin_query(&mut current, &mut served, &mut catalog, true, "queen");
+        assert_eq!(back.as_deref(), Some("queen"));
+        assert!(served.is_none());
+        let retry = Search::begin_query(&mut current, &mut served, &mut catalog, false, "queen");
+        assert_eq!(retry.as_deref(), Some("queen"));
+    }
+
+    #[test]
+    fn provider_failure_never_hides_local_or_late_outside_matches() {
+        let mut sections = [Section {
+            outside: Outside {
+                kind: "guest",
+                name: "Guest",
+            },
+            answer: Answer::Waiting,
+        }];
+        assert!(!has_matches(&[], &sections));
+        assert!(has_matches(&[Hit::Song(Box::new(rhapsody()))], &sections));
+        sections[0].answer = Answer::Found(Vec::new());
+        assert!(!has_matches(&[], &sections));
+        sections[0].answer = Answer::Found(vec![rhapsody()]);
+        assert!(has_matches(&[], &sections));
+    }
+
+    #[test]
+    fn changed_query_isolates_previews_and_failed_categories() {
+        let mut current = "queen".to_owned();
+        let mut served = Some("queen".to_owned());
+        let mut catalog = Catalog {
+            tracks: vec![rhapsody()],
+            albums: vec![local_album("a", "A Night at the Opera", "Queen")],
+            ..Catalog::default()
+        };
+
+        Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
+        let mut pending = catalog.clone();
+        pending.apply_part(SearchPart::Tracks(vec![dora()]));
+        let preview = super::rank(&[], &[], &[], &[], &pending, &HashMap::new(), &current);
+        assert!(pending.albums.is_empty());
+        assert_eq!(titles(&preview), ["Дорога"]);
+
+        let trouble = catalog.merge(Found {
+            tracks: Ok(vec![dora()]),
+            ..Found::failed(anyhow::anyhow!("failed"))
+        });
+        assert_eq!((trouble.len(), catalog.tracks.len()), (3, 1));
+        assert!(catalog.albums.is_empty());
+
+        Search::begin_query(&mut current, &mut served, &mut catalog, false, "radiohead");
+        let failed = catalog.merge(Found::failed(anyhow::anyhow!("offline")));
+        assert!(!failed.is_empty() && catalog.is_empty());
+    }
+
+    #[test]
+    fn retrying_same_query_preserves_and_salvages_current_query_catalog() {
+        let mut current = "дора".to_owned();
+        let mut served = None;
+        let mut catalog = Catalog::default();
+
+        catalog.merge(Found {
+            tracks: Ok(vec![dora()]),
+            ..Found::failed(anyhow::anyhow!("failed"))
+        });
+        let retry = Search::begin_query(&mut current, &mut served, &mut catalog, false, "дора");
+        assert_eq!(retry.as_deref(), Some("дора"));
+
+        let mut pending = catalog.clone();
+        pending.apply_part(SearchPart::Albums(vec![local_album(
+            "a",
+            "Дорадура",
+            "Дора",
+        )]));
+        assert_eq!((pending.tracks.len(), pending.albums.len()), (1, 1));
+
+        let trouble = catalog.merge(Found {
+            albums: Ok(vec![local_album("a", "Дорадура", "Дора")]),
+            ..Found::failed(anyhow::anyhow!("failed"))
+        });
+        assert_eq!((trouble.len(), catalog.albums.len()), (3, 1));
+        assert_eq!(catalog.tracks[0].name, "Дорога");
     }
 }
