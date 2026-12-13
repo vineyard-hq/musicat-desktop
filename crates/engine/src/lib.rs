@@ -24,8 +24,8 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use music::vault::Shelf;
 use music::{
-    Ask, Encoding, Fraction, Normalisation, PlaybackConfig, PlaybackEvent, PlaybackEvents,
-    PlaybackFactory, Player, TrackId, TrackSignal, Tuning,
+    Ask, Encoding, Fraction, Normalisation, PlayRequest, PlaybackConfig, PlaybackEvent,
+    PlaybackEvents, PlaybackFactory, Player, TrackId, TrackSignal, Tuning,
 };
 use sound::audio::{Chain, Volume};
 use sound::decode::{Decoded, Interrupter, PreparedSeek};
@@ -283,7 +283,7 @@ where
 
 enum Command {
     Load {
-        request: music::PlayRequest,
+        request: PlayRequest,
         id: TrackId,
         at: Option<Duration>,
         play: bool,
@@ -326,8 +326,7 @@ enum Command {
 enum Job<F: Fetch> {
     /// Decode this track from `at`, dropping whatever was playing.
     Play {
-        load: LoadId,
-        id: TrackId,
+        active: Active,
         loaded: F::Loaded,
         at: Duration,
         playing: bool,
@@ -335,8 +334,7 @@ enum Job<F: Fetch> {
     },
     /// Line this track up behind the current one, for a gapless join.
     Queue {
-        load: LoadId,
-        id: TrackId,
+        active: Active,
         loaded: F::Loaded,
     },
     /// Drop the track `Queue` lined up, so the current one ends with nothing after it.
@@ -344,7 +342,10 @@ enum Job<F: Fetch> {
     /// Drop whatever is decoding and hold the output silent. A load sends this before it waits
     /// on the fetch, so the track being replaced cannot be heard again whatever happens next.
     Stop,
-    Resume,
+    /// Resume playback, optionally adopting a newly issued request for an already-loaded track.
+    Resume {
+        adopt: Option<(LoadId, PlayRequest)>,
+    },
     Pause,
     /// Move within the track being decoded. The bytes are already arriving, so this is local.
     Seek {
@@ -375,8 +376,8 @@ struct Handle {
 }
 
 impl Player for Handle {
-    fn load(&self, track_id: &TrackId, at: Duration, seamless: bool) -> Result<music::PlayRequest> {
-        let request = music::PlayRequest::fresh();
+    fn load(&self, track_id: &TrackId, at: Duration, seamless: bool) -> Result<PlayRequest> {
+        let request = PlayRequest::fresh();
         self.commands
             .send(Command::Load {
                 request,
@@ -389,8 +390,8 @@ impl Player for Handle {
         Ok(request)
     }
 
-    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> Result<music::PlayRequest> {
-        let request = music::PlayRequest::fresh();
+    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> Result<PlayRequest> {
+        let request = PlayRequest::fresh();
         self.commands
             .send(Command::Load {
                 request,
@@ -631,14 +632,32 @@ impl LoadIds {
     }
 }
 
-/// One loaded track slot identified by both its engine load identity and track id.
+/// One loaded track slot identified by its engine load identity, track id and play request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Active {
     load: LoadId,
     id: TrackId,
+    request: PlayRequest,
+}
+
+impl Active {
+    /// Whether `other` refers to the same engine load, even if a seamless load updated its request.
+    fn same_load(&self, other: &Self) -> bool {
+        self.load == other.load && self.id == other.id
+    }
+}
+
+/// Whether two optional active slots refer to the same engine load.
+fn same_active(left: Option<&Active>, right: Option<&Active>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same_load(right),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Why opening a decoder for a track failed.
+#[derive(Debug)]
 enum OpenError {
     /// The provider returned no decoder.
     Unavailable,
@@ -777,12 +796,19 @@ struct Joined {
 
 /// Moves `current` on to what the audio thread is decoding, as long as the load it reports ending
 /// is still the engine's current one. A load since then has already moved on.
-fn settle(current: &mut Option<Active>, join: Joined) -> bool {
-    if current.as_ref() != Some(&join.ended) {
-        return false;
-    }
-    *current = join.next.map(|(active, _)| active);
-    true
+///
+/// Returns the settled load's request, preserving any newer request adopted seamlessly before this
+/// join arrived, and carries that request onto a gapless successor until a fresh load issues.
+fn settle(current: &mut Option<Active>, join: Joined) -> Option<PlayRequest> {
+    let settled = current
+        .as_ref()
+        .filter(|active| active.same_load(&join.ended))?
+        .request;
+    *current = join.next.map(|(mut active, _)| {
+        active.request = settled;
+        active
+    });
+    Some(settled)
 }
 
 /// A short clip can finish before the engine wakes. Its first write was sent before
@@ -809,18 +835,21 @@ fn apply_join(
     segued: &mut Option<Active>,
     announcing: &mut Option<PlaybackEvent>,
     events: &UnboundedSender<PlaybackEvent>,
-    request: music::PlayRequest,
     join: Joined,
 ) {
     let ended = join.ended.id.clone();
     let duration = join.next.as_ref().and_then(|(_, length)| *length);
     let failure = join.failure;
-    if !settle(current, join) {
+    let Some(request) = settle(current, join) else {
         return;
-    }
+    };
     // A segue that reached the audio thread after the end was heard never
     // joined, so a seamless load of it has to start it rather than resume.
-    if *current != *segued {
+    if same_active(current.as_ref(), segued.as_ref()) {
+        if let Some(next) = segued.as_mut() {
+            next.request = request;
+        }
+    } else {
         *segued = None;
     }
     *announcing = None;
@@ -846,6 +875,7 @@ fn apply_join(
         events
             .send(PlaybackEvent::Playing {
                 id: Some(next.id.clone()),
+                request: next.request,
                 at: Duration::ZERO,
             })
             .ok();
@@ -929,7 +959,6 @@ async fn engine_loop<F: Fetch>(
     let mut normalise = config.tuning.normalisation;
     let mut epoch = 0u64;
     let mut load_ids = LoadIds::default();
-    let mut request = music::PlayRequest::fresh();
     let mut inflight: Option<AbortOnDrop> = None;
     let mut ahead: Option<(TrackId, F::Loaded)> = None;
     let mut preloading: Option<Preload> = None;
@@ -975,9 +1004,9 @@ async fn engine_loop<F: Fetch>(
                 // A join heard while a load is fetching comes from the decoder that load stopped.
                 if inflight.is_none() {
                     flush_first_write(&mut written, &cue, &mut announcing, &events);
-                    apply_join(&mut current, &mut segued, &mut announcing, &events, request, join);
+                    apply_join(&mut current, &mut segued, &mut announcing, &events, join);
                 }
-                if current != before {
+                if !same_active(current.as_ref(), before.as_ref()) {
                     watch_ahead(&fetch, &current, &mut ahead, &downloads, &mut watching);
                 }
             }
@@ -985,7 +1014,6 @@ async fn engine_loop<F: Fetch>(
                 let Some(command) = command else { break };
                 match command {
                     Command::Load { id, at, play, seamless, request: issued } => {
-                        request = issued;
                         let joined = segued.as_ref().is_some_and(|active| active.id == id);
                         // Only an engine that is still sounding can be carried on from. A
                         // silenced one holds a track paused where it stopped, and resuming it
@@ -1003,11 +1031,24 @@ async fn engine_loop<F: Fetch>(
                             if joined {
                                 let before = current.clone();
                                 current = segued.take();
-                                if current != before {
+                                if !same_active(current.as_ref(), before.as_ref()) {
                                     watch_ahead(&fetch, &current, &mut ahead, &downloads, &mut watching);
                                 }
                             }
-                            jobs.send(Job::Resume).ok();
+                            announcing = None;
+                            if let Some(active) = current.as_mut() {
+                                active.request = issued;
+                                if let Some(next) = segued.as_mut() {
+                                    next.request = issued;
+                                }
+                                if let Some((next, _)) = waiting.as_mut() {
+                                    next.request = issued;
+                                }
+                                jobs.send(Job::Resume {
+                                    adopt: Some((active.load, issued)),
+                                })
+                                .ok();
+                            }
                             continue;
                         }
                         segued = None;
@@ -1024,19 +1065,28 @@ async fn engine_loop<F: Fetch>(
                         let active = Active {
                             load: load_ids.next(),
                             id: id.clone(),
+                            request: issued,
                         };
                         current = Some(active.clone());
                         let position = at.unwrap_or_default();
                         hold = position;
                         wanted = play;
                         events.send(PlaybackEvent::Loading {
-                            request,
+                            request: issued,
                             id: Some(id.clone()),
                             at: position,
                         }).ok();
                         announcing = Some(match play {
-                            true => PlaybackEvent::Playing { id: Some(id.clone()), at: position },
-                            false => PlaybackEvent::Paused { id: Some(id.clone()), at: position },
+                            true => PlaybackEvent::Playing {
+                                id: Some(id.clone()),
+                                request: issued,
+                                at: position,
+                            },
+                            false => PlaybackEvent::Paused {
+                                id: Some(id.clone()),
+                                request: issued,
+                                at: position,
+                            },
                         });
 
                         discard_spoiled(fetch.as_ref(), &mut ahead);
@@ -1049,8 +1099,7 @@ async fn engine_loop<F: Fetch>(
                                 announce_length(&events, &id, fetch.length(&loaded));
                                 watching = Some(watch(&fetch, &active, &loaded, &downloads));
                                 seek_gate.issue(&cue, &jobs, |seq| Job::Play {
-                                    load: active.load,
-                                    id,
+                                    active,
                                     loaded,
                                     at: position,
                                     playing: wanted,
@@ -1066,9 +1115,13 @@ async fn engine_loop<F: Fetch>(
                         }
                     }
                     Command::Preload { id, segue } => {
-                        if current.as_ref().is_none_or(|active| active.id == id) {
+                        let Some(current_active) = current.as_ref() else {
+                            continue;
+                        };
+                        if current_active.id == id {
                             continue;
                         }
+                        let current_request = current_active.request;
                         discard_spoiled(fetch.as_ref(), &mut ahead);
                         let held = ahead
                             .as_ref()
@@ -1085,17 +1138,13 @@ async fn engine_loop<F: Fetch>(
                                 let active = Active {
                                     load: load_ids.next(),
                                     id,
+                                    request: current_request,
                                 };
                                 segued = Some(active.clone());
                                 match inflight.is_some() {
                                     true => waiting = Some((active, loaded)),
                                     false => {
-                                        jobs.send(Job::Queue {
-                                            load: active.load,
-                                            id: active.id,
-                                            loaded,
-                                        })
-                                        .ok();
+                                        jobs.send(Job::Queue { active, loaded }).ok();
                                     }
                                 }
                             }
@@ -1130,7 +1179,7 @@ async fn engine_loop<F: Fetch>(
                     Command::Play => {
                         wanted = true;
                         announcing = announcing.map(playing_now);
-                        jobs.send(Job::Resume).ok();
+                        jobs.send(Job::Resume { adopt: None }).ok();
                     }
                     Command::Pause => {
                         wanted = false;
@@ -1146,13 +1195,13 @@ async fn engine_loop<F: Fetch>(
                         // what was fetched ahead goes with the track, or its download runs on
                         ahead = None;
                         wanted = false;
-                        announcing = announcing.map(paused_now);
+                        announcing = None;
                         seek_gate.issue(&cue, &jobs, |_| Job::Stop);
                         watching = None;
                         current = None;
                     }
                     Command::Seek(position) => {
-                        let Some(id) = current.as_ref().map(|active| active.id.clone()) else {
+                        let Some(active) = current.as_ref() else {
                             continue;
                         };
                         // Nothing is decoding this track while its fetch is out, so there is
@@ -1168,7 +1217,11 @@ async fn engine_loop<F: Fetch>(
                         // start announcement. Otherwise the UI would stay in Loading.
                         announcing = Some(match announcing.take() {
                             Some(start @ PlaybackEvent::Playing { .. }) => moved(start, position),
-                            _ => PlaybackEvent::Seeked { id: Some(id), at: position },
+                            _ => PlaybackEvent::Seeked {
+                                id: Some(active.id.clone()),
+                                request: active.request,
+                                at: position,
+                            },
                         });
                         seek_gate.issue(&cue, &jobs, |seq| Job::Seek { position, seq });
                     }
@@ -1234,6 +1287,9 @@ async fn engine_loop<F: Fetch>(
                     Err(error) => {
                         log::warn!("playback: cannot load {}: {error:#}", logged(&id));
                         if current_load {
+                            let Some(active) = current.as_ref() else {
+                                continue;
+                            };
                             announcing = None;
                             let plan = error.downcast_ref::<music::Unsubscribed>().copied();
                             let refusal = match plan {
@@ -1242,7 +1298,7 @@ async fn engine_loop<F: Fetch>(
                                 _ if fetch.gated(&error) => PlaybackEvent::Gated,
                                 _ if fetch.blocked(&error) => PlaybackEvent::Blocked,
                                 _ => PlaybackEvent::Unavailable {
-                                    request,
+                                    request: active.request,
                                     id: Some(id),
                                     timed_out: music::trouble::timed_out(&format!("{error:#}")),
                                 },
@@ -1256,9 +1312,9 @@ async fn engine_loop<F: Fetch>(
                     let Some(active) = current.as_ref() else { continue };
                     announce_length(&events, &id, fetch.length(&loaded));
                     watching = Some(watch(&fetch, active, &loaded, &downloads));
+                    let active = active.clone();
                     seek_gate.issue(&cue, &jobs, |seq| Job::Play {
-                        load: active.load,
-                        id,
+                        active,
                         loaded,
                         at: hold,
                         playing: wanted,
@@ -1268,10 +1324,13 @@ async fn engine_loop<F: Fetch>(
                     queue_segue(&jobs, &mut waiting);
                     continue;
                 }
-                if segue {
+                if segue
+                    && let Some(current_active) = current.as_ref()
+                {
                     let active = Active {
                         load: load_ids.next(),
                         id: id.clone(),
+                        request: current_active.request,
                     };
                     segued = Some(active.clone());
                     let held = (active, loaded.clone());
@@ -1281,12 +1340,7 @@ async fn engine_loop<F: Fetch>(
                         true => waiting = Some(held),
                         false => {
                             let (active, loaded) = held;
-                            jobs.send(Job::Queue {
-                                load: active.load,
-                                id: active.id,
-                                loaded,
-                            })
-                            .ok();
+                            jobs.send(Job::Queue { active, loaded }).ok();
                         }
                     }
                 }
@@ -1300,7 +1354,7 @@ async fn engine_loop<F: Fetch>(
             }
             done = downloaded.recv() => {
                 let Some(active) = done else { break };
-                if current.as_ref() == Some(&active) {
+                if same_active(current.as_ref(), Some(&active)) {
                     events.send(PlaybackEvent::Downloaded { id: Some(active.id) }).ok();
                 }
             }
@@ -1318,14 +1372,14 @@ async fn engine_loop<F: Fetch>(
 /// to change what its first audio will be reported as.
 fn playing_now(event: PlaybackEvent) -> PlaybackEvent {
     match event {
-        PlaybackEvent::Paused { id, at } => PlaybackEvent::Playing { id, at },
+        PlaybackEvent::Paused { id, request, at } => PlaybackEvent::Playing { id, request, at },
         held => held,
     }
 }
 
 fn paused_now(event: PlaybackEvent) -> PlaybackEvent {
     match event {
-        PlaybackEvent::Playing { id, at } => PlaybackEvent::Paused { id, at },
+        PlaybackEvent::Playing { id, request, at } => PlaybackEvent::Paused { id, request, at },
         held => held,
     }
 }
@@ -1334,9 +1388,21 @@ fn paused_now(event: PlaybackEvent) -> PlaybackEvent {
 /// moves where it will open, and must leave a paused start paused.
 fn moved(event: PlaybackEvent, to: Duration) -> PlaybackEvent {
     match event {
-        PlaybackEvent::Playing { id, .. } => PlaybackEvent::Playing { id, at: to },
-        PlaybackEvent::Paused { id, .. } => PlaybackEvent::Paused { id, at: to },
-        PlaybackEvent::Seeked { id, .. } => PlaybackEvent::Seeked { id, at: to },
+        PlaybackEvent::Playing { id, request, .. } => PlaybackEvent::Playing {
+            id,
+            request,
+            at: to,
+        },
+        PlaybackEvent::Paused { id, request, .. } => PlaybackEvent::Paused {
+            id,
+            request,
+            at: to,
+        },
+        PlaybackEvent::Seeked { id, request, .. } => PlaybackEvent::Seeked {
+            id,
+            request,
+            at: to,
+        },
         held => held,
     }
 }
@@ -1441,12 +1507,7 @@ fn queue_segue<F: Fetch>(
     waiting: &mut Option<(Active, F::Loaded)>,
 ) {
     if let Some((active, loaded)) = waiting.take() {
-        jobs.send(Job::Queue {
-            load: active.load,
-            id: active.id,
-            loaded,
-        })
-        .ok();
+        jobs.send(Job::Queue { active, loaded }).ok();
     }
 }
 
@@ -1482,6 +1543,9 @@ struct Playing<F: Fetch> {
 
     /// The track's id, as the provider knows it and the engine's events report it.
     id: TrackId,
+
+    /// The play request this track reports events under.
+    request: PlayRequest,
 
     /// Kept so a seek can open a second decoder over the same download.
     loaded: F::Loaded,
@@ -1551,6 +1615,7 @@ impl<F: Fetch> Playing<F> {
         let playing = Self {
             load: active.load,
             id: active.id.clone(),
+            request: active.request,
             channels,
             rate,
             loaded,
@@ -1561,6 +1626,15 @@ impl<F: Fetch> Playing<F> {
         };
         playing.announce(fetch, normalise, events);
         Ok(playing)
+    }
+
+    /// Returns this decoder's active slot identity and request.
+    fn active(&self) -> Active {
+        Active {
+            load: self.load,
+            id: self.id.clone(),
+            request: self.request,
+        }
     }
 
     /// Reports what this track decodes to and the gain it plays at as a `Signal` event.
@@ -1587,7 +1661,9 @@ impl<F: Fetch> Playing<F> {
     /// counts samples at.
     fn mark(&self, rate: u32) -> Mark {
         Mark {
+            load: self.load,
             id: self.id.clone(),
+            request: self.request,
             channels: self.channels,
             rate,
             base: self.base,
@@ -1612,7 +1688,9 @@ impl<F: Fetch> Playing<F> {
 /// decoder has moved on, or stopped, while the queue still holds the last seconds of it.
 #[derive(Clone)]
 struct Mark {
+    load: LoadId,
     id: TrackId,
+    request: PlayRequest,
     channels: u16,
     rate: u32,
     base: Duration,
@@ -1643,6 +1721,16 @@ impl Heard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Updates the play request of the currently heard track when it matches `load`.
+    fn adopt(&self, load: LoadId, request: PlayRequest) -> bool {
+        let mut mark = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(heard) = mark.as_mut().filter(|heard| heard.load == load) {
+            heard.request = request;
+            return true;
+        }
+        false
     }
 
     /// The track being heard and how far into it, from what the output has drawn.
@@ -1758,8 +1846,7 @@ fn audio_loop<F: Fetch>(
                 let (position, seq) = latest_seek(&jobs, position, seq, &mut stashed);
                 match pending_start.take() {
                     Some((active, loaded, playing)) => Job::Play {
-                        load: active.load,
-                        id: active.id,
+                        active,
                         loaded,
                         at: position,
                         playing,
@@ -1816,6 +1903,7 @@ fn audio_loop<F: Fetch>(
             events
                 .send(PlaybackEvent::Position {
                     id: Some(mark.id.clone()),
+                    request: mark.request,
                     at: mark.at(&cue),
                 })
                 .ok();
@@ -1824,8 +1912,7 @@ fn audio_loop<F: Fetch>(
         if let Some(job) = job {
             match job {
                 Job::Play {
-                    load,
-                    id,
+                    active,
                     loaded,
                     at,
                     playing: start,
@@ -1833,7 +1920,6 @@ fn audio_loop<F: Fetch>(
                 } => {
                     joining = None;
                     written = 0;
-                    let active = Active { load, id };
                     let Some(opening) = seek_gate.prepare(seq, at, fetch.interrupter(&loaded))
                     else {
                         pending_start = Some((active, loaded, start));
@@ -1895,17 +1981,18 @@ fn audio_loop<F: Fetch>(
                 }
                 // The decoder already crossed onto this track, which an unline that came too
                 // late to stop the join can line up a second time.
-                Job::Queue { id, .. } if current.as_ref().is_some_and(|held| held.id == id) => {}
+                Job::Queue { active, .. }
+                    if current.as_ref().is_some_and(|held| held.id == active.id) => {}
                 // The decoder ran out with nothing behind it while the end is still queued, as
                 // after a seek into the last seconds. The track lined up late still follows it on
                 // the sample, since the join has not been heard yet.
-                Job::Queue { load, id, loaded } => match &mut joining {
+                Job::Queue { mut active, loaded } => match &mut joining {
                     Some(join)
                         if join.accepts_late_queue(current.is_none(), written)
                             && !fetch.spoiled(&loaded) =>
                     {
                         let duration = fetch.length(&loaded);
-                        let active = Active { load, id };
+                        active.request = join.ended.request;
                         current = Playing::open(
                             fetch.as_ref(),
                             &active,
@@ -1921,7 +2008,14 @@ fn audio_loop<F: Fetch>(
                             join.next = Some((active, duration));
                         }
                     }
-                    _ => queued = Some((Active { load, id }, loaded)),
+                    _ => {
+                        if let Some(held) = &current {
+                            active.request = held.request;
+                        } else if let Some(join) = &joining {
+                            active.request = join.ended.request;
+                        }
+                        queued = Some((active, loaded));
+                    }
                 },
                 Job::Unqueue => queued = None,
                 Job::Stop => {
@@ -1936,10 +2030,22 @@ fn audio_loop<F: Fetch>(
                     playing = false;
                     paced.pause();
                 }
-                Job::Resume => {
+                Job::Resume { adopt } => {
+                    if let Some(target) = adopt
+                        && !adopt_request(
+                            target,
+                            &mut current,
+                            &mut pending_start,
+                            &mut joining,
+                            &mut queued,
+                            &heard,
+                        )
+                    {
+                        continue;
+                    }
                     let has_track = current.is_some() || joining.is_some();
                     if defer_control(pending_start.is_some(), has_track, &cue) {
-                        pending_control = Some(Job::Resume);
+                        pending_control = Some(Job::Resume { adopt });
                         continue;
                     }
                     // A track whose decoder is done still has its end queued, which a pause in
@@ -1947,22 +2053,11 @@ fn audio_loop<F: Fetch>(
                     if has_track && paced.play().is_err() {
                         return;
                     }
-                    if has_track
-                        && !seek_gate.acknowledge_if_ready(&cue, || {
-                            if let Some(mark) = heard.get() {
-                                events
-                                    .send(PlaybackEvent::Playing {
-                                        id: Some(mark.id.clone()),
-                                        at: mark.at(&cue),
-                                    })
-                                    .ok();
-                            }
-                        })
-                    {
+                    if has_track && !acknowledge_resume(adopt, &heard, &cue, &seek_gate, &events) {
                         if !playing {
                             paced.pause();
                         }
-                        pending_control = Some(Job::Resume);
+                        pending_control = Some(Job::Resume { adopt });
                         continue;
                     }
                     playing = has_track;
@@ -1979,6 +2074,7 @@ fn audio_loop<F: Fetch>(
                                 events
                                     .send(PlaybackEvent::Paused {
                                         id: Some(mark.id.clone()),
+                                        request: mark.request,
                                         at: mark.at(&cue),
                                     })
                                     .ok();
@@ -2003,13 +2099,7 @@ fn audio_loop<F: Fetch>(
                         continue;
                     };
                     if let Some(next) = current.take() {
-                        queued = Some((
-                            Active {
-                                load: next.load,
-                                id: next.id,
-                            },
-                            next.loaded,
-                        ));
+                        queued = Some((next.active(), next.loaded));
                     }
                     match Playing::open(
                         fetch.as_ref(),
@@ -2066,10 +2156,7 @@ fn audio_loop<F: Fetch>(
                         // this track is still what follows it; only the end it was waiting for
                         // has moved.
                         true => {
-                            let active = Active {
-                                load: held.load,
-                                id: held.id.clone(),
-                            };
+                            let active = held.active();
                             let loaded = held.loaded.clone();
                             match Playing::open(
                                 fetch.as_ref(),
@@ -2177,6 +2264,7 @@ fn audio_loop<F: Fetch>(
                 let Some(Playing {
                     load,
                     id: ended,
+                    request,
                     loaded,
                     source,
                     ..
@@ -2192,7 +2280,8 @@ fn audio_loop<F: Fetch>(
                     None => queued.take().filter(|(_, loaded)| !fetch.spoiled(loaded)),
                     Some(_) => None,
                 };
-                let next = next.and_then(|(active, loaded)| {
+                let next = next.and_then(|(mut active, loaded)| {
+                    active.request = request;
                     let duration = fetch.length(&loaded);
                     current = Playing::open(
                         fetch.as_ref(),
@@ -2223,7 +2312,11 @@ fn audio_loop<F: Fetch>(
                 };
                 // both events wait for the queue to reach here, so the join lands on the sample
                 joining = Some(Join {
-                    ended: Active { load, id: ended },
+                    ended: Active {
+                        load,
+                        id: ended,
+                        request,
+                    },
                     loaded,
                     interrupter,
                     next,
@@ -2296,6 +2389,76 @@ fn settle_failed_join<F: Fetch>(
     }
     *joining = None;
     true
+}
+
+/// Updates the play request on every audio-thread slot belonging to `load` and its queued gapless
+/// successor. Returns whether `load` is still active on the audio thread.
+fn adopt_request<F: Fetch>(
+    (load, request): (LoadId, PlayRequest),
+    current: &mut Option<Playing<F>>,
+    pending_start: &mut Option<(Active, F::Loaded, bool)>,
+    joining: &mut Option<Join<F>>,
+    queued: &mut Option<(Active, F::Loaded)>,
+    heard: &Heard,
+) -> bool {
+    let mut matched = heard.adopt(load, request);
+    if let Some((active, _, _)) = pending_start
+        .as_mut()
+        .filter(|(active, _, _)| active.load == load)
+    {
+        active.request = request;
+        matched = true;
+    }
+    if let Some(held) = current.as_mut().filter(|held| held.load == load) {
+        held.request = request;
+        if let Some((next, _)) = queued.as_mut() {
+            next.request = request;
+        }
+        matched = true;
+    }
+    if let Some(join) = joining.as_mut() {
+        if join.ended.load == load {
+            join.ended.request = request;
+            if let Some((next, _)) = join.next.as_mut() {
+                next.request = request;
+                if let Some(held) = current.as_mut().filter(|held| held.load == next.load) {
+                    held.request = request;
+                }
+            }
+            if let Some((next, _)) = queued.as_mut() {
+                next.request = request;
+            }
+            matched = true;
+        } else if let Some((next, _)) = join.next.as_mut().filter(|(next, _)| next.load == load) {
+            next.request = request;
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Emits a `Playing` acknowledgement for the heard track while `cue` is ready, suppressing any
+/// mismatch when a seamless load targets a specific `LoadId`.
+fn acknowledge_resume(
+    adopt: Option<(LoadId, PlayRequest)>,
+    heard: &Heard,
+    cue: &Cue,
+    seek_gate: &SeekGate,
+    events: &UnboundedSender<PlaybackEvent>,
+) -> bool {
+    seek_gate.acknowledge_if_ready(cue, || {
+        if let Some(mark) = heard.get()
+            && adopt.is_none_or(|(load, _)| mark.load == load)
+        {
+            events
+                .send(PlaybackEvent::Playing {
+                    id: Some(mark.id.clone()),
+                    request: mark.request,
+                    at: mark.at(cue),
+                })
+                .ok();
+        }
+    })
 }
 
 /// Whether a transport change (`Resume` or `Pause`) must wait for an in-flight open or seek to
@@ -2798,53 +2961,67 @@ mod tests {
         assert_eq!(normalisation(true, None), 1.0);
     }
 
-    fn active(load: u64, id: &str) -> Active {
+    fn active(load: u64, id: &str, request: PlayRequest) -> Active {
         Active {
             load: LoadId(load),
             id: TrackId::from(id),
+            request,
         }
     }
 
     #[test]
     fn a_join_moves_the_engines_current_track_on() {
-        let mut current = Some(active(1, "one"));
-        assert!(settle(
-            &mut current,
-            Joined {
-                ended: active(1, "one"),
-                next: Some((active(2, "two"), None)),
-                failure: None,
-            },
-        ));
-        assert_eq!(current, Some(active(2, "two")));
+        let request = PlayRequest::fresh();
+        let mut current = Some(active(1, "one", request));
+        assert_eq!(
+            settle(
+                &mut current,
+                Joined {
+                    ended: active(1, "one", request),
+                    next: Some((active(2, "two", request), None)),
+                    failure: None,
+                },
+            ),
+            Some(request)
+        );
+        assert_eq!(current, Some(active(2, "two", request)));
     }
 
     /// A load since the join has already moved on, so a late report must not undo it.
     #[test]
     fn a_join_for_a_track_that_is_no_longer_current_is_ignored() {
-        let mut current = Some(active(3, "three"));
-        assert!(!settle(
-            &mut current,
-            Joined {
-                ended: active(1, "one"),
-                next: Some((active(2, "two"), None)),
-                failure: None,
-            },
-        ));
-        assert_eq!(current, Some(active(3, "three")));
+        let old = PlayRequest::fresh();
+        let replacement = PlayRequest::fresh();
+        let mut current = Some(active(3, "three", replacement));
+        assert_eq!(
+            settle(
+                &mut current,
+                Joined {
+                    ended: active(1, "one", old),
+                    next: Some((active(2, "two", old), None)),
+                    failure: None,
+                },
+            ),
+            None
+        );
+        assert_eq!(current, Some(active(3, "three", replacement)));
     }
 
     #[test]
     fn a_track_that_ends_with_nothing_queued_leaves_no_current() {
-        let mut current = Some(active(1, "one"));
-        assert!(settle(
-            &mut current,
-            Joined {
-                ended: active(1, "one"),
-                next: None,
-                failure: None,
-            },
-        ));
+        let request = PlayRequest::fresh();
+        let mut current = Some(active(1, "one", request));
+        assert_eq!(
+            settle(
+                &mut current,
+                Joined {
+                    ended: active(1, "one", request),
+                    next: None,
+                    failure: None,
+                },
+            ),
+            Some(request)
+        );
         assert_eq!(current, None);
     }
 
@@ -2852,11 +3029,12 @@ mod tests {
     fn a_short_clip_starts_before_it_ends_even_when_both_events_are_ready() {
         let (events, mut rx) = unbounded_channel();
         let (cue, mut written) = Cue::new();
-        let request = music::PlayRequest::fresh();
-        let mut current = Some(active(1, "clip"));
+        let request = PlayRequest::fresh();
+        let mut current = Some(active(1, "clip", request));
         let id = Some(TrackId::from("clip"));
         let mut announcing = Some(PlaybackEvent::Playing {
             id: id.clone(),
+            request,
             at: Duration::ZERO,
         });
         cue.arm();
@@ -2872,9 +3050,8 @@ mod tests {
             &mut None,
             &mut announcing,
             &events,
-            request,
             Joined {
-                ended: active(1, "clip"),
+                ended: active(1, "clip", request),
                 next: None,
                 failure: None,
             },
@@ -2883,6 +3060,7 @@ mod tests {
             rx.try_recv().unwrap(),
             PlaybackEvent::Playing {
                 id: id.clone(),
+                request,
                 at: Duration::ZERO
             }
         );
@@ -2893,25 +3071,25 @@ mod tests {
     #[test]
     fn replay_ignores_a_stale_end_and_announces_the_accepted_join_in_order() {
         let (events, mut rx) = unbounded_channel();
-        let mut current = Some(active(2, "same"));
-        let mut segued = Some(active(3, "next"));
-        let request = music::PlayRequest::fresh();
-        for load in [1, 2] {
+        let stale = PlayRequest::fresh();
+        let request = PlayRequest::fresh();
+        let mut current = Some(active(2, "same", request));
+        let mut segued = Some(active(3, "next", request));
+        for (load, ended_request) in [(1, stale), (2, request)] {
             apply_join(
                 &mut current,
                 &mut segued,
                 &mut None,
                 &events,
-                request,
                 Joined {
-                    ended: active(load, "same"),
-                    next: Some((active(3, "next"), None)),
+                    ended: active(load, "same", ended_request),
+                    next: Some((active(3, "next", ended_request), None)),
                     failure: None,
                 },
             );
             if load == 1 {
                 assert!(rx.try_recv().is_err());
-                assert_eq!(current, Some(active(2, "same")));
+                assert_eq!(current, Some(active(2, "same", request)));
             }
         }
         assert_eq!(
@@ -2925,6 +3103,7 @@ mod tests {
             rx.try_recv().unwrap(),
             PlaybackEvent::Playing {
                 id: Some(TrackId::from("next")),
+                request,
                 at: Duration::ZERO
             }
         );
@@ -2935,10 +3114,13 @@ mod tests {
     #[test]
     fn stale_same_track_failure_does_not_clear_replacement_load() {
         let (events, mut event_rx) = unbounded_channel();
-        let mut current = Some(active(2, "same"));
-        let mut segued = Some(active(3, "next"));
+        let stale = PlayRequest::fresh();
+        let replacement = PlayRequest::fresh();
+        let mut current = Some(active(2, "same", replacement));
+        let mut segued = Some(active(3, "next", replacement));
         let mut announcing = Some(PlaybackEvent::Playing {
             id: Some(TrackId::from("same")),
+            request: replacement,
             at: Duration::ZERO,
         });
 
@@ -2947,27 +3129,24 @@ mod tests {
             &mut segued,
             &mut announcing,
             &events,
-            music::PlayRequest::fresh(),
             Joined {
-                ended: active(1, "same"),
+                ended: active(1, "same", stale),
                 next: None,
                 failure: Some(true),
             },
         );
-        assert_eq!(current, Some(active(2, "same")));
-        assert_eq!(segued, Some(active(3, "next")));
+        assert_eq!(current, Some(active(2, "same", replacement)));
+        assert_eq!(segued, Some(active(3, "next", replacement)));
         assert!(announcing.is_some());
         assert!(event_rx.try_recv().is_err());
 
-        let replacement = music::PlayRequest::fresh();
         apply_join(
             &mut current,
             &mut segued,
             &mut announcing,
             &events,
-            replacement,
             Joined {
-                ended: active(2, "same"),
+                ended: active(2, "same", replacement),
                 next: None,
                 failure: Some(true),
             },
@@ -3040,18 +3219,18 @@ mod tests {
         };
 
         // Play arrives while the seek is in flight, followed by a seek back to 0:00.
-        jobs.send(Job::Resume).unwrap();
+        jobs.send(Job::Resume { adopt: None }).unwrap();
         gate.issue(&cue, &jobs, |seq| Job::Seek {
             position: Duration::ZERO,
             seq,
         });
 
-        assert!(matches!(rx.try_recv(), Ok(Job::Resume)));
+        assert!(matches!(rx.try_recv(), Ok(Job::Resume { adopt: None })));
         assert!(defer_control(false, true, &cue));
         let mut emitted = false;
         assert!(!gate.acknowledge_if_ready(&cue, || emitted = true));
         assert!(!emitted);
-        let mut pending_control = Some(Job::<Clips>::Resume);
+        let mut pending_control = Some(Job::<Clips>::Resume { adopt: None });
 
         // Neither the superseded seek nor an unarmed cue may release the deferred resume.
         gate.arm(first_seq, &cue, false);
@@ -3070,7 +3249,7 @@ mod tests {
 
         assert!(matches!(
             ready_control(&mut pending_control, true, &cue),
-            Some(Job::Resume)
+            Some(Job::Resume { adopt: None })
         ));
         assert!(gate.acknowledge_if_ready(&cue, || emitted = true));
         assert!(emitted);
@@ -3098,7 +3277,9 @@ mod tests {
     #[test]
     fn a_mark_reads_the_position_from_the_samples_heard() {
         let mark = Mark {
+            load: LoadId(1),
             id: TrackId::from("one"),
+            request: PlayRequest::fresh(),
             channels: 2,
             rate: 44_100,
             base: Duration::from_secs(10),
@@ -3176,9 +3357,12 @@ mod tests {
         let gate = SeekGate::default();
         let (cue, _written) = Cue::new();
         cue.arm();
+        let request = PlayRequest::fresh();
         let heard = Heard::default();
         heard.set(Some(Mark {
+            load: LoadId(1),
             id: TrackId::from("one"),
+            request,
             channels: 2,
             rate: 44_100,
             base: Duration::ZERO,
@@ -3186,7 +3370,7 @@ mod tests {
         }));
         let (joins, mut join_rx) = unbounded_channel();
         let (events, mut event_rx) = unbounded_channel();
-        let mut joining = Some(test_join(active(1, "one"), None, 4096, Some(true)));
+        let mut joining = Some(test_join(active(1, "one", request), None, 4096, Some(true)));
 
         assert!(!settle_failed_join(
             &mut joining,
@@ -3214,24 +3398,18 @@ mod tests {
         assert!(heard.get().is_none());
 
         let settled = join_rx.try_recv().expect("expected terminal failure join");
-        assert_eq!(settled.ended, active(1, "one"));
+        assert_eq!(settled.ended, active(1, "one", request));
         assert_eq!(settled.next, None);
         assert_eq!(settled.failure, Some(true));
 
-        let mut current = Some(active(1, "one"));
-        let mut segued = Some(active(2, "two"));
+        let mut current = Some(active(1, "one", request));
+        let mut segued = Some(active(2, "two", request));
         let mut announcing = Some(PlaybackEvent::Playing {
             id: Some(TrackId::from("one")),
+            request,
             at: Duration::ZERO,
         });
-        apply_join(
-            &mut current,
-            &mut segued,
-            &mut announcing,
-            &events,
-            music::PlayRequest::fresh(),
-            settled,
-        );
+        apply_join(&mut current, &mut segued, &mut announcing, &events, settled);
         assert_eq!(current, None);
         assert_eq!(segued, None);
         assert!(announcing.is_none());
@@ -3239,9 +3417,9 @@ mod tests {
             event_rx.try_recv(),
             Ok(PlaybackEvent::Unavailable {
                 id: Some(id),
+                request: reported,
                 timed_out: true,
-                ..
-            }) if id.provider() == Some("one")
+            }) if id.provider() == Some("one") && reported == request
         ));
         assert!(event_rx.try_recv().is_err());
     }
@@ -3252,7 +3430,8 @@ mod tests {
         let (cue, _written) = Cue::new();
         let (jobs, _rx) = channel::<Job<Clips>>();
         cue.arm();
-        let mut joining = Some(test_join(active(1, "one"), None, 4096, None));
+        let request = PlayRequest::fresh();
+        let mut joining = Some(test_join(active(1, "one", request), None, 4096, None));
         assert!(take_clean_join(&mut joining, 4095, &cue, &gate).is_none());
         gate.issue(&cue, &jobs, |seq| Job::Seek {
             position: Duration::ZERO,
@@ -3273,16 +3452,24 @@ mod tests {
         let (cue, _written) = Cue::new();
         let (jobs, _rx) = channel::<Job<Clips>>();
         let (joins, mut join_rx) = unbounded_channel();
+        let request = PlayRequest::fresh();
         let heard = Heard::default();
         heard.set(Some(Mark {
+            load: LoadId(1),
             id: TrackId::from("one"),
+            request,
             channels: 2,
             rate: 44_100,
             base: Duration::ZERO,
             offset: 0,
         }));
         cue.arm();
-        let mut joining = Some(test_join(active(1, "one"), None, 4096, Some(false)));
+        let mut joining = Some(test_join(
+            active(1, "one", request),
+            None,
+            4096,
+            Some(false),
+        ));
 
         gate.issue(&cue, &jobs, |seq| Job::Seek {
             position: Duration::from_secs(10),
@@ -3317,15 +3504,357 @@ mod tests {
     /// after an aborted follow-up track has already written samples.
     #[test]
     fn late_queue_is_accepted_only_for_clean_draining_end() {
-        let clean = test_join(active(1, "one"), None, 1000, None);
+        let request = PlayRequest::fresh();
+        let clean = test_join(active(1, "one", request), None, 1000, None);
         assert!(clean.accepts_late_queue(true, 1000));
         assert!(!clean.accepts_late_queue(false, 1000));
         assert!(!clean.accepts_late_queue(true, 1500));
 
-        let failed = test_join(active(1, "one"), None, 1000, Some(true));
+        let failed = test_join(active(1, "one", request), None, 1000, Some(true));
         assert!(!failed.accepts_late_queue(true, 1000));
 
-        let joined = test_join(active(1, "one"), Some((active(2, "two"), None)), 1000, None);
+        let joined = test_join(
+            active(1, "one", request),
+            Some((active(2, "two", request), None)),
+            1000,
+            None,
+        );
         assert!(!joined.accepts_late_queue(true, 1000));
+    }
+
+    #[test]
+    fn announcement_transitions_preserve_the_issuing_request() {
+        let id = Some(TrackId::from("same"));
+        let request = PlayRequest::fresh();
+        let start = PlaybackEvent::Playing {
+            id: id.clone(),
+            request,
+            at: Duration::from_secs(2),
+        };
+        let paused = paused_now(start.clone());
+        assert_eq!(
+            paused,
+            PlaybackEvent::Paused {
+                id: id.clone(),
+                request,
+                at: Duration::from_secs(2),
+            }
+        );
+        assert_eq!(playing_now(paused.clone()), start);
+        assert_eq!(
+            moved(start, Duration::from_secs(9)),
+            PlaybackEvent::Playing {
+                id: id.clone(),
+                request,
+                at: Duration::from_secs(9),
+            }
+        );
+        assert_eq!(
+            moved(paused, Duration::from_secs(11)),
+            PlaybackEvent::Paused {
+                id: id.clone(),
+                request,
+                at: Duration::from_secs(11),
+            }
+        );
+        assert_eq!(
+            moved(
+                PlaybackEvent::Seeked {
+                    id: id.clone(),
+                    request,
+                    at: Duration::from_secs(3),
+                },
+                Duration::from_secs(15),
+            ),
+            PlaybackEvent::Seeked {
+                id,
+                request,
+                at: Duration::from_secs(15),
+            }
+        );
+    }
+
+    /// A seamless load after a gapless handoff adopts the newly issued request on the audio thread
+    /// and its queued successor, while ignoring stale loads that are no longer active.
+    #[test]
+    fn seamless_adoption_updates_active_audio_slots_and_acknowledges_fresh_request() {
+        let fetch = Clips::default();
+        let (events, mut event_rx) = unbounded_channel();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let gate = SeekGate::default();
+        let heard = Heard::default();
+
+        let old = PlayRequest::fresh();
+        let fresh = PlayRequest::fresh();
+        let newest = PlayRequest::fresh();
+        let clip = || Clip {
+            load: 1,
+            spoiled: Arc::new(AtomicBool::new(false)),
+        };
+
+        let two = active(2, "two", old);
+        let opened = Playing::open(
+            &fetch,
+            &two,
+            clip(),
+            Opening::Provider(Duration::ZERO),
+            0,
+            false,
+            &events,
+        )
+        .unwrap();
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(PlaybackEvent::Signal { .. })
+        ));
+        heard.set(Some(opened.mark(44_100)));
+        let mut current = Some(opened);
+        let mut pending_start = None;
+        let mut joining = None;
+        let mut queued = Some((active(3, "three", old), clip()));
+
+        // A stale adoption targeting an earlier load leaves the active track untouched.
+        assert!(!adopt_request(
+            (LoadId(1), old),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+        ));
+        assert_eq!(current.as_ref().unwrap().request, old);
+        assert_eq!(heard.get().unwrap().request, old);
+        assert_eq!(queued.as_ref().unwrap().0.request, old);
+
+        // Adopting the seamless load's fresh request updates the playing decoder, heard mark and
+        // queued gapless successor, and acknowledges Playing under that fresh request.
+        assert!(adopt_request(
+            (LoadId(2), fresh),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+        ));
+        assert_eq!(current.as_ref().unwrap().request, fresh);
+        assert_eq!(heard.get().unwrap().request, fresh);
+        assert_eq!(queued.as_ref().unwrap().0.request, fresh);
+        assert!(acknowledge_resume(
+            Some((LoadId(2), fresh)),
+            &heard,
+            &cue,
+            &gate,
+            &events,
+        ));
+        assert_eq!(
+            event_rx.try_recv().unwrap(),
+            PlaybackEvent::Playing {
+                id: Some(TrackId::from("two")),
+                request: fresh,
+                at: Duration::ZERO,
+            }
+        );
+
+        // If the adopted track is already draining into a gapless successor, adopting a new
+        // request updates the draining track, its heard mark and the opened successor together.
+        let three = active(3, "three", fresh);
+        let opened_three = Playing::open(
+            &fetch,
+            &three,
+            clip(),
+            Opening::Provider(Duration::ZERO),
+            0,
+            false,
+            &events,
+        )
+        .unwrap();
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(PlaybackEvent::Signal { .. })
+        ));
+        current = Some(opened_three);
+        joining = Some(test_join(
+            active(2, "two", fresh),
+            Some((three, None)),
+            4096,
+            None,
+        ));
+        queued = None;
+        assert!(adopt_request(
+            (LoadId(2), newest),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+        ));
+        assert_eq!(heard.get().unwrap().request, newest);
+        assert_eq!(joining.as_ref().unwrap().ended.request, newest);
+        assert_eq!(
+            joining.as_ref().unwrap().next.as_ref().unwrap().0.request,
+            newest
+        );
+        assert_eq!(current.as_ref().unwrap().request, newest);
+        assert!(acknowledge_resume(
+            Some((LoadId(2), newest)),
+            &heard,
+            &cue,
+            &gate,
+            &events,
+        ));
+        assert_eq!(
+            event_rx.try_recv().unwrap(),
+            PlaybackEvent::Playing {
+                id: Some(TrackId::from("two")),
+                request: newest,
+                at: Duration::ZERO,
+            }
+        );
+
+        // If the audio thread already sent Joined before seeing the seamless adoption, engine-side
+        // settlement still matches by LoadId and emits Ended and the successor's Playing with the
+        // adopted request.
+        let mut engine_current = Some(active(2, "two", fresh));
+        let mut engine_segued = Some(active(3, "three", fresh));
+        apply_join(
+            &mut engine_current,
+            &mut engine_segued,
+            &mut None,
+            &events,
+            Joined {
+                ended: active(2, "two", old),
+                next: Some((active(3, "three", old), None)),
+                failure: None,
+            },
+        );
+        assert_eq!(engine_current, Some(active(3, "three", fresh)));
+        assert_eq!(engine_segued, Some(active(3, "three", fresh)));
+        assert_eq!(
+            event_rx.try_recv().unwrap(),
+            PlaybackEvent::Ended {
+                id: Some(TrackId::from("two")),
+                request: fresh,
+            }
+        );
+        assert_eq!(
+            event_rx.try_recv().unwrap(),
+            PlaybackEvent::Playing {
+                id: Some(TrackId::from("three")),
+                request: fresh,
+                at: Duration::ZERO,
+            }
+        );
+    }
+
+    /// One scripted load gate: signals when the load starts, then waits for release.
+    type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    /// A fetch whose loads wait on scripted oneshot gates, so a test can replace a track while its
+    /// first fetch is still in flight without needing an audio output device.
+    #[derive(Clone, Default)]
+    struct GatedFetch {
+        gates: Arc<Mutex<std::collections::VecDeque<Gate>>>,
+    }
+
+    #[async_trait]
+    impl Fetch for GatedFetch {
+        type Loaded = ();
+
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+
+        async fn load(&self, _id: &TrackId, _ask: Ask) -> Result<()> {
+            let next = self.gates.lock().unwrap().pop_front();
+            if let Some((started, release)) = next {
+                let _ = started.send(());
+                let _ = release.await;
+            }
+            Ok(())
+        }
+
+        fn open(&self, _id: &TrackId, _loaded: &(), _at: Duration) -> Option<Decoded> {
+            let media = sound::decode::Media::new(std::io::Cursor::new(silence(CLIP)));
+            let decoder = rodio::Decoder::builder().with_data(media).build().ok()?;
+            Some(Decoded::new(decoder))
+        }
+    }
+
+    #[tokio::test]
+    async fn same_track_replay_tags_paused_load_and_inflight_seek_with_replacement_request() {
+        let fetch = GatedFetch::default();
+        let (first_started_tx, first_started_rx) = oneshot::channel();
+        let (first_release_tx, first_release_rx) = oneshot::channel();
+        let (second_started_tx, second_started_rx) = oneshot::channel();
+        let (second_release_tx, second_release_rx) = oneshot::channel();
+        {
+            let mut gates = fetch.gates.lock().unwrap();
+            gates.push_back((first_started_tx, first_release_rx));
+            gates.push_back((second_started_tx, second_release_rx));
+        }
+
+        let (player, mut events) = start(fetch, config());
+        let same = TrackId::from("same");
+        let first = player.load_paused_at(&same, Duration::ZERO).unwrap();
+        assert_eq!(
+            until(&mut events, |event| {
+                matches!(event, PlaybackEvent::Loading { .. })
+            })
+            .await,
+            PlaybackEvent::Loading {
+                id: Some(same.clone()),
+                request: first,
+                at: Duration::ZERO,
+            }
+        );
+        tokio::time::timeout(PATIENCE, first_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let second = player
+            .load_paused_at(&same, Duration::from_secs(5))
+            .unwrap();
+        assert_ne!(first, second);
+        player.seek(Duration::from_secs(12));
+        assert_eq!(
+            until(&mut events, |event| {
+                matches!(event, PlaybackEvent::Loading { .. })
+            })
+            .await,
+            PlaybackEvent::Loading {
+                id: Some(same.clone()),
+                request: second,
+                at: Duration::from_secs(5),
+            }
+        );
+        tokio::time::timeout(PATIENCE, second_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let _ = first_release_tx.send(());
+        let _ = second_release_tx.send(());
+
+        let settled = until(&mut events, |event| {
+            matches!(
+                event,
+                PlaybackEvent::Playing { .. }
+                    | PlaybackEvent::Paused { .. }
+                    | PlaybackEvent::Seeked { .. }
+                    | PlaybackEvent::Ended { .. }
+                    | PlaybackEvent::Unavailable { .. }
+            )
+        })
+        .await;
+        assert_eq!(
+            settled,
+            PlaybackEvent::Paused {
+                id: Some(same),
+                request: second,
+                at: Duration::from_secs(12),
+            }
+        );
     }
 }

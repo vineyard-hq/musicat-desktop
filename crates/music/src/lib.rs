@@ -820,21 +820,25 @@ pub enum PlaybackEvent {
     },
     Playing {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     Paused {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     /// A progress report from the decoder. It runs ahead of what is audible by whatever the
     /// output has queued, and none arrive while the engine is busy with a seek.
     Position {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     /// Audio from the new position has reached the output after a seek.
     Seeked {
         id: Option<TrackId>,
+        request: PlayRequest,
         at: Duration,
     },
     Length {

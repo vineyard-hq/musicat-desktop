@@ -192,10 +192,26 @@ fn outward(
             at,
             request,
         },
-        PlaybackEvent::Playing { id, at } => PlaybackEvent::Playing { id: out(id), at },
-        PlaybackEvent::Paused { id, at } => PlaybackEvent::Paused { id: out(id), at },
-        PlaybackEvent::Position { id, at } => PlaybackEvent::Position { id: out(id), at },
-        PlaybackEvent::Seeked { id, at } => PlaybackEvent::Seeked { id: out(id), at },
+        PlaybackEvent::Playing { id, request, at } => PlaybackEvent::Playing {
+            id: out(id),
+            request,
+            at,
+        },
+        PlaybackEvent::Paused { id, request, at } => PlaybackEvent::Paused {
+            id: out(id),
+            request,
+            at,
+        },
+        PlaybackEvent::Position { id, request, at } => PlaybackEvent::Position {
+            id: out(id),
+            request,
+            at,
+        },
+        PlaybackEvent::Seeked { id, request, at } => PlaybackEvent::Seeked {
+            id: out(id),
+            request,
+            at,
+        },
         PlaybackEvent::Length { id, duration } => PlaybackEvent::Length {
             id: out(id),
             duration,
@@ -246,19 +262,61 @@ mod tests {
 
     #[test]
     fn events_name_the_outside_song() {
-        let event = outward(
-            "youtube",
-            PlaybackEvent::Playing {
-                id: Some(video("dQw4w9WgXcQ")),
-                at: Duration::ZERO,
-            },
-            None,
-        );
-        assert!(matches!(
-            event,
-            Some(PlaybackEvent::Playing { id: Some(id), .. })
-                if id == TrackId::outside("youtube", "dQw4w9WgXcQ")
-        ));
+        let issued = crate::PlayRequest::fresh();
+        let at = Duration::from_secs(12);
+        let expected = Some(TrackId::outside("youtube", "dQw4w9WgXcQ"));
+        for (event, want) in [
+            (
+                PlaybackEvent::Playing {
+                    id: Some(video("dQw4w9WgXcQ")),
+                    request: issued,
+                    at,
+                },
+                PlaybackEvent::Playing {
+                    id: expected.clone(),
+                    request: issued,
+                    at,
+                },
+            ),
+            (
+                PlaybackEvent::Paused {
+                    id: Some(video("dQw4w9WgXcQ")),
+                    request: issued,
+                    at,
+                },
+                PlaybackEvent::Paused {
+                    id: expected.clone(),
+                    request: issued,
+                    at,
+                },
+            ),
+            (
+                PlaybackEvent::Position {
+                    id: Some(video("dQw4w9WgXcQ")),
+                    request: issued,
+                    at,
+                },
+                PlaybackEvent::Position {
+                    id: expected.clone(),
+                    request: issued,
+                    at,
+                },
+            ),
+            (
+                PlaybackEvent::Seeked {
+                    id: Some(video("dQw4w9WgXcQ")),
+                    request: issued,
+                    at,
+                },
+                PlaybackEvent::Seeked {
+                    id: expected,
+                    request: issued,
+                    at,
+                },
+            ),
+        ] {
+            assert_eq!(outward("youtube", event, None), Some(want));
+        }
     }
 
     /// A song that wants a signed-in listener fails on its own, rather than refusing every song

@@ -156,7 +156,7 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
             &mut primary
         };
         let started = Instant::now();
-        player.load(id, Duration::ZERO, false)?;
+        let request = player.load(id, Duration::ZERO, false)?;
         tokio::time::timeout(Duration::from_secs(40), async {
             let mut target = Duration::ZERO;
             let mut paused = false;
@@ -164,8 +164,13 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
                 match event {
                     Event::Position {
                         id: Some(heard),
+                        request: reported,
                         at,
-                    } if &heard == id && !paused && at >= target + Duration::from_millis(300) => {
+                    } if &heard == id
+                        && reported == request
+                        && !paused
+                        && at >= target + Duration::from_millis(300) =>
+                    {
                         eprintln!("playing {id} at {at:?} after {:?}", started.elapsed());
                         if id != &recording || !target.is_zero() {
                             return Ok(());
@@ -178,8 +183,9 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
                     }
                     Event::Seeked {
                         id: Some(heard),
+                        request: reported,
                         at,
-                    } if &heard == id && paused && at == target => {
+                    } if &heard == id && reported == request && paused && at == target => {
                         paused = false;
                         player.play();
                     }

@@ -2792,6 +2792,12 @@ impl Playback {
         origin: Option<Origin>,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Cast appends to the tail. Advancing after an append could start an
+        // unrelated queued track, so send a start for the whole supported selection.
+        if self.steering(cx).is_some() {
+            return crate::devices::remote_selection(&tracks)
+                && self.hand_over(&tracks, 0, origin.as_ref(), cx);
+        }
         match self.place(tracks, origin, QueuePlacement::Gap(0), cx) {
             Placement::Rejected => false,
             Placement::Started => true,
@@ -6880,6 +6886,7 @@ impl Playback {
         // A pending pin or collection lookup belongs to the departing queue even
         // when a local file keeps the audio device open across sign-out.
         self.enqueue = None;
+        self.warm = None;
         // a check of the saved queue still out belongs to the account going
         self.vetting = None;
         self.unvetted = false;
@@ -6894,7 +6901,6 @@ impl Playback {
             self.load = None;
             self.fetch = None;
             self.sought = None;
-            self.warm = None;
             self.suggest = None;
             self.seeded = None;
             self.leave_station();
@@ -7305,7 +7311,7 @@ fn reloads_after_retune(refetch: bool, outside: bool, outside_allowed: bool) -> 
     }
 }
 
-/// A terminal event may already be in the UI queue when the listener replays the same id.
+/// Decoder events may already be in the UI queue when the listener replays the same id.
 fn accepts_event(
     event: &BackendEvent,
     current: Option<&TrackId>,
@@ -7316,6 +7322,18 @@ fn accepts_event(
     }
     match event {
         BackendEvent::Loading {
+            request: issued, ..
+        }
+        | BackendEvent::Playing {
+            request: issued, ..
+        }
+        | BackendEvent::Paused {
+            request: issued, ..
+        }
+        | BackendEvent::Seeked {
+            request: issued, ..
+        }
+        | BackendEvent::Position {
             request: issued, ..
         }
         | BackendEvent::Ended {
@@ -7974,10 +7992,30 @@ mod tests {
     }
 
     #[test]
-    fn replay_rejects_terminal_events_already_in_the_ui_queue() {
+    fn replay_rejects_decoder_events_already_in_the_ui_queue() {
         let id = TrackId::outside(music::SOUNDCLOUD, "42");
         let first = music::PlayRequest::fresh();
         for event in [
+            super::BackendEvent::Playing {
+                id: Some(id.clone()),
+                request: first,
+                at: std::time::Duration::ZERO,
+            },
+            super::BackendEvent::Paused {
+                id: Some(id.clone()),
+                request: first,
+                at: std::time::Duration::ZERO,
+            },
+            super::BackendEvent::Seeked {
+                id: Some(id.clone()),
+                request: first,
+                at: std::time::Duration::ZERO,
+            },
+            super::BackendEvent::Position {
+                id: Some(id.clone()),
+                request: first,
+                at: std::time::Duration::ZERO,
+            },
             super::BackendEvent::Ended {
                 id: Some(id.clone()),
                 request: first,

@@ -1722,20 +1722,24 @@ pub(crate) fn collection_of(origin: &Origin) -> Option<Collection> {
     }
 }
 
+/// A Cast start and an append both require every recording to belong to the device's provider.
+pub(crate) fn remote_selection(tracks: &[Track]) -> bool {
+    !tracks.is_empty()
+        && tracks
+            .iter()
+            .all(|track| track.provider_id().is_some_and(|id| !id.is_empty()))
+}
+
 /// Builds one ordered Connect enqueue command for `tracks`, preserving repeated ids and
 /// rejecting the entire batch when any track cannot play on the remote device.
 pub(crate) fn remote_enqueue(tracks: &[Track]) -> Option<Command> {
-    let mut ids: Vec<String> = tracks
+    if !remote_selection(tracks) {
+        return None;
+    }
+    let mut ids: Vec<_> = tracks
         .iter()
-        .map(|track| {
-            track
-                .id
-                .as_ref()?
-                .provider()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-        })
-        .collect::<Option<Vec<_>>>()?;
+        .filter_map(|track| track.provider_id().map(str::to_owned))
+        .collect();
     match ids.len() {
         0 => None,
         1 => Some(Command::Enqueue {
@@ -2303,6 +2307,7 @@ mod tests {
             vec![local],
             vec![guest],
         ] {
+            assert!(!super::remote_selection(&rejected));
             assert_eq!(remote_enqueue(&rejected), None);
         }
     }
