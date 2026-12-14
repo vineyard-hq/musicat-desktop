@@ -543,14 +543,14 @@ impl Keys {
             scrollbar,
             close,
         } = self;
-        let held = steer.clone();
         let escaped = steer.clone();
         let moved = Rc::new(move |by: Move, window: &mut Window, cx: &mut App| {
             match by {
                 Move::Step(step) => steer.walk(rows.len(), step),
                 Move::End(last) => steer.jump(rows.len(), last),
             }
-            let Some(place) = steer.cursor().get() else {
+            // Rows may have gone since the cursor last moved, so it is read clamped to them.
+            let Some(place) = steer.place(rows.len()) else {
                 return;
             };
             if let Some(scrollbar) = scrollbar.as_ref() {
@@ -583,9 +583,10 @@ impl Keys {
                     return;
                 };
                 let click = ClickEvent::default();
+                // A panel holding the keyboard keeps it until the menu is no longer drawn, so a
+                // menu a pick leaves open keeps its keyboard and cursor.
                 if !stays {
                     release(&searches, window, cx);
-                    held.release(window, cx);
                 }
                 press(&click, window, cx);
                 if let Some(action) = action.as_ref() {
@@ -1122,7 +1123,6 @@ impl RenderOnce for Menu {
             close: dismiss.clone(),
         });
         let row_searches = searches.clone();
-        let row_steer = steer.clone();
         // Separators and custom content are not choices, so a screen reader counts only the
         // items around them when it says how far down the menu it is.
         let mut choices = 0;
@@ -1181,7 +1181,7 @@ impl RenderOnce for Menu {
             let press_action = action.clone().filter(|_| !stays);
             let press = press.map(|press| match stays {
                 true => press,
-                false => releasing(press, &row_searches, row_steer.clone()),
+                false => releasing(press, &row_searches),
             });
             let submenu_state = submenu.as_ref().map(|submenu| submenu.state.clone());
             let expanded = submenu.as_ref().map(|submenu| submenu.state.is_open());
@@ -1745,13 +1745,10 @@ pub(crate) fn release(searches: &[MenuSearch], window: &mut Window, cx: &mut App
 
 /// Wraps an item's press so the menu's searches give focus back first. A press that opens a
 /// dialog then keeps the focus the dialog takes.
-fn releasing(press: Action, searches: &Rc<[MenuSearch]>, steer: Option<Steer>) -> Action {
+fn releasing(press: Action, searches: &Rc<[MenuSearch]>) -> Action {
     let searches = searches.clone();
     Rc::new(move |event, window, cx| {
         release(&searches, window, cx);
-        if let Some(steer) = steer.as_ref() {
-            steer.release(window, cx);
-        }
         press(event, window, cx);
     })
 }

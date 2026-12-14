@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, BoxShadow, Context, ElementId, FocusHandle, Hsla, MouseButton, Pixels, Window, actions,
-    point, px,
+    App, BoxShadow, Context, ElementId, FocusHandle, Hsla, Pixels, Window, actions, point, px,
 };
 
 use crate::input::FocusFallback;
@@ -43,7 +42,9 @@ pub(crate) trait Reachable: InteractiveElement + Sized {
         self.track_focus(focus)
             .key_context(CONTROL_CONTEXT)
             .focus_visible(move |style| style.rounded(radius).shadow(vec![ring]))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            // Any button: GPUI focuses a focusable element on every press, and a right or middle
+            // press must leave the keyboard where it was as much as a left one.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
     }
 }
 
