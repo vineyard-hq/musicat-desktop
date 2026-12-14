@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Use Listen together with a Musicat account to share playback and a queue, then return to your own queue when you leave.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
