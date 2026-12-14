@@ -364,6 +364,22 @@ impl Modal {
         }
     }
 
+    /// Whether the keyboard is free to move where it stands: no modal is drawn in `window`, or
+    /// the focus is inside the topmost one. A form in a dialog beneath another asks before it
+    /// steps between its fields, so Tab goes to the dialog on top.
+    pub fn holds_focus(window: &Window, cx: &App) -> bool {
+        let id = window.window_handle().window_id();
+        cx.try_global::<OpenModals>()
+            .and_then(|open| {
+                open.0
+                    .iter()
+                    .rev()
+                    .filter(|(at, _)| *at == id)
+                    .find_map(|(_, drawn)| drawn.upgrade())
+            })
+            .is_none_or(|drawn| drawn.read(cx).scope().contains_focused(window, cx))
+    }
+
     /// Whether any modal is currently drawn in `window`, with or without a focus handle.
     pub fn any_open(window: &Window, cx: &App) -> bool {
         let window = window.window_handle().window_id();

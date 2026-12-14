@@ -352,6 +352,11 @@ impl RenderOnce for Field {
 /// in `order` focused it starts at the first or the last field. Past either end, and with an
 /// empty `order`, the key goes on, so the dialog around the form reaches its buttons.
 pub fn step_focus(order: &[FocusHandle], by: isize, window: &mut Window, cx: &mut App) {
+    // a dialog drawn over this form keeps the keyboard, so the key goes on to it
+    if !crate::Modal::holds_focus(window, cx) {
+        cx.propagate();
+        return;
+    }
     let count = order.len() as isize;
     let next = match order
         .iter()
