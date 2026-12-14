@@ -9,13 +9,13 @@ use anyhow::{Context as _, Result};
 use gpui::{App, Context, Entity, Subscription, Task};
 use music::features::ArtistProfiles;
 use music::link::{self, Linked};
+use music::text::{fold_into, fold_non_ascii};
 use music::{
     Album, ArtistRef, Found, ItemId, MusicApi, Playlist, SavedArtist, SearchPart, Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
-use unicode_normalization::char::decompose_canonical;
 
 use crate::{
     Io, Library, LibraryPart, Network, Outside, Peek, Session, SessionEvent, Shelf, Sonora,
@@ -3479,84 +3479,6 @@ fn holds_ascii(value: &[u8], term: &[u8]) -> bool {
         && value
             .windows(term.len())
             .any(|window| window.eq_ignore_ascii_case(term))
-}
-
-/// Trims `value`, lowercases it, normalizes common Unicode apostrophes and dashes, and strips
-/// combining diacritical marks after canonical decomposition into `into`, copying ASCII runs
-/// in bulk.
-fn fold_into(value: &str, into: &mut String) {
-    let value = value.trim();
-    into.clear();
-    if value.is_ascii() {
-        into.push_str(value);
-        into.make_ascii_lowercase();
-        return;
-    }
-    let lowered: Cow<'_, str> = match value.contains('Σ') {
-        true => Cow::Owned(value.to_lowercase()),
-        false => Cow::Borrowed(value),
-    };
-    let bytes = lowered.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at].is_ascii() {
-            let start = at;
-            at += 1;
-            while at < bytes.len() && bytes[at].is_ascii() {
-                at += 1;
-            }
-            let out_start = into.len();
-            into.push_str(&lowered[start..at]);
-            into[out_start..].make_ascii_lowercase();
-            continue;
-        }
-        let Some(ch) = lowered[at..].chars().next() else {
-            break;
-        };
-        fold_non_ascii(ch, |part| {
-            // Drop accents on Latin bases but keep marks that distinguish letters like й and и.
-            if !is_diacritic(part) || into.ends_with(|base: char| !base.is_ascii_alphabetic()) {
-                into.push(part);
-            }
-        });
-        at += ch.len_utf8();
-    }
-}
-
-/// Emits the lowercase canonical parts of one character for both folding and fast rejection.
-fn fold_non_ascii(ch: char, mut emit: impl FnMut(char)) {
-    if let Some(ascii) = normalize_punctuation(ch) {
-        emit(ascii);
-        return;
-    }
-    for lower in ch.to_lowercase() {
-        if lower.is_ascii() {
-            emit(lower);
-        } else {
-            decompose_canonical(lower, &mut emit);
-        }
-    }
-}
-
-/// Maps common Unicode apostrophes and dashes to their ASCII equivalents.
-fn normalize_punctuation(ch: char) -> Option<char> {
-    match ch {
-        '\u{2018}' | '\u{2019}' | '\u{02BC}' | '\u{02B9}' | '\u{2032}' | '\u{FF07}' => Some('\''),
-        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-        | '\u{2212}' | '\u{FE63}' | '\u{FF0D}' => Some('-'),
-        _ => None,
-    }
-}
-
-/// Combining accents eligible for removal after a Latin base.
-fn is_diacritic(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{FE20}'..='\u{FE2F}'
-    )
 }
 
 /// ASCII punctuation treated as word separators in compact matching, leaving meaningful

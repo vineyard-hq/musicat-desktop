@@ -21,6 +21,7 @@ mod redact;
 pub mod retired;
 pub mod smart;
 pub mod sync;
+pub mod text;
 pub mod tls;
 pub use item_id::ItemId;
 mod track_id;

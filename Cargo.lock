@@ -4528,6 +4528,7 @@ dependencies = [
  "sound",
  "tempfile",
  "tokio",
+ "unicode-normalization",
  "uuid 1.29.3",
 ]
 
@@ -7417,7 +7418,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ui",
- "unicode-normalization",
  "uuid 1.29.3",
  "webview",
  "windows 0.62.2",
