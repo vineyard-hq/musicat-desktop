@@ -23,8 +23,9 @@ pub const DRY_LIMIT: u8 = 3;
 pub const UNANSWERED_LIMIT: u8 = 4;
 
 /// How many times a radio's first page is asked about again while none of its tracks can be
-/// told song or video, before the start gives up. Fewer than a running station gets, since the
-/// start replaces the queue once it lands, songs queued by hand meanwhile included.
+/// told song or video, before the start counts it as dry and moves on. Fewer than a running
+/// station gets, since the start replaces the queue once it lands, songs queued by hand
+/// meanwhile included.
 pub const START_UNANSWERED_LIMIT: u8 = 2;
 
 /// How long a station waits before asking again for its first unanswered stretch. Each retry
