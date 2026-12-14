@@ -125,6 +125,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A streamed song now carries on after its connection drops for up to about 45 seconds instead of being skipped after 20.
+- Pausing while a song waits on a slow connection now pauses at once, and the song carries on from the same spot when you resume.
 - Hide details on Discord now also keeps the title and artist out of the status name.
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.
