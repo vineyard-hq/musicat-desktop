@@ -21,6 +21,7 @@ use ytmusic::dedup;
 use ytmusic::library::LIKED_SONGS;
 
 use crate::sponsorblock::SponsorBlock;
+use crate::uploads::Uploads;
 use crate::{genres, radio, search, subscriptions, wire};
 
 const PORTRAIT_LIMIT: usize = 24;
@@ -69,6 +70,20 @@ impl YouTubeClient {
         self
     }
 
+    /// Plays each video in `tracks` as the catalogue song it matches, keeping the row's own
+    /// details, except the listener's uploads, which play their own file.
+    async fn swap_playable(&self, tracks: Vec<ytmusic::Track>) -> Vec<ytmusic::Track> {
+        let (uploads, rest) = Uploads::split(tracks);
+        uploads.merge(self.api.swap_playable(rest).await)
+    }
+
+    /// Replaces each video in `tracks` with the catalogue song it matches, except the
+    /// listener's uploads.
+    async fn resolve_videos(&self, tracks: Vec<ytmusic::Track>) -> Vec<ytmusic::Track> {
+        let (uploads, rest) = Uploads::split(tracks);
+        uploads.merge(self.api.resolve_videos(rest).await)
+    }
+
     async fn hydrate_durations(&self, tracks: &mut [ytmusic::Track]) {
         let mut tasks = JoinSet::new();
         for (index, track) in tracks.iter().enumerate() {
@@ -103,7 +118,7 @@ impl YouTubeClient {
                 return vec![track_id.to_owned()];
             }
         };
-        let resolved = self.api.resolve_videos(liked.clone()).await;
+        let resolved = self.resolve_videos(liked.clone()).await;
         if resolved.len() != liked.len() {
             return vec![track_id.to_owned()];
         }
@@ -274,10 +289,9 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn saved_tracks(&self) -> Result<Vec<Track>> {
-        Ok(self
-            .api
-            .liked_songs_resolved()
-            .await?
+        let liked = self.api.liked_songs().await?;
+        let resolved = self.resolve_videos(liked).await;
+        Ok(dedup::collapse(resolved)
             .into_iter()
             .map(wire::track)
             .collect())
@@ -405,7 +419,7 @@ impl MusicApi for YouTubeClient {
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
         let tracks = self.api.playlist(playlist_id).await?.tracks;
-        let resolved = self.api.swap_playable(tracks.clone()).await;
+        let resolved = self.swap_playable(tracks.clone()).await;
         let entries: Vec<(&str, &str)> = tracks
             .iter()
             .enumerate()
@@ -466,7 +480,7 @@ impl MusicApi for YouTubeClient {
 
     async fn album(&self, album_id: &str) -> Result<AlbumDetail> {
         let mut detail = self.api.album(album_id).await?;
-        detail.tracks = self.api.swap_playable(detail.tracks).await;
+        detail.tracks = self.swap_playable(detail.tracks).await;
         Ok(wire::album_detail(detail))
     }
 
@@ -505,7 +519,7 @@ impl MusicApi for YouTubeClient {
 
     async fn playlist(&self, playlist_id: &str) -> Result<PlaylistDetail> {
         let mut detail = self.api.playlist_page(playlist_id).await?;
-        detail.tracks = self.api.swap_playable(detail.tracks).await;
+        detail.tracks = self.swap_playable(detail.tracks).await;
         let mut detail = wire::playlist_detail(detail);
         name_owned_playlist(&mut detail.playlist, &self.account);
         Ok(detail)
@@ -516,19 +530,19 @@ impl MusicApi for YouTubeClient {
         continuation: &str,
     ) -> Result<(Vec<Track>, Option<String>)> {
         let mut page = self.api.playlist_continuation(continuation).await?;
-        page.tracks = self.api.swap_playable(page.tracks).await;
+        page.tracks = self.swap_playable(page.tracks).await;
         Ok(wire::playlist_page(page))
     }
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
         let mut detail = self.api.playlist(playlist_id).await?;
-        detail.tracks = self.api.swap_playable(detail.tracks).await;
+        detail.tracks = self.swap_playable(detail.tracks).await;
         Ok(wire::playlist_detail(detail).tracks)
     }
 
     async fn playlist_covers(&self, playlist_id: &str, wanted: usize) -> Result<Vec<String>> {
         let mut tracks = self.api.playlist_page(playlist_id).await?.tracks;
-        tracks = self.api.swap_playable(tracks).await;
+        tracks = self.swap_playable(tracks).await;
         let tracks: Vec<Track> = tracks.into_iter().map(wire::track).collect();
         Ok(music::distinct_covers(&tracks, wanted))
     }
@@ -677,7 +691,7 @@ impl PlaylistOrder for YouTubeClient {
         let mut reads = 1;
         let tracks = loop {
             let tracks = self.api.playlist(playlist_id).await?.tracks;
-            let tracks = self.api.swap_playable(tracks).await;
+            let tracks = self.swap_playable(tracks).await;
             let caught_up = tracks
                 .iter()
                 .map(|track| track.video_id.as_deref())
