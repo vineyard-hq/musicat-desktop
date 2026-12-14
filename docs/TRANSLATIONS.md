@@ -26,7 +26,7 @@ This table is generated. Run `scripts/i18n-coverage.py` to refresh it; `scripts/
 | 简体中文 (`zh-CN`) | 1275/1727 | 74% |
 | 繁體中文 (`zh-TW`) | 1415/1727 | 82% |
 | Türkçe (`tr`) | 1275/1727 | 74% |
-| Shqip (`sq`) | 1271/1727 | 74% |
+| Shqip (`sq`) | 1272/1727 | 74% |
 | Tiếng Việt (`vi`) | 1275/1727 | 74% |
 | فارسی (`fa`) | 1330/1727 | 77% |
 

@@ -133,9 +133,7 @@ enum RecommendationTarget {
     Start {
         next: Option<station::Next>,
         shuffled: bool,
-        dry: u8,
-        /// How many times in a row this page came back without a verdict.
-        unanswered: u8,
+        tries: StartTries,
     },
     Segue,
     Context,
@@ -143,6 +141,23 @@ enum RecommendationTarget {
     /// asked again if no verdict comes back.
     Refill(Station),
     Similar(usize),
+}
+
+/// A start claimed by work that gathers its tracks elsewhere, which [`Playback::holds`] checks.
+#[derive(Clone, Copy)]
+pub(crate) struct Claim {
+    starts: u64,
+    sleeps: u64,
+}
+
+/// How a radio start has fared over the pages it asked for so far.
+#[derive(Clone, Copy, Default)]
+struct StartTries {
+    /// How many pages in a row brought nothing to play.
+    dry: u8,
+    /// How many times a page was asked about again for want of a verdict, over the whole start,
+    /// so a page after one that used up the retries gets none.
+    unanswered: u8,
 }
 
 /// How many dropped songs are read at once.
@@ -1217,6 +1232,9 @@ pub struct Playback {
     stop_online: tokio::sync::watch::Sender<()>,
     allow_pending: tokio::sync::watch::Sender<()>,
     start_classification: Option<Task<()>>,
+    /// The start whose radio waits in `start_classification` to ask about its first page again.
+    /// Whatever the listener does meanwhile calls the wait off, so the start cannot undo it.
+    start_retry: Option<u64>,
     classification: Option<Task<()>>,
     similar_classification: Option<Task<()>>,
     autoplay_classification: Option<Task<()>>,
@@ -1328,6 +1346,8 @@ pub struct Playback {
     /// How many times something was started or asked for, so work that gathers tracks for a
     /// while can tell whether the listener moved on before it finished.
     starts: u64,
+    /// How many times a sleep timer ran out, which calls off such work too.
+    sleeps: u64,
     /// Where the music of the track with this id starts after a section SponsorBlock skips from
     /// its opening. The previous button counts its restart window from there.
     lead_in: Option<(String, Duration)>,
@@ -1629,6 +1649,7 @@ impl Playback {
             stop_online: tokio::sync::watch::channel(()).0,
             allow_pending: tokio::sync::watch::channel(()).0,
             start_classification: None,
+            start_retry: None,
             classification: None,
             similar_classification: None,
             autoplay_classification: None,
@@ -1681,6 +1702,7 @@ impl Playback {
             local: false,
             seeks: 0,
             starts: 0,
+            sleeps: 0,
             ends: 0,
             lead_in: None,
             sync: sync::SyncState::new(playback_sync),
@@ -2760,7 +2782,10 @@ impl Playback {
                 _ => QueuePlacement::End,
             };
             return match sent {
-                true => Placement::Queued(placed),
+                true => {
+                    self.call_off_retry();
+                    Placement::Queued(placed)
+                }
                 false => Placement::Rejected,
             };
         }
@@ -2780,6 +2805,7 @@ impl Playback {
             };
         }
         let tracks = tracks.into_iter();
+        self.call_off_retry();
         self.queue
             .update(cx, |queue, cx| queue.insert(tracks, origin, placement, cx));
         Placement::Queued(placement)
@@ -2806,7 +2832,7 @@ impl Playback {
         // Cast appends to the tail. Advancing after an append could start an
         // unrelated queued track, so send a start for the whole supported selection.
         if let Some(remote) = self.steered(cx) {
-            return crate::devices::remote_selection(&tracks)
+            let handed = crate::devices::remote_selection(&tracks)
                 && self.hand_over(
                     &tracks,
                     0,
@@ -2814,6 +2840,10 @@ impl Playback {
                     Some(&remote.state.upcoming),
                     cx,
                 );
+            if handed {
+                self.call_off_retry();
+            }
+            return handed;
         }
         match self.place(tracks, origin, QueuePlacement::Gap(0), cx) {
             Placement::Rejected => false,
@@ -2919,6 +2949,7 @@ impl Playback {
                             let at = this.queue.read(cx).manual_end();
                             let first = tracks.iter().position(|track| this.is_selectable(track));
                             let pending = tracks.iter().position(|track| track.playable);
+                            this.call_off_retry();
                             this.queue.update(cx, |queue, cx| {
                                 queue.insert(tracks, None, QueuePlacement::End, cx)
                             });
@@ -3475,7 +3506,7 @@ impl Playback {
                 if held {
                     self.warm = None;
                 }
-                self.arrive(origin, tracks, next, shuffled, 0, cx);
+                self.arrive(origin, tracks, next, shuffled, StartTries::default(), cx);
             }
             (Ok((tracks, next)), None) => {
                 if !self.queue.read(cx).shuffle() {
@@ -3524,7 +3555,7 @@ impl Playback {
         mut tracks: Vec<Track>,
         next: Option<station::Next>,
         shuffled: bool,
-        dry: u8,
+        tries: StartTries,
         cx: &mut Context<Self>,
     ) {
         exclude_withheld(&origin, &mut tracks, cx);
@@ -3545,14 +3576,13 @@ impl Playback {
                 RecommendationTarget::Start {
                     next,
                     shuffled,
-                    dry,
-                    unanswered: 0,
+                    tries,
                 },
                 cx,
             );
         }
         if tracks.is_empty() && origin.is_radio() {
-            return self.continue_start(origin, next, shuffled, dry, cx);
+            return self.continue_start(origin, next, shuffled, tries, cx);
         }
         let Some(index) = self.pick_opener(&tracks, shuffled, cx) else {
             return;
@@ -3587,11 +3617,14 @@ impl Playback {
         origin: Origin,
         next: Option<station::Next>,
         shuffled: bool,
-        dry: u8,
+        tries: StartTries,
         cx: &mut Context<Self>,
     ) {
-        let dry = station::dry_after(dry, 0);
-        let Some(token) = next.filter(|_| !station::ran_dry(dry)) else {
+        let tries = StartTries {
+            dry: station::dry_after(tries.dry, 0),
+            ..tries
+        };
+        let Some(token) = next.filter(|_| !station::ran_dry(tries.dry)) else {
             return self.unavailable_radio(None, cx);
         };
         let shelf = origin.shelf();
@@ -3626,7 +3659,7 @@ impl Playback {
                 match result {
                     Ok((mut tracks, next)) => {
                         tracks.retain(|track| track.playable);
-                        this.arrive(origin, tracks, next, shuffled, dry, cx);
+                        this.arrive(origin, tracks, next, shuffled, tries, cx);
                     }
                     Err(error) => this.unavailable_radio(Some(error), cx),
                 }
@@ -3649,6 +3682,7 @@ impl Playback {
         let start = self.starts;
         let generation = self.queue.read(cx).station_generation();
         let mut allow_pending = self.allow_pending.subscribe();
+        self.start_retry = Some(start);
         self.start_classification = Some(cx.spawn(async move |this, cx| {
             let wait = cx.background_executor().timer(delay);
             // letting music videos in plays the page at once
@@ -3659,6 +3693,7 @@ impl Playback {
             }
             this.update(cx, |this, cx| {
                 this.start_classification = None;
+                this.start_retry = None;
                 if this.starts != start {
                     return;
                 }
@@ -3671,15 +3706,22 @@ impl Playback {
                         RecommendationTarget::Start {
                             next,
                             shuffled,
-                            dry,
-                            ..
+                            tries,
                         },
-                    ) => this.arrive(origin, pending, next, shuffled, dry, cx),
+                    ) => this.arrive(origin, pending, next, shuffled, tries, cx),
                     (_, target) => this.resolve_pending(pending, &origin, target, cx),
                 }
             })
             .ok();
         }));
+    }
+
+    /// Calls off a radio start waiting to ask about its first page again, so what the listener
+    /// does meanwhile is not undone once it lands.
+    fn call_off_retry(&mut self) {
+        if self.start_retry.take() == Some(self.starts) {
+            self.start_classification = None;
+        }
     }
 
     /// Drops the station the queue was playing, continuation and fetch alike, once the queue
@@ -3816,7 +3858,7 @@ impl Playback {
                 self.starts += 1;
                 self.fetch = None;
                 self.sought = None;
-                return self.arrive(origin, tracks, None, shuffled, 0, cx);
+                return self.arrive(origin, tracks, None, shuffled, StartTries::default(), cx);
             }
             CollectionSource::Unreachable(reason) => {
                 Self::unreachable(reason, Start::Pick, cx);
@@ -3837,7 +3879,7 @@ impl Playback {
         if loaded && let Some((tracks, next, _)) = self.warm.take().and_then(|warm| warm.loaded) {
             self.fetch = None;
             self.sought = None;
-            return self.arrive(origin, tracks, next, shuffled, 0, cx);
+            return self.arrive(origin, tracks, next, shuffled, StartTries::default(), cx);
         }
         let running = match serves {
             true => self.warm.take().and_then(|warm| warm.fetch),
@@ -3898,6 +3940,7 @@ impl Playback {
 
     /// Skips to the next playable track.
     pub fn next(&mut self, cx: &mut Context<Self>) {
+        self.call_off_retry();
         if self.steer_shown(
             |devices, remote, cx| devices.skip_device(&remote.device.id, true, cx),
             cx,
@@ -4091,15 +4134,14 @@ impl Playback {
                 if let RecommendationTarget::Start {
                     next,
                     shuffled,
-                    dry,
-                    unanswered: tries,
+                    tries,
                 } = target
                 {
                     if songs.is_empty() && unanswered {
                         // Not knowing is not running dry: wait and ask about the same page again.
-                        let Some(delay) = station::start_unanswered_retry(tries) else {
+                        let Some(delay) = station::start_unanswered_retry(tries.unanswered) else {
                             log::warn!("playback: the radio's first page stayed unanswered");
-                            return this.continue_start(origin, next, shuffled, dry, cx);
+                            return this.continue_start(origin, next, shuffled, tries, cx);
                         };
                         log::info!(
                             "playback: no verdict for the radio's first page, asking again in {}s",
@@ -4108,15 +4150,17 @@ impl Playback {
                         let target = RecommendationTarget::Start {
                             next,
                             shuffled,
-                            dry,
-                            unanswered: tries + 1,
+                            tries: StartTries {
+                                unanswered: tries.unanswered + 1,
+                                ..tries
+                            },
                         };
                         return this.retry_start(pending, origin, target, delay, cx);
                     }
                     if songs.is_empty() {
-                        return this.continue_start(origin, next, shuffled, dry, cx);
+                        return this.continue_start(origin, next, shuffled, tries, cx);
                     }
-                    return this.arrive(origin, songs, next, shuffled, dry, cx);
+                    return this.arrive(origin, songs, next, shuffled, tries, cx);
                 }
                 unheard(&mut songs, &this.queue.read(cx).ids());
                 match target {
@@ -5188,6 +5232,7 @@ impl Playback {
     }
 
     pub fn previous(&mut self, cx: &mut Context<Self>) {
+        self.call_off_retry();
         if self.steer_shown(
             |devices, remote, cx| {
                 let state = &remote.state;
@@ -5680,8 +5725,7 @@ impl Playback {
                     if this.wants_playing() {
                         Toasts::show(Outcome::Info, "toast-sleep-ended", cx);
                     }
-                    // a start still on its way would play once it lands
-                    this.cancel_collection_start(cx);
+                    this.call_off_starts(cx);
                     this.pause(cx);
                     cx.notify();
                 })
@@ -5701,8 +5745,7 @@ impl Playback {
         self.sleep_task = None;
         self.intent = Intent::Pause;
         self.pressed = Some(Instant::now());
-        // a start still on its way would play once it lands
-        self.cancel_collection_start(cx);
+        self.call_off_starts(cx);
         let Some(track) = self.playable_next(cx) else {
             // A pending radio page must not wake playback after the timer expires.
             self.leave_station();
@@ -5712,6 +5755,13 @@ impl Playback {
         self.resume_at = Some(Duration::ZERO);
         self.remember(true, cx);
         self.prepare_resume(cx);
+    }
+
+    /// Calls off every start still on its way as a sleep timer ends, a folder still being read
+    /// included, since each would play once it lands.
+    fn call_off_starts(&mut self, cx: &mut Context<Self>) {
+        self.cancel_collection_start(cx);
+        self.sleeps += 1;
     }
 
     /// Moves to the next playable track and holds it paused without fetching it, so play loads
@@ -5918,12 +5968,21 @@ impl Playback {
 
     /// Claims the next start for work that gathers its tracks elsewhere, such as a folder's
     /// Shuffle. A collection fetch still pending is dropped, since this request is newer. The
-    /// work starts its tracks only while `starts` still answers the number this returns.
-    pub fn claim_start(&mut self) -> u64 {
+    /// work starts its tracks only while [`Self::holds`] still answers yes for the claim.
+    pub(crate) fn claim_start(&mut self) -> Claim {
         self.fetch = None;
         self.start_classification = None;
         self.starts += 1;
-        self.starts
+        Claim {
+            starts: self.starts,
+            sleeps: self.sleeps,
+        }
+    }
+
+    /// Whether work that claimed a start may still start its tracks: nothing else was started
+    /// since, and no sleep timer ran out.
+    pub(crate) fn holds(&self, claim: Claim) -> bool {
+        claim.starts == self.starts && claim.sleeps == self.sleeps
     }
 
     pub fn state(&self) -> &PlaybackState {
