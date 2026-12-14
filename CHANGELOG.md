@@ -111,6 +111,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Settings → Storage shows the folders where sign-ins for services Musicat no longer offers, such as Spotify, Plex or Subsonic, are still kept, so you can delete them.
+- Clear search history also removes searches saved by an earlier version before you signed in to Musicat.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
