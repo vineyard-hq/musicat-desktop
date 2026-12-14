@@ -120,6 +120,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A delayed cleanup for one account no longer keeps other accounts’ offline audio locked.
 - Signing back in during cleanup no longer lets you play audio awaiting removal.
 - Clear Cache and Remove All hide the selected account’s old audio while cleanup runs.
+- Removed downloads free their disk space even after an earlier removal was interrupted by a sign-in change.
 - Removing a downloaded playlist during startup now finishes releasing its songs after a restart.
 - Offline playlist changes retry after storage errors without leaving a partially updated list.
 - Musicat lets you know when to retry a download requested during Remove All.
