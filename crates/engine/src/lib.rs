@@ -704,7 +704,7 @@ impl SeekGate {
         make: impl FnOnce(u64) -> Job<F>,
     ) -> u64 {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.issued = state.issued.wrapping_add(1);
+        state.issued += 1;
         let seq = state.issued;
         let job = make(seq);
         if matches!(job, Job::Stop | Job::Seek { .. }) {
@@ -871,8 +871,8 @@ fn flush_first_write(
 }
 
 /// Where a seek moved the track that follows `join`, when the listener issued it after the audio
-/// thread claimed the end. `sought` is the sequence of the seek whose `Seeked` is still waiting in
-/// `announcing`. The seek gate orders the claim and the seek, and a seek that comes after the claim
+/// thread claimed the end. `sought` is the sequence of the seek whose position `announcing` still
+/// holds, as a `Seeked` or as the moved start of the track that ended. The seek gate orders the claim and the seek, and a seek that comes after the claim
 /// lands on whatever is sounding by then, which is the track that followed.
 fn crossed_seek(
     announcing: Option<&PlaybackEvent>,
@@ -880,10 +880,13 @@ fn crossed_seek(
     join: &Joined,
 ) -> Option<Duration> {
     match announcing {
-        Some(PlaybackEvent::Seeked { at, .. })
-            if join.failure.is_none()
-                && join.next.is_some()
-                && sought.is_some_and(|seq| seq > join.claimed) =>
+        Some(
+            PlaybackEvent::Seeked { at, .. }
+            | PlaybackEvent::Playing { at, .. }
+            | PlaybackEvent::Paused { at, .. },
+        ) if join.failure.is_none()
+            && join.next.is_some()
+            && sought.is_some_and(|seq| seq > join.claimed) =>
         {
             Some(*at)
         }
@@ -1123,6 +1126,10 @@ async fn dispatch<F: Fetch>(
                         flush_first_write(&mut written, &cue, &mut announcing, &events);
                     }
                     apply_join(&mut current, &mut segued, &mut announcing, &events, join, crossed);
+                    // a join that moved the engine on has settled whatever seek came before it
+                    if !same_active(current.as_ref(), before.as_ref()) {
+                        sought = None;
+                    }
                     if crossed.is_some() {
                         flush_first_write(&mut written, &cue, &mut announcing, &events);
                     }
@@ -1135,6 +1142,7 @@ async fn dispatch<F: Fetch>(
                 let Some(command) = command else { break };
                 match command {
                     Command::Load { id, at, play, seamless, request: issued } => {
+                        sought = None;
                         let joined = segued.as_ref().is_some_and(|active| active.id == id);
                         // Only an engine that is still sounding can be carried on from. A
                         // silenced one holds a track paused where it stopped, and resuming it
@@ -1307,6 +1315,7 @@ async fn dispatch<F: Fetch>(
                         jobs.send(Job::Pause).ok();
                     }
                     Command::Stop => {
+                        sought = None;
                         segued = None;
                         waiting = None;
                         epoch += 1;
@@ -4177,6 +4186,20 @@ mod tests {
     /// ended followed by the next one from its start.
     #[tokio::test]
     async fn a_seek_that_crosses_a_gapless_join_starts_the_next_track_where_it_landed() {
+        seek_across_a_join(true).await;
+    }
+
+    /// The same crossing while the first track's own start is still waiting to be announced, as
+    /// for a short track, must not announce that start at the seek position.
+    #[tokio::test]
+    async fn a_seek_that_crosses_a_join_before_the_first_start_is_announced_moves_the_next_track() {
+        seek_across_a_join(false).await;
+    }
+
+    /// Loads a track, seeks after the audio thread claimed its end, then reads the join and the
+    /// seek's first audio together. `started` says whether the first track's start was announced
+    /// before the seek.
+    async fn seek_across_a_join(started: bool) {
         let (commands, command_rx) = unbounded_channel();
         let (events_tx, event_rx) = unbounded_channel();
         let mut events: Box<dyn PlaybackEvents> = Box::new(Events(event_rx));
@@ -4230,11 +4253,13 @@ mod tests {
         else {
             unreachable!()
         };
-        seek_gate.arm(play, &cue, false);
-        until(&mut events, |event| {
-            matches!(event, PlaybackEvent::Playing { .. })
-        })
-        .await;
+        if started {
+            seek_gate.arm(play, &cue, false);
+            until(&mut events, |event| {
+                matches!(event, PlaybackEvent::Playing { .. })
+            })
+            .await;
+        }
 
         // The audio thread claims the end under the gate before the seek is issued, and the
         // engine handles the seek before it reads that join.
