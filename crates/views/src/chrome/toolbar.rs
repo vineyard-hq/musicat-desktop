@@ -179,9 +179,10 @@ impl Toolbar {
         cx.notify();
     }
 
-    /// Empties the field, which hands the page an empty query, for a page that now shows
-    /// something else.
+    /// Empties the field for a page that now shows something else and has already cleared its
+    /// own query, so the page is not filtered again.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.query.clear();
         self.input.update(cx, |input, cx| input.set_text("", cx));
     }
 
