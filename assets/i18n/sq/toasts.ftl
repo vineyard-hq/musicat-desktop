@@ -42,6 +42,7 @@ toast-next-artist = Artisti luhet i radhës
 toast-last-artist = Artisti luhet i fundit
 toast-queue-failed = Nuk mund të shtohej në radhë
 toast-transfer-failed = Nuk mund të luhej në atë pajisje
+toast-queue-local-elsewhere = Gjatë transmetimit në një pajisje mund të shtohen në radhë vetëm këngë të YouTube Music
 toast-queued-tracks = { $count ->
     [one] { $count } këngë u shtua në radhë
    *[other] { $count } këngë u shtuan në radhë

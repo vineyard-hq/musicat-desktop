@@ -65,7 +65,7 @@ impl FolderShuffle {
 
             this.update(cx, |this, cx| {
                 this.gathering = None;
-                let moved_on = playback.read(cx).starts() != claimed;
+                let moved_on = !playback.read(cx).holds(claimed);
                 match tracks {
                     Ok(_) if moved_on => {}
                     Ok(tracks) if tracks.is_empty() => {}
