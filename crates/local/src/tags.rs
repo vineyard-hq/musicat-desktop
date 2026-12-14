@@ -3,7 +3,6 @@ use std::io::{ErrorKind, Read as _};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -35,7 +34,9 @@ static DRAFTS: AtomicU64 = AtomicU64::new(0);
 /// Held across a whole save, and by a delete, so two saves never interleave: a later one never
 /// reads a file the earlier one is about to replace, nor moves its copy over what the earlier one
 /// just wrote, and a deleted file is never brought back by a save's copy.
-static SAVING: Mutex<()> = Mutex::new(());
+/// It is a lock a task waits on without holding a thread, so saves queued behind a slow one
+/// leave the blocking pool free.
+static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The tags the editor and the lyrics read. Pictures are left in the file, since a cover of
 /// several megabytes is none of theirs.
@@ -308,9 +309,11 @@ pub fn write(path: &Path, tags: &TrackTags, keep_dates: bool) -> Result<bool> {
 }
 
 /// Holds every other save off until the guard drops. A save of several files takes it before it
-/// plans the first, so what it read stays true until its last file is written.
-pub fn saving() -> MutexGuard<'static, ()> {
-    SAVING.lock().unwrap_or_else(PoisonError::into_inner)
+/// plans the first, so what it read stays true until its last file is written. The guard moves
+/// into the blocking job that writes, so it is held until that job ends even if the caller stops
+/// waiting.
+pub async fn saving() -> tokio::sync::MutexGuard<'static, ()> {
+    SAVING.lock().await
 }
 
 /// Fails, changing nothing, when the file at `path` cannot be opened for writing, so a save that

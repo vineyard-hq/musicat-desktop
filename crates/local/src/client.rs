@@ -1497,9 +1497,12 @@ impl TagEditing for LocalClient {
         // there whatever the edit changed.
         let album_tracks = self.album_track_paths(&track_id);
         let index = self.index.clone();
-        // Copying whole files and waiting on other saves blocks, so it holds a blocking thread
-        // rather than one of the few that serve the network.
+        // A save waits for the one before it here, holding no thread, and only then takes a
+        // blocking thread to copy whole files, so a queue of saves and deletes leaves the
+        // shared pool to disk and network work.
+        let saving = tags::saving().await;
         tokio::task::spawn_blocking(move || {
+            let _saving = saving;
             save_tags(&path, album_tracks, &updated, keep_dates, &index)
         })
         .await?
@@ -1517,10 +1520,11 @@ impl FileDeletion for LocalClient {
         let aliases = self.aliases(&track_id, false);
         let store = self.store.clone();
         // a tag save under way would move its copy back over the deleted file, so the delete
-        // waits for it, on a blocking thread since a save can take a while. The references go in
-        // the same job, so they leave with the file even if the caller stops waiting.
+        // waits for it first, holding no thread while it does. The references go in the same
+        // job, so they leave with the file even if the caller stops waiting once it started.
+        let saving = tags::saving().await;
         tokio::task::spawn_blocking(move || {
-            let _saving = tags::saving();
+            let _saving = saving;
             // a file that cannot be found may sit on an unplugged drive, so its references stay
             std::fs::remove_file(&path)
                 .with_context(|| format!("cannot delete {}", path.display()))?;
@@ -1667,8 +1671,8 @@ fn resolve<'a>(known: &HashSet<&'a Path>) -> HashMap<PathBuf, &'a Path> {
 }
 
 /// Saves `updated` to the file at `path` and, when its date changed, the date to the other files
-/// of its album in `album_tracks`. It waits for any other save and blocks on the disk, so it runs
-/// on a blocking thread.
+/// of its album in `album_tracks`. It blocks on the disk, so it runs on a blocking thread, and
+/// the caller holds [`tags::saving`] across it.
 fn save_tags(
     path: &Path,
     album_tracks: Vec<PathBuf>,
@@ -1676,7 +1680,6 @@ fn save_tags(
     keep_dates: bool,
     index: &Index,
 ) -> Result<()> {
-    let _saving = tags::saving();
     let plan = tags::Plan::of(path, updated, keep_dates)?;
     // The album's other files take the date before this one is saved, so a save that fails
     // part way leaves this file's date as it was, and trying the same save again still sees
