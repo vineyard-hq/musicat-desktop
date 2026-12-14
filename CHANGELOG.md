@@ -131,6 +131,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When saving an album date stops at a hard-linked file, the library reads that file again instead of showing tags it may no longer have.
 - Pausing or seeking right after skipping a song on a YouTube Music cast screen now applies to the new song.
 - A YouTube Music cast screen you moved playback away from, or left by playing a local file here, no longer starts playing again from a skip, play or pause still on its way to it, and pausing after a skip no longer waits for songs you queued after it.
+- A YouTube Music cast screen you moved playback away from while it was reconnecting no longer acts on a skip, play or pause once it reconnects.
 - Clear search history also removes searches saved by an earlier version before you signed in to Musicat.
 - Long playlists scroll more smoothly.
 - Searching while a large streaming library syncs for the first time no longer slows Musicat down. Songs from that library show in search once the sync finishes.
