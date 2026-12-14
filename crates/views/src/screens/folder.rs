@@ -1,12 +1,14 @@
+use std::rc::Rc;
+
 use gpui::accesskit::Role;
 use gpui::div;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString, Window};
 use i18n::t;
-use music::{ItemId, Playlist};
+use music::ItemId;
 use router::{Destination, navigate};
 use state::{Filed, Folder, FolderShuffle, Library, Playback, Shelf};
-use ui::{ActiveTheme as _, Button, PinKind, Scrollbar, Steady, Vacancy};
+use ui::{ActiveTheme as _, Button, Card, Deck, PinKind, Scrollbar, Steady, Vacancy, snapped};
 
 use crate::chrome::Chrome;
 use crate::shared::album_grid::CardGrid;
@@ -14,6 +16,7 @@ use crate::shared::cards;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page::Page;
 use crate::shared::shelved::routed;
+use crate::shared::tracks::{PlaybackStatus, playback_status};
 
 /// One folder of playlists: the folders and playlists directly inside it as cards, and a
 /// Shuffle over everything below it. The folder comes from the library's outline, so the page
@@ -24,7 +27,21 @@ pub(crate) struct FolderView {
     shuffle: Entity<FolderShuffle>,
     scrollbar: Entity<Scrollbar>,
     id: Option<ItemId>,
+    /// What the folder on show holds, read again only when the library changes or another
+    /// folder opens.
+    contents: Rc<Contents>,
+    playback_status: PlaybackStatus,
     width: Steady,
+}
+
+/// What one folder holds, as the page draws it.
+#[derive(Default)]
+struct Contents {
+    /// The folders, then the playlists, directly inside, each a card. Entries the library no
+    /// longer knows are left out.
+    cards: Vec<Filed>,
+    /// Every playlist anywhere below the folder that the library holds, which Shuffle plays.
+    inside: Vec<ItemId>,
 }
 
 impl FolderView {
@@ -46,8 +63,18 @@ impl FolderView {
         shuffle: Entity<FolderShuffle>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&library, |_, _, cx| cx.notify()).detach();
-        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        cx.observe(&library, |this, _, cx| {
+            this.freshen(cx);
+            cx.notify();
+        })
+        .detach();
+        let current_playback = playback_status(&playback, cx);
+        cx.observe(&playback, |this, playback, cx| {
+            if this.playback_status.changed(&playback, cx) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&shuffle, |_, _, cx| cx.notify()).detach();
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
@@ -59,6 +86,8 @@ impl FolderView {
             shuffle,
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id)),
             id: None,
+            contents: Rc::default(),
+            playback_status: current_playback,
             width: Steady::default(),
         }
     }
@@ -70,11 +99,38 @@ impl FolderView {
             return;
         }
         self.id = Some(id);
+        self.freshen(cx);
         self.scrollbar
             .read(cx)
             .scroll()
             .set_offset(gpui::Point::default());
         cx.notify();
+    }
+
+    /// Reads what the folder on show holds from the library's outline.
+    fn freshen(&mut self, cx: &App) {
+        let Some(folder) = self.folder(cx) else {
+            self.contents = Rc::default();
+            return;
+        };
+        let library = self.library.read(cx);
+        let outline = library.outline(Shelf::of(&folder.id));
+        let folders = folder.entries.iter().filter(|entry| match entry {
+            Filed::Folder(id) => outline.folder(id).is_some(),
+            Filed::Playlist(_) => false,
+        });
+        let playlists = folder.entries.iter().filter(|entry| match entry {
+            Filed::Playlist(id) => library.playlist(id).is_some(),
+            Filed::Folder(_) => false,
+        });
+        let cards = folders.chain(playlists).cloned().collect();
+        let inside = outline
+            .playlists_in(&folder.id)
+            .into_iter()
+            .filter(|id| library.playlist(id).is_some())
+            .cloned()
+            .collect();
+        self.contents = Rc::new(Contents { cards, inside });
     }
 
     fn folder<'a>(&self, cx: &'a App) -> Option<&'a Folder> {
@@ -86,12 +142,7 @@ impl FolderView {
         let library = self.library.read(cx);
         let outline = library.outline(Shelf::of(&folder.id));
         let path = outline.path(&folder.id);
-        let inside: Vec<ItemId> = outline
-            .playlists_in(&folder.id)
-            .into_iter()
-            .filter(|id| library.playlist(id).is_some())
-            .cloned()
-            .collect();
+        let inside = self.contents.inside.clone();
 
         let mut strip = HeroMetaStrip::new();
         if let [above @ .., _] = path.as_slice()
@@ -134,59 +185,49 @@ impl FolderView {
             .into_any_element()
     }
 
-    /// The folders and playlists directly inside, folders first, a grid row at a time.
-    fn cards(&self, folder: &Folder, window: &Window, cx: &App) -> AnyElement {
-        let library = self.library.read(cx);
-        let outline = library.outline(Shelf::of(&folder.id));
-        let folders: Vec<&Folder> = folder
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Filed::Folder(id) => outline.folder(id),
-                Filed::Playlist(_) => None,
-            })
-            .collect();
-        let playlists: Vec<&Playlist> = folder
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Filed::Playlist(id) => library.playlist(id),
-                Filed::Folder(_) => None,
-            })
-            .collect();
-        let total = folders.len() + playlists.len();
+    /// The folders and playlists directly inside, folders first, a grid row at a time. Only
+    /// the rows in view are built.
+    fn cards(&self, window: &Window, cx: &App) -> AnyElement {
         let grid = CardGrid::layout(self.width.get(), window);
+        let columns = grid.columns.max(1);
+        let contents = self.contents.clone();
+        let total = contents.cards.len();
+        let rows = total.div_ceil(columns);
+        let tile = Card::tile_height(grid.card, window, cx);
+        let library = self.library.clone();
+        let playback = self.playback.clone();
 
-        let mut cards = Vec::with_capacity(total);
-        for inner in folders {
-            let id = SharedString::from(format!("folder-folder-{}", inner.id));
-            cards.push(cards::folder_card(id, inner, &self.playback, cx));
-        }
-        for playlist in playlists {
-            let id = SharedString::from(format!("folder-playlist-{}", playlist.id));
-            cards.push(cards::playlist_card(id, playlist, &self.playback, cx));
-        }
-        let mut cards = cards.into_iter().enumerate().map(|(seat, card)| {
-            card.tile(grid.card)
-                .flat()
-                .aria_position_in_set(seat + 1)
-                .aria_size_of_set(total)
-                .into_any_element()
-        });
-
-        let mut rows = Vec::new();
-        loop {
-            let row: Vec<AnyElement> = cards.by_ref().take(grid.columns.max(1)).collect();
-            if row.is_empty() {
-                break;
-            }
-            rows.push(CardGrid::new(grid).children(row));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .children(rows)
+        Deck::new("folder-deck")
+            .rows(std::iter::repeat_n(tile, rows))
+            .gap(snapped(window.rem_size() * 1.5, window))
+            .draw(move |row, _, cx| {
+                let start = row * columns;
+                let end = (start + columns).min(total);
+                let cards = (start..end).filter_map(|seat| {
+                    let library = library.read(cx);
+                    let card = match &contents.cards[seat] {
+                        Filed::Folder(id) => {
+                            let inner = library.outline(Shelf::of(id)).folder(id)?;
+                            let key = SharedString::from(format!("folder-folder-{}", inner.id));
+                            cards::folder_card(key, inner, &playback, cx)
+                        }
+                        Filed::Playlist(id) => {
+                            let playlist = library.playlist(id)?;
+                            let key =
+                                SharedString::from(format!("folder-playlist-{}", playlist.id));
+                            cards::playlist_card(key, playlist, &playback, cx)
+                        }
+                    };
+                    Some(
+                        card.tile(grid.card)
+                            .flat()
+                            .aria_position_in_set(seat + 1)
+                            .aria_size_of_set(total)
+                            .into_any_element(),
+                    )
+                });
+                CardGrid::new(grid).children(cards).into_any_element()
+            })
             .into_any_element()
     }
 }
@@ -216,7 +257,7 @@ impl Render for FolderView {
                     .icon(PinKind::Folder.icon())
                     .into_any_element(),
             ],
-            Some(folder) => vec![self.header(folder, cx), self.cards(folder, window, cx)],
+            Some(folder) => vec![self.header(folder, cx), self.cards(window, cx)],
         };
 
         Page::new("folder-page", &self.scrollbar)
