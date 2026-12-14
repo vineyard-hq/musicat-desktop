@@ -116,7 +116,8 @@ pub struct Index {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     /// Found by the walk: `hops` frames on from the frame starting at byte `mark`, with every
-    /// header on the way ending by byte `until`, which has arrived.
+    /// header on the way ending by byte `until`, which has arrived and is no further than those
+    /// hops can take.
     Found { mark: u64, hops: u64, until: u64 },
     /// Past where the download has got to, along a walk that so far starts every frame where the
     /// arithmetic puts it, so the arithmetic is taken for it.
@@ -195,6 +196,16 @@ impl Header {
             MPEG1 => 1152,
             _ => 576,
         }
+    }
+
+    /// How long a frame of this stream can be at most: at the top bitrate of its version, padded.
+    fn longest(&self) -> u64 {
+        let top = u64::from(BITRATES[usize::from(self.version != MPEG1)][14]) * 1000;
+        let per_frame = match self.version {
+            MPEG1 => 144,
+            _ => 72,
+        };
+        per_frame * top / u64::from(self.rate) + 1
     }
 
     /// How long the frame's side information is, which a Xing tag follows.
@@ -397,10 +408,13 @@ impl Index {
     /// cannot vouch for what has not arrived, so that rests on the Info tag being honest.
     pub(crate) fn place(&self, layout: &Layout, frame: u64) -> Place {
         if frame < self.next {
+            let (mark, hops) = (self.marks[(frame / STRIDE) as usize], frame % STRIDE);
+            // The hops read at most this far, however far later seeks have walked the index.
+            let reach = mark + hops * layout.frame.longest() + 4;
             return Place::Found {
-                mark: self.marks[(frame / STRIDE) as usize],
-                hops: frame % STRIDE,
-                until: self.read,
+                mark,
+                hops,
+                until: self.read.min(reach),
             };
         }
         match self.stopped || self.at.abs_diff(layout.byte(self.next)) > 1 {
@@ -771,6 +785,13 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(index.place(&layout, 250), Place::Expected);
+
+        // An early frame replays only its own hops, after a later seek has walked further.
+        let Place::Found { mark, until, .. } = index.place(&layout, 1) else {
+            panic!("frame 1 was walked past");
+        };
+        assert_eq!(mark as usize, starts[0]);
+        assert!((until as usize) < starts[3], "until {until}");
 
         // Past a frame of another stream the walk stops, and nothing beyond it is taken on
         // trust.

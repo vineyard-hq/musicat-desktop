@@ -1658,6 +1658,13 @@ mod tests {
             );
         }
         assert_eq!(range_starts.load(AtomicOrdering::SeqCst), 0);
+
+        // Past where the padding is cut, about 48 ms before the end, there is nothing left to
+        // play, even though the entered decoder still holds padding until about 25 ms before it.
+        let past = Interrupter::Progressive(progressive)
+            .prepare_seek()
+            .open(duration - Duration::from_millis(35));
+        assert!(past.is_err());
     }
 
     #[test]
