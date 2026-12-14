@@ -221,6 +221,8 @@ const VOLUME_SEND: Duration = Duration::from_millis(120);
 /// The level a mute button restores when the volume was already zero.
 const DEFAULT_UNMUTE_VOLUME: f32 = 0.7;
 const SIMILAR_LIMIT: usize = 20;
+/// How many tracks a restored queue kept by id alone are looked up at once.
+const BARE_BATCH: usize = 100;
 
 /// How many unreadable files a toast names before it cuts the list short.
 const LISTED_FILES: usize = 5;
@@ -1322,6 +1324,8 @@ pub struct Playback {
     stored: Duration,
     /// The account being asked about the songs of the restored queue.
     vetting: Option<Task<()>>,
+    /// The account being asked about tracks a restored queue kept by id alone.
+    looking_up: Option<Task<()>>,
     /// Set while the queue on show was restored before the account said which of its songs it
     /// may still play, so it is checked once the account is signed in and reachable.
     unvetted: bool,
@@ -1522,6 +1526,7 @@ impl Playback {
                     (slug, account),
                 );
             }
+            this.look_up_bare(cx);
             this.continue_station(cx);
             this.suggest_similar(false, cx);
             if let Some(engine) = this.active_engine() {
@@ -1699,6 +1704,7 @@ impl Playback {
             awaiting_reconnect: false,
             stored: Duration::ZERO,
             vetting: None,
+            looking_up: None,
             unvetted: false,
             sleep: None,
             sleep_task: None,
@@ -5543,10 +5549,11 @@ impl Playback {
             return;
         };
         let account = session.saved_account();
+        // a track kept by id alone is asked about as it is looked up
         let asked: Vec<String> = self
             .queue
             .read(cx)
-            .ids()
+            .known_ids()
             .iter()
             .filter_map(TrackId::provider)
             .map(str::to_owned)
@@ -5613,6 +5620,7 @@ impl Playback {
                         if !this.resume_ready && this.resume_at.is_some() {
                             this.prepare_resume(cx);
                         }
+                        this.look_up_bare(cx);
                     }
                     answered => {
                         if let Err(error) = answered {
@@ -5623,6 +5631,76 @@ impl Playback {
                         this.unvetted = true;
                     }
                 }
+            },
+            cx,
+        ));
+    }
+
+    /// Looks up the next batch of the tracks a restored queue kept by id alone, soonest first, so
+    /// they show and play as the account has them now. Each answer asks for the next batch, until
+    /// none is left. A track the account dropped goes when its answers are whole, and one it
+    /// could not answer for stays as it is. A failed lookup is tried again at the next change of
+    /// the queue.
+    fn look_up_bare(&mut self, cx: &mut Context<Self>) {
+        if self.looking_up.is_some() || self.vetting.is_some() || self.unvetted {
+            return;
+        }
+        let ids: Vec<TrackId> = self
+            .queue
+            .read(cx)
+            .bare(BARE_BATCH)
+            .into_iter()
+            .filter(|id| id.provider().is_some())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let session = self.session.read(cx);
+        let Some(client) = session.client() else {
+            return;
+        };
+        let account = session.saved_account();
+        let asked: Vec<String> = ids
+            .iter()
+            .filter_map(TrackId::provider)
+            .map(str::to_owned)
+            .collect();
+        self.looking_up = Some(Io::global(cx).load(
+            async move { client.tracks_by_id(&asked).await },
+            move |this: &mut Self, read, cx| {
+                this.looking_up = None;
+                let session = this.session.read(cx);
+                if session.saved_account() != account {
+                    return;
+                }
+                let whole = session.answers_whole();
+                let read = match read {
+                    Ok(read) => read,
+                    Err(error) => {
+                        log::warn!("playback: cannot look up the restored queue: {error:#}");
+                        return;
+                    }
+                };
+                let gone: Vec<TrackId> = ids
+                    .iter()
+                    .filter(|_| whole && !read.is_empty())
+                    .filter(|id| id.provider().is_some_and(|song| !read.contains_key(song)))
+                    .cloned()
+                    .collect();
+                this.queue.update(cx, |queue, cx| {
+                    queue.looked_up(&ids);
+                    queue.refresh(|id| read.get(&id.to_string()), cx);
+                    if !this.include_music_videos {
+                        queue.filter_radio(cx);
+                    }
+                });
+                if !this.include_music_videos {
+                    this.unline();
+                }
+                if !gone.is_empty() {
+                    this.remove_from_queue(&gone, cx);
+                }
+                this.look_up_bare(cx);
             },
             cx,
         ));
@@ -7126,6 +7204,7 @@ impl Playback {
         self.warm = None;
         // a check of the saved queue still out belongs to the account going
         self.vetting = None;
+        self.looking_up = None;
         self.unvetted = false;
     }
 
