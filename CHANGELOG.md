@@ -111,7 +111,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Saving the tags of a local file no longer risks emptying it if the computer loses power right after, and works for a file in a folder you cannot add files to.
+- Saving the tags of a local file no longer risks emptying it if the computer loses power right after.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
