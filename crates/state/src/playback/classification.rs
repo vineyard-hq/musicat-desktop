@@ -18,6 +18,9 @@ const MAX_ATTEMPTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Overall time budget across initial classification and pending polls.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long before a page's whole deadline the online lookup stops, leaving time to reconcile
+/// with the cache and hand back the songs already confirmed.
+const RECONCILE_MARGIN: Duration = Duration::from_millis(750);
 /// Base delay before polling still-pending ids; scales linearly with the attempt number.
 const POLL_DELAY: Duration = Duration::from_millis(400);
 /// Maximum number of cached track classifications retained on disk.
@@ -56,6 +59,8 @@ struct Policy {
     poll_delay: Duration,
     cache_max_entries: usize,
     cache_max_bytes: usize,
+    /// When the online lookup stops at the latest, however much of `total_timeout` is left.
+    deadline: Option<Instant>,
 }
 
 impl Policy {
@@ -67,13 +72,14 @@ impl Policy {
         poll_delay: POLL_DELAY,
         cache_max_entries: CACHE_MAX_ENTRIES,
         cache_max_bytes: CACHE_MAX_BYTES,
+        deadline: None,
     };
 
-    /// The default bounds with the online lookup cut short at `wait` when that is sooner.
-    fn within(wait: Option<Duration>) -> Self {
-        let total_timeout = wait.map_or(TOTAL_TIMEOUT, |wait| wait.min(TOTAL_TIMEOUT));
+    /// The default bounds, with the online lookup stopped early enough that a page due back by
+    /// `due` still reconciles in time.
+    fn due(due: Option<Instant>) -> Self {
         Self {
-            total_timeout,
+            deadline: due.map(|due| due - RECONCILE_MARGIN),
             ..Self::DEFAULT
         }
     }
@@ -242,14 +248,18 @@ pub(super) async fn resolve(
     stop_online: tokio::sync::watch::Receiver<()>,
     wait: Option<Duration>,
 ) -> Resolved {
-    let page = WRITER.resolve_page(service, candidates, stop_online, Policy::within(wait));
-    let Some(wait) = wait else {
+    let due = wait.map(|wait| Instant::now() + wait);
+    let page = WRITER.resolve_page(service, candidates, stop_online, Policy::due(due));
+    let Some(due) = due else {
         return page.await;
     };
-    tokio::time::timeout(wait, page).await.unwrap_or(Resolved {
-        songs: Vec::new(),
-        unanswered: true,
-    })
+    // Only a cache too slow to reconcile in the margin reaches this; nothing is known then.
+    tokio::time::timeout_at(due.into(), page)
+        .await
+        .unwrap_or(Resolved {
+            songs: Vec::new(),
+            unanswered: true,
+        })
 }
 
 /// Queue explicit observations in order without awaiting a SQLite write.
@@ -467,7 +477,8 @@ where
         asked = pending.clone();
         let mut pending_set: HashSet<TrackId> = pending.iter().cloned().collect();
         let mut unsaved = Vec::new();
-        let deadline = Instant::now() + policy.total_timeout;
+        let limit = Instant::now() + policy.total_timeout;
+        let deadline = policy.deadline.map_or(limit, |due| due.min(limit));
 
         for attempt in 0..policy.max_attempts {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1045,6 +1056,40 @@ mod tests {
         )])]));
         let answered = resolve_in(cache, Some(videos), page(), fast_policy()).await;
         assert!(answered.songs.is_empty() && !answered.unanswered);
+    }
+
+    #[tokio::test]
+    async fn a_page_due_soon_keeps_its_confirmed_songs_while_the_lookup_hangs() {
+        let (_dir, cache) = temp_cache();
+        remember_in(
+            cache.clone(),
+            &[track("known", ContentKind::Song)],
+            fast_policy(),
+        )
+        .await;
+        let hanging: Arc<dyn TrackClassification> = Arc::new(HangingClassifier {
+            started: Arc::new(Notify::new()),
+            dropped: Arc::new(AtomicBool::new(false)),
+        });
+        // The lookup's own budget is long; the page is due back first.
+        let policy = Policy {
+            request_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(10),
+            deadline: Some(Instant::now() + Duration::from_millis(200)),
+            ..fast_policy()
+        };
+        let page = vec![
+            track("known", ContentKind::Unknown),
+            track("slow", ContentKind::Unknown),
+        ];
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(3),
+            resolve_in(cache, Some(hanging), page, policy),
+        )
+        .await
+        .expect("the lookup stops at the page's deadline");
+        assert_eq!(track_ids(&resolved.songs), ["known"]);
+        assert!(resolved.unanswered);
     }
 
     #[tokio::test]

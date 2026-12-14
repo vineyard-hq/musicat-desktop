@@ -4075,7 +4075,7 @@ impl Playback {
                             }
                         }
                         if this.station.is_none() && this.topping.is_none() {
-                            this.stranded(cx);
+                            this.station_gave_up(cx);
                         }
                     }
                     RecommendationTarget::Context | RecommendationTarget::Refill(_) => {
@@ -4589,11 +4589,21 @@ impl Playback {
                 this.station_wait = None;
                 this.continue_station(cx);
                 if this.topping.is_none() {
-                    this.stranded(cx);
+                    this.station_gave_up(cx);
                 }
             })
             .ok();
         }));
+    }
+
+    /// Hands an ended queue on once the station's retries stop covering it. A pause asked for
+    /// while it waited, by the listener or a sleep timer, ends the queue rather than letting
+    /// autoplay start something new, as a sleep timer does when it ends.
+    fn station_gave_up(&mut self, cx: &mut Context<Self>) {
+        match self.intent {
+            Intent::Pause => self.finish_queue(cx),
+            Intent::Play => self.stranded(cx),
+        }
     }
 
     /// Picks playback back up when the station that was covering the end of the queue stops
