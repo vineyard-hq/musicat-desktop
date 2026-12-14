@@ -74,7 +74,8 @@ impl CachedApplication {
     /// The cached id, unless the caller was refused with it and it may be worth replacing. Within
     /// the cooldown a refused id is kept, so a refusal fails alone instead of rediscovering,
     /// unless several different resources were refused with it and none served. The cooldown is
-    /// shorter after a failed discovery, and nothing cuts it shorter still.
+    /// shorter after a failed discovery, and nothing cuts it shorter still. An early discovery
+    /// that failed keeps the full cooldown, so early discoveries stay at one per window.
     fn usable(&self, rejected: Option<&str>) -> Option<String> {
         let id = self.id.as_deref()?;
         let settled = self.within_cooldown()
@@ -83,9 +84,9 @@ impl CachedApplication {
     }
 
     fn within_cooldown(&self) -> bool {
-        let cooldown = match self.last_failure {
-            Some(_) => FAILED_DISCOVERY_COOLDOWN,
-            None => REDISCOVERY_COOLDOWN,
+        let cooldown = match self.last_failure.is_some() && !self.early {
+            true => FAILED_DISCOVERY_COOLDOWN,
+            false => REDISCOVERY_COOLDOWN,
         };
         self.discovered.is_some_and(|at| at.elapsed() < cooldown)
     }
@@ -610,6 +611,29 @@ mod tests {
         assert_eq!(
             cache.resolve(Some("retired"), fresh).await.unwrap(),
             "fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_early_rediscovery_waits_the_full_cooldown() {
+        let cache = ApplicationCache::default();
+        cache
+            .resolve(None, || async { Ok("kept".to_owned()) })
+            .await
+            .unwrap();
+        for resource in ["/tracks/1", "/tracks/2", "/tracks/3"] {
+            cache.refused("kept", resource);
+        }
+        let failed = cache.resolve(Some("kept"), || async { bail!("discovery failed") });
+        assert!(failed.await.is_err());
+        // Past the shorter failure cooldown, one refusal of a locked resource still waits.
+        let since = FAILED_DISCOVERY_COOLDOWN + Duration::from_secs(1);
+        cache.cached.lock().unwrap().discovered = Instant::now().checked_sub(since);
+        cache.refused("kept", "/tracks/4");
+        let unexpected = || async { bail!("unexpected rediscovery") };
+        assert_eq!(
+            cache.resolve(Some("kept"), unexpected).await.unwrap(),
+            "kept"
         );
     }
 
