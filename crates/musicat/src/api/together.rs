@@ -6,16 +6,11 @@
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use music::features::{ListenTicket, ListenTogether};
+use music::features::{ListenTicket, ListenTogether, listener_name, shared_picture};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
 use super::ApiClient;
-
-/// The longest name the API takes, in characters.
-const NAME: usize = 64;
-/// The longest picture address the API takes, in bytes.
-const PICTURE: usize = 1024;
 
 /// Implements [`ListenTogether`] over the shared Musicat [`ApiClient`].
 pub(super) struct TicketApi(pub(super) ApiClient);
@@ -45,8 +40,8 @@ impl ListenTogether for TicketApi {
             .write(Method::POST, "/listen-together/tickets", &body)
             .await?;
         ensure!(
-            answer.url.starts_with("wss://") || answer.url.starts_with("ws://"),
-            "the musicat api named no websocket for listen together"
+            ListenTicket::safe_url(&answer.url),
+            "the musicat api named no secure websocket for listen together"
         );
         Ok(ListenTicket {
             url: answer.url,
@@ -55,20 +50,13 @@ impl ListenTogether for TicketApi {
     }
 }
 
-/// The request for `name` and `picture`, each left out when the API would refuse it rather than
-/// failing the whole ticket.
+/// The request for `name` and `picture`, each cleaned or left out the way the API, the listen
+/// together server and the other members' apps read them, so the API never refuses a ticket over
+/// a profile's name or picture.
 fn request<'a>(name: Option<&str>, picture: Option<&'a str>) -> TicketRequest<'a> {
-    let display_name = name
-        .map(|name| name.trim().chars().take(NAME).collect::<String>())
-        .filter(|name| !name.is_empty());
-    let avatar = picture.filter(|picture| {
-        picture.starts_with("https://")
-            && picture.len() <= PICTURE
-            && !picture.bytes().any(|byte| byte.is_ascii_whitespace())
-    });
     TicketRequest {
-        display_name,
-        avatar,
+        display_name: name.and_then(listener_name),
+        avatar: picture.filter(|picture| shared_picture(picture)),
     }
 }
 
@@ -82,10 +70,25 @@ mod tests {
     fn the_request_stays_within_what_the_api_takes() {
         let long = "n".repeat(200);
         let body = request(Some(&long), Some("http://example.com/a.png"));
-        assert_eq!(body.display_name.unwrap().chars().count(), NAME);
+        assert_eq!(
+            body.display_name.unwrap().chars().count(),
+            music::features::LISTENER_NAME
+        );
         assert!(body.avatar.is_none());
         let body = request(Some("   "), Some("https://example.com/a.png"));
         assert!(body.display_name.is_none());
         assert_eq!(body.avatar, Some("https://example.com/a.png"));
+        let body = request(Some("\u{2003}Al\u{7}ice\u{85}\n"), None);
+        assert_eq!(body.display_name.as_deref(), Some("Alice"));
+        for picture in [
+            "https://user:pass@example.com/a.png",
+            "https:///a.png",
+            "https://example.com/a\u{a0}b.png",
+            "https://example.com/a\u{2028}b.png",
+            "https://example.com/a\u{7}.png",
+            "https://example.com/a\"b.png",
+        ] {
+            assert!(request(None, Some(picture)).avatar.is_none(), "{picture:?}");
+        }
     }
 }
