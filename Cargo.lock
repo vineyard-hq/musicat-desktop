@@ -8619,6 +8619,7 @@ name = "views"
 version = "0.52.0"
 dependencies = [
  "dirs 7.0.0",
+ "futures",
  "gpui",
  "gpui_platform",
  "i18n",

@@ -1421,11 +1421,13 @@ impl LyricsSheet {
             scripts,
             ..
         } = *look;
-        let lines = match self.lyrics.read(cx).current().map(|hit| &hit.lyrics) {
-            Some(music::Lyrics::Synced { lines }) if index < lines.len() => lines.clone(),
+        let (line, count) = match self.lyrics.read(cx).current().map(|hit| &hit.lyrics) {
+            Some(music::Lyrics::Synced { lines }) if index < lines.len() => {
+                (lines[index].clone(), lines.len())
+            }
             _ => return div().id(("verse", index)),
         };
-        let line = &lines[index];
+        let line = &line;
         let theme = sung.theme;
         let position = position.unwrap_or_default();
         let wrapped = self.lyrics_wraps.get(&index);
@@ -1544,7 +1546,7 @@ impl LyricsSheet {
             })
             .when(active, |this| this.aria_selected(true))
             .aria_position_in_set(index + 1)
-            .aria_size_of_set(lines.len())
+            .aria_size_of_set(count)
             .when(hugs_end(line.voice, sung.mirrored), |this| {
                 this.justify_end()
             })
