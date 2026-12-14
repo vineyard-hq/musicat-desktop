@@ -109,7 +109,9 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
             cx.remove_global::<HidingToTray>();
         }
         let close_to_tray = Sonora::global(cx).settings.read(cx).close_to_tray();
-        match last_window_action(lingers(cx), hiding, close_to_tray) {
+        // the tray is asked only when the window is to hide into it
+        let lingers = (hiding || close_to_tray) && lingers(cx);
+        match last_window_action(lingers, hiding, close_to_tray) {
             // Nothing draws a cover in the tray, so their pixels go until a window opens again.
             LastWindow::HideToTray => {
                 ui::clear_artwork_cache(cx);
@@ -335,12 +337,14 @@ fn change_font_size(
 /// final window when pending playlist removals must finish first.
 fn should_close_window(cx: &mut App) -> bool {
     let last_window = cx.windows().len() <= 1;
+    let hiding = cx.has_global::<HidingToTray>();
+    let close_to_tray = Sonora::global(cx).settings.read(cx).close_to_tray();
     let check = CloseCheck {
         last_window,
-        // only the last window asks, so closing another never waits on the tray
-        lingers: last_window && lingers(cx),
-        hiding: cx.has_global::<HidingToTray>(),
-        close_to_tray: Sonora::global(cx).settings.read(cx).close_to_tray(),
+        // only a last window that is to hide asks, so no other close waits on the tray
+        lingers: last_window && (hiding || close_to_tray) && lingers(cx),
+        hiding,
+        close_to_tray,
         pending_quit: Sonora::has_pending_quit(cx),
     };
     match check.action() {

@@ -272,17 +272,9 @@ fn trim(path: &Path) {
         let _ = fs::remove_file(folder.join(PREVIOUS));
     }
     if keep > 0 {
-        // A run that ends while this writes must not leave the log cut short, so the kept
-        // runs go to a file of their own first and take the log's place whole.
-        let fresh = path.with_extension("log.trim");
-        match fs::write(&fresh, &text[keep..]) {
-            Ok(()) => {
-                let _ = fs::rename(&fresh, path);
-            }
-            Err(_) => {
-                let _ = fs::remove_file(&fresh);
-            }
-        }
+        // written in place, since a second launch trims before it hands over to the first, which
+        // still appends to this very file
+        let _ = fs::write(path, &text[keep..]);
     }
 }
 
