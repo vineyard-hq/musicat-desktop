@@ -28,6 +28,7 @@ common-api-key = کلید API
 common-not-now = فعلاً نه
 common-not-connected = متصل نیست
 common-sonora = Sonora
+common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = نسخه‌های { $name }
 table-sorted-ascending = مرتب‌شده به صورت صعودی

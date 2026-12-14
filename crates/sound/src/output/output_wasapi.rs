@@ -1,6 +1,6 @@
-//! WASAPI's exclusive mode, which is what "Direct to hardware" means on Windows. While Sonora's
+//! WASAPI's exclusive mode, which is what "Direct to hardware" means on Windows. While Musicat's
 //! stream is open on a device no other app can play through it, and Windows neither mixes nor
-//! converts what Sonora writes, so the driver gets the samples at the rate and depth Sonora picks.
+//! converts what Musicat writes, so the driver gets the samples at the rate and depth Musicat picks.
 //!
 //! cpal 0.18 opens every WASAPI stream shared, so this opens the endpoint itself and runs its own
 //! event-driven render thread, which pulls from a rodio mixer as a cpal stream would. Every COM
@@ -675,7 +675,7 @@ fn explain(error: windows::core::Error) -> anyhow::Error {
     }
 }
 
-/// Whether `error` says the device is in use, which a stream of Sonora's own that is still
+/// Whether `error` says the device is in use, which a stream of Musicat's own that is still
 /// closing causes too.
 pub(crate) fn is_in_use(error: &anyhow::Error) -> bool {
     has_code(error, AUDCLNT_E_DEVICE_IN_USE)

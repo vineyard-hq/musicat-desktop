@@ -653,7 +653,7 @@ fn dev_badge() -> impl IntoElement {
         .child(Badge::text(text).justify_start().overflow_hidden())
 }
 
-/// The window controls Sonora draws. `traffic_light` holds whether the dots are reversed when
+/// The window controls Musicat draws. `traffic_light` holds whether the dots are reversed when
 /// they are drawn as traffic lights, and is `None` for the plain controls.
 fn window_controls(leading: bool, traffic_light: Option<bool>) -> AnyElement {
     match traffic_light {

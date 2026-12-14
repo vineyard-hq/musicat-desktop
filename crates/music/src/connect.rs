@@ -211,7 +211,7 @@ pub struct Elsewhere {
     pub state: std::sync::Arc<Snapshot>,
 }
 
-/// Available devices and the playback Sonora is observing.
+/// Available devices and the playback Musicat is observing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roster {
     pub devices: Vec<Device>,

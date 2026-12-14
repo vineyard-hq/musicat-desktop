@@ -35,7 +35,7 @@ const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// The lexicon counts a track shorter than this only once it has played to the end.
 const WHOLE_BELOW: Duration = Duration::from_secs(120);
 
-/// teal.fm reads listens straight from the user's ATProto repository, so Sonora signs in to the
+/// teal.fm reads listens straight from the user's ATProto repository, so Musicat signs in to the
 /// account's PDS with an app password and writes the records itself. The app password is what the
 /// account stores. The access and refresh tokens it buys live only in memory and are bought again
 /// after a restart.

@@ -1,5 +1,5 @@
-//! The path the sound takes out of Sonora, drawn as a row of small steps from the source to the
-//! device. Only what Sonora really does and can report has a step: the track's source and rate,
+//! The path the sound takes out of Musicat, drawn as a row of small steps from the source to the
+//! device. Only what Musicat really does and can report has a step: the track's source and rate,
 //! loudness normalization, the equalizer, resampling, and the device it plays on.
 
 use std::cell::RefCell;
@@ -69,8 +69,8 @@ impl SoundPreview {
     }
 }
 
-/// The Sound page's preview: the source, then each thing Sonora does to the sound on its way,
-/// then the device, with a mark when what leaves Sonora is the decoded track bit for bit.
+/// The Sound page's preview: the source, then each thing Musicat does to the sound on its way,
+/// then the device, with a mark when what leaves Musicat is the decoded track bit for bit.
 pub(in crate::screens::settings) fn preview(
     state: &SoundPreview,
     view: &SettingsView,

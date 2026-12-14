@@ -39,7 +39,7 @@ const COALESCE: Duration = Duration::from_millis(10);
 /// Monotonic identifier assigned to each local scan client.
 static NEXT_SCAN: AtomicU64 = AtomicU64::new(1);
 
-/// Where a new cover for `playlist_id` goes, in Sonora's data folder rather than the cache,
+/// Where a new cover for `playlist_id` goes, in Musicat's data folder rather than the cache,
 /// since the listener's picture cannot be fetched again.
 fn cover_path(playlist_id: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now()
@@ -1425,7 +1425,7 @@ impl PlaylistMigrations for LocalClient {
 
 #[async_trait]
 impl PlaylistCovers for LocalClient {
-    /// Keeps the cover as a JPEG in Sonora's data folder, named afresh on every change so an
+    /// Keeps the cover as a JPEG in Musicat's data folder, named afresh on every change so an
     /// image cache keyed by the path never shows the old one.
     async fn edit_playlist_appearance(
         &self,

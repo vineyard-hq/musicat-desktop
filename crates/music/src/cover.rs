@@ -12,7 +12,7 @@ use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder as _, ImageError, ImageReader, Limits};
 
-/// The largest picture Sonora reads before cropping, so a huge photo fails quickly instead of
+/// The largest picture Musicat reads before cropping, so a huge photo fails quickly instead of
 /// holding hundreds of megabytes while it decodes.
 const MAX_SOURCE: u64 = 40 * 1024 * 1024;
 /// The largest width or height accepted while decoding a cover, so a small file declaring huge
@@ -42,7 +42,7 @@ const THUMBNAIL_SIDES: [u32; 10] = [64, 128, 192, 256, 384, 512, 768, 1024, 1536
 pub enum Unusable {
     /// The file could not be opened or read.
     Unopenable,
-    /// The file is larger than Sonora reads.
+    /// The file is larger than Musicat reads.
     TooLarge,
     /// The file is not a JPEG, PNG or WebP picture, or one too damaged to decode.
     NotAPicture,
@@ -53,7 +53,7 @@ impl fmt::Display for Unusable {
         f.write_str(match self {
             Self::Unopenable => "the file cannot be read",
             Self::TooLarge => "the picture is too large",
-            Self::NotAPicture => "the file is not a picture Sonora can read",
+            Self::NotAPicture => "the file is not a picture Musicat can read",
         })
     }
 }
@@ -105,7 +105,7 @@ pub struct CoverLimits {
 
 /// Crops `source` to its centre square, scales it down to `limits.side` and encodes it as a
 /// baseline JPEG small enough for `limits.bytes`. A picture smaller than the side keeps its
-/// own size. Fails with [`Unusable`] when the bytes are not a picture Sonora can decode, and
+/// own size. Fails with [`Unusable`] when the bytes are not a picture Musicat can decode, and
 /// otherwise when no quality fits.
 pub fn square_jpeg(source: &[u8], limits: CoverLimits) -> Result<Vec<u8>> {
     if source.len() as u64 > MAX_SOURCE {

@@ -233,7 +233,7 @@ enum SessionSub {
     Start,
     /// Join the session a friend's six-digit code names, or open the dialog to type it in.
     Join { code: Option<String> },
-    /// Leave the session, which ends it for everyone when Sonora hosts it.
+    /// Leave the session, which ends it for everyone when Musicat hosts it.
     Leave,
 }
 
@@ -301,8 +301,8 @@ enum RepeatArg {
 }
 
 /// Reads the command line, `args` including the program name, with `version` for `--version`.
-/// A mistake in a subcommand is refused. Any other, such as a flag a launcher added that Sonora
-/// does not know, leaves the flags out and keeps the rest as things to open, so Sonora still
+/// A mistake in a subcommand is refused. Any other, such as a flag a launcher added that Musicat
+/// does not know, leaves the flags out and keeps the rest as things to open, so Musicat still
 /// starts.
 pub fn parse(args: Vec<OsString>, version: &'static str) -> Result<CommandType, Refusal> {
     let mut command = Args::command().version(version);
@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn queue_reads_as_a_snapshot_request() {
         let CommandType::Remote(request, format) = parsed(&["queue"]) else {
-            panic!("`sonora queue` should ask the running Sonora");
+            panic!("`sonora queue` should ask the running Musicat");
         };
         assert_eq!(request, Request::Queue(QueueCommand::Snapshot));
         assert_eq!(format, Format::Text);
@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn queue_json_keeps_the_snapshot_request() {
         let CommandType::Remote(request, format) = parsed(&["queue", "--json"]) else {
-            panic!("`sonora queue --json` should ask the running Sonora");
+            panic!("`sonora queue --json` should ask the running Musicat");
         };
         assert_eq!(request, Request::Queue(QueueCommand::Snapshot));
         assert_eq!(format, Format::Json);
@@ -635,7 +635,7 @@ mod tests {
             (&["queue", "clear"][..], QueueCommand::ClearUpcoming),
         ] {
             let CommandType::Remote(request, _) = parsed(args) else {
-                panic!("a queue edit should ask the running Sonora");
+                panic!("a queue edit should ask the running Musicat");
             };
             assert_eq!(request, Request::Queue(command));
         }
@@ -648,7 +648,7 @@ mod tests {
             (&["lyrics", "--json"], Format::Json),
         ] {
             let CommandType::Remote(request, format) = parsed(args) else {
-                panic!("`sonora lyrics` should ask the running Sonora");
+                panic!("`sonora lyrics` should ask the running Musicat");
             };
             assert_eq!(request, Request::Lyrics);
             assert_eq!(format, expected);
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn quit_asks_the_running_app_to_close() {
         let CommandType::Remote(request, _) = parsed(&["quit"]) else {
-            panic!("`sonora quit` should ask the running Sonora");
+            panic!("`sonora quit` should ask the running Musicat");
         };
         assert_eq!(request, Request::Quit);
         assert!(!request.streams());
@@ -675,7 +675,7 @@ mod tests {
             (&["mute", "--json"][..], None, Format::Json),
         ] {
             let CommandType::Remote(actual, actual_format) = parsed(args) else {
-                panic!("`sonora mute` should ask the running Sonora");
+                panic!("`sonora mute` should ask the running Musicat");
             };
             assert_eq!(actual, Request::Playback(PlaybackCommand::Mute(switch)));
             assert_eq!(actual_format, format);
@@ -704,7 +704,7 @@ mod tests {
             (&["like", "--json"][..], Request::Like(None), Format::Json),
         ] {
             let CommandType::Remote(actual, actual_format) = parsed(args) else {
-                panic!("`sonora like` should ask the running Sonora");
+                panic!("`sonora like` should ask the running Musicat");
             };
             assert_eq!(actual, request);
             assert_eq!(actual_format, format);
@@ -727,7 +727,7 @@ mod tests {
     fn add_places_a_search_at_a_chosen_position() {
         let CommandType::Remote(request, _) = parsed(&["add", "--at", "3", "-s", "daft", "punk"])
         else {
-            panic!("a search should ask the running Sonora");
+            panic!("a search should ask the running Musicat");
         };
         assert_eq!(
             request,
@@ -807,7 +807,7 @@ mod tests {
             ),
         ] {
             let CommandType::Remote(request, _) = parsed(args) else {
-                panic!("a playlist action should ask the running Sonora");
+                panic!("a playlist action should ask the running Musicat");
             };
             assert_eq!(request, Request::Playlists(command));
         }
@@ -847,7 +847,7 @@ mod tests {
             ),
         ] {
             let CommandType::Remote(actual, _) = parsed(args) else {
-                panic!("a search should ask the running Sonora");
+                panic!("a search should ask the running Musicat");
             };
             assert_eq!(actual, Request::Queue(request));
         }

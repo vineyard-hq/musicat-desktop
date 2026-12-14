@@ -141,7 +141,7 @@ impl Item {
     ];
 
     /// The id the item is stored under. A sidebar row shares its id with `router::NavEntry`, so
-    /// the entries an older Sonora hid carry over.
+    /// the entries an older Musicat hid carry over.
     pub fn id(self) -> &'static str {
         match self {
             Self::Home => "home",
@@ -208,7 +208,7 @@ impl Default for Panels {
 }
 
 impl Panels {
-    /// The arrangement an older Sonora implies: the default slots without the sidebar rows the
+    /// The arrangement an older Musicat implies: the default slots without the sidebar rows the
     /// listener hid and with Settings when they added it. The Sessions button it let them turn
     /// off stays, since Settings no longer has that switch.
     pub(crate) fn seeded(hidden: &[String], added: &[String]) -> Self {

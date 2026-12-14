@@ -67,6 +67,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
 - Unknown tracks are always checked with Musicat to keep music videos out of automatic queues, so the setting is gone.
 - Musicat deletes the sign-ins, downloads and cached songs that Spotify, Apple Music, Tidal, Deezer, Jellyfin, Plex and Subsonic left on this device, including downloaded audio files. Settings → Storage shows any folder it could not delete.
 - Improve small text readability on Windows and tighten the spacing between track titles and artists.

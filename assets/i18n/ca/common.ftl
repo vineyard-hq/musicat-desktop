@@ -28,6 +28,7 @@ common-api-key = Clau de l'API
 common-not-now = Ara no
 common-not-connected = No connectat
 common-sonora = Sonora
+common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = Variants de { $name }
 table-sorted-ascending = Ordenat en ordre ascendent

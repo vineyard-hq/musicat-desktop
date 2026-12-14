@@ -30,6 +30,7 @@ common-api-key = API 키
 common-not-now = 나중에
 common-not-connected = 연결되지 않음
 common-sonora = Sonora
+common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = { $name }의 다른 버전
 table-sorted-ascending = 오름차순 정렬됨

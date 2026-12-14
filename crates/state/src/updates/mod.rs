@@ -39,7 +39,7 @@ const SHORT_COMMIT: usize = 7;
 const PROGRESS_STEPS: f32 = 10_000.;
 /// How many downloaded chunks may wait for the disk before the download waits too.
 const KEPT_CHUNKS: usize = 16;
-/// How often a running Sonora asks GitHub again, so a copy left open in the tray for days still
+/// How often a running Musicat asks GitHub again, so a copy left open in the tray for days still
 /// hears about a release.
 const POLL: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a look waits on GitHub before it counts as failed, so a stalled connection never
@@ -115,7 +115,7 @@ pub fn commit() -> Option<&'static str> {
     Some(commit.get(..SHORT_COMMIT).unwrap_or(commit))
 }
 
-/// Whether this copy of Sonora installs its own updates, which is when a channel can be chosen.
+/// Whether this copy of Musicat installs its own updates, which is when a channel can be chosen.
 /// A copy a package manager installed, or a portable one, does not.
 pub fn updates_itself() -> bool {
     ENABLED && Install::current().updates_itself()
@@ -148,7 +148,7 @@ pub enum UpdateState {
     Offered(Release),
     /// The listener asked to install the release, which is downloading.
     Fetching(Release),
-    /// The release is downloaded and prepared, and goes in the next time Sonora starts.
+    /// The release is downloaded and prepared, and goes in the next time Musicat starts.
     Ready(Release),
     Failed,
 }
@@ -159,9 +159,9 @@ pub struct Updates {
     http: reqwest::Client,
     io: Io,
     task: Option<Task<()>>,
-    /// The channel chosen in settings when Sonora last looked, so a different choice looks again.
+    /// The channel chosen in settings when Musicat last looked, so a different choice looks again.
     channel: Channel,
-    /// Whether updates install themselves, as settings had it when Sonora last looked.
+    /// Whether updates install themselves, as settings had it when Musicat last looked.
     automatic: bool,
     /// The version whose card the listener closed, which later looks leave quiet.
     dismissed: Option<String>,
@@ -272,7 +272,7 @@ impl Updates {
         self.checking.is_some()
     }
 
-    /// When Sonora last heard back from GitHub, in Unix seconds, or `None` before the first look
+    /// When Musicat last heard back from GitHub, in Unix seconds, or `None` before the first look
     /// of this run has.
     pub fn checked_at(&self) -> Option<i64> {
         self.checked_at

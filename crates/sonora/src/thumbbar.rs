@@ -1,6 +1,6 @@
 //! The thumbnail toolbar Windows draws under the taskbar preview.
 //!
-//! Hovering Sonora's taskbar button opens a thumbnail of the window, and this
+//! Hovering Musicat's taskbar button opens a thumbnail of the window, and this
 //! puts previous, play/pause and next underneath it, so playback can be driven
 //! without raising the window. They are the same three commands the tray menu
 //! carries and they reach [`state::Playback`] the same way, through an
@@ -126,7 +126,7 @@ enum Mode {
 }
 
 /// The toolbar of the one window that has one. Lives exactly as long as that
-/// window: `closed` takes it down with the window, so a closed-to-tray Sonora
+/// window: `closed` takes it down with the window, so a closed-to-tray Musicat
 /// never pushes buttons at a handle that no longer exists.
 struct Installed {
     window: WindowId,
@@ -242,7 +242,7 @@ impl ThumbBar {
     }
 
     /// Starts the ticker when a track plays and drops it otherwise, so a paused
-    /// or idle Sonora never wakes up for the taskbar.
+    /// or idle Musicat never wakes up for the taskbar.
     fn tick(&mut self, cx: &mut Context<Self>) {
         let playing = self.progress.mode == Mode::Playing;
         match (playing, self.ticker.is_some()) {

@@ -385,7 +385,7 @@ const DEFAULT_LYRICS_SCALE: f32 = 1.;
 const DEFAULT_STARTUP: &str = "home";
 /// "Whatever the platform uses".
 pub const SYSTEM_FONT: &str = "auto";
-/// Every lyrics source Sonora knows by the name its provider reports, in the order a fresh
+/// Every lyrics source Musicat knows by the name its provider reports, in the order a fresh
 /// install prefers them.
 pub const LYRICS_SOURCES: [&str; 7] = [
     LOCAL,
@@ -503,11 +503,11 @@ struct Values {
     keep_tracks: bool,
     /// How many gigabytes the cache of played tracks may take. Downloads do not count.
     cache_gb: u32,
-    /// Whether the listener put Sonora offline, so it shows and plays only what was downloaded
+    /// Whether the listener put Musicat offline, so it shows and plays only what was downloaded
     /// until they go online again.
     offline_mode: bool,
     equalizer: bool,
-    /// The ten band gains an older Sonora saved. Read once to seed the profiles when there are
+    /// The ten band gains an older Musicat saved. Read once to seed the profiles when there are
     /// none, never written back, and read leniently like the keys that replaced it.
     #[serde(skip_serializing, deserialize_with = "equalizer::read_gains")]
     equalizer_bands: Vec<f32>,
@@ -560,7 +560,7 @@ struct Values {
     /// The sample rate to open the output device at, in hertz, or `None` for the rate it runs
     /// at. A device that does not offer it opens at its own.
     output_rate: Option<u32>,
-    /// The buffer to ask the output device for, in frames, or `None` for Sonora's own. A device
+    /// The buffer to ask the output device for, in frames, or `None` for Musicat's own. A device
     /// that does not allow it gets the nearest it does.
     output_buffer: Option<u32>,
     /// Whether a direct output device is switched to the sample rate of each track that plays.
@@ -615,14 +615,14 @@ struct Values {
     sources: BTreeMap<String, bool>,
     check_updates: bool,
     /// Whether a release found is downloaded in the background and installed the next time
-    /// Sonora starts, rather than only offered.
+    /// Musicat starts, rather than only offered.
     auto_update: bool,
     /// The release channel chosen in settings, by its id. Empty follows the running build's own
     /// channel, and a copy a package manager installed ignores it.
     update_channel: String,
     close_to_tray: bool,
     tray_icon: bool,
-    /// Whether Sonora starts by itself when the user logs in. `Autostart` keeps the system's
+    /// Whether Musicat starts by itself when the user logs in. `Autostart` keeps the system's
     /// entry in step with it.
     launch_at_login: bool,
     stay_awake: bool,
@@ -644,7 +644,7 @@ struct Values {
     added_nav: Vec<String>,
     /// What every slot of the title bar, the sidebar and the player bar holds, once the
     /// listener arranged them. Until then the slots follow the defaults with the sidebar rows and
-    /// the Sessions button an older Sonora hid.
+    /// the Sessions button an older Musicat hid.
     #[serde(skip_serializing_if = "Option::is_none")]
     panels: Option<StoredPanels>,
     /// Missing system requirements the user asked never to hear about again.
@@ -850,7 +850,7 @@ struct Appearance {
     ))]
     window_rounding: String,
     window_controls: bool,
-    /// Whether the window controls Sonora draws are colored dots. Set only in settings.json.
+    /// Whether the window controls Musicat draws are colored dots. Set only in settings.json.
     #[cfg(not(target_os = "macos"))]
     traffic_light_controls: bool,
     /// Whether the dots swap minimize and maximize, so they keep the order of the plain controls
@@ -1008,7 +1008,7 @@ impl Default for Values {
 }
 
 impl Values {
-    /// The values as they are used, with whatever a hand edit or an older Sonora left settled.
+    /// The values as they are used, with whatever a hand edit or an older Musicat left settled.
     fn settled(mut self) -> Self {
         self.settle_equalizer();
         self
@@ -1689,7 +1689,7 @@ impl AppSettings {
         self.values.launch_at_login
     }
 
-    /// Whether the values come from a `settings.json` Sonora can save to. It is false while the
+    /// Whether the values come from a `settings.json` Musicat can save to. It is false while the
     /// file cannot be read or does not parse, when defaults stand in for what the user chose.
     pub fn writable(&self) -> bool {
         self.writable
@@ -1918,7 +1918,7 @@ impl AppSettings {
         }
     }
 
-    /// Whether the visualizer ignores Sonora's volume and draws the track at its own level.
+    /// Whether the visualizer ignores Musicat's volume and draws the track at its own level.
     pub fn visualizer_absolute(&self) -> bool {
         self.values.appearance.visualizer_absolute
     }
@@ -2225,7 +2225,7 @@ impl AppSettings {
     }
 
     /// Puts the bars back the way a first run has them, forgetting the sidebar rows and the
-    /// pinned section an older Sonora hid.
+    /// pinned section an older Musicat hid.
     pub fn reset_panels(&mut self, cx: &mut Context<Self>) {
         self.values.panels = None;
         self.values.added_nav.clear();
@@ -3761,7 +3761,7 @@ fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(
 
 /// Replaces settings with a synced file beside the destination, so an interrupted save leaves
 /// the previous contents intact. Symlinks keep pointing to their target. On unix only the owner
-/// may read it, since an older Sonora kept scrobbling keys in it.
+/// may read it, since an older Musicat kept scrobbling keys in it.
 fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {

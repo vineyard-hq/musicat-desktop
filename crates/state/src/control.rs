@@ -35,7 +35,7 @@ const LOCAL: &str = "local";
 /// somewhere that does not go through `Playback`, such as the volume of a steered device.
 const WATCH_TICK: Duration = Duration::from_secs(1);
 
-/// Carries out what the command line asks of the running Sonora. Playback goes through
+/// Carries out what the command line asks of the running Musicat. Playback goes through
 /// `Playback`, so a device steered over Connect is the one that obeys. A command that fetches
 /// tracks first answers once they are queued, so a failure reaches the terminal.
 pub struct Control {
@@ -385,7 +385,7 @@ impl Control {
         });
     }
 
-    /// Lists or changes the listener's playlists. A change answers once Sonora has accepted it;
+    /// Lists or changes the listener's playlists. A change answers once Musicat has accepted it;
     /// the app posts its own result when the provider finishes, as it does for edits in the UI.
     fn playlists(
         &mut self,

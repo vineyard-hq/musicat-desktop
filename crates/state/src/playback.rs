@@ -430,7 +430,7 @@ pub enum Unreachable {
     /// The track is downloaded, but the named provider opens its downloads only online, as
     /// Apple Music does.
     Download(SharedString),
-    /// Offline mode keeps Sonora from streaming.
+    /// Offline mode keeps Musicat from streaming.
     OfflineMode,
     /// The network is gone.
     Offline,
@@ -880,7 +880,7 @@ impl DropAt {
 struct Unread {
     name: String,
     /// What the system said when the file was looked up, or `None` when the file is there but
-    /// is not audio Sonora can read.
+    /// is not audio Musicat can read.
     error: Option<String>,
 }
 
@@ -5279,7 +5279,7 @@ impl Playback {
         self.load_after(&track, Start::Pick, cx);
     }
 
-    /// Moves the queue on to the upcoming track at `index` and plays it from `at`, as a Sonora
+    /// Moves the queue on to the upcoming track at `index` and plays it from `at`, as a Musicat
     /// Session does when it moves to a track this queue already has, so the rest of it stays. A
     /// track refused by any synchronous load gate is rejected before changing shuffle or moving
     /// the queue cursor, returning whether a load was scheduled.
@@ -6444,7 +6444,7 @@ impl Playback {
     }
 
     /// Rebuilds the streaming engine when it plays through a program that stays on the device it
-    /// opened, so it moves to the system's new default output as Sonora's own stream did.
+    /// opened, so it moves to the system's new default output as Musicat's own stream did.
     pub(crate) fn follow_default_output(&mut self, cx: &mut Context<Self>) {
         if !self
             .engine

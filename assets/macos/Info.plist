@@ -15,9 +15,9 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Sonora</string>
+	<string>Musicat</string>
 	<key>CFBundleDisplayName</key>
-	<string>Sonora</string>
+	<string>Musicat</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -28,7 +28,7 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>Sonora link</string>
+			<string>Musicat link</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>sonora</string>
@@ -130,7 +130,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Sonora looks for TVs and speakers on your network to cast music to.</string>
+	<string>Musicat looks for TVs and speakers on your network to cast music to.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_googlecast._tcp</string>

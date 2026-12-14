@@ -170,7 +170,7 @@ impl CreditSection {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScanDepth {
     /// Trusts every folder whose modification time has not moved, so an edit in place goes
-    /// unnoticed. Startup and Sonora's own tag edits use it.
+    /// unnoticed. Startup and Musicat's own tag edits use it.
     #[default]
     Quick,
     /// The Refresh button. It means `Changed` when every folder sits on a local disk and `Quick`

@@ -584,7 +584,7 @@ impl SettingsView {
         .into_any_element()
     }
 
-    /// Whether Sonora draws the window's controls itself, which the side only shapes while it
+    /// Whether Musicat draws the window's controls itself, which the side only shapes while it
     /// does. On Linux and FreeBSD it reads the decorations the window got, as the title bar does,
     /// since a compositor may answer a request for server-side ones with the client's own.
     #[cfg(not(target_os = "macos"))]

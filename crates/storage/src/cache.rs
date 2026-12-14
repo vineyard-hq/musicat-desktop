@@ -100,7 +100,7 @@ static STANDARD: LazyLock<Cache> = LazyLock::new(|| {
     Cache::at(dir.join("cache.sqlite"))
 });
 
-/// Stores data Sonora can fetch or reconstruct in the cache directory.
+/// Stores data Musicat can fetch or reconstruct in the cache directory.
 /// Calls borrow independent SQLite connections and use write-ahead logging where available.
 #[derive(Clone)]
 pub struct Cache {

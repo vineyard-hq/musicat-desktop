@@ -1,7 +1,7 @@
 //! YouTube's Lounge API, through which a phone remote-controls the YouTube app on a TV. Once a
-//! screen is known by the id its Cast receiver gives out, Sonora binds to it as a remote: it sets
+//! screen is known by the id its Cast receiver gives out, Musicat binds to it as a remote: it sets
 //! what plays, sends the transport commands, and long-polls for what the screen reports. The
-//! screen streams from YouTube itself, so it plays on without Sonora.
+//! screen streams from YouTube itself, so it plays on without Musicat.
 //!
 //! A YouTube Music receiver, such as the one a speaker runs, plays only for a remote signed in
 //! to an account. Such a remote speaks to the lounge through YouTube Music, as its web app

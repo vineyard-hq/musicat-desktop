@@ -432,7 +432,7 @@ settings-rescan-tooltip = Znovu prohledat celou knihovnu
 settings-scan-walking = Prohledává se…
 settings-scan-done = Hotovo za { $seconds } s
 settings-version = Verze
-settings-version-detail = Sestavení aplikace Sonora, které používáš
+settings-version-detail = Sestavení aplikace Musicat, které používáš
 
 # A nightly's version followed by the shortened hash of the commit it was built from.
 settings-version-commit = { $version } ({ $commit })
@@ -451,7 +451,7 @@ settings-team-others = { $count ->
    *[other] a { $count } dalších přispěvatelů
 }
 settings-ai = Zjisti, jak při vývoji používáme AI
-settings-notice = Copyright © 2026 Přispěvatelé projektu Sonora. Sonora je poskytována bez jakýchkoli záruk. Jde o svobodný software a můžeš ji šířit za podmínek GNU General Public License verze 3 nebo novější. Sonora je neoficiální klient.
+settings-notice = Copyright © 2026 Přispěvatelé projektu Sonora. Musicat je poskytován bez jakýchkoli záruk. Jde o svobodný software a můžeš ho šířit za podmínek GNU General Public License verze 3 nebo novější. Musicat je neoficiální klient.
 
 # themes
 theme-system = Podle systému
@@ -480,22 +480,22 @@ pace-slow = Pomalé
 pace-base = Standardní
 pace-quick = Rychlé
 
-update-available = Vyšla Sonora { $version }
+update-available = Vyšel Musicat { $version }
 update-detail = Máš { $running }. Přečti si, co se změnilo, nebo aktualizuj hned teď.
-update-detail-notes = Máš { $running }. Přečti, co se změnilo, a pak Sonoru aktualizuj stejným způsobem, jakým byla nainstalována.
+update-detail-notes = Máš { $running }. Přečti, co se změnilo, a pak Musicat aktualizuj stejným způsobem, jakým byl nainstalován.
 update-notes = Co je nového
 update-now = Aktualizovat
 update-failed = Aktualizaci se nepodařilo nainstalovat. Zkus to znovu ze stránky s vydáními.
-update-ready = Sonora { $version } je připravena
-update-ready-detail = Máš { $running }. Nová verze se nainstaluje při příštím spuštění Sonory, nebo restartuj hned a přepni okamžitě.
+update-ready = Musicat { $version } je připraven
+update-ready-detail = Máš { $running }. Nová verze se nainstaluje při příštím spuštění Musicatu, nebo restartuj hned a přepni okamžitě.
 update-restart = Restartovat
 update-never = Nekontrolovat aktualizace
 update-checking = Hledají se aktualizace…
-update-latest = Sonora { $name } je nejnovější verze
+update-latest = Musicat { $name } je nejnovější verze
 update-check-failed = Aktualizace se nepodařilo zkontrolovat
 update-managed = Toto sestavení aktualizuje tvůj správce balíčků
-update-downloading = Stahuje se Sonora { $name }…
-update-fetching-detail = Sonora se po dokončení stahování restartuje.
+update-downloading = Stahuje se Musicat { $name }…
+update-fetching-detail = Musicat se po dokončení stahování restartuje.
 notice-never = Už nezobrazovat
 requirement-audio-bridge-title = Musicat se nemůže spojit s tvým zvukovým serverem
 requirement-audio-bridge = { $server ->
@@ -508,18 +508,18 @@ requirement-web-engine-title = Přihlášení přes prohlížeč není k dispozi
 requirement-web-engine = Nainstaluj webkit2gtk-4.1, aby ses mohl přihlásit k YouTube Music v okně prohlížeče. Do té doby místo toho vlož své cookies.
 requirement-help = Co nainstalovat
 settings-check-updates = Kontrolovat aktualizace
-settings-check-updates-detail = Při startu a každých pár hodin se zeptat GitHubu, jestli vyšla novější verze. Sonora ji nainstaluje sama, pokud ji neaktualizuje správce balíčků, jinak ukáže, co se změnilo
+settings-check-updates-detail = Při startu a každých pár hodin se zeptat GitHubu, jestli vyšla novější verze. Musicat ji nainstaluje sám, pokud ji neaktualizuje správce balíčků, jinak ukáže, co se změnilo
 settings-auto-check = Automaticky kontrolovat aktualizace
-settings-version-title = Sonora { $version }
+settings-version-title = Musicat { $version }
 settings-update-status-checking = Hledají se aktualizace…
-settings-update-status-found = Vyšla Sonora { $version }
-settings-update-status-ready = Sonora { $version } se nainstaluje při příštím spuštění
+settings-update-status-found = Vyšel Musicat { $version }
+settings-update-status-ready = Musicat { $version } se nainstaluje při příštím spuštění
 settings-update-status-managed = Toto sestavení aktualizuje tvůj správce balíčků
 settings-update-status-failed = Při poslední kontrole se nepodařilo spojit s GitHubem
 settings-update-status-latest = Aktuální · { $when }
 settings-update-status-never = Zatím nezkontrolováno
 settings-auto-update = Instalovat aktualizace automaticky
-settings-auto-update-detail = Stáhne novou verzi na pozadí a nainstaluje ji při příštím spuštění Sonory. Když je vypnuto, Sonora ji jen nabídne
+settings-auto-update-detail = Stáhne novou verzi na pozadí a nainstaluje ji při příštím spuštění Musicatu. Když je vypnuto, Musicat ji jen nabídne
 settings-update-channel = Kanál vydání
 settings-update-channel-detail = Stabilní sleduje vydání. Nightly sleduje sestavení větve main vytvářené každou noc, které dostává změny jako první a je méně otestované
 update-channel-stable = Stabilní

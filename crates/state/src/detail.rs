@@ -53,7 +53,7 @@ pub enum Reorder {
     /// Not a playlist the listener edits, or one not fully loaded yet, so there is no order of
     /// theirs to change.
     Off,
-    /// The listener's own playlist, on a provider that keeps no order Sonora can change. A
+    /// The listener's own playlist, on a provider that keeps no order Musicat can change. A
     /// move is turned away with a message rather than kept on this device alone.
     Unsupported,
     /// The listener's playlist whose provider orders it by its own rules, as a Navidrome smart

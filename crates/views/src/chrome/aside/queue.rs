@@ -334,7 +334,7 @@ impl QueuePanel {
     }
 
     /// Removes the dragged row only if it was released past the panel, away from any place that
-    /// takes it, and still names the same occurrence in Sonora's queue.
+    /// takes it, and still names the same occurrence in Musicat's queue.
     fn remove_dragged(&mut self, cx: &mut Context<Self>) {
         let Some((spot, dragged)) = self.dragged_queue.take() else {
             return;

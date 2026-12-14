@@ -1,7 +1,7 @@
 //! Google Cast devices on the local network: finding them over mDNS and talking to them over the
 //! Cast v2 channel. Nothing here knows a provider. A provider launches its own receiver app on a
 //! device and hands playback to it through whatever that app speaks, so the device plays on
-//! without Sonora.
+//! without Musicat.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

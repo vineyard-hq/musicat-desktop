@@ -18,7 +18,7 @@ pub(crate) trait RowButton: Sized {
     /// Opens a page with a count or short status that drops below the label when both won't fit.
     fn drill_with_status(self, label: SharedString, status: SharedString, cx: &App) -> Self;
 
-    /// Makes the button a row that opens something outside Sonora, a page in the browser or a
+    /// Makes the button a row that opens something outside Musicat, a page in the browser or a
     /// file, marked so.
     fn outward(self, cx: &App) -> Self;
 

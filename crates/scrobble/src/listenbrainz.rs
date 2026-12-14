@@ -17,8 +17,8 @@ const BATCH: usize = 50;
 /// once a second, so a long backlog would otherwise wait minutes, and the listens past the budget
 /// go with only the answers already known.
 const LOOKUP_BUDGET: Duration = Duration::from_secs(10);
-const CLIENT: &str = "Sonora";
-/// The version both the player and the submitting client report, since Sonora is both.
+const CLIENT: &str = "Musicat";
+/// The version both the player and the submitting client report, since Musicat is both.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct ListenBrainz;

@@ -464,7 +464,7 @@ settings-rescan-tooltip = Full library rescan
 settings-scan-walking = Scanning…
 settings-scan-done = Done in { $seconds }s
 settings-version = Version
-settings-version-detail = The build of sonora you are running
+settings-version-detail = The build of Musicat you are running
 
 # The version followed by the shortened hash of the commit the build was made from.
 settings-version-commit = { $version } ({ $commit })
@@ -483,7 +483,7 @@ settings-team-others = { $count ->
 }
 # Under the team, a link to the page about how the project uses AI tools.
 settings-ai = Learn how we use AI in development
-settings-notice = Copyright © 2026 Sonora Contributors. Sonora comes with absolutely no warranty. It is free software, and you are welcome to redistribute it under the terms of the GNU General Public License version 3 or later. Sonora is an unofficial client.
+settings-notice = Musicat is based on Sonora, Copyright © 2026 Sonora Contributors. Musicat comes with absolutely no warranty. It is free software, and you are welcome to redistribute it under the terms of the GNU General Public License version 3 or later. Musicat is an unofficial client.
 
 # themes
 theme-system = System
@@ -512,22 +512,22 @@ pace-slow = Slow
 pace-base = Standard
 pace-quick = Quick
 
-update-available = Sonora { $version } is out
+update-available = Musicat { $version } is out
 update-detail = You are on { $running }. Read what changed, or update now.
-update-detail-notes = You are on { $running }. Read what changed, then update Sonora the way you installed it.
+update-detail-notes = You are on { $running }. Read what changed, then update Musicat the way you installed it.
 update-notes = What's new
 update-now = Update
 update-failed = The update could not be installed. Try again from the releases page.
-update-ready = Sonora { $version } is ready
-update-ready-detail = You are on { $running }. The new version installs the next time Sonora starts, or restart now to switch at once.
+update-ready = Musicat { $version } is ready
+update-ready-detail = You are on { $running }. The new version installs the next time Musicat starts, or restart now to switch at once.
 update-restart = Restart now
 update-never = Don't check for updates
 update-checking = Checking for updates…
-update-latest = Sonora { $name } is the latest version
+update-latest = Musicat { $name } is the latest version
 update-check-failed = Could not check for updates
 update-managed = Your package manager keeps this build up to date
-update-downloading = Downloading Sonora { $name }…
-update-fetching-detail = Sonora will restart once the download finishes.
+update-downloading = Downloading Musicat { $name }…
+update-fetching-detail = Musicat will restart once the download finishes.
 notice-never = Don't show again
 requirement-audio-bridge-title = Musicat cannot reach your sound server
 requirement-audio-bridge = { $server ->
@@ -540,19 +540,19 @@ requirement-web-engine-title = Browser sign-in is unavailable
 requirement-web-engine = Install webkit2gtk-4.1 to sign in to YouTube Music in a browser window. Until then, paste your cookies instead.
 requirement-help = What to install
 settings-check-updates = Check for updates
-settings-check-updates-detail = Ask GitHub at startup and every few hours whether a newer version is out. Sonora installs it itself unless a package manager keeps it up to date, in which case it points you at what changed
+settings-check-updates-detail = Ask GitHub at startup and every few hours whether a newer version is out. Musicat installs it itself unless a package manager keeps it up to date, in which case it points you at what changed
 settings-auto-check = Check for updates automatically
-settings-version-title = Sonora { $version }
+settings-version-title = Musicat { $version }
 settings-update-status-checking = Checking for updates…
-settings-update-status-found = Sonora { $version } is out
-settings-update-status-ready = Sonora { $version } installs the next time Sonora starts
+settings-update-status-found = Musicat { $version } is out
+settings-update-status-ready = Musicat { $version } installs the next time Musicat starts
 settings-update-status-managed = Your package manager keeps this build up to date
 settings-update-status-off = Updates are off until Musicat has its own update service
-settings-update-status-failed = Could not reach GitHub the last time Sonora checked
+settings-update-status-failed = Could not reach GitHub the last time Musicat checked
 settings-update-status-latest = Up to date · { $when }
 settings-update-status-never = Not checked yet
 settings-auto-update = Install updates automatically
-settings-auto-update-detail = Download a new version in the background and install it the next time Sonora starts. Off, Sonora only offers it
+settings-auto-update-detail = Download a new version in the background and install it the next time Musicat starts. Off, Musicat only offers it
 settings-update-channel = Release channel
 settings-update-channel-detail = Stable follows releases. Nightly follows the build of main made every night, which gets changes first and has had less testing
 update-channel-stable = Stable

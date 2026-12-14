@@ -9,7 +9,7 @@ use interprocess::local_socket::{ListenerOptions, Name, Stream};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 
-/// How long the running Sonora waits for a connection to say what it wants, so a stalled peer
+/// How long the running Musicat waits for a connection to say what it wants, so a stalled peer
 /// never holds a thread for good.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -99,7 +99,7 @@ pub fn claim(
 
         Err(error) => {
             // Windows reports an occupied pipe with an error other than
-            // AddrInUse, so any failure may mean another Sonora owns the socket.
+            // AddrInUse, so any failure may mean another Musicat owns the socket.
             if hand_over(name.clone(), args) {
                 return Instance::Running;
             }
@@ -146,7 +146,7 @@ pub fn claim(
     Instance::First(owner)
 }
 
-/// The running Sonora's instance socket, for a command line that talks to it. One whose answer
+/// The running Musicat's instance socket, for a command line that talks to it. One whose answer
 /// `streams` waits for each reply as long as it takes, since a watch is quiet until something
 /// changes.
 pub fn connect(streams: bool) -> io::Result<Stream> {
@@ -359,7 +359,7 @@ fn private_dir() -> io::Result<std::path::PathBuf> {
     Ok(OsString::from_vec(buffer).into())
 }
 
-/// The listener for the instance socket, open to every Sonora this user launches.
+/// The listener for the instance socket, open to every Musicat this user launches.
 fn options(name: Name<'_>) -> ListenerOptions<'_> {
     let options = ListenerOptions::new().name(name);
     #[cfg(windows)]
@@ -375,7 +375,7 @@ fn options(name: Name<'_>) -> ListenerOptions<'_> {
 
 /// Access to the pipe for this user's account alone, elevated or not. Windows owns an elevated
 /// process's objects as Administrators, so neither the default descriptor nor one granting the
-/// owner lets the same user's taskbar launch reach a Sonora the updater relaunched elevated, and
+/// owner lets the same user's taskbar launch reach a Musicat the updater relaunched elevated, and
 /// that launch would exit without a window. `None` keeps the default, and is logged.
 #[cfg(windows)]
 fn reachable() -> Option<interprocess::os::windows::security_descriptor::SecurityDescriptor> {

@@ -87,7 +87,7 @@ struct Installed {
 
 impl Global for Installed {}
 
-/// Sets up the tray icon and its menu. Returns whether Sonora may keep running once its window
+/// Sets up the tray icon and its menu. Returns whether Musicat may keep running once its window
 /// closes, which it only does when the desktop has a tray to bring it back from.
 pub fn install(
     show: impl Fn(&mut App) + 'static,

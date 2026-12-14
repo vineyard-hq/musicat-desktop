@@ -39,7 +39,7 @@ const PACE_FRESH: Duration = Duration::from_secs(5 * 60);
 const TICK: Duration = Duration::from_millis(250);
 /// How often every downloaded playlist is listed again, so tracks added elsewhere download too.
 const SYNC_EVERY: Duration = Duration::from_secs(60 * 60);
-/// How long a change made in Sonora waits before its playlists are listed again, so a run of
+/// How long a change made in Musicat waits before its playlists are listed again, so a run of
 /// likes or adds costs one listing.
 const SYNC_SETTLE: Duration = Duration::from_secs(5);
 /// Back off persistent storage failures without occupying a blocking worker between attempts.
@@ -454,7 +454,7 @@ pub struct Downloads {
     /// Asks the account which downloaded songs it still serves, for a provider whose answers
     /// are whole.
     checking: Option<Task<()>>,
-    /// Holds back a sync that a change in Sonora asked for until the changes stop coming.
+    /// Holds back a sync that a change in Musicat asked for until the changes stop coming.
     settling: Option<Task<()>>,
     /// When every downloaded playlist was last listed again.
     synced_at: Option<Instant>,
@@ -511,7 +511,7 @@ impl Downloads {
             this.unseal(cx);
         })
         .detach();
-        // A downloaded playlist changed in Sonora downloads what was added to it.
+        // A downloaded playlist changed in Musicat downloads what was added to it.
         cx.subscribe(library, |this, _, event, cx| match event {
             LibraryEvent::TrackAdded { playlist }
             | LibraryEvent::TracksDropped { playlist, .. }

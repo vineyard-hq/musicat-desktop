@@ -5,16 +5,16 @@ use crate::args;
 use crate::commands::{Format, Kind, Local, Repeat, Request};
 use crate::wire::{self, Failure, LyricsStatus, QueueEntryKind, Reply, Value};
 
-/// The running Sonora refused the command, or the exchange broke.
+/// The running Musicat refused the command, or the exchange broke.
 const FAILED: u8 = 1;
-/// No Sonora runs to send the command to. clap already takes 2 for usage errors.
+/// No Musicat runs to send the command to. clap already takes 2 for usage errors.
 const NOT_RUNNING: u8 = 3;
 /// The headers of `sonora providers` and `sonora search`.
 const PROVIDERS: [&str; 2] = ["provider", "status"];
 const HITS: [&str; 5] = ["type", "title", "by", "length", "link"];
 const PLAYLISTS: [&str; 3] = ["id", "name", "visibility"];
 
-/// Carries out a command that needs no running Sonora.
+/// Carries out a command that needs no running Musicat.
 pub fn local(local: Local) -> ExitCode {
     match local {
         Local::Completions(shell) => args::completions(shell),
@@ -45,7 +45,7 @@ pub fn run<S: Read + Write>(stream: &mut S, request: &Request, format: Format) -
             ExitCode::from(FAILED)
         }
         Err(wire::Error::Closed) => {
-            eprintln!("sonora: the running Sonora did not answer; it may be older, restart it");
+            eprintln!("sonora: the running Musicat did not answer; it may be older, restart it");
             ExitCode::from(FAILED)
         }
         Err(error) => {
@@ -57,7 +57,7 @@ pub fn run<S: Read + Write>(stream: &mut S, request: &Request, format: Format) -
 
 /// Sends a request answered by a stream, `sonora watch`, and prints each reply as one line of
 /// JSON as it arrives, whatever the format, since a line per change is what a script reads.
-/// It ends when Sonora closes the stream, by quitting, or at the first line written after
+/// It ends when Musicat closes the stream, by quitting, or at the first line written after
 /// nothing reads them any more, as when they go into `head`.
 fn follow<S: Read + Write>(stream: &mut S, request: &Request) -> ExitCode {
     if let Err(error) = wire::send(stream, request) {
@@ -90,7 +90,7 @@ fn follow<S: Read + Write>(stream: &mut S, request: &Request) -> ExitCode {
 
 /// Says that no Sonora runs, for a command that has nowhere to go.
 pub fn not_running() -> ExitCode {
-    eprintln!("sonora: Sonora is not running");
+    eprintln!("sonora: Musicat is not running");
     ExitCode::from(NOT_RUNNING)
 }
 
@@ -319,9 +319,9 @@ fn clock(seconds: u64) -> String {
 
 fn describe(failure: &Failure) -> String {
     match failure {
-        Failure::Version(v) => format!("the running Sonora speaks protocol {v}; restart it"),
+        Failure::Version(v) => format!("the running Musicat speaks protocol {v}; restart it"),
         Failure::Malformed => {
-            "the running Sonora could not read the command; if it is older, restart it".to_owned()
+            "the running Musicat could not read the command; if it is older, restart it".to_owned()
         }
         Failure::Unsupported => "this command is not supported yet".to_owned(),
         Failure::SignedOut => "no provider is signed in".to_owned(),
@@ -341,7 +341,7 @@ fn describe(failure: &Failure) -> String {
         Failure::NotAdmitted(name) => {
             format!("{name} cannot be switched to; Musicat runs only on a Musicat account")
         }
-        Failure::Busy => "Sonora is busy; try again in a moment".to_owned(),
+        Failure::Busy => "Musicat is busy; try again in a moment".to_owned(),
         Failure::FavoriteUpdateFailed => {
             "could not update the current track's favorite state".to_owned()
         }
