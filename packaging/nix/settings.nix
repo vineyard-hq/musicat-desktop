@@ -18,14 +18,18 @@ let
       dest="''${XDG_CONFIG_HOME:-$HOME/.config}/musicat-prototype/settings.json"
       # A settings file linked from elsewhere is merged where it points, so the link survives.
       if [[ -L "$dest" ]]; then
-        dest=$(readlink -f "$dest")
+        dest=$(readlink -m "$dest")
       fi
       mkdir -p "$(dirname "$dest")"
       if [[ -f "$dest" ]]; then
         tmp=$(mktemp "$dest.XXXXXX")
         trap 'rm -f "$tmp"' EXIT
-        jq --indent 2 -s '.[0] * .[1]' "$dest" "$generated" > "$tmp"
-        mv "$tmp" "$dest"
+        # Musicat starts on its defaults from a malformed file, so a failed merge never stops it.
+        if jq --indent 2 -s '.[0] * .[1]' "$dest" "$generated" > "$tmp"; then
+          mv "$tmp" "$dest"
+        else
+          echo "musicat: kept $dest as it is, since it could not be merged" >&2
+        fi
       else
         install -m600 "$generated" "$dest"
       fi
