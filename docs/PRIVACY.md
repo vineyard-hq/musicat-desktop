@@ -120,8 +120,8 @@ Musicat uses content types already present in YouTube Music recommendations to f
 automatic queues. It keeps up to 4,096 song or video decisions on this device, keyed by
 video ID. This cache is shared across accounts on the device.
 
-If your server supports it, **Check unknown tracks with Musicat** in Playback settings
-lets you opt in to sending unresolved YouTube video IDs to Musicat. This is off by default.
+If your server supports it, Musicat sends YouTube video IDs it cannot resolve on this
+device to the Musicat server to check whether they are songs or music videos.
 Requests use your account for authentication and rate limiting. The shared classification
 cache contains no account references, titles, artists, artwork or listening history.
 Confirmed results can be retained across requests. The server waits 24 hours before retrying an unresolved ID. Turning on **Include music videos in automatic queues** stops these lookups.

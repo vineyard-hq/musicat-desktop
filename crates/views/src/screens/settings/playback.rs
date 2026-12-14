@@ -40,11 +40,6 @@ impl SettingsView {
             playing.push(Slot::SkipAiMusic);
         }
         playing.push(Slot::IncludeMusicVideos);
-        if features.has::<dyn music::features::TrackClassification>()
-            && !self.settings.read(cx).include_music_videos()
-        {
-            playing.push(Slot::ClassifyOnline);
-        }
         playing.extend([Slot::Sleep, Slot::StayAwake]);
         // one level is nothing to choose between, so it is stated in a group of its own rather
         // than offered in a picker among the other playing settings
@@ -113,19 +108,6 @@ impl SettingsView {
                     .update(cx, |settings, cx| settings.set_skip_ai_music(!on, cx));
             })),
         )
-        .into_any_element()
-    }
-
-    pub(super) fn classify_online_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.settings.read(cx).classify_online();
-        Row::switch(
-            t!("settings-classify-online"),
-            Switch::new("classify-online", on).on_click(cx.listener(move |this, _, _, cx| {
-                this.settings
-                    .update(cx, |settings, cx| settings.set_classify_online(!on, cx));
-            })),
-        )
-        .detail(t!("settings-classify-online-detail"))
         .into_any_element()
     }
 

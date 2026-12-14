@@ -486,7 +486,6 @@ struct Values {
     skip_ai_music: bool,
     /// Whether music videos are allowed in autoplay, radio and other automatic queues.
     include_music_videos: bool,
-    classify_online: bool,
     /// Whether played tracks are kept, sealed, so playing one again downloads nothing.
     keep_tracks: bool,
     /// How many gigabytes the cache of played tracks may take. Downloads do not count.
@@ -911,7 +910,6 @@ impl Default for Values {
             sponsorblock: false,
             skip_ai_music: false,
             include_music_videos: false,
-            classify_online: false,
             keep_tracks: true,
             offline_mode: false,
             cache_gb: crate::vault::CACHE_GB,
@@ -2163,16 +2161,6 @@ impl AppSettings {
 
     pub fn set_skip_ai_music(&mut self, skip: bool, cx: &mut Context<Self>) {
         self.values.skip_ai_music = skip;
-        self.schedule_save(cx);
-    }
-
-    /// Permission to send unresolved recommendation IDs to a capable Musicat server.
-    pub fn classify_online(&self) -> bool {
-        self.values.classify_online
-    }
-
-    pub fn set_classify_online(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.values.classify_online = enabled;
         self.schedule_save(cx);
     }
 

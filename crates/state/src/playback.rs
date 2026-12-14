@@ -1210,7 +1210,6 @@ pub struct Playback {
     repeat: Repeat,
     radio: bool,
     include_music_videos: bool,
-    classify_online: bool,
     stop_online: tokio::sync::watch::Sender<()>,
     allow_pending: tokio::sync::watch::Sender<()>,
     start_classification: Option<Task<()>>,
@@ -1530,21 +1529,9 @@ impl Playback {
         let repeat = settings.read(cx).repeat();
         let radio = settings.read(cx).radio();
         let include_music_videos = settings.read(cx).include_music_videos();
-        let classify_online = settings.read(cx).classify_online();
         let outside_allowed = settings.read(cx).outside_search();
         let playback_sync = settings.read(cx).playback_sync();
         cx.observe(&settings, |this, settings, cx| {
-            let classify_online = settings.read(cx).classify_online();
-            if this.classify_online != classify_online {
-                this.classify_online = classify_online;
-                if !classify_online {
-                    // Keep each page and its original ownership checks. Only stop the HTTP work.
-                    this.stop_online.send_replace(());
-                } else if this.queue.read(cx).similar().count() == 0 {
-                    this.similar_classification = None;
-                    this.retry_similar(cx);
-                }
-            }
             let include = settings.read(cx).include_music_videos();
             if this.include_music_videos != include {
                 this.include_music_videos = include;
@@ -1631,7 +1618,6 @@ impl Playback {
             repeat,
             radio,
             include_music_videos,
-            classify_online,
             stop_online: tokio::sync::watch::channel(()).0,
             allow_pending: tokio::sync::watch::channel(()).0,
             start_classification: None,
@@ -3946,8 +3932,7 @@ impl Playback {
         {
             return;
         }
-        let service = (self.classify_online
-            && !Network::lost(cx)
+        let service = (!Network::lost(cx)
             && !matches!(self.session.read(cx).state(), SessionState::Offline(_)))
         .then(|| {
             self.features(origin.shelf(), cx)
