@@ -54,6 +54,9 @@ pub struct Queue {
     removed: Option<Reported<Vec<Taken>>>,
     session: Entity<Session>,
     settings: Entity<AppSettings>,
+    /// Whether a listen together session plays through the queue, so what it holds is not saved
+    /// for the next launch over the listener's own queue.
+    held: bool,
 }
 
 impl Deref for Queue {
@@ -94,7 +97,14 @@ impl Queue {
             removed: None,
             session,
             settings,
+            held: false,
         }
+    }
+
+    /// Stops saving the queue for the next launch while a listen together session plays through
+    /// it, and saves it again from the next edit once the session is over.
+    pub(crate) fn hold_saving(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// Runs `edit` on the order. When it changed anything, the queue is saved and redrawn.
@@ -120,7 +130,21 @@ impl Queue {
         }
     }
 
+    /// The queue as it would be saved now, so it can be put back exactly later, as after a
+    /// listen together session.
+    pub(crate) fn record(&self, cx: &App) -> Option<Resume> {
+        let session = self.session.read(cx);
+        let account = session.saved_account();
+        session
+            .playback_slug()
+            .and_then(|slug| self.order.record(slug))
+            .map(|resume| Resume { account, ..resume })
+    }
+
     fn remember(&mut self, cx: &mut Context<Self>) {
+        if self.held {
+            return;
+        }
         let session = self.session.read(cx);
         let account = session.saved_account();
         let resume = session

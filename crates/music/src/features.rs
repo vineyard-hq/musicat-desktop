@@ -345,6 +345,32 @@ pub trait PlaybackSync: Send + Sync {
     async fn patch_playback(&self, update: &PlaybackPosition) -> Result<u64>;
 }
 
+/// The account can listen together with other Musicat accounts through a listen together
+/// server. The server trusts only the account a ticket names, so every connection starts with a
+/// fresh one; a ticket is good for one connection and about a minute.
+#[async_trait]
+pub trait ListenTogether: Send + Sync {
+    /// Asks for a ticket that shows the others `name` and the public https `picture`.
+    async fn ticket(&self, name: Option<&str>, picture: Option<&str>) -> Result<ListenTicket>;
+}
+
+/// A signed ticket for the listen together server and the address to hand it to.
+#[derive(Clone)]
+pub struct ListenTicket {
+    /// The server's WebSocket address, `wss://` outside a development setup.
+    pub url: String,
+    pub ticket: String,
+}
+
+/// Prints the address alone, so a ticket never reaches a log.
+impl std::fmt::Debug for ListenTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListenTicket")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A playlist can be made public or private.
 #[async_trait]
 pub trait PlaylistVisibility: Send + Sync {
@@ -847,6 +873,7 @@ impl Feature for dyn OutsideInPlaylists {}
 impl Feature for dyn SongFavorites {}
 impl Feature for dyn HistorySync {}
 impl Feature for dyn PlaybackSync {}
+impl Feature for dyn ListenTogether {}
 impl Feature for dyn PlaylistVisibility {}
 impl Feature for dyn PlaylistManagement {}
 impl Feature for dyn ManagedPlaylistCovers {}

@@ -1,0 +1,42 @@
+{
+  "about": "Listen together protocol 2. musicat-sessions and Musicat Desktop each test themselves against their own copy of this file, which must stay identical in both repositories.",
+  "ticket": {
+    "secret": "interop-secret-shared-by-api-and-sessions",
+    "now": 1800000001,
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJuYW1lIjoiQWxpY2UiLCJwaWN0dXJlIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9hLnBuZyIsImlzcyI6Im11c2ljYXQtYXBpIiwiYXVkIjoibXVzaWNhdC1saXN0ZW4tdG9nZXRoZXIiLCJzdWIiOiIwYjVmNGMxZS03ZDFhLTRjNTUtOWY0ZS0yYTZmMWMzZDllMTAiLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDA2MCwianRpIjoiM2YxYzJkN2UtMTExMS00YWFhLThiYmItMTIzNDU2Nzg5YWJjIn0.9x09iSN58IL-zPGWpoPqg3l33G5vcxjFNMPq7VN6M9A",
+    "account": "0b5f4c1e-7d1a-4c55-9f4e-2a6f1c3d9e10",
+    "name": "Alice"
+  },
+  "requests": [
+    { "type": "hello", "version": 2, "ticket": "t" },
+    { "type": "create", "provider": "youtube", "features": [] },
+    { "type": "join", "code": "123456", "providers": ["youtube"], "provider": "youtube", "features": [] },
+    { "type": "command", "id": 1, "op": { "op": "start", "track": { "id": "dQw4w9WgXcQ", "name": "Song", "artists": "Artist", "album": "Album", "duration": 213000, "isrc": "GBARL9300135", "cover": "https://i.ytimg.com/vi/x/hq.jpg" }, "context": [{ "id": "abcdefghijk", "name": "Next", "duration": 1000 }], "position": 0, "playing": true } },
+    { "type": "command", "id": 2, "op": { "op": "advance", "from": "e1", "to": null, "position": 0, "playing": true } },
+    { "type": "command", "id": 3, "op": { "op": "set", "from": "e3", "playing": false, "position": 42000 } },
+    { "type": "command", "id": 4, "op": { "op": "enqueue", "tracks": [{ "id": "zzzzzzzzzzz", "service": "soundcloud", "name": "Outside", "duration": 0 }], "next": true } },
+    { "type": "command", "id": 5, "op": { "op": "remove", "entries": ["e4"] } },
+    { "type": "command", "id": 6, "op": { "op": "reorder", "entries": ["e6", "e5"] } },
+    { "type": "command", "id": 7, "op": { "op": "context", "tracks": [] } },
+    { "type": "resync" },
+    { "type": "leave" },
+    { "type": "end" },
+    { "type": "kick", "member": "m2" },
+    { "type": "ping", "t": 5 }
+  ],
+  "replies": [
+    { "type": "welcome", "account": "0b5f4c1e-7d1a-4c55-9f4e-2a6f1c3d9e10", "now": 1800000001000 },
+    { "type": "joined", "code": "123456", "provider": "youtube", "needs": [], "you": "m2", "members": [{ "id": "m1", "name": "Alice", "host": true }, { "id": "m2", "name": "Bob", "host": false, "away": true, "provider": "youtube" }], "state": { "revision": 3, "current": "e1", "playing": true, "position": 1000, "at": 1800000000500, "queue": ["e3"], "context": ["e2"], "tracks": [{ "entry": "e1", "by": "m1", "track": { "id": "dQw4w9WgXcQ", "name": "Song", "duration": 213000 } }, { "entry": "e3", "by": "m2", "track": { "id": "zzzzzzzzzzz", "service": "soundcloud", "name": "Outside", "duration": 0 } }, { "entry": "e2", "by": "m1", "track": { "id": "abcdefghijk", "name": "Next", "duration": 1000 } }] }, "now": 1800000001000 },
+    { "type": "members", "members": [{ "id": "m1", "name": "Alice", "host": true }], "needs": [] },
+    { "type": "update", "by": "m1", "state": { "revision": 4, "current": "e1", "playing": false, "position": 42000, "at": 1800000002000 } },
+    { "type": "snapshot", "state": { "revision": 0, "current": null, "playing": false, "position": 0, "at": 0, "queue": [], "context": [] } },
+    { "type": "ack", "id": 3, "revision": 4 },
+    { "type": "rejected", "id": 2, "reason": "stale", "revision": 4 },
+    { "type": "pong", "t": 5, "now": 1800000001000 },
+    { "type": "ended" },
+    { "type": "kicked" },
+    { "type": "replaced" },
+    { "type": "error", "reason": "provider", "provider": "youtube" },
+    { "type": "error", "reason": "unauthorized" }
+  ]
+}

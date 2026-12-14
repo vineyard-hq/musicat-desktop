@@ -127,6 +127,9 @@ use crate::{
 
 mod classification;
 mod sync;
+mod together;
+
+pub(crate) use together::Hold;
 
 /// Where songs confirmed after the initial radio page may still be used.
 enum RecommendationTarget {
@@ -1353,6 +1356,8 @@ pub struct Playback {
     lead_in: Option<(String, Duration)>,
     /// Cross-device playback state sync over [`music::features::PlaybackSync`].
     sync: sync::SyncState,
+    /// Whether a listen together session drives playback, which keeps cross-device sync out.
+    together: bool,
     /// Bumped on every sign-out so ambiguous deletion owners never carry across sessions.
     deletion_generation: u64,
     /// Owner carried across a sign-out whose queue retained local rows, cleared once the queue
@@ -1706,6 +1711,7 @@ impl Playback {
             ends: 0,
             lead_in: None,
             sync: sync::SyncState::new(playback_sync),
+            together: false,
             deletion_generation: 0,
             retained_owner: None,
             current_owner,
@@ -5679,6 +5685,10 @@ impl Playback {
 
     /// Writes the position to settings for resuming, every few seconds or when `force`d.
     fn remember(&mut self, force: bool, cx: &mut Context<Self>) {
+        // the listener's own place was put aside with its queue, and comes back with it
+        if self.together {
+            return;
+        }
         // a station has no place to come back to, so the next launch tunes in afresh
         let position = match self.listen_mode().holds_place() {
             true => self.position,

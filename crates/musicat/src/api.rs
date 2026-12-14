@@ -42,6 +42,7 @@ mod classification;
 mod covers;
 mod library;
 mod sync;
+mod together;
 
 /// How long one request to the API may take, and how long it may take to connect.
 const REQUEST_WAIT: Duration = Duration::from_secs(20);
@@ -130,23 +131,28 @@ pub(crate) fn session(
         removed: Mutex::default(),
         covers,
     })));
-    let features = register_track_classification(
-        register_sync(
-            catalog
-                .features
-                .with::<dyn music::features::PlaylistInsert>(api.clone())
-                .with_if::<dyn Radio>(api.0.guest.is_some(), || api.clone())
-                .with_if::<dyn CollectionRadio>(api.0.collection_radio.is_some(), || api.clone())
-                .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
-                .with::<dyn OutsideInPlaylists>(api.clone())
-                .with::<dyn PlaylistOrder>(api.clone())
-                .with::<dyn music::features::SongIdentity>(api.clone())
-                .with::<dyn SongFavorites>(api.clone())
-                .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
-                .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone())
-                .fact(Keeps)
-                .fact(Downloads)
-                .fact(DownloadGap(DOWNLOAD_GAP)),
+    let features = register_listen_together(
+        register_track_classification(
+            register_sync(
+                catalog
+                    .features
+                    .with::<dyn music::features::PlaylistInsert>(api.clone())
+                    .with_if::<dyn Radio>(api.0.guest.is_some(), || api.clone())
+                    .with_if::<dyn CollectionRadio>(api.0.collection_radio.is_some(), || {
+                        api.clone()
+                    })
+                    .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
+                    .with::<dyn OutsideInPlaylists>(api.clone())
+                    .with::<dyn PlaylistOrder>(api.clone())
+                    .with::<dyn music::features::SongIdentity>(api.clone())
+                    .with::<dyn SongFavorites>(api.clone())
+                    .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
+                    .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone())
+                    .fact(Keeps)
+                    .fact(Downloads)
+                    .fact(DownloadGap(DOWNLOAD_GAP)),
+                &client,
+            ),
             &client,
         ),
         &client,
@@ -171,6 +177,17 @@ pub(super) fn register_sync(features: Features, client: &ApiClient) -> Features 
     features
         .with::<dyn HistorySync>(sync.clone())
         .with::<dyn PlaybackSync>(sync)
+}
+
+/// Registers [`ListenTogether`](music::features::ListenTogether) on `features` only when the
+/// account's API advertises `listen_together` in `GET /me`, so a deployment without a listen
+/// together server never shows the control.
+pub(super) fn register_listen_together(features: Features, client: &ApiClient) -> Features {
+    if !client.listen_together() {
+        return features;
+    }
+    features
+        .with::<dyn music::features::ListenTogether>(Arc::new(together::TicketApi(client.clone())))
 }
 
 /// Registers [`TrackClassification`] on `features` only when the account's API advertises
@@ -429,6 +446,14 @@ impl ApiClient {
             Credentials::Account(account) => account.playback_sync,
             #[cfg(test)]
             Credentials::Test { playback_sync, .. } => *playback_sync,
+        }
+    }
+
+    pub(super) fn listen_together(&self) -> bool {
+        match &self.0.credentials {
+            Credentials::Account(account) => account.listen_together,
+            #[cfg(test)]
+            Credentials::Test { .. } => false,
         }
     }
 
