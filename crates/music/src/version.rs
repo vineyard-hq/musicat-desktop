@@ -25,6 +25,46 @@ pub enum Version {
     Album,
     /// A newer recording the artist made of their own song, such as a "2024 Version".
     Rerecorded,
+    /// Another act's recording of the song.
+    Cover,
+    /// A backing track made to sing along to.
+    Karaoke,
+    /// The recording played faster, usually pitched up with it.
+    SpedUp,
+    /// The recording played slower, with or without reverb added.
+    Slowed,
+    /// The recording sped up and pitched up in the nightcore style.
+    Nightcore,
+    /// A longer cut, such as an extended or club mix.
+    Extended,
+}
+
+impl Version {
+    /// Whether a track of this kind is still the same recording as the plain one, so a match
+    /// may treat the two as one. A remaster or the album's cut changes only the mastering or the
+    /// label. A clean edit is told apart by the explicit flag rather than as a version. Every
+    /// other kind is a different recording.
+    pub fn keeps_recording(self) -> bool {
+        match self {
+            Self::Remaster | Self::Album | Self::Clean => true,
+            Self::Live
+            | Self::Session
+            | Self::Acoustic
+            | Self::Edit
+            | Self::Alternate
+            | Self::Remix
+            | Self::Demo
+            | Self::Instrumental
+            | Self::Video
+            | Self::Rerecorded
+            | Self::Cover
+            | Self::Karaoke
+            | Self::SpedUp
+            | Self::Slowed
+            | Self::Nightcore
+            | Self::Extended => false,
+        }
+    }
 }
 
 /// The qualifiers of a title: what follows a ` - ` and what sits in brackets, lowercased.
@@ -139,6 +179,29 @@ fn named(qualifier: &str, into: &mut Vec<Version>) {
     });
     if rerecorded {
         add(Version::Rerecorded);
+    }
+    if has("cover") {
+        add(Version::Cover);
+    }
+    if has("karaoke") {
+        add(Version::Karaoke);
+    }
+    let sped_up = has("spedup")
+        || words
+            .windows(2)
+            .any(|pair| matches!(pair, ["sped" | "speed", "up"]));
+    if sped_up {
+        add(Version::SpedUp);
+    }
+    if has("slowed") {
+        add(Version::Slowed);
+    }
+    if has("nightcore") {
+        add(Version::Nightcore);
+    }
+    // "Extended Mix" is a longer cut, "Extended Play" an EP
+    if has("extended") && !has("play") {
+        add(Version::Extended);
     }
 }
 
@@ -278,6 +341,50 @@ mod tests {
             "Cowboys and Angels"
         );
         assert_eq!(plain("Anti-Hero"), "Anti-Hero");
+    }
+
+    #[test]
+    fn a_word_of_the_title_itself_is_no_version() {
+        for title in [
+            "Live Forever",
+            "Cover Me",
+            "Stay With Me",
+            "Slow Dancing in a Burning Room",
+            "Extended Play",
+            "Nightcore",
+            "Karaoke Night",
+        ] {
+            assert!(versions(title, "").is_empty(), "{title}");
+        }
+    }
+
+    #[test]
+    fn altered_and_imitating_recordings_are_versions() {
+        assert_eq!(versions("Little Life (Sped Up)", ""), [Version::SpedUp]);
+        assert_eq!(
+            versions("Little Life - Sped-Up Version", ""),
+            [Version::SpedUp]
+        );
+        assert_eq!(versions("Heather - Slowed + Reverb", ""), [Version::Slowed]);
+        assert_eq!(
+            versions("Shallow (Karaoke Version)", ""),
+            [Version::Karaoke]
+        );
+        assert_eq!(versions("Strobe [Extended Mix]", ""), [Version::Extended]);
+        assert_eq!(versions("Angel (Nightcore)", ""), [Version::Nightcore]);
+        assert_eq!(
+            versions("Hallelujah - Acoustic Cover", ""),
+            [Version::Acoustic, Version::Cover]
+        );
+    }
+
+    #[test]
+    fn only_mastering_and_labels_keep_the_recording() {
+        assert!(Version::Remaster.keeps_recording());
+        assert!(Version::Album.keeps_recording());
+        assert!(!Version::Live.keeps_recording());
+        assert!(!Version::SpedUp.keeps_recording());
+        assert!(!Version::Cover.keeps_recording());
     }
 
     #[test]
