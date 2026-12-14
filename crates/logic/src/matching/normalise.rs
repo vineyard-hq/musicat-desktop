@@ -96,7 +96,10 @@ impl Title {
                 read.explicit |= key.split(' ').any(|word| word == "explicit");
                 continue;
             }
-            let named = version::named_by(&qualifier);
+            let mut named = version::named_by(&qualifier);
+            if named.is_empty() && own_version(&qualifier, &is_artist) {
+                named.push(Version::Rerecorded);
+            }
             if named.is_empty() {
                 read.other.push(qualifier);
                 continue;
@@ -230,6 +233,15 @@ fn number(word: &str) -> Option<u32> {
         .map(|at| at as u32 + 1)
 }
 
+/// Whether a qualifier reads `<artist> Version`, as "G.E.M. Version" does: like "Taylor's
+/// Version", the artist's own newer recording of the song.
+fn own_version(qualifier: &str, is_artist: impl Fn(&str) -> bool) -> bool {
+    qualifier
+        .strip_suffix("version")
+        .map(str::trim)
+        .is_some_and(|name| !name.is_empty() && is_artist(name))
+}
+
 /// Whether every word of a qualifier key only promotes the upload.
 fn noise(key: &str) -> bool {
     !key.is_empty() && key.split(' ').all(|word| NOISE.contains(&word))
@@ -293,6 +305,22 @@ mod tests {
         assert_eq!(
             read("Song (Video Edit)").versions,
             [Version::Edit, Version::Video]
+        );
+    }
+
+    #[test]
+    fn a_version_named_after_the_artist_is_a_new_recording() {
+        // G.E.M. recorded 光年之外 again; the catalog names the new one after her
+        let is_gem = |name: &str| name == "g.e.m.";
+        let rerecorded = Title::read(
+            "光年之外 (G.E.M.重生版) - Light Years Away (G.E.M. Version)",
+            is_gem,
+        );
+        assert_eq!(rerecorded.versions, [Version::Rerecorded]);
+        assert!(
+            Title::read("Cupid (Twin Version)", is_gem)
+                .versions
+                .is_empty()
         );
     }
 
