@@ -405,7 +405,8 @@ pub struct Input {
     /// The edits undo and redo step through.
     history: History,
     /// What the field held before the input method began the composition still under way, so the
-    /// whole composition undoes as one edit.
+    /// whole composition undoes as one edit. A delete that selects what it removes leaves the
+    /// state before that selection here too.
     composing: Option<Snapshot>,
 }
 
@@ -584,9 +585,18 @@ impl Input {
     /// Empties the field from its clear button, as an edit undo can take back.
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.edit_from_here();
         self.selected_range = 0..self.content.len();
         self.replace_text_in_range(None, "", window, cx);
         self.focus(window, cx);
+    }
+
+    /// Makes the next edit undo to the caret and selection as they stand now, for an edit that
+    /// first selects what it removes.
+    fn edit_from_here(&mut self) {
+        if self.composing.is_none() {
+            self.composing = Some(self.snapshot());
+        }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -649,6 +659,7 @@ impl Input {
 
     fn erase(&mut self, motion: Motion, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
+            self.edit_from_here();
             self.extend(motion, cx);
         }
         self.replace_text_in_range(None, "", window, cx);
@@ -926,7 +937,7 @@ impl Input {
                 self.selected_word = None;
                 self.move_to(offset, cx);
             }
-            (2, _) => self.select_word(offset, cx),
+            (2, _) => self.select_word(self.character_for(event.position), cx),
             _ => {
                 self.selected_word = None;
                 self.select_all(&SelectAll, window, cx);
@@ -988,10 +999,9 @@ impl Input {
         if !self.selecting {
             return;
         }
-        let offset = self.offset_for(event.position);
         match self.selected_word.clone() {
-            Some(anchor) => self.select_words(anchor, offset, cx),
-            None => self.select_to(offset, cx),
+            Some(anchor) => self.select_words(anchor, self.character_for(event.position), cx),
+            None => self.select_to(self.offset_for(event.position), cx),
         }
     }
 
@@ -1000,14 +1010,29 @@ impl Input {
         self.selected_word = None;
     }
 
+    /// The caret position nearest to `position`.
     fn offset_for(&self, position: Point<Pixels>) -> usize {
+        self.offset_at(position, false)
+    }
+
+    /// Where the character under `position` starts, so a double click picks the word it landed
+    /// on rather than the one past the nearest caret position.
+    fn character_for(&self, position: Point<Pixels>) -> usize {
+        self.offset_at(position, true)
+    }
+
+    fn offset_at(&self, position: Point<Pixels>, under: bool) -> usize {
         let Some((bounds, line)) = self.last_bounds.as_ref().zip(self.last_layout.as_ref()) else {
             return 0;
         };
         if position.x < bounds.left() {
             return 0;
         }
-        let offset = line.closest_index_for_x(position.x - bounds.left());
+        let x = position.x - bounds.left();
+        let offset = under
+            .then(|| line.index_for_x(x))
+            .flatten()
+            .unwrap_or_else(|| line.closest_index_for_x(x));
         match self.masked && !self.content.is_empty() {
             true => content_at(&self.content, offset),
             false => clamp_offset(&self.content, offset),
@@ -1015,6 +1040,7 @@ impl Input {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.history.seal();
         let offset = clamp_offset(&self.content, offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
@@ -1022,6 +1048,7 @@ impl Input {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.history.seal();
         let offset = clamp_offset(&self.content, offset);
         match self.selection_reversed {
             true => self.selected_range.start = offset,
