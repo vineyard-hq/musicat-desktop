@@ -7,7 +7,7 @@ use gpui::{
 };
 use i18n::t;
 use input::{POWERBAR_CONTEXT, PowerbarDetails, PowerbarQueue};
-use state::{Hit, Playback, Search, Sonora};
+use state::{Hit, Playback, Search, SessionEvent, Sonora};
 use ui::{
     ActiveTheme as _, Button, Card, Cascade, Dismiss, Dropdown, Input, Kbd, Label, Scrollbar,
     Scroller, SelectNext, SelectPrevious, Spinner, Submit, Text, snapped,
@@ -146,6 +146,17 @@ impl Powerbar {
             })
             .detach();
 
+            // The view survives sign-out even when nothing was submitted to the Search tab.
+            let session = Sonora::global(cx).session.clone();
+            cx.subscribe(&session, |this: &mut Powerbar, _, event, cx| {
+                if matches!(event, SessionEvent::SignedOut) {
+                    this.hits.clear();
+                    this.restore = None;
+                    this.set_query(String::new(), cx);
+                }
+            })
+            .detach();
+
             cx.observe(&playback, |this: &mut Powerbar, playback, cx| {
                 let current = playback_status(&playback, cx);
                 if this.playback_status != current {
@@ -232,13 +243,12 @@ impl Powerbar {
         window.focus(&focus, cx);
     }
 
-    /// Shows the submitted query in the page field and closes its suggestions.
+    /// Replaces the field's text and closes the suggestions, also syncing the page's query.
     pub(crate) fn set_query(&mut self, submitted: String, cx: &mut Context<Self>) {
-        let Placement::Page { query } = &mut self.placement else {
-            return;
-        };
-        query.clone_from(&submitted);
-        self.draft.clone_from(query);
+        if let Placement::Page { query } = &mut self.placement {
+            query.clone_from(&submitted);
+        }
+        self.draft.clone_from(&submitted);
         self.open = false;
         self.cursor = None;
         self.input
