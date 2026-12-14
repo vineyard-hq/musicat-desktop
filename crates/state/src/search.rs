@@ -226,14 +226,19 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
+    /// The found songs whose credits and album may stand as cards of their own, leaving out
+    /// what a guest catalogue found.
+    fn card_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(|track| lends_cards(track, false))
+    }
+
     /// A credit without an ID joins the first streaming artist with that name, as in Tallies.
     fn credits_artist(&self, artist: &ArtistHit) -> bool {
         let named = self
             .artists
             .iter()
             .find(|row| row.name == artist.name && !row.id.is_local());
-        self.tracks
-            .iter()
+        self.card_tracks()
             .flat_map(|track| track.artist_refs.iter())
             .any(|credit| {
                 !credit.channel
@@ -262,8 +267,7 @@ impl Catalog {
             Hit::Album(album) => {
                 self.albums.iter().any(|row| row.id == album.id)
                     || self
-                        .tracks
-                        .iter()
+                        .card_tracks()
                         .any(|track| track.album_id.as_ref() == Some(&album.id))
             }
             Hit::Playlist(list) => self.playlists.iter().any(|row| row.id == list.id),
@@ -1698,8 +1702,7 @@ impl Search {
                             (salvaged_albums && catalog.albums.iter().any(|row| row.id == album.id))
                                 || (salvaged_tracks
                                     && catalog
-                                        .tracks
-                                        .iter()
+                                        .card_tracks()
                                         .any(|track| track.album_id.as_ref() == Some(&album.id)))
                         }
                         Hit::Artist(artist) => {
@@ -2842,6 +2845,9 @@ fn albums_of(
             year: album.year,
         });
     let derived = sources(library, &catalog.tracks).filter_map(|(track, rank)| {
+        if !lends_cards(track, rank.is_none()) {
+            return None;
+        }
         Some(AlbumRow {
             id: track.album_id.as_ref()?,
             name: &track.album,
@@ -3105,6 +3111,9 @@ fn artists(
         if cancelled(stop, step) {
             return None;
         }
+        if !lends_cards(track, rank.is_none()) {
+            continue;
+        }
         for artist in track.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(score_name(artist.name.as_str()), rank).max(inherited(rank))
             else {
@@ -3156,6 +3165,13 @@ fn sources<'a>(
                 .enumerate()
                 .map(move |(at, track)| (track, Some(placed(at, total)))),
         )
+}
+
+/// Whether `track` may raise artist and album cards from its credits. A guest catalogue is asked
+/// for songs alone, so a song it found stays a song, its credits still clickable, and never adds
+/// an uploader or a single as a card. A `kept` song lends its credits wherever it came from.
+fn lends_cards(track: &Track, kept: bool) -> bool {
+    kept || !track.id.as_ref().is_some_and(TrackId::is_outside)
 }
 
 fn placed(at: usize, total: usize) -> u32 {
@@ -4035,6 +4051,34 @@ mod tests {
     fn unmatched_catalog_entries_survive() {
         let hits = rank(&[], &[], &[dora()], "dora");
         assert_eq!(titles(&hits), ["Дорога"]);
+        assert_eq!(count(&hits, Kind::Artist), 1);
+        assert_eq!(count(&hits, Kind::Album), 1);
+    }
+
+    #[test]
+    fn guest_songs_stay_songs_without_cards_while_kept_ones_lend_theirs() {
+        let mut upload = track("Soulhack", "Forss", "Soulhack");
+        upload.id = Some(TrackId::outside(music::SOUNDCLOUD, "291"));
+        upload.album_id = Some(ItemId::soundcloud("291"));
+        Arc::make_mut(&mut upload.artist_refs)[0].id = Some(ItemId::soundcloud("183"));
+
+        let hits = rank(&[], &[], std::slice::from_ref(&upload), "forss");
+        assert_eq!(titles(&hits), ["Soulhack"]);
+        assert_eq!(count(&hits, Kind::Artist), 0);
+        assert_eq!(count(&hits, Kind::Album), 0);
+        // the song keeps its credit, so the uploader still opens from the row
+        let Hit::Song(song) = &hits[0] else {
+            panic!("expected the upload as a song");
+        };
+        assert_eq!(song.artist_refs[0].id, Some(ItemId::soundcloud("183")));
+
+        let catalog = Catalog {
+            tracks: vec![upload.clone()],
+            ..Catalog::default()
+        };
+        assert!(!catalog.confirms(&artist_hit("Forss", Some(ItemId::soundcloud("183")))));
+
+        let hits = rank(std::slice::from_ref(&upload), &[], &[], "forss");
         assert_eq!(count(&hits, Kind::Artist), 1);
         assert_eq!(count(&hits, Kind::Album), 1);
     }
