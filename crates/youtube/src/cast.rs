@@ -4,20 +4,21 @@
 //! sleeps. The Cast devices that run YouTube are the device list, and the one that plays is
 //! steered from the player like any other device.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use futures::future::BoxFuture;
 use mdns_sd::ServiceDaemon;
 use music::connect::{
     Command, Connect, Device, Elsewhere, Event, Mode, QueuedTrack, Request, Roster, Snapshot, Start,
 };
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{RwLock, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::googlecast::{self, Channel, Found, Seen};
@@ -67,7 +68,7 @@ pub(crate) fn start(remote: String, account: Option<Account>) -> Arc<Connect> {
         casts: Mutex::new(HashMap::new()),
         asked: Mutex::new(HashMap::new()),
         probes: AtomicU64::new(0),
-        transfers: AtomicU64::new(0),
+        term: RwLock::new(Term::default()),
     });
     tokio::spawn(
         Worker {
@@ -97,9 +98,39 @@ struct Shared {
     asked: Mutex<HashMap<String, u64>>,
     /// Numbers the probes, so one from before discovery stopped is told from its successor.
     probes: AtomicU64,
-    /// Counts the transfers asked for, so a take-back still waiting on its screen's queue knows a
-    /// later transfer replaced it.
-    transfers: AtomicU64,
+    /// Where playback is and how often it moved. A command waiting in a screen's queue acts on
+    /// the screen only while this still holds what it held when the command was asked. A move
+    /// takes it for writing, so it waits for a queued command already on its way to a screen, and
+    /// every queued command after the move finds playback gone.
+    term: RwLock<Term>,
+}
+
+/// Where playback is, as this app last moved it, and how many moves were asked for.
+#[derive(Default)]
+struct Term {
+    moves: u64,
+    /// The screen that has playback, or `None` while it is here.
+    screen: Option<String>,
+}
+
+impl Term {
+    /// Whether a command asked of `screen` when `moves` moves had been asked for may still act
+    /// on it: playback is on that screen and has not moved since.
+    fn holds(&self, screen: &str, moves: u64) -> bool {
+        self.moves == moves && self.screen.as_deref() == Some(screen)
+    }
+
+    /// Ends the term without saying where playback goes, as asking for a move does, so nothing
+    /// asked before the move acts on a screen once it runs.
+    fn end(&mut self) {
+        self.moves += 1;
+    }
+
+    /// Moves playback to `screen`, or here for `None`, and answers where it was.
+    fn pass(&mut self, screen: Option<&str>) -> Option<String> {
+        self.end();
+        std::mem::replace(&mut self.screen, screen.map(str::to_owned))
+    }
 }
 
 /// A Cast device that runs YouTube, and the lounge on it once playback was handed there.
@@ -120,12 +151,11 @@ struct Cast {
     queuing: Option<JoinHandle<()>>,
     /// Feeds `queuing`, so user enqueues stay serialized behind a handoff and each other.
     queue: Option<UnboundedSender<QueueItem>>,
-    /// Each pending user enqueue or dependent control holds a clone until it finishes.
+    /// Each pending user enqueue, skip or take-back holds a clone until it finishes.
     pending: Arc<()>,
-    /// Each skip waiting in `queue`, and each play, pause or seek queued behind one, holds a clone
-    /// until it finishes, so a play, pause or seek pressed meanwhile waits behind it rather than
-    /// land on the video it moves away from.
-    controls: Arc<()>,
+    /// What follows the latest skip waiting in `queue`, so a play, pause or seek pressed meanwhile
+    /// runs right after it rather than land on the video it moves away from.
+    follow: Option<Follow>,
     /// The video of a handoff of a paused song. The screen starts whatever it is handed, so it
     /// is paused again once it says it plays this one.
     paused: Option<String>,
@@ -155,7 +185,7 @@ impl Cast {
             queuing: None,
             queue: None,
             pending: Arc::new(()),
-            controls: Arc::new(()),
+            follow: None,
             paused: None,
             pausing: None,
             armed: None,
@@ -175,6 +205,18 @@ impl Cast {
     }
 }
 
+/// A command to the screen that waits in its queue, with the number of moves asked for when it was
+/// asked, which [`Term::holds`] checks before it runs.
+struct Asked {
+    action: BoxFuture<'static, Result<()>>,
+    moves: u64,
+}
+
+/// The play, pause and seek pressed while a skip waits, which run right after it in the order
+/// they were pressed. `None` inside once the skip and all of them ran, so what is pressed later
+/// goes at once.
+type Follow = Arc<Mutex<Option<VecDeque<Asked>>>>;
+
 /// Work serialized behind a handoff's remaining tracks so user enqueues land in order.
 enum QueueItem {
     /// A track carried by the handoff itself; failure stops the rest of the handoff.
@@ -185,57 +227,112 @@ enum QueueItem {
         reply: oneshot::Sender<Result<()>>,
         pending: Arc<()>,
     },
-    /// Skips and transfers need the results of preceding user enqueues, and a play, pause or
-    /// seek pressed after a skip needs it to have run. Holds a clone of `pending`, and of
-    /// `controls` for a skip or what follows one.
-    Control(
-        futures::future::BoxFuture<'static, Result<()>>,
-        Arc<()>,
-        Option<Arc<()>>,
-    ),
+    /// A skip or a take-back, which needs the results of preceding user enqueues. Holds a clone
+    /// of `pending`.
+    Control {
+        asked: Asked,
+        pending: Arc<()>,
+        /// For a skip, the commands that run right after it.
+        follow: Option<Follow>,
+        /// Whether it moves playback off the screen, as a take-back does, so it ends the term
+        /// itself once its turn comes.
+        leaves: bool,
+    },
 }
 
 /// What a command to the screen has to wait for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Wait {
-    /// The listener's songs still on their way to the screen, which a take-back reads. Nothing waits behind it, so a play pressed meanwhile is not sent after the
-    /// take-back paused the screen.
-    Enqueues,
+    /// The listener's songs still on their way to the screen, which a take-back reads before it
+    /// moves playback off the screen. Nothing waits behind it, so a play pressed meanwhile is not
+    /// sent after the take-back paused the screen.
+    Leave,
     /// The listener's songs, which a skip may play. A play, pause or seek pressed meanwhile
-    /// waits behind it.
+    /// follows it.
     Skip,
-    /// Only a skip already waiting, so play, pause and seek reach the video it leads to without
-    /// being held up by enqueues alone.
+    /// Only a skip already waiting, which play, pause and seek run right after, so they reach the
+    /// video it leads to without being held up by enqueues alone.
     Controls,
 }
 
-/// Sends `action` now, or behind what it has to `wait` for in the screen's queue.
+/// Sends `action` now, or behind what it has to `wait` for in the screen's queue. Once queued, it
+/// acts only if playback is still on the screen when its turn comes and has not moved since.
 async fn ordered(
     shared: &Shared,
     device: &str,
     wait: Wait,
     action: impl Future<Output = Result<()>> + Send + 'static,
 ) -> Result<()> {
+    let moves = shared.term.read().await.moves;
+    let action: BoxFuture<'static, Result<()>> = Box::pin(action);
     {
-        let casts = lock(&shared.casts);
-        if let Some(cast) = casts.get(device)
-            && match wait {
-                Wait::Enqueues | Wait::Skip => Arc::strong_count(&cast.pending) > 1,
-                Wait::Controls => Arc::strong_count(&cast.controls) > 1,
+        let mut casts = lock(&shared.casts);
+        if let Some(cast) = casts.get_mut(device) {
+            if wait == Wait::Controls
+                && let Some(follow) = &cast.follow
+                && let Some(waiting) = lock(follow).as_mut()
+            {
+                waiting.push_back(Asked { action, moves });
+                return Ok(());
             }
-            && let Some(queue) = &cast.queue
-        {
-            let item = QueueItem::Control(
-                Box::pin(action),
-                cast.pending.clone(),
-                (!matches!(wait, Wait::Enqueues)).then(|| cast.controls.clone()),
-            );
-            return queue
-                .send(item)
-                .map_err(|_| anyhow::anyhow!("the screen queue stopped"));
+            if wait != Wait::Controls
+                && Arc::strong_count(&cast.pending) > 1
+                && let Some(queue) = &cast.queue
+            {
+                let follow =
+                    (wait == Wait::Skip).then(|| Arc::new(Mutex::new(Some(VecDeque::new()))));
+                let item = QueueItem::Control {
+                    asked: Asked { action, moves },
+                    pending: cast.pending.clone(),
+                    follow: follow.clone(),
+                    leaves: wait == Wait::Leave,
+                };
+                queue
+                    .send(item)
+                    .map_err(|_| anyhow::anyhow!("the screen queue stopped"))?;
+                if follow.is_some() {
+                    cast.follow = follow;
+                }
+                return Ok(());
+            }
         }
     }
+    if wait == Wait::Leave {
+        shared.term.write().await.pass(None);
+    }
     action.await
+}
+
+/// Runs a command that waited in the queue of `screen`, unless playback moved since it was
+/// asked. One that `leaves` the screen ends the term first, so nothing queued after it acts on the
+/// screen, and any other holds the term while it is sent, so a move waits for it to arrive.
+async fn act(shared: &Shared, screen: &str, asked: Asked, leaves: bool) {
+    let Asked { action, moves } = asked;
+    let result = match leaves {
+        true => {
+            let mut term = shared.term.write().await;
+            if !term.holds(screen, moves) {
+                log::info!("youtube: playback moved off {screen} before a queued command");
+                return;
+            }
+            term.pass(None);
+            drop(term);
+            action.await
+        }
+        false => {
+            let term = shared.term.read().await;
+            if !term.holds(screen, moves) {
+                log::info!("youtube: playback moved off {screen} before a queued command");
+                return;
+            }
+            let result = action.await;
+            drop(term);
+            result
+        }
+    };
+    if let Err(error) = result {
+        log::warn!("youtube: queued control failed: {error:#}");
+    }
 }
 
 /// Sends one video to a bound YouTube screen, abstracted so batch queuing can be tested without
@@ -274,8 +371,9 @@ impl Worker {
     }
 
     async fn handle(&mut self, request: Request) -> Result<()> {
+        // a screen choice ends the term at once, so nothing asked before it acts on a screen
         if let Request::Transfer(_) = request {
-            self.shared.transfers.fetch_add(1, Ordering::Relaxed);
+            self.shared.term.write().await.end();
         }
         match request {
             Request::Mode(mode) => self.enable(mode != Mode::Off)?,
@@ -363,7 +461,8 @@ impl Worker {
     }
 
     /// Moves playback from the screen that has it back to this app, with the queue that was
-    /// handed to it, and pauses the screen.
+    /// handed to it, and pauses the screen. It waits for the songs still on their way there, and
+    /// is dropped if playback moves again meanwhile.
     async fn take_back(&self) -> Result<()> {
         let taken = {
             let casts = lock(&self.shared.casts);
@@ -384,13 +483,7 @@ impl Worker {
         };
         let shared = self.shared.clone();
         let screen = device.clone();
-        let asked = self.shared.transfers.load(Ordering::Relaxed);
-        ordered(&self.shared, &device, Wait::Enqueues, async move {
-            // a later screen choice made while this waited owns the screen now
-            if shared.transfers.load(Ordering::Relaxed) != asked {
-                log::info!("youtube: a later transfer replaced the move back here");
-                return Ok(());
-            }
+        ordered(&self.shared, &device, Wait::Leave, async move {
             take_back_screen(&shared, &screen, lounge).await
         })
         .await
@@ -533,6 +626,7 @@ async fn hand(shared: &Arc<Shared>, device: &str, state: &Snapshot, at: Duration
         return Ok(false);
     };
     let lounge = lounge(shared, device).await?;
+    let before = shared.term.write().await.pass(Some(device));
     if let Some(cast) = lock(&shared.casts).get_mut(device) {
         // a handoff still queueing or pausing would carry on with the one this replaces
         for task in [cast.queuing.take(), cast.pausing.take()]
@@ -543,12 +637,16 @@ async fn hand(shared: &Arc<Shared>, device: &str, state: &Snapshot, at: Duration
         }
         cast.queue = None;
         cast.pending = Arc::new(());
-        cast.controls = Arc::new(());
+        cast.follow = None;
         cast.armed = Some(Instant::now());
         cast.warned = false;
         cast.paused = (!state.playing).then(|| first.clone());
     }
-    lounge.play(first, at).await?;
+    if let Err(error) = lounge.play(first, at).await {
+        // playback stayed where it was, though what waited there was dropped
+        shared.term.write().await.pass(before.as_deref());
+        return Err(error);
+    }
     log::info!("youtube: handed playback to {device}");
     // the rest is queued one request at a time, which takes a while, so it runs on its own
     let (queue, rest) = unbounded_channel::<QueueItem>();
@@ -598,12 +696,20 @@ async fn run_queue<E: Enqueue + Send + 'static>(
                     dirty = true;
                 }
             }
-            QueueItem::Control(action, _pending, _controls) => {
+            QueueItem::Control {
+                asked,
+                pending: _pending,
+                follow,
+                leaves,
+            } => {
                 if std::mem::take(&mut dirty) {
                     report(&owner);
                 }
-                if let Err(error) = action.await {
-                    log::warn!("youtube: queued control failed: {error:#}");
+                act(&owner, &screen, asked, leaves).await;
+                // each follower is checked on its own, since it may be asked after a move that
+                // dropped the skip, or before one that drops it
+                while let Some(asked) = follow.as_ref().and_then(next) {
+                    act(&owner, &screen, asked, false).await;
                 }
             }
             QueueItem::User { id, reply, pending } => match lounge.enqueue(&id).await {
@@ -637,6 +743,7 @@ async fn run_queue<E: Enqueue + Send + 'static>(
 /// the next start goes there.
 async fn ready(shared: &Arc<Shared>, device: &str) -> Result<()> {
     lounge(shared, device).await?;
+    shared.term.write().await.pass(Some(device));
     if let Some(cast) = lock(&shared.casts).get_mut(device) {
         for task in [cast.queuing.take(), cast.pausing.take()]
             .into_iter()
@@ -647,7 +754,7 @@ async fn ready(shared: &Arc<Shared>, device: &str) -> Result<()> {
         cast.handed.clear();
         cast.queue = None;
         cast.pending = Arc::new(());
-        cast.controls = Arc::new(());
+        cast.follow = None;
         cast.paused = None;
         cast.handed_at = Some(Instant::now());
     }
@@ -806,12 +913,14 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
         let handed = hand(shared, device, &start.state, start.state.position).await;
         if !matches!(handed, Ok(true)) {
             // read after the handoff, which may have bound the screen before it failed
-            if let Some(lounge) = lounge() {
-                lounge.send("pause", Vec::new()).await.ok();
-            }
+            leave(shared, device).await;
             shared.out.send(Event::Command(Command::Start(start))).ok();
         }
         handed?;
+        return Ok(());
+    }
+    if let Command::Released = command {
+        leave(shared, device).await;
         return Ok(());
     }
     let Some(lounge) = lounge() else {
@@ -837,7 +946,7 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
     };
     match command {
         Command::Play => send(Wait::Controls, "play", Vec::new()).await,
-        Command::Pause | Command::Released => send(Wait::Controls, "pause", Vec::new()).await,
+        Command::Pause => send(Wait::Controls, "pause", Vec::new()).await,
         Command::Next => send(Wait::Skip, "next", Vec::new()).await,
         Command::Previous => send(Wait::Skip, "previous", Vec::new()).await,
         Command::Seek(at) => {
@@ -860,7 +969,22 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
         | Command::Repeat(_)
         | Command::SetQueue { .. }
         | Command::SelectQueue(_)
-        | Command::Start(_) => Ok(()),
+        | Command::Start(_)
+        | Command::Released => Ok(()),
+    }
+}
+
+/// Moves playback off the screen of `device` to this app: ends the term, so nothing waiting in
+/// the screen's queue acts on it any more, and pauses it at once rather than behind them.
+async fn leave(shared: &Shared, device: &str) {
+    shared.term.write().await.pass(None);
+    let lounge = lock(&shared.casts)
+        .get(device)
+        .and_then(|cast| cast.lounge.clone());
+    if let Some(lounge) = lounge
+        && let Err(error) = lounge.send("pause", Vec::new()).await
+    {
+        log::info!("youtube: cannot pause {device}: {error:#}");
     }
 }
 
@@ -885,6 +1009,8 @@ fn submit_enqueues<E: Enqueue + Send + 'static>(
         }
         let (queue, rest) = unbounded_channel();
         cast.pending = Arc::new(());
+        // what waited on a skip in the stopped queue never runs
+        cast.follow = None;
         cast.queue = Some(queue);
         cast.queuing = Some(tokio::spawn(run_queue(
             shared.clone(),
@@ -1002,6 +1128,17 @@ fn coalesce(pending: Vec<Request>) -> Vec<Request> {
         .collect()
 }
 
+/// The next command waiting on a skip that ran, or `None` once there is none, which also lets
+/// what is pressed later go at once.
+fn next(follow: &Follow) -> Option<Asked> {
+    let mut waiting = lock(follow);
+    let asked = waiting.as_mut().and_then(VecDeque::pop_front);
+    if asked.is_none() {
+        *waiting = None;
+    }
+    asked
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1106,8 +1243,61 @@ mod tests {
             casts: Mutex::new(HashMap::from([("tv-1".to_owned(), cast)])),
             asked: Mutex::new(HashMap::new()),
             probes: AtomicU64::new(0),
-            transfers: AtomicU64::new(0),
+            term: RwLock::new(Term {
+                moves: 0,
+                screen: Some("tv-1".to_owned()),
+            }),
         })
+    }
+
+    /// A screen whose first enqueue waits until the sender is used, and which notes every video
+    /// and command it is sent in one list.
+    struct GatedLounge {
+        sent: Arc<Mutex<Vec<String>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl Enqueue for GatedLounge {
+        async fn enqueue(&self, video: &str) -> Result<()> {
+            let release = lock(&self.release).take();
+            if let Some(release) = release {
+                release.await.ok();
+            }
+            lock(&self.sent).push(video.to_owned());
+            Ok(())
+        }
+    }
+
+    fn gated(sent: &Arc<Mutex<Vec<String>>>) -> (Arc<GatedLounge>, oneshot::Sender<()>) {
+        let (release, gate) = oneshot::channel();
+        let lounge = Arc::new(GatedLounge {
+            sent: sent.clone(),
+            release: Mutex::new(Some(gate)),
+        });
+        (lounge, release)
+    }
+
+    /// Asks the screen for `name` the way `control` does, noting it in `sent` once it is sent.
+    async fn command(shared: &Shared, sent: &Arc<Mutex<Vec<String>>>, wait: Wait, name: &str) {
+        let sent = sent.clone();
+        let name = name.to_owned();
+        ordered(shared, "tv-1", wait, async move {
+            lock(&sent).push(name);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Lets the queue of tv-1 run dry and waits for it to stop.
+    async fn drain(shared: &Shared) {
+        let queuing = {
+            let mut casts = lock(&shared.casts);
+            let cast = casts.get_mut("tv-1").unwrap();
+            cast.queue = None;
+            cast.queuing.take()
+        };
+        queuing.unwrap().await.unwrap();
     }
 
     #[tokio::test]
@@ -1197,73 +1387,88 @@ mod tests {
 
     #[tokio::test]
     async fn pause_and_seek_follow_a_skip_waiting_on_an_enqueue() {
-        struct GatedLounge {
-            sent: Arc<Mutex<Vec<String>>>,
-            release: Mutex<Option<oneshot::Receiver<()>>>,
-        }
-
-        impl Enqueue for GatedLounge {
-            async fn enqueue(&self, video: &str) -> Result<()> {
-                let release = lock(&self.release).take();
-                if let Some(release) = release {
-                    release.await.ok();
-                }
-                lock(&self.sent).push(video.to_owned());
-                Ok(())
-            }
-        }
-
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let (release_tx, release_rx) = oneshot::channel();
         let shared = test_shared(&["seed"], None);
-        let lounge = Arc::new(GatedLounge {
-            sent: sent.clone(),
-            release: Mutex::new(Some(release_rx)),
-        });
+        let (lounge, release) = gated(&sent);
         let outcomes = submit_enqueues(&shared, "tv-1", lounge, vec!["u1".to_owned()]);
-        let command = |wait, name: &'static str| {
-            let sent = sent.clone();
-            ordered(&shared, "tv-1", wait, async move {
-                lock(&sent).push(name.to_owned());
-                Ok(())
-            })
-        };
 
-        // with no skip waiting, a volume-like command is not held up by the enqueue
-        command(Wait::Controls, "volume").await.unwrap();
-        command(Wait::Enqueues, "take-back").await.unwrap();
-        // a play behind a waiting take-back would restart the screen it pauses
-        command(Wait::Controls, "play").await.unwrap();
-        command(Wait::Skip, "next").await.unwrap();
-        command(Wait::Controls, "pause").await.unwrap();
-        command(Wait::Controls, "seekTo").await.unwrap();
-        assert_eq!(*lock(&sent), ["volume", "play"]);
+        // with no skip waiting, play, pause, seek and volume are not held up by the enqueue
+        command(&shared, &sent, Wait::Controls, "play").await;
+        command(&shared, &sent, Wait::Skip, "next").await;
+        command(&shared, &sent, Wait::Controls, "pause").await;
+        command(&shared, &sent, Wait::Controls, "seekTo").await;
+        assert_eq!(*lock(&sent), ["play"]);
 
-        release_tx.send(()).unwrap();
+        release.send(()).unwrap();
         collect_outcomes(outcomes).await;
-        let queuing = {
-            let mut casts = lock(&shared.casts);
-            let cast = casts.get_mut("tv-1").unwrap();
-            cast.queue = None;
-            cast.queuing.take()
-        };
-        queuing.unwrap().await.unwrap();
-
-        assert_eq!(
-            *lock(&sent),
-            [
-                "volume",
-                "play",
-                "u1",
-                "take-back",
-                "next",
-                "pause",
-                "seekTo"
-            ]
-        );
+        drain(&shared).await;
+        assert_eq!(*lock(&sent), ["play", "u1", "next", "pause", "seekTo"]);
         // once the queue is idle, nothing waits any more
-        command(Wait::Controls, "play").await.unwrap();
+        command(&shared, &sent, Wait::Controls, "play").await;
         assert_eq!(lock(&sent).last().unwrap(), "play");
+    }
+
+    #[tokio::test]
+    async fn a_pause_after_a_waiting_skip_does_not_wait_for_songs_queued_after_the_skip() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shared = test_shared(&["seed"], None);
+        let (lounge, release) = gated(&sent);
+        let mut outcomes = submit_enqueues(&shared, "tv-1", lounge.clone(), vec!["u1".to_owned()]);
+        command(&shared, &sent, Wait::Skip, "next").await;
+        outcomes.extend(submit_enqueues(
+            &shared,
+            "tv-1",
+            lounge,
+            Vec::from(["u2", "u3"].map(str::to_owned)),
+        ));
+        command(&shared, &sent, Wait::Controls, "pause").await;
+
+        release.send(()).unwrap();
+        collect_outcomes(outcomes).await;
+        drain(&shared).await;
+        assert_eq!(*lock(&sent), ["u1", "next", "pause", "u2", "u3"]);
+    }
+
+    #[tokio::test]
+    async fn nothing_waiting_on_a_screen_acts_after_playback_moves_back_here() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shared = test_shared(&["seed"], None);
+        let (lounge, release) = gated(&sent);
+        let outcomes = submit_enqueues(&shared, "tv-1", lounge, vec!["u1".to_owned()]);
+        command(&shared, &sent, Wait::Skip, "next").await;
+        // the listener moves playback here, which the worker ends the term for on receipt
+        shared.term.write().await.end();
+        command(&shared, &sent, Wait::Leave, "take-back").await;
+        // a play pressed while the take-back waits joins the skip and runs before the take-back
+        command(&shared, &sent, Wait::Controls, "play").await;
+        // a skip and a pause that reach the screen after the take-back was queued
+        command(&shared, &sent, Wait::Skip, "previous").await;
+        command(&shared, &sent, Wait::Controls, "pause").await;
+
+        release.send(()).unwrap();
+        collect_outcomes(outcomes).await;
+        drain(&shared).await;
+        assert_eq!(*lock(&sent), ["u1", "play", "take-back"]);
+        assert_eq!(shared.term.read().await.screen, None);
+    }
+
+    #[tokio::test]
+    async fn nothing_waiting_on_a_screen_acts_after_playback_moves_to_another() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shared = test_shared(&["seed"], None);
+        let (lounge, release) = gated(&sent);
+        let outcomes = submit_enqueues(&shared, "tv-1", lounge, vec!["u1".to_owned()]);
+        command(&shared, &sent, Wait::Skip, "next").await;
+        command(&shared, &sent, Wait::Controls, "play").await;
+        // a handoff to another screen, as `hand` makes it
+        shared.term.write().await.pass(Some("tv-2"));
+        // a play still sent to the first screen joins its skip, and is dropped with it
+        command(&shared, &sent, Wait::Controls, "play").await;
+
+        release.send(()).unwrap();
+        collect_outcomes(outcomes).await;
+        drain(&shared).await;
+        assert_eq!(*lock(&sent), ["u1"]);
     }
 
     #[tokio::test]
@@ -1327,7 +1532,7 @@ mod tests {
 
         let screen = shared.clone();
         let (send, received) = oneshot::channel();
-        ordered(&shared, "tv-1", Wait::Enqueues, async move {
+        ordered(&shared, "tv-1", Wait::Leave, async move {
             let state = snapshot(&lock(&screen.casts)["tv-1"]).unwrap();
             send.send(state.upcoming).ok();
             Ok(())
