@@ -1637,17 +1637,19 @@ impl Search {
     /// Snapshots the ready library shelves, any separate streaming favorite tracks, and
     /// catalog so ranking runs off the UI thread without cloning or indexing the
     /// library. A streaming run reaches the local files too, so a local song turns up beside the
-    /// provider's.
+    /// provider's. The streaming shelf sits out while it is still filling, since a rank sharing
+    /// its rows would make every arriving page copy them; the library observer ranks again once
+    /// the last page lands.
     fn rank_job(&self, catalog: &Arc<Catalog>, cx: &Context<Self>) -> Option<RankJob> {
         let asked = self.matching.trim();
         if asked.is_empty() {
             return None;
         }
         let held = self.library.read(cx);
-        let local_only = self.session.read(cx).local_only();
-        let shelves: &[Shelf] = match local_only {
-            true => &[Shelf::Local],
-            false => &[Shelf::Streaming, Shelf::Local],
+        let streaming = !self.session.read(cx).local_only() && !held.filling(Shelf::Streaming);
+        let shelves: &[Shelf] = match streaming {
+            true => &[Shelf::Streaming, Shelf::Local],
+            false => &[Shelf::Local],
         };
         let mut tracks = Vec::with_capacity(shelves.len());
         let mut albums = Vec::with_capacity(shelves.len());
@@ -1659,9 +1661,9 @@ impl Search {
                 playlists.push(ready.playlists.share());
             }
         }
-        let favorite_tracks = match local_only {
-            true => None,
-            false => held.starred_tracks(Shelf::Streaming),
+        let favorite_tracks = match streaming {
+            true => held.starred_tracks(Shelf::Streaming),
+            false => None,
         };
         Some(RankJob {
             tracks,
