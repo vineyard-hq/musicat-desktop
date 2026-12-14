@@ -3618,9 +3618,12 @@ impl AppSettings {
             return SettingsReload::Unchanged;
         }
         if empty_settings(&bytes) {
+            // emptied like a deletion, so no write staged from before replaces it
             disk.bytes = Some(bytes);
             self.writable = true;
             self.broken = None;
+            self.save = None;
+            self.took_up_change(&mut disk);
             return SettingsReload::Unchanged;
         }
         let values = match serde_json::from_slice::<Values>(json(&bytes)) {
