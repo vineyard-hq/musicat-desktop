@@ -101,13 +101,19 @@ struct Carried {
     generation: u64,
     /// The revision of the continued checkpoint.
     revision: u64,
+    /// The provider and account the checkpoint was continued under.
+    account: (String, String),
     unread: Vec<Unread>,
 }
 
 impl Carried {
-    /// What a continued checkpoint leaves to carry once restored into a queue at `generation`,
-    /// or `None` when it skipped nothing.
-    fn of(snapshot: &PlaybackSnapshot, generation: u64) -> Option<Self> {
+    /// What a continued checkpoint leaves to carry once restored for `account` into a queue at
+    /// `generation`, or `None` when it skipped nothing.
+    fn of(
+        snapshot: &PlaybackSnapshot,
+        generation: u64,
+        account: Option<(String, String)>,
+    ) -> Option<Self> {
         if snapshot.unread.is_empty() {
             return None;
         }
@@ -115,27 +121,39 @@ impl Carried {
             queue: queue_ids(&snapshot.past, &snapshot.current, &snapshot.upcoming)?,
             generation,
             revision: snapshot.revision,
+            account: account?,
             unread: snapshot.unread.clone(),
         })
     }
 
-    /// Whether the server's checkpoint still holds these rows: it is the continued one, or one
-    /// this device wrote since, since every such write carried them. Another device's newer
-    /// checkpoint may have meant to drop them.
-    fn holds(&self, remote: Option<&PlaybackSnapshot>, device_id: &str) -> bool {
-        remote.is_some_and(|remote| {
-            remote.revision == self.revision
-                || (remote.device_id == device_id && remote.revision > self.revision)
-        })
+    /// Whether `account`'s server checkpoint, read as `remote`, still holds these rows: it is
+    /// the continued one, or one this device wrote since, since every such write carried them.
+    /// Another device's newer checkpoint may have meant to drop them.
+    fn holds(
+        &self,
+        remote: Option<&PlaybackSnapshot>,
+        device_id: &str,
+        account: Option<&(String, String)>,
+    ) -> bool {
+        account == Some(&self.account)
+            && remote.is_some_and(|remote| {
+                remote.revision == self.revision
+                    || (remote.device_id == device_id && remote.revision > self.revision)
+            })
     }
 
-    /// The rows to send with `write` from a queue at `generation`, with gaps counted over the
-    /// write's own queue. `None` once the listener's queue no longer plays through the
-    /// checkpoint's: a new queue, an edit or a shuffle leaves no place to put them back, so the
-    /// rows are let go. The write may only have moved on within it, and leave out its oldest
-    /// past songs only because the past is full.
-    fn place(&self, write: &PlaybackWrite, generation: u64) -> Option<Vec<Unread>> {
-        if generation != self.generation {
+    /// The rows to send with `write` for `account` from a queue at `generation`, with gaps
+    /// counted over the write's own queue. `None` once the listener's queue no longer plays
+    /// through the checkpoint's: another account, a new queue, an edit or a shuffle leaves no
+    /// place to put them back, so the rows are let go. The write may only have moved on within
+    /// it, and leave out its oldest past songs only because the past is full.
+    fn place(
+        &self,
+        write: &PlaybackWrite,
+        generation: u64,
+        account: Option<&(String, String)>,
+    ) -> Option<Vec<Unread>> {
+        if generation != self.generation || account != Some(&self.account) {
             return None;
         }
         let sent = queue_ids(&write.past, &write.current, &write.upcoming)?;
@@ -326,7 +344,8 @@ pub(super) struct SyncState {
     offer_toast: Option<usize>,
     seen_checkpoint: Option<CheckpointKey>,
     /// Rows of the checkpoint the listener continued here that this build could not play. They
-    /// last while the server holds that checkpoint or this device's writes after it.
+    /// last while the server holds that checkpoint or this device's writes after it, through
+    /// the resets of network recovery, and go on sign-out or when sync is turned off.
     carried: Option<Carried>,
     pending_write: Option<PendingWrite>,
     fetch_task: Option<Task<()>>,
@@ -391,7 +410,6 @@ impl SyncState {
         self.last_sent_position = None;
         self.pending_offer = None;
         self.seen_checkpoint = None;
-        self.carried = None;
         self.pending_write = None;
         self.offer_toast.take()
     }
@@ -475,7 +493,7 @@ impl Playback {
         self.sync.enabled = enabled;
         match enabled {
             true => self.on_sync_session_change(cx),
-            false => self.clear_sync(cx),
+            false => self.forget_sync(cx),
         }
     }
 
@@ -508,21 +526,26 @@ impl Playback {
             return;
         }
         self.sync.network_lost = lost;
-        // A reconnect keeps the queue and account, so the rows carried for it survive the reset
-        // and the next read decides whether the server still holds them.
-        let carried = self.sync.carried.take();
         self.clear_sync(cx);
-        self.sync.carried = carried;
         if !lost {
             self.on_sync_session_change(cx);
         }
     }
 
-    /// Cancels every sync task, closes any offer toast, and clears all sync session state.
+    /// Cancels every sync task, closes any offer toast, and clears all sync session state. The
+    /// rows carried for a continued checkpoint stay, tied to its account and queue, so network
+    /// recovery can still put them back.
     pub(super) fn clear_sync(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.sync.reset() {
             Toasts::close(id, cx);
         }
+    }
+
+    /// Clears sync state like [`Self::clear_sync`] and lets go of the carried rows too, for
+    /// sign-out and turning sync off.
+    pub(super) fn forget_sync(&mut self, cx: &mut Context<Self>) {
+        self.clear_sync(cx);
+        self.sync.carried = None;
     }
 
     /// Reports intentional active listening once the engine confirms playback of an eligible
@@ -814,8 +837,9 @@ impl Playback {
                 // Rows carried from the checkpoint continued here outlive a lost reply or a
                 // reconnect, but not another device's write.
                 let device_id = self.sync_device_id(cx);
+                let account = self.sync_account(cx);
                 if let Some(carried) = &self.sync.carried
-                    && !carried.holds(remote.as_ref(), &device_id)
+                    && !carried.holds(remote.as_ref(), &device_id, account.as_ref())
                 {
                     self.sync.carried = None;
                 }
@@ -1023,7 +1047,7 @@ impl Playback {
         let Some(track) = revived else {
             return;
         };
-        let carried = Carried::of(&clean, generation);
+        let carried = Carried::of(&clean, generation, self.sync_account(cx));
         // Restoring a checkpoint holds it paused at the remote seek position without auto-play
         // or writing back to the server until the listener intentionally plays here.
         self.sync.active_listening = false;
@@ -1157,8 +1181,9 @@ impl Playback {
                     return;
                 };
                 let generation = self.queue.read(cx).generation();
+                let account = self.sync_account(cx);
                 if let Some(carried) = &self.sync.carried {
-                    match carried.place(&write, generation) {
+                    match carried.place(&write, generation, account.as_ref()) {
                         Some(unread) => write.unread = unread,
                         None => self.sync.carried = None,
                     }
@@ -1825,6 +1850,7 @@ mod tests {
             )
             .unwrap()
         };
+        let account = || ("musicat".to_owned(), "listener".to_owned());
         let gaps = |unread: Option<Vec<Unread>>| {
             unread.map(|rows| rows.iter().map(|row| row.gap).collect::<Vec<_>>())
         };
@@ -1836,22 +1862,50 @@ mod tests {
             unread: vec![row(0), row(1), row(2)],
             ..snapshot_from(OTHER_DEVICE, 3, 1)
         };
-        let carried = Carried::of(&snapshot, 5).unwrap();
+        let carried = Carried::of(&snapshot, 5, Some(account())).unwrap();
         assert_eq!(
-            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 5)),
+            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 5, Some(&account()))),
             Some(vec![0, 1, 2])
         );
         // a new queue that happens to be a suffix, an edit, or another queue generation
-        assert_eq!(gaps(carried.place(&write(&ids(&[a]), c, &[]), 5)), None);
-        assert_eq!(gaps(carried.place(&write(&ids(&[b]), c, &[a]), 5)), None);
-        assert_eq!(gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 6)), None);
-        assert_eq!(Carried::of(&snapshot_from(OTHER_DEVICE, 3, 1), 5), None);
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[a]), c, &[]), 5, Some(&account()))),
+            None
+        );
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[b]), c, &[a]), 5, Some(&account()))),
+            None
+        );
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 6, Some(&account()))),
+            None
+        );
+        assert_eq!(
+            Carried::of(&snapshot_from(OTHER_DEVICE, 3, 1), 5, Some(account())),
+            None
+        );
         // read back after a lost reply or a reconnect: kept for this device, not for another
         let read = |device: &str, revision| Some(snapshot_from(device, revision, 1));
-        assert!(carried.holds(read(OTHER_DEVICE, 3).as_ref(), THIS_DEVICE));
-        assert!(carried.holds(read(THIS_DEVICE, 4).as_ref(), THIS_DEVICE));
-        assert!(!carried.holds(read(OTHER_DEVICE, 4).as_ref(), THIS_DEVICE));
-        assert!(!carried.holds(None, THIS_DEVICE));
+        assert!(carried.holds(
+            read(OTHER_DEVICE, 3).as_ref(),
+            THIS_DEVICE,
+            Some(&account())
+        ));
+        assert!(carried.holds(read(THIS_DEVICE, 4).as_ref(), THIS_DEVICE, Some(&account())));
+        assert!(!carried.holds(
+            read(OTHER_DEVICE, 4).as_ref(),
+            THIS_DEVICE,
+            Some(&account())
+        ));
+        assert!(!carried.holds(None, THIS_DEVICE, Some(&account())));
+        // never across accounts, nor once signed out
+        let other = ("musicat".to_owned(), "someone-else".to_owned());
+        assert!(!carried.holds(read(THIS_DEVICE, 4).as_ref(), THIS_DEVICE, Some(&other)));
+        assert!(!carried.holds(read(OTHER_DEVICE, 3).as_ref(), THIS_DEVICE, None));
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 5, Some(&other))),
+            None
+        );
 
         // A full past drops its oldest song as playback moves on, and the rows shift with it.
         let full: Vec<String> = (0..PLAYBACK_PAST_LIMIT)
@@ -1863,11 +1917,11 @@ mod tests {
             unread: vec![row(0), row(1), row(PLAYBACK_PAST_LIMIT + 1)],
             ..snapshot_from(OTHER_DEVICE, 3, 1)
         };
-        let carried = Carried::of(&snapshot, 5).unwrap();
+        let carried = Carried::of(&snapshot, 5, Some(account())).unwrap();
         let mut moved = full[1..].to_vec();
         moved.push(a.to_owned());
         assert_eq!(
-            gaps(carried.place(&write(&moved, c, &[]), 5)),
+            gaps(carried.place(&write(&moved, c, &[]), 5, Some(&account()))),
             Some(vec![0, PLAYBACK_PAST_LIMIT])
         );
     }

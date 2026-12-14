@@ -6884,7 +6884,7 @@ impl Playback {
         self.deferred_load = None;
         self.start_classification = None;
         self.cancel_classification();
-        self.clear_sync(cx);
+        self.forget_sync(cx);
         self.task = None;
         // the queue an outside song plays in is the account's, and it goes with the account
         self.outside_task = None;
