@@ -4,7 +4,7 @@ mod sync;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use gpui::{App, Context, Entity, Task};
@@ -17,8 +17,8 @@ pub use self::store::HistoryKey;
 use self::store::{Applied, Edit, Entry, EntryKind, LoadMode, RemovedSynced, Row, Store};
 use crate::playback::PlaybackEvent;
 use crate::{
-    AppSettings, Io, Network, Outcome, Playback, Reconnected, Session, SessionEvent, SessionState,
-    Shelf, Toast, Toasts, Whence, join,
+    AppSettings, Io, Network, Outcome, Playback, PlaybackState, Reconnected, Session, SessionEvent,
+    SessionState, Shelf, Toast, Toasts, Whence, join,
 };
 
 /// Delay schedule between failed history sync attempts before waiting for reconnect.
@@ -34,6 +34,46 @@ pub enum HistoryState {
     Loading,
     Ready,
     Failed,
+}
+
+/// The play under way, timed until it has played long enough to count, by the same rule the
+/// scrobbler uses. Only then does it reach the history and the provider, so a track skipped
+/// early leaves no trace.
+struct Listen {
+    /// Which provider and track, so a resume of the same track carries on timing it.
+    key: (String, TrackId),
+    /// The track as it started, stamped with when.
+    track: Track,
+    played_at_ms: i64,
+    /// How long the track runs, refreshed while it plays in case the provider only knew it late.
+    length: Duration,
+    /// The playlist it plays from, for the provider's report.
+    playlist: Option<String>,
+    /// Time listened before the running stretch, seeks left out.
+    listened: Duration,
+    /// When the running stretch began, while the track plays.
+    since: Option<Instant>,
+    /// Whether the play is already in the history, so one listen never counts twice.
+    recorded: bool,
+}
+
+impl Listen {
+    /// Opens or closes the running stretch as playback starts or stops moving.
+    fn listening(&mut self, playing: bool) {
+        match (playing, self.since) {
+            (true, None) => self.since = Some(Instant::now()),
+            (false, Some(since)) => {
+                self.listened += since.elapsed();
+                self.since = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// How long the track has actually played, the running stretch included.
+    fn played(&self) -> Duration {
+        self.listened + self.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
 }
 
 /// A play removed while the Removed toast is up, kept so its Undo can put the play back.
@@ -69,7 +109,8 @@ pub struct History {
     entries: Vec<Entry>,
     tracks: Vec<Track>,
     pending: Vec<Entry>,
-    active: Option<(String, TrackId)>,
+    /// The play under way, until it ends or another track starts.
+    listen: Option<Listen>,
     loaded_scope: Option<String>,
     loaded_live: bool,
     sync_enabled: bool,
@@ -108,7 +149,11 @@ impl History {
     ) -> Self {
         cx.subscribe(&session, |this, _, event, cx| match event {
             SessionEvent::SignedIn | SessionEvent::Reconnected => this.on_session_ready(cx),
-            SessionEvent::SignedOut => this.reset(cx),
+            SessionEvent::SignedOut => {
+                // a play under way belongs to the account that left
+                this.listen = None;
+                this.reset(cx)
+            }
             SessionEvent::WentOffline => this.on_went_offline(cx),
             SessionEvent::LocalChanged => this.refresh(cx),
         })
@@ -122,11 +167,15 @@ impl History {
         })
         .detach();
         cx.subscribe(&playback, |this, _, event, cx| match event {
-            PlaybackEvent::StartedPlayback => this.record(cx),
-            PlaybackEvent::EndedPlayback => this.active = None,
-            PlaybackEvent::Paused | PlaybackEvent::Seeked => {}
+            PlaybackEvent::StartedPlayback => this.begin(cx),
+            PlaybackEvent::EndedPlayback => this.leave(cx),
+            PlaybackEvent::Paused | PlaybackEvent::Seeked => this.tick(cx),
         })
         .detach();
+        // whether the play has earned its place is checked on every position report
+        cx.observe(&playback, |this, _, cx| this.tick(cx)).detach();
+        let ticks = playback.read(cx).ticks().clone();
+        cx.observe(&ticks, |this, _, cx| this.tick(cx)).detach();
 
         let sync_enabled = settings.read(cx).playback_sync();
         let mut history = Self {
@@ -138,7 +187,7 @@ impl History {
             entries: Vec::new(),
             tracks: Vec::new(),
             pending: Vec::new(),
-            active: None,
+            listen: None,
             loaded_scope: None,
             loaded_live: false,
             sync_enabled,
@@ -895,36 +944,109 @@ impl History {
         }
     }
 
-    /// Adds the track now playing to the history and tells its provider. A radio station is no
-    /// song, so it is never recorded.
-    fn record(&mut self, cx: &mut Context<Self>) {
-        let Some(scope) = self.scope(cx) else {
-            return;
-        };
-        let Some(mut track) = self.playback.read(cx).track().cloned() else {
+    /// Starts timing the track now playing, or carries on with it when it only resumed. A radio
+    /// station is no song, so it is never timed.
+    fn begin(&mut self, cx: &mut Context<Self>) {
+        let playback = self.playback.read(cx);
+        let Some(mut track) = playback.track().cloned() else {
             return;
         };
         let Some(track_id) = track.id.clone().filter(|id| !id.is_station()) else {
             // the song played before the station counts again once it comes back
-            self.active = None;
+            self.leave(cx);
             return;
         };
         let Some(provider) = self.session.read(cx).track_slug(&track_id) else {
+            self.leave(cx);
             return;
         };
-        let key = (provider.to_owned(), track_id.clone());
-        if self.active.as_ref() == Some(&key) {
+        let key = (provider.to_owned(), track_id);
+        if let Some(listen) = self.listen.as_mut().filter(|listen| listen.key == key) {
+            listen.listening(true);
             return;
         }
-        self.active = Some(key);
+        let playlist = playback
+            .origin(cx)
+            .filter(|origin| origin.whence == Whence::Playlist)
+            .map(|origin| origin.id.to_string());
+        self.leave(cx);
+        let played_at_ms = now();
+        track.added_at = Some(played_at_ms.div_euclid(1_000));
+        self.listen = Some(Listen {
+            key,
+            length: track.duration,
+            track,
+            played_at_ms,
+            playlist,
+            listened: Duration::ZERO,
+            since: Some(Instant::now()),
+            recorded: false,
+        });
+    }
+
+    /// Follows the play under way as it pauses, seeks or moves on, and records it the moment it
+    /// has played long enough.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let Some(listen) = self.listen.as_mut().filter(|listen| !listen.recorded) else {
+            return;
+        };
+        let playback = self.playback.read(cx);
+        let current = playback
+            .track()
+            .filter(|track| track.id.as_ref() == Some(&listen.key.1));
+        if let Some(track) = current.filter(|track| !track.duration.is_zero()) {
+            listen.length = track.duration;
+        }
+        let playing = current.is_some() && *playback.state() == PlaybackState::Playing;
+        listen.listening(playing);
+        if !playing || !self.earned(cx) {
+            return;
+        }
+        if let Some(listen) = self.listen.as_mut() {
+            listen.recorded = true;
+        }
+        self.record(cx);
+    }
+
+    /// Ends the play under way, recording it if it played long enough by now.
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        let Some(listen) = self.listen.as_mut() else {
+            return;
+        };
+        listen.listening(false);
+        if !listen.recorded && self.earned(cx) {
+            self.record(cx);
+        }
+        self.listen = None;
+    }
+
+    /// Whether the play under way has earned a place in the history, by the threshold the
+    /// listener set for scrobbling.
+    fn earned(&self, cx: &App) -> bool {
+        let threshold = self.settings.read(cx).scrobble_threshold();
+        self.listen
+            .as_ref()
+            .is_some_and(|listen| threshold.earned(listen.length, listen.played()))
+    }
+
+    /// Adds the play under way to the history and tells its provider.
+    fn record(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope(cx) else {
+            return;
+        };
+        let Some(listen) = self.listen.as_ref() else {
+            return;
+        };
+        let (provider, track_id) = listen.key.clone();
+        let track = listen.track.clone();
+        let played_at_ms = listen.played_at_ms;
+        let playlist = listen.playlist.clone();
 
         if self.loaded_scope.as_deref() != Some(scope.as_str()) {
             self.reset(cx);
             self.loaded_scope = Some(scope.clone());
         }
 
-        let played_at_ms = now();
-        track.added_at = Some(played_at_ms.div_euclid(1_000));
         let sync_this = self.should_sync_track(&track, &track_id, cx);
 
         let synced_id = match sync_this {
@@ -956,7 +1078,7 @@ impl History {
                 let entry = Entry::from_local(played_at_ms, track.clone());
                 let edit = Edit::RecordLocal {
                     scope,
-                    provider: provider.to_owned(),
+                    provider,
                     track: Box::new(track),
                     played_at_ms,
                 };
@@ -976,25 +1098,20 @@ impl History {
         self.state = HistoryState::Ready;
         cx.notify();
 
-        self.report(&track_id, cx);
+        self.report(&track_id, playlist, cx);
         self.write(edit, cx);
     }
 
-    /// Reports the play to the provider that owns the track, fire-and-forget. A failure is
-    /// logged and dropped, never touching what the listener hears.
-    fn report(&self, track_id: &TrackId, cx: &Context<Self>) {
+    /// Reports the play to the provider that owns the track, from `playlist` when it played from
+    /// one, fire-and-forget. A failure is logged and dropped, never touching what the listener
+    /// hears.
+    fn report(&self, track_id: &TrackId, playlist_id: Option<String>, cx: &Context<Self>) {
         let Some(track_id) = track_id.provider().map(str::to_owned) else {
             return;
         };
         let Some(client) = self.session.read(cx).client() else {
             return;
         };
-        let playlist_id = self
-            .playback
-            .read(cx)
-            .origin(cx)
-            .filter(|origin| origin.whence == Whence::Playlist)
-            .map(|origin| origin.id.to_string());
         Io::global(cx).spawn(async move {
             if let Err(error) = client.report_play(&track_id, playlist_id.as_deref()).await {
                 log::warn!("history: cannot report the play to the provider: {error:#}");
@@ -1085,7 +1202,6 @@ impl History {
     fn clear_list(&mut self, cx: &mut Context<Self>) {
         self.cancel_sync();
         self.task = None;
-        self.active = None;
         self.entries.clear();
         self.tracks.clear();
         self.pending.clear();
@@ -1103,7 +1219,6 @@ impl History {
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.cancel_sync();
         self.task = None;
-        self.active = None;
         self.loaded_scope = None;
         self.loaded_live = false;
         self.sync_supported = false;

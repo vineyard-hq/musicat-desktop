@@ -163,15 +163,24 @@ impl Default for Threshold {
     }
 }
 
+impl Threshold {
+    /// Whether `played`, the time actually listened with seeks left out, has earned a track of
+    /// `length` a listen under this threshold. A track under thirty seconds never earns one,
+    /// however long it ran, and a share close to the whole track is met [`END_SLACK`] before the
+    /// end. History asks this too, so a play it keeps is one a service would have heard.
+    pub fn earned(self, length: Duration, played: Duration) -> bool {
+        let share = (length.as_nanos() * u128::from(self.percent)).div_ceil(100);
+        let share = share.min(length.saturating_sub(END_SLACK).as_nanos());
+        let share = played.as_nanos() >= share;
+        length >= MIN_LENGTH && (share || self.full_play && played >= FULL_PLAY)
+    }
+}
+
 impl Play {
     /// Whether `played`, the time actually listened with seeks left out, has earned the listen a
-    /// submission under `threshold`. A track under thirty seconds never earns one, however long
-    /// it ran, and a share close to the whole track is met [`END_SLACK`] before the end.
+    /// submission under `threshold`, by [`Threshold::earned`].
     pub fn earned(&self, played: Duration, threshold: Threshold) -> bool {
-        let share = (self.duration.as_nanos() * u128::from(threshold.percent)).div_ceil(100);
-        let share = share.min(self.duration.saturating_sub(END_SLACK).as_nanos());
-        let share = played.as_nanos() >= share;
-        self.duration >= MIN_LENGTH && (share || threshold.full_play && played >= FULL_PLAY)
+        threshold.earned(self.duration, played)
     }
 
     /// The start of the play in seconds since the epoch, which is how every service spells it.
