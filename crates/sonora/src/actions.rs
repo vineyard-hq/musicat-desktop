@@ -22,7 +22,7 @@ struct HidingToTray;
 impl Global for HidingToTray {}
 
 /// Whether the desktop hosts a tray that can bring a windowless process back. It is `None` until
-/// the last window first closes, since asking may wait on the session bus.
+/// a close gets a finished answer from the tray, which may still be asking the session bus.
 struct TrayHosted(Option<bool>);
 
 impl Global for TrayHosted {}
@@ -110,7 +110,7 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
         }
         let close_to_tray = Sonora::global(cx).settings.read(cx).close_to_tray();
         // the tray is asked only when the window is to hide into it
-        let lingers = (hiding || close_to_tray) && lingers(cx);
+        let lingers = (hiding || close_to_tray) && lingers(hiding, cx);
         match last_window_action(lingers, hiding, close_to_tray) {
             // Nothing draws a cover in the tray, so their pixels go until a window opens again.
             LastWindow::HideToTray => {
@@ -342,7 +342,7 @@ fn should_close_window(cx: &mut App) -> bool {
     let check = CloseCheck {
         last_window,
         // only a last window that is to hide asks, so no other close waits on the tray
-        lingers: last_window && (hiding || close_to_tray) && lingers(cx),
+        lingers: last_window && (hiding || close_to_tray) && lingers(hiding, cx),
         hiding,
         close_to_tray,
         pending_quit: Sonora::has_pending_quit(cx),
@@ -357,15 +357,22 @@ fn should_close_window(cx: &mut App) -> bool {
 }
 
 /// Whether Musicat may keep running once its last window closes, which it only does when the
-/// desktop has a tray to bring it back from. The first call asks the tray and keeps the answer.
-fn lingers(cx: &mut App) -> bool {
+/// desktop has a tray to bring it back from. A close from a tray click (`hiding`) proves there is
+/// one. Otherwise the tray is asked, a pending answer counts as no for this close, and only a
+/// finished answer is kept.
+fn lingers(hiding: bool, cx: &mut App) -> bool {
     let Some(TrayHosted(hosted)) = cx.try_global::<TrayHosted>() else {
         return false;
     };
+    if hiding {
+        return true;
+    }
     if let Some(hosted) = *hosted {
         return hosted;
     }
-    let hosted = crate::tray::hosted();
+    let Some(hosted) = crate::tray::hosted() else {
+        return false;
+    };
     cx.set_global(TrayHosted(Some(hosted)));
     hosted
 }

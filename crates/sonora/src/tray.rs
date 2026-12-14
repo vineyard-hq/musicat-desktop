@@ -104,8 +104,8 @@ pub fn install(
 }
 
 /// Whether the desktop has a tray to bring Musicat back from. On Linux the session bus is asked
-/// at launch and this reads the answer without waiting, so it is no while the bus is silent.
-pub fn hosted() -> bool {
+/// at launch and this reads the answer without waiting, so it is `None` while the bus is silent.
+pub fn hosted() -> Option<bool> {
     Icon::hosted()
 }
 

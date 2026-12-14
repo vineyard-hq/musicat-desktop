@@ -43,17 +43,17 @@ impl Icon {
     }
 
     /// Whether the session bus has a tray watcher, even when the icon is hidden, going by the
-    /// check `new` started. It never waits: a bus that has not answered since launch hosts no
-    /// tray to come back from, so the answer is no.
-    pub fn hosted() -> bool {
+    /// check `new` started. It never waits: `None` while that check has not answered. The
+    /// finished check is taken, so a caller keeps the first answer it gets.
+    pub fn hosted() -> Option<bool> {
         let mut asking = HOSTED.lock().unwrap_or_else(PoisonError::into_inner);
         match asking.take() {
-            Some(check) if check.is_finished() => check.join().unwrap_or(false),
+            Some(check) if check.is_finished() => Some(check.join().unwrap_or(false)),
             Some(check) => {
                 *asking = Some(check);
-                false
+                None
             }
-            None => false,
+            None => Some(false),
         }
     }
 
