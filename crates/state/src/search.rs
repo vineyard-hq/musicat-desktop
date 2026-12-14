@@ -814,7 +814,12 @@ impl Search {
                 return;
             }
             let query = this.query.clone();
-            if query.is_empty() || this.session.read(cx).read_link(&query).is_some() {
+            let session = this.session.read(cx);
+            if !session.on_musicat()
+                || session.local_only()
+                || query.is_empty()
+                || session.read_link(&query).is_some()
+            {
                 return;
             }
             // The binary's settings observer updates the provider before the next request.
@@ -824,7 +829,11 @@ impl Search {
                     .update(cx, |this, cx| {
                         if this.query == query && this.include_soundcloud == include {
                             this.forget_results();
-                            this.submit(&query, None, cx);
+                            if this.preview_columns {
+                                this.submit(&query, None, cx);
+                            } else {
+                                cx.notify();
+                            }
                         }
                     })
                     .ok();

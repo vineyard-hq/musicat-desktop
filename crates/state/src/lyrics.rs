@@ -77,12 +77,10 @@ pub struct Lyrics {
     providers: Vec<Arc<dyn LyricsProvider>>,
     /// Whether lyrics are on at all. While off, nothing is looked up and the sheet stays empty.
     enabled: bool,
-    enabled_providers: Vec<String>,
     /// The lookup permissions last applied, so changing either restarts the current sheet.
     local_online: bool,
     offline: bool,
-    /// The order of the sources the answer on show was ranked by. A new order looks the track
-    /// up again, from what is held, so the source now ranked first is the one shown.
+    /// The built-in sources in priority order, also used to filter cached sheets.
     priority: Vec<String>,
     /// Whether the answer on show was ranked with word-by-word lyrics ahead of the source order.
     worded_first: bool,
@@ -147,8 +145,6 @@ impl Lyrics {
         cx.observe(&settings, |this, settings, cx| {
             let settings = settings.read(cx);
             let on = settings.lyrics_enabled();
-            let enabled = settings.lyrics_providers();
-            let priority = settings.lyrics_provider_priority();
             let worded_first = settings.lyrics_word_synced_first();
             let local_online = settings.lyrics_for_local_files();
             let offline = settings.offline_mode();
@@ -156,8 +152,6 @@ impl Lyrics {
             let turned_on = !this.scripts.covers(scripts);
             this.scripts = scripts;
             if on == this.enabled
-                && enabled == this.enabled_providers
-                && priority == this.priority
                 && worded_first == this.worded_first
                 && local_online == this.local_online
                 && offline == this.offline
@@ -168,8 +162,6 @@ impl Lyrics {
                 return;
             }
             this.enabled = on;
-            this.enabled_providers = enabled.to_vec();
-            this.priority = priority;
             this.worded_first = worded_first;
             this.local_online = local_online;
             this.offline = offline;
@@ -182,7 +174,6 @@ impl Lyrics {
         })
         .detach();
         let enabled = settings.read(cx).lyrics_enabled();
-        let enabled_providers = settings.read(cx).lyrics_providers().to_vec();
         let priority = settings.read(cx).lyrics_provider_priority();
         let worded_first = settings.read(cx).lyrics_word_synced_first();
         let scripts = scripts_of(settings.read(cx));
@@ -210,7 +201,6 @@ impl Lyrics {
             unsaved: Vec::new(),
             providers,
             enabled,
-            enabled_providers,
             local_online: settings.read(cx).lyrics_for_local_files(),
             offline: settings.read(cx).offline_mode(),
             priority,
@@ -790,9 +780,7 @@ impl Lyrics {
     /// sources that alone answer for it.
     fn enabled_under(&self, track: Option<&TrackKey>) -> Vec<String> {
         let only = sole(&self.providers, track);
-        allowed(self.enabled_providers.clone(), only.as_deref(), |name| {
-            name.as_str()
-        })
+        allowed(self.priority.clone(), only.as_deref(), |name| name.as_str())
     }
 
     /// Sources whose cached sheets may be shown and sources this lookup may contact.

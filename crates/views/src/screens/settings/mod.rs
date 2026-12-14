@@ -1920,12 +1920,12 @@ fn result_key(page: SettingsPage, slot: Slot) -> String {
     format!("settings-result-{}-{slot:?}", page.id())
 }
 
-/// A section needs a heading when the tab doesn't already name it. The library group
-/// introduces General's providers, and a drill-in has the frame's own title.
+/// A section needs a heading when neither its tab nor its drill-in frame already names it.
 fn titled(page: SettingsPage) -> bool {
     matches!(
         page,
         SettingsPage::About
+            | SettingsPage::Library
             | SettingsPage::PlayerBar
             | SettingsPage::NowPlaying
             | SettingsPage::Sound
