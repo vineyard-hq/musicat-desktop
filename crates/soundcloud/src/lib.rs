@@ -128,6 +128,26 @@ impl ApplicationCache {
     }
 }
 
+impl ApplicationCache {
+    /// Rediscovers after a refusal in a task of its own, so a caller whose deadline gives up
+    /// leaves the discovery running and later callers pick up its result.
+    async fn refresh_detached<F, Fut>(
+        self: &Arc<Self>,
+        rejected: &str,
+        discover: F,
+    ) -> Result<String>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<String>> + Send + 'static,
+    {
+        let cache = self.clone();
+        let rejected = rejected.to_owned();
+        tokio::spawn(async move { cache.resolve(Some(&rejected), discover).await })
+            .await
+            .context("soundcloud discovery stopped")?
+    }
+}
+
 /// A missing guest resource is not evidence that the Musicat playlist
 /// receiving it has been deleted.
 #[derive(Debug)]
@@ -160,8 +180,17 @@ impl Client {
     /// One discovery per session, shared by concurrent searches. Unrelated cached requests
     /// read the cached id directly while concurrent refusals coalesce onto a single refresh.
     async fn application(&self, rejected: Option<&str>) -> Result<String> {
+        let Some(rejected) = rejected else {
+            return self
+                .application
+                .resolve(None, || self.discover_application())
+                .await;
+        };
+        let client = self.clone();
         self.application
-            .resolve(rejected, || self.discover_application())
+            .refresh_detached(rejected, move || async move {
+                client.discover_application().await
+            })
             .await
     }
 
@@ -453,6 +482,33 @@ mod tests {
                 "current"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn refusal_refresh_finishes_after_its_caller_gives_up() {
+        let cache = Arc::new(ApplicationCache::default());
+        cache
+            .resolve(None, || async { Ok("expired".to_owned()) })
+            .await
+            .unwrap();
+        expire(&cache);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let caller = cache.refresh_detached("expired", move || async move {
+            wait.await?;
+            Ok("fresh".to_owned())
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), caller)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        // The next refusal waits on the discovery still running rather than starting another.
+        let unexpected = || async { bail!("unexpected second discovery") };
+        assert_eq!(
+            cache.resolve(Some("expired"), unexpected).await.unwrap(),
+            "fresh"
+        );
     }
 
     #[tokio::test]
