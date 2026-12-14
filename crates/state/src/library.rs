@@ -6666,13 +6666,9 @@ impl Library {
     }
 
     /// Whether a whole listing of `shelf` started at `started` missed a playlist created or
-    /// deleted since. It is read again rather than landed.
-    fn outdated_listing(&mut self, shelf: Shelf, started: u64, cx: &mut Context<Self>) -> bool {
-        if self.roster[shelf.slot()] <= started {
-            return false;
-        }
-        self.retry_playlists(shelf, cx);
-        true
+    /// deleted since, so it must be read again rather than landed.
+    fn outdated_listing(&self, shelf: Shelf, started: u64) -> bool {
+        self.roster[shelf.slot()] > started
     }
 
     /// Publish a listing only when its counts can be reconciled with local removals.
@@ -6686,7 +6682,8 @@ impl Library {
         self.io.load(
             async move { client.playlists().await },
             move |this, mut loaded, cx| {
-                if loaded.is_ok() && this.outdated_listing(shelf, started, cx) {
+                if loaded.is_ok() && this.outdated_listing(shelf, started) {
+                    this.retry_playlists(shelf, cx);
                     return;
                 }
                 if let Ok(rows) = &mut loaded
@@ -8836,10 +8833,12 @@ impl Library {
                 // noted that only a full refresh would clear
                 match loaded {
                     Ok((true, snapshots)) => this.land_playlist_snapshots(snapshots, started, cx),
+                    // read the whole list again as the next relist, so it stays in turn
+                    Ok((false, _)) if this.outdated_listing(Shelf::Streaming, started) => {
+                        this.pending_relist = Some(HashMap::new());
+                    }
                     Ok((false, mut playlists)) => {
-                        if this.outdated_listing(Shelf::Streaming, started, cx)
-                            || !this.adjust_playlists(Shelf::Streaming, &mut playlists, started, cx)
-                        {
+                        if !this.adjust_playlists(Shelf::Streaming, &mut playlists, started, cx) {
                             return;
                         }
                         this.land(Shelf::Streaming, Landed::Playlists(Ok(playlists)), cx);
