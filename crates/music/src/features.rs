@@ -497,8 +497,9 @@ pub trait TagEditing: Send + Sync {
     -> Result<()>;
 }
 
-/// How many other files of an album took a new date before a tag save failed. The edited file
-/// itself kept its old tags, so saving again carries the date to the rest.
+/// How many other files of an album took a new date before the save of the edited file itself
+/// failed. Those files did change, so the library has to read them again, and saving again
+/// finishes the edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartialAlbumDate {
     pub dated: usize,

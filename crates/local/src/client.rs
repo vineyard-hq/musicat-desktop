@@ -1704,7 +1704,8 @@ fn save_tags(
         .into_iter()
         .filter(|sibling| sibling != path)
         .partition(|sibling| is_alias(sibling));
-    let siblings = match plan.date_changed {
+    // a value that is no date leaves every file's date as it was, so no sibling is rewritten
+    let siblings = match plan.date_changed && tags::takes_date(&updated.date) {
         true => siblings,
         false => Vec::new(),
     };
@@ -2930,5 +2931,25 @@ mod tests {
         assert_eq!(tags::read(&sibling).unwrap().date, "2001");
         let kept = tags::read(&edited).unwrap();
         assert_eq!((kept.title.as_str(), kept.date.as_str()), ("A", "2000"));
+    }
+
+    #[test]
+    fn a_value_that_is_no_date_is_not_carried_to_the_album() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let edited = dir.join("a.flac");
+        let sibling = dir.join("b.flac");
+        tags::tests::flac(&edited, &["TITLE=A", "DATE=2000"]);
+        tags::tests::flac(&sibling, &["TITLE=B", "DATE=2000"]);
+        let index = Index::new(storage::Cache::at(dir.join("cache.sqlite")));
+        let mut updated = tags::read(&edited).unwrap();
+        updated.date = "2001-13-01".to_owned();
+
+        // no sibling is written, so the missing file is never reached and nothing is counted
+        let album = vec![sibling.clone(), dir.join("gone.flac")];
+        save_tags(&edited, album, &updated, false, &index).unwrap();
+
+        assert_eq!(tags::read(&sibling).unwrap().date, "2000");
+        assert_eq!(tags::read(&edited).unwrap().date, "2000");
     }
 }

@@ -351,6 +351,12 @@ pub fn write_planned(path: &Path, tags: &TrackTags, plan: Plan) -> Result<()> {
     })
 }
 
+/// Whether `value` changes a file's date when written: a date, or nothing to remove it. Anything
+/// else leaves the date alone, so it is no date to carry to other files.
+pub fn takes_date(value: &str) -> bool {
+    value.trim().is_empty() || date(value).is_some()
+}
+
 /// Writes `value` as the release date, keeping the file's times with `keep_dates`.
 pub fn write_date(path: &Path, value: &str, keep_dates: bool) -> Result<()> {
     update(path, kept_times(path, keep_dates)?, |tag| {
