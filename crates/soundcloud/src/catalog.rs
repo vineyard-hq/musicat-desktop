@@ -212,6 +212,10 @@ impl GuestCatalog for Client {
         search(self, query).await
     }
 
+    async fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
+        text_tracks(self, query, SEARCH_TIMEOUT).await
+    }
+
     async fn track(&self, id: &str) -> Result<Track> {
         track(self, id).await
     }
@@ -273,6 +277,26 @@ async fn search_with_timeout(
         playlists,
         artists,
     }
+}
+
+/// Only the songs for a typed query, so an ordinary search sends SoundCloud one request rather
+/// than four. A link still resolves in full and keeps the songs it found.
+async fn text_tracks(
+    transport: &(impl Transport + ?Sized),
+    query: &str,
+    timeout: Duration,
+) -> Result<Vec<Track>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if links::parse_query_link(trimmed).is_some() || music::link::soundcloud(trimmed) {
+        return search_with_timeout(transport, trimmed, timeout)
+            .await
+            .tracks;
+    }
+    transport.prepare().await?;
+    bounded_search(timeout, "tracks", search_tracks(transport, trimmed)).await
 }
 
 async fn bounded_search<T>(
@@ -2460,6 +2484,48 @@ mod tests {
             let found = search_with_timeout(&transport, query, Duration::from_millis(20)).await;
             assert_eq!(found.tracks.unwrap().len(), 1, "{query}");
         }
+    }
+
+    #[tokio::test]
+    async fn text_search_asks_only_for_tracks_while_links_still_resolve() {
+        let transport = StubTransport::new(|path, _| match path {
+            "/search/tracks" => Ok(json!({"collection":[clear_track(10,"Song",183,"Forss")]})),
+            "/resolve" => Ok(clear_track(291, "Soulhack", 183, "Forss")),
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+        let tracks = text_tracks(&transport, " song ", SEARCH_TIMEOUT).await;
+        assert_eq!(tracks.unwrap().len(), 1);
+        assert_eq!(transport.recorded(), ["/search/tracks"]);
+
+        let linked = text_tracks(
+            &transport,
+            "https://soundcloud.com/forss/soulhack",
+            SEARCH_TIMEOUT,
+        )
+        .await;
+        assert_eq!(linked.unwrap()[0].name, "Soulhack");
+        assert!(
+            text_tracks(&transport, "   ", SEARCH_TIMEOUT)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            transport
+                .recorded()
+                .iter()
+                .all(|path| !path.starts_with("/search/") || path == "/search/tracks")
+        );
+
+        let stalled = SlowTransport {
+            stalled_path: "/search/tracks",
+            inner: StubTransport::new(|_, _| Ok(json!({"collection":[]}))),
+        };
+        assert!(
+            text_tracks(&stalled, "song", Duration::from_millis(10))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::mem::DropGuard;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use gpui::{App, Context, Entity, Task};
+use gpui::{App, Context, Entity, Subscription, Task};
 use music::features::ArtistProfiles;
 use music::link::{self, Linked};
 use music::{
@@ -22,7 +22,14 @@ use crate::{
     YOUTUBE_SOURCE, join,
 };
 
-const DEBOUNCE: Duration = Duration::from_millis(250);
+/// How long typing pauses before the query is asked, so each keystroke does not send a request.
+const TYPING_PAUSE: Duration = Duration::from_millis(150);
+/// How long a burst of library pages settles before the results are ranked against them again.
+const LIBRARY_PAUSE: Duration = Duration::from_millis(250);
+/// How long a complete provider answer is reused when the same query is asked again.
+const RECENT_FOR: Duration = Duration::from_secs(5 * 60);
+/// How many recent provider answers one search keeps.
+const RECENT_ANSWERS: usize = 32;
 /// How long an outside service gets to answer before its section says it could not, so a slow
 /// one never holds a search open.
 const OUTSIDE_WAIT: Duration = Duration::from_secs(10);
@@ -219,14 +226,19 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
+    /// The found songs whose credits and album may stand as cards of their own, leaving out
+    /// what a guest catalogue found.
+    fn card_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(|track| lends_cards(track, false))
+    }
+
     /// A credit without an ID joins the first streaming artist with that name, as in Tallies.
     fn credits_artist(&self, artist: &ArtistHit) -> bool {
         let named = self
             .artists
             .iter()
             .find(|row| row.name == artist.name && !row.id.is_local());
-        self.tracks
-            .iter()
+        self.card_tracks()
             .flat_map(|track| track.artist_refs.iter())
             .any(|credit| {
                 !credit.channel
@@ -255,8 +267,7 @@ impl Catalog {
             Hit::Album(album) => {
                 self.albums.iter().any(|row| row.id == album.id)
                     || self
-                        .tracks
-                        .iter()
+                        .card_tracks()
                         .any(|track| track.album_id.as_ref() == Some(&album.id))
             }
             Hit::Playlist(list) => self.playlists.iter().any(|row| row.id == list.id),
@@ -486,7 +497,7 @@ struct SearchRows<'a> {
 /// The ordered hits from one ranking pass alongside the keys of hits backed by the listener's
 /// library, so catalog retries can drop superseded provider-only rows without scanning the
 /// library on the UI thread.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Ranked {
     hits: Vec<Hit>,
     library_keys: HashSet<String>,
@@ -499,6 +510,92 @@ impl Ranked {
         if preview != base {
             self.library_keys.clone_from(keys);
         }
+    }
+}
+
+/// Complete provider answers to recent plain-text queries, all from one browsing client, so
+/// asking a query again within [`RECENT_FOR`] ranks the kept answer instead of sending a
+/// request. An answer is kept as the provider sent it, hidden songs included, so the library of
+/// the moment filters and ranks it each time it is reused.
+struct RecentAnswers<C: ?Sized = dyn MusicApi> {
+    /// The client every kept answer came from. Holding it weakly keeps its address from being
+    /// reused by another client while answers are kept.
+    client: Option<Weak<C>>,
+    answers: VecDeque<RecentAnswer>,
+}
+
+/// One complete answer, with the revision of the request that brought it.
+struct RecentAnswer {
+    query: String,
+    at: Instant,
+    revision: u64,
+    catalog: Arc<Catalog>,
+}
+
+impl<C: ?Sized> Default for RecentAnswers<C> {
+    fn default() -> Self {
+        Self {
+            client: None,
+            answers: VecDeque::new(),
+        }
+    }
+}
+
+impl<C: ?Sized> RecentAnswers<C> {
+    /// The revision and catalog `client` answered `query` with, unless it is older than
+    /// [`RECENT_FOR`] at `now`.
+    fn get(&mut self, client: &Arc<C>, query: &str, now: Instant) -> Option<(u64, Arc<Catalog>)> {
+        if !self.serves(client) {
+            return None;
+        }
+        self.answers
+            .retain(|answer| now.saturating_duration_since(answer.at) < RECENT_FOR);
+        self.answers
+            .iter()
+            .find(|answer| answer.query == query)
+            .map(|answer| (answer.revision, answer.catalog.clone()))
+    }
+
+    /// Keeps `client`'s complete answer to `query`, forgetting every answer of another client
+    /// and the oldest one past [`RECENT_ANSWERS`]. A late answer never replaces a newer one.
+    fn keep(
+        &mut self,
+        client: &Arc<C>,
+        query: &str,
+        revision: u64,
+        catalog: Arc<Catalog>,
+        now: Instant,
+    ) {
+        if !self.serves(client) {
+            self.answers.clear();
+            self.client = Some(Arc::downgrade(client));
+        }
+        if let Some(at) = self.answers.iter().position(|answer| answer.query == query) {
+            if self.answers[at].revision > revision {
+                return;
+            }
+            self.answers.remove(at);
+        }
+        if self.answers.len() >= RECENT_ANSWERS {
+            self.answers.pop_front();
+        }
+        self.answers.push_back(RecentAnswer {
+            query: query.to_owned(),
+            at: now,
+            revision,
+            catalog,
+        });
+    }
+
+    fn serves(&self, client: &Arc<C>) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|kept| std::ptr::addr_eq(kept.as_ptr(), Arc::as_ptr(client)))
+    }
+
+    fn clear(&mut self) {
+        self.client = None;
+        self.answers.clear();
     }
 }
 
@@ -606,13 +703,18 @@ pub struct Search {
     library_keys: HashSet<String>,
     preview_hits: Option<Ranked>,
     preview_generation: u64,
-    preview_columns: bool,
     loading: bool,
     error: Option<String>,
     session: Entity<Session>,
     library: Entity<Library>,
     io: Io,
     task: Option<Task<()>>,
+    /// Lets a request still waiting out the typing pause go at once.
+    hurry: Arc<Notify>,
+    /// Another search's in-flight request for the same query that this one waits on rather than
+    /// asking the provider twice.
+    following: Option<Subscription>,
+    recent: RecentAnswers,
     ranking: Option<Task<()>>,
     page_refresh: Option<Task<()>>,
     /// Monotonic counter bumped whenever ranking starts or cancels so stale jobs (including
@@ -642,11 +744,13 @@ impl Search {
         cx.subscribe(&session, |this, _, event, cx| match event {
             SessionEvent::SignedOut => {
                 this.forget_results();
+                this.recent.clear();
                 cx.notify();
             }
             SessionEvent::SignedIn => {
                 let pending = this.query.clone();
                 this.query.clear();
+                this.recent.clear();
                 this.ask(&pending, cx);
             }
             SessionEvent::LocalChanged if this.session.read(cx).local_only() => {
@@ -686,7 +790,7 @@ impl Search {
                 if this.page_refresh.is_none() {
                     this.cancel_ranking();
                     this.page_refresh = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(DEBOUNCE).await;
+                        cx.background_executor().timer(LIBRARY_PAUSE).await;
                         this.update(cx, |this, cx| this.refresh_shelves(cx)).ok();
                     }));
                 } else {
@@ -737,13 +841,15 @@ impl Search {
             library_keys: HashSet::new(),
             preview_hits: None,
             preview_generation: 0,
-            preview_columns: false,
             loading: false,
             error: None,
             session,
             library,
             io,
             task: None,
+            hurry: Arc::new(Notify::new()),
+            following: None,
+            recent: RecentAnswers::default(),
             ranking: None,
             page_refresh: None,
             rank_generation: 0,
@@ -768,12 +874,6 @@ impl Search {
         &self.sections
     }
 
-    /// Delivers early provider results to the full search page's columns.
-    pub fn with_column_previews(mut self) -> Self {
-        self.preview_columns = true;
-        self
-    }
-
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -796,17 +896,26 @@ impl Search {
             true => "",
             false => self.matching.trim(),
         };
-        shortlist(&self.hits, limit, asked, &self.catalog.albums, |hit| {
-            in_library(hit, library)
-        })
+        shortlist(
+            self.visible_hits(),
+            limit,
+            asked,
+            &self.catalog.albums,
+            |hit| in_library(hit, library),
+        )
+    }
+
+    /// Both the dropdown and the results page can show a partial ranking. Only a completed
+    /// answer can be adopted by another search on submission.
+    fn visible_hits(&self) -> &[Hit] {
+        self.preview_hits
+            .as_ref()
+            .map_or(self.hits.as_slice(), |preview| preview.hits.as_slice())
     }
 
     /// Gives wide-layout columns their early results, excluding a leading hit already shown above.
     pub fn column_hits(&self) -> &[Hit] {
-        let hits = self
-            .preview_hits
-            .as_ref()
-            .map_or(self.hits.as_slice(), |preview| preview.hits.as_slice());
+        let hits = self.visible_hits();
         if let Some((first, rest)) = hits.split_first()
             && self.best().is_some_and(|best| same_hit(first, best))
         {
@@ -839,6 +948,7 @@ impl Search {
 
     fn forget_results(&mut self) {
         self.task = None;
+        self.following = None;
         self.cancel_ranking();
         self.faces = None;
         self.query.clear();
@@ -885,83 +995,143 @@ impl Search {
     /// Debounces text searches and resolves active-provider links into metadata and name searches.
     /// Changing the query cancels pending work and signing out clears the results.
     pub fn ask(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.ask_with_debounce(query, true, cx);
+        self.ask_with_debounce(query, true, None, cx);
     }
 
     /// Submits `query` immediately without typing debounce. When `quick` already holds a
     /// completed, ranked plain-text answer for the same query in the same session, adopts it
     /// directly instead of re-fetching from the provider, unless this search already holds a
-    /// same-query answer that is at least as fresh. On an explicit same-query submission, any
-    /// failed outside sections are retried while successful and in-flight ones are preserved.
+    /// same-query answer that is at least as fresh. When `quick` is still asking the provider for
+    /// the same query, it is told to skip what is left of its typing pause and this search waits
+    /// for its answer rather than sending the same request again. On an explicit same-query
+    /// submission, any failed outside sections are retried while successful and in-flight ones
+    /// are preserved.
     pub fn submit(&mut self, query: &str, quick: Option<&Entity<Self>>, cx: &mut Context<Self>) {
         let trimmed = query.trim();
         let same_query = self.query == trimmed;
         let is_link = self.session.read(cx).read_link(trimmed).is_some();
+        let quick = quick.filter(|source| {
+            source.entity_id() != cx.entity_id() && !is_link && self.shares_session(source.read(cx))
+        });
         if let Some(source) = quick
-            && source.entity_id() != cx.entity_id()
-            && !is_link
+            && self.adopt(trimmed, source.read(cx))
         {
-            let adopted = {
-                let from = source.read(cx);
-                let same_session = self.session == from.session && self.library == from.library;
-                if same_session
-                    && from.is_ready_for(trimmed)
-                    && can_adopt_answer(self.answer_revision_for(trimmed), from.answer_revision)
-                {
-                    self.task = None;
-                    self.faces = None;
-                    self.cancel_ranking();
-                    self.query = trimmed.to_owned();
-                    self.served = Some(trimmed.to_owned());
-                    self.answer_revision = from.answer_revision;
-                    self.matching = trimmed.to_owned();
-                    self.linked = None;
-                    self.catalog = from.catalog.clone();
-                    self.hits = from.hits.clone();
-                    self.library_keys = from.library_keys.clone();
-                    self.preview_hits = None;
-                    self.loading = false;
-                    self.error = None;
-                    adopt_portraits(&mut self.portraits, &from.portraits, &mut self.hits);
-                    true
-                } else {
-                    false
-                }
-            };
-            if adopted {
+            self.fetch_portraits(cx);
+            self.ask_outside_with_debounce(
+                trimmed,
+                false,
+                same_query && !self.sections.is_empty(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let follow = quick
+            .filter(|source| source.read(cx).progress().is_asking(trimmed))
+            .cloned();
+        if let Some(source) = &follow {
+            source.read(cx).hurry.notify_one();
+        }
+        if !self.ask_with_debounce(trimmed, false, follow, cx) && same_query {
+            self.ask_outside_with_debounce(trimmed, false, !self.sections.is_empty(), cx);
+        }
+    }
+
+    /// Whether `other` searches the same account and library, so its answers can stand for
+    /// this search's.
+    fn shares_session(&self, other: &Search) -> bool {
+        self.session == other.session && self.library == other.library
+    }
+
+    /// Takes `from`'s completed, ranked answer to `trimmed` as this search's own, unless this
+    /// search holds an answer to it at least as fresh. Returns whether it was taken.
+    fn adopt(&mut self, trimmed: &str, from: &Search) -> bool {
+        if from
+            .progress()
+            .handoff(trimmed, self.answer_revision_for(trimmed))
+            != Handoff::Adopt
+        {
+            return false;
+        }
+        self.task = None;
+        self.following = None;
+        self.faces = None;
+        self.cancel_ranking();
+        self.query = trimmed.to_owned();
+        self.served = Some(trimmed.to_owned());
+        self.answer_revision = from.answer_revision;
+        self.matching = trimmed.to_owned();
+        self.linked = None;
+        self.catalog = from.catalog.clone();
+        self.hits = from.hits.clone();
+        self.library_keys = from.library_keys.clone();
+        self.preview_hits = None;
+        self.loading = false;
+        self.error = None;
+        adopt_portraits(&mut self.portraits, &from.portraits, &mut self.hits);
+        true
+    }
+
+    /// Where this search stands on its query, as a search following it sees it.
+    fn progress(&self) -> Progress<'_> {
+        Progress {
+            query: &self.query,
+            linked: self.linked.is_some(),
+            served: self.served.as_deref(),
+            answer_revision: self.answer_revision,
+            asking: self.loading && self.task.is_some(),
+            busy: self.is_loading(),
+        }
+    }
+
+    /// Called whenever the search this one follows changes: takes its answer once it is ranked,
+    /// shows its preview while it streams in, and asks the provider itself once that search moves
+    /// on to another query or ends without a complete answer.
+    fn keep_following(&mut self, source: Entity<Self>, cx: &mut Context<Self>) {
+        let query = self.query.clone();
+        let from = source.read(cx);
+        match from
+            .progress()
+            .handoff(&query, self.answer_revision_for(&query))
+        {
+            Handoff::Adopt => {
+                self.adopt(&query, from);
                 self.fetch_portraits(cx);
-                self.ask_outside_with_debounce(
-                    trimmed,
-                    false,
-                    same_query && !self.sections.is_empty(),
-                    cx,
-                );
                 cx.notify();
                 return;
             }
+            Handoff::Wait => {
+                if let Some(preview) = &from.preview_hits {
+                    self.preview_hits = Some(preview.clone());
+                    self.preview_generation = self.rank_generation;
+                    cx.notify();
+                }
+                return;
+            }
+            Handoff::TakeOver => {}
         }
-        if !self.ask_with_debounce(trimmed, false, cx) && same_query {
-            self.ask_outside_with_debounce(trimmed, false, !self.sections.is_empty(), cx);
-        }
+        self.following = None;
+        self.loading = false;
+        self.ask_with_debounce(&query, false, None, cx);
     }
 
     /// The revision of this search's latest plain-text provider answer (complete or partial) for
     /// `trimmed`, if any, including while a retry or background rank is still running.
     fn answer_revision_for(&self, trimmed: &str) -> Option<u64> {
-        (self.query == trimmed && self.linked.is_none())
-            .then_some(self.answer_revision)
-            .flatten()
+        self.progress().answer_revision_for(trimmed)
     }
 
-    /// Whether this search holds a fully served, ranked plain-text answer for `trimmed`.
-    fn is_ready_for(&self, trimmed: &str) -> bool {
-        !trimmed.is_empty()
-            && self.served.as_deref() == Some(trimmed)
-            && self.answer_revision_for(trimmed).is_some()
-            && !self.is_loading()
-    }
-
-    fn ask_with_debounce(&mut self, query: &str, debounce: bool, cx: &mut Context<Self>) -> bool {
+    /// Starts asking for `query`, after the typing pause when `debounce` is set. A complete
+    /// answer kept from the last few minutes is ranked at once instead, and with `follow` this
+    /// search waits on that search's request for the same query rather than sending its own.
+    /// Returns whether anything was started.
+    fn ask_with_debounce(
+        &mut self,
+        query: &str,
+        debounce: bool,
+        follow: Option<Entity<Self>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let same_query = self.query == query.trim();
         let Some(query) = Self::begin_query(
             &mut self.query,
@@ -984,6 +1154,7 @@ impl Search {
         self.linked = None;
         self.error = None;
         self.task = None;
+        self.following = None;
         let linked = self.session.read(cx).read_link(&query);
         // a pasted link names one of the account's own items, which no other service holds
         self.ask_outside_with_debounce(
@@ -1025,18 +1196,43 @@ impl Search {
             cx.notify();
             return true;
         }
+        let plain = linked.is_none() && !local;
+        if plain
+            && let Some((revision, catalog)) = self.recent.get(&client, &query, Instant::now())
+            && self.answer_revision.is_none_or(|held| held < revision)
+        {
+            self.loading = false;
+            self.served = Some(query.clone());
+            self.answer_revision = Some(revision);
+            self.catalog = catalog;
+            Self::filter_hidden(&mut self.catalog, self.library.read(cx));
+            self.rank(cx);
+            return true;
+        }
         self.loading = true;
         cx.notify();
+        if let Some(source) = follow
+            && plain
+        {
+            self.following = Some(cx.observe(&source, |this, source, cx| {
+                this.keep_following(source, cx);
+            }));
+            // Enter can land after the last preview but before the final category.
+            self.keep_following(source, cx);
+            return true;
+        }
 
         let io = self.io.clone();
-        let preview_columns = self.preview_columns;
+        let answered_by = client.clone();
+        let hurry = Arc::new(Notify::new());
+        self.hurry = Arc::clone(&hurry);
         let preview_refresh = Arc::new(Notify::new());
         self.preview_refresh = Arc::clone(&preview_refresh);
         // A queued quick search is older than an immediate submission during its debounce.
         let revision = next_answer_revision();
         self.task = Some(cx.spawn(async move |this, cx| {
             if debounce {
-                cx.background_executor().timer(DEBOUNCE).await;
+                pause_unless_hurried(cx.background_executor().timer(TYPING_PAUSE), &hurry).await;
             }
 
             let mut asked = query.clone();
@@ -1104,14 +1300,8 @@ impl Search {
             }
 
             let (preview, mut updates) = tokio::sync::mpsc::channel(4);
-            let mut request = io.spawn(async move {
-                if preview_columns {
-                    client.search_with_preview(&asked, preview).await
-                } else {
-                    drop(preview);
-                    client.search_all(&asked).await
-                }
-            });
+            let mut request =
+                io.spawn(async move { client.search_with_preview(&asked, preview).await });
             let _abort =
                 DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
             let found = {
@@ -1224,6 +1414,15 @@ impl Search {
                     &mut this.served,
                     &mut this.answer_revision,
                 );
+                if plain && let Some(complete) = complete_catalog(&found) {
+                    this.recent.keep(
+                        &answered_by,
+                        &query,
+                        revision,
+                        Arc::new(complete),
+                        Instant::now(),
+                    );
+                }
                 let library = this.library.read(cx);
                 let trouble = Self::accept_catalog(
                     Arc::make_mut(&mut this.catalog),
@@ -1332,7 +1531,7 @@ impl Search {
             let query = query.to_owned();
             let task = cx.spawn(async move |this, cx| {
                 if debounce {
-                    cx.background_executor().timer(DEBOUNCE).await;
+                    cx.background_executor().timer(TYPING_PAUSE).await;
                 }
                 let ready = this
                     .update(cx, |this, cx| {
@@ -1505,8 +1704,7 @@ impl Search {
                             (salvaged_albums && catalog.albums.iter().any(|row| row.id == album.id))
                                 || (salvaged_tracks
                                     && catalog
-                                        .tracks
-                                        .iter()
+                                        .card_tracks()
                                         .any(|track| track.album_id.as_ref() == Some(&album.id)))
                         }
                         Hit::Artist(artist) => {
@@ -1668,7 +1866,7 @@ impl Search {
         Some(RankJob {
             tracks,
             favorite_tracks,
-            visible_songs: if self.loading && self.preview_columns {
+            visible_songs: if self.loading {
                 self.preview_hits
                     .iter()
                     .flat_map(|preview| &preview.hits)
@@ -1848,6 +2046,88 @@ fn record_answer(
     }
     if all_ok {
         *served = Some(query.to_owned());
+    }
+}
+
+/// The whole answer as a catalog when every category came back, so it can be kept for reuse.
+fn complete_catalog(found: &Found) -> Option<Catalog> {
+    Some(Catalog {
+        tracks: found.tracks.as_ref().ok()?.clone(),
+        albums: found.albums.as_ref().ok()?.clone(),
+        playlists: found.playlists.as_ref().ok()?.clone(),
+        artists: found.artists.as_ref().ok()?.clone(),
+    })
+}
+
+/// Waits out `pause` unless `hurry` is notified first. A notification sent before the wait
+/// begins still cuts it short, so Enter pressed in the same frame as the last keystroke counts.
+async fn pause_unless_hurried(pause: impl Future<Output = ()>, hurry: &Notify) {
+    tokio::select! {
+        () = pause => {}
+        () = hurry.notified() => {}
+    }
+}
+
+/// What a search following another one's request does each time that search changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    /// Take its ranked, complete answer.
+    Adopt,
+    /// Keep waiting, since its request or the ranking of its answer is still running.
+    Wait,
+    /// Ask the provider itself, since that search moved on or ended without a complete answer.
+    TakeOver,
+}
+
+/// Where a search stands on its query: all a search following its request needs to know.
+#[derive(Clone, Copy)]
+struct Progress<'a> {
+    query: &'a str,
+    linked: bool,
+    served: Option<&'a str>,
+    answer_revision: Option<u64>,
+    /// Waiting out the typing pause or the provider's answer.
+    asking: bool,
+    /// Asking, ranking, or ranking again against arriving library pages.
+    busy: bool,
+}
+
+impl Progress<'_> {
+    /// The revision of the latest plain-text provider answer (complete or partial) for
+    /// `trimmed`, if any, including while a retry or background rank is still running.
+    fn answer_revision_for(&self, trimmed: &str) -> Option<u64> {
+        (self.query == trimmed && !self.linked)
+            .then_some(self.answer_revision)
+            .flatten()
+    }
+
+    /// Whether this holds a fully served, ranked plain-text answer for `trimmed`.
+    fn is_ready_for(&self, trimmed: &str) -> bool {
+        !trimmed.is_empty()
+            && self.served == Some(trimmed)
+            && self.answer_revision_for(trimmed).is_some()
+            && !self.busy
+    }
+
+    /// Whether this is still asking the provider for the plain-text query `trimmed`, or ranking
+    /// the complete answer it just received.
+    fn is_asking(&self, trimmed: &str) -> bool {
+        !trimmed.is_empty()
+            && self.query == trimmed
+            && !self.linked
+            && (self.asking || (self.served == Some(trimmed) && self.busy))
+    }
+
+    /// What a search asking `trimmed`, and holding an answer to it at revision `held`, does
+    /// about this progress.
+    fn handoff(&self, trimmed: &str, held: Option<u64>) -> Handoff {
+        if self.is_ready_for(trimmed) && can_adopt_answer(held, self.answer_revision) {
+            Handoff::Adopt
+        } else if self.is_asking(trimmed) {
+            Handoff::Wait
+        } else {
+            Handoff::TakeOver
+        }
     }
 }
 
@@ -2567,6 +2847,9 @@ fn albums_of(
             year: album.year,
         });
     let derived = sources(library, &catalog.tracks).filter_map(|(track, rank)| {
+        if !lends_cards(track, rank.is_none()) {
+            return None;
+        }
         Some(AlbumRow {
             id: track.album_id.as_ref()?,
             name: &track.album,
@@ -2830,6 +3113,9 @@ fn artists(
         if cancelled(stop, step) {
             return None;
         }
+        if !lends_cards(track, rank.is_none()) {
+            continue;
+        }
         for artist in track.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(score_name(artist.name.as_str()), rank).max(inherited(rank))
             else {
@@ -2881,6 +3167,13 @@ fn sources<'a>(
                 .enumerate()
                 .map(move |(at, track)| (track, Some(placed(at, total)))),
         )
+}
+
+/// Whether `track` may raise artist and album cards from its credits. A guest catalogue is asked
+/// for songs alone, so a song it found stays a song, its credits still clickable, and never adds
+/// an uploader or a single as a card. A `kept` song lends its credits wherever it came from.
+fn lends_cards(track: &Track, kept: bool) -> bool {
+    kept || !track.id.as_ref().is_some_and(TrackId::is_outside)
 }
 
 fn placed(at: usize, total: usize) -> u32 {
@@ -3760,6 +4053,34 @@ mod tests {
     fn unmatched_catalog_entries_survive() {
         let hits = rank(&[], &[], &[dora()], "dora");
         assert_eq!(titles(&hits), ["Дорога"]);
+        assert_eq!(count(&hits, Kind::Artist), 1);
+        assert_eq!(count(&hits, Kind::Album), 1);
+    }
+
+    #[test]
+    fn guest_songs_stay_songs_without_cards_while_kept_ones_lend_theirs() {
+        let mut upload = track("Soulhack", "Forss", "Soulhack");
+        upload.id = Some(TrackId::outside(music::SOUNDCLOUD, "291"));
+        upload.album_id = Some(ItemId::soundcloud("291"));
+        Arc::make_mut(&mut upload.artist_refs)[0].id = Some(ItemId::soundcloud("183"));
+
+        let hits = rank(&[], &[], std::slice::from_ref(&upload), "forss");
+        assert_eq!(titles(&hits), ["Soulhack"]);
+        assert_eq!(count(&hits, Kind::Artist), 0);
+        assert_eq!(count(&hits, Kind::Album), 0);
+        // the song keeps its credit, so the uploader still opens from the row
+        let Hit::Song(song) = &hits[0] else {
+            panic!("expected the upload as a song");
+        };
+        assert_eq!(song.artist_refs[0].id, Some(ItemId::soundcloud("183")));
+
+        let catalog = Catalog {
+            tracks: vec![upload.clone()],
+            ..Catalog::default()
+        };
+        assert!(!catalog.confirms(&artist_hit("Forss", Some(ItemId::soundcloud("183")))));
+
+        let hits = rank(std::slice::from_ref(&upload), &[], &[], "forss");
         assert_eq!(count(&hits, Kind::Artist), 1);
         assert_eq!(count(&hits, Kind::Album), 1);
     }
@@ -4998,5 +5319,195 @@ mod tests {
         let failed = Found::failed(anyhow::anyhow!("cannot resolve SoundCloud URL"));
         let err = guest_hit(failed).unwrap_err();
         assert!(format!("{err:#}").contains("cannot resolve SoundCloud URL"));
+    }
+
+    fn answer(title: &str) -> Arc<Catalog> {
+        Arc::new(Catalog {
+            tracks: vec![track(title, "Artist", "Album")],
+            ..Catalog::default()
+        })
+    }
+
+    fn kept_title(
+        recent: &mut RecentAnswers<u8>,
+        client: &Arc<u8>,
+        query: &str,
+        now: Instant,
+    ) -> Option<String> {
+        recent
+            .get(client, query, now)
+            .map(|(_, catalog)| catalog.tracks[0].name.clone())
+    }
+
+    #[test]
+    fn recent_answers_expire_and_never_cross_clients() {
+        let start = Instant::now();
+        let account = Arc::new(1u8);
+        let other = Arc::new(2u8);
+        let mut recent = RecentAnswers::<u8>::default();
+        recent.keep(&account, "queen", 1, answer("Bohemian"), start);
+
+        let later = start + RECENT_FOR - Duration::from_secs(1);
+        assert_eq!(
+            kept_title(&mut recent, &account, "queen", later).as_deref(),
+            Some("Bohemian")
+        );
+        assert_eq!(kept_title(&mut recent, &account, "queens", later), None);
+        assert_eq!(kept_title(&mut recent, &other, "queen", later), None);
+        assert_eq!(
+            kept_title(&mut recent, &account, "queen", start + RECENT_FOR),
+            None
+        );
+
+        // An answer from another client drops everything the first one answered.
+        recent.keep(&account, "queen", 2, answer("Bohemian"), start);
+        recent.keep(&other, "abba", 3, answer("Waterloo"), start);
+        assert_eq!(kept_title(&mut recent, &account, "queen", start), None);
+        assert_eq!(
+            kept_title(&mut recent, &other, "abba", start).as_deref(),
+            Some("Waterloo")
+        );
+
+        recent.clear();
+        assert_eq!(kept_title(&mut recent, &other, "abba", start), None);
+    }
+
+    #[test]
+    fn recent_answers_keep_the_newest_revision_within_their_bound() {
+        let now = Instant::now();
+        let client = Arc::new(0u8);
+        let mut recent = RecentAnswers::<u8>::default();
+        recent.keep(&client, "queen", 5, answer("Newer"), now);
+        recent.keep(&client, "queen", 4, answer("Older"), now);
+        assert_eq!(
+            recent
+                .get(&client, "queen", now)
+                .map(|(revision, _)| revision),
+            Some(5)
+        );
+
+        for at in 0..RECENT_ANSWERS {
+            recent.keep(&client, &format!("query {at}"), 10, answer("Filler"), now);
+        }
+        assert_eq!(recent.answers.len(), RECENT_ANSWERS);
+        assert!(recent.get(&client, "queen", now).is_none());
+        assert!(recent.get(&client, "query 0", now).is_some());
+    }
+
+    #[test]
+    fn only_a_complete_answer_is_kept_for_reuse() {
+        let complete = Found {
+            tracks: Ok(vec![dora()]),
+            albums: Ok(Vec::new()),
+            playlists: Ok(Vec::new()),
+            artists: Ok(Vec::new()),
+        };
+        assert_eq!(
+            complete_catalog(&complete).map(|catalog| catalog.tracks.len()),
+            Some(1)
+        );
+        let partial = Found {
+            tracks: Ok(vec![dora()]),
+            ..Found::failed(anyhow::anyhow!("refused"))
+        };
+        assert!(complete_catalog(&partial).is_none());
+    }
+
+    fn leader(query: &str) -> Progress<'_> {
+        Progress {
+            query,
+            linked: false,
+            served: None,
+            answer_revision: None,
+            asking: false,
+            busy: false,
+        }
+    }
+
+    #[test]
+    fn enter_waits_on_the_same_request_until_its_complete_answer_is_ranked() {
+        // waiting out the typing pause, then streaming the provider's answer
+        let asking = Progress {
+            asking: true,
+            busy: true,
+            ..leader("queen")
+        };
+        assert_eq!(asking.handoff("queen", None), Handoff::Wait);
+        // the complete answer is in and still ranking, or ranking again as library pages land
+        let ranking = Progress {
+            served: Some("queen"),
+            answer_revision: Some(7),
+            busy: true,
+            ..leader("queen")
+        };
+        assert_eq!(ranking.handoff("queen", None), Handoff::Wait);
+        let ranked = Progress {
+            busy: false,
+            ..ranking
+        };
+        assert_eq!(ranked.handoff("queen", None), Handoff::Adopt);
+        assert_eq!(ranked.handoff("queen", Some(6)), Handoff::Adopt);
+    }
+
+    #[test]
+    fn enter_asks_itself_once_the_followed_request_cannot_answer() {
+        let ranked = Progress {
+            served: Some("queen"),
+            answer_revision: Some(7),
+            ..leader("queen")
+        };
+        // a newer answer of its own is never swapped for an older one, nor waited on forever
+        assert_eq!(ranked.handoff("queen", Some(9)), Handoff::TakeOver);
+        // a partial answer leaves the query unserved, so Enter asks again for all of it
+        let partial = Progress {
+            answer_revision: Some(7),
+            ..leader("queen")
+        };
+        assert_eq!(partial.handoff("queen", None), Handoff::TakeOver);
+        let ranking_partial = Progress {
+            busy: true,
+            ..partial
+        };
+        assert_eq!(ranking_partial.handoff("queen", None), Handoff::TakeOver);
+        assert_eq!(leader("queen").handoff("queen", None), Handoff::TakeOver);
+        // the quick search moved on to another query, a link, or was emptied
+        let moved_on = Progress {
+            asking: true,
+            busy: true,
+            ..leader("queens")
+        };
+        assert_eq!(moved_on.handoff("queen", None), Handoff::TakeOver);
+        let linked = Progress {
+            linked: true,
+            ..moved_on
+        };
+        assert_eq!(linked.handoff("queens", None), Handoff::TakeOver);
+        assert_eq!(leader("").handoff("", None), Handoff::TakeOver);
+    }
+
+    #[test]
+    fn a_hurry_ends_the_typing_pause_even_when_sent_before_it_begins() {
+        use futures::FutureExt as _;
+
+        let hurry = Notify::new();
+        hurry.notify_one();
+        assert!(
+            pause_unless_hurried(std::future::pending(), &hurry)
+                .now_or_never()
+                .is_some()
+        );
+
+        let hurry = Notify::new();
+        let mut pausing = std::pin::pin!(pause_unless_hurried(std::future::pending(), &hurry));
+        assert!(pausing.as_mut().now_or_never().is_none());
+        hurry.notify_one();
+        assert!(pausing.as_mut().now_or_never().is_some());
+
+        let unhurried = Notify::new();
+        assert!(
+            pause_unless_hurried(std::future::ready(()), &unhurried)
+                .now_or_never()
+                .is_some()
+        );
     }
 }

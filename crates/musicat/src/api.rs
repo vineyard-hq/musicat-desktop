@@ -582,8 +582,11 @@ impl AccountApi {
     }
 
     /// Keep the primary provider's incremental results while both queries are in flight.
-    /// A link must never be sent as a text search to a different service.
+    /// A link must never be sent as a text search to a different service. A typed query asks
+    /// the guest for songs alone, and a guest link resolves in full so its artist, set or likes
+    /// page still opens.
     async fn combined(&self, query: &str, preview: Option<Sender<SearchPart>>) -> Found {
+        let interactive = preview.is_some();
         let primary = async {
             match preview {
                 Some(tx) => self.0.catalog.search_with_preview(query, tx).await,
@@ -602,7 +605,10 @@ impl AccountApi {
         if web_link(query) {
             return primary.await;
         }
-        let (primary, extra) = tokio::join!(primary, guest.search(query));
+        if interactive {
+            return blend::interactive(query, primary, guest.search_tracks(query)).await;
+        }
+        let (primary, extra) = tokio::join!(primary, guest.search_tracks(query));
         blend::merge(query, primary, extra)
     }
 

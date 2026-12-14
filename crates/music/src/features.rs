@@ -43,7 +43,13 @@ pub trait GuestCatalog: Send + Sync {
     fn playback(&self) -> Arc<dyn crate::PlaybackFactory>;
     /// A public permalink seen in the catalogue. Never guess a URL from an upload title.
     fn share_url(&self, kind: crate::MediaKind, id: &str) -> Option<String>;
+    /// Every kind the service finds for `query`. A public link resolves to what it points at,
+    /// so a pasted artist, set or likes link reaches its page.
     async fn search(&self, query: &str) -> crate::Found;
+    /// Only the songs matching a typed `query`, for an ordinary search that leaves artists,
+    /// albums and playlists to the account's own catalogue. A link answers as [`Self::search`]
+    /// does, keeping its songs.
+    async fn search_tracks(&self, query: &str) -> Result<Vec<Track>>;
     async fn track(&self, id: &str) -> Result<Track>;
     async fn artist(&self, id: &str) -> Result<crate::Artist>;
     /// The artist's public uploads for a collection action, beyond the profile preview.

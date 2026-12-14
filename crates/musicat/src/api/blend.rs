@@ -1,5 +1,8 @@
 //! Compare the first page from each service on the same scale. Only the search
 //! result is deduplicated. Queue entries and saved recordings keep their own ids.
+//!
+//! The guest catalogue answers an ordinary search with songs alone, so artists, albums and
+//! playlists come from the account's catalogue as it found them.
 
 use music::TrackId;
 use std::cmp::Reverse;
@@ -7,28 +10,42 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Result;
-use music::{Found, ItemId, Track};
+use music::{Found, Track};
 
-pub(super) fn merge(query: &str, primary: Found, guest: Found) -> Found {
+/// Include the guest songs if they are ready by the time the primary catalogue answers.
+/// Wait for the guest whenever the primary has no songs, even if other categories matched.
+pub(super) async fn interactive(
+    query: &str,
+    primary: impl Future<Output = Found>,
+    guest: impl Future<Output = Result<Vec<Track>>>,
+) -> Found {
+    tokio::pin!(primary, guest);
+    tokio::select! {
+        biased;
+        extra = &mut guest => merge(query, primary.await, extra),
+        found = &mut primary => {
+            if found.tracks.as_ref().is_ok_and(|rows| !rows.is_empty()) {
+                return found;
+            }
+            merge(query, found, guest.await)
+        }
+    }
+}
+
+/// Blends the guest songs into the primary answer. Every other kind stays the primary's own,
+/// a failure included, since the guest was never asked for it.
+pub(super) fn merge(query: &str, primary: Found, guest: Result<Vec<Track>>) -> Found {
     let query = words(query);
     let query: Vec<_> = query.split_whitespace().collect();
     Found {
-        tracks: ranked(primary.tracks, guest.tracks, |track, rank| {
+        tracks: ranked(primary.tracks, guest, |track, rank| {
             (
                 track.playable,
                 relevance(&query, &track.name, &track.artists, rank),
             )
         })
         .map(unique_tracks),
-        artists: collections(&query, primary.artists, guest.artists, |a| {
-            (&a.id, &a.name, "")
-        }),
-        albums: collections(&query, primary.albums, guest.albums, |a| {
-            (&a.id, &a.name, &a.artists)
-        }),
-        playlists: collections(&query, primary.playlists, guest.playlists, |p| {
-            (&p.id, &p.name, &p.owner)
-        }),
+        ..primary
     }
 }
 
@@ -54,25 +71,6 @@ fn ranked<T, K: Ord>(
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(rows.into_iter().map(|(_, item)| item).collect())
-}
-
-/// Equally named artists and collections can lead to different catalogues.
-fn collections<T>(
-    query: &[&str],
-    left: Result<Vec<T>>,
-    right: Result<Vec<T>>,
-    fields: impl Fn(&T) -> (&ItemId, &str, &str),
-) -> Result<Vec<T>> {
-    let mut rows = ranked(left, right, |row, rank| {
-        let (_, name, extra) = fields(row);
-        relevance(query, name, extra, rank)
-    })?;
-    let mut seen = HashSet::new();
-    rows.retain(|row| {
-        let id = fields(row).0;
-        !id.is_empty() && id.soundcloud_id() != Some("") && seen.insert(id.clone())
-    });
-    Ok(rows)
 }
 
 /// Reward covering the query, then prefer a focused title over extra qualifiers
@@ -163,7 +161,7 @@ mod tests {
     use std::sync::Arc;
 
     use anyhow::anyhow;
-    use music::{Album, ArtistRef, Playlist, SavedArtist};
+    use music::{Album, ArtistRef, ItemId, Playlist, SavedArtist};
 
     use super::*;
 
@@ -225,6 +223,58 @@ mod tests {
         track
     }
 
+    #[tokio::test]
+    async fn interactive_search_never_waits_for_guest_when_primary_has_songs() {
+        let primary = async { tracks_only(vec![yt_track("yt", "Song", "Artist", 180)]) };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            interactive("song", primary, std::future::pending()),
+        )
+        .await
+        .expect("a stalled guest held up the primary answer");
+        assert_eq!(result.tracks.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interactive_search_keeps_guest_songs_when_only_an_artist_matched() {
+        let primary = Found {
+            artists: Ok(vec![SavedArtist {
+                id: ItemId::provider("yt-artist"),
+                name: "Artist".into(),
+                ..SavedArtist::default()
+            }]),
+            ..tracks_only(Vec::new())
+        };
+        let result = interactive("artist", async { primary }, async {
+            tokio::task::yield_now().await;
+            Ok(vec![sc_track("sc", "Song", "Artist", 180)])
+        })
+        .await;
+        assert_eq!(result.artists.unwrap()[0].id, ItemId::provider("yt-artist"));
+        assert_eq!(
+            result.tracks.unwrap()[0].id,
+            Some(TrackId::outside("soundcloud", "sc"))
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_search_keeps_ready_guest_hits_and_waits_when_primary_is_empty() {
+        let guest = || Ok(vec![sc_track("sc", "Song", "Artist", 180)]);
+        let primary = async { tracks_only(vec![yt_track("yt", "Song", "Artist", 180)]) };
+        let both = interactive("song", primary, async { guest() }).await;
+        assert_eq!(both.tracks.unwrap().len(), 2);
+
+        let fallback = interactive("song", async { tracks_only(vec![]) }, async {
+            tokio::task::yield_now().await;
+            guest()
+        })
+        .await;
+        assert_eq!(
+            fallback.tracks.unwrap()[0].id,
+            Some(TrackId::outside("soundcloud", "sc"))
+        );
+    }
+
     #[test]
     fn blends_tracks_by_relevance_without_blindly_preferring_youtube() {
         let primary = tracks_only(vec![yt_track(
@@ -233,7 +283,7 @@ mod tests {
             "Other Artist",
             200,
         )]);
-        let guest = tracks_only(vec![sc_track(
+        let guest = Ok(vec![sc_track(
             "sc-exact",
             "Neon Drift",
             "Indie Producer",
@@ -269,7 +319,7 @@ mod tests {
         let tracks = merge(
             "get lucky daft punk",
             tracks_only(primary_tracks),
-            tracks_only(guest_tracks),
+            Ok(guest_tracks),
         )
         .tracks
         .unwrap();
@@ -290,7 +340,7 @@ mod tests {
         let tracks = merge(
             "latch disclosure",
             tracks_only(vec![unplayable_yt]),
-            tracks_only(vec![with_isrc(
+            Ok(vec![with_isrc(
                 sc_track("sc-live", "Latch", "Disclosure", 255),
                 "GBUM71206129",
             )]),
@@ -310,7 +360,7 @@ mod tests {
             yt_track("yt-1", "One More Time", "Daft Punk", 320),
             yt_track("yt-2", "Midnight City (Eric Prydz Remix)", "M83", 361),
         ]);
-        let guest = tracks_only(vec![
+        let guest = Ok(vec![
             sc_track(
                 "sc-1",
                 "Daft Punk - One More Time (Official Audio)",
@@ -376,7 +426,7 @@ mod tests {
             yt_track("yt-orig", "Midnight City", "M83", 243),
             yt_track("yt-part1", "Suite - The Beginning", "Artist", 180),
         ]);
-        let guest = tracks_only(vec![
+        let guest = Ok(vec![
             sc_track("sc-rmx-1", "Midnight City (Eric Prydz Remix)", "M83", 243),
             sc_track(
                 "sc-rmx-2",
@@ -408,7 +458,7 @@ mod tests {
         let tracks = merge(
             "strobe deadmau5",
             tracks_only(vec![yt_isrc]),
-            tracks_only(vec![sc_isrc]),
+            Ok(vec![sc_isrc]),
         )
         .tracks
         .unwrap();
@@ -428,7 +478,7 @@ mod tests {
         let asked_remix = merge(
             "midnight city eric prydz remix",
             tracks_only(vec![yt.clone()]),
-            tracks_only(vec![sc.clone()]),
+            Ok(vec![sc.clone()]),
         )
         .tracks
         .unwrap();
@@ -437,13 +487,9 @@ mod tests {
             Some(TrackId::outside("soundcloud", "sc-prydz"))
         );
 
-        let asked_plain = merge(
-            "midnight city m83",
-            tracks_only(vec![yt]),
-            tracks_only(vec![sc]),
-        )
-        .tracks
-        .unwrap();
+        let asked_plain = merge("midnight city m83", tracks_only(vec![yt]), Ok(vec![sc]))
+            .tracks
+            .unwrap();
         assert_eq!(
             asked_plain[0].id,
             Some(TrackId::Provider("yt-orig".to_owned()))
@@ -451,105 +497,39 @@ mod tests {
     }
 
     #[test]
-    fn merges_artists_albums_and_playlists_keeping_distinct_routable_ids() {
+    fn other_kinds_stay_the_primary_answer_failures_included() {
         let primary = found(
-            Ok(Vec::new()),
-            Ok(vec![
-                Album {
-                    id: ItemId::provider("yt-alb-1"),
-                    name: "Other Album".to_owned(),
-                    artists: "Someone".to_owned(),
-                    ..Album::default()
-                },
-                Album {
-                    id: ItemId::default(),
-                    name: "Unroutable Album".to_owned(),
-                    ..Album::default()
-                },
-            ]),
+            Ok(vec![yt_track("yt-1", "Song", "Artist", 200)]),
+            Err(anyhow!("yt albums failed")),
             Ok(vec![Playlist {
                 id: ItemId::provider("yt-pl-1"),
                 name: "Chill Mix".to_owned(),
-                owner: "YouTube".to_owned(),
-                ..Playlist::default()
-            }]),
-            Ok(vec![
-                SavedArtist {
-                    id: ItemId::provider("yt-art-1"),
-                    name: "Daft Punk".to_owned(),
-                    cover: Some("https://img.example/yt.jpg".to_owned()),
-                    added_at: None,
-                },
-                SavedArtist {
-                    id: ItemId::provider("yt-art-1"),
-                    name: "Daft Punk Duplicate".to_owned(),
-                    cover: None,
-                    added_at: None,
-                },
-            ]),
-        );
-        let guest = found(
-            Ok(Vec::new()),
-            Ok(vec![
-                Album {
-                    id: ItemId::soundcloud("42"),
-                    name: "Discovery".to_owned(),
-                    artists: "Daft Punk".to_owned(),
-                    cover: Some("https://img.example/sc.jpg".to_owned()),
-                    ..Album::default()
-                },
-                Album {
-                    id: ItemId::soundcloud(""),
-                    name: "Empty SoundCloud Album".to_owned(),
-                    ..Album::default()
-                },
-            ]),
-            Ok(vec![Playlist {
-                id: ItemId::soundcloud("99"),
-                name: "Daft Punk Essentials".to_owned(),
-                owner: "Daft Punk".to_owned(),
                 ..Playlist::default()
             }]),
             Ok(vec![SavedArtist {
-                id: ItemId::soundcloud("7"),
-                name: "Daft Punk".to_owned(),
-                cover: Some("https://img.example/sc.jpg".to_owned()),
-                added_at: None,
+                id: ItemId::provider("yt-art"),
+                name: "Artist".to_owned(),
+                ..SavedArtist::default()
             }]),
         );
 
-        let merged = merge("daft punk discovery", primary, guest);
-
-        let artists = merged.artists.unwrap();
-        assert_eq!(artists.len(), 2);
-        assert!(
-            artists
-                .iter()
-                .any(|artist| artist.id == ItemId::provider("yt-art-1"))
+        let merged = merge(
+            "song",
+            primary,
+            Ok(vec![sc_track("sc-1", "Song", "Artist", 200)]),
         );
-        assert!(
-            artists
-                .iter()
-                .any(|artist| artist.id == ItemId::soundcloud("7"))
-        );
-
-        let albums = merged.albums.unwrap();
-        assert_eq!(albums.len(), 2);
-        assert_eq!(albums[0].id, ItemId::soundcloud("42"));
-
-        let playlists = merged.playlists.unwrap();
-        assert_eq!(playlists.len(), 2);
-        assert_eq!(playlists[0].id, ItemId::soundcloud("99"));
+        assert_eq!(merged.tracks.unwrap().len(), 2);
+        // A failed primary category keeps its own error rather than an invented guest one, so
+        // the answer is never cached as complete.
+        assert_eq!(merged.albums.unwrap_err().to_string(), "yt albums failed");
+        assert_eq!(merged.playlists.unwrap()[0].id, ItemId::provider("yt-pl-1"));
+        assert_eq!(merged.artists.unwrap()[0].id, ItemId::provider("yt-art"));
     }
 
     #[test]
     fn preserves_partial_successes_and_retries_empty_incomplete_results() {
-        let incomplete = merge(
-            "song",
-            tracks_only(Vec::new()),
-            Found::failed(anyhow!("timed out")),
-        );
-        assert!(incomplete.is_failed());
+        let incomplete = merge("song", tracks_only(Vec::new()), Err(anyhow!("timed out")));
+        assert!(incomplete.tracks.is_err());
         assert!(!music::trouble::offline(
             &incomplete.tracks.unwrap_err().to_string()
         ));
@@ -557,42 +537,31 @@ mod tests {
             merge(
                 "song",
                 Found::failed(anyhow!("unavailable")),
-                tracks_only(Vec::new())
+                Ok(Vec::new())
             )
-            .is_failed()
-        );
-        let primary = found(
-            Ok(vec![yt_track("yt-1", "Song", "Artist", 200)]),
-            Err(anyhow!("yt albums failed")),
-            Err(anyhow!("yt playlists failed")),
-            Ok(vec![SavedArtist {
-                id: ItemId::provider("yt-art"),
-                name: "Artist".to_owned(),
-                ..SavedArtist::default()
-            }]),
-        );
-        let guest = found(
-            Err(anyhow!("sc tracks failed")),
-            Ok(vec![Album {
-                id: ItemId::soundcloud("1"),
-                name: "Album".to_owned(),
-                ..Album::default()
-            }]),
-            Err(anyhow!("sc playlists failed")),
-            Err(anyhow!("sc artists failed")),
+            .tracks
+            .is_err()
         );
 
-        let merged = merge("song", primary, guest);
+        let merged = merge(
+            "song",
+            tracks_only(vec![yt_track("yt-1", "Song", "Artist", 200)]),
+            Err(anyhow!("sc tracks failed")),
+        );
         assert_eq!(merged.tracks.unwrap().len(), 1);
-        assert_eq!(merged.albums.unwrap().len(), 1);
-        assert!(merged.playlists.is_err());
-        assert_eq!(merged.artists.unwrap().len(), 1);
+        let merged = merge(
+            "song",
+            Found::failed(anyhow!("yt down")),
+            Ok(vec![sc_track("sc-1", "Song", "Artist", 200)]),
+        );
+        assert_eq!(merged.tracks.unwrap().len(), 1);
+        assert!(merged.albums.is_err());
 
         assert!(
             merge(
                 "song",
                 Found::failed(anyhow!("yt down")),
-                Found::failed(anyhow!("sc down"))
+                Err(anyhow!("sc down"))
             )
             .is_failed()
         );
@@ -606,7 +575,7 @@ mod tests {
             "宇多田ヒカル",
             258,
         )]);
-        let guest = tracks_only(vec![sc_track("sc-jp", "夜に駆ける", "YOASOBI", 261)]);
+        let guest = Ok(vec![sc_track("sc-jp", "夜に駆ける", "YOASOBI", 261)]);
         assert_eq!(
             merge("hikaru utada", primary, guest).tracks.unwrap().len(),
             2
@@ -615,7 +584,7 @@ mod tests {
         let empty = merge(
             "   ",
             tracks_only(vec![yt_track("yt-1", "One", "A", 180)]),
-            tracks_only(vec![sc_track("sc-1", "Two", "B", 190)]),
+            Ok(vec![sc_track("sc-1", "Two", "B", 190)]),
         )
         .tracks
         .unwrap();

@@ -303,7 +303,7 @@ impl Root {
         let searcher = |cx: &mut Context<Search>| {
             Search::new(session.clone(), library.clone(), io.clone(), cx)
         };
-        let queries = cx.new(|cx| searcher(cx).with_column_previews().with_outside_sources());
+        let queries = cx.new(|cx| searcher(cx).with_outside_sources());
         // The quick search asks on its own, so typing in it leaves the search screen as it was.
         let quick = cx.new(searcher);
         let powerbar = Powerbar::entity(quick, queries.clone(), window, playback.clone(), cx);

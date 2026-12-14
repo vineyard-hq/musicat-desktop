@@ -11,9 +11,9 @@ use music::features::{
     CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, SkipSegments,
 };
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Feed, Genre,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Feed, Found, Genre,
     GenreDetail, HomeFeed, MediaKind, MusicApi, Playlist, PlaylistDetail, RadioSeed, SUGGESTIONS,
-    SavedArtist, SkipSegment, Track, UserProfile, escape,
+    SavedArtist, SearchPart, SkipSegment, Track, UserProfile, escape,
 };
 use tokio::task::JoinSet;
 use ytmusic::YtMusic;
@@ -553,7 +553,27 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        search::tracks(&self.api, query).await
+        search::tracks(&self.api, query, None).await
+    }
+
+    async fn search_with_preview(
+        &self,
+        query: &str,
+        preview: tokio::sync::mpsc::Sender<SearchPart>,
+    ) -> Found {
+        let updates = Some(&preview);
+        let (tracks, albums, playlists, artists) = tokio::join!(
+            search::tracks(&self.api, query, updates),
+            search::preview(self.search_albums(query), updates, SearchPart::Albums),
+            search::preview(self.search_playlists(query), updates, SearchPart::Playlists),
+            search::preview(self.search_artists(query), updates, SearchPart::Artists),
+        );
+        Found {
+            tracks,
+            albums,
+            playlists,
+            artists,
+        }
     }
 
     async fn search_albums(&self, query: &str) -> Result<Vec<Album>> {
