@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Use Listen together with a Musicat account to share playback and a queue, then return to your own queue when you leave.
+- Undo and redo typing in text fields with Ctrl+Z and Ctrl+Y or Ctrl+Shift+Z, or Cmd+Z and Cmd+Shift+Z on macOS.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
@@ -66,6 +67,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
@@ -124,6 +126,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Password fields no longer copy or cut their text to the clipboard.
 - Hide details on Discord now also keeps the title and artist out of the status name.
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.
