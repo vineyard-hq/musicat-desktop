@@ -6,14 +6,24 @@ pub enum NavigationEvent {
     /// The page on show changed. `scroll` is where that page stood when the reader last left it,
     /// for a step back or forward through history, and `None` for a fresh visit, which starts at
     /// the top.
+    /// `left` is the visit the move stepped off, which `Navigation::leave` records the scroll
+    /// of, or `None` when the move replaced it.
     Moved {
         destination: Destination,
         scroll: Option<Pixels>,
+        left: Option<Visit>,
     },
 }
 
+/// One entry of the history, which stays the same while the entry is in the trail. Listeners hear
+/// moves only after the update that made them, so they name the entry they mean by its visit
+/// rather than by its place, which a later move may have changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Visit(u64);
+
 /// One page in the history, and how far down it was scrolled when the reader left it.
 struct Entry {
+    visit: Visit,
     destination: Destination,
     scroll: Pixels,
 }
@@ -21,8 +31,8 @@ struct Entry {
 pub struct Navigation {
     trail: Vec<Entry>,
     at: usize,
-    /// The entry the last move left, which `leave` records the scroll of.
-    left: Option<usize>,
+    /// The visit the next new entry takes.
+    next: u64,
 }
 
 impl EventEmitter<NavigationEvent> for Navigation {}
@@ -30,9 +40,9 @@ impl EventEmitter<NavigationEvent> for Navigation {}
 impl Navigation {
     pub fn new(start: Destination) -> Self {
         Self {
-            trail: vec![Entry::fresh(start)],
+            trail: vec![Entry::fresh(Visit(0), start)],
             at: 0,
-            left: None,
+            next: 1,
         }
     }
 
@@ -40,12 +50,24 @@ impl Navigation {
         self.trail[self.at].destination.clone()
     }
 
-    /// Records how far down the page the last move left was scrolled, so a step back or forward
-    /// to it puts it there again. A move that replaced that page leaves nothing to record.
-    pub fn leave(&mut self, scroll: Pixels) {
-        if let Some(entry) = self.left.take().and_then(|left| self.trail.get_mut(left)) {
+    /// The entry on show now.
+    pub fn visit(&self) -> Visit {
+        self.trail[self.at].visit
+    }
+
+    /// Records how far down the page of `left` was scrolled when the reader left it, so a step
+    /// back or forward to it puts it there again. An entry no longer in the trail is ignored.
+    pub fn leave(&mut self, left: Visit, scroll: Pixels) {
+        if let Some(entry) = self.trail.iter_mut().find(|entry| entry.visit == left) {
             entry.scroll = scroll;
         }
+    }
+
+    /// A new entry for `destination`, which starts at the top.
+    fn entry(&mut self, destination: Destination) -> Entry {
+        let visit = Visit(self.next);
+        self.next += 1;
+        Entry::fresh(visit, destination)
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -66,11 +88,12 @@ impl Navigation {
         self.trail.truncate(self.at + 1);
         let left = match replacing {
             true => {
-                self.trail[self.at] = Entry::fresh(destination);
+                self.trail[self.at] = self.entry(destination);
                 None
             }
             false => {
-                self.trail.push(Entry::fresh(destination));
+                let entry = self.entry(destination);
+                self.trail.push(entry);
                 self.at = self.trail.len() - 1;
                 Some(from)
             }
@@ -92,7 +115,7 @@ impl Navigation {
         if self.current() == destination {
             return;
         }
-        self.trail[self.at] = Entry::fresh(destination);
+        self.trail[self.at] = self.entry(destination);
         self.arrive(None, false, cx);
     }
 
@@ -158,14 +181,16 @@ impl Navigation {
         self.arrive(Some(from), true, cx);
     }
 
-    /// Tells listeners the page changed. `left` is the entry the move stepped off, if it is
-    /// still in the trail, and `restore` whether the page returns to where it was scrolled.
+    /// Tells listeners the page changed. `left` is the place of the entry the move stepped off,
+    /// if it is still in the trail, and `restore` whether the page returns to where it was
+    /// scrolled.
     fn arrive(&mut self, left: Option<usize>, restore: bool, cx: &mut Context<Self>) {
-        self.left = left;
+        let left = left.map(|left| self.trail[left].visit);
         let entry = &self.trail[self.at];
         cx.emit(NavigationEvent::Moved {
             destination: entry.destination.clone(),
             scroll: restore.then_some(entry.scroll),
+            left,
         });
         cx.notify();
     }
@@ -173,8 +198,9 @@ impl Navigation {
 
 impl Entry {
     /// A page visited anew, which starts at the top.
-    fn fresh(destination: Destination) -> Self {
+    fn fresh(visit: Visit, destination: Destination) -> Self {
         Self {
+            visit,
             destination,
             scroll: Pixels::ZERO,
         }
@@ -190,44 +216,77 @@ mod tests {
 
     use super::*;
 
-    /// The scroll every move handed its listeners, in order.
-    type Moves = Rc<RefCell<Vec<Option<Pixels>>>>;
+    /// Stands in for the root view: it keeps how far down each page is scrolled, records the
+    /// scroll every move hands it and, as the root does, saves the page it is leaving.
+    #[derive(Default)]
+    struct Reader {
+        shown: Option<Destination>,
+        scrolled: Vec<(Destination, Pixels)>,
+        moves: Vec<Option<Pixels>>,
+    }
 
-    /// Opens a trail on Home that records the scroll every move hands its listeners.
-    fn trail(cx: &mut TestAppContext) -> (Entity<Navigation>, Moves) {
+    impl Reader {
+        fn scroll(&mut self, page: Destination, at: Pixels) {
+            self.scrolled.retain(|(seen, _)| *seen != page);
+            self.scrolled.push((page, at));
+        }
+
+        fn offset(&self) -> Pixels {
+            self.scrolled
+                .iter()
+                .find(|(page, _)| Some(page) == self.shown.as_ref())
+                .map_or(Pixels::ZERO, |(_, at)| *at)
+        }
+    }
+
+    /// Opens a trail on Home with a reader listening to it.
+    fn trail(cx: &mut TestAppContext) -> (Entity<Navigation>, Rc<RefCell<Reader>>) {
         let navigation = cx.new(|_| Navigation::new(Destination::Home));
-        let moves = Rc::new(RefCell::new(Vec::new()));
-        let heard = moves.clone();
+        let reader = Rc::new(RefCell::new(Reader {
+            shown: Some(Destination::Home),
+            ..Reader::default()
+        }));
+        let heard = reader.clone();
         cx.update(|cx| {
-            cx.subscribe(&navigation, move |_, event: &NavigationEvent, _| {
-                let NavigationEvent::Moved { scroll, .. } = event;
-                heard.borrow_mut().push(*scroll);
-            })
+            cx.subscribe(
+                &navigation,
+                move |navigation, event: &NavigationEvent, cx| {
+                    let NavigationEvent::Moved {
+                        destination,
+                        scroll,
+                        left,
+                    } = event;
+                    let mut reader = heard.borrow_mut();
+                    reader.moves.push(*scroll);
+                    if let Some(left) = *left {
+                        let offset = reader.offset();
+                        navigation.update(cx, |navigation, _| navigation.leave(left, offset));
+                    }
+                    reader.shown = Some(destination.clone());
+                },
+            )
             .detach()
         });
-        (navigation, moves)
+        (navigation, reader)
     }
 
     #[gpui::test]
     fn stepping_through_history_restores_the_scroll_a_fresh_visit_starts_at_the_top(
         cx: &mut TestAppContext,
     ) {
-        let (navigation, moves) = trail(cx);
+        let (navigation, reader) = trail(cx);
         let step = |cx: &mut TestAppContext, f: fn(&mut Navigation, &mut Context<Navigation>)| {
             navigation.update(cx, f);
         };
-        let leave = |cx: &mut TestAppContext, at: Pixels| {
-            navigation.update(cx, |navigation, _| navigation.leave(at));
-        };
+        let scroll = |page: Destination, at: f32| reader.borrow_mut().scroll(page, px(at));
 
         step(cx, |n, cx| n.go(Destination::History, cx));
-        leave(cx, px(120.));
+        scroll(Destination::History, 120.);
         step(cx, |n, cx| n.go(Destination::Releases, cx));
-        leave(cx, px(40.));
+        scroll(Destination::Releases, 40.);
         step(cx, |n, cx| n.back(cx));
-        leave(cx, px(75.));
+        scroll(Destination::History, 75.);
         step(cx, |n, cx| n.forward(cx));
-        leave(cx, px(10.));
         step(cx, |n, cx| n.back(cx));
         step(cx, |n, cx| n.back(cx));
         // a page visited again through a link starts at the top, whatever it was before
@@ -235,14 +294,14 @@ mod tests {
         step(cx, |n, cx| n.replace(Destination::Releases, cx));
 
         assert_eq!(
-            *moves.borrow(),
+            reader.borrow().moves,
             vec![
                 None,
                 None,
+                Some(px(120.)),
                 Some(px(40.)),
                 Some(px(75.)),
-                Some(px(10.)),
-                Some(px(120.)),
+                Some(Pixels::ZERO),
                 None,
                 None,
             ]
@@ -250,14 +309,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn two_moves_in_one_update_save_each_page_to_its_own_entry(cx: &mut TestAppContext) {
+        let (navigation, reader) = trail(cx);
+        reader.borrow_mut().scroll(Destination::Home, px(30.));
+        // listeners hear both moves only once the update is over
+        navigation.update(cx, |n, cx| {
+            n.go(Destination::History, cx);
+            n.go(Destination::Releases, cx);
+        });
+        navigation.update(cx, |n, cx| n.back(cx));
+        navigation.update(cx, |n, cx| n.back(cx));
+        assert_eq!(
+            reader.borrow().moves[2..],
+            [Some(Pixels::ZERO), Some(px(30.))]
+        );
+    }
+
+    #[gpui::test]
     fn a_replaced_page_keeps_no_scroll(cx: &mut TestAppContext) {
-        let (navigation, moves) = trail(cx);
+        let (navigation, reader) = trail(cx);
         navigation.update(cx, |n, cx| n.go(Destination::History, cx));
+        reader.borrow_mut().scroll(Destination::History, px(300.));
+        // the move replaces History, so nothing of it is saved
         navigation.update(cx, |n, cx| n.replace(Destination::Releases, cx));
-        // nothing is left to record, so the entry under Releases keeps its fresh top
-        navigation.update(cx, |n, _| n.leave(px(300.)));
         navigation.update(cx, |n, cx| n.go(Destination::Search, cx));
         navigation.update(cx, |n, cx| n.back(cx));
-        assert_eq!(moves.borrow().last(), Some(&Some(Pixels::ZERO)));
+        assert_eq!(reader.borrow().moves.last(), Some(&Some(Pixels::ZERO)));
     }
 }
