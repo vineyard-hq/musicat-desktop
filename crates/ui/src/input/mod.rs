@@ -644,6 +644,31 @@ impl Input {
         }
     }
 
+    /// The motion to the word before the caret. A masked field is one word throughout, so where
+    /// its hidden text has spaces or punctuation never shows in where the caret stops.
+    fn word_back(&self) -> Motion {
+        match self.masked {
+            true => |_, _| 0,
+            false => previous_word,
+        }
+    }
+
+    /// The motion past the word after the caret, or to the end of a masked field.
+    fn word_forward(&self) -> Motion {
+        match self.masked {
+            true => |text, _| text.len(),
+            false => next_word,
+        }
+    }
+
+    /// The word a double click at `offset` selects, or everything in a masked field.
+    fn word(&self, offset: usize) -> Range<usize> {
+        match self.masked {
+            true => 0..self.content.len(),
+            false => word_at(&self.content, offset),
+        }
+    }
+
     fn step(&mut self, motion: Motion, backward: bool, cx: &mut Context<Self>) {
         let offset = match (self.selected_range.is_empty(), backward) {
             (true, _) => motion(&self.content, self.cursor()),
@@ -715,15 +740,15 @@ impl Input {
 
     fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
         match self.right_to_left() {
-            true => self.step(next_word, false, cx),
-            false => self.step(previous_word, true, cx),
+            true => self.step(self.word_forward(), false, cx),
+            false => self.step(self.word_back(), true, cx),
         }
     }
 
     fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
         match self.right_to_left() {
-            true => self.step(previous_word, true, cx),
-            false => self.step(next_word, false, cx),
+            true => self.step(self.word_back(), true, cx),
+            false => self.step(self.word_forward(), false, cx),
         }
     }
 
@@ -745,16 +770,16 @@ impl Input {
 
     fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
         let motion: Motion = match self.right_to_left() {
-            true => next_word,
-            false => previous_word,
+            true => self.word_forward(),
+            false => self.word_back(),
         };
         self.extend(motion, cx);
     }
 
     fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
         let motion: Motion = match self.right_to_left() {
-            true => previous_word,
-            false => next_word,
+            true => self.word_back(),
+            false => self.word_forward(),
         };
         self.extend(motion, cx);
     }
@@ -807,11 +832,11 @@ impl Input {
     }
 
     fn backspace_word(&mut self, _: &BackspaceWord, window: &mut Window, cx: &mut Context<Self>) {
-        self.erase(previous_word, window, cx);
+        self.erase(self.word_back(), window, cx);
     }
 
     fn delete_word(&mut self, _: &DeleteWord, window: &mut Window, cx: &mut Context<Self>) {
-        self.erase(next_word, window, cx);
+        self.erase(self.word_forward(), window, cx);
     }
 
     /// Erases from the caret back to the start of the field (`cmd-backspace` on macOS).
@@ -889,14 +914,14 @@ impl Input {
     }
 
     fn select_word(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let word = word_at(&self.content, offset);
+        let word = self.word(offset);
         self.selected_word = Some(word.clone());
         self.move_to(word.start, cx);
         self.select_to(word.end, cx);
     }
 
     fn select_words(&mut self, anchor: Range<usize>, offset: usize, cx: &mut Context<Self>) {
-        let hovered = word_at(&self.content, offset);
+        let hovered = self.word(offset);
         self.selected_range = hovered.start.min(anchor.start)..hovered.end.max(anchor.end);
         self.selection_reversed = offset < anchor.start;
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1175,6 +1200,8 @@ impl EntityInputHandler for Input {
         cx: &mut Context<Self>,
     ) {
         if self.marked_range.is_none() && self.composing.is_none() {
+            // a composition the input method later drops must not leave the typing run open
+            self.history.seal();
             self.composing = Some(self.snapshot());
         }
         let range = self.edited_range(range_utf16.as_ref());
