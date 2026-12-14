@@ -129,7 +129,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Password fields no longer copy or cut their text to the clipboard.
 - Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
-- `sonora play <file>` and `sonora add <file>` start Musicat with the file when it is not running.
+- `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.
 - Hide details on Discord now also keeps the title and artist out of the status name.
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.

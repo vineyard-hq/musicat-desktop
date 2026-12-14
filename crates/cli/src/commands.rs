@@ -65,20 +65,19 @@ impl Request {
         matches!(self, Self::Watch(_))
     }
 
-    /// The files and links a fresh Musicat can open in place of this request when none runs,
-    /// the way `sonora <items>` does. Only `play` and `add` with files or links qualify, since a
-    /// search needs a running provider and every other request a running player.
+    /// The files a fresh Musicat opens in place of this request when none runs, the way
+    /// `sonora <files>` does. Only `sonora play <files>` qualifies: a link, a search or `add`
+    /// needs the running player's queue. A path that cannot be carried as text without loss
+    /// does not qualify either, since the launch hands its items over as text.
     pub fn launches(&self) -> Option<Vec<String>> {
-        let (Self::Queue(QueueCommand::Play(items)) | Self::Queue(QueueCommand::Add(items))) = self
-        else {
+        let Self::Queue(QueueCommand::Play(items)) = self else {
             return None;
         };
         let opened = items
             .iter()
             .map(|item| match item {
-                Item::Link(link) => Some(link.clone()),
-                Item::Path(path) => Some(path.to_string_lossy().into_owned()),
-                Item::Search { .. } | Item::Local { .. } => None,
+                Item::Path(path) => path.to_str().map(str::to_owned),
+                Item::Link(_) | Item::Search { .. } | Item::Local { .. } => None,
             })
             .collect::<Option<Vec<_>>>()?;
         (!opened.is_empty()).then_some(opened)
