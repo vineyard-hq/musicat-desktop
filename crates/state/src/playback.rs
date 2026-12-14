@@ -4097,7 +4097,7 @@ impl Playback {
                 {
                     if songs.is_empty() && unanswered {
                         // Not knowing is not running dry: wait and ask about the same page again.
-                        let Some(delay) = station::unanswered_retry(tries) else {
+                        let Some(delay) = station::start_unanswered_retry(tries) else {
                             log::warn!("playback: the radio's first page stayed unanswered");
                             return this.unavailable_radio(None, cx);
                         };

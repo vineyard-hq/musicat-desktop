@@ -115,7 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.
-- Starting a radio during a short outage of the music video check waits for it instead of saying nothing is available.
+- Starting a radio during a short outage of the music video check waits up to about 15 seconds for it instead of saying nothing is available.
 - Your own YouTube Music uploads in playlists, albums and Liked Songs now play your own file instead of a public recording with the same name.
 - Undoing a move, moving a song, quitting or signing out no longer loses or brings back playlist songs, and liked songs and new or deleted playlists stay put while the library refreshes.
 - Saving the tags of a local file no longer risks emptying it if the computer loses power right after, except for a file with several hard links or one another account owns.
