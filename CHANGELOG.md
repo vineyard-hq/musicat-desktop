@@ -68,6 +68,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
+- History, and the listening history of the service you play from, now count a song only once it has played as long as a scrobble needs, so skipped songs leave no entry.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
@@ -127,6 +128,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Password fields no longer copy or cut their text to the clipboard.
+- A restored queue shows right away when Musicat starts signed in, and comes back even if the first check of its songs fails.
+- Restarting partway through a long playlist keeps the whole queue, and turning shuffle off afterwards returns to the playlist's own order.
 - Hide details on Discord now also keeps the title and artist out of the status name.
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.
