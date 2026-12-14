@@ -716,6 +716,15 @@ struct SeekGate(Arc<Mutex<SeekState>>);
 struct SeekState {
     issued: u64,
     interrupter: Option<Interrupter>,
+    /// Whether the audio thread is in a read of the active decoder, which can wait on the
+    /// network.
+    reading: bool,
+    /// Whether a pause has been sent that the audio thread has not taken yet. No read starts
+    /// meanwhile, so the pause cannot be stuck behind one.
+    pausing: bool,
+    /// Whether a pause interrupted the active decoder in a read. It reopens where it stopped
+    /// once playback resumes, unless a seek, stop or load replaces it first.
+    paused: bool,
 }
 
 /// A provider opens a fresh track. A seek on an interruptible decoder must use the
@@ -736,6 +745,7 @@ impl SeekGate {
     ) -> u64 {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.issued += 1;
+        state.paused = false;
         let seq = state.issued;
         let job = make(seq);
         if matches!(job, Job::Stop | Job::Seek { .. }) {
@@ -746,6 +756,77 @@ impl SeekGate {
             interrupter.interrupt();
         }
         seq
+    }
+
+    /// Sends a pause. A read of the active decoder that may be waiting on the network is
+    /// interrupted, so the output pauses at once rather than once the bytes come, and the decoder
+    /// is marked to reopen where it stopped on resume. What is already queued stays queued.
+    fn pause<F: Fetch>(&self, jobs: &std::sync::mpsc::Sender<Job<F>>) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.send(Job::Pause).ok();
+        state.pausing = true;
+        if !state.reading {
+            return;
+        }
+        if let Some(interrupter) = &state.interrupter {
+            interrupter.interrupt();
+            state.paused = true;
+        }
+    }
+
+    /// Records that the audio thread has taken a pause.
+    fn pause_taken(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pausing = false;
+    }
+
+    /// Starts a read of the active decoder that a pause may interrupt. `false` while a pause is
+    /// on its way, which the audio thread takes first.
+    fn begin_read(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.pausing {
+            return false;
+        }
+        state.reading = true;
+        true
+    }
+
+    /// Ends a read begun by [`begin_read`](Self::begin_read).
+    fn end_read(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reading = false;
+    }
+
+    /// Whether the active decoder was interrupted by a pause and can reopen where it stopped.
+    fn resumable(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.paused && !state.pausing
+    }
+
+    /// Starts reopening a decoder a pause interrupted, as a read another pause may interrupt in
+    /// turn. Answers the seek to open it with and the last command's sequence, or `None` when
+    /// nothing is to be reopened or a pause is on its way.
+    fn begin_resume(&self) -> Option<(PreparedSeek, u64)> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.paused || state.pausing {
+            return None;
+        }
+        let seek = state.interrupter.as_ref()?.prepare_seek();
+        state.paused = false;
+        state.reading = true;
+        Some((seek, state.issued))
+    }
+
+    /// Ends a reopen begun by [`begin_resume`](Self::begin_resume). Answers whether a failed
+    /// reopen failed on its own, rather than because a pause, seek, stop or load interrupted it.
+    fn end_resume(&self, seq: u64, failed: bool) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.reading = false;
+        failed && state.issued == seq && !state.paused
     }
 
     /// Arm only the generation this job opened. An older decoder must never rearm a cue
@@ -1354,7 +1435,7 @@ async fn dispatch<F: Fetch>(
                     Command::Pause => {
                         wanted = false;
                         announcing = announcing.map(paused_now);
-                        jobs.send(Job::Pause).ok();
+                        seek_gate.pause(&jobs);
                     }
                     Command::Stop => {
                         sought = None;
@@ -1727,6 +1808,10 @@ struct Playing<F: Fetch> {
     /// Where in the track decoding started: the open, or the last seek.
     base: Duration,
 
+    /// How many frames the decoder has handed over since `base`, which is where it reopens
+    /// after a pause interrupted it.
+    decoded: u64,
+
     /// Samples queued before this track's first one. On a gapless join the one before it is
     /// still being heard, so its own position only starts once the count passes this. The end
     /// of that one may still be in the resampler then, so this counts what it will add too.
@@ -1786,6 +1871,7 @@ impl<F: Fetch> Playing<F> {
             loaded,
             source,
             base,
+            decoded: 0,
             offset,
             gain,
         };
@@ -1845,7 +1931,25 @@ impl<F: Fetch> Playing<F> {
     fn take(&mut self, frames: usize, samples: Vec<f32>) -> Read {
         let wanted = self.samples(frames);
         let samples = self.source.take(wanted, self.gain, samples);
-        Read::classify(samples, self.source.is_interrupted(), self.source.error())
+        let read = Read::classify(samples, self.source.is_interrupted(), self.source.error());
+        if let Read::Samples(samples) = &read {
+            self.decoded += (samples.len() / usize::from(self.channels).max(1)) as u64;
+        }
+        read
+    }
+
+    /// Opens the decoder again through `seek` at the frame after the last one it handed over,
+    /// once a pause interrupted it. Where its samples land is unchanged, so the queue carries on
+    /// with nothing skipped or played twice.
+    fn reopen(&mut self, seek: PreparedSeek) -> Result<()> {
+        let at = self.base + frames_to_time(self.decoded, self.rate);
+        let source = seek.open(at)?;
+        ensure!(
+            source.channels() == self.channels && source.sample_rate() == self.rate,
+            "the track changed format when it reopened"
+        );
+        self.source = source;
+        Ok(())
     }
 }
 
@@ -1970,6 +2074,8 @@ fn audio_loop<F: Fetch>(
     let mut reported_at = Instant::now();
     // The job found behind a run of seeks, which goes next.
     let mut stashed: Option<Job<F>> = None;
+    // A read held back for a pause on its way, so the loop waits for that job rather than spin.
+    let mut read_held = false;
 
     loop {
         // anything but decoding means waiting for work rather than spinning: no
@@ -1980,7 +2086,9 @@ fn audio_loop<F: Fetch>(
             || paced.full()
             || current
                 .as_ref()
-                .is_some_and(|held| held.source.is_interrupted());
+                .is_some_and(|held| held.source.is_interrupted() && !seek_gate.resumable())
+            || read_held;
+        read_held = false;
         let has_track = current.is_some() || joining.is_some();
         let deferred = ready_control(&mut pending_control, has_track, &cue);
         let job = match (deferred.or_else(|| stashed.take()), idle) {
@@ -2240,6 +2348,7 @@ fn audio_loop<F: Fetch>(
                     playing = has_track;
                 }
                 Job::Pause => {
+                    seek_gate.pause_taken();
                     let has_track = current.is_some() || joining.is_some();
                     if defer_control(pending_start.is_some(), has_track, &cue) {
                         pending_control = Some(Job::Pause);
@@ -2386,6 +2495,7 @@ fn audio_loop<F: Fetch>(
                                 log::warn!("playback: cannot seek {}", logged(&held.id));
                             }
                             held.base = position;
+                            held.decoded = 0;
                             held.offset = 0;
                         }
                     }
@@ -2414,11 +2524,37 @@ fn audio_loop<F: Fetch>(
             continue;
         }
 
-        let buffer = paced.buffer(held.samples(CHUNK));
-        let samples = match held.take(CHUNK, buffer) {
+        let read = match held.source.is_interrupted() {
+            // A pause interrupted this decoder while it waited on the network, and playback has
+            // resumed: it reopens where it stopped. A pause, seek, stop or load meanwhile
+            // interrupts the reopen too, and leaves the decoder as it was for that job.
+            true => {
+                let Some((seek, seq)) = seek_gate.begin_resume() else {
+                    read_held = true;
+                    continue;
+                };
+                let reopened = held.reopen(seek);
+                if !seek_gate.end_resume(seq, reopened.is_err()) {
+                    continue;
+                }
+                let Err(error) = reopened else { continue };
+                Read::Finished(Some(format!("{error:#}")))
+            }
+            false => {
+                if !seek_gate.begin_read() {
+                    read_held = true;
+                    continue;
+                }
+                let buffer = paced.buffer(held.samples(CHUNK));
+                let read = held.take(CHUNK, buffer);
+                seek_gate.end_read();
+                read
+            }
+        };
+        let samples = match read {
             Read::Samples(samples) => samples,
-            // A seek or stop interrupted this read; keep `current` intact and wait for its job
-            // rather than treating the interrupted read as the end of the track.
+            // A seek, stop or pause interrupted this read; keep `current` intact and wait for its
+            // job rather than treating the interrupted read as the end of the track.
             Read::Interrupted => continue,
             Read::Finished(error) => {
                 if cue.cleared() {
@@ -2731,6 +2867,13 @@ fn latest_seek<F: Fetch>(
         log::debug!("playback: merged {merged} queued seek(s) into one to {position:?}");
     }
     (position, seq)
+}
+
+/// How long `frames` frames last at `rate`, rounded up to the nanosecond, so a decoder placed
+/// there lands on the frame after the last one counted rather than one before it.
+fn frames_to_time(frames: u64, rate: u32) -> Duration {
+    let nanos = (u128::from(frames) * 1_000_000_000).div_ceil(u128::from(rate.max(1)));
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
 /// The gain a track plays at: unity with normalisation off or no loudness known, and otherwise
@@ -4446,5 +4589,59 @@ mod tests {
             .expect("the follower's open was never interrupted");
         assert!(!opened);
         assert_eq!(queued, Some(TrackId::from("next")));
+    }
+
+    /// A pause while the decoder waits on the network interrupts that read, so the output pauses
+    /// at once, and marks the decoder to reopen where it stopped. A pause with no read in flight
+    /// interrupts nothing, and a seek during the reopen takes it over rather than failing the
+    /// track.
+    #[tokio::test]
+    async fn a_pause_interrupts_a_read_waiting_on_the_network() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        let (jobs, job_rx) = channel::<Job<GatedFetch>>();
+        let download = sound::stream::Stream::pulling(Stalled, None, sound::stream::Plain);
+        let interrupter = Interrupter::Progressive(Arc::new(sound::decode::Progressive::new(
+            "test",
+            Duration::from_secs(10),
+            download,
+            None,
+        )));
+        gate.set(Some(interrupter.clone()));
+
+        gate.pause(&jobs);
+        assert!(matches!(job_rx.try_recv(), Ok(Job::Pause)));
+        assert!(!gate.begin_read(), "a read waits for the pause on its way");
+        gate.pause_taken();
+        assert!(!gate.resumable());
+
+        assert!(gate.begin_read());
+        let seek = interrupter.prepare_seek();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            done_tx.send(seek.open(Duration::ZERO).is_err()).ok();
+        });
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        gate.pause(&jobs);
+        assert!(
+            done_rx
+                .recv_timeout(PATIENCE)
+                .expect("the pause never interrupted the read")
+        );
+        gate.end_read();
+        assert!(!gate.resumable(), "the pause has not been taken yet");
+        gate.pause_taken();
+        assert!(gate.resumable());
+
+        let (_, seq) = gate.begin_resume().expect("the paused decoder reopens");
+        assert!(!gate.resumable());
+        gate.issue(&cue, &jobs, |seq| Job::Seek {
+            position: Duration::ZERO,
+            seq,
+        });
+        assert!(!gate.end_resume(seq, true));
     }
 }
