@@ -88,8 +88,13 @@ pub(crate) enum Op {
     Reorder {
         entries: Vec<String>,
     },
+    /// Replaces the collection after the queue. `from` names the entry it was built for, so a
+    /// refresh that raced another member's start is refused as stale rather than replacing the
+    /// new song's collection.
     Context {
         tracks: Vec<WireTrack>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
 }
 
@@ -210,7 +215,8 @@ impl From<WireMember> for Member {
 }
 
 /// The room at one revision. In an update, `queue` and `context` are absent when unchanged and
-/// `tracks` holds only new entries.
+/// `tracks` holds only new entries; in `joined` and `snapshot` both are always there, as
+/// [`State::is_whole`] checks.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct State {
     pub revision: u64,
@@ -224,6 +230,14 @@ pub(crate) struct State {
     pub context: Option<Vec<String>>,
     #[serde(default)]
     pub tracks: Vec<WireEntry>,
+}
+
+impl State {
+    /// Whether this state lists the whole room, as `joined` and `snapshot` have to. One that
+    /// leaves out the queue or the collection cannot stand for the room.
+    pub fn is_whole(&self) -> bool {
+        self.queue.is_some() && self.context.is_some()
+    }
 }
 
 /// A place in the room: its stable id, who put it there, and the song.
@@ -469,6 +483,16 @@ mod tests {
             }),
             after
         );
+        assert_eq!(
+            written(&Request::Command {
+                id: 7,
+                op: Op::Context {
+                    tracks: vec![],
+                    from: None,
+                },
+            }),
+            find("command", Some("context"))
+        );
         for kind in ["resync", "leave", "end"] {
             let request = match kind {
                 "resync" => Request::Resync,
@@ -533,6 +557,25 @@ mod tests {
             let text = serde_json::to_string(&request).unwrap();
             assert!(text.len() <= limit("request"), "{} bytes", text.len());
         }
+    }
+
+    /// The room a server sends whole lists its queue and collection, even when empty, and one
+    /// that leaves either out cannot stand for the room.
+    #[test]
+    fn a_whole_room_lists_every_list() {
+        for reply in contract()["replies"].as_array().unwrap() {
+            if let Ok(Reply::Joined { state, .. } | Reply::Snapshot { state }) =
+                serde_json::from_value::<Reply>(reply.clone())
+            {
+                assert!(state.is_whole(), "{reply}");
+            }
+        }
+        let partial: State = serde_json::from_value(serde_json::json!({
+            "revision": 1, "current": null, "playing": false, "position": 0, "at": 0,
+            "queue": [],
+        }))
+        .unwrap();
+        assert!(!partial.is_whole());
     }
 
     /// A member's name and picture are checked as they are read, whatever the server sent.

@@ -3,22 +3,27 @@
 //! listener's own queue for good, and cross-device sync would hand them to the account's other
 //! devices as if the listener had chosen them.
 
-use std::collections::HashMap;
+use std::time::Duration;
 
 use gpui::Context;
+use logic::queue::Order;
+use music::TrackId;
 
-use super::{Intent, Lane, Playback};
-use crate::queue::Resume;
+use super::{Intent, Lane, Playback, PlaybackState};
+use crate::Origin;
 
 /// The listener's own queue and place in it, as they were when a session started.
 pub(crate) struct Hold {
-    resume: Option<Resume>,
+    /// The whole queue: history, suggestions and every upcoming song, beyond what a queue saved
+    /// for the next launch keeps.
+    order: Order<Origin>,
+    position: Duration,
     /// The provider and account the queue belongs to. It comes back only to them.
     owner: Owner,
 }
 
 /// The provider and account playback here belongs to.
-type Owner = (Option<&'static str>, Option<String>);
+pub(super) type Owner = (Option<&'static str>, Option<String>);
 
 impl Playback {
     /// Whether a listen together session drives playback here, which keeps cross-device sync
@@ -34,18 +39,17 @@ impl Playback {
     /// be shared by a later skip or pause.
     pub(crate) fn begin_together(&mut self, clear: bool, cx: &mut Context<Self>) -> Hold {
         let position = self.live_position();
-        let resume = self.queue.read(cx).record(cx).map(|resume| Resume {
-            position: position.as_secs_f32(),
-            ..resume
-        });
+        let order = self.queue.read(cx).hold();
         self.together = true;
+        self.together_deleted.clear();
         self.queue.update(cx, |queue, _| queue.hold_saving(true));
         self.clear_sync(cx);
         if clear {
             self.idle(cx);
         }
         Hold {
-            resume,
+            order,
+            position,
             owner: self.owner(cx),
         }
     }
@@ -64,18 +68,55 @@ impl Playback {
         self.together = false;
         self.queue.update(cx, |queue, _| queue.hold_saving(false));
         let owner = self.owner(cx);
+        let deleted = std::mem::take(&mut self.together_deleted);
         match hold.filter(|hold| hold_returns(&hold.owner, &owner)) {
-            Some(Hold {
-                resume: Some(resume),
-                ..
-            }) => self.take_up(resume, HashMap::new(), cx),
-            Some(_) => {}
+            Some(hold) => self.take_back(hold, &deleted, cx),
             // after a switch, the provider signed in now picks up its own saved queue
             None if owner.1.is_some() => self.adopt(cx),
             None => {}
         }
         cx.notify();
         self.on_sync_session_change(cx);
+    }
+
+    /// Notes local files the owner `owner` confirmed deleted while a session plays here, so the
+    /// queue put aside comes back without them.
+    pub(super) fn deleted_together(&mut self, owner: Owner, ids: &[TrackId]) {
+        if self.together && !ids.is_empty() {
+            self.together_deleted.push((owner, ids.to_vec()));
+        }
+    }
+
+    /// Puts `hold` back paused where it was, without the files its owner deleted meanwhile.
+    fn take_back(&mut self, hold: Hold, deleted: &[(Owner, Vec<TrackId>)], cx: &mut Context<Self>) {
+        let mut order = hold.order;
+        let current = order.current_uid().map(str::to_owned);
+        for (_, ids) in deleted.iter().filter(|(owner, _)| *owner == hold.owner) {
+            order.remove_tracks(ids);
+        }
+        // a song that went with its file leaves the next one to start from its beginning
+        let at = match order.current_uid() == current.as_deref() {
+            true => hold.position,
+            false => Duration::ZERO,
+        };
+        let include_videos = self.include_music_videos;
+        let revived = self.queue.update(cx, |queue, cx| {
+            queue.take_back(order, cx);
+            if !include_videos {
+                queue.filter_radio(cx);
+            }
+            queue.current().cloned()
+        });
+        let Some(track) = revived else {
+            return;
+        };
+        self.track = Some(track);
+        self.state = PlaybackState::Paused;
+        self.position = at;
+        self.clock.reset(at, false);
+        self.stored = at;
+        self.resume_at = Some(at);
+        self.prepare_resume(cx);
     }
 
     fn owner(&self, cx: &Context<Self>) -> Owner {
@@ -103,9 +144,7 @@ impl Playback {
                 engine.stop();
             }
         }
-        self.queue.update(cx, |queue, cx| {
-            queue.reset(cx);
-        });
+        self.queue.update(cx, |queue, cx| queue.empty(cx));
         cx.notify();
     }
 }

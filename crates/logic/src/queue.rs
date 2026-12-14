@@ -609,6 +609,7 @@ fn unknown<O>(upcoming: &mut VecDeque<Entry<O>>, source: &[Entry<O>]) -> Vec<Ent
 /// `source` keeps only the original collection order for reset and unshuffle. Every edit that
 /// changes the order moves [`Order::revision`] on, which is how an owner learns to redraw and
 /// save.
+#[derive(Clone)]
 pub struct Order<O> {
     past: Vec<Entry<O>>,
     current: Option<Entry<O>>,
@@ -832,6 +833,23 @@ impl<O: Clone + PartialEq> Order<O> {
         self.upcoming
             .retain(|entry| entry.kind != QueueKind::Suggested);
         before != self.upcoming.len()
+    }
+
+    /// Puts `held`, an earlier copy of this order, back whole: history, suggestions and every
+    /// upcoming song, beyond what a saved queue keeps. Shuffle stays as it is set now, and the
+    /// counters move on from this order's, so whoever watches them sees the change.
+    pub fn take_back(&mut self, held: Self) {
+        let shuffle = self.shuffle;
+        let revision = self.revision;
+        let generation = self.generation;
+        let suggested = self.suggested;
+        *self = held;
+        self.shuffle = shuffle;
+        self.revision = revision;
+        self.generation = generation;
+        self.suggested = suggested.wrapping_add(1);
+        self.bump_generation();
+        self.changed();
     }
 
     /// Clear the entire queue when switching accounts.
@@ -2030,6 +2048,25 @@ mod tests {
             duration: Duration::from_secs(180),
             ..Default::default()
         }
+    }
+
+    /// An order taken back is the one held whole, past what a saved queue keeps, and reads as a
+    /// change to whoever watches the one it replaces.
+    #[test]
+    fn an_order_taken_back_is_whole() {
+        let mut order = super::Order::new(false);
+        let tracks: Vec<Track> = (0..240).map(|n| track(&format!("t{n}"))).collect();
+        order.start(tracks, 30, Some("album"));
+        order.suggest(vec![track("s1"), track("s2")], "radio");
+        let held = order.clone();
+        order.empty();
+        let (revision, generation) = (order.revision(), order.generation());
+        order.take_back(held);
+        assert_eq!(order.past().len(), 30);
+        assert_eq!(order.current().unwrap().name, "t30");
+        assert_eq!(order.upcoming().len(), 209 + 2);
+        assert_eq!(order.similar().count(), 2);
+        assert!(order.revision() != revision && order.generation() != generation);
     }
 
     #[test]

@@ -1358,6 +1358,9 @@ pub struct Playback {
     sync: sync::SyncState,
     /// Whether a listen together session drives playback, which keeps cross-device sync out.
     together: bool,
+    /// Local files confirmed deleted while a session played, with the owner they were deleted
+    /// for, so the queue put aside comes back without them.
+    together_deleted: Vec<(together::Owner, Vec<TrackId>)>,
     /// Bumped on every sign-out so ambiguous deletion owners never carry across sessions.
     deletion_generation: u64,
     /// Owner carried across a sign-out whose queue retained local rows, cleared once the queue
@@ -1712,6 +1715,7 @@ impl Playback {
             lead_in: None,
             sync: sync::SyncState::new(playback_sync),
             together: false,
+            together_deleted: Vec::new(),
             deletion_generation: 0,
             retained_owner: None,
             current_owner,
@@ -4340,6 +4344,7 @@ impl Playback {
             self.settings.update(cx, |settings, cx| {
                 settings.remove_deleted_from_resume(provider, account, missing, cx);
             });
+            self.deleted_together((Some(provider), Some(account.to_owned())), missing);
         }
         if *owner != self.current_owner {
             return;

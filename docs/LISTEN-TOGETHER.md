@@ -22,7 +22,9 @@ it. An API without a listen together server, or an older one, never shows the co
    `join`. The server knows the app only as the Musicat account the ticket names.
 3. Every reconnect takes a fresh ticket; the server accepts each one once. A ticket goes only to a
    `wss://` address, or `ws://` on this computer (`ListenTicket::safe_url`), and one that comes
-   back after another account signed in is dropped.
+   back after another account signed in is dropped. A link let go of while it connects, as on
+   signing out, sends neither the ticket nor `create` or `join`; one let go of after that sends a
+   `leave` behind them.
 
 In a debug build, `MUSICAT_LISTEN_TOGETHER_URL` points the link at another server, such as one run
 locally. The ticket still comes from the API, so that server needs the API's secret.
@@ -34,12 +36,22 @@ into commands named by the room's entry ids (`start`, `advance`, `set`, `enqueue
 `reorder`, `context`), so a pause is one small command and two listeners queueing at once both
 keep their songs. Nothing more goes out until every command is answered. A `rejected` command, or
 a change someone else made meanwhile, puts playback here back to the room once the answers are
-in, and so does a room the commands left otherwise than this app meant. A song queued between
+in, and so does a room the commands left otherwise than this app meant. Songs the listener queued
+or took out while the answers were on their way are queued or taken out again on the room as it
+is then, and go out next. Skipping to the next copy of the song playing moves the room to that
+entry, and a `context` names the entry it was built for, so one racing another member's start is
+refused as stale. With more than 100 songs queued here, the room's entries past what it takes are
+never taken out, and a song the full room refuses says so. A song queued between
 two others names the entry it follows, and more songs than one command carries go in parts that
 land in order. A file or station playing here never pauses or seeks the room's song, while the
 room's last song playing out here moves the room on. A skipped revision asks for the whole room
-again, and a command unanswered for ten seconds
-drops the link, which reconnects to the room as it stands.
+again, and a command unanswered for ten seconds drops the link, which reconnects to the room as
+it stands. A `joined` or `snapshot` that leaves out the queue or the collection is not taken
+over the room held here; the link reconnects instead.
+
+A command that was on its way when the link dropped may or may not have been applied, and the
+server keeps no record of it, so it is never sent again: the app takes the room from `joined` as
+it stands and changes it from there.
 
 Only the host says that a song played out, or while the host is away, the first member still
 connected. The server refuses a second announcement of the same end as stale.
@@ -52,8 +64,10 @@ connected. The server refuses a second announcement of the same end as stale.
 - While in a session the listener's own queue and place are put aside, the queue is not saved for
   the next launch, and cross-device playback sync neither reads nor writes.
 - Leaving, being removed, or the session ending stops the session's songs, calls off whatever was
-  under way for them, and brings the listener's own queue back, paused where it was, to the
-  account and provider it was taken from. After a switch to the session's provider, that
+  under way for them, and brings the listener's own queue back whole, history and suggestions
+  included, paused where it was, to the account and provider it was taken from. Local files that
+  account deleted meanwhile stay out of it. An Undo on a queue toast from before joining or
+  leaving does nothing afterwards. After a switch to the session's provider, that
   provider's own saved queue comes back instead. Cross-device sync then starts over from the
   server.
 - Signing out leaves the session, and drops a start or join on its way, without bringing the
@@ -70,12 +84,20 @@ credentials. Members' names and pictures are checked the same way as they are re
 carries at most 24 songs and fits in the server's 128 KiB frame; the link reads frames up to
 1 MiB, which a whole room of the longest songs with a full session fits in. The contract names
 these limits for both sides. The link's channels are bounded, and a server silent for 20 seconds
-or a write taking 10 counts as a lost connection, retried eight times with growing waits. A leave
-or end the app sends while letting go of the link still goes out, within two seconds.
+or a write taking 10 counts as a lost connection, retried eight times with growing waits. Leave,
+end, kick and resync go on a lane of their own, ahead of commands backed up behind a slow write.
 
-Where the provider's artwork is private, the app reads its own copy of each song for the cover,
-the current one first and the rest 25 at a time. The current song waits at most two seconds for
-it and then plays without a cover until it comes. A read that failed is tried again after a wait
+Leaving is best effort. A leave the app sends while letting go of the link, as on leaving, signing
+out, quitting or joining another session, goes out once any write under way finishes and within
+two seconds after; if it never arrives, the server frees the seat after its minute of grace.
+Ending is confirmed: the host's session stays until the server answers `ended`, an end asked for
+while the link is down goes out once it is back, and one unanswered for ten seconds reconnects and
+is sent again, until the session ends, the server refuses it, or the connection is given up.
+
+The app reads its own copy of each song, the current one first and the rest 25 at a time, for the
+album and artists to link to and, where the provider's artwork is private, the cover. Only there
+does the current song wait for it, at most two seconds, and then play without a cover until it
+comes. A read that failed is tried again after a wait
 that grows with each failure, and copies are kept only for songs the room still holds.
 
 ## Checking against the server

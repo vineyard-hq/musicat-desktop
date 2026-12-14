@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{SinkExt as _, StreamExt as _};
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
+use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -31,6 +32,9 @@ const WRITE: Duration = Duration::from_secs(10);
 /// How many requests and how many replies may wait at once.
 const REQUESTS: usize = 64;
 const REPLIES: usize = 256;
+/// How many leaves, ends, kicks and resyncs may wait at once. They have a lane of their own, so
+/// commands backed up behind a stalled write never crowd them out.
+const CONTROL: usize = 8;
 /// The largest frame read from the server, as the shared contract names it. A whole room of the
 /// longest songs with a full session of members fits in it.
 pub(super) const MAX_FRAME: usize = 1 << 20;
@@ -45,9 +49,22 @@ pub(crate) enum Heard {
     Lost,
 }
 
-/// An open link. Dropping it closes the socket once the requests already sent are written.
+/// An open link. Dropping it closes the socket once the requests already sent are written, and
+/// a link dropped before it connected sends nothing at all.
 pub(crate) struct Link {
     requests: Sender<Request>,
+    control: Sender<Request>,
+    /// Dropped with the link, which tells a connection still being made to give up.
+    _alive: oneshot::Sender<()>,
+    /// Answers once the connection is done with, its last requests written or given up on.
+    finished: oneshot::Receiver<()>,
+}
+
+/// The channels the connection reads from and writes to.
+struct Lanes {
+    outgoing: Receiver<Request>,
+    control: Receiver<Request>,
+    heard: Sender<Heard>,
 }
 
 impl Link {
@@ -56,20 +73,52 @@ impl Link {
     /// goes.
     pub fn open(io: &Io, url: String, ticket: String, first: Request) -> (Self, Receiver<Heard>) {
         let (requests, outgoing) = mpsc::channel(REQUESTS);
+        let (control, controls) = mpsc::channel(CONTROL);
         let (heard, incoming) = mpsc::channel(REPLIES);
-        io.spawn(run(url, ticket, first, outgoing, heard));
-        (Self { requests }, incoming)
+        let (alive, cancelled) = oneshot::channel();
+        let (done, finished) = oneshot::channel::<()>();
+        let lanes = Lanes {
+            outgoing,
+            control: controls,
+            heard,
+        };
+        io.spawn(async move {
+            run(url, ticket, first, lanes, cancelled).await;
+            drop(done);
+        });
+        let link = Self {
+            requests,
+            control,
+            _alive: alive,
+            finished,
+        };
+        (link, incoming)
     }
 
-    /// Sends `request`, or says the link cannot take it, as when it is gone or backed up.
+    /// Sends `request`, or says the link cannot take it, as when it is gone or backed up. A
+    /// command waits behind the others; a leave, end, kick or resync goes on a lane of its own,
+    /// ahead of them.
     pub fn send(&self, request: Request) -> bool {
-        match self.requests.try_send(request) {
+        let lane = match request {
+            Request::Command { .. } => &self.requests,
+            _ => &self.control,
+        };
+        match lane.try_send(request) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
-                log::warn!("listening: requests are backed up, dropping the link");
+                log::warn!("listening: requests are backed up");
                 false
             }
             Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Lets go of the link and answers once what was sent last went out and the socket closed,
+    /// or that was given up on.
+    pub fn shut(self) -> impl Future<Output = ()> + use<> {
+        let Self { finished, .. } = self;
+        async move {
+            finished.await.ok();
         }
     }
 }
@@ -88,31 +137,45 @@ pub(crate) fn now() -> u64 {
     epoch + start.elapsed().as_millis() as u64
 }
 
+/// Connects and serves the link, unless the app lets go of it first: a link dropped while it
+/// connects, as on signing out, never sends its ticket or its first request.
 async fn run(
     url: String,
     ticket: String,
     first: Request,
-    outgoing: Receiver<Request>,
-    heard: Sender<Heard>,
+    lanes: Lanes,
+    mut cancelled: oneshot::Receiver<()>,
 ) {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
     let connect = tokio_tungstenite::connect_async_with_config(url.as_str(), Some(config), false);
-    let socket = match tokio::time::timeout(CONNECT, connect).await {
+    let connected = tokio::select! {
+        biased;
+        _ = &mut cancelled => return,
+        connected = tokio::time::timeout(CONNECT, connect) => connected,
+    };
+    let socket = match connected {
         Ok(Ok((socket, _))) => socket,
         Ok(Err(error)) => {
             log::warn!("listening: cannot reach the server: {error}");
-            heard.send(Heard::Lost).await.ok();
+            lanes.heard.send(Heard::Lost).await.ok();
             return;
         }
         Err(_) => {
             log::warn!("listening: the server did not answer in time");
-            heard.send(Heard::Lost).await.ok();
+            lanes.heard.send(Heard::Lost).await.ok();
             return;
         }
     };
-    let (sink, stream) = socket.split();
+    let (mut sink, mut stream) = socket.split();
+    if !matches!(
+        cancelled.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ) {
+        close(&mut sink, &mut stream).await;
+        return;
+    }
     let pending = vec![
         first,
         Request::Hello {
@@ -120,21 +183,23 @@ async fn run(
             ticket,
         },
     ];
-    serve(sink, stream, pending, outgoing, heard).await;
+    serve(sink, stream, pending, lanes).await;
 }
 
-/// Runs an open connection: writes `pending` from the back, then what the app sends and the
-/// pings, and hands what the server says to `heard` until either side lets go.
-async fn serve<W, R, E>(
-    mut sink: W,
-    mut stream: R,
-    mut pending: Vec<Request>,
-    mut outgoing: Receiver<Request>,
-    heard: Sender<Heard>,
-) where
+/// Runs an open connection: writes `pending` from the back, then what the app sends, its
+/// control requests first, and the pings, and hands what the server says to `heard` until either
+/// side lets go.
+async fn serve<W, R, E>(mut sink: W, mut stream: R, mut pending: Vec<Request>, lanes: Lanes)
+where
     W: futures::Sink<Message> + Unpin,
     R: futures::Stream<Item = Result<Message, E>> + Unpin,
 {
+    let Lanes {
+        mut outgoing,
+        mut control,
+        heard,
+    } = lanes;
+    let mut controlling = true;
     let mut ping = tokio::time::interval(BURST_GAP);
     let mut pinged = 0;
     let silence = tokio::time::sleep(SILENCE);
@@ -147,6 +212,10 @@ async fn serve<W, R, E>(
                 // what the app sends goes first, so a leave or an end is never lost to a frame
                 // arriving at the same moment
                 biased;
+                request = control.recv(), if controlling => {
+                    controlling = request.is_some();
+                    request
+                }
                 request = outgoing.recv() => match request {
                     Some(request) => Some(request),
                     None => {
@@ -163,13 +232,19 @@ async fn serve<W, R, E>(
                                 // the app let go of the link, and only what it sent last is
                                 // left to deliver
                                 Err(TrySendError::Closed(_)) => {
-                                    return finish(&mut sink, &mut stream, &mut outgoing).await;
+                                    let lanes = (&mut outgoing, &mut control);
+                                    return finish(&mut sink, &mut stream, lanes).await;
                                 }
                                 // a full channel means the app cannot keep up, and the room is
-                                // read afresh on reconnecting
+                                // read afresh on reconnecting. The app may let go of the link
+                                // while the loss waits to be heard, and what it sent last still
+                                // goes out then.
                                 Err(TrySendError::Full(_)) => {
                                     log::warn!("listening: replies are backed up");
-                                    heard.send(Heard::Lost).await.ok();
+                                    if heard.send(Heard::Lost).await.is_err() {
+                                        let lanes = (&mut outgoing, &mut control);
+                                        return finish(&mut sink, &mut stream, lanes).await;
+                                    }
                                     return;
                                 }
                             },
@@ -216,15 +291,24 @@ async fn serve<W, R, E>(
     }
 }
 
-/// Writes the requests still waiting, such as a leave or an end, and closes the socket, all
+/// Writes the requests still waiting, a leave or an end first, and closes the socket, all
 /// within `CLOSE`, once nobody listens for replies any more.
-async fn finish<W, R, E>(sink: &mut W, stream: &mut R, outgoing: &mut Receiver<Request>)
-where
+async fn finish<W, R, E>(
+    sink: &mut W,
+    stream: &mut R,
+    (outgoing, control): (&mut Receiver<Request>, &mut Receiver<Request>),
+) where
     W: futures::Sink<Message> + Unpin,
     R: futures::Stream<Item = Result<Message, E>> + Unpin,
 {
     let deliver = async {
-        while let Some(request) = outgoing.recv().await {
+        loop {
+            let request = tokio::select! {
+                biased;
+                Some(request) = control.recv() => request,
+                Some(request) = outgoing.recv() => request,
+                else => break,
+            };
             let Ok(text) = serde_json::to_string(&request) else {
                 continue;
             };
@@ -267,6 +351,19 @@ mod tests {
 
     const PONG: &str = r#"{"type":"pong","t":0,"now":0}"#;
 
+    /// A link's lanes, with the ends the app holds: commands, control requests and replies.
+    fn lanes(replies: usize) -> (Sender<Request>, Sender<Request>, Lanes, Receiver<Heard>) {
+        let (requests, outgoing) = mpsc::channel(REQUESTS);
+        let (control, controls) = mpsc::channel(CONTROL);
+        let (heard, incoming) = mpsc::channel(replies);
+        let lanes = Lanes {
+            outgoing,
+            control: controls,
+            heard,
+        };
+        (requests, control, lanes, incoming)
+    }
+
     /// The kinds of the requests in `frames`, pings left out.
     fn kinds(frames: &[Message]) -> Vec<String> {
         frames
@@ -289,19 +386,12 @@ mod tests {
     async fn a_leave_sent_after_the_app_stops_listening_goes_out() {
         let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
         let (frames, stream) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
-        let (requests, outgoing) = mpsc::channel(REQUESTS);
-        let (heard, mut incoming) = mpsc::channel(REPLIES);
+        let (requests, control, lanes, mut incoming) = lanes(REPLIES);
         let hello = Request::Hello {
             version: super::super::wire::VERSION,
             ticket: "t".into(),
         };
-        let link = tokio::spawn(serve(
-            sink,
-            stream,
-            vec![Request::Resync, hello],
-            outgoing,
-            heard,
-        ));
+        let link = tokio::spawn(serve(sink, stream, vec![Request::Resync, hello], lanes));
         frames
             .unbounded_send(Ok(Message::Text(PONG.into())))
             .unwrap();
@@ -312,8 +402,8 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(!link.is_finished());
-        requests.try_send(Request::Leave).unwrap();
-        drop(requests);
+        control.try_send(Request::Leave).unwrap();
+        drop((requests, control));
         let mut sent = Vec::new();
         while let Some(frame) = tokio::time::timeout(CLOSE, written.next()).await.unwrap() {
             sent.push(frame);
@@ -360,19 +450,67 @@ mod tests {
                 talker.abort();
                 (frames, closed)
             });
-            let (requests, outgoing) = mpsc::channel(REQUESTS);
-            let (heard, mut incoming) = mpsc::channel(REPLIES);
-            let client = tokio::spawn(run(url, "t".into(), Request::Resync, outgoing, heard));
+            let (requests, control, lanes, mut incoming) = lanes(REPLIES);
+            let (_alive, cancelled) = oneshot::channel();
+            let client = tokio::spawn(run(url, "t".into(), Request::Resync, lanes, cancelled));
             let wait = Duration::from_secs(5);
             let reply = tokio::time::timeout(wait, incoming.recv()).await.unwrap();
             assert!(matches!(reply, Some(Heard::Reply(_))));
             drop(incoming);
-            requests.try_send(Request::Leave).unwrap();
-            drop(requests);
+            control.try_send(Request::Leave).unwrap();
+            drop((requests, control));
             let (frames, closed) = tokio::time::timeout(wait, server).await.unwrap().unwrap();
             assert_eq!(kinds(&frames), ["hello", "resync", "leave"]);
             assert!(closed, "the link reset the socket instead of closing it");
             tokio::time::timeout(wait, client).await.unwrap().unwrap();
         });
+    }
+
+    /// A link the app lets go of before it connected, as on signing out, never sends its ticket
+    /// or its first request, so nothing acts for an account that left.
+    #[tokio::test]
+    async fn a_link_let_go_while_connecting_sends_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (_requests, _control, lanes, _incoming) = lanes(REPLIES);
+        let (alive, cancelled) = oneshot::channel::<()>();
+        drop(alive);
+        run(url, "t".into(), Request::Resync, lanes, cancelled).await;
+        let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+        assert!(accepted.is_err(), "the link connected after it was let go");
+    }
+
+    /// An end the app sends while the link waits to say it cannot keep up still goes out when
+    /// the app lets go of the link meanwhile, ahead of the commands backed up before it.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_goes_out_when_the_app_lets_go_during_an_overload() {
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let (frames, stream) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+        let (requests, control, lanes, incoming) = lanes(1);
+        let link = tokio::spawn(serve(sink, stream, Vec::new(), lanes));
+        for _ in 0..2 {
+            frames
+                .unbounded_send(Ok(Message::Text(PONG.into())))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!link.is_finished(), "the link waits to report the overload");
+        let pause = super::super::wire::Op::Set {
+            from: "e1".into(),
+            playing: false,
+            position: 0,
+        };
+        requests
+            .try_send(Request::Command { id: 1, op: pause })
+            .unwrap();
+        control.try_send(Request::End).unwrap();
+        drop((requests, control, incoming));
+        frames.unbounded_send(Ok(Message::Close(None))).unwrap();
+        let mut sent = Vec::new();
+        while let Some(frame) = tokio::time::timeout(CLOSE, written.next()).await.unwrap() {
+            sent.push(frame);
+        }
+        assert_eq!(kinds(&sent), ["end", "command"]);
+        link.await.unwrap();
     }
 }

@@ -197,7 +197,9 @@ impl Render for Members {
                             .small()
                             .name(t!("devices-jam-remove-member", name = name(member)))
                             .label(t!("devices-jam-remove"))
-                            .on_click(move |_, _, cx| listening.read(cx).kick(&id)),
+                            .on_click(move |_, _, cx| {
+                                listening.update(cx, |listening, cx| listening.kick(&id, cx))
+                            }),
                     )
                 })
                 .glowed(theme.secondary_hover)

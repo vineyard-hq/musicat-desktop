@@ -34,6 +34,11 @@ pub(crate) struct Entry {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Gap;
 
+/// A room said to be whole that leaves out its queue or its collection, which this app does not
+/// take over the one it holds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Partial;
+
 /// What the room plays, as playback here is brought in step with it.
 #[derive(Clone, Debug)]
 pub(crate) struct Shared {
@@ -65,6 +70,9 @@ pub(crate) struct Local {
     pub playing: bool,
     pub queued: Vec<TrackId>,
     pub context: Vec<TrackId>,
+    /// Whether more songs are queued by hand here than the room takes, so `queued` is only the
+    /// start of them and a room entry past its end was not taken out here.
+    pub capped: bool,
 }
 
 /// What plays here, as far as the room may hear of it.
@@ -101,6 +109,9 @@ impl Now {
 pub(crate) struct Changed {
     /// Another song plays, picked by the listener or because the last one played out.
     pub track: bool,
+    /// Another place in the queue plays, which may hold the same song as the one before, as
+    /// when the listener skips to the next copy of the song playing.
+    pub row: bool,
     /// Play, pause or a seek.
     pub playback: bool,
     /// What was queued by hand.
@@ -117,13 +128,18 @@ impl Mirror {
         self.current.is_none()
     }
 
-    /// Takes the whole room, as the server sends it on joining or after a gap.
-    pub fn replace(&mut self, state: State) {
+    /// Takes the whole room, as the server sends it on joining or after a gap. A room that
+    /// leaves out its queue or its collection is refused before anything held here changes.
+    pub fn replace(&mut self, state: State) -> Result<(), Partial> {
+        if !state.is_whole() {
+            return Err(Partial);
+        }
         self.entries.clear();
         self.queue.clear();
         self.context.clear();
         self.revision = 0;
         self.apply(state);
+        Ok(())
     }
 
     /// Takes one update, which has to follow the revision held here.
@@ -218,7 +234,8 @@ impl Mirror {
         let current_song = current.as_deref().and_then(|id| self.song(id));
 
         let here = local.current.song();
-        if changed.track && here != current_song {
+        // the next copy of the song playing is another entry, which the room moves on to
+        if changed.track && (here != current_song || changed.row) {
             let id = match &local.current {
                 Now::Song(id) => id,
                 // the room's song played out here with nothing after it: the room moves on to
@@ -286,7 +303,7 @@ impl Mirror {
         }
 
         if changed.queue {
-            ops.extend(queue_ops(&queue, &local.queued, &track));
+            ops.extend(queue_ops(&queue, &local.queued, local.capped, &track));
         }
         // a song picked from the collection slides its stretch on, and what follows is said
         let started = matches!(ops.first(), Some(Op::Start { .. }));
@@ -295,6 +312,7 @@ impl Mirror {
             if held != local.context.iter().collect::<Vec<_>>() {
                 ops.push(Op::Context {
                     tracks: local.context.iter().filter_map(&track).collect(),
+                    from: current.clone(),
                 });
             }
         }
@@ -309,12 +327,93 @@ impl Mirror {
     }
 }
 
+/// The hand queue `room` holds with the listener's edits from `published` to `local` made on
+/// it, as when the room changed while the edits waited to be sent: a song taken out here is
+/// taken out there, and a song added here goes after the song it follows here, or in front. A
+/// song moved here is taken out and added again where it went.
+pub(crate) fn rebase(published: &[TrackId], local: &[TrackId], room: &[TrackId]) -> Vec<TrackId> {
+    let matched = common(published, local);
+    let mut taken = vec![false; published.len()];
+    for at in matched.iter().flatten() {
+        taken[*at] = true;
+    }
+    // the room's songs, and whether each was added here
+    let mut target: Vec<(TrackId, bool)> = room.iter().map(|id| (id.clone(), false)).collect();
+    // the room's copy of the published song at `at`, counting the copies before it that are
+    // still there: every one while songs are taken out back to front, then only those kept
+    let nth = |target: &[(TrackId, bool)], at: usize, kept_only: bool| {
+        let id = &published[at];
+        let copy = (0..at)
+            .filter(|&before| published[before] == *id && (taken[before] || !kept_only))
+            .count();
+        target
+            .iter()
+            .enumerate()
+            .filter(|(_, (song, added))| !added && song == id)
+            .nth(copy)
+            .map(|(place, _)| place)
+    };
+    for at in (0..published.len()).rev().filter(|&at| !taken[at]) {
+        if let Some(place) = nth(&target, at, false) {
+            target.remove(place);
+        }
+    }
+    let mut after: Option<usize> = None;
+    for (id, at) in local.iter().zip(&matched) {
+        match at {
+            Some(at) => {
+                if let Some(place) = nth(&target, *at, true) {
+                    after = Some(place);
+                }
+            }
+            None => {
+                let place = after.map_or(0, |after| after + 1);
+                target.insert(place, (id.clone(), true));
+                after = Some(place);
+            }
+        }
+    }
+    target.into_iter().map(|(id, _)| id).collect()
+}
+
+/// For each song of `local`, the place in `published` it stays at, pairing the longest run of
+/// songs both keep in the same order, so a copy taken out is told from one kept.
+fn common(published: &[TrackId], local: &[TrackId]) -> Vec<Option<usize>> {
+    let (rows, columns) = (published.len(), local.len());
+    // longest[i][j]: how many songs `published[i..]` and `local[j..]` keep in common
+    let mut longest = vec![vec![0usize; columns + 1]; rows + 1];
+    for i in (0..rows).rev() {
+        for j in (0..columns).rev() {
+            longest[i][j] = match published[i] == local[j] {
+                true => longest[i + 1][j + 1] + 1,
+                false => longest[i + 1][j].max(longest[i][j + 1]),
+            };
+        }
+    }
+    let mut matched = vec![None; columns];
+    let (mut i, mut j) = (0, 0);
+    while i < rows && j < columns {
+        if published[i] == local[j] {
+            matched[j] = Some(i);
+            i += 1;
+            j += 1;
+        } else if longest[i + 1][j] >= longest[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    matched
+}
+
 /// The commands that turn the room's hand-queued `room` into `local`: what went is removed by
 /// entry, the rest is put in order, and each run of new songs is queued right after the entry
-/// it follows here, so it lands in the same place for everyone.
+/// it follows here, so it lands in the same place for everyone. When `capped`, `local` is only
+/// the start of the queue here, so the room's entries after the last one it names stay.
 fn queue_ops(
     room: &[(String, TrackId)],
     local: &[TrackId],
+    capped: bool,
     track: &impl Fn(&TrackId) -> Option<WireTrack>,
 ) -> Vec<Op> {
     let mut ops = Vec::new();
@@ -331,7 +430,15 @@ fn queue_ops(
             Some(at)
         })
         .collect();
-    let removed: Vec<String> = room
+    // past the last entry named here, a capped list says nothing of what the room holds
+    let reach = match capped {
+        true => taken
+            .iter()
+            .rposition(|kept| *kept)
+            .map_or(0, |last| last + 1),
+        false => room.len(),
+    };
+    let removed: Vec<String> = room[..reach]
         .iter()
         .zip(&taken)
         .filter(|(_, kept)| !**kept)
@@ -411,7 +518,7 @@ mod tests {
             by: None,
             track: wire(song),
         };
-        mirror.replace(State {
+        let whole = mirror.replace(State {
             revision: 5,
             current: Some("e1".into()),
             playing: true,
@@ -430,6 +537,7 @@ mod tests {
                 .map(entry)
                 .collect(),
         });
+        assert!(whole.is_ok());
         mirror
     }
 
@@ -439,6 +547,7 @@ mod tests {
             playing: true,
             queued: queued.iter().map(|song| id(song)).collect(),
             context: context.iter().map(|song| id(song)).collect(),
+            capped: false,
         }
     }
 
@@ -602,6 +711,7 @@ mod tests {
             playing: true,
             queued: vec![],
             context: vec![],
+            capped: false,
         };
         let ops = mirror.plan(
             &here,
@@ -629,6 +739,7 @@ mod tests {
                 playing: false,
                 queued: vec![],
                 context: vec![],
+                capped: false,
             };
             for changed in [
                 Changed {
@@ -657,6 +768,7 @@ mod tests {
             playing: false,
             queued: vec![],
             context: vec![],
+            capped: false,
         };
         let ended = Changed {
             track: true,
@@ -774,7 +886,7 @@ mod tests {
     #[test]
     fn an_unplayable_entry_is_left_out_here() {
         let mut mirror = Mirror::default();
-        mirror.replace(State {
+        let whole = mirror.replace(State {
             revision: 1,
             current: Some("e1".into()),
             playing: true,
@@ -800,6 +912,7 @@ mod tests {
                 },
             ],
         });
+        assert!(whole.is_ok());
         let shared = mirror.shared();
         assert_eq!(shared.upcoming.len(), 1);
         // a pause here does not ask the room to drop the song this app could not show
@@ -809,6 +922,7 @@ mod tests {
                 playing: false,
                 queued: vec![id("c")],
                 context: vec![],
+                capped: false,
             },
             Changed {
                 playback: true,
@@ -818,5 +932,123 @@ mod tests {
             found,
         );
         assert!(matches!(ops.as_slice(), [Op::Set { .. }]));
+    }
+
+    /// Skipping to the next copy of the song playing moves the room on to that entry, rather
+    /// than taking it out of the queue as if it had gone.
+    #[test]
+    fn skipping_to_the_same_song_again_advances() {
+        let mirror = room(&[("e2", "a"), ("e3", "x")], &[]);
+        let ops = mirror.plan(
+            &local("a", &["x"], &[]),
+            Changed {
+                track: true,
+                row: true,
+                queue: true,
+                ..Changed::default()
+            },
+            0,
+            found,
+        );
+        assert_eq!(
+            ops,
+            [Op::Advance {
+                from: Some("e1".into()),
+                to: Some("e2".into()),
+                position: 0,
+                playing: true,
+            }]
+        );
+    }
+
+    /// With more songs queued here than the room takes, playing one next queues it without
+    /// taking out the room's last entry, which only fell out of what this app shares.
+    #[test]
+    fn a_capped_queue_never_takes_out_what_fell_off_its_end() {
+        let mirror = room(&[("e2", "x"), ("e3", "y"), ("e4", "z")], &[]);
+        let mut here = local("a", &["n", "x", "y"], &[]);
+        here.capped = true;
+        let ops = mirror.plan(
+            &here,
+            Changed {
+                queue: true,
+                ..Changed::default()
+            },
+            0,
+            found,
+        );
+        assert_eq!(
+            ops,
+            [Op::Enqueue {
+                tracks: vec![wire("n")],
+                next: true,
+                after: None,
+            }]
+        );
+    }
+
+    /// A collection names the entry it was built for, so the room refuses it once another
+    /// song took over.
+    #[test]
+    fn a_collection_names_its_song() {
+        let mirror = room(&[], &[("e2", "b")]);
+        let ops = mirror.plan(
+            &local("a", &[], &["c"]),
+            Changed {
+                context: true,
+                ..Changed::default()
+            },
+            0,
+            found,
+        );
+        assert_eq!(
+            ops,
+            [Op::Context {
+                tracks: vec![wire("c")],
+                from: Some("e1".into()),
+            }]
+        );
+    }
+
+    /// A room said to be whole that leaves out a list is refused, and the room held stays.
+    #[test]
+    fn a_partial_room_is_refused() {
+        let mut mirror = room(&[("e2", "x")], &[]);
+        let partial = State {
+            revision: 9,
+            current: None,
+            playing: false,
+            position: 0,
+            at: 0,
+            queue: None,
+            context: Some(vec![]),
+            tracks: vec![],
+        };
+        assert_eq!(mirror.replace(partial), Err(Partial));
+        assert_eq!(mirror.shared().upcoming.len(), 1);
+    }
+
+    /// Edits made here while the room changed are made again on the room as it is now: what
+    /// someone else queued stays, a song taken out here goes, and one added here lands after
+    /// the song it follows here.
+    #[test]
+    fn edits_made_meanwhile_are_made_on_the_room_as_it_is() {
+        let ids = |songs: &[&str]| songs.iter().map(|song| id(song)).collect::<Vec<_>>();
+        let rebased = rebase(
+            &ids(&["x", "y", "z"]),
+            &ids(&["x", "b", "z"]),
+            &ids(&["c", "x", "y", "z"]),
+        );
+        assert_eq!(rebased, ids(&["c", "x", "b", "z"]));
+        // of two copies, the one taken out here is the one taken out there
+        let rebased = rebase(
+            &ids(&["x", "y", "x"]),
+            &ids(&["y", "x"]),
+            &ids(&["x", "y", "x"]),
+        );
+        assert_eq!(rebased, ids(&["y", "x"]));
+        // a song added in front of everything stays in front
+        let rebased = rebase(&ids(&["x"]), &ids(&["b", "x"]), &ids(&["x", "c"]));
+        assert_eq!(rebased, ids(&["b", "x", "c"]));
     }
 }
