@@ -17,8 +17,8 @@ pub use self::store::HistoryKey;
 use self::store::{Applied, Edit, Entry, EntryKind, LoadMode, RemovedSynced, Row, Store};
 use crate::playback::PlaybackEvent;
 use crate::{
-    AppSettings, Io, Network, Outcome, Playback, PlaybackState, Reconnected, Session, SessionEvent,
-    SessionState, Shelf, Toast, Toasts, Whence, join,
+    AppSettings, Io, Network, Outcome, Playback, Reconnected, Session, SessionEvent, SessionState,
+    Shelf, Toast, Toasts, Whence, join,
 };
 
 /// Delay schedule between failed history sync attempts before waiting for reconnect.
@@ -40,8 +40,8 @@ pub enum HistoryState {
 /// scrobbler uses. Only then does it reach the history and the provider, so a track skipped
 /// early leaves no trace.
 struct Listen {
-    /// Which provider and track, so a resume of the same track carries on timing it.
-    key: (String, TrackId),
+    /// Which play this is, so a resume of it carries on timing it.
+    key: PlayKey,
     /// The track as it started, stamped with when.
     track: Track,
     played_at_ms: i64,
@@ -57,22 +57,61 @@ struct Listen {
     recorded: bool,
 }
 
+/// Which play a listen times: the provider, the track and the queue occurrence it plays as, so
+/// picking another occurrence of the same song starts a new play while a resume of this one does
+/// not.
+#[derive(Clone, Debug, PartialEq)]
+struct PlayKey {
+    provider: String,
+    track: TrackId,
+    occurrence: Option<String>,
+}
+
 impl Listen {
-    /// Opens or closes the running stretch as playback starts or stops moving.
-    fn listening(&mut self, playing: bool) {
+    /// A play of `key` starting at `now`, stamped with when it started.
+    fn new(key: PlayKey, mut track: Track, playlist: Option<String>, now: Instant) -> Self {
+        let played_at_ms = self::now();
+        track.added_at = Some(played_at_ms.div_euclid(1_000));
+        Self {
+            key,
+            length: track.duration,
+            track,
+            played_at_ms,
+            playlist,
+            listened: Duration::ZERO,
+            since: Some(now),
+            recorded: false,
+        }
+    }
+
+    /// Carries on timing this play when `key` names it, as a resume does, and says whether it
+    /// did. Any other play, even of the same song, leaves this one as it stood.
+    fn resume(&mut self, key: &PlayKey, now: Instant) -> bool {
+        if self.key != *key {
+            return false;
+        }
+        self.listening(true, now);
+        true
+    }
+
+    /// Opens or closes the running stretch as the sound starts or stops moving.
+    fn listening(&mut self, playing: bool, now: Instant) {
         match (playing, self.since) {
-            (true, None) => self.since = Some(Instant::now()),
+            (true, None) => self.since = Some(now),
             (false, Some(since)) => {
-                self.listened += since.elapsed();
+                self.listened += now.saturating_duration_since(since);
                 self.since = None;
             }
             _ => {}
         }
     }
 
-    /// How long the track has actually played, the running stretch included.
-    fn played(&self) -> Duration {
-        self.listened + self.since.map_or(Duration::ZERO, |since| since.elapsed())
+    /// How long the track has actually played by `now`, the running stretch included.
+    fn played(&self, now: Instant) -> Duration {
+        self.listened
+            + self
+                .since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
     }
 }
 
@@ -948,7 +987,7 @@ impl History {
     /// station is no song, so it is never timed.
     fn begin(&mut self, cx: &mut Context<Self>) {
         let playback = self.playback.read(cx);
-        let Some(mut track) = playback.track().cloned() else {
+        let Some(track) = playback.track().cloned() else {
             return;
         };
         let Some(track_id) = track.id.clone().filter(|id| !id.is_station()) else {
@@ -960,9 +999,17 @@ impl History {
             self.leave(cx);
             return;
         };
-        let key = (provider.to_owned(), track_id);
-        if let Some(listen) = self.listen.as_mut().filter(|listen| listen.key == key) {
-            listen.listening(true);
+        let key = PlayKey {
+            provider: provider.to_owned(),
+            track: track_id,
+            occurrence: playback.occurrence(cx).map(str::to_owned),
+        };
+        let now = Instant::now();
+        if self
+            .listen
+            .as_mut()
+            .is_some_and(|listen| listen.resume(&key, now))
+        {
             return;
         }
         let playlist = playback
@@ -970,18 +1017,7 @@ impl History {
             .filter(|origin| origin.whence == Whence::Playlist)
             .map(|origin| origin.id.to_string());
         self.leave(cx);
-        let played_at_ms = now();
-        track.added_at = Some(played_at_ms.div_euclid(1_000));
-        self.listen = Some(Listen {
-            key,
-            length: track.duration,
-            track,
-            played_at_ms,
-            playlist,
-            listened: Duration::ZERO,
-            since: Some(Instant::now()),
-            recorded: false,
-        });
+        self.listen = Some(Listen::new(key, track, playlist, now));
     }
 
     /// Follows the play under way as it pauses, seeks or moves on, and records it the moment it
@@ -993,12 +1029,13 @@ impl History {
         let playback = self.playback.read(cx);
         let current = playback
             .track()
-            .filter(|track| track.id.as_ref() == Some(&listen.key.1));
+            .filter(|track| track.id.as_ref() == Some(&listen.key.track));
         if let Some(track) = current.filter(|track| !track.duration.is_zero()) {
             listen.length = track.duration;
         }
-        let playing = current.is_some() && *playback.state() == PlaybackState::Playing;
-        listen.listening(playing);
+        // a seek that stalls the sound parks the clock while the state stays Playing
+        let playing = current.is_some() && playback.sounding();
+        listen.listening(playing, Instant::now());
         if !playing || !self.earned(cx) {
             return;
         }
@@ -1013,7 +1050,7 @@ impl History {
         let Some(listen) = self.listen.as_mut() else {
             return;
         };
-        listen.listening(false);
+        listen.listening(false, Instant::now());
         if !listen.recorded && self.earned(cx) {
             self.record(cx);
         }
@@ -1026,7 +1063,7 @@ impl History {
         let threshold = self.settings.read(cx).scrobble_threshold();
         self.listen
             .as_ref()
-            .is_some_and(|listen| threshold.earned(listen.length, listen.played()))
+            .is_some_and(|listen| threshold.earned(listen.length, listen.played(Instant::now())))
     }
 
     /// Adds the play under way to the history and tells its provider.
@@ -1037,7 +1074,11 @@ impl History {
         let Some(listen) = self.listen.as_ref() else {
             return;
         };
-        let (provider, track_id) = listen.key.clone();
+        let PlayKey {
+            provider,
+            track: track_id,
+            ..
+        } = listen.key.clone();
         let track = listen.track.clone();
         let played_at_ms = listen.played_at_ms;
         let playlist = listen.playlist.clone();
@@ -1295,4 +1336,49 @@ fn dedupe_entries(plays: &mut Vec<Entry>) {
         EntryKind::Synced { id } => seen_synced.insert(id.clone()),
         EntryKind::Local => seen_local.insert((entry.track.id.clone(), entry.played_at_ms)),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use music::{Track, TrackId};
+
+    use super::{Listen, PlayKey};
+
+    fn key(occurrence: &str) -> PlayKey {
+        PlayKey {
+            provider: "test".to_owned(),
+            track: TrackId::from("song"),
+            occurrence: Some(occurrence.to_owned()),
+        }
+    }
+
+    #[test]
+    fn another_occurrence_of_the_same_song_is_a_new_play() {
+        let start = Instant::now();
+        let mut listen = Listen::new(key("first"), Track::default(), None, start);
+        let later = start + Duration::from_secs(100);
+
+        assert!(!listen.resume(&key("second"), later));
+        assert_eq!(listen.played(later), Duration::from_secs(100));
+
+        let fresh = Listen::new(key("second"), Track::default(), None, later);
+        assert_eq!(fresh.played(later), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_pause_and_a_stalled_seek_leave_time_out_of_the_same_play() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut listen = Listen::new(key("first"), Track::default(), None, start);
+
+        listen.listening(false, at(30));
+        assert!(listen.resume(&key("first"), at(90)));
+        // the sound stalls behind a seek and picks up again once it lands
+        listen.listening(false, at(100));
+        listen.listening(true, at(160));
+
+        assert_eq!(listen.played(at(170)), Duration::from_secs(50));
+    }
 }
