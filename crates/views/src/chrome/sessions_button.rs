@@ -172,7 +172,8 @@ impl Render for SessionsButton {
         let state = self.devices.read(cx);
         let connect = state.available();
         let listening = self.listening.read(cx);
-        if !connect && !listening.available(cx) {
+        let listen = listening.available(cx) || listening.room().is_some();
+        if !connect && !listen {
             return div().into_any_element();
         }
 
@@ -214,7 +215,11 @@ impl Render for SessionsButton {
                 }),
         };
         Picker::icon(KEY, &self.popovers, glyph)
-            .tooltip_above("player-sessions")
+            .tooltip_above(match (connect, listen) {
+                (true, true) => "player-devices-and-sessions",
+                (true, false) => "player-devices",
+                _ => "player-sessions",
+            })
             .tint(match busy {
                 true => theme.foreground,
                 false => theme.muted_foreground,
