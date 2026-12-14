@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use env_logger::{Env, Logger, Target};
@@ -19,6 +19,12 @@ const SESSIONS: usize = 5;
 const STARTED: &str = "logging: sonora";
 /// How long a panic waits for the log file to open before it gives up on writing the crash.
 const PANIC_WAIT: Duration = Duration::from_secs(5);
+/// How long a run that ends early, such as a hand-off to the running Musicat, waits for the log
+/// to be trimmed and opened before it exits.
+const SETTLE_WAIT: Duration = Duration::from_secs(3);
+
+/// The log of this run, for [`settle`] to wait on.
+static PREPARED: OnceLock<Arc<(Mutex<Disk>, Condvar)>> = OnceLock::new();
 
 pub fn init() {
     let console = env_logger::Builder::from_env(Env::default().default_filter_or(CONSOLE))
@@ -205,6 +211,7 @@ fn open() -> Option<Capped> {
         Mutex::new(Disk::Preparing(path, Vec::new())),
         Condvar::new(),
     ));
+    PREPARED.set(disk.clone()).ok();
     let preparing = disk.clone();
     let spawned = std::thread::Builder::new()
         .name("log trim".to_owned())
@@ -213,6 +220,20 @@ fn open() -> Option<Capped> {
         prepare(&disk);
     }
     Some(Capped { disk })
+}
+
+/// Waits a few seconds at most for the log to be trimmed and opened, so a run that exits early
+/// never leaves the log cut short mid-rewrite and its held lines reach the file. Call it before
+/// every return from `main` that follows [`init`].
+pub fn settle() {
+    let Some(disk) = PREPARED.get() else {
+        return;
+    };
+    let held = disk.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let settled = disk.1.wait_timeout_while(held, SETTLE_WAIT, |disk| {
+        matches!(disk, Disk::Preparing(..))
+    });
+    drop(settled);
 }
 
 /// Trims and opens the log, then writes the lines held meanwhile ahead of any later one.

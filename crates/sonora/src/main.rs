@@ -92,11 +92,18 @@ fn main() -> ExitCode {
     let (asked, mut commands) = tokio::sync::mpsc::unbounded_channel::<single::Asked>();
     let _socket = match single::claim(&args, sender.clone(), asked) {
         single::Instance::First(socket) => socket,
-        single::Instance::Running => return ExitCode::SUCCESS,
-        single::Instance::Failed => exit(1),
+        single::Instance::Running => {
+            logging::settle();
+            return ExitCode::SUCCESS;
+        }
+        single::Instance::Failed => {
+            logging::settle();
+            exit(1)
+        }
     };
     // Only the instance that owns the socket may replace Musicat, never a hand-off to one that runs.
     if state::start_staged(!args.is_empty()) {
+        logging::settle();
         return ExitCode::SUCCESS;
     }
     // reqwest is built without a crypto provider, so a client built before this line panics.
@@ -110,6 +117,7 @@ fn main() -> ExitCode {
         Ok(io) => io,
         Err(error) => {
             eprintln!("sonora: cannot start runtime: {error:#}");
+            logging::settle();
             return ExitCode::FAILURE;
         }
     };
@@ -120,6 +128,7 @@ fn main() -> ExitCode {
         Err(error) => {
             log::error!("sonora: cannot configure the musicat sign-in: {error:#}");
             eprintln!("sonora: cannot configure the musicat sign-in: {error:#}");
+            logging::settle();
             return ExitCode::FAILURE;
         }
     };
