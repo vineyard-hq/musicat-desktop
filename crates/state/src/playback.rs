@@ -5701,7 +5701,8 @@ impl Playback {
         self.sleep_task = None;
         self.intent = Intent::Pause;
         self.pressed = Some(Instant::now());
-        self.fetch = None;
+        // a start still on its way would play once it lands
+        self.cancel_collection_start(cx);
         let Some(track) = self.playable_next(cx) else {
             // A pending radio page must not wake playback after the timer expires.
             self.leave_station();
