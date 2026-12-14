@@ -108,7 +108,7 @@ playlist-create-shelf = 保存到
 playlist-edit-title = 编辑播放列表
 playlist-cover-choose = 选择图片
 playlist-cover-remove = 移除封面
-playlist-cover-unopenable = Sonora 无法打开此文件
+playlist-cover-unopenable = Musicat 无法打开此文件
 playlist-cover-too-large = 这张图片超过 40 MB
 playlist-cover-not-a-picture = 此文件不是 JPEG、PNG 或 WebP 图片
 
