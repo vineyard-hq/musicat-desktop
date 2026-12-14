@@ -4,11 +4,6 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      sign:
-        description: Sign the Windows executables with the SignPath test certificate
-        type: boolean
-        default: false
   # nightly.yml builds main through here. The input is the nightly's version number, and its
   # presence publishes the build as the nightly prerelease instead of a tagged release.
   workflow_call:
@@ -177,9 +172,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The executable is signed before the installer that wraps it is built, and the installer is
-  # signed after. This runs apart from the build because every request under the SignPath
-  # Foundation certificate waits for a manual approval.
+  # Musicat ships unsigned, so the installer wraps the executable the build job made as it is.
   windows:
     if: vars.MUSICAT_RELEASES == 'true'
     name: "windows installer (${{ matrix.target }})"
@@ -213,53 +206,10 @@ jobs:
           if [ -n "$NIGHTLY" ]; then version=nightly; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # A tag signs with the policy named by the SIGNPATH_RELEASE_POLICY variable, which stays unset
-      # until SignPath imports the production certificate. A manual run signs with the test
-      # certificate only when its sign input is ticked, since SignPath mails every request.
-      # Signing needs Musicat's own SignPath organization in SIGNPATH_ORGANIZATION and its API
-      # token. Nightlies stay unsigned, since each signature would need an approval every night.
-      - name: pick the signing policy
-        id: signing
-        shell: bash
-        env:
-          NIGHTLY: ${{ inputs.nightly }}
-          EVENT: ${{ github.event_name }}
-          SIGN: ${{ inputs.sign }}
-          RELEASE_POLICY: ${{ vars.SIGNPATH_RELEASE_POLICY }}
-          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
-          ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION }}
-        run: |
-          policy=""
-          if [ -z "$NIGHTLY" ] && [ "$HAS_TOKEN" = true ]; then
-            # A token means signing is wanted, so a missing organization stops the build rather
-            # than letting an unsigned release out.
-            if [ -z "$ORGANIZATION" ]; then
-              echo "::error::SIGNPATH_API_TOKEN is set but SIGNPATH_ORGANIZATION is not" >&2
-              exit 1
-            fi
-            case "$GITHUB_REF" in
-              refs/tags/*) policy="$RELEASE_POLICY" ;;
-              *) if [ "$EVENT" = workflow_dispatch ] && [ "$SIGN" = true ]; then policy=test-signing; fi ;;
-            esac
-          fi
-          echo "policy=$policy" >> "$GITHUB_OUTPUT"
-          echo "signing policy: ${policy:-none}"
-
       - uses: actions/download-artifact@v8
         with:
           name: windows-${{ matrix.target }}
           path: dist
-
-      - name: sign the executable
-        if: steps.signing.outputs.policy != ''
-        uses: ./.github/actions/sign
-        with:
-          file: dist/musicat-${{ steps.meta.outputs.version }}-${{ matrix.target }}.exe
-          artifact: unsigned-exe-${{ matrix.target }}
-          policy: ${{ steps.signing.outputs.policy }}
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization: ${{ vars.SIGNPATH_ORGANIZATION }}
-          project: ${{ vars.SIGNPATH_PROJECT || 'musicat' }}
 
       - name: install Inno Setup
         shell: pwsh
@@ -286,17 +236,6 @@ jobs:
           $env:MUSICAT_DIST = (Resolve-Path "dist").Path
           & "packaging/windows/check-executable.ps1" -Executable $env:MUSICAT_EXE
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/musicat.iss"
-
-      - name: sign the installer
-        if: steps.signing.outputs.policy != ''
-        uses: ./.github/actions/sign
-        with:
-          file: dist/${{ matrix.setup }}.exe
-          artifact: unsigned-setup-${{ matrix.target }}
-          policy: ${{ steps.signing.outputs.policy }}
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization: ${{ vars.SIGNPATH_ORGANIZATION }}
-          project: ${{ vars.SIGNPATH_PROJECT || 'musicat' }}
 
       - uses: actions/upload-artifact@v7
         with:
