@@ -66,6 +66,8 @@ pub struct History {
     settings: Entity<AppSettings>,
     store: Store,
     state: HistoryState,
+    /// Why the last load failed, read only while the state is `Failed`.
+    error: Option<String>,
     entries: Vec<Entry>,
     tracks: Vec<Track>,
     pending: Vec<Entry>,
@@ -135,6 +137,7 @@ impl History {
             settings,
             store: Store::new(database),
             state: HistoryState::Ready,
+            error: None,
             entries: Vec::new(),
             tracks: Vec::new(),
             pending: Vec::new(),
@@ -164,6 +167,14 @@ impl History {
 
     pub fn state(&self) -> &HistoryState {
         &self.state
+    }
+
+    /// Why the plays could not be loaded, while the history stands failed.
+    pub fn error(&self) -> Option<&str> {
+        match self.state {
+            HistoryState::Failed => self.error.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn tracks(&self) -> &[Track] {
@@ -465,6 +476,7 @@ impl History {
                     }
                     Err(error) => {
                         log::warn!("history: cannot load plays: {error:#}");
+                        this.error = Some(format!("{error:#}"));
                         this.state = HistoryState::Failed;
                     }
                 }
