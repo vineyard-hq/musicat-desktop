@@ -135,13 +135,14 @@ impl Tags {
 
             this.update(cx, |this, cx| {
                 this.saving = false;
-                // Files that took a new date before a save failed changed on disk all the same,
-                // so the library reads them again just as it does after a save.
+                // A save that failed may still have changed files on disk, those that took a new
+                // date before it and one written where it is, so the library reads them again
+                // just as it does after a save.
                 let partial = written
                     .as_ref()
                     .err()
                     .and_then(|error| error.downcast_ref::<PartialAlbumDate>().copied());
-                if has_local_folder && (written.is_ok() || partial.is_some()) {
+                if has_local_folder {
                     library.update(cx, |library, cx| library.rescan_local(ScanDepth::Quick, cx));
                 }
                 match (written, partial) {

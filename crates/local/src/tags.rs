@@ -379,7 +379,8 @@ fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> R
         false => Draft::beside(path)?,
     };
     let Some(draft) = draft else {
-        edit_in_place(path, &change).map_err(InPlace)?;
+        // only a failure once writing began may have changed the file
+        save(path, edited(path, &change)?).map_err(InPlace)?;
         // the tags are saved by now, so dates that cannot be put back only cost the file its time
         if let Err(error) = keep_times(path, path, times) {
             log::warn!("local: {error:#}");
@@ -498,6 +499,11 @@ fn times_of(path: &Path) -> Result<FileTimes> {
 /// player that reads a secondary tag such as ID3v1 sees the edit too. A leading ID3v2.3 tag is
 /// saved as ID3v2.3 again, since players that cannot read ID3v2.4 fall back to the stale ID3v1.
 fn edit_in_place(path: &Path, change: impl Fn(&mut Tag)) -> Result<()> {
+    save(path, edited(path, change)?)
+}
+
+/// The tags of the file at `path` with `change` applied, read but not yet saved.
+fn edited(path: &Path, change: impl Fn(&mut Tag)) -> Result<TaggedFile> {
     let mut tagged = Probe::open(path)
         .with_context(|| format!("cannot open {}", path.display()))?
         .read()
@@ -515,7 +521,11 @@ fn edit_in_place(path: &Path, change: impl Fn(&mut Tag)) -> Result<()> {
             change(tag);
         }
     }
+    Ok(tagged)
+}
 
+/// Writes `tagged` back to the file at `path`, which it was read from.
+fn save(path: &Path, tagged: TaggedFile) -> Result<()> {
     let stacked = matches!(tagged.file_type(), FileType::Mpeg | FileType::Aac);
     let options = WriteOptions::default().use_id3v23(stacked && leads_with_id3v23(path));
     tagged
@@ -1336,10 +1346,10 @@ pub(super) mod tests {
         assert_eq!(stored(&link).title().as_deref(), Some("Renamed"));
     }
 
-    /// A failed save of a hard-linked file may have changed it where it is, so the library has to
-    /// read it again, while a failed save through a copy left the file as it was.
+    /// A save that fails while reading a hard-linked file wrote nothing, so the library keeps
+    /// what it last read from it, as it does for a save through a copy.
     #[test]
-    fn a_failed_save_says_whether_it_edited_the_file_in_place() {
+    fn a_save_that_fails_before_writing_does_not_count_as_in_place() {
         let root = tempfile::tempdir().unwrap();
         let alone = root.path().join("alone.flac");
         let linked = root.path().join("linked.flac");
@@ -1348,9 +1358,9 @@ pub(super) mod tests {
         std::fs::hard_link(&linked, root.path().join("link.flac")).unwrap();
 
         let copied = write_date(&alone, "2001", false).unwrap_err();
-        let in_place = write_date(&linked, "2001", false).unwrap_err();
+        let linked = write_date(&linked, "2001", false).unwrap_err();
 
         assert!(!InPlace::caused(&copied));
-        assert!(InPlace::caused(&in_place));
+        assert!(!InPlace::caused(&linked));
     }
 }
