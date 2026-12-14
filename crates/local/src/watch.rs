@@ -100,20 +100,29 @@ fn matters(event: &Event) -> bool {
         event.kind,
         EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
     );
+    // a moved or deleted path no longer says whether it was a folder full of music
+    let leaves = matches!(
+        event.kind,
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
     changes
-        && event
-            .paths
-            .iter()
-            .any(|path| read_by_scan(path) && !is_own_write(path))
+        && event.paths.iter().any(|path| {
+            let scanned = read_by_scan(path)
+                || (!hidden(path) && (path.is_dir() || (leaves && !path.exists())));
+            scanned && !is_own_write(path)
+        })
 }
 
-/// Whether a scan reads `path`: music, a picture that may be its art, or what may be a folder,
-/// which a gone path no longer says. Hidden files, such as a desktop's folder settings, are not.
+/// Whether `path` names a hidden file, such as a desktop's folder settings.
+fn hidden(path: &Path) -> bool {
+    path.file_name()
+        .is_none_or(|name| name.as_encoded_bytes().starts_with(b"."))
+}
+
+/// Whether a scan reads `path`, going by its name: music, a picture that may be its art, or a name
+/// with no extension, which may be a folder. Hidden files are not.
 fn read_by_scan(path: &Path) -> bool {
-    let hidden = path
-        .file_name()
-        .is_none_or(|name| name.as_encoded_bytes().starts_with(b"."));
-    if hidden {
+    if hidden(path) {
         return false;
     }
     match path.extension().and_then(|extension| extension.to_str()) {
@@ -198,5 +207,12 @@ mod tests {
         let other = Event::new(EventKind::Modify(ModifyKind::Any))
             .add_path(PathBuf::from("/music/someone else.mp3"));
         assert!(matters(&other));
+    }
+
+    #[test]
+    fn a_folder_that_left_matters_whatever_its_name() {
+        let gone = PathBuf::from("/music/Artist Vol. 2");
+        let left = Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(gone);
+        assert!(matters(&left));
     }
 }
