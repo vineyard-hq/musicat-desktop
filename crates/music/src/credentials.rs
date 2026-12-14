@@ -44,20 +44,39 @@ pub fn dir(slug: &str) -> PathBuf {
     accounts().join(slug)
 }
 
-/// Existing private folders from the retired player. Reveal them only on request,
-/// without opening credentials or triggering the sign-in migration.
+/// The slugs of the providers Musicat no longer has, whose sign-ins may still be on disk. Every
+/// account of one is a folder named by its slug or by its slug with a [`SLOT`] suffix.
+const RETIRED: &[&str] = &[
+    "apple", "deezer", "jellyfin", "plex", "spotify", "subsonic", "tidal",
+];
+
+/// Existing private folders from the retired player and the retired providers' sign-ins. Reveal
+/// them only on request, without opening credentials or triggering the sign-in migration.
 pub fn retired_player_folders() -> Vec<PathBuf> {
     player_folders(&accounts(), &root())
 }
 
 fn player_folders(accounts: &Path, cache: &Path) -> Vec<PathBuf> {
-    [
-        accounts.join("spotify").join("soloist"),
-        cache.join("soloist"),
-    ]
-    .into_iter()
-    .filter(|folder| folder.is_dir())
-    .collect()
+    let mut signed_in: Vec<PathBuf> = std::fs::read_dir(accounts)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| RETIRED.contains(&kind(name)))
+        })
+        .map(|entry| entry.path())
+        .filter(|folder| folder.is_dir())
+        .collect();
+    // Soloist's pairing folder sits inside the Spotify sign-in, so it shows with that one
+    signed_in.sort();
+    let media = cache.join("soloist");
+    if media.is_dir() {
+        signed_in.push(media);
+    }
+    signed_in
 }
 
 /// The provider a slug belongs to. A provider's first account goes by the provider's own slug,
@@ -252,20 +271,24 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_offers_only_existing_player_folders_in_this_instance() {
+    fn cleanup_offers_only_retired_folders_in_this_instance() {
         let dir = tempfile::tempdir().unwrap();
         let accounts = dir.path().join("accounts");
         let cache = dir.path().join("cache");
-        let pairing = accounts.join("spotify/soloist");
-        let media = cache.join("soloist");
-        std::fs::create_dir_all(accounts.join("spotify")).unwrap();
+        for kept in ["youtube", "musicat", "soundcloud", "local"] {
+            std::fs::create_dir_all(accounts.join(kept)).unwrap();
+        }
         assert!(player_folders(&accounts, &cache).is_empty());
+        let media = cache.join("soloist");
         std::fs::create_dir_all(&media).unwrap();
+        let plex = accounts.join("plex-19a3f2b1c4d");
+        std::fs::create_dir_all(&plex).unwrap();
         assert_eq!(
             player_folders(&accounts, &cache),
-            std::slice::from_ref(&media)
+            [plex.clone(), media.clone()]
         );
-        std::fs::create_dir_all(&pairing).unwrap();
-        assert_eq!(player_folders(&accounts, &cache), [pairing, media]);
+        let spotify = accounts.join("spotify");
+        std::fs::create_dir_all(spotify.join("soloist")).unwrap();
+        assert_eq!(player_folders(&accounts, &cache), [plex, spotify, media]);
     }
 }
