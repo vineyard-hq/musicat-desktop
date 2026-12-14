@@ -1,16 +1,15 @@
 # Listen together
 
-Listening along with other Musicat accounts. One listener starts a session and shares its
-six-digit code; anyone who joins plays, pauses, seeks, skips and queues for everyone. Each app
-streams from its own provider, and the listen together server
-([musicat-sessions](https://github.com/vineyard-hq/musicat-sessions)) keeps the rooms in step.
+One listener starts a session and shares its six-digit code. Anyone who joins can play,
+pause, seek, skip and queue songs for everyone. Each app streams from its own provider
+and shares playback controls and queue changes with the other listeners.
 The client lives in `crates/state/src/listening/`.
 
 ## When it shows
 
 Only when the Musicat API reports `listen_together: true` in `GET /me`. The `musicat` crate then
 registers `music::features::ListenTogether` on the session, and `Listening::available` checks for
-it. An API without a listen together server, or an older one, never shows the control.
+it. If the flag is missing or false, Desktop hides the control.
 
 ## Connecting
 
@@ -34,7 +33,7 @@ it. An API without a listen together server, or an older one, never shows the co
    ever the listener's own decision.
 
 In a debug build, `MUSICAT_LISTEN_TOGETHER_URL` points the link at another server, such as one run
-locally. The ticket still comes from the API, so that server needs the API's secret.
+locally. Use a trusted test endpoint. Desktop sends it a ticket from the configured API.
 
 ## Keeping in step
 
@@ -119,11 +118,11 @@ does the current song wait for it, at most two seconds, and then play without a 
 comes. A read that failed is tried again after a wait
 that grows with each failure, and copies are kept only for songs the room still holds.
 
-## Checking against the server
+## Checking the protocol
 
 `contracts/listen-together.json` holds example messages. `crates/state/src/listening/wire.rs`
 tests that every server reply reads and that requests are written the way the server reads them.
-musicat-sessions tests the same file from its side; the two copies must stay identical.
+Keep the examples in sync with the shared protocol when changing message formats.
 
 ## Not done yet
 

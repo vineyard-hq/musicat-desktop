@@ -17,6 +17,7 @@ results and any gaps.
 | With sync enabled, play a YouTube Music song on one device and sign in on another | The second device offers **Continue on this device**. Accepting loads the queue and position paused. The play appears in history. |
 | Save the queue as a playlist and open it on a second device | The current song and upcoming songs appear in order, without duplicates or suggestions. |
 | Like a song, save an album and follow an artist | The same account shows all three after a refresh on another device. Artist links open the credited artist when an ID is available. |
+| When Listen together is available, join a session on a second device and then leave | Both devices follow the shared queue. Leaving restores the second device’s own queue. |
 | Sign out and switch accounts | Musicat asks before clearing downloads and cached data. The second account sees its own library, pins and queue. Signing back in on the original computer restores the first account’s queue. |
 
 ## Earlier builds

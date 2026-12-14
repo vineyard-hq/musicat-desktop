@@ -25,6 +25,10 @@ Run this command from the repository root.
 cargo run --locked --release --package sonora
 ```
 
+If an older build can no longer connect, update to a build that uses
+`https://api.musicat.studio`. Remove any old `MUSICAT_API_URL` override before
+restarting. You may need to sign in again in your browser.
+
 ## Contributing
 
 Read the [contributing guide](.github/CONTRIBUTING.md), then see the

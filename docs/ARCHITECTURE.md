@@ -177,9 +177,18 @@ to local-only mode without deleting remote data.
   remote-controlled playback. When resuming another device’s queue, it sends back
   even unplayable entries until you change the synced songs or replace the queue.
 
+## Shared playback
+
+When `GET /me` reports `listen_together: true`, a signed-in user can share playback
+and a queue. Leaving restores the user's own queue. See [Listen together](LISTEN-TOGETHER.md)
+for connection and recovery behaviour.
+
 ## Local development
 
 Debug builds use a separate `dev` profile. No sign-in configuration is needed by default.
-To test a local API, set `MUSICAT_API_URL` before launch. Only loopback addresses allow HTTP.
+Desktop sends account requests to `https://api.musicat.studio`. To test a local API,
+set `MUSICAT_API_URL=http://127.0.0.1:3000` before launch. Only loopback addresses allow HTTP.
+Unset the variable and restart to return to the default. Desktop only reuses a saved
+sign-in when the issuer, client ID and API address all match.
 The issuer stays fixed in [`config.rs`](../crates/identity/src/config.rs), even when you
 override the client ID with `MUSICAT_CLIENT_ID`. The API must accept the same issuer and client ID.
