@@ -103,8 +103,8 @@ pub fn install(
     true
 }
 
-/// Whether the desktop has a tray to bring Musicat back from. On Linux this may wait on the
-/// session bus, so it is asked only when a window closes, never before the first one opens.
+/// Whether the desktop has a tray to bring Musicat back from. On Linux the session bus is asked
+/// at launch and this reads the answer without waiting, so it is no while the bus is silent.
 pub fn hosted() -> bool {
     Icon::hosted()
 }

@@ -42,13 +42,18 @@ impl Icon {
         Some(Self { item, handle: None })
     }
 
-    /// Checks the session bus for a tray watcher even when the icon is hidden.
-    /// The first call joins the check started by `new`.
+    /// Whether the session bus has a tray watcher, even when the icon is hidden, going by the
+    /// check `new` started. It never waits: a bus that has not answered since launch hosts no
+    /// tray to come back from, so the answer is no.
     pub fn hosted() -> bool {
-        let asking = HOSTED.lock().unwrap_or_else(PoisonError::into_inner).take();
-        match asking.map(JoinHandle::join) {
-            Some(Ok(hosted)) => hosted,
-            _ => ask_hosted(),
+        let mut asking = HOSTED.lock().unwrap_or_else(PoisonError::into_inner);
+        match asking.take() {
+            Some(check) if check.is_finished() => check.join().unwrap_or(false),
+            Some(check) => {
+                *asking = Some(check);
+                false
+            }
+            None => false,
         }
     }
 
