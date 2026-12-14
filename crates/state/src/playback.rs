@@ -134,6 +134,8 @@ enum RecommendationTarget {
         next: Option<station::Next>,
         shuffled: bool,
         dry: u8,
+        /// How many times in a row this page came back without a verdict.
+        unanswered: u8,
     },
     Segue,
     Context,
@@ -3544,6 +3546,7 @@ impl Playback {
                     next,
                     shuffled,
                     dry,
+                    unanswered: 0,
                 },
                 cx,
             );
@@ -3630,6 +3633,46 @@ impl Playback {
             },
             cx,
         ));
+    }
+
+    /// Asks about a radio's first page again once `delay` has passed, as part of the same start,
+    /// which a later start or a cancel calls off. With music videos let in meanwhile, the page
+    /// plays as it is.
+    fn retry_start(
+        &mut self,
+        pending: Vec<Track>,
+        origin: Origin,
+        target: RecommendationTarget,
+        delay: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let start = self.starts;
+        let generation = self.queue.read(cx).station_generation();
+        self.start_classification = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                this.start_classification = None;
+                if this.starts != start {
+                    return;
+                }
+                if this.queue.read(cx).station_generation() != generation {
+                    return this.resume_after_lookup(cx);
+                }
+                match (this.include_music_videos, target) {
+                    (
+                        true,
+                        RecommendationTarget::Start {
+                            next,
+                            shuffled,
+                            dry,
+                            ..
+                        },
+                    ) => this.arrive(origin, pending, next, shuffled, dry, cx),
+                    (_, target) => this.resolve_pending(pending, &origin, target, cx),
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Drops the station the queue was playing, continuation and fetch alike, once the queue
@@ -4030,7 +4073,7 @@ impl Playback {
                     return;
                 }
                 let (mut songs, unanswered) = match (this.include_music_videos, resolved) {
-                    (true, _) => (pending, false),
+                    (true, _) => (pending.clone(), false),
                     (false, Some(resolved)) => (resolved.songs, resolved.unanswered),
                     // A second toggle restored filtering before this callback ran.
                     (false, None) => return this.resolve_pending(pending, &origin, target, cx),
@@ -4042,8 +4085,27 @@ impl Playback {
                     next,
                     shuffled,
                     dry,
+                    unanswered: tries,
                 } = target
                 {
+                    if songs.is_empty() && unanswered {
+                        // Not knowing is not running dry: wait and ask about the same page again.
+                        let Some(delay) = station::unanswered_retry(tries) else {
+                            log::warn!("playback: the radio's first page stayed unanswered");
+                            return this.unavailable_radio(None, cx);
+                        };
+                        log::info!(
+                            "playback: no verdict for the radio's first page, asking again in {}s",
+                            delay.as_secs()
+                        );
+                        let target = RecommendationTarget::Start {
+                            next,
+                            shuffled,
+                            dry,
+                            unanswered: tries + 1,
+                        };
+                        return this.retry_start(pending, origin, target, delay, cx);
+                    }
                     if songs.is_empty() {
                         return this.continue_start(origin, next, shuffled, dry, cx);
                     }
