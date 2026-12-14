@@ -6,6 +6,7 @@
 pub mod import;
 pub mod live;
 pub mod lyrics;
+pub mod matching;
 pub mod profile;
 pub mod queue;
 pub mod station;

@@ -1,0 +1,298 @@
+//! A source recording or a candidate read into the form evidence is gathered from.
+
+use std::time::Duration;
+
+use music::import::{Explicit, Isrc, Role, SourceRecording};
+use music::{Version, text, version};
+
+use super::artists::{self, Name};
+use super::catalog::{Candidate, Upload};
+use super::normalise::{Title, artist_prefix};
+
+/// Trailing words of an album name that name an edition rather than another release.
+const EDITIONS: &[&str] = &[
+    "deluxe",
+    "edition",
+    "expanded",
+    "remastered",
+    "remaster",
+    "anniversary",
+    "special",
+    "bonus",
+    "tracks",
+    "collectors",
+    "super",
+    "version",
+];
+
+/// Word runs that mark a compilation rather than an artist's own release.
+const COMPILATIONS: &[&[&str]] = &[
+    &["greatest", "hits"],
+    &["best", "of"],
+    &["collection"],
+    &["essentials"],
+    &["anthology"],
+    &["compilation"],
+];
+
+/// One side of a comparison: a source recording or a candidate, read once.
+#[derive(Clone, Debug)]
+pub(crate) struct Form {
+    pub title: Title,
+    /// The artists as written and in comparison form. For a source, its primary credits; for a
+    /// candidate, every artist it lists.
+    pub artists: Vec<(String, Name)>,
+    /// The guests, as written and in comparison form. For a source, its featured credits; for
+    /// either, the guests its title credits.
+    pub guests: Vec<(String, Name)>,
+    /// The album as a comparison key with its edition folded, when known.
+    pub album: Option<String>,
+    pub duration: Option<Duration>,
+    pub explicit: Explicit,
+    pub isrc: Option<Isrc>,
+    pub year: Option<i32>,
+    /// Whether an artist, the album or a qualifier marks an imitating act or recording.
+    pub imitates: bool,
+    /// Whether the album is a compilation.
+    pub compilation: bool,
+    /// The main artist as written, for a query.
+    pub primary: Option<String>,
+    /// The album as written, for a query.
+    pub album_text: Option<String>,
+    /// Who the album is credited to, as written, for a query.
+    pub album_artist: Option<String>,
+}
+
+impl Form {
+    /// Reads a source recording. A recording with no artist credit whose title reads
+    /// `Artist - Title`, as some exports write it, is read as that artist and title.
+    pub fn source(source: &SourceRecording) -> Self {
+        let mut credits: Vec<(String, Name, Role)> = source
+            .artists
+            .iter()
+            .map(|credit| (credit.name.clone(), Name::new(&credit.name), credit.role))
+            .filter(|(_, name, _)| !name.is_empty())
+            .collect();
+        let mut raw_title = source.title.as_str();
+        if credits.is_empty()
+            && let Some((artist, rest)) = artist_prefix(&source.title)
+            && version::named_by(&rest.to_lowercase()).is_empty()
+        {
+            credits.push((artist.to_owned(), Name::new(artist), Role::Primary));
+            raw_title = rest;
+        }
+        let is_artist = |prefix: &str| {
+            let prefix = Name::new(prefix);
+            credits.iter().any(|(_, name, _)| name.same(&prefix))
+        };
+        let mut title = Title::read(raw_title, is_artist);
+        let album = source
+            .album
+            .as_deref()
+            .filter(|album| !album.trim().is_empty());
+        with_album_versions(&mut title, album);
+        let artists: Vec<(String, Name)> = credits
+            .iter()
+            .filter(|(_, _, role)| *role == Role::Primary)
+            .map(|(text, name, _)| (text.clone(), name.clone()))
+            .collect();
+        let guests = credits
+            .iter()
+            .filter(|(_, _, role)| *role == Role::Featured)
+            .map(|(text, name, _)| (text.clone(), name.clone()))
+            .chain(named(&title.guests))
+            .collect();
+        let explicit = explicit(source.explicit, &title);
+        let imitates = credits.iter().any(|(text, _, _)| artists::imitates(text))
+            || album.is_some_and(artists::imitates)
+            || title_imitates(&title);
+        Self {
+            primary: artists.first().map(|(text, _)| text.clone()),
+            artists,
+            guests,
+            album: album.map(album_key),
+            duration: source.duration.filter(|length| !length.is_zero()),
+            explicit,
+            isrc: source.isrc.clone(),
+            year: source.year,
+            imitates,
+            compilation: album.is_some_and(compilation),
+            album_text: album.map(str::to_owned),
+            album_artist: source.album_artist.clone(),
+            title,
+        }
+    }
+
+    /// Reads a candidate. A video or upload titled `Artist - Title` whose artist is the
+    /// candidate's own or the source's is read as that artist and title.
+    pub fn candidate(candidate: &Candidate, source: &Self) -> Self {
+        let track = &candidate.track;
+        let mut artists: Vec<(String, Name)> = match track.artist_refs.is_empty() {
+            true => named(std::slice::from_ref(&track.artists.to_string())),
+            false => named(
+                &track
+                    .artist_refs
+                    .iter()
+                    .map(|artist| artist.name.clone())
+                    .collect::<Vec<_>>(),
+            ),
+        };
+        // a video titled "Artist - Title" names its artist, whatever channel uploaded it
+        if candidate.upload != Upload::Song
+            && let Some((artist, _)) = artist_prefix(&track.name)
+        {
+            let prefix = Name::new(artist);
+            let sources = source.artists.iter().any(|(_, name)| name.same(&prefix));
+            let own = artists.iter().any(|(_, name)| name.same(&prefix));
+            if sources && !own {
+                artists.push((artist.to_owned(), prefix));
+            }
+        }
+        let is_artist = |prefix: &str| {
+            let prefix = Name::new(prefix);
+            artists.iter().any(|(_, name)| name.same(&prefix))
+        };
+        let mut title = Title::read(&track.name, is_artist);
+        let album = Some(&*track.album).filter(|album| !album.trim().is_empty());
+        with_album_versions(&mut title, album);
+        let explicit = match candidate.upload {
+            Upload::SoundCloud => explicit(Explicit::Unknown, &title),
+            _ => explicit(
+                match track.explicit {
+                    true => Explicit::Yes,
+                    false => Explicit::No,
+                },
+                &title,
+            ),
+        };
+        let imitates = artists.iter().any(|(text, _)| artists::imitates(text))
+            || album.is_some_and(artists::imitates)
+            || title_imitates(&title);
+        Self {
+            primary: artists.first().map(|(text, _)| text.clone()),
+            guests: named(&title.guests),
+            artists,
+            album: album.map(album_key),
+            duration: Some(track.duration).filter(|length| !length.is_zero()),
+            explicit,
+            isrc: track.meta.isrc.as_deref().and_then(Isrc::new),
+            year: track
+                .release_date
+                .and_then(|date| i32::try_from(date.year()).ok()),
+            imitates,
+            compilation: album.is_some_and(compilation),
+            album_text: album.map(str::to_owned),
+            album_artist: Some(&*track.album_artist)
+                .filter(|artist| !artist.is_empty())
+                .map(str::to_owned),
+            title,
+        }
+    }
+
+    /// The recording-changing versions the title and the album name.
+    pub fn versions(&self) -> &[Version] {
+        &self.title.versions
+    }
+}
+
+/// Every name of `texts` beside its comparison form, leaving out those that fold to nothing.
+fn named(texts: &[String]) -> Vec<(String, Name)> {
+    texts
+        .iter()
+        .map(|text| (text.clone(), Name::new(text)))
+        .filter(|(_, name)| !name.is_empty())
+        .collect()
+}
+
+/// Adds the live, session or acoustic version a whole album names, as `Live in London` does for
+/// every song on it, with the album as the mark that tells one such record from another.
+fn with_album_versions(title: &mut Title, album: Option<&str>) {
+    let Some(album) = album else {
+        return;
+    };
+    let mut added = false;
+    for version in version::versions("", album) {
+        if !title.versions.contains(&version) {
+            title.versions.push(version);
+            added = true;
+        }
+    }
+    if added {
+        title.versions.sort();
+        title.marks.push(album_key(album));
+        title.marks.sort();
+    }
+}
+
+/// The explicit flag `given`, corrected by a title that calls itself explicit or clean.
+fn explicit(given: Explicit, title: &Title) -> Explicit {
+    match (title.explicit, title.clean) {
+        (true, false) => Explicit::Yes,
+        (false, true) => Explicit::No,
+        _ => given,
+    }
+}
+
+/// Whether a qualifier of the title marks an imitation, such as `(In the Style of Adele)`.
+fn title_imitates(title: &Title) -> bool {
+    title
+        .marks
+        .iter()
+        .chain(&title.other)
+        .any(|qualifier| artists::imitates(qualifier))
+}
+
+/// An album name as a comparison key, with its qualifiers and a trailing edition such as
+/// `Deluxe Edition` taken off, so the editions of one album compare equal.
+fn album_key(album: &str) -> String {
+    let plain = version::plain(album);
+    let key = text::key(match plain.is_empty() {
+        true => album,
+        false => &plain,
+    });
+    let mut words: Vec<&str> = key.split(' ').filter(|word| !word.is_empty()).collect();
+    while words.len() > 1 && words.last().is_some_and(|word| EDITIONS.contains(word)) {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+/// Whether an album name marks a compilation.
+fn compilation(album: &str) -> bool {
+    let key = text::key(album);
+    let words: Vec<&str> = key.split(' ').collect();
+    COMPILATIONS
+        .iter()
+        .any(|marker| words.windows(marker.len()).any(|window| window == *marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_editions_of_one_album_share_a_key() {
+        let key = album_key("Rumours");
+        for album in [
+            "Rumours (Deluxe)",
+            "Rumours - 2011 Remaster",
+            "Rumours Deluxe Edition",
+            "RUMOURS [Super Deluxe]",
+        ] {
+            assert_eq!(album_key(album), key, "{album}");
+        }
+        assert_ne!(album_key("Tusk"), key);
+    }
+
+    #[test]
+    fn a_title_that_names_its_artist_is_read_as_artist_and_title() {
+        let mut row = SourceRecording::new(0, "Oasis - Wonderwall");
+        let form = Form::source(&row);
+        assert_eq!(form.title.core, "wonderwall");
+        assert_eq!(form.primary.as_deref(), Some("Oasis"));
+        row.title = "Live Forever - Live at Knebworth".to_owned();
+        let form = Form::source(&row);
+        assert_eq!(form.title.core, "live forever");
+        assert!(form.primary.is_none());
+    }
+}

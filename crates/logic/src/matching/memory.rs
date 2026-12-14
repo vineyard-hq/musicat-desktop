@@ -1,0 +1,98 @@
+//! What the listener already decided about recordings, passed in as plain data, and the songs
+//! one import has already matched.
+
+use std::collections::{HashMap, HashSet};
+
+use music::TrackId;
+use music::import::{SourceKey, SourceRecording};
+
+use super::catalog::{Answer, Candidate, Catalog, Lookup, Request};
+
+/// The listener's earlier decisions, by the [`SourceKey`]s of the recordings they were made
+/// for. A confirmed pick is used without searching; a rejected song is never proposed again for
+/// that recording.
+#[derive(Clone, Debug, Default)]
+pub struct Memory {
+    confirmed: HashMap<SourceKey, Candidate>,
+    rejected: HashMap<SourceKey, HashSet<TrackId>>,
+}
+
+/// The songs an import has matched confidently so far, with the keys of the recording that took
+/// each, so a repeat of that recording may land on it again and a different one may not.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Taken(HashMap<TrackId, Vec<SourceKey>>);
+
+impl Memory {
+    /// Remembers that the listener confirmed `pick` for the recording `key` names.
+    pub fn confirm(&mut self, key: SourceKey, pick: Candidate) {
+        self.confirmed.insert(key, pick);
+    }
+
+    /// Remembers that the listener rejected the song `id` for the recording `key` names.
+    pub fn reject(&mut self, key: SourceKey, id: TrackId) {
+        self.rejected.entry(key).or_default().insert(id);
+    }
+
+    /// The confirmed pick for `source`, by its strongest key that has one.
+    pub fn confirmed(&self, source: &SourceRecording) -> Option<&Candidate> {
+        source.keys().iter().find_map(|key| self.confirmed.get(key))
+    }
+
+    /// Whether the song `id` was rejected for `source` under any of its keys.
+    pub fn rejects(&self, source: &SourceRecording, id: &TrackId) -> bool {
+        self.rejected_under(&source.keys(), id)
+    }
+
+    /// Whether the song `id` was rejected under any of `keys`.
+    pub(crate) fn rejected_under(&self, keys: &[SourceKey], id: &TrackId) -> bool {
+        keys.iter().any(|key| {
+            self.rejected
+                .get(key)
+                .is_some_and(|rejected| rejected.contains(id))
+        })
+    }
+
+    /// Checks in one lookup that every confirmed pick still plays, and forgets those that do
+    /// not, so their recordings are searched again. Call it once before an import.
+    pub async fn check_playable(&mut self, catalog: &dyn Catalog) -> Result<(), Lookup> {
+        let ids: Vec<TrackId> = self
+            .confirmed
+            .values()
+            .filter_map(|pick| pick.track.id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let Answer::Tracks(tracks) = Request::Tracks(ids).send(catalog).await? else {
+            return Ok(());
+        };
+        let playable: HashSet<TrackId> = tracks
+            .into_iter()
+            .filter(|track| track.playable)
+            .filter_map(|track| track.id)
+            .collect();
+        self.confirmed.retain(|_, pick| {
+            pick.track
+                .id
+                .as_ref()
+                .is_some_and(|id| playable.contains(id))
+        });
+        Ok(())
+    }
+}
+
+impl Taken {
+    /// Whether `id` was taken by a recording other than the one `keys` name.
+    pub fn by_other(&self, id: &TrackId, keys: &[SourceKey]) -> bool {
+        self.0
+            .get(id)
+            .is_some_and(|owner| !owner.iter().any(|key| keys.contains(key)))
+    }
+
+    /// Records that the recording `keys` name took `id`, unless another took it first.
+    pub fn take(&mut self, id: TrackId, keys: Vec<SourceKey>) {
+        self.0.entry(id).or_insert(keys);
+    }
+}
