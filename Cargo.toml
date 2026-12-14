@@ -229,7 +229,7 @@ unicode-bidi = "0.3"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 uuid = { version = "1.29", features = ["v4"] }
-ytmusic = { git = "https://github.com/vineyard-hq/ytmusic-rs-musicat", rev = "8161e8a04245ee973e96d2ac8ec9a60097d17970" }
+ytmusic = { git = "https://github.com/vineyard-hq/ytmusic-rs-musicat", rev = "ac9ee60c60b4b098f5fcea8f50e8747a2ecd7706" }
 
 percent-encoding = "2.3"
 pulseaudio = "0.3.2"

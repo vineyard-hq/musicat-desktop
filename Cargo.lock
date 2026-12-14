@@ -9930,7 +9930,7 @@ dependencies = [
 [[package]]
 name = "ytmusic"
 version = "0.1.0"
-source = "git+https://github.com/vineyard-hq/ytmusic-rs-musicat?rev=8161e8a04245ee973e96d2ac8ec9a60097d17970#8161e8a04245ee973e96d2ac8ec9a60097d17970"
+source = "git+https://github.com/vineyard-hq/ytmusic-rs-musicat?rev=ac9ee60c60b4b098f5fcea8f50e8747a2ecd7706#ac9ee60c60b4b098f5fcea8f50e8747a2ecd7706"
 dependencies = [
  "anyhow",
  "async-trait",
