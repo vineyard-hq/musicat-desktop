@@ -725,6 +725,9 @@ pub struct Order<O> {
     station_generation: u64,
     /// Counts the times the suggestions were replaced or dropped.
     suggested: u64,
+    /// Counts the times the whole queue was replaced, emptied or restored, so an answer asked
+    /// about one queue is never applied to the next.
+    replaced: u64,
     /// Counts the times upcoming was rebuilt from `source`, so Undo only deduplicates
     /// replacements created by a later rebuild rather than distinct rows from one snapshot.
     rebuild: u64,
@@ -748,6 +751,7 @@ impl<O: Clone + PartialEq> Order<O> {
             generation: 0,
             station_generation: 0,
             suggested: 0,
+            replaced: 0,
             rebuild: 0,
             consumed: HashMap::new(),
         }
@@ -946,6 +950,8 @@ impl<O: Clone + PartialEq> Order<O> {
                 .filter(|entry| entry.kind == QueueKind::Context)
                 .for_each(|entry| entry.origin = Some(origin.clone()));
         }
+        // a window as long as the cap may have left out collection songs the queue still holds
+        let windowed = resume.source.len() >= KEPT_LATER;
         self.source = match resume.source.is_empty() {
             // a song of the collection that was not saved on its own comes back bare
             false => resume
@@ -967,9 +973,37 @@ impl<O: Clone + PartialEq> Order<O> {
                     .cloned(),
             ),
         };
+        if windowed {
+            self.widen_source();
+        }
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
         self.current().cloned()
+    }
+
+    /// Puts back into `source` the collection songs the queue holds that a capped window of it
+    /// left out: the ones already heard before it, and the ones to come after it, so turning
+    /// shuffle off keeps them in the collection rather than queuing them by hand.
+    fn widen_source(&mut self) {
+        let known: HashSet<String> = self.source.iter().map(|entry| entry.uid.clone()).collect();
+        let missing = |entry: &&Entry<O>| {
+            entry.kind == QueueKind::Context
+                && !entry.recommended
+                && !entry.manual
+                && entry.replay_of.is_none()
+                && !known.contains(entry.source_uid())
+        };
+        let before: Vec<Entry<O>> = self
+            .past
+            .iter()
+            .chain(self.current.as_ref())
+            .filter(missing)
+            .cloned()
+            .collect();
+        let after: Vec<Entry<O>> = self.upcoming.iter().filter(missing).cloned().collect();
+        self.source.splice(0..0, before);
+        self.source.extend(after);
     }
 
     /// The ids of up to `limit` tracks that came back bare from a saved queue and that `wanted`
@@ -1022,11 +1056,13 @@ impl<O: Clone + PartialEq> Order<O> {
         let revision = self.revision;
         let generation = self.generation;
         let suggested = self.suggested;
+        let replaced = self.replaced;
         *self = held;
         self.shuffle = shuffle;
         self.revision = revision;
         self.generation = generation;
         self.suggested = suggested.wrapping_add(1);
+        self.replaced = replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -1034,6 +1070,7 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Clear the entire queue when switching accounts.
     pub fn empty(&mut self) {
         self.suggested += 1;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.rebuild += 1;
         self.consumed.clear();
@@ -1052,6 +1089,7 @@ impl<O: Clone + PartialEq> Order<O> {
     pub fn purge(&mut self) {
         let suggested = self.drop_suggested();
         self.suggested += 1;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         let sifted = sift(
             &mut self.past,
@@ -1115,6 +1153,12 @@ impl<O: Clone + PartialEq> Order<O> {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Moves on whenever the whole queue is replaced, emptied or restored, but not for an edit
+    /// of the queue on show, so work asked about one queue can tell it is gone.
+    pub fn replacements(&self) -> u64 {
+        self.replaced
     }
 
     /// Monotonic counter incremented on replacements, shuffles, clears and destructive edits, so
@@ -1439,8 +1483,11 @@ impl<O: Clone + PartialEq> Order<O> {
         }
         let current = self.current.as_ref().filter(|_| self.place().is_some());
         let sequence = self.past.iter().chain(current).chain(self.upcoming.iter());
+        // history kept short, by its cap or a restart, leaves the collection's start out
+        let shown = self.past.len() + usize::from(current.is_some()) + self.upcoming.len();
+        let start = self.source.len().saturating_sub(shown);
 
-        !self.source.is_empty() && !in_order(sequence, &self.source)
+        !self.source.is_empty() && !in_order(sequence, &self.source[start..])
     }
 
     /// Puts the collection back in its own order and drops what was queued by hand or
@@ -1495,6 +1542,7 @@ impl<O: Clone + PartialEq> Order<O> {
             past.clear();
         }
         self.past = past;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
         self.current().cloned()
@@ -1520,6 +1568,7 @@ impl<O: Clone + PartialEq> Order<O> {
             past.clear();
         }
         self.past = past;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
         self.current().cloned()
@@ -1672,6 +1721,7 @@ impl<O: Clone + PartialEq> Order<O> {
             entry.detach_from_source();
         }
         self.suggested += 1;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -1765,6 +1815,7 @@ impl<O: Clone + PartialEq> Order<O> {
         });
         self.upcoming = shared.chain(tail).chain(kept).collect();
         self.suggested += 1;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -2988,6 +3039,42 @@ mod tests {
         order.remove_upcoming(&[TrackId::from("auto-video")]);
         order.set_shuffle(true);
         assert!(order.upcoming().any(|t| t.name == "auto-video"));
+    }
+
+    #[test]
+    fn a_collection_one_past_the_cap_unshuffles_in_order() {
+        let count = super::KEPT_LATER + 1;
+        let tracks: Vec<Track> = (0..count).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, 0, Some("playlist"));
+        order.set_shuffle(true);
+
+        let mut revived = super::Order::new(true);
+        revived.revive(order.record("test").unwrap());
+        revived.set_shuffle(false);
+
+        let ids: Vec<_> = revived.upcoming().map(|t| t.id.clone()).collect();
+        let expected: Vec<_> = (1..count)
+            .map(|index| Some(TrackId::from(index.to_string().as_str())))
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn a_restart_with_short_history_is_no_reorder() {
+        let tracks: Vec<Track> = (0..50).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, 0, Some("playlist"));
+        for _ in 0..30 {
+            order.advance();
+        }
+
+        let mut revived = super::Order::new(false);
+        revived.revive(order.record("test").unwrap());
+
+        assert!(!revived.reordered());
+        revived.move_upcoming_to_gap(0, 2);
+        assert!(revived.reordered());
     }
 
     #[test]
