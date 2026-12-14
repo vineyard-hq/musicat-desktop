@@ -10,7 +10,7 @@ use input::{
 };
 use music::TrackId;
 use music::features::Playcounts;
-use router::{Destination, LibraryTab, NavigationEvent, back, forward, navigate};
+use router::{Destination, LibraryTab, NavigationEvent, SettingsPage, back, forward, navigate};
 use state::{
     ArtistDetail, BrowsePage, Detail, FolderShuffle, GenreDetails, Genres, HistoryState, Home, Io,
     Library, LibraryPart, LibraryState, Network, Playback, Profile, Queue, Reconnected,
@@ -490,7 +490,7 @@ impl Root {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             decorations: Sonora::global(cx).settings.read(cx).window_decorations(),
         };
-        root.show(start, cx);
+        root.show(start, true, cx);
         root
     }
 
@@ -791,7 +791,7 @@ impl Root {
         }
     }
 
-    /// Opens settings on the page they last showed, inside the workspace.
+    /// Opens settings on Account over the current page.
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         router::open_settings(cx);
     }
@@ -988,7 +988,7 @@ impl Root {
             self.shells
                 .workspace
                 .update(cx, |workspace, cx| workspace.finish_transition(cx));
-            self.show(destination, cx);
+            self.show(destination, true, cx);
             if moving && !cx.reduce_motion() {
                 // Set here rather than in render, so the cached player bar hears of it before
                 // the first frame of the move draws.
@@ -1012,7 +1012,7 @@ impl Root {
 
         // settings open, move between their pages and close over a page that stays as it was,
         // so only a move to another page plays its entrance
-        if !self.show(destination, cx) {
+        if !self.show(destination, true, cx) {
             return;
         }
         let enter = self
@@ -1135,7 +1135,7 @@ impl Root {
             self.screens.beneath = None;
         }
         let pending = self.pending.take();
-        self.show(destination, cx);
+        self.show(destination, false, cx);
         self.pending = pending;
     }
 
@@ -1148,6 +1148,13 @@ impl Root {
             .equalizer
             .update(cx, |view, cx| view.set_visible(equalizer, cx));
         let open = destination.in_settings();
+        if (open && !self.screens.settings_open)
+            || matches!(destination, Destination::Settings(SettingsPage::Account))
+        {
+            self.screens
+                .settings_modal
+                .update(cx, |modal, cx| modal.reset_scroll(cx));
+        }
         if open != self.screens.settings_open {
             self.screens.settings_open = open;
             self.screens
@@ -1162,10 +1169,83 @@ impl Root {
         }
     }
 
+    /// Returns the incoming workspace page to the top on a navigation move.
+    fn reset_page_scroll(&self, destination: &Destination, cx: &mut App) {
+        match destination {
+            Destination::Home => self
+                .screens
+                .home
+                .update(cx, |view, cx| view.scroll_to_top(cx)),
+            Destination::History => self
+                .screens
+                .history
+                .update(cx, |view, cx| view.scroll_to_top(cx)),
+            Destination::Releases => self
+                .screens
+                .releases
+                .update(cx, |view, cx| view.scroll_to_top(cx)),
+            Destination::Library(_) => self
+                .screens
+                .library
+                .update(cx, |view, cx| view.scroll_to_top(cx)),
+            Destination::Song(_) => self
+                .screens
+                .song
+                .update(cx, |view, cx| view.scroll_to_top(cx)),
+            Destination::User(_) => self
+                .screens
+                .user
+                .update(cx, |view, cx| view.scroll_to_top(cx)),
+            Destination::Search => self
+                .screens
+                .search
+                .update(cx, |view, cx| view.scroll_to_top(cx)),
+            Destination::Customize => self
+                .screens
+                .customize
+                .update(cx, |view, cx| view.scroll_to_top(cx)),
+            Destination::Album(_) => {
+                if let Some(view) = &self.screens.album {
+                    view.update(cx, |view, cx| view.scroll_to_top(cx));
+                }
+            }
+            Destination::Playlist(_) => {
+                if let Some(view) = &self.screens.playlist {
+                    view.update(cx, |view, cx| view.scroll_to_top(cx));
+                }
+            }
+            Destination::Folder(_) => {
+                if let Some(view) = &self.screens.folder {
+                    view.update(cx, |view, cx| view.scroll_to_top(cx));
+                }
+            }
+            Destination::Artist(_) => {
+                if let Some(view) = &self.screens.artist {
+                    view.update(cx, |view, cx| view.scroll_to_top(cx));
+                }
+            }
+            Destination::Genre(_) | Destination::Picks | Destination::Shelf(_) => {
+                if let Some(view) = &self.screens.genre {
+                    view.update(cx, |view, cx| view.scroll_to_top(cx));
+                }
+            }
+            // The profile resets its own scroll in open when arriving from another page.
+            Destination::Profile
+            | Destination::Equalizer
+            | Destination::Settings(_)
+            | Destination::Fullscreen => {}
+        }
+    }
+
     /// Shows `destination`, and returns whether the page in the workspace changed. A settings
     /// destination opens the settings dialog over the page beneath it, and closing settings back
     /// onto that page leaves the page as it was.
-    fn show(&mut self, destination: Destination, cx: &mut Context<Self>) -> bool {
+    fn show(
+        &mut self,
+        destination: Destination,
+        reset_scroll: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let opening = matches!(destination, Destination::Fullscreen);
         if opening != matches!(self.view, RootView::Fullscreen) {
             self.os_follow = Some(opening);
@@ -1234,8 +1314,11 @@ impl Root {
             return shell;
         }
         clear_listing(cx);
-        // a page shown again in place, as a reconnect does, is not a visit from elsewhere
+        // A reconnect refreshes the current page without making it a new visit.
         let arrived = self.screens.beneath.as_ref() != Some(&page);
+        if reset_scroll && arrived {
+            self.reset_page_scroll(&page, cx);
+        }
         self.screens.beneath = Some(page.clone());
 
         let mut toolbar = None;

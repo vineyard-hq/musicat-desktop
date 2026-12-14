@@ -109,6 +109,7 @@ pub(crate) fn session(
     catalog: ProviderSession,
     playback: Arc<dyn PlaybackFactory>,
     covers: Arc<CoverStore>,
+    soundcloud_search: Arc<AtomicBool>,
 ) -> ProviderSession {
     let profile = UserProfile {
         id: account.id.clone(),
@@ -122,6 +123,7 @@ pub(crate) fn session(
     let api = Arc::new(AccountApi(Arc::new(Inner {
         client: client.clone(),
         guest: catalog.features.get::<dyn GuestCatalog>(),
+        soundcloud_search,
         radio: catalog.features.get::<dyn Radio>(),
         collection_radio: catalog.features.get::<dyn CollectionRadio>(),
         catalog: catalog.api,
@@ -223,6 +225,7 @@ struct AccountApi(Arc<Inner>);
 struct Inner {
     client: ApiClient,
     guest: Option<Arc<dyn GuestCatalog>>,
+    soundcloud_search: Arc<AtomicBool>,
     radio: Option<Arc<dyn Radio>>,
     /// The catalogue's own collection radio, which knows only the catalogue's collections.
     collection_radio: Option<Arc<dyn CollectionRadio>>,
@@ -602,7 +605,7 @@ impl AccountApi {
         let Some(guest) = &self.0.guest else {
             return primary.await;
         };
-        if web_link(query) {
+        if web_link(query) || !self.0.soundcloud_search.load(Ordering::Relaxed) {
             return primary.await;
         }
         if interactive {

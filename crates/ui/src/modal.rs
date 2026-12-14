@@ -206,6 +206,8 @@ pub struct Modal {
     submit: Option<Dismiss>,
     close_button: bool,
     pane: Option<AnyElement>,
+    scrim: Option<gpui::Hsla>,
+    window_inset: Option<Pixels>,
 }
 
 impl Modal {
@@ -224,11 +226,25 @@ impl Modal {
             submit: None,
             close_button: false,
             pane: None,
+            scrim: None,
+            window_inset: None,
         }
     }
 
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Uses a caller-provided theme color for the scrim, including over the title bar.
+    pub fn scrim(mut self, color: gpui::Hsla) -> Self {
+        self.scrim = Some(color);
+        self
+    }
+
+    /// Sets the space between the window edges and the dialog's frame.
+    pub fn window_inset(mut self, inset: Pixels) -> Self {
+        self.window_inset = Some(inset);
         self
     }
 
@@ -334,7 +350,11 @@ impl RenderOnce for Modal {
             submit,
             close_button,
             pane,
+            scrim,
+            window_inset,
         } = self;
+        let scrim = scrim.unwrap_or(theme.overlay);
+        let window_inset = window_inset.unwrap_or(theme.metrics.inset);
         let outside = dismiss.clone();
         let window_id = window.window_handle().window_id();
         let drawn = window.use_keyed_state(
@@ -384,8 +404,8 @@ impl RenderOnce for Modal {
         let frame = div()
             .w(viewport.width)
             .h(viewport.height)
-            .p(theme.metrics.inset)
-            .pt(chrome + theme.metrics.inset)
+            .p(window_inset)
+            .pt(chrome + window_inset)
             .flex()
             .items_center()
             .justify_center()
@@ -404,7 +424,7 @@ impl RenderOnce for Modal {
                                 .left_0()
                                 .right_0()
                                 .bottom_0()
-                                .bg(theme.overlay)
+                                .bg(scrim)
                                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cx.stop_propagation();
@@ -413,7 +433,7 @@ impl RenderOnce for Modal {
                                     }
                                 }),
                         )
-                        .child(title_band(&id, chrome, window, cx)),
+                        .child(title_band(&id, chrome, scrim, window, cx)),
                 )
                 .fading(),
             )
@@ -600,13 +620,18 @@ impl RenderOnce for Modal {
 /// The scrim over the title bar, `height` tall. It moves the window as the bar under it does, so
 /// a dialog never pins the window in place, and it neither dismisses the dialog nor lets a press
 /// through to the bar's buttons. Windows' caption buttons stay uncovered and keep working.
-fn title_band(id: &ElementId, height: Pixels, window: &mut Window, cx: &mut App) -> AnyElement {
-    let theme = *cx.theme();
+fn title_band(
+    id: &ElementId,
+    height: Pixels,
+    scrim: gpui::Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let caption = CaptionButtons::room(height, window, cx);
     let gap = |leading: bool| {
         caption
             .filter(|(side, _)| *side == leading)
-            .map(|(_, width)| div().flex_none().w(width).h_full().bg(theme.overlay))
+            .map(|(_, width)| div().flex_none().w(width).h_full().bg(scrim))
     };
     div()
         .absolute()
@@ -621,7 +646,7 @@ fn title_band(id: &ElementId, height: Pixels, window: &mut Window, cx: &mut App)
                 .id(ElementId::NamedChild(Arc::new(id.clone()), "band".into()))
                 .flex_1()
                 .h_full()
-                .bg(theme.overlay)
+                .bg(scrim)
                 .occlude()
                 .window_drag(
                     ElementId::NamedChild(Arc::new(id.clone()), "band-grab".into()),

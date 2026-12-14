@@ -68,9 +68,8 @@ impl Navigation {
     }
 
     /// Returns from a drill-in to `parent`. Stepping back keeps the trail free of a parent,
-    /// drill-in, parent loop when the page before shows the parent's settings tab, which also
-    /// puts that tab back where it was scrolled to. Anywhere else the drill-in is replaced so Back
-    /// does not reopen it.
+    /// drill-in, parent loop when the page before shows the parent's settings tab. Elsewhere the
+    /// drill-in is replaced so Back does not reopen it.
     pub fn up(&mut self, parent: Destination, cx: &mut Context<Self>) {
         let tab = |destination: &Destination| destination.settings_page().map(SettingsPage::tab);
         let before = self.at.checked_sub(1).map(|at| &self.trail[at]);
@@ -82,13 +81,9 @@ impl Navigation {
         }
     }
 
-    /// Opens settings on General. Every opening starts there, whatever was on show the last
-    /// time, and a link that names a settings page goes to it instead.
+    /// Opens settings on Account. A link that names a settings page goes to it instead.
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.go(
-            Destination::Settings(crate::SettingsTab::General.lead()),
-            cx,
-        );
+        self.go(Destination::Settings(SettingsPage::Account), cx);
     }
 
     /// Leaves settings for the page under them: the last page before the run of settings pages

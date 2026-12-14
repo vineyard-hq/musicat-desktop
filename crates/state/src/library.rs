@@ -8478,9 +8478,7 @@ impl Library {
         let Some(provider) = session.provider_name() else {
             return false;
         };
-        let toast = Toast::new(Outcome::Failed, "toast-guest-refused")
-            .name(provider)
-            .open("toast-sign-in", Target::ProviderSettings);
+        let toast = Toast::new(Outcome::Failed, "toast-guest-refused").name(provider);
         Toasts::post(toast, cx);
         true
     }

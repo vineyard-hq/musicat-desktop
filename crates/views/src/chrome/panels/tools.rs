@@ -183,7 +183,7 @@ impl Tool for History {
     }
 }
 
-/// Settings, which opens on the page last visited rather than on the one it is lit by.
+/// Settings opens at the top of its list, on Account.
 struct Settings;
 
 impl Tool for Settings {
@@ -196,7 +196,7 @@ impl Tool for Settings {
     }
 
     fn route(&self) -> Option<Destination> {
-        Some(Destination::Settings(SettingsPage::Providers))
+        Some(Destination::Settings(SettingsPage::Account))
     }
 
     fn press(&self, _window: &mut Window, cx: &mut App) {
