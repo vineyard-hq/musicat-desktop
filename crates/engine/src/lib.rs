@@ -856,12 +856,17 @@ fn settle(current: &mut Option<Active>, join: Joined) -> Option<PlayRequest> {
 /// A short clip can finish before the engine wakes. Its first write was sent before
 /// the join on a separate channel, so publish that start before settling the end.
 fn flush_first_write(
+    held: &mut Option<u32>,
     written: &mut UnboundedReceiver<u32>,
     cue: &Cue,
     announcing: &mut Option<PlaybackEvent>,
     events: &UnboundedSender<PlaybackEvent>,
 ) {
-    while let Ok(generation) = written.try_recv() {
+    let held = held.take();
+    for generation in held
+        .into_iter()
+        .chain(std::iter::from_fn(|| written.try_recv().ok()))
+    {
         if generation == cue.generation()
             && let Some(event) = announcing.take()
         {
@@ -1094,6 +1099,8 @@ async fn dispatch<F: Fetch>(
     // the sequence of the last seek sent to the audio thread, which tells a seek that crossed a
     // gapless join from one the track that ended took before it ended
     let mut sought: Option<u64> = None;
+    // a first write read while a join was already waiting, published once that join settles
+    let mut held: Option<u32> = None;
     let (fetched, mut arrivals) = unbounded_channel::<Fetched<F>>();
     // the wait on the current track's download, so the state hears when all of it is in
     let mut watching = None;
@@ -1123,7 +1130,7 @@ async fn dispatch<F: Fetch>(
                     // first audio is announced after the end, as that track's start.
                     let crossed = crossed_seek(announcing.as_ref(), sought, &join);
                     if crossed.is_none() {
-                        flush_first_write(&mut written, &cue, &mut announcing, &events);
+                        flush_first_write(&mut held, &mut written, &cue, &mut announcing, &events);
                     }
                     apply_join(&mut current, &mut segued, &mut announcing, &events, join, crossed);
                     // a join that moved the engine on has settled whatever seek came before it
@@ -1131,7 +1138,11 @@ async fn dispatch<F: Fetch>(
                         sought = None;
                     }
                     if crossed.is_some() {
-                        flush_first_write(&mut written, &cue, &mut announcing, &events);
+                        // a pause that came after the seek starts the next track paused
+                        if !wanted {
+                            announcing = announcing.map(paused_now);
+                        }
+                        flush_first_write(&mut held, &mut written, &cue, &mut announcing, &events);
                     }
                 }
                 if !same_active(current.as_ref(), before.as_ref()) {
@@ -1480,6 +1491,12 @@ async fn dispatch<F: Fetch>(
             }
             heard = written.recv() => {
                 let Some(generation) = heard else { break };
+                // The audio thread sends a join before any write that comes after it, so a join
+                // waiting here settles first: a seek that crossed it belongs to the next track.
+                if !joined.is_empty() {
+                    held = Some(generation);
+                    continue;
+                }
                 if generation == cue.generation() && let Some(event) = announcing.take() {
                     events.send(event).ok();
                 }
@@ -3194,11 +3211,11 @@ mod tests {
         cue.arm();
         cue.ready_while_paused();
         cue.clear();
-        flush_first_write(&mut written, &cue, &mut announcing, &events);
+        flush_first_write(&mut None, &mut written, &cue, &mut announcing, &events);
         assert!(rx.try_recv().is_err());
         cue.arm();
         cue.ready_while_paused();
-        flush_first_write(&mut written, &cue, &mut announcing, &events);
+        flush_first_write(&mut None, &mut written, &cue, &mut announcing, &events);
         apply_join(
             &mut current,
             &mut None,
@@ -4186,20 +4203,27 @@ mod tests {
     /// ended followed by the next one from its start.
     #[tokio::test]
     async fn a_seek_that_crosses_a_gapless_join_starts_the_next_track_where_it_landed() {
-        seek_across_a_join(true).await;
+        seek_across_a_join(true, false).await;
+    }
+
+    /// A pause the listener makes after such a seek, but before the engine reads the join,
+    /// starts the next track paused at the seek position.
+    #[tokio::test]
+    async fn a_pause_after_a_seek_that_crosses_a_join_starts_the_next_track_paused() {
+        seek_across_a_join(true, true).await;
     }
 
     /// The same crossing while the first track's own start is still waiting to be announced, as
     /// for a short track, must not announce that start at the seek position.
     #[tokio::test]
     async fn a_seek_that_crosses_a_join_before_the_first_start_is_announced_moves_the_next_track() {
-        seek_across_a_join(false).await;
+        seek_across_a_join(false, false).await;
     }
 
     /// Loads a track, seeks after the audio thread claimed its end, then reads the join and the
     /// seek's first audio together. `started` says whether the first track's start was announced
-    /// before the seek.
-    async fn seek_across_a_join(started: bool) {
+    /// before the seek, and `paused` whether the listener paused after it.
+    async fn seek_across_a_join(started: bool, paused: bool) {
         let (commands, command_rx) = unbounded_channel();
         let (events_tx, event_rx) = unbounded_channel();
         let mut events: Box<dyn PlaybackEvents> = Box::new(Events(event_rx));
@@ -4270,6 +4294,10 @@ mod tests {
         else {
             unreachable!()
         };
+        if paused {
+            commands.send(Command::Pause).unwrap();
+            job(|job| matches!(job, Job::Pause)).await.unwrap();
+        }
         let following = Active {
             load: LoadId(99),
             id: next.clone(),
@@ -4287,11 +4315,15 @@ mod tests {
         seek_gate.arm(seek, &cue, false);
 
         let mut seen = Vec::new();
-        while !matches!(seen.last(), Some(PlaybackEvent::Playing { .. })) {
+        while !matches!(
+            seen.last(),
+            Some(PlaybackEvent::Playing { .. } | PlaybackEvent::Paused { .. })
+        ) {
             let event = until(&mut events, |event| {
                 matches!(
                     event,
                     PlaybackEvent::Playing { .. }
+                        | PlaybackEvent::Paused { .. }
                         | PlaybackEvent::Seeked { .. }
                         | PlaybackEvent::Ended { .. }
                 )
@@ -4306,10 +4338,17 @@ mod tests {
                     id: Some(first),
                     request,
                 },
-                PlaybackEvent::Playing {
-                    id: Some(next),
-                    request,
-                    at: Duration::from_secs(90),
+                match paused {
+                    true => PlaybackEvent::Paused {
+                        id: Some(next),
+                        request,
+                        at: Duration::from_secs(90),
+                    },
+                    false => PlaybackEvent::Playing {
+                        id: Some(next),
+                        request,
+                        at: Duration::from_secs(90),
+                    },
                 },
             ]
         );
@@ -4364,6 +4403,12 @@ mod tests {
                 .ok();
         });
         opening_rx.recv_timeout(PATIENCE).unwrap();
+        // Nothing reaches the follower's open, so one still out after this long is blocked in
+        // its read, and the stop has to wake it there rather than be caught by the first check.
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
         gate.issue(&cue, &jobs, |_| Job::Stop);
         let (opened, queued) = done_rx
             .recv_timeout(PATIENCE)
