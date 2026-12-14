@@ -13,7 +13,7 @@ YouTube Music and SoundCloud as a guest. Only the Musicat account requires sign-
 | Sign-in and session restoration | [`identity`](../crates/identity/src) and [`state/src/session.rs`](../crates/state/src/session.rs) |
 | Playlists and library sync | [`musicat/src/api.rs`](../crates/musicat/src/api.rs) and [`library.rs`](../crates/musicat/src/api/library.rs) |
 | Search suggestions and ranking | [`powerbar.rs`](../crates/views/src/shared/powerbar.rs) and [`search.rs`](../crates/state/src/search.rs) |
-| Catalogue search, recommendations and streams | [`youtube`](../crates/youtube/src) |
+| Catalogue search, recommendations and streams | [`youtube`](../crates/youtube/src) and [`soundcloud`](../crates/soundcloud/src) |
 | Queue order and playback | [`logic`](../crates/logic/src), [`state`](../crates/state/src), [`engine`](../crates/engine/src) and [`sound`](../crates/sound/src) |
 | Playback and history sync | [`music/src/sync.rs`](../crates/music/src/sync.rs), [`musicat/src/api/sync.rs`](../crates/musicat/src/api/sync.rs), [`state/src/history/sync.rs`](../crates/state/src/history/sync.rs) and [`state/src/playback/sync.rs`](../crates/state/src/playback/sync.rs) |
 
@@ -36,10 +36,9 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
    minutes, for the same signed-in client only, and forgotten on sign-out.
    The command line still waits for both catalogues. Public SoundCloud links resolve directly, including
    `soundcloud.com/<user>/likes`. Open an artist, set or likes list and choose **Create playlist**
-   to copy playable tracks into Musicat. Artist imports follow public uploads beyond
-   the preview. Uploads and likes support up to 5,000 distinct playable songs across
-   128 pages. Sets fetch up to 5,000 missing track details in batches of 50. Imports
-   that exceed those limits stop with an error. Neither guest receives Musicat credentials.
+   to copy playable tracks into Musicat. Uploads and likes are read for up to 128 pages.
+   A playlist holds up to 5,000 songs, so a larger import stops before anything is written.
+   Neither guest receives Musicat credentials.
    The Musicat API accepts both sources in playlists. Hearts, follows and cross-device
    playback sync are limited to YouTube Music by the current API.
 3. **Play.** A view requests playback through `state::Playback`. On a Musicat account, the
@@ -73,11 +72,11 @@ started by selecting a search result. The selection itself plays immediately. De
 album and playlist starts and hand-queued entries keep their order. Filtering precedes
 deduplication. A depleted page can fetch up to three additional pages per request.
 
-Unknown candidates stay outside the playable queue. A bounded local cache can resolve
-them. When the account advertises `track_classification` and the listener opts in, the
-Musicat provider can check unresolved IDs in batches. The result must still match the
-current play request and queue occurrence. Missing support or a failed lookup leaves the
-candidate out. No classification request is required to play a confirmed song.
+With music videos excluded (the default), Musicat checks unknown recommendations
+against its local cache. If `GET /me` reports `track_classification`, the client
+automatically checks up to 50 unresolved IDs per page with Musicat. It skips
+unconfirmed tracks. Turning on **Include music videos in automatic queues** skips
+these lookups.
 
 ## Offline playback, downloads and storage isolation
 
@@ -173,12 +172,14 @@ to local-only mode without deleting remote data.
   full `PUT` on play start, track change or debounced (1.5 s) queue edits, and position
   `PATCH` every ~25 s while playing and on pause or seek. If a position update conflicts
   with another device’s progress, the client keeps the other device’s position.
-- **Exclusions.** Only eligible YouTube Music catalog tracks travel through sync; local
-  files, live streams, outside tracks, autoplay suggestions, playlist
-  origins, private or credentialed artwork URLs and remote-steered sessions are excluded.
+- **Queue sync.** This device adds only chosen YouTube Music tracks. It omits
+  local files, streams, suggestions, playlist origins, private artwork URLs and
+  remote-controlled playback. When resuming another device’s queue, it sends back
+  even unplayable entries until you change the synced songs or replace the queue.
 
 ## Local development
 
-The default build needs no sign-in configuration. To override the client ID or API address
-for one run, set `MUSICAT_CLIENT_ID` or `MUSICAT_API_URL` before launch. The client requires
-HTTPS except on loopback. Debug builds use a separate `dev` profile.
+Debug builds use a separate `dev` profile. No sign-in configuration is needed by default.
+To test a local API, set `MUSICAT_API_URL` before launch. Only loopback addresses allow HTTP.
+The issuer stays fixed in [`config.rs`](../crates/identity/src/config.rs), even when you
+override the client ID with `MUSICAT_CLIENT_ID`. The API must accept the same issuer and client ID.
