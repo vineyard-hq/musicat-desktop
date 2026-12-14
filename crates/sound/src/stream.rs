@@ -30,15 +30,19 @@ use tokio::sync::{oneshot, watch};
 
 use sealed::Sealed;
 
+use crate::ranged;
+
 /// How much has to be in before the decoder is let loose on the spool. At any ordinary bitrate
 /// this is several seconds of audio, and the download outruns playback many times over, so the
 /// lead only grows from here.
 pub const PREROLL: usize = 256 * 1024;
 
-/// How long a read waits for bytes that have not arrived. rodio pulls the decoder on the audio
-/// thread, so a wait there is silence: bounded, because a dead connection must not hold the
-/// output for the rest of the session.
-const PATIENCE: Duration = Duration::from_secs(20);
+/// How long a read waits for bytes that have not arrived. A wait on the audio thread is silence,
+/// so it is bounded, because a connection that never answers must not hold the output for the
+/// rest of the session. It outlasts the most a ranged download keeps asking for, so a connection
+/// that drops for a while comes back to the same track, and a download that gives up fails the
+/// read with its own error before this runs out. Stop, seek and load interrupt the wait at once.
+const PATIENCE: Duration = ranged::GIVE_UP.saturating_add(Duration::from_secs(15));
 
 /// The most one track may spool unless its body allows more. A long album side is tens of
 /// megabytes, so this is only a ceiling on what a wrong `Content-Length` or an endless body can
