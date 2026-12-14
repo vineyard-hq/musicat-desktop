@@ -48,6 +48,8 @@ const FIRST_SIZE: Size<Pixels> = size(px(920.), px(640.));
 /// burst has to stay quiet before it's considered over, so every file lands in one queue
 /// instead of racing the others in.
 const OPEN_COALESCE: Duration = Duration::from_millis(250);
+/// How long a lyrics source may take to open a connection to its server.
+const LYRICS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     memory::tune();
@@ -167,7 +169,13 @@ fn main() -> ExitCode {
             database.clone(),
             storage::Cache::standard(),
         ));
-        let lyrics_http = music::tls::client();
+        // A lookup gives every source its own time limit, and a source that cannot even reach
+        // its server gives up well inside it.
+        let lyrics_http = music::tls::preconfigure(
+            reqwest::Client::builder().connect_timeout(LYRICS_CONNECT_TIMEOUT),
+        )
+        .build()
+        .unwrap_or_else(|_| music::tls::client());
         let lyrics: Vec<Arc<dyn LyricsProvider>> = vec![
             Arc::new(local::LocalLyrics),
             Arc::new(musicat::MusicatLyrics::new()),
