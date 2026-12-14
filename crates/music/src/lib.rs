@@ -10,6 +10,7 @@ pub mod cover;
 pub mod credentials;
 pub mod escape;
 pub mod features;
+pub mod import;
 mod item_id;
 pub mod link;
 mod models;
@@ -79,6 +80,8 @@ pub const STATION_PREFIX: &str = "station:";
 pub const OUTSIDE_TRACK_PREFIX: &str = "outside:";
 /// The service key used by Musicat playlist rows and the guest playback route.
 pub const SOUNDCLOUD: &str = "soundcloud";
+/// The service key of a YouTube video in Musicat playlist rows and outside song ids.
+pub const YOUTUBE: &str = "youtube";
 
 /// The most recommendations a provider hands one list of an album or artist page, so a
 /// rail never asks for or draws more than this many releases or artists.
