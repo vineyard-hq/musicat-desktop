@@ -203,18 +203,15 @@ impl Held {
         }
     }
 
-    /// Apply favorite edits to a refreshed list and keep pending unlikes hidden from playback.
+    /// Apply favorite edits to a refreshed list and keep the pending ones for the next refresh,
+    /// which may have started before they were answered.
     /// On undated lists, favoriting a song again moves it to the newest end.
     fn reapply_edits(&mut self, pending: impl Fn(&TrackId) -> bool) {
         let undated = self.arrival;
         let arrival = undated.unwrap_or(Arrival::OldestFirst);
         let edits = std::mem::take(&mut self.edits);
-        self.edits.extend(
-            edits
-                .iter()
-                .filter(|(id, edit)| edit.is_none() && pending(id))
-                .cloned(),
-        );
+        self.edits
+            .extend(edits.iter().filter(|(id, _)| pending(id)).cloned());
         let Some(favorites) = self.favorites_mut() else {
             return;
         };
@@ -2061,8 +2058,11 @@ impl HeldQueue {
     }
 
     /// Drops streaming removals and re-queues interrupted local ones, returning toasts to close.
-    fn forget_streaming(&mut self, signed_out: bool) -> Vec<usize> {
-        self.requested = Arc::default();
+    /// With `local_running`, the local write in flight was kept and settles itself.
+    fn forget_streaming(&mut self, signed_out: bool, local_running: bool) -> Vec<usize> {
+        if !local_running {
+            self.requested = Arc::default();
+        }
         self.last_removal.retain(|id, _| id.is_local());
         let mut closed = Vec::new();
         self.items
@@ -2077,7 +2077,7 @@ impl HeldQueue {
             });
         for held in &mut self.items {
             match held.stage {
-                Stage::Writing => held.stage = Stage::Waiting,
+                Stage::Writing if !local_running => held.stage = Stage::Waiting,
                 Stage::Shown(toast) if signed_out => {
                     closed.push(toast);
                     held.stage = Stage::Waiting;
@@ -3660,6 +3660,11 @@ pub struct Library {
     session: Entity<Session>,
     io: Io,
     playlist_task: Option<Task<()>>,
+    /// The shelf the running playlist change writes to. A local one outlives the account.
+    playlist_shelf: Shelf,
+    /// The removal generation at which each shelf last gained or lost a playlist. A whole
+    /// listing read before then would undo that on screen, so it is read again instead.
+    roster: [u64; 2],
     /// Reads the streaming playlists again after one changed elsewhere, without the rest of
     /// the shelf.
     relisting: Option<Task<()>>,
@@ -3746,18 +3751,18 @@ impl Library {
                 this.relisting = None;
                 this.pending_relist = None;
                 if !session.read(cx).authenticated() {
-                    this.playlist_task = None;
+                    let local = this.drop_streaming_change();
                     this.forget_reorders(cx);
-                    this.forget_held_rows(false, cx);
+                    this.forget_held_rows(false, local, cx);
                     this.pin_targets_task = None;
                     this.pin_targets = None;
                     this.held_mut(Shelf::Streaming).clear(Shape::Saved);
                     cx.notify();
                     return;
                 }
-                this.playlist_task = None;
+                let local = this.drop_streaming_change();
                 this.forget_reorders(cx);
-                this.forget_held_rows(false, cx);
+                this.forget_held_rows(false, local, cx);
                 this.pending.clear();
                 this.pending_albums.clear();
                 this.pending_artists.clear();
@@ -3801,11 +3806,11 @@ impl Library {
                 this.contents.clear();
                 this.reading.clear();
                 this.mosaics.clear();
-                this.playlist_task = None;
+                let local = this.drop_streaming_change();
                 this.relisting = None;
                 this.pending_relist = None;
                 this.forget_reorders(cx);
-                this.forget_held_rows(true, cx);
+                this.forget_held_rows(true, local, cx);
                 this.pending.clear();
                 this.pending_albums.clear();
                 this.pending_artists.clear();
@@ -3824,6 +3829,8 @@ impl Library {
                 let roots = session.read(cx).local_roots();
                 let client = session.read(cx).client_of(Shelf::Local);
                 this.local_reconcile_tasks.clear();
+                // a membership read of the earlier scan must not land over this one's
+                this.reading.retain(|id, _| !id.is_local());
                 if this.local_roots != roots || client.is_none() {
                     this.local_roots = roots;
                     this.epochs[Shelf::Local.slot()] += 1;
@@ -3880,6 +3887,8 @@ impl Library {
             session,
             io,
             playlist_task: None,
+            playlist_shelf: Shelf::Streaming,
+            roster: [0; 2],
             relisting: None,
             pending_relist: None,
             pin_targets_task: None,
@@ -5951,6 +5960,9 @@ impl Library {
         let epoch = self.epochs[shelf.slot()];
         let scan = self.local_scan;
         let insert = self.feature::<dyn music::features::PlaylistInsert>(shelf, cx);
+        // A membership not read yet says nothing, so only an answer from the write itself
+        // may tell Undo that the song was new to the destination.
+        let confirms_insertion = reports_insertions || insert.is_some();
         self.mutate_playlist(
             PlaylistMutation {
                 action: "move track to playlist",
@@ -5965,7 +5977,9 @@ impl Library {
                 let ensure = || async {
                     // Use the same atomic, migration-aware check both before removing the
                     // source and when verifying that the destination still owns the song.
-                    if restore && let Some(insert) = insert.as_ref() {
+                    if let Some(insert) = insert.as_ref()
+                        && (restore || !reports_insertions)
+                    {
                         return Ok(!insert.insert_track(target.as_str(), &track).await?);
                     }
                     if !restore && reports_insertions {
@@ -6103,7 +6117,7 @@ impl Library {
                             );
                         }
                         this.note_added(&playlist_id, addition, scan, cx);
-                        match reports_insertions {
+                        match confirms_insertion {
                             true => false,
                             false => !restore && held,
                         }
@@ -6205,8 +6219,20 @@ impl Library {
         if held && origin.is_none() && liked.is_none() {
             return;
         }
-        let mut invalidated = vec![playlist_id.clone()];
-        invalidated.extend(origin.clone());
+        // A removal still held from the origin keeps the song there, so it is taken back
+        // rather than a copy added for that removal to delete. Recovery reads the first id.
+        let before = self.held_rows.next;
+        let pending = origin
+            .as_ref()
+            .map(|origin| self.withheld(origin))
+            .unwrap_or_default();
+        let targets = origin
+            .as_ref()
+            .map(|origin| self.held_targets(origin))
+            .unwrap_or_default();
+        let epoch = self.epochs[Shelf::of(&playlist_id).slot()];
+        let mut invalidated: Vec<ItemId> = origin.iter().cloned().collect();
+        invalidated.push(playlist_id.clone());
         // the favorite goes back as it was shown, so it keeps its album where the account can
         let keeper = self.feature::<dyn SongFavorites>(Shelf::of(&playlist_id), cx);
         let outside = self.feature::<dyn OutsideInPlaylists>(Shelf::of(&playlist_id), cx);
@@ -6227,18 +6253,30 @@ impl Library {
                 invalidated,
             },
             move |client| async move {
-                let wrote_back = back.is_some();
-                let inserted = match &back {
-                    Some(back) => {
-                        put_songs(
-                            &client,
-                            outside.as_ref(),
-                            back.as_str(),
-                            std::slice::from_ref(&bare(track.clone())),
-                        )
-                        .await?
-                    }
-                    None => Vec::new(),
+                let mut songs = Vec::new();
+                let mut readds = Readds::default();
+                let mut inserted = Vec::new();
+                if let Some(back) = &back {
+                    songs.push(bare(track.clone()));
+                    readds = Readds::resolve(
+                        &mut songs,
+                        &pending,
+                        destination_membership(client.as_ref(), back),
+                    )
+                    .await?;
+                    inserted =
+                        match put_songs(&client, outside.as_ref(), back.as_str(), &songs).await {
+                            Ok(inserted) => inserted,
+                            Err(error) => return Err(readds.failed(error)),
+                        };
+                }
+                let wrote_back = !songs.is_empty();
+                // From here the origin holds the song again, so its held removal must not run.
+                let kept = |readds: Readds, error: anyhow::Error| match readds.restore.is_empty()
+                    && readds.append.is_empty()
+                {
+                    true => error,
+                    false => error.context(readds),
                 };
                 let track_text = track.to_string();
                 if let Some(relike) = relike {
@@ -6249,6 +6287,7 @@ impl Library {
                         .remove_track_from_playlist(target.as_str(), &track_text)
                         .await;
                     if let Err(error) = removed {
+                        let error = kept(readds, error);
                         return Err(match wrote_back {
                             true => error.context(PartialPlaylistMove),
                             false => error,
@@ -6256,14 +6295,32 @@ impl Library {
                     }
                 }
                 let restored = match &back {
-                    Some(back) => Some(
+                    Some(back) if wrote_back => Some(
                         reconcile_addition(back, inserted, client.playlist(back.as_str())).await,
                     ),
-                    None => None,
+                    _ => None,
                 };
-                Ok(restored)
+                Ok((readds, restored))
             },
-            move |this, restored, cx| {
+            move |this, (readds, restored), cx| {
+                if let Some(origin) = &origin {
+                    let shelf = Shelf::of(origin);
+                    let stale = shelf.local() && this.epochs[shelf.slot()] != epoch;
+                    for (tracks, restore) in [(&readds.restore, true), (&readds.append, false)] {
+                        match (tracks.is_empty(), stale, restore) {
+                            (true, _, _) => {}
+                            (false, true, _) => {
+                                this.cancel_stale_targets(origin, tracks, &targets, before, cx)
+                            }
+                            (false, false, true) => {
+                                this.take_back_targets(origin, tracks, &targets, before, cx)
+                            }
+                            (false, false, false) => {
+                                this.forget_replaced_targets(origin, tracks, &targets, before, cx)
+                            }
+                        }
+                    }
+                }
                 if let Some((origin, addition)) = origin.zip(restored) {
                     this.note_added(&origin, addition, scan, cx);
                 }
@@ -6602,6 +6659,22 @@ impl Library {
         self.held_mut(shelf).tasks.push(task);
     }
 
+    /// Notes that `shelf` gained or lost a playlist, so whole listings read before now are stale.
+    fn mark_roster(&mut self, shelf: Shelf) {
+        self.held_rows.generation += 1;
+        self.roster[shelf.slot()] = self.held_rows.generation;
+    }
+
+    /// Whether a whole listing of `shelf` started at `started` missed a playlist created or
+    /// deleted since. It is read again rather than landed.
+    fn outdated_listing(&mut self, shelf: Shelf, started: u64, cx: &mut Context<Self>) -> bool {
+        if self.roster[shelf.slot()] <= started {
+            return false;
+        }
+        self.retry_playlists(shelf, cx);
+        true
+    }
+
     /// Publish a listing only when its counts can be reconciled with local removals.
     fn playlist_listing(
         &self,
@@ -6613,6 +6686,9 @@ impl Library {
         self.io.load(
             async move { client.playlists().await },
             move |this, mut loaded, cx| {
+                if loaded.is_ok() && this.outdated_listing(shelf, started, cx) {
+                    return;
+                }
                 if let Ok(rows) = &mut loaded
                     && !this.adjust_playlists(shelf, rows, started, cx)
                 {
@@ -7051,7 +7127,15 @@ impl Library {
 
     /// Whether shutting down has deferred playlist removals to drain before exiting.
     pub(crate) fn has_pending_quit(&self) -> bool {
-        self.quit.is_pending(!self.held_rows.items.is_empty())
+        self.quit.is_pending(self.has_unwritten_edits())
+    }
+
+    /// Whether a playlist edit has yet to reach the provider: a held removal, a change running
+    /// now, or a new order still waiting out its pause. Quitting and updating wait for all three.
+    fn has_unwritten_edits(&self) -> bool {
+        !self.held_rows.items.is_empty()
+            || self.playlist_task.is_some()
+            || !self.reorders.is_empty()
     }
 
     /// Drains pending playlist removals before an update swaps onto disk, answering `ready` with
@@ -7062,9 +7146,7 @@ impl Library {
         ready: tokio::sync::oneshot::Sender<crate::QuitOutcome>,
         cx: &mut Context<Self>,
     ) {
-        let step = self
-            .quit
-            .request_update(ready, !self.held_rows.items.is_empty());
+        let step = self.quit.request_update(ready, self.has_unwritten_edits());
         self.apply_quit_step(step, cx);
     }
 
@@ -7089,9 +7171,7 @@ impl Library {
 
     /// Like [`Self::quit`], reporting whether shutdown proceeds or is cancelled to `waiter`.
     pub(crate) fn quit_with(&mut self, waiter: Option<crate::QuitWaiter>, cx: &mut Context<Self>) {
-        let step = self
-            .quit
-            .request_quit(waiter, !self.held_rows.items.is_empty());
+        let step = self.quit.request_quit(waiter, self.has_unwritten_edits());
         self.apply_quit_step(step, cx);
     }
 
@@ -7116,6 +7196,10 @@ impl Library {
                     })
                     .ok();
                 }));
+                // an order still waiting out its pause is written now rather than abandoned
+                if !self.reorders.is_empty() {
+                    self.arm_reorders(Duration::ZERO, cx);
+                }
                 self.write_held_rows(cx);
             }
             crate::QuitStep::Commit => self.finish_quit(cx),
@@ -7175,7 +7259,7 @@ impl Library {
             }
         }
         self.held_rows.drop_stale_waiting(self.epochs);
-        if self.quit.is_draining() && self.held_rows.items.is_empty() {
+        if self.quit.is_draining() && !self.has_unwritten_edits() {
             let step = self.quit.on_drained();
             self.apply_quit_step(step, cx);
             return;
@@ -7258,6 +7342,7 @@ impl Library {
     ) {
         let written = playlist_id.clone();
         let io = self.io.clone();
+        self.playlist_shelf = Shelf::Local;
         self.playlist_task = Some(cx.spawn(async move |this, cx| {
             let result = join(io.spawn(async move {
                 client
@@ -7345,13 +7430,23 @@ impl Library {
         self.write_held_rows(cx);
     }
 
+    /// Drops the running playlist change unless it writes local playlists, which do not belong
+    /// to the account, and answers whether such a local change is still running.
+    fn drop_streaming_change(&mut self) -> bool {
+        if self.playlist_task.is_some() && self.playlist_shelf.local() {
+            return true;
+        }
+        self.playlist_task = None;
+        false
+    }
+
     /// Drops the streaming row removals as the account they were made under goes, so the next
-    /// account never hears of them. A local write in flight went with the playlist task the
-    /// caller dropped and goes again. With `signed_out`, the toasts of local removals go too,
-    /// so those are written.
-    fn forget_held_rows(&mut self, signed_out: bool, cx: &mut Context<Self>) {
+    /// account never hears of them. A local write in flight goes again, unless `local_running`
+    /// says its playlist change was kept and will settle it. With `signed_out`, the toasts of
+    /// local removals go too, so those are written.
+    fn forget_held_rows(&mut self, signed_out: bool, local_running: bool, cx: &mut Context<Self>) {
         self.rows_timer = None;
-        for toast in self.held_rows.forget_streaming(signed_out) {
+        for toast in self.held_rows.forget_streaming(signed_out, local_running) {
             Toasts::close(toast, cx);
         }
         self.write_held_rows(cx);
@@ -7581,7 +7676,8 @@ impl Library {
         for id in &dropped {
             self.reorders.remove(id);
         }
-        let cancelled = self.writing_order.take();
+        // A local order being written went on with its playlist change.
+        let cancelled = self.writing_order.take_if(|id| !Shelf::of(id).local());
         self.reorder_timer = None;
         for id in dropped.into_iter().chain(cancelled) {
             cx.emit(LibraryEvent::ReorderFailed(id));
@@ -8067,6 +8163,7 @@ impl Library {
             .unwrap_or_default();
         let before = self.held_rows.next;
         let io = self.io.clone();
+        self.playlist_shelf = shelf;
         self.playlist_task = Some(cx.spawn(async move |this, cx| {
             let result = join(io.spawn(async move {
                 let result = mutation(client).await;
@@ -8147,7 +8244,7 @@ impl Library {
                                     }
                                 };
                             if let Some(back) = error.downcast_ref::<Readds>()
-                                && let [id] = invalidated.as_slice()
+                                && let Some(id) = invalidated.first()
                             {
                                 if !back.restore.is_empty() {
                                     recover(this, id, &back.restore, true, cx);
@@ -8220,6 +8317,10 @@ impl Library {
                         on_result(this, Err(()), cx);
                     }
                 }
+                // a quit waiting on this change goes on once it is done
+                if this.quit.is_draining() {
+                    this.write_held_rows(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -8284,6 +8385,7 @@ impl Library {
     }
 
     fn insert_playlist(&mut self, playlist: Playlist, cx: &mut Context<Self>) {
+        self.mark_roster(Shelf::of(&playlist.id));
         let Some(playlists) = self.playlists_mut(&playlist.id) else {
             return;
         };
@@ -8469,6 +8571,7 @@ impl Library {
     }
 
     fn drop_playlist(&mut self, id: &ItemId, cx: &mut Context<Self>) {
+        self.mark_roster(Shelf::of(id));
         let Some(playlists) = self.playlists_mut(id) else {
             return;
         };
@@ -8702,7 +8805,9 @@ impl Library {
                 match loaded {
                     Ok((true, snapshots)) => this.land_playlist_snapshots(snapshots, started, cx),
                     Ok((false, mut playlists)) => {
-                        if !this.adjust_playlists(Shelf::Streaming, &mut playlists, started, cx) {
+                        if this.outdated_listing(Shelf::Streaming, started, cx)
+                            || !this.adjust_playlists(Shelf::Streaming, &mut playlists, started, cx)
+                        {
                             return;
                         }
                         this.land(Shelf::Streaming, Landed::Playlists(Ok(playlists)), cx);
@@ -10361,19 +10466,32 @@ mod tests {
     }
 
     #[test]
-    fn favorite_refresh_keeps_only_pending_unlikes() {
+    fn favorite_refresh_keeps_only_pending_edits() {
         let mut shelf = super::Held::empty(super::Shape::Saved);
         let a = TrackId::from("a");
         let b = TrackId::from("b");
-        shelf.edits = vec![(a.clone(), None), (b.clone(), None)];
+        let c = TrackId::from("c");
+        shelf.edits = vec![
+            (a.clone(), None),
+            (b.clone(), None),
+            (c.clone(), Some(bare(c.clone()))),
+        ];
         shelf.state = super::LibraryState::Ready(super::Ready {
-            tracks: vec![bare(a.clone()), bare(b)].into(),
+            tracks: vec![bare(a.clone()), bare(b.clone())].into(),
             ..Default::default()
         });
-        shelf.reapply_edits(|id| *id == a);
-        assert!(shelf.ready().unwrap().tracks.is_empty());
+        shelf.reapply_edits(|id| *id != b);
+        assert_eq!(shelf.edits.len(), 2);
+        // a second refresh that began before the like was answered still shows it
+        shelf.state = super::LibraryState::Ready(super::Ready {
+            tracks: vec![bare(a.clone())].into(),
+            ..Default::default()
+        });
+        shelf.reapply_edits(|id| *id == c);
+        let tracks = &shelf.ready().unwrap().tracks;
+        assert!(tracks.iter().all(|track| track.id.as_ref() != Some(&a)));
+        assert!(tracks.iter().any(|track| track.id.as_ref() == Some(&c)));
         assert_eq!(shelf.edits.len(), 1);
-        assert_eq!(shelf.edits[0].0, a);
         shelf.reapply_edits(|_| false);
         assert!(shelf.edits.is_empty());
     }
@@ -11302,7 +11420,7 @@ mod tests {
         queue.items[l].stage = Stage::Writing;
 
         // account switch drops streaming (closing toast 30) and re-queues local Writing -> Waiting
-        let closed = queue.forget_streaming(false);
+        let closed = queue.forget_streaming(false, false);
         assert_eq!(closed, vec![30]);
         assert!(!queue.has_pending(&streaming));
         assert!(queue.has_waiting());
@@ -11354,6 +11472,22 @@ mod tests {
         queue.finish(second_id).expect("second finished");
         assert!(!queue.has_pending(&local));
         assert!(!queue.provisional(super::Shelf::Local));
+    }
+
+    #[test]
+    fn account_change_leaves_a_running_local_write_to_settle_itself() {
+        let local = ItemId::local("local-mix");
+        let b = TrackId::Local("C:/music/b.flac".into());
+        let mut queue = HeldQueue::default();
+        queue.hold(local.clone(), None, 2, vec![b.clone()], |_| false);
+        let writing = queue.start_next_waiting().expect("local removal");
+        let hold = queue.items[writing].id;
+
+        assert!(queue.forget_streaming(true, true).is_empty());
+        assert_eq!(queue.items[writing].stage, Stage::Writing);
+        assert_eq!(queue.requested.as_ref(), &[b]);
+        assert!(queue.finish(hold).is_some());
+        assert!(!queue.has_pending(&local));
     }
 
     #[test]
