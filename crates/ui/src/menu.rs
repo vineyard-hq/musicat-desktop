@@ -15,7 +15,7 @@ use gpui::{
 use crate::Artwork;
 use crate::form::Submit;
 use crate::glass::{Glass as _, blurring, popover_fill};
-use crate::input::{FocusAfterFrame as _, FocusFallback, Input};
+use crate::input::{Dismiss, FocusAfterFrame as _, FocusFallback, INPUT_CONTEXT, Input};
 use crate::label::Tails as _;
 use crate::linger::Linger;
 use crate::metrics::snapped;
@@ -24,7 +24,7 @@ use crate::scrollbar::Scrollbar;
 use crate::scroller::MiddleScrolling as _;
 use crate::separator::Separator;
 use crate::shield::Shield;
-use crate::table::{SelectNext, SelectPrevious};
+use crate::table::{SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use crate::theme::ActiveTheme as _;
 use crate::tooltip::{ClippedText, Perch, Tipped as _};
 
@@ -379,10 +379,147 @@ impl MenuSearch {
     }
 }
 
-/// What a searchable menu's panel needs to answer the arrow keys and Enter. `rows` holds the
-/// item index of every row that can be picked, in order.
+/// The keyboard of a menu without a search field: the panel takes focus while the menu is drawn,
+/// with the row the arrow keys have reached, and hands focus back when it closes.
+#[derive(Clone)]
+struct Pilot {
+    focus: FocusHandle,
+    cursor: Rc<Cell<Option<usize>>>,
+    /// Where the keyboard was before the panel took it, once it has.
+    restore: Rc<RefCell<Option<Option<FocusHandle>>>>,
+}
+
+impl Pilot {
+    /// The pilot kept for the menu `id` while it is drawn. When the menu stops being drawn with
+    /// the keyboard still on it, the keyboard goes back to where it was.
+    fn of(id: ElementId, window: &mut Window, cx: &mut App) -> Self {
+        let key = ElementId::NamedChild(Arc::new(id), "pilot".into());
+        window
+            .use_keyed_state(key, cx, |window, cx: &mut Context<Self>| {
+                cx.on_release_in(window, |pilot, window, cx| pilot.release(window, cx))
+                    .detach();
+                Self {
+                    focus: cx.focus_handle(),
+                    cursor: Rc::default(),
+                    restore: Rc::default(),
+                }
+            })
+            .read(cx)
+            .clone()
+    }
+
+    /// Takes the keyboard for the panel once, remembering where it was. A text field keeps it,
+    /// so a menu hanging off a field never takes the typing away from it.
+    fn hold(&self, window: &mut Window, cx: &mut App) {
+        if self.restore.borrow().is_some() {
+            return;
+        }
+        let before = window.focused(cx).filter(|focus| *focus != self.focus);
+        *self.restore.borrow_mut() = Some(before);
+        // This runs while the frame draws, so the focus moves once it has drawn, and the field
+        // that holds the keyboard is asked of the frame that drew it.
+        let (own, restore) = (self.focus.clone(), self.restore.clone());
+        window.defer(cx, move |window, cx| {
+            let typing = window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains(INPUT_CONTEXT));
+            if restore.borrow().is_some() && !typing {
+                window.focus(&own, cx);
+            }
+        });
+    }
+
+    /// Returns the keyboard to where it was before `hold`, unless it already moved elsewhere.
+    fn release(&self, window: &mut Window, cx: &mut App) {
+        let Some(restore) = self.restore.borrow_mut().take() else {
+            return;
+        };
+        self.cursor.set(None);
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        match restore {
+            Some(focus) => window.focus(&focus, cx),
+            None => FocusFallback::release(window, cx),
+        }
+    }
+}
+
+/// What moves the row the keys have reached: a search field's cursor, or a panel's own.
+#[derive(Clone)]
+enum Steer {
+    Search(MenuSearch),
+    Pilot(Pilot),
+}
+
+impl Steer {
+    /// The place among the `count` pickable rows the keys have reached.
+    fn place(&self, count: usize) -> Option<usize> {
+        match self {
+            Self::Search(search) => search.place(count),
+            Self::Pilot(pilot) => (count > 0)
+                .then(|| pilot.cursor.get())
+                .flatten()
+                .map(|place| place.min(count - 1)),
+        }
+    }
+
+    fn cursor(&self) -> &Rc<Cell<Option<usize>>> {
+        match self {
+            Self::Search(search) => &search.cursor,
+            Self::Pilot(pilot) => &pilot.cursor,
+        }
+    }
+
+    /// Moves `step` rows among `count`, wrapping at either end.
+    fn walk(&self, count: usize, step: isize) {
+        match self {
+            Self::Search(search) => search.walk(count, step),
+            Self::Pilot(pilot) if count > 0 => {
+                let place = match self.place(count) {
+                    Some(place) => (place as isize + step).rem_euclid(count as isize) as usize,
+                    None if step > 0 => 0,
+                    None => count - 1,
+                };
+                pilot.cursor.set(Some(place));
+            }
+            Self::Pilot(_) => {}
+        }
+    }
+
+    /// Moves to the first row, or with `last` to the last.
+    fn jump(&self, count: usize, last: bool) {
+        if count == 0 {
+            return;
+        }
+        self.cursor().set(Some(match last {
+            true => count - 1,
+            false => 0,
+        }));
+    }
+
+    /// Draws the menu again with the row it reached. A search notifies its field rather than
+    /// refreshing the window, so a cached view holding the menu draws again too.
+    fn redraw(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Search(search) => search.input.update(cx, |_, cx| cx.notify()),
+            Self::Pilot(_) => window.refresh(),
+        }
+    }
+
+    /// Hands the keyboard back from a panel that took it.
+    fn release(&self, window: &mut Window, cx: &mut App) {
+        if let Self::Pilot(pilot) = self {
+            pilot.release(window, cx);
+        }
+    }
+}
+
+/// What a menu's panel needs to answer the arrow keys and Enter. `rows` holds the item index of
+/// every row that can be picked, in order.
 struct Keys {
-    search: MenuSearch,
+    steer: Steer,
     rows: Rc<[usize]>,
     picked: Option<Action>,
     /// Whether the picked row keeps the menu open, so Enter neither closes it nor hands focus back.
@@ -390,27 +527,57 @@ struct Keys {
     action: Option<Action>,
     searches: Rc<[MenuSearch]>,
     scrollbar: Option<Entity<Scrollbar>>,
+    /// What Escape does on a panel that holds the keyboard itself.
+    close: Option<Close>,
 }
 
 impl Keys {
     fn bind(self, panel: Stateful<Div>) -> Stateful<Div> {
         let Self {
-            search,
+            steer,
             rows,
             picked,
             stays,
             action,
             searches,
             scrollbar,
+            close,
         } = self;
-        let back = (search.clone(), rows.clone(), scrollbar.clone());
+        let held = steer.clone();
+        let escaped = steer.clone();
+        let moved = Rc::new(move |by: Move, window: &mut Window, cx: &mut App| {
+            match by {
+                Move::Step(step) => steer.walk(rows.len(), step),
+                Move::End(last) => steer.jump(rows.len(), last),
+            }
+            let Some(place) = steer.cursor().get() else {
+                return;
+            };
+            if let Some(scrollbar) = scrollbar.as_ref() {
+                scrollbar.read(cx).scroll().scroll_to_item(rows[place]);
+            }
+            steer.redraw(window, cx);
+        });
+        let (next, previous, first, last) = (moved.clone(), moved.clone(), moved.clone(), moved);
 
         panel
-            .on_action(move |_: &SelectNext, _, cx| step(&search, &rows, 1, &scrollbar, cx))
-            .on_action(move |_: &SelectPrevious, _, cx| {
-                let (search, rows, scrollbar) = &back;
-                step(search, rows, -1, scrollbar, cx)
+            // A panel holding the keyboard answers Escape itself, so the page under it never
+            // hears it, and the menu's armed Escape is spent.
+            .when(matches!(escaped, Steer::Pilot(_)), |this| {
+                this.on_action(move |_: &Dismiss, window, cx| {
+                    if let Some(escape) = cx.try_global::<Escape>() {
+                        escape.0.borrow_mut().take();
+                    }
+                    match close.as_ref() {
+                        Some(close) => close(&(), window, cx),
+                        None => escaped.release(window, cx),
+                    }
+                })
             })
+            .on_action(move |_: &SelectNext, window, cx| next(Move::Step(1), window, cx))
+            .on_action(move |_: &SelectPrevious, window, cx| previous(Move::Step(-1), window, cx))
+            .on_action(move |_: &SelectFirst, window, cx| first(Move::End(false), window, cx))
+            .on_action(move |_: &SelectLast, window, cx| last(Move::End(true), window, cx))
             .on_action(move |_: &Submit, window, cx| {
                 let Some(press) = picked.as_ref() else {
                     return;
@@ -418,6 +585,7 @@ impl Keys {
                 let click = ClickEvent::default();
                 if !stays {
                     release(&searches, window, cx);
+                    held.release(window, cx);
                 }
                 press(&click, window, cx);
                 if let Some(action) = action.as_ref() {
@@ -425,6 +593,15 @@ impl Keys {
                 }
             })
     }
+}
+
+/// How a key moves the row a menu's keys have reached.
+#[derive(Clone, Copy)]
+enum Move {
+    /// By a number of rows, wrapping at either end.
+    Step(isize),
+    /// To the first row, or with `true` to the last.
+    End(bool),
 }
 
 struct Submenu {
@@ -856,6 +1033,18 @@ impl RenderOnce for Menu {
         if let Some(search) = search.as_ref() {
             search.hold(window, cx);
         }
+        // A menu of its own with no field to type in takes the keyboard itself, so the arrow
+        // keys walk its rows. A submenu leaves the keyboard with the menu it opens from.
+        let pilot = (search.is_none() && should_defer && hover_guard.is_none()).then(|| {
+            let id = base
+                .interactivity()
+                .element_id
+                .clone()
+                .unwrap_or_else(|| ElementId::Name("menu".into()));
+            let pilot = Pilot::of(id, window, cx);
+            pilot.hold(window, cx);
+            pilot
+        });
         let mut searches: Vec<MenuSearch> = search.iter().cloned().collect();
         for submenu in items.iter().filter_map(|item| item.submenu.as_ref()) {
             let Some(inner) = submenu.menu.search.as_ref() else {
@@ -868,10 +1057,17 @@ impl RenderOnce for Menu {
             searches.push(inner.clone());
         }
         let searches: Rc<[MenuSearch]> = searches.into();
+        let steer = search
+            .clone()
+            .map(Steer::Search)
+            .or_else(|| pilot.clone().map(Steer::Pilot));
         let dismiss = dismiss.map(|dismiss| -> Close {
-            let searches = searches.clone();
+            let (searches, steer) = (searches.clone(), steer.clone());
             Rc::new(move |_, window, cx| {
                 release(&searches, window, cx);
+                if let Some(steer) = steer.as_ref() {
+                    steer.release(window, cx);
+                }
                 dismiss(&(), window, cx);
             })
         });
@@ -885,9 +1081,9 @@ impl RenderOnce for Menu {
         if let Some(scrollbar) = scrollbar.as_ref().filter(|_| renewed) {
             scrollbar.read(cx).scroll().scroll_to_item(0);
         }
-        let cursor = search
+        let cursor = steer
             .as_ref()
-            .and_then(|search| search.place(pickable.len()))
+            .and_then(|steer| steer.place(pickable.len()))
             .map(|place| pickable[place]);
         let picked = cursor.and_then(|place| items[place].press.clone());
         let picked_stays = cursor.is_some_and(|place| items[place].stays);
@@ -915,16 +1111,18 @@ impl RenderOnce for Menu {
         let viewport_width = window.viewport_size().width;
         let tucked = crate::metrics::tucked(theme.radius, window);
 
-        let keys = search.map(|search| Keys {
-            search,
+        let keys = steer.clone().map(|steer| Keys {
+            steer,
             rows: pickable.into(),
             picked,
             stays: picked_stays,
             action: action.clone().filter(|_| !picked_stays),
             searches: searches.clone(),
             scrollbar: scrollbar.clone(),
+            close: dismiss.clone(),
         });
         let row_searches = searches.clone();
+        let row_steer = steer.clone();
         // Separators and custom content are not choices, so a screen reader counts only the
         // items around them when it says how far down the menu it is.
         let mut choices = 0;
@@ -983,7 +1181,7 @@ impl RenderOnce for Menu {
             let press_action = action.clone().filter(|_| !stays);
             let press = press.map(|press| match stays {
                 true => press,
-                false => releasing(press, &row_searches),
+                false => releasing(press, &row_searches, row_steer.clone()),
             });
             let submenu_state = submenu.as_ref().map(|submenu| submenu.state.clone());
             let expanded = submenu.as_ref().map(|submenu| submenu.state.is_open());
@@ -1365,6 +1563,7 @@ impl RenderOnce for Menu {
             .shadow_md()
             .text_color(theme.popover_foreground)
             .key_context(MENU_CONTEXT)
+            .when_some(pilot.as_ref(), |this, pilot| this.track_focus(&pilot.focus))
             .when_some(keys, |this, keys| keys.bind(this))
             .when_some(width, |this, width| this.w(width))
             .when_some(floor, |this, floor| this.min_w(floor))
@@ -1546,32 +1745,15 @@ pub(crate) fn release(searches: &[MenuSearch], window: &mut Window, cx: &mut App
 
 /// Wraps an item's press so the menu's searches give focus back first. A press that opens a
 /// dialog then keeps the focus the dialog takes.
-fn releasing(press: Action, searches: &Rc<[MenuSearch]>) -> Action {
+fn releasing(press: Action, searches: &Rc<[MenuSearch]>, steer: Option<Steer>) -> Action {
     let searches = searches.clone();
     Rc::new(move |event, window, cx| {
         release(&searches, window, cx);
+        if let Some(steer) = steer.as_ref() {
+            steer.release(window, cx);
+        }
         press(event, window, cx);
     })
-}
-
-/// Moves a search's cursor `by` rows through `rows` and scrolls the row it lands on into view.
-/// The field is notified rather than the window refreshed, so a cached view holding the menu
-/// draws again too.
-fn step(
-    search: &MenuSearch,
-    rows: &[usize],
-    by: isize,
-    scrollbar: &Option<Entity<Scrollbar>>,
-    cx: &mut App,
-) {
-    search.walk(rows.len(), by);
-    let Some(place) = search.cursor.get() else {
-        return;
-    };
-    if let Some(scrollbar) = scrollbar {
-        scrollbar.read(cx).scroll().scroll_to_item(rows[place]);
-    }
-    search.input.update(cx, |_, cx| cx.notify());
 }
 
 /// Whether a menu is open and waiting for escape to close it, so a dialog under it leaves that
@@ -1625,5 +1807,57 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!cx.update(|_, cx| menu_open(cx)));
+    }
+
+    /// Draws a menu without a search field whose middle item is disabled, and notes which
+    /// item a press picked.
+    struct Picks {
+        picked: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for Picks {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let pick = |name: &'static str| {
+                let picked = self.picked.clone();
+                move |_: &ClickEvent, _: &mut Window, _: &mut App| picked.borrow_mut().push(name)
+            };
+            div().size_full().child(
+                Menu::new("picks-menu")
+                    .on_dismiss(|_, _, _| {})
+                    .item(MenuItem::new("first", "First").on_click(pick("first")))
+                    .item(
+                        MenuItem::new("second", "Second")
+                            .disabled()
+                            .on_click(pick("second")),
+                    )
+                    .item(MenuItem::new("third", "Third").on_click(pick("third"))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    async fn the_arrow_keys_walk_a_menu_past_its_disabled_items(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.bind_keys([
+                gpui::KeyBinding::new("down", SelectNext, Some(MENU_CONTEXT)),
+                gpui::KeyBinding::new("end", SelectLast, Some(MENU_CONTEXT)),
+                gpui::KeyBinding::new("enter", Submit, Some(MENU_CONTEXT)),
+            ]);
+        });
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let shown = picked.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Picks { picked: shown });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+
+        // the panel holds the keyboard, so the keys reach it with nothing else focused
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        assert_eq!(*picked.borrow(), ["third"]);
+
+        cx.simulate_keystrokes("end enter");
+        cx.run_until_parked();
+        assert_eq!(*picked.borrow(), ["third", "third"]);
     }
 }
