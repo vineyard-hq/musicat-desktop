@@ -588,9 +588,30 @@ impl Draft {
         anyhow::bail!("cannot find a free name for a copy of {}", path.display())
     }
 
-    /// Moves the edited copy over the file. A decoder holding the file open goes on reading the
-    /// replaced one until it closes it.
+    /// Moves the edited copy over the file once the copy has reached the disk, so a crash right
+    /// after the move cannot leave an empty file in its place. A decoder holding the file open
+    /// goes on reading the replaced one until it closes it.
     fn replace(self) -> std::io::Result<()> {
+        let copy = File::options().write(true).open(&self.path)?;
+        match copy.sync_all() {
+            // macOS asks for a full flush, which a network share may refuse while it still takes
+            // a plain one
+            #[cfg(target_os = "macos")]
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL)
+                ) =>
+            {
+                use std::os::fd::AsRawFd as _;
+                // SAFETY: the descriptor is open for the duration of the call.
+                if unsafe { libc::fsync(copy.as_raw_fd()) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            result => result?,
+        }
+        drop(copy);
         std::fs::rename(&self.path, &self.target)
     }
 }
