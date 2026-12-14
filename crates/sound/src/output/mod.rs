@@ -1074,14 +1074,26 @@ impl Output {
     /// Retires the exclusive stream this output plays on for the rate a track made at `track` Hz
     /// plays best at, telling every other output on it but not `changed`, which is this output's
     /// own. Returns whether it did. It does nothing when `reopens_for` would say no, and it
-    /// returns `false` for a stream something else retired first, which told `changed` too.
+    /// returns `false` for a stream something else retired first, which told `changed` too. A
+    /// stream that reported an error is never retired quietly: `changed` hears of it, as of any
+    /// failure, so the engine's rebuild handles it, even when the error lands during the retire.
     pub fn retire_for_rate(&self, track: u32, changed: &UnboundedSender<()>) -> bool {
+        if !self.device.live() {
+            return false;
+        }
         let Some(wanted) = rate_to_follow(&self.device, track) else {
             return false;
         };
         DeviceSelection::lock().track_rate = Some(wanted);
         log::info!("output: reopening {} at {wanted} Hz", self.device.info.id);
-        self.device.retire_but(Some(changed))
+        if !self.device.retire_but(Some(changed)) {
+            return false;
+        }
+        if self.device.failed.load(Ordering::Acquire) {
+            changed.send(()).ok();
+            return false;
+        }
+        true
     }
 
     /// This output on the exclusive stream of the same device again, once `retire_for_rate` has

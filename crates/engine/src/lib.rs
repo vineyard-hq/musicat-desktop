@@ -2034,8 +2034,11 @@ fn audio_loop<F: Fetch>(
         // A join that reopens the output waits for the end to be heard and played out of the
         // device, answering commands meanwhile, and reopens before it is claimed, so the app
         // moves on to the next track only once that track can be heard, and only while playing.
+        // A pause or stop already taken off the queue goes first, against the ending track, and
+        // the drain starts again once playback resumes.
         if let Some(join) = joining.as_mut().filter(|join| join.reopen) {
-            let heard_out = playing && !cue.cleared() && cue.played() >= join.at;
+            let halting = matches!(job, Some(Job::Pause | Job::Stop));
+            let heard_out = playing && !halting && !cue.cleared() && cue.played() >= join.at;
             match (heard_out, join.drained) {
                 (false, _) => join.drained = None,
                 (true, None) => join.drained = Some(Instant::now() + paced.drain()),
