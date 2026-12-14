@@ -11,6 +11,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Use Listen together with a Musicat account to share playback and a queue, then return to your own queue when you leave.
 - Undo and redo typing in text fields with Ctrl+Z and Ctrl+Y or Ctrl+Shift+Z, or Cmd+Z and Cmd+Shift+Z on macOS.
+- Move between buttons, switches and sliders with Tab and Shift-Tab, press them with Enter or Space, and step sliders with the arrow keys.
+- Walk any open menu with the arrow keys, Home and End, pick with Enter or Space, and close it with Escape.
+- Tooltips show the keyboard shortcut of the player and panel buttons that have one.
+- Tooltips appear at once when you reach a button with the keyboard or move straight on from another tooltip.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.

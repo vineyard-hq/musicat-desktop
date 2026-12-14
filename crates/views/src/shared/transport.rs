@@ -5,6 +5,7 @@ use music::MediaKind;
 use state::{ListenMode, Playback, Repeat, Shelf, Sonora};
 use ui::{ActiveTheme as _, Button, Side};
 
+use crate::chrome::shortcut_keys;
 use crate::shared::ambient;
 
 /// The heart that shows whether `track` is saved. A click toggles the track shown at click time.
@@ -148,6 +149,7 @@ fn toggle(playback: &Entity<Playback>, big: bool, frosted: bool, cx: &App) -> Bu
         .when(!big, Button::small)
         .icon(icon)
         .tooltip_above(tooltip)
+        .shortcut(shortcut_keys("toggle-playback", cx))
         .disabled(idle)
         .on_click(move |_, _, cx| {
             playback.update(cx, |playback, cx| playback.toggle_play(cx));
@@ -168,6 +170,7 @@ fn shuffle(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
         .indicator(on)
         .aria_toggled(Toggled::from(on))
         .tooltip_above("player-shuffle")
+        .shortcut(shortcut_keys("toggle-shuffle", cx))
         .tint(match on {
             true => theme.primary,
             false => theme.muted_foreground,
@@ -199,6 +202,7 @@ fn repeat(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
             Repeat::All => "player-repeat-all",
             Repeat::One => "player-repeat-one",
         })
+        .shortcut(shortcut_keys("toggle-repeat", cx))
         .tint(match repeat {
             Repeat::Off => theme.muted_foreground,
             _ => theme.primary,
@@ -230,6 +234,7 @@ fn previous(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
             true => "player-previous-station",
             false => "player-previous",
         })
+        .shortcut(shortcut_keys("song-previous", cx))
         .disabled(!enabled)
         .on_click(move |_, _, cx| {
             playback.update(cx, |playback, cx| playback.previous(cx));
@@ -251,6 +256,7 @@ fn next(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
             true => "player-next-station",
             false => "player-next",
         })
+        .shortcut(shortcut_keys("song-next", cx))
         .disabled(!enabled)
         .on_click(move |_, _, cx| {
             playback.update(cx, |playback, cx| playback.next(cx));

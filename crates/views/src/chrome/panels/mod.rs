@@ -1054,10 +1054,13 @@ pub(crate) fn face(item: Item, slot: Slot, variant: Variant, id: SharedString, c
             _ => Button::new(id).ghost().icon(glyph).size_8().px_0(),
         },
     };
+    let keys = tool(item)
+        .shortcut()
+        .and_then(|id| crate::chrome::shortcut_keys(id, cx));
     let button = match (slot, variant) {
         (_, Variant::Full) => button,
-        (Slot::Player, Variant::Compact) => button.tooltip_above(key),
-        (_, Variant::Compact) => button.tooltip(key),
+        (Slot::Player, Variant::Compact) => button.tooltip_above(key).shortcut(keys),
+        (_, Variant::Compact) => button.tooltip(key).shortcut(keys),
     };
     match slot {
         Slot::Player => button,

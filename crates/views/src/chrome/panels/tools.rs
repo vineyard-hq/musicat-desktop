@@ -19,6 +19,11 @@ pub(crate) trait Tool {
     /// The icon standing for the item.
     fn icon(&self) -> &'static str;
 
+    /// The id of the shortcut that does what a press does, whose keys its tooltip shows.
+    fn shortcut(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The page the item opens, if it opens one.
     fn route(&self) -> Option<Destination> {
         None
@@ -99,6 +104,10 @@ impl Tool for Home {
         "icons/house.svg"
     }
 
+    fn shortcut(&self) -> Option<&'static str> {
+        Some("open-home")
+    }
+
     fn route(&self) -> Option<Destination> {
         Some(Destination::Home)
     }
@@ -114,6 +123,10 @@ impl Tool for Search {
 
     fn icon(&self) -> &'static str {
         "icons/search.svg"
+    }
+
+    fn shortcut(&self) -> Option<&'static str> {
+        Some("open-search")
     }
 
     fn route(&self) -> Option<Destination> {
@@ -178,6 +191,10 @@ impl Tool for History {
         "icons/rotate-ccw-clock.svg"
     }
 
+    fn shortcut(&self) -> Option<&'static str> {
+        Some("open-history")
+    }
+
     fn route(&self) -> Option<Destination> {
         Some(Destination::History)
     }
@@ -193,6 +210,10 @@ impl Tool for Settings {
 
     fn icon(&self) -> &'static str {
         "icons/settings.svg"
+    }
+
+    fn shortcut(&self) -> Option<&'static str> {
+        Some("open-settings")
     }
 
     fn route(&self) -> Option<Destination> {
@@ -219,6 +240,15 @@ impl Tool for Library {
 
     fn icon(&self) -> &'static str {
         self.0.icon()
+    }
+
+    fn shortcut(&self) -> Option<&'static str> {
+        Some(match self.0 {
+            LibraryTab::Songs => "open-songs",
+            LibraryTab::Albums => "open-albums",
+            LibraryTab::Artists => "open-artists",
+            LibraryTab::Playlists => "open-playlists",
+        })
     }
 
     fn route(&self) -> Option<Destination> {
@@ -258,6 +288,10 @@ impl Tool for Back {
         "icons/chevron-left.svg"
     }
 
+    fn shortcut(&self) -> Option<&'static str> {
+        Some("navigate-back")
+    }
+
     fn enabled(&self, cx: &App) -> bool {
         router::trail(cx).read(cx).can_go_back()
     }
@@ -276,6 +310,10 @@ impl Tool for Forward {
 
     fn icon(&self) -> &'static str {
         "icons/chevron-right.svg"
+    }
+
+    fn shortcut(&self) -> Option<&'static str> {
+        Some("navigate-forward")
     }
 
     fn enabled(&self, cx: &App) -> bool {
@@ -315,6 +353,10 @@ impl Tool for Fullscreen {
         "icons/maximize.svg"
     }
 
+    fn shortcut(&self) -> Option<&'static str> {
+        Some("toggle-fullscreen")
+    }
+
     fn press(&self, window: &mut Window, cx: &mut App) {
         window.dispatch_action(Box::new(ToggleFullscreen), cx);
     }
@@ -337,6 +379,14 @@ impl Tool for Side {
             SideTab::Lyrics => "icons/mic-vocal.svg",
             SideTab::Queue => "icons/list-music.svg",
             SideTab::Members => "icons/users-round-collaboration.svg",
+        }
+    }
+
+    fn shortcut(&self) -> Option<&'static str> {
+        match self.0 {
+            SideTab::Lyrics => Some("toggle-lyrics"),
+            SideTab::Queue => Some("toggle-queue"),
+            SideTab::Members => None,
         }
     }
 
@@ -405,6 +455,10 @@ impl Tool for QuickSearch {
 
     fn icon(&self) -> &'static str {
         "icons/rectangle-ellipsis.svg"
+    }
+
+    fn shortcut(&self) -> Option<&'static str> {
+        Some("toggle-powerbar")
     }
 
     fn press(&self, window: &mut Window, cx: &mut App) {

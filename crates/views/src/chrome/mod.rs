@@ -90,6 +90,12 @@ pub(crate) fn foot_radius(window: &Window, cx: &App) -> Pixels {
     Pixels::ZERO
 }
 
+/// The keys bound now to the shortcut `id`, for a button to show in its tooltip with
+/// `Button::shortcut`. `None` while the shortcut has no key.
+pub(crate) fn shortcut_keys(id: &str, cx: &App) -> Option<SharedString> {
+    input::shown(id, Sonora::global(cx).settings.read(cx).keybinds()).map(SharedString::from)
+}
+
 pub(crate) fn section_label(key: &'static str, cx: &App) -> gpui::Stateful<Div> {
     div()
         .id(SharedString::from(format!("queue-section-{key}")))

@@ -361,6 +361,7 @@ impl PlayerBar {
             .small()
             .icon("icons/maximize.svg")
             .tooltip_above("player-fullscreen")
+            .shortcut(super::shortcut_keys("toggle-fullscreen", cx))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleFullscreen), cx));
         ShellSwap::global(cx).handoff(button, Phase::Closing)
     }
