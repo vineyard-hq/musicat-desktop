@@ -1442,9 +1442,10 @@ impl AppSettings {
         self.values.skip_ai_music
     }
 
-    /// Whether ordinary catalog searches include SoundCloud.
+    /// Whether ordinary catalog searches include SoundCloud. An unreadable or broken settings
+    /// file may contain an opt-out, so the catalog stays off until the file can be read again.
     pub fn include_soundcloud(&self) -> bool {
-        self.values.include_soundcloud
+        self.writable && self.values.include_soundcloud
     }
 
     /// Whether music videos are allowed in autoplay, radio and other automatic queues.
@@ -2169,10 +2170,21 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
-    /// Saves whether ordinary catalog searches include SoundCloud.
+    /// Applies the catalog choice and attempts to persist it before returning to the settings UI.
     pub fn set_include_soundcloud(&mut self, include: bool, cx: &mut Context<Self>) {
+        if !self.writable {
+            Toasts::show(Outcome::Failed, "toast-settings-save-failed", cx);
+            return;
+        }
+        if self.values.include_soundcloud == include {
+            return;
+        }
         self.values.include_soundcloud = include;
-        self.schedule_save(cx);
+        if let SettingsSave::Retry(error) = self.save_now(cx) {
+            self.give_up(error, cx);
+            self.save_quietly(cx);
+        }
+        cx.notify();
     }
 
     /// Sets whether music videos are allowed in automatic queues and persists the preference.
@@ -4225,6 +4237,19 @@ mod tests {
         let saved = serde_json::to_vec(&updated).unwrap();
         let reloaded: Values = serde_json::from_slice(&saved).unwrap();
         assert!(!reloaded.include_soundcloud);
+    }
+
+    #[test]
+    fn unreadable_settings_do_not_enable_soundcloud_search() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let store = || StateStore::new(Database::at(root.path().join("state.sqlite")));
+        assert!(AppSettings::load_from(path.clone(), store()).include_soundcloud());
+        fs::write(&path, b"{malformed").unwrap();
+        assert!(!AppSettings::load_from(path.clone(), store()).include_soundcloud());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!AppSettings::load_from(path, store()).include_soundcloud());
     }
 
     #[test]

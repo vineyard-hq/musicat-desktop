@@ -1381,7 +1381,7 @@ impl Root {
             }
             Destination::Profile => {
                 let profile = self.screens.profile.clone();
-                profile.update(cx, |profile, cx| profile.open(arrived, cx));
+                profile.update(cx, |profile, cx| profile.open(reset_scroll && arrived, cx));
                 profile.into()
             }
             Destination::Artist(id) => {

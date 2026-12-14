@@ -159,14 +159,14 @@ impl ProfileView {
 
     /// Readies the page for a visit, asking for the history again so its plays are current. A
     /// visit from another page, `arrived`, also starts with no editor, chooser, menu or Customize
-    /// left open from before, while the page shown again in place keeps them. Where the page was
-    /// scrolled to stays, as on every page that is kept between visits.
+    /// left open from before and resets scroll. Refreshing the page in place preserves all of them.
     pub(crate) fn open(&mut self, arrived: bool, cx: &mut Context<Self>) {
         let history = Sonora::global(cx).history.clone();
         history.update(cx, |history, cx| history.refresh(cx));
         if arrived {
             self.reset(cx);
             self.focus.clear();
+            self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
         }
         if let Some(account) = self.account(cx) {
             self.owner = Some(account.id);
