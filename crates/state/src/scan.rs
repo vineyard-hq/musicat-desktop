@@ -6,8 +6,9 @@ use music::progress::Progress;
 use crate::{Outcome, Session, Toast, Toasts};
 
 /// How often the progress is sampled while a scan runs. The count lives in atomics the workers
-/// bump, so this is only how often the screen catches up with them.
-const TICK: Duration = Duration::from_millis(100);
+/// bump, so this is only how often the screen catches up with them, and a sample that matches
+/// the last one redraws nothing.
+const TICK: Duration = Duration::from_millis(250);
 
 /// Follows the local library scan for the UI: how far it has got, and how long the last one the
 /// user asked for took.
@@ -108,8 +109,14 @@ impl Scan {
                 self.done = None;
                 self.seen = false;
                 self.poll = Some(cx.spawn(async move |this, cx| {
+                    let mut shown = None;
                     loop {
                         cx.background_executor().timer(TICK).await;
+                        let sampled = music::progress::scanning();
+                        if sampled == shown {
+                            continue;
+                        }
+                        shown = sampled;
                         if this.update(cx, |_, cx| cx.notify()).is_err() {
                             return;
                         }
