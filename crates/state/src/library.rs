@@ -7541,6 +7541,9 @@ impl Library {
         let scan = self.local_scan;
         if base == wanted {
             self.reordered(id, Ok((wanted, LocalCoverUpdate::Unchanged)), scan, cx);
+            if self.quit.is_draining() {
+                self.write_held_rows(cx);
+            }
             return;
         }
         let changed = id.clone();
@@ -7581,6 +7584,9 @@ impl Library {
             cx.emit(LibraryEvent::ReorderFailed(id));
             if !self.reorders.is_empty() && self.reorder_timer.is_none() {
                 self.arm_reorders(REORDER_RETRY, cx);
+            }
+            if self.quit.is_draining() {
+                self.write_held_rows(cx);
             }
         }
     }
@@ -8122,6 +8128,13 @@ impl Library {
             invalidated,
             shelf,
         } = mutation_info;
+        // once an update swap or shutdown is under way, a new change would be abandoned
+        if !self.quit.accepts_removals() {
+            log::warn!("library: cannot {action} while Musicat is quitting");
+            Toasts::show(Outcome::Failed, "toast-playlist-busy", cx);
+            on_result(self, Err(()), cx);
+            return false;
+        }
         if self.playlist_task.is_some() {
             log::warn!("library: cannot {action} while another change is running");
             Toasts::show(Outcome::Failed, "toast-playlist-busy", cx);
