@@ -32,10 +32,19 @@ use sealed::Sealed;
 
 use crate::ranged;
 
-/// How much has to be in before the decoder is let loose on the spool. At any ordinary bitrate
-/// this is several seconds of audio, and the download outruns playback many times over, so the
-/// lead only grows from here.
+/// How much has to be in before the decoder is let loose on the spool, when nothing says how
+/// fast the track plays. At any ordinary bitrate this is several seconds of audio, and the
+/// download outruns playback many times over, so the lead only grows from here. It is also the
+/// most [`preroll`] ever waits for.
 pub const PREROLL: usize = 256 * 1024;
+
+/// How much audio a preroll sized from the track's bitrate holds. A read that runs dry waits for
+/// the download anyway, so this only has to cover the decoder's first pulls.
+const LEAD: Duration = Duration::from_secs(4);
+
+/// The least a preroll sized from the track's bitrate waits for, so a container's headers and a
+/// decoder's probe fit in it whatever the bitrate.
+const FLOOR: usize = 64 * 1024;
 
 /// How long a read waits for bytes that have not arrived. A wait on the audio thread is silence,
 /// so it is bounded, because a connection that never answers must not hold the output for the
@@ -580,9 +589,18 @@ impl<B: Body> Stream<B> {
     }
 
     /// Waits for the preroll, or for the whole body of a track shorter than that.
-    pub async fn primed(mut self) -> Result<Self> {
-        let wanted = self.total().map_or(PREROLL, |total| {
-            usize::try_from(total).unwrap_or(usize::MAX).min(PREROLL)
+    pub async fn primed(self) -> Result<Self> {
+        self.primed_for(None).await
+    }
+
+    /// Waits for a preroll sized from the track's bitrate when `length` says how long it plays,
+    /// or for the whole body of a track shorter than that. A caller that reads the front of the
+    /// file once this returns can only count on what [`preroll`] waited for.
+    pub async fn primed_for(mut self, length: Option<Duration>) -> Result<Self> {
+        let total = self.total();
+        let wanted = preroll(total, length);
+        let wanted = total.map_or(wanted, |total| {
+            usize::try_from(total).unwrap_or(usize::MAX).min(wanted)
         });
         self.wait_for(wanted).await?;
         Ok(self)
@@ -788,6 +806,19 @@ impl<B: Body> WeakStream<B> {
             }
         }
     }
+}
+
+/// How much of a track `total` bytes long that plays for `length` to wait for before decoding:
+/// `LEAD` of audio at its average bitrate, at least `FLOOR` and at most [`PREROLL`]. A track whose
+/// bitrate is not known waits for `PREROLL`, so no track waits for more than it did before.
+pub fn preroll(total: Option<u64>, length: Option<Duration>) -> usize {
+    let (Some(total), Some(length)) = (total, length.filter(|length| !length.is_zero())) else {
+        return PREROLL;
+    };
+    let lead = u128::from(total) * LEAD.as_nanos() / length.as_nanos();
+    usize::try_from(lead)
+        .unwrap_or(PREROLL)
+        .clamp(FLOOR, PREROLL)
 }
 
 /// Pulls the body into the spool, one chunk at a time, and stops as soon as nothing is left
@@ -1102,6 +1133,22 @@ mod tests {
 
     fn feed<B: Body>(stream: &Stream<B>, chunk: &[u8]) {
         stream.push(chunk);
+    }
+
+    /// A preroll holds a few seconds at the track's bitrate, never less than its headers need,
+    /// never more than a track of unknown bitrate waits for.
+    #[test]
+    fn a_preroll_follows_the_bitrate_within_its_bounds() {
+        let minutes = |m: u64| Some(Duration::from_secs(m * 60));
+        // 4 minutes at 320 kbps: 4 s is 160 KB
+        assert_eq!(preroll(Some(9_600_000), minutes(4)), 160_000);
+        // 128 kbps would be 64 KB, which the floor rounds up to
+        assert_eq!(preroll(Some(3_840_000), minutes(4)), FLOOR);
+        // lossless would be over a megabyte
+        assert_eq!(preroll(Some(40_000_000), minutes(4)), PREROLL);
+        assert_eq!(preroll(None, minutes(4)), PREROLL);
+        assert_eq!(preroll(Some(9_600_000), None), PREROLL);
+        assert_eq!(preroll(Some(9_600_000), Some(Duration::ZERO)), PREROLL);
     }
 
     fn finish<B: Body>(stream: &Stream<B>, failed: Option<String>) {
