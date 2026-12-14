@@ -25,9 +25,6 @@ Run this command from the repository root.
 cargo run --locked --release --package sonora
 ```
 
-The Cargo package is named `sonora`. When Musicat opens, choose **Continue in browser**.
-No API key is required.
-
 ## Contributing
 
 Read the [contributing guide](.github/CONTRIBUTING.md), then see the
