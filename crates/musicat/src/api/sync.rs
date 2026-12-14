@@ -16,7 +16,7 @@ use music::features::{HistorySync, PlaybackSync};
 use music::sync::{
     HISTORY_BATCH_LIMIT, HISTORY_LIMIT, HistoryEntry, HistorySnapshot, PLAYBACK_PAST_LIMIT,
     PLAYBACK_UPCOMING_LIMIT, PlaybackPosition, PlaybackSnapshot, PlaybackWrite, StaleHistory,
-    StalePlayback, format_utc_millis, parse_utc_millis,
+    StalePlayback, Unread, format_utc_millis, parse_utc_millis,
 };
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::library::Song;
-use super::{ApiClient, Refusal, artwork, http, refusal_with};
+use super::{ApiClient, Refusal, YOUTUBE_MUSIC, artwork, http, refusal_with};
 
 /// Per-song JSON byte ceiling so a 100-entry history batch fits 512 KiB and a 221-entry playback
 /// queue fits 1 MiB even with extreme metadata or escapable characters.
@@ -291,22 +291,40 @@ impl WirePlayback {
         let current = sync_read_track(&self.current, None)
             .context("the musicat api sent an unplayable current track")?;
         // The checkpoint's identity and current song stay strict, but a queued song this build
-        // cannot play, such as one from another source, is left out like any ineligible song.
-        let read_list = |songs: &[Song], limit: usize| -> Vec<Track> {
-            songs
-                .iter()
-                .filter_map(|song| sync_read_track(song, None))
-                .take(limit)
-                .collect()
+        // cannot play is left out like any ineligible song. One from another source is kept
+        // aside with its place, so continuing the checkpoint here does not erase it.
+        let mut unread = Vec::new();
+        let mut read_list = |songs: &[Song], limit: usize, before: usize| -> Vec<Track> {
+            let mut tracks = Vec::new();
+            for song in songs {
+                if tracks.len() == limit {
+                    break;
+                }
+                match sync_read_track(song, None) {
+                    Some(track) => tracks.push(track),
+                    None => {
+                        if let Some(song) = sync_foreign_song(song.clone()) {
+                            unread.push(Unread {
+                                gap: before + tracks.len(),
+                                row: serde_json::to_value(song).unwrap_or_default(),
+                            });
+                        }
+                    }
+                }
+            }
+            tracks
         };
+        let past = read_list(&self.past, PLAYBACK_PAST_LIMIT, 0);
+        let upcoming = read_list(&self.upcoming, PLAYBACK_UPCOMING_LIMIT, past.len() + 1);
         Ok(PlaybackSnapshot {
             device_id,
             revision,
             updated_at_ms,
             current,
-            past: read_list(&self.past, PLAYBACK_PAST_LIMIT),
-            upcoming: read_list(&self.upcoming, PLAYBACK_UPCOMING_LIMIT),
+            past,
+            upcoming,
             position: Duration::from_millis(self.position_ms),
+            unread,
         })
     }
 }
@@ -323,23 +341,72 @@ impl PutPlaybackRequest {
             update.upcoming.len() <= PLAYBACK_UPCOMING_LIMIT,
             "musicat playback sync keeps at most {PLAYBACK_UPCOMING_LIMIT} upcoming songs"
         );
+        let mut past = update
+            .past
+            .iter()
+            .map(sync_song)
+            .collect::<Result<Vec<_>>>()?;
+        let mut upcoming = update
+            .upcoming
+            .iter()
+            .map(sync_song)
+            .collect::<Result<Vec<_>>>()?;
+        put_back(&update.unread, &mut past, &mut upcoming);
         Ok(Self {
             device_id,
             base_revision,
             current: sync_song(&update.current)?,
-            past: update
-                .past
-                .iter()
-                .map(sync_song)
-                .collect::<Result<Vec<_>>>()?,
-            upcoming: update
-                .upcoming
-                .iter()
-                .map(sync_song)
-                .collect::<Result<Vec<_>>>()?,
+            past,
+            upcoming,
             position_ms: position_ms(update.position),
         })
     }
+}
+
+/// Puts the rows of a continued checkpoint this build could not play back among the songs it
+/// writes, then trims the window to the API's limits, dropping the oldest past songs first.
+/// A row that is no longer an intact song from another source is left out.
+fn put_back(unread: &[Unread], past: &mut Vec<Song>, upcoming: &mut Vec<Song>) {
+    let readable_past = past.len();
+    let mut rows: Vec<(usize, Song)> = unread
+        .iter()
+        .filter_map(|row| {
+            let song = Song::deserialize(&row.row).ok()?;
+            Some((row.gap, sync_foreign_song(song)?))
+        })
+        .collect();
+    rows.sort_by_key(|(gap, _)| *gap);
+    // Inserting from the last gap keeps every earlier gap's index, and rows sharing a gap keep
+    // their order.
+    for (gap, song) in rows.into_iter().rev() {
+        match gap <= readable_past {
+            true => past.insert(gap, song),
+            false => {
+                let at = (gap - readable_past - 1).min(upcoming.len());
+                upcoming.insert(at, song);
+            }
+        }
+    }
+    if past.len() > PLAYBACK_PAST_LIMIT {
+        past.drain(..past.len() - PLAYBACK_PAST_LIMIT);
+    }
+    upcoming.truncate(PLAYBACK_UPCOMING_LIMIT);
+}
+
+/// Keeps a wire song only when it is an intact song from a source this build does not play,
+/// which another client may still play, held to the same artwork and size rules as a song this
+/// device sends. A damaged song of this build's own source is not kept.
+fn sync_foreign_song(mut song: Song) -> Option<Song> {
+    let intact = song.source != YOUTUBE_MUSIC
+        && !song.source.trim().is_empty()
+        && !song.provider_id.trim().is_empty()
+        && !song.title.trim().is_empty();
+    if !intact {
+        return None;
+    }
+    song.artwork_url = song.artwork_url.filter(|url| safe_artwork(url));
+    fit_sync_song(&mut song);
+    Some(song)
 }
 
 /// Turns a refusal on history routes into a caller-actionable error, marking 409 as
@@ -852,7 +919,63 @@ mod tests {
         assert!(playback.past.is_empty());
         assert_eq!(playback.upcoming.len(), 1);
         assert_eq!(playback.upcoming[0].provider_id(), Some("ccccccccccc"));
+        // Only the intact song from another source is kept aside, not the damaged one.
+        assert_eq!(playback.unread.len(), 1);
+        assert_eq!(playback.unread[0].gap, 0);
+        assert_eq!(playback.unread[0].row["source"], "soundcloud");
         assert!(api.playback().await.is_err());
+    }
+
+    /// A continued checkpoint's foreign rows go back between the same songs, cross into the past
+    /// as playback moves past them, and never push the window past the API's limits.
+    #[test]
+    fn unread_rows_return_to_their_place_within_the_limits() {
+        let song = |id: &str| Song::deserialize(&wire_song(id, id)).unwrap();
+        let foreign = |gap: usize, id: &str| Unread {
+            gap,
+            row: json!({"source": "soundcloud", "provider_id": id, "title": id}),
+        };
+        let ids = |songs: &[Song]| -> Vec<String> {
+            songs.iter().map(|song| song.provider_id.clone()).collect()
+        };
+        // Read as: a, [x], current b, [y], c. Playback moved on to c, so b is past.
+        let unread = [
+            foreign(1, "x"),
+            foreign(2, "y"),
+            Unread {
+                gap: 2,
+                row: json!({"source": "youtube_music", "provider_id": "bad", "title": " "}),
+            },
+        ];
+        let (mut past, mut upcoming) = (vec![song("a"), song("b")], Vec::new());
+        put_back(&unread, &mut past, &mut upcoming);
+        assert_eq!(ids(&past), ["a", "x", "b", "y"]);
+        assert!(upcoming.is_empty());
+
+        // A carried row's artwork is held to the public-only rule like any song sent.
+        let private = Unread {
+            gap: 0,
+            row: json!({"source": "soundcloud", "provider_id": "z", "title": "z",
+                "artwork_url": "https://i.example.com/a.jpg?token=secret"}),
+        };
+        let (mut past, mut upcoming) = (Vec::new(), Vec::new());
+        put_back(&[private], &mut past, &mut upcoming);
+        assert_eq!(past[0].artwork_url, None);
+
+        let (mut past, mut upcoming) = (Vec::new(), vec![song("c"); PLAYBACK_UPCOMING_LIMIT]);
+        put_back(&[foreign(1, "x")], &mut past, &mut upcoming);
+        assert_eq!(upcoming.len(), PLAYBACK_UPCOMING_LIMIT);
+        assert_eq!(upcoming[0].provider_id, "x");
+
+        let (mut past, mut upcoming) = (vec![song("a"); PLAYBACK_PAST_LIMIT], Vec::new());
+        put_back(
+            &[foreign(0, "x"), foreign(20, "y")],
+            &mut past,
+            &mut upcoming,
+        );
+        assert_eq!(past.len(), PLAYBACK_PAST_LIMIT);
+        assert_eq!(past[PLAYBACK_PAST_LIMIT - 1].provider_id, "y");
+        assert!(past.iter().all(|song| song.provider_id != "x"));
     }
 
     /// Playback read, write and patch round-trip over HTTP and surface 409 as typed
@@ -895,6 +1018,7 @@ mod tests {
                 ..Track::default()
             }],
             position: Duration::from_millis(42_500),
+            unread: Vec::new(),
         };
         assert_eq!(api.put_playback(&write).await.unwrap(), 1);
 
@@ -962,6 +1086,7 @@ mod tests {
             past: Vec::new(),
             upcoming: Vec::new(),
             position: Duration::ZERO,
+            unread: Vec::new(),
         };
 
         let bad_pushes = [
@@ -1232,6 +1357,7 @@ mod tests {
             past: vec![wide; PLAYBACK_PAST_LIMIT],
             upcoming: vec![extreme; PLAYBACK_UPCOMING_LIMIT],
             position: Duration::from_millis(i32::MAX as u64),
+            unread: Vec::new(),
         })
         .unwrap();
         assert!(json_len(&playback_body) <= 1024 * 1024);

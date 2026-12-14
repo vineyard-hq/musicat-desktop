@@ -14,7 +14,7 @@ use logic::live::ListenMode;
 use music::features::PlaybackSync;
 use music::sync::{
     PLAYBACK_PAST_LIMIT, PLAYBACK_UPCOMING_LIMIT, PlaybackPosition, PlaybackSnapshot,
-    PlaybackWrite, StalePlayback,
+    PlaybackWrite, StalePlayback, Unread,
 };
 use music::{ArtistRef, Track, TrackId};
 use tokio::task::AbortHandle;
@@ -87,6 +87,104 @@ impl QueueFingerprint {
                 .filter_map(|track| track.provider_id().map(str::to_owned))
                 .collect(),
         })
+    }
+}
+
+/// Rows of a continued checkpoint this build could not play, with the playable queue they were
+/// read among, so a write that still plays through that queue puts them back for other clients.
+#[derive(Clone, Debug, PartialEq)]
+struct Carried {
+    /// Provider ids of the checkpoint's past, current and upcoming songs, in that order.
+    queue: Vec<String>,
+    /// The queue's generation once the checkpoint was restored into it. Replacing or clearing
+    /// the queue moves it on, so the rows die with the queue they were continued in.
+    generation: u64,
+    /// The revision of the continued checkpoint.
+    revision: u64,
+    /// The provider and account the checkpoint was continued under.
+    account: (String, String),
+    unread: Vec<Unread>,
+}
+
+impl Carried {
+    /// What a continued checkpoint leaves to carry once restored for `account` into a queue at
+    /// `generation`, or `None` when it skipped nothing.
+    fn of(
+        snapshot: &PlaybackSnapshot,
+        generation: u64,
+        account: Option<(String, String)>,
+    ) -> Option<Self> {
+        if snapshot.unread.is_empty() {
+            return None;
+        }
+        Some(Self {
+            queue: queue_ids(&snapshot.past, &snapshot.current, &snapshot.upcoming)?,
+            generation,
+            revision: snapshot.revision,
+            account: account?,
+            unread: snapshot.unread.clone(),
+        })
+    }
+
+    /// Whether `account`'s server checkpoint, read as `remote`, still holds these rows: it is
+    /// the continued one, or one this device wrote since, since every such write carried them.
+    /// Another device's newer checkpoint may have meant to drop them.
+    fn holds(
+        &self,
+        remote: Option<&PlaybackSnapshot>,
+        device_id: &str,
+        account: Option<&(String, String)>,
+    ) -> bool {
+        account == Some(&self.account)
+            && remote.is_some_and(|remote| {
+                remote.revision == self.revision
+                    || (remote.device_id == device_id && remote.revision > self.revision)
+            })
+    }
+
+    /// These rows after a repeat-all rewind moved the queue from generation `before` to
+    /// `after`. A rewind rebuilds the queue, so they last only when it was still the continued
+    /// queue, is not shuffled, and plays exactly the continued songs in the same order.
+    fn rewound(self, before: u64, after: u64, shuffled: bool, queue: &[String]) -> Option<Self> {
+        (before == self.generation && !shuffled && queue == self.queue.as_slice()).then_some(Self {
+            generation: after,
+            ..self
+        })
+    }
+
+    /// The rows to send with `write` for `account` from a queue at `generation`, with gaps
+    /// counted over the write's own queue. `None` once the listener's queue no longer plays
+    /// through the checkpoint's: another account, a new queue, an edit or a shuffle leaves no
+    /// place to put them back, so the rows are let go. The write may only have moved on within
+    /// it, and leave out its oldest past songs only because the past is full.
+    fn place(
+        &self,
+        write: &PlaybackWrite,
+        generation: u64,
+        account: Option<&(String, String)>,
+    ) -> Option<Vec<Unread>> {
+        if generation != self.generation || account != Some(&self.account) {
+            return None;
+        }
+        let sent = queue_ids(&write.past, &write.current, &write.upcoming)?;
+        if !self.queue.ends_with(&sent) {
+            return None;
+        }
+        let dropped = self.queue.len() - sent.len();
+        if dropped > 0 && write.past.len() < PLAYBACK_PAST_LIMIT {
+            return None;
+        }
+        Some(
+            self.unread
+                .iter()
+                .filter_map(|row| {
+                    Some(Unread {
+                        gap: row.gap.checked_sub(dropped)?,
+                        row: row.row.clone(),
+                    })
+                })
+                .collect(),
+        )
     }
 }
 
@@ -255,6 +353,10 @@ pub(super) struct SyncState {
     pending_offer: Option<PendingOffer>,
     offer_toast: Option<usize>,
     seen_checkpoint: Option<CheckpointKey>,
+    /// Rows of the checkpoint the listener continued here that this build could not play. They
+    /// last while the server holds that checkpoint or this device's writes after it, through
+    /// the resets of network recovery, and go on sign-out or when sync is turned off.
+    carried: Option<Carried>,
     pending_write: Option<PendingWrite>,
     fetch_task: Option<Task<()>>,
     write_task: Option<Task<()>>,
@@ -281,6 +383,7 @@ impl SyncState {
             pending_offer: None,
             offer_toast: None,
             seen_checkpoint: None,
+            carried: None,
             pending_write: None,
             fetch_task: None,
             write_task: None,
@@ -400,7 +503,7 @@ impl Playback {
         self.sync.enabled = enabled;
         match enabled {
             true => self.on_sync_session_change(cx),
-            false => self.clear_sync(cx),
+            false => self.forget_sync(cx),
         }
     }
 
@@ -439,11 +542,43 @@ impl Playback {
         }
     }
 
-    /// Cancels every sync task, closes any offer toast, and clears all sync session state.
+    /// Cancels every sync task, closes any offer toast, and clears all sync session state. The
+    /// rows carried for a continued checkpoint stay, tied to its account and queue, so network
+    /// recovery can still put them back.
     pub(super) fn clear_sync(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.sync.reset() {
             Toasts::close(id, cx);
         }
+    }
+
+    /// Keeps the carried rows through a repeat-all rewind of the queue that was at generation
+    /// `before`, or lets them go when the rewound queue is not the continued one.
+    pub(super) fn on_sync_rewound(&mut self, before: u64, cx: &mut Context<Self>) {
+        let Some(carried) = self.sync.carried.take() else {
+            return;
+        };
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let queue = self.queue.read(cx);
+        let ids: Option<Vec<String>> = queue
+            .past()
+            .chain(queue.current())
+            .chain(queue.chosen_upcoming())
+            .filter(|track| is_eligible_track(&*sync, track))
+            .map(|track| track.provider_id().map(str::to_owned))
+            .collect();
+        let Some(ids) = ids else {
+            return;
+        };
+        self.sync.carried = carried.rewound(before, queue.generation(), queue.shuffle(), &ids);
+    }
+
+    /// Clears sync state like [`Self::clear_sync`] and lets go of the carried rows too, for
+    /// sign-out and turning sync off.
+    pub(super) fn forget_sync(&mut self, cx: &mut Context<Self>) {
+        self.clear_sync(cx);
+        self.sync.carried = None;
     }
 
     /// Reports intentional active listening once the engine confirms playback of an eligible
@@ -732,6 +867,15 @@ impl Playback {
         let remote = match result {
             Ok(remote) => {
                 Network::reached(cx);
+                // Rows carried from the checkpoint continued here outlive a lost reply or a
+                // reconnect, but not another device's write.
+                let device_id = self.sync_device_id(cx);
+                let account = self.sync_account(cx);
+                if let Some(carried) = &self.sync.carried
+                    && !carried.holds(remote.as_ref(), &device_id, account.as_ref())
+                {
+                    self.sync.carried = None;
+                }
                 remote.and_then(|snapshot| sanitize_checkpoint(&*sync, snapshot))
             }
             Err(error) => {
@@ -924,18 +1068,26 @@ impl Playback {
 
         let at = clean.position;
         let revision = clean.revision;
-        let revived = self.queue.update(cx, |queue, cx| {
-            queue.restore_synced(clean.past, clean.current, clean.upcoming, cx)
+        let (revived, generation) = self.queue.update(cx, |queue, cx| {
+            let revived = queue.restore_synced(
+                clean.past.clone(),
+                clean.current.clone(),
+                clean.upcoming.clone(),
+                cx,
+            );
+            (revived, queue.generation())
         });
         let Some(track) = revived else {
             return;
         };
+        let carried = Carried::of(&clean, generation, self.sync_account(cx));
         // Restoring a checkpoint holds it paused at the remote seek position without auto-play
         // or writing back to the server until the listener intentionally plays here.
         self.sync.active_listening = false;
         self.sync.owned_by_self = false;
         self.sync.pending_claim = false;
         self.sync.known_revision = Some(revision);
+        self.sync.carried = carried;
         self.sync.last_synced_queue = None;
         self.sync.last_sent_position = None;
         self.sync.pending_write = None;
@@ -1046,7 +1198,7 @@ impl Playback {
                     let upcoming: Vec<Track> = queue.chosen_upcoming().cloned().collect();
                     (past, upcoming)
                 };
-                let Some(write) = build_playback_write(
+                let Some(mut write) = build_playback_write(
                     &*sync,
                     &device_id,
                     base_revision,
@@ -1061,6 +1213,14 @@ impl Playback {
                 let Some(fingerprint) = QueueFingerprint::of_write(&write) else {
                     return;
                 };
+                let generation = self.queue.read(cx).generation();
+                let account = self.sync_account(cx);
+                if let Some(carried) = &self.sync.carried {
+                    match carried.place(&write, generation, account.as_ref()) {
+                        Some(unread) => write.unread = unread,
+                        None => self.sync.carried = None,
+                    }
+                }
                 let handle = io.spawn(async move { sync.put_playback(&write).await });
                 (
                     SentWrite::Full {
@@ -1325,7 +1485,17 @@ fn build_playback_write(
         past: synced_past,
         upcoming: synced_upcoming,
         position: clamped_position,
+        unread: Vec::new(),
     })
+}
+
+/// Provider ids of `past`, `current` and `upcoming` in play order, or `None` when one has none.
+fn queue_ids(past: &[Track], current: &Track, upcoming: &[Track]) -> Option<Vec<String>> {
+    past.iter()
+        .chain([current])
+        .chain(upcoming)
+        .map(|track| track.provider_id().map(str::to_owned))
+        .collect()
 }
 
 /// Validates and bounds a remote [`PlaybackSnapshot`] before offering or restoring it.
@@ -1346,7 +1516,7 @@ fn sanitize_checkpoint(
     if past.len() > PLAYBACK_PAST_LIMIT {
         past.drain(..past.len() - PLAYBACK_PAST_LIMIT);
     }
-    let upcoming = snapshot
+    let upcoming: Vec<Track> = snapshot
         .upcoming
         .iter()
         .filter(|track| is_eligible_track(sync, track))
@@ -1357,6 +1527,12 @@ fn sanitize_checkpoint(
         true => snapshot.position,
         false => snapshot.position.min(current.duration),
     };
+    // The unread rows' gaps count the songs as read, so they hold only while none was dropped.
+    let unread =
+        match past.len() == snapshot.past.len() && upcoming.len() == snapshot.upcoming.len() {
+            true => snapshot.unread,
+            false => Vec::new(),
+        };
     Some(PlaybackSnapshot {
         device_id: snapshot.device_id,
         revision: snapshot.revision,
@@ -1365,6 +1541,7 @@ fn sanitize_checkpoint(
         past,
         upcoming,
         position,
+        unread,
     })
 }
 
@@ -1609,13 +1786,13 @@ mod tests {
     use music::features::PlaybackSync;
     use music::sync::{
         PLAYBACK_PAST_LIMIT, PLAYBACK_UPCOMING_LIMIT, PlaybackPosition, PlaybackSnapshot,
-        PlaybackWrite,
+        PlaybackWrite, Unread,
     };
     use music::{ArtistRef, Contributor, ItemId, Track, TrackId};
 
     use super::super::PlaybackState;
     use super::{
-        BootstrapOutcome, CHECKPOINT_MAX_AGE_MS, CheckpointKey, Claim, ConflictOutcome,
+        BootstrapOutcome, CHECKPOINT_MAX_AGE_MS, Carried, CheckpointKey, Claim, ConflictOutcome,
         PendingWrite, ProgressAction, SyncState, WriteKind, WriteReason, build_playback_write,
         can_dispatch_sync_write, conflict_intent, decide_bootstrap_refresh,
         decide_conflict_refresh, decide_progress_tick, is_eligible_track, sanitize_checkpoint,
@@ -1680,7 +1857,119 @@ mod tests {
             past: vec![yt_track("bbbbbbbbbbb", "Past")],
             upcoming: vec![yt_track("ccccccccccc", "Upcoming")],
             position: Duration::from_secs(45),
+            unread: Vec::new(),
         }
+    }
+
+    /// Rows the continued checkpoint skipped travel with every write that still plays through
+    /// its queue, shifted past the oldest songs a full past leaves out, and are let go for good
+    /// once the listener edits or replaces the queue.
+    #[test]
+    fn carried_rows_follow_the_continued_queue_until_it_is_edited() {
+        let row = |gap: usize| Unread {
+            gap,
+            row: serde_json::json!({"source": "soundcloud", "provider_id": "1", "title": "x"}),
+        };
+        let write = |past: &[String], current: &str, upcoming: &[&str]| {
+            let track = |id: &str| yt_track(id, id);
+            build_playback_write(
+                &YoutubeOnlySync,
+                THIS_DEVICE,
+                3,
+                &track(current),
+                &past.iter().map(|id| track(id)).collect::<Vec<_>>(),
+                &upcoming.iter().map(|id| track(id)).collect::<Vec<_>>(),
+                Duration::ZERO,
+            )
+            .unwrap()
+        };
+        let account = || ("musicat".to_owned(), "listener".to_owned());
+        let gaps = |unread: Option<Vec<Unread>>| {
+            unread.map(|rows| rows.iter().map(|row| row.gap).collect::<Vec<_>>())
+        };
+        let (b, a, c) = ("bbbbbbbbbbb", "aaaaaaaaaaa", "ccccccccccc");
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+
+        // read as: x, b (past), x, a (current), x, c (upcoming)
+        let snapshot = PlaybackSnapshot {
+            unread: vec![row(0), row(1), row(2)],
+            ..snapshot_from(OTHER_DEVICE, 3, 1)
+        };
+        let carried = Carried::of(&snapshot, 5, Some(account())).unwrap();
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 5, Some(&account()))),
+            Some(vec![0, 1, 2])
+        );
+        // a new queue that happens to be a suffix, an edit, or another queue generation
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[a]), c, &[]), 5, Some(&account()))),
+            None
+        );
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[b]), c, &[a]), 5, Some(&account()))),
+            None
+        );
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 6, Some(&account()))),
+            None
+        );
+        assert_eq!(
+            Carried::of(&snapshot_from(OTHER_DEVICE, 3, 1), 5, Some(account())),
+            None
+        );
+        // read back after a lost reply or a reconnect: kept for this device, not for another
+        let read = |device: &str, revision| Some(snapshot_from(device, revision, 1));
+        assert!(carried.holds(
+            read(OTHER_DEVICE, 3).as_ref(),
+            THIS_DEVICE,
+            Some(&account())
+        ));
+        assert!(carried.holds(read(THIS_DEVICE, 4).as_ref(), THIS_DEVICE, Some(&account())));
+        assert!(!carried.holds(
+            read(OTHER_DEVICE, 4).as_ref(),
+            THIS_DEVICE,
+            Some(&account())
+        ));
+        assert!(!carried.holds(None, THIS_DEVICE, Some(&account())));
+        // never across accounts, nor once signed out
+        let other = ("musicat".to_owned(), "someone-else".to_owned());
+        assert!(!carried.holds(read(THIS_DEVICE, 4).as_ref(), THIS_DEVICE, Some(&other)));
+        assert!(!carried.holds(read(OTHER_DEVICE, 3).as_ref(), THIS_DEVICE, None));
+        assert_eq!(
+            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 5, Some(&other))),
+            None
+        );
+
+        // Repeat all rebuilds the queue: the rows last only through an exact, unshuffled rewind.
+        let continued = ids(&[b, a, c]);
+        let rewound = carried.clone().rewound(5, 9, false, &continued).unwrap();
+        assert_eq!(rewound.generation, 9);
+        assert_eq!(
+            gaps(rewound.place(&write(&[], b, &[a, c]), 9, Some(&account()))),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(carried.clone().rewound(6, 9, false, &continued), None);
+        assert_eq!(carried.clone().rewound(5, 9, true, &continued), None);
+        assert_eq!(carried.clone().rewound(5, 9, false, &ids(&[b, c, a])), None);
+        assert_eq!(carried.rewound(5, 9, false, &ids(&[b, a])), None);
+
+        // A full past drops its oldest song as playback moves on, and the rows shift with it.
+        let full: Vec<String> = (0..PLAYBACK_PAST_LIMIT)
+            .map(|i| format!("past{i:07}"))
+            .collect();
+        let snapshot = PlaybackSnapshot {
+            past: full.iter().map(|id| yt_track(id, id)).collect(),
+            upcoming: vec![yt_track(c, c)],
+            unread: vec![row(0), row(1), row(PLAYBACK_PAST_LIMIT + 1)],
+            ..snapshot_from(OTHER_DEVICE, 3, 1)
+        };
+        let carried = Carried::of(&snapshot, 5, Some(account())).unwrap();
+        let mut moved = full[1..].to_vec();
+        moved.push(a.to_owned());
+        assert_eq!(
+            gaps(carried.place(&write(&moved, c, &[]), 5, Some(&account()))),
+            Some(vec![0, PLAYBACK_PAST_LIMIT])
+        );
     }
 
     /// Only provider-eligible YouTube catalog tracks pass eligibility; local files, stations,

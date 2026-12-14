@@ -4279,7 +4279,9 @@ impl Playback {
                 }
             }
         }
+        let before = self.queue.read(cx).generation();
         if let Some(track) = self.queue.update(cx, |queue, cx| queue.rewind(cx)) {
+            self.on_sync_rewound(before, cx);
             self.follow_after(track, start, cx);
         }
     }
@@ -6884,7 +6886,7 @@ impl Playback {
         self.deferred_load = None;
         self.start_classification = None;
         self.cancel_classification();
-        self.clear_sync(cx);
+        self.forget_sync(cx);
         self.task = None;
         // the queue an outside song plays in is the account's, and it goes with the account
         self.outside_task = None;
