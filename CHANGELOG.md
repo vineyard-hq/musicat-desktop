@@ -111,6 +111,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- SoundCloud songs start sooner, sets with many removed songs still open, and seeking in a SoundCloud song no longer stops it with an error.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
