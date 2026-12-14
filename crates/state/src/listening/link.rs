@@ -92,7 +92,7 @@ async fn run(
     url: String,
     ticket: String,
     first: Request,
-    mut outgoing: Receiver<Request>,
+    outgoing: Receiver<Request>,
     heard: Sender<Heard>,
 ) {
     let config = WebSocketConfig::default()
@@ -112,16 +112,31 @@ async fn run(
             return;
         }
     };
-    let (mut sink, mut stream) = socket.split();
-    let mut ping = tokio::time::interval(BURST_GAP);
-    let mut pinged = 0;
-    let mut pending = vec![
+    let (sink, stream) = socket.split();
+    let pending = vec![
         first,
         Request::Hello {
             version: super::wire::VERSION,
             ticket,
         },
     ];
+    serve(sink, stream, pending, outgoing, heard).await;
+}
+
+/// Runs an open connection: writes `pending` from the back, then what the app sends and the
+/// pings, and hands what the server says to `heard` until either side lets go.
+async fn serve<W, R, E>(
+    mut sink: W,
+    mut stream: R,
+    mut pending: Vec<Request>,
+    mut outgoing: Receiver<Request>,
+    heard: Sender<Heard>,
+) where
+    W: futures::Sink<Message> + Unpin,
+    R: futures::Stream<Item = Result<Message, E>> + Unpin,
+{
+    let mut ping = tokio::time::interval(BURST_GAP);
+    let mut pinged = 0;
     let silence = tokio::time::sleep(SILENCE);
     tokio::pin!(silence);
 
@@ -135,7 +150,7 @@ async fn run(
                 request = outgoing.recv() => match request {
                     Some(request) => Some(request),
                     None => {
-                        sink.close().await.ok();
+                        close(&mut sink, &mut stream).await;
                         return;
                     }
                 },
@@ -148,7 +163,7 @@ async fn run(
                                 // the app let go of the link, and only what it sent last is
                                 // left to deliver
                                 Err(TrySendError::Closed(_)) => {
-                                    return finish(&mut sink, &mut outgoing).await;
+                                    return finish(&mut sink, &mut stream, &mut outgoing).await;
                                 }
                                 // a full channel means the app cannot keep up, and the room is
                                 // read afresh on reconnecting
@@ -203,9 +218,10 @@ async fn run(
 
 /// Writes the requests still waiting, such as a leave or an end, and closes the socket, all
 /// within `CLOSE`, once nobody listens for replies any more.
-async fn finish<S>(sink: &mut S, outgoing: &mut Receiver<Request>)
+async fn finish<W, R, E>(sink: &mut W, stream: &mut R, outgoing: &mut Receiver<Request>)
 where
-    S: futures::Sink<Message> + Unpin,
+    W: futures::Sink<Message> + Unpin,
+    R: futures::Stream<Item = Result<Message, E>> + Unpin,
 {
     let deliver = async {
         while let Some(request) = outgoing.recv().await {
@@ -218,7 +234,28 @@ where
         }
     };
     tokio::time::timeout(CLOSE, deliver).await.ok();
-    tokio::time::timeout(CLOSE, sink.close()).await.ok();
+    close(sink, stream).await;
+}
+
+/// Starts the closing handshake and reads until the server answers it, within `CLOSE` each.
+/// Dropping a socket with frames still unread resets the connection, and a reset can throw
+/// away what the server has not read yet, such as the leave written just before.
+async fn close<W, R, E>(sink: &mut W, stream: &mut R)
+where
+    W: futures::Sink<Message> + Unpin,
+    R: futures::Stream<Item = Result<Message, E>> + Unpin,
+{
+    if !matches!(tokio::time::timeout(CLOSE, sink.close()).await, Ok(Ok(()))) {
+        return;
+    }
+    let drain = async {
+        while let Some(Ok(message)) = stream.next().await {
+            if matches!(message, Message::Close(_)) {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(CLOSE, drain).await.ok();
 }
 
 #[cfg(test)]
@@ -228,8 +265,71 @@ mod tests {
 
     use super::*;
 
-    /// Leaving while the server is still talking delivers the leave: the app drops its end of the
-    /// replies, a frame arrives, and the leave still goes out before the socket closes.
+    const PONG: &str = r#"{"type":"pong","t":0,"now":0}"#;
+
+    /// The kinds of the requests in `frames`, pings left out.
+    fn kinds(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Message::Text(text) => {
+                    let value: serde_json::Value = serde_json::from_str(text).unwrap();
+                    Some(value["type"].as_str().unwrap().to_owned())
+                }
+                _ => None,
+            })
+            .filter(|kind| kind != "ping")
+            .collect()
+    }
+
+    /// A leave the app sends only after the link found nobody listening still goes out, followed
+    /// by the closing handshake. The clock is paused, so the sleep ends only once the link has
+    /// read the frame nobody hears and is waiting on what the app sends last.
+    #[tokio::test(start_paused = true)]
+    async fn a_leave_sent_after_the_app_stops_listening_goes_out() {
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let (frames, stream) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+        let (requests, outgoing) = mpsc::channel(REQUESTS);
+        let (heard, mut incoming) = mpsc::channel(REPLIES);
+        let hello = Request::Hello {
+            version: super::super::wire::VERSION,
+            ticket: "t".into(),
+        };
+        let link = tokio::spawn(serve(
+            sink,
+            stream,
+            vec![Request::Resync, hello],
+            outgoing,
+            heard,
+        ));
+        frames
+            .unbounded_send(Ok(Message::Text(PONG.into())))
+            .unwrap();
+        assert!(matches!(incoming.recv().await, Some(Heard::Reply(_))));
+        drop(incoming);
+        frames
+            .unbounded_send(Ok(Message::Text(PONG.into())))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!link.is_finished());
+        requests.try_send(Request::Leave).unwrap();
+        drop(requests);
+        let mut sent = Vec::new();
+        while let Some(frame) = tokio::time::timeout(CLOSE, written.next()).await.unwrap() {
+            sent.push(frame);
+        }
+        assert_eq!(kinds(&sent), ["hello", "resync", "leave"]);
+        // the link waits for the server to answer its close before it lets go of the socket
+        assert!(!link.is_finished());
+        frames.unbounded_send(Ok(Message::Close(None))).unwrap();
+        tokio::time::timeout(Duration::from_millis(1), link)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Leaving while a real server is still talking delivers the leave and closes with a
+    /// handshake rather than a reset that could throw the leave away unread.
     #[test]
     fn a_leave_goes_out_while_frames_keep_coming() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -241,46 +341,38 @@ mod tests {
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let mut kinds = Vec::new();
-                loop {
-                    let pong = r#"{"type":"pong","t":0,"now":0}"#;
-                    // keep talking until the client closes
-                    if socket.send(Message::Text(pong.into())).await.is_err() {
-                        break;
+                let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let (mut sink, mut stream) = socket.split();
+                // keep talking until the socket goes, apart from reading what comes in
+                let talker = tokio::spawn(async move {
+                    while sink.send(Message::Text(PONG.into())).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                     }
-                    match tokio::time::timeout(Duration::from_millis(5), socket.next()).await {
-                        Ok(Some(Ok(Message::Text(text)))) => {
-                            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-                            kinds.push(value["type"].as_str().unwrap().to_owned());
-                        }
-                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
-                        _ => {}
+                });
+                let mut frames = Vec::new();
+                let closed = loop {
+                    match stream.next().await {
+                        Some(Ok(Message::Close(_))) => break true,
+                        Some(Ok(frame)) => frames.push(frame),
+                        Some(Err(_)) | None => break false,
                     }
-                }
-                kinds
+                };
+                talker.abort();
+                (frames, closed)
             });
             let (requests, outgoing) = mpsc::channel(REQUESTS);
             let (heard, mut incoming) = mpsc::channel(REPLIES);
             let client = tokio::spawn(run(url, "t".into(), Request::Resync, outgoing, heard));
-            // the app hears the room, then leaves: it stops listening, a frame arrives with
-            // nobody to hear it, and the leave follows before the app lets go of the link
-            assert!(matches!(incoming.recv().await, Some(Heard::Reply(_))));
+            let wait = Duration::from_secs(5);
+            let reply = tokio::time::timeout(wait, incoming.recv()).await.unwrap();
+            assert!(matches!(reply, Some(Heard::Reply(_))));
             drop(incoming);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            requests.try_send(Request::Leave).ok();
+            requests.try_send(Request::Leave).unwrap();
             drop(requests);
-            tokio::time::timeout(Duration::from_secs(5), client)
-                .await
-                .unwrap()
-                .unwrap();
-            let kinds = server.await.unwrap();
-            let sent: Vec<&str> = kinds
-                .iter()
-                .map(String::as_str)
-                .filter(|kind| *kind != "ping")
-                .collect();
-            assert_eq!(sent, ["hello", "resync", "leave"]);
+            let (frames, closed) = tokio::time::timeout(wait, server).await.unwrap().unwrap();
+            assert_eq!(kinds(&frames), ["hello", "resync", "leave"]);
+            assert!(closed, "the link reset the socket instead of closing it");
+            tokio::time::timeout(wait, client).await.unwrap().unwrap();
         });
     }
 }

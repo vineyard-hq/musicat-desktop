@@ -59,6 +59,9 @@ windows-sys.workspace = true
 objc2-core-foundation.workspace = true
 objc2-io-kit.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [build-dependencies]
 embed.workspace = true
 
