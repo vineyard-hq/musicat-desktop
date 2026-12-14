@@ -927,6 +927,9 @@ struct Disk {
     /// The sequence number of the newest write that landed, so an older one still in flight never
     /// replaces it.
     written: u64,
+    /// How many times the app took up another program's change to the file, so a write staged
+    /// from the values before it never replaces it.
+    reloads: u64,
 }
 
 /// One write of `settings.json`, serialized on the UI thread and carried out wherever it runs.
@@ -935,6 +938,8 @@ struct SettingsWrite {
     bytes: Vec<u8>,
     /// Orders this write among the others, newest highest.
     sequence: u64,
+    /// [`Disk::reloads`] when the values were serialized.
+    reloads: u64,
     disk: Arc<Mutex<Disk>>,
 }
 
@@ -961,7 +966,7 @@ impl SettingsWrite {
             return Written::Retry(error.to_string());
         }
         let mut disk = lock(&self.disk);
-        if disk.written > self.sequence {
+        if disk.written > self.sequence || disk.reloads != self.reloads {
             return Written::Done;
         }
         let current = match fs::read(&self.path) {
@@ -1388,6 +1393,8 @@ pub struct AppSettings {
     disk: Arc<Mutex<Disk>>,
     /// The sequence number the next settings write gets.
     sequence: u64,
+    /// The UI thread's copy of [`Disk::reloads`], read when a write is staged.
+    reloads: u64,
     /// The line of the parse error while `settings.json` does not parse.
     broken: Option<usize>,
     /// The watch on the config folder. Dropping it ends the watch.
@@ -1481,8 +1488,10 @@ impl AppSettings {
             disk: Arc::new(Mutex::new(Disk {
                 bytes: disk,
                 written: 0,
+                reloads: 0,
             })),
             sequence: 0,
+            reloads: 0,
             broken,
             watcher: None,
             reload: None,
@@ -3387,6 +3396,7 @@ impl AppSettings {
             path: self.path.clone(),
             bytes,
             sequence: self.sequence,
+            reloads: self.reloads,
             disk: self.disk.clone(),
         })
     }
@@ -3593,6 +3603,7 @@ impl AppSettings {
                 self.broken = None;
                 if changed {
                     self.save = None;
+                    self.took_up_change(&mut disk);
                 }
                 return SettingsReload::Unchanged;
             }
@@ -3620,6 +3631,7 @@ impl AppSettings {
                 self.writable = false;
                 self.broken = Some(error.line());
                 self.save = None;
+                self.took_up_change(&mut disk);
                 if newly_broken {
                     self.report_broken(cx);
                 }
@@ -3630,12 +3642,20 @@ impl AppSettings {
         log::info!("settings: reloaded {}", self.path.display());
         let previous = std::mem::replace(&mut self.values, values);
         disk.bytes = Some(bytes);
+        self.took_up_change(&mut disk);
         drop(disk);
         self.writable = true;
         self.broken = None;
         self.save = None;
         self.push_globals(&previous, cx);
         SettingsReload::Changed
+    }
+
+    /// Notes that the file now holds another program's change, while the lock is held, so no
+    /// write staged before it, running or waiting, replaces it.
+    fn took_up_change(&mut self, disk: &mut Disk) {
+        disk.reloads += 1;
+        self.reloads = disk.reloads;
     }
 
     /// Pushes the globals that the setters push themselves, for whatever a reload changed.
