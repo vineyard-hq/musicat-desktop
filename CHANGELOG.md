@@ -127,6 +127,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SoundCloud songs start sooner, sets with many removed songs still open, and seeking in a SoundCloud song no longer stops it with an error.
 - SoundCloud likes and uploads with more than 5,000 songs open in full, and SoundCloud recovers sooner when it stops accepting Musicat.
 - Simplified Chinese names Musicat where English does and no longer mentions services it does not support.
+- When saving an album date stops at a hard-linked file, the library reads that file again instead of showing tags it may no longer have.
 - Pausing or seeking right after skipping a song on a YouTube Music cast screen now applies to the new song.
 - A YouTube Music cast screen you moved playback away from, or left by playing a local file here, no longer starts playing again from a skip, play or pause still on its way to it, and pausing after a skip no longer waits for songs you queued after it.
 - Clear search history also removes searches saved by an earlier version before you signed in to Musicat.

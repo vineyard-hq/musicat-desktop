@@ -1724,19 +1724,24 @@ fn save_tags(
     if !siblings.is_empty() {
         tags::check_writable(path)?;
     }
+    // A save that edited a file where it is, as one with other hard links is, may have changed
+    // it before it failed, so that file is read again like a written one.
     let mut written = Vec::new();
     let mut saved = Ok(());
+    let mut failed = None;
     for sibling in siblings {
         if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
+            failed = tags::InPlace::caused(&error).then_some(sibling);
             saved = Err(error);
             break;
         }
         written.push(sibling);
     }
     let dated = written.len();
+    written.extend(failed);
     if saved.is_ok() {
         saved = tags::write_planned(path, updated, plan);
-        if saved.is_ok() {
+        if saved.as_ref().map_or_else(tags::InPlace::caused, |()| true) {
             written.push(path.to_path_buf());
             // the file a link names may sit in the index under another album
             written.extend(real.filter(|real| real != path));

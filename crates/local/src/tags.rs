@@ -379,7 +379,7 @@ fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> R
         false => Draft::beside(path)?,
     };
     let Some(draft) = draft else {
-        edit_in_place(path, &change)?;
+        edit_in_place(path, &change).map_err(InPlace)?;
         // the tags are saved by now, so dates that cannot be put back only cost the file its time
         if let Err(error) = keep_times(path, path, times) {
             log::warn!("local: {error:#}");
@@ -394,6 +394,27 @@ fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> R
             path.display()
         )
     })
+}
+
+/// The error of a save that edited the file where it is rather than through a copy, so the file
+/// may have changed before it failed and the library has to read it again. It reads as the error
+/// it wraps.
+#[derive(Debug)]
+pub(super) struct InPlace(anyhow::Error);
+
+impl std::fmt::Display for InPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for InPlace {}
+
+impl InPlace {
+    /// Whether `error` comes from a save that edited its file where it is.
+    pub(super) fn caused(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<Self>())
+    }
 }
 
 /// Gives the file at `written` the `times` read from `path` before the write, if any.
@@ -1313,5 +1334,23 @@ pub(super) mod tests {
 
         assert_eq!(stored(&path).title().as_deref(), Some("Renamed"));
         assert_eq!(stored(&link).title().as_deref(), Some("Renamed"));
+    }
+
+    /// A failed save of a hard-linked file may have changed it where it is, so the library has to
+    /// read it again, while a failed save through a copy left the file as it was.
+    #[test]
+    fn a_failed_save_says_whether_it_edited_the_file_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let alone = root.path().join("alone.flac");
+        let linked = root.path().join("linked.flac");
+        std::fs::write(&alone, b"not audio").unwrap();
+        std::fs::write(&linked, b"not audio").unwrap();
+        std::fs::hard_link(&linked, root.path().join("link.flac")).unwrap();
+
+        let copied = write_date(&alone, "2001", false).unwrap_err();
+        let in_place = write_date(&linked, "2001", false).unwrap_err();
+
+        assert!(!InPlace::caused(&copied));
+        assert!(InPlace::caused(&in_place));
     }
 }
