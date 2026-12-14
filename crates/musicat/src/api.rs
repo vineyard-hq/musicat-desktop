@@ -2104,8 +2104,6 @@ fn video_id(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(id_byte)
 }
 
-/// Older clients also stored SoundCloud user URNs in credits; return the canonical positive
-/// numeric spelling so artist links never carry leading zeroes the catalogue rejects.
 /// Whether the `seed` collection `id` is the catalogue's own, rather than a SoundCloud set or
 /// profile or one of the account's playlists.
 fn catalog_collection(seed: RadioSeed, id: &str) -> bool {
@@ -2116,6 +2114,8 @@ fn catalog_collection(seed: RadioSeed, id: &str) -> bool {
     ItemId::read(id).soundcloud_id().is_none() && matches!(held, Held::Catalog(_))
 }
 
+/// Older clients also stored SoundCloud user URNs in credits; return the canonical positive
+/// numeric spelling so artist links never carry leading zeroes the catalogue rejects.
 fn soundcloud_artist(id: &str) -> Option<String> {
     let raw = id.strip_prefix("soundcloud:users:").unwrap_or(id);
     if !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -2233,7 +2233,6 @@ mod tests {
         rows.iter().map(|row| row.provider_id.as_str()).collect()
     }
 
-    /// A video id in a SoundCloud row never falls through to the video catalogue.
     #[test]
     fn collection_radio_reaches_the_catalogue_only_for_its_own_collections() {
         let set = ItemId::soundcloud("123");
@@ -2245,6 +2244,7 @@ mod tests {
         assert!(!catalog_collection(RadioSeed::Playlist, own));
     }
 
+    /// A video id in a SoundCloud row never falls through to the video catalogue.
     #[test]
     fn recordings_play_only_under_their_own_service() {
         for raw in ["123", "soundcloud:tracks:123"] {
