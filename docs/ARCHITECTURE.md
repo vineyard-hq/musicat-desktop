@@ -145,8 +145,8 @@ on commas to infer separate credits.
 
 ## Profile and lyrics
 
-The [profile editor](../crates/views/src/shared/profile) holds edits in memory for the current
-run. Changes to the profile preview never update the account. The friends demo uses sample data.
+The [profile page](../crates/views/src/screens/profile) holds edits in memory for the current
+run. Changes to the profile never update the account.
 
 The [Musicat lyrics source](../crates/musicat/src/lyrics.rs) intercepts tracks from the retired
 shared library so their metadata never reaches outside lyrics services.

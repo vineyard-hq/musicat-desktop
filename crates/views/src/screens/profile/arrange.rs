@@ -1,13 +1,12 @@
-//! Arranging the listener's own cards, laid out as Liner lays out a profile: the shown cards in a
-//! two-column grid, then a dashed Hidden section only the owner sees, holding the hidden cards as
-//! the same cards, faded. The owner drags a card to a new place in either: onto another card on
-//! the same side they trade places, onto one across the hidden line it goes before it, into the
-//! room under a column it goes last there, and anywhere else in or near the Hidden section, which
-//! lights up, it goes last in the shorter hidden column. The layout follows the pointer as it
-//! rests, the card's place shows as an outline, and a drop outside the cards or Escape puts
-//! everything back. The lifted card grows a little, the others glide to their new places and the
-//! dropped card settles into its own, all at once under reduced motion. Each card's menu still
-//! moves, shows and hides it for the keyboard.
+//! Arranging the listener's own cards: the shown cards in two columns, and the Hidden tray that
+//! floats over the foot of the page while the cards are being arranged. The owner drags a card
+//! to a new place: onto another card they trade places, into the room under a column it goes
+//! last there, and onto the tray, which lights up, it is hidden. The layout follows the pointer
+//! as it rests, the card's place shows as an outline, and a drop outside the cards or Escape
+//! puts everything back. The lifted card grows a little, the others glide to their new places
+//! and the dropped card settles into its own, all at once under reduced motion. A chip in the
+//! tray brings a hidden card back, and each card's menu still moves and hides it for the
+//! keyboard.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -16,22 +15,18 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, DragMoveEvent, ElementId, Pixels, Point, SharedString,
-    SpringConfig, Task, WeakEntity, Window, div, point, px, svg,
+    SpringConfig, Task, WeakEntity, Window, div, point, svg,
 };
 use i18n::t;
 use logic::profile::{CardKind, Column, Drag, Layout, Over};
-use ui::{ActiveTheme as _, Flight, Label, Sprung, Text, spring};
+use ui::{ActiveTheme as _, Button, Flight, Label, Sprung, Text, Vacancy, spring};
 
 use super::cards::{card_key, title_key};
-use super::{Frame, ProfileDialog};
+use super::{Frame, ProfileView, tray_corners};
 
 /// How long the pointer rests over a place before the layout makes room there, so passing over
 /// cards on the way does not shuffle them.
 const REST: Duration = Duration::from_millis(120);
-/// How much of a hidden card shows, so it reads as set aside while staying legible.
-const HIDDEN_FADE: f32 = 0.7;
-/// The width of the Hidden section's dashed edge.
-const BORDER: Pixels = px(1.);
 /// How often the profile scrolls a step while a card is held near its top or bottom edge, and
 /// how far each step goes, as a part of a list row.
 const EDGE_TICK: Duration = Duration::from_millis(16);
@@ -40,10 +35,10 @@ const EDGE_STEP: f32 = 0.12;
 const LIFT: f32 = 1.02;
 /// How a card glides to a new place, and how the dropped one settles into its own.
 const SETTLE: SpringConfig = spring(0.22, 0.);
-/// How the Hidden section lights up as a card is held over it, and how close counts as lit.
+/// How the Hidden tray lights up as a card is held over it, and how close counts as lit.
 const GLOW: SpringConfig = spring(0.16, 0.);
 const GLOW_REST: f32 = 0.01;
-/// How much of the accent tints the lit Hidden section's fill.
+/// How much of the accent tints the lit Hidden tray's fill.
 const GLOW_FILL: f32 = 0.1;
 /// How long after a card was moved the others still glide rather than jump, which covers a
 /// drop and a move from a card's menu.
@@ -102,7 +97,7 @@ pub(super) struct Motion {
 
 /// The card drawn under the pointer while it is dragged, lifted off the profile.
 struct Lifted {
-    dialog: WeakEntity<ProfileDialog>,
+    page: WeakEntity<ProfileView>,
     kind: CardKind,
     width: Pixels,
     /// How large the card draws, growing from its place's size as it is picked up.
@@ -113,9 +108,10 @@ impl Render for Lifted {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let kind = self.kind;
+        let width = self.width;
         let card = self
-            .dialog
-            .update(cx, |dialog, cx| dialog.own_card(kind, cx))
+            .page
+            .update(cx, |page, cx| page.own_card(kind, width, cx))
             .ok();
         let scale = self.scale.follow(LIFT, SETTLE, 1e-4, window, cx);
         Flight::new(
@@ -135,7 +131,7 @@ impl Render for Lifted {
     }
 }
 
-impl ProfileDialog {
+impl ProfileView {
     /// The layout the owner sees: the one a drag shows while it is under way.
     pub(super) fn arranged(&self, cx: &App) -> Layout {
         match &self.dragging {
@@ -166,19 +162,79 @@ impl ProfileDialog {
         cx.notify();
     }
 
-    /// The owner's cards: the shown grid, or the room to drag one back to when none is shown,
-    /// then the Hidden section. While the editor is open the cards stay put and the Hidden
-    /// section steps away, as in Liner.
-    pub(super) fn arrangement(
-        &mut self,
-        frame: Frame,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The owner's cards in their columns, which they drag to a new place while the cards are
+    /// being arranged. A profile with every card hidden says so, and how to bring one back.
+    pub(super) fn arrangement(&mut self, frame: Frame, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let gap = theme.metrics.pad * 2.;
         let layout = self.arranged(cx);
-        let editable = self.editing.is_none();
+        let editable = self.customizing;
+        let held = self.dragging.is_some();
+        // cards glide while one is held and just after one moved, unless the page scrolled
+        let scrolled = self.scroll(cx).offset();
+        let glides = scrolled == self.motion.scrolled
+            && (held
+                || self
+                    .motion
+                    .moved
+                    .is_some_and(|moved| moved.elapsed() < GLIDING));
+        self.motion.scrolled = scrolled;
+        // the width a card is drawn at, which is a column's or the page's
+        let width = match frame.columns {
+            true => (frame.width - gap) / 2.,
+            false => frame.width,
+        };
+
+        let shown = match layout.nothing_shown() {
+            true => self.nothing_shown(cx),
+            false => self.grid(split(&layout, frame.columns), editable, glides, width, cx),
+        };
+
+        div()
+            .id("profile-arrangement")
+            .flex()
+            .flex_col()
+            .when(held, |this| this.cursor_grabbing())
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<DraggedCard>, _, cx| {
+                    this.hover(event.event.position, cx)
+                }),
+            )
+            .on_drop(cx.listener(|this, _: &DraggedCard, _, cx| this.drop_card(cx)))
+            .child(shown)
+            .into_any_element()
+    }
+
+    /// What stands in for the cards while every one is hidden: that none is shown, and where to
+    /// bring one back from.
+    fn nothing_shown(&self, cx: &mut Context<Self>) -> AnyElement {
+        let vacancy = Vacancy::new(t!("profile-shown-empty-title"))
+            .icon("icons/layout-grid.svg")
+            .spoken("profile-shown-empty");
+        match self.customizing {
+            true => vacancy
+                .detail(t!("profile-shown-empty-customizing"))
+                .into_any_element(),
+            false => vacancy
+                .detail(t!("profile-shown-empty"))
+                .action(
+                    Button::new("profile-shown-customize")
+                        .outline()
+                        .small()
+                        .icon("icons/sliders-horizontal.svg")
+                        .label(t!("profile-customize"))
+                        .on_click(cx.listener(|this, _, _, cx| this.customize(true, cx))),
+                )
+                .into_any_element(),
+        }
+    }
+
+    /// The Hidden tray, which floats over the foot of the page while the cards are being
+    /// arranged: a chip for each hidden card that brings it back, and the place to drop a card
+    /// to hide it, lit while one is held over it.
+    pub(super) fn tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let layout = self.arranged(cx);
         let held = self.dragging.is_some();
         let lit = self
             .dragging
@@ -198,157 +254,85 @@ impl ProfileDialog {
                 window,
                 cx,
             );
-        // cards glide while one is held and just after one moved, unless the profile scrolled
-        let scrolled = self.scroll(cx).offset();
-        let glides = scrolled == self.motion.scrolled
-            && (held
-                || self
-                    .motion
-                    .moved
-                    .is_some_and(|moved| moved.elapsed() < GLIDING));
-        self.motion.scrolled = scrolled;
-        // the width a lifted card is drawn at, which is a column's or the profile's
-        let content = frame.profile - theme.metrics.inset * 2.;
-        let shown_width = match frame.columns {
-            true => (content - gap) / 2.,
-            false => content,
+        let edge = match held {
+            true => theme.muted_foreground,
+            false => theme.border,
         };
-        let hidden_room = content - (theme.metrics.pad * 1.5 + BORDER) * 2.;
-        let hidden_width = match frame.columns {
-            true => (hidden_room - gap) / 2.,
-            false => hidden_room,
-        };
-
-        let shown = match layout.nothing_shown() && editable {
-            true => self.empty_zone(
-                "profile-shown-empty",
-                Column::shown(0),
-                Some(t!("profile-shown-empty-title")),
-                t!("profile-shown-empty"),
-                cx,
-            ),
-            false => self.grid(
-                split(&layout, false, frame.columns),
-                editable,
-                glides,
-                shown_width,
-                theme.metrics.pad,
-                cx,
-            ),
-        };
-        let hidden = editable.then(|| {
-            let count = layout.hidden.iter().map(Vec::len).sum::<usize>();
-            let body = match count {
-                0 => self.empty_zone(
-                    "profile-hidden-empty",
-                    Column::hidden(0),
-                    None,
-                    t!("profile-hidden-empty"),
-                    cx,
-                ),
-                _ => self.grid(
-                    split(&layout, true, frame.columns),
-                    true,
-                    glides,
-                    hidden_width,
-                    theme.metrics.pad * 1.5,
-                    cx,
-                ),
-            };
-            let edge = match held {
-                true => theme.muted_foreground,
-                false => theme.border,
-            };
-            div()
-                .id("profile-hidden")
-                .role(Role::Group)
-                .aria_label(t!("profile-hidden"))
-                .flex()
-                .flex_col()
-                .gap(theme.metrics.pad * 1.5)
-                .p(theme.metrics.pad * 1.5)
-                // the grid's room under its columns stands in for the padding at the foot
-                .when(count > 0, |this| this.pb_0())
-                .rounded(theme.radius)
-                .border_1()
-                .border_dashed()
-                .border_color(edge.blend(theme.primary.opacity(glow)))
-                .bg(theme.primary.opacity(GLOW_FILL * glow))
-                // the section and the room around it take a card that is let go there
-                .on_drag_move(
-                    cx.listener(|this, event: &DragMoveEvent<DraggedCard>, _, cx| {
-                        let reach = cx.theme().metrics.inset;
-                        this.track(Over::Hidden, event.bounds.dilate(reach))
-                    }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(theme.metrics.pad * 0.75)
-                                .text_color(
-                                    theme.muted_foreground.blend(theme.foreground.opacity(glow)),
-                                )
-                                .child(
-                                    svg()
-                                        .path(icons::path("icons/eye-off.svg"))
-                                        .flex_none()
-                                        .size(theme.text(Text::Body))
-                                        .text_color(
-                                            theme
-                                                .muted_foreground
-                                                .blend(theme.foreground.opacity(glow)),
-                                        ),
-                                )
-                                .child(Label::new(t!("profile-hidden")).eyebrow().text_color(
-                                    theme.muted_foreground.blend(theme.foreground.opacity(glow)),
-                                )),
-                        )
-                        .child(
-                            Label::new(t!("profile-hidden-caption"))
-                                .spoken("profile-hidden-caption")
-                                .text_color(theme.muted_foreground)
-                                .text_size(theme.text(Text::Small)),
-                        ),
-                )
-                .child(body)
-        });
+        let ink = theme.muted_foreground.blend(theme.foreground.opacity(glow));
+        let chips: Vec<Button> = layout
+            .single_hidden()
+            .into_iter()
+            .map(|kind| {
+                let title = i18n::lookup(title_key(kind), None);
+                Button::new(SharedString::from(format!("{}-show", card_key(kind))))
+                    .outline()
+                    .small()
+                    .icon("icons/plus.svg")
+                    .label(title.clone())
+                    .tooltip("profile-menu-show")
+                    .name(t!("profile-show-named", card = title.to_string()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rearrange(cx, |layout| layout.show(kind))
+                    }))
+            })
+            .collect();
 
         div()
-            .id("profile-arrangement")
+            .id("profile-hidden")
+            .role(Role::Group)
+            .aria_label(t!("profile-hidden"))
+            .occlude()
             .flex()
-            .flex_col()
-            // the shown grid's room under its columns is the space above the Hidden section
-            .when(!editable || layout.nothing_shown(), |this| {
-                this.gap(theme.metrics.inset)
-            })
-            .when(held, |this| this.cursor_grabbing())
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .p(theme.metrics.pad * 1.5)
+            .rounded(tray_corners(cx))
+            .border_1()
+            .border_color(edge.blend(theme.primary.opacity(glow)))
+            .bg(theme.popover.blend(theme.primary.opacity(GLOW_FILL * glow)))
+            .shadow_lg()
+            // the tray takes a card that is let go over it
             .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<DraggedCard>, _, cx| {
-                    this.hover(event.event.position, cx)
+                cx.listener(|this, event: &DragMoveEvent<DraggedCard>, _, _| {
+                    this.track(Over::Hidden, event.bounds)
                 }),
             )
-            .on_drop(cx.listener(|this, _: &DraggedCard, _, cx| this.drop_card(cx)))
-            .child(shown)
-            .children(hidden)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(theme.metrics.pad * 0.75)
+                    .pr(theme.metrics.pad * 0.5)
+                    .child(
+                        svg()
+                            .path(icons::path("icons/eye-off.svg"))
+                            .flex_none()
+                            .size(theme.text(Text::Body))
+                            .text_color(ink),
+                    )
+                    .child(Label::new(t!("profile-hidden")).eyebrow().text_color(ink)),
+            )
+            .children(chips)
+            .child(div().flex_1())
+            .child(
+                Label::new(t!("profile-hidden-empty"))
+                    .spoken("profile-hidden-hint")
+                    .text_color(theme.muted_foreground)
+                    .text_size(theme.text(Text::Small)),
+            )
             .into_any_element()
     }
 
-    /// Columns of cards, each with the room under its last card a card can land in, at least
-    /// `foot` tall whether or not a card is held, so picking one up shifts nothing.
+    /// Columns of cards, each with the room under its last card a card can land in while the
+    /// cards are being arranged.
     fn grid(
         &mut self,
         columns: Vec<(Column, Vec<CardKind>)>,
         editable: bool,
         glides: bool,
         width: Pixels,
-        foot: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *cx.theme();
@@ -357,29 +341,15 @@ impl ProfileDialog {
         for (column, kinds) in columns {
             let slots: Vec<AnyElement> = kinds
                 .into_iter()
-                .map(|kind| self.slot(kind, column.hidden, editable, glides, width, cx))
+                .map(|kind| self.slot(kind, editable, glides, width, cx))
                 .collect();
             let tail = editable.then(|| {
                 div()
-                    .id(SharedString::from(format!(
-                        "profile-tail-{}-{}",
-                        match column.hidden {
-                            true => "hidden",
-                            false => "shown",
-                        },
-                        column.index
-                    )))
+                    .id(SharedString::from(format!("profile-tail-{}", column.index)))
                     .role(Role::Group)
-                    .aria_label(t!(
-                        "profile-drop-end",
-                        section = match column.hidden {
-                            true => "hidden",
-                            false => "shown",
-                        },
-                        column = column.index + 1
-                    ))
+                    .aria_label(t!("profile-drop-end", column = column.index + 1))
                     .flex_1()
-                    .min_h(foot)
+                    .min_h(theme.metrics.pad)
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<DraggedCard>, _, _| {
                             this.track(Over::ColumnEnd(column), event.bounds)
@@ -402,12 +372,11 @@ impl ProfileDialog {
 
     /// One card in its place, which the owner can pick up. The card being dragged leaves an
     /// outline where it will land, drawn around an invisible copy so the outline keeps its size.
-    /// A card that layout moves glides there from where it was drawn, one that crosses the
-    /// hidden line included, and the card just dropped settles from where it was let go.
+    /// A card that layout moves glides there from where it was drawn, and the card just dropped
+    /// settles from where it was let go.
     fn slot(
         &mut self,
         kind: CardKind,
-        hidden: bool,
         editable: bool,
         glides: bool,
         width: Pixels,
@@ -419,7 +388,7 @@ impl ProfileDialog {
             .dragging
             .as_ref()
             .is_some_and(|dragging| dragging.drag.card == kind);
-        let card = self.own_card(kind, cx);
+        let card = self.own_card(kind, width, cx);
         let me = cx.entity().downgrade();
         let seen = SharedString::from(format!("{key}-seen"));
         // the place and the card are told apart, so the card drawn after a drop starts afresh
@@ -434,7 +403,6 @@ impl ProfileDialog {
         let landing = self.motion.landing == Some(kind);
         div()
             .id(SharedString::from(format!("{key}-slot")))
-            .when(hidden && !lifted, |this| this.opacity(HIDDEN_FADE))
             .when(editable, |this| {
                 this.role(Role::Group)
                     .aria_label(t!(
@@ -445,15 +413,15 @@ impl ProfileDialog {
                     .on_drag(DraggedCard(kind), move |dragged, _, _, cx| {
                         let kind = dragged.0;
                         me.update(cx, |this, cx| this.pick_up(kind, cx)).ok();
-                        let dialog = me.clone();
+                        let page = me.clone();
                         cx.new(|cx| {
-                            let released = dialog.clone();
+                            let released = page.clone();
                             cx.on_release(move |_: &mut Lifted, cx| {
                                 released.update(cx, |this, cx| this.let_go(cx)).ok();
                             })
                             .detach();
                             Lifted {
-                                dialog,
+                                page,
                                 kind,
                                 width,
                                 scale: Sprung::at(1.),
@@ -491,79 +459,6 @@ impl ProfileDialog {
                     false => seen.clone(),
                 })),
             })
-            .into_any_element()
-    }
-
-    /// A dashed room standing in for an empty grid, which takes a dropped card into `column`,
-    /// lit while a card held over it would land there. With a `title` it stands as tall as a
-    /// card, with a mark above the title and `text`, so an empty profile reads as a place to fill
-    /// rather than something missing.
-    fn empty_zone(
-        &mut self,
-        id: &'static str,
-        column: Column,
-        title: Option<SharedString>,
-        text: SharedString,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = *cx.theme();
-        let held = self.dragging.is_some();
-        let lit = self.dragging.as_ref().is_some_and(|dragging| {
-            dragging.resting == Over::ColumnEnd(column)
-                && dragging.drag.target(Over::ColumnEnd(column)).is_some()
-        });
-        let tall = title.is_some();
-        div()
-            .id(id)
-            .role(Role::Group)
-            .aria_label(text.clone())
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(theme.metrics.pad)
-            .min_h(match tall {
-                true => theme.metrics.cover,
-                false => theme.metrics.list_row * 2.,
-            })
-            .p(theme.metrics.inset)
-            .rounded(theme.radius)
-            .border_1()
-            .border_dashed()
-            .border_color(match (lit, held) {
-                (true, _) => theme.primary,
-                (false, true) => theme.muted_foreground,
-                (false, false) => theme.border,
-            })
-            .when(lit, |this| this.bg(theme.primary.opacity(GLOW_FILL)))
-            .on_drag_move(
-                cx.listener(move |this, event: &DragMoveEvent<DraggedCard>, _, _| {
-                    this.track(Over::ColumnEnd(column), event.bounds)
-                }),
-            )
-            .when(tall, |this| {
-                this.child(
-                    svg()
-                        .path(icons::path("icons/layout-grid.svg"))
-                        .flex_none()
-                        .size(theme.text(Text::Title))
-                        .text_color(theme.muted_foreground),
-                )
-            })
-            .children(title.map(|title| {
-                Label::new(title)
-                    .spoken(SharedString::from(format!("{id}-title")))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-            }))
-            .child(
-                Label::new(text)
-                    .spoken(SharedString::from(format!("{id}-text")))
-                    .text_color(match held {
-                        true => theme.foreground,
-                        false => theme.muted_foreground,
-                    })
-                    .text_size(theme.text(Text::Small)),
-            )
             .into_any_element()
     }
 
@@ -637,21 +532,26 @@ impl ProfileDialog {
         let Some(position) = dragging.pointer else {
             return;
         };
-        // a place scrolled out of the profile is drawn under the dialog's edge or the scrim, and
-        // takes no card there
+        // a place scrolled out of the page is drawn under its edge, and takes no card there
         let seen = view.contains(&position);
-        // a card or the room under a column is a finer place than the Hidden section around it
-        let found = dragging
+        let tray = dragging
             .places
-            .iter()
-            .filter(|(_, bounds)| seen && bounds.contains(&position))
-            .min_by_key(|(over, _)| rank(**over))
-            .map(|(over, bounds)| (*over, *bounds));
-        let over_hidden = seen
-            && dragging
+            .get(&Over::Hidden)
+            .copied()
+            .filter(|bounds| bounds.contains(&position));
+        let over_hidden = tray.is_some();
+        // the tray floats over the cards, so over it nothing drawn under it counts
+        let found = match tray {
+            Some(bounds) => Some((Over::Hidden, bounds)),
+            None => dragging
                 .places
-                .get(&Over::Hidden)
-                .is_some_and(|bounds| bounds.contains(&position));
+                .iter()
+                .filter(|(over, bounds)| {
+                    **over != Over::Hidden && seen && bounds.contains(&position)
+                })
+                .min_by_key(|(over, _)| rank(**over))
+                .map(|(over, bounds)| (*over, *bounds)),
+        };
         if over_hidden != dragging.over_hidden {
             dragging.over_hidden = over_hidden;
             cx.notify();
@@ -674,7 +574,7 @@ impl ProfileDialog {
             None => {}
         }
         let over = match found.map(|(over, _)| over) {
-            // a card the section already holds stays where it is over the section at large
+            // a card the tray already holds stays where it is over the tray
             Some(Over::Hidden) if dragging.layout.is_hidden(dragging.drag.card) => Over::Nothing,
             Some(over) => over,
             None => Over::Nothing,
@@ -698,6 +598,14 @@ impl ProfileDialog {
     /// under the pointer is found again, letting go of the one the layout made room at.
     fn edge_scroll(&mut self, cx: &mut Context<Self>) {
         let theme = *cx.theme();
+        // the tray stands at the foot of the page, and a card held over it is there to be hidden
+        if self
+            .dragging
+            .as_ref()
+            .is_some_and(|dragging| dragging.over_hidden)
+        {
+            return;
+        }
         let Some(position) = self.dragging.as_ref().and_then(|dragging| dragging.pointer) else {
             return;
         };
@@ -801,27 +709,22 @@ fn rank(over: Over) -> u8 {
     }
 }
 
-/// The columns a grid draws for one side of the hidden line: both, or on a narrow profile one
-/// read across their rows, whose room at the foot takes a card into the column holding the last
-/// card, so it lands last.
-fn split(layout: &Layout, hidden: bool, columns: bool) -> Vec<(Column, Vec<CardKind>)> {
-    let column = |index| match hidden {
-        true => Column::hidden(index),
-        false => Column::shown(index),
-    };
+/// The columns the grid draws: both, or on a narrow page one read across their rows, whose room
+/// at the foot takes a card into the column holding the last card, so it lands last.
+fn split(layout: &Layout, columns: bool) -> Vec<(Column, Vec<CardKind>)> {
     if columns {
         return (0..2)
-            .map(|index| (column(index), layout.column(column(index)).to_vec()))
+            .map(|index| {
+                let column = Column::shown(index);
+                (column, layout.column(column).to_vec())
+            })
             .collect();
     }
-    let single = match hidden {
-        true => layout.single_hidden(),
-        false => layout.single(),
-    };
+    let single = layout.single();
     let last = single
         .last()
         .and_then(|kind| layout.locate(*kind))
         .map(|(column, _)| column.index)
         .unwrap_or(0);
-    vec![(column(last), single)]
+    vec![(Column::shown(last), single)]
 }

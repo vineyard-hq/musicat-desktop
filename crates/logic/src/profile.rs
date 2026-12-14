@@ -116,19 +116,15 @@ pub struct Layout {
 }
 
 impl Default for Layout {
-    /// Every card starts hidden, in the usual order, so a new profile shows nothing until its
-    /// owner moves a card out.
+    /// Every card starts shown, in the usual order, so a new profile opens on what its owner
+    /// listens to and they hide what they would rather keep to themselves.
     fn default() -> Self {
-        Self {
-            columns: [Vec::new(), Vec::new()],
-            hidden: arranged(),
-        }
+        Self::all_shown()
     }
 }
 
 impl Layout {
-    /// Every card shown in the usual order, for a profile made up to show what the cards look
-    /// like.
+    /// Every card shown in the usual order.
     pub fn all_shown() -> Self {
         Self {
             columns: arranged(),
@@ -472,6 +468,12 @@ pub fn top_artists(plays: &[Track], since: Option<i64>, limit: usize) -> Vec<Top
     counted
 }
 
+/// How many of `plays` were played at or after `since`, every one when it is `None`. It counts
+/// the plays the top lists count, so the number a profile leads with agrees with them.
+pub fn plays_since(plays: &[Track], since: Option<i64>) -> usize {
+    counted_plays(plays, since).count()
+}
+
 /// The plays a top list counts: those played at or after `since`, every one when it is `None`.
 fn counted_plays(plays: &[Track], since: Option<i64>) -> impl Iterator<Item = &Track> {
     plays.iter().filter(move |track| match since {
@@ -571,12 +573,16 @@ mod tests {
         assert_eq!(back.target(Over::Hidden), Some(start));
     }
 
-    /// A new profile shows nothing: every card starts hidden until its owner moves one out.
+    /// A new profile shows every card, each exactly once, with nothing set aside.
     #[test]
-    fn a_new_profile_starts_with_every_card_hidden() {
+    fn a_new_profile_starts_with_every_card_shown() {
         let layout = Layout::default();
-        assert!(layout.nothing_shown());
-        assert!(CardKind::ALL.iter().all(|kind| layout.is_hidden(*kind)));
-        assert_eq!(layout.hidden, Layout::all_shown().columns);
+        assert!(
+            CardKind::ALL
+                .iter()
+                .all(|kind| layout.place(*kind).is_some())
+        );
+        assert_eq!(layout.single().len(), CardKind::ALL.len());
+        assert!(layout.hidden.iter().all(Vec::is_empty));
     }
 }

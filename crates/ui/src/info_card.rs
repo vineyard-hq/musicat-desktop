@@ -2,10 +2,11 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, Interactivity, SharedString, StyleRefinement,
-    Window, div,
+    Window, div, svg,
 };
 
 use crate::label::Label;
+use crate::metrics::Text;
 use crate::theme::ActiveTheme as _;
 
 #[derive(IntoElement)]
@@ -17,6 +18,11 @@ pub struct InfoCard {
     children: Vec<AnyElement>,
     /// A control drawn at the end of the title's row, such as the button of the card's menu.
     action: Option<AnyElement>,
+    /// What is drawn at the start of the title's row, such as the grip of a card that moves.
+    lead: Option<AnyElement>,
+    /// A glyph drawn before the title.
+    icon: Option<SharedString>,
+    strong: bool,
     borderless: bool,
     stretch: bool,
     plain: bool,
@@ -32,6 +38,9 @@ impl InfoCard {
             spoken: None,
             children: Vec::new(),
             action: None,
+            lead: None,
+            icon: None,
+            strong: false,
             borderless: false,
             stretch: false,
             plain: false,
@@ -77,6 +86,27 @@ impl InfoCard {
         self
     }
 
+    /// Draws `lead` at the start of the title's row, before the glyph, such as the grip of a card
+    /// that can be dragged. An untitled card leaves it out with the title.
+    pub fn lead(mut self, lead: impl IntoElement) -> Self {
+        self.lead = Some(lead.into_any_element());
+        self
+    }
+
+    /// Draws the glyph at `icon` before the title, so a card among others is told from its
+    /// neighbours at a glance. An untitled card leaves it out with the title.
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    /// Sets the title at full strength in the label size rather than as a faint eyebrow, for a
+    /// card that stands among others and is found by its title.
+    pub fn strong(mut self) -> Self {
+        self.strong = true;
+        self
+    }
+
     /// Exposes the card to screen readers as a group named by its title, under the element id
     /// `id`. Without it the title is drawn but never read.
     pub fn spoken(mut self, id: impl Into<ElementId>) -> Self {
@@ -111,6 +141,9 @@ impl RenderOnce for InfoCard {
             spoken,
             children,
             action,
+            lead,
+            icon,
+            strong,
             borderless,
             stretch,
             plain,
@@ -138,7 +171,32 @@ impl RenderOnce for InfoCard {
                     })
             })
             .when(!untitled, |this| {
-                let eyebrow = Label::new(title.clone()).eyebrow();
+                let label = match strong {
+                    true => Label::new(title.clone())
+                        .text_size(theme.text(Text::Label))
+                        .font_weight(FontWeight::SEMIBOLD),
+                    false => Label::new(title.clone()).eyebrow(),
+                };
+                let glyph = icon.map(|icon| {
+                    svg()
+                        .path(icons::path(icon))
+                        .flex_none()
+                        .size(theme.text(Text::Body))
+                        .text_color(theme.muted_foreground)
+                });
+                // a title alone stays the one line it always was
+                let heading = match lead.is_none() && glyph.is_none() {
+                    true => label.into_any_element(),
+                    false => div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .children(lead)
+                        .children(glyph)
+                        .child(div().min_w_0().truncate().child(label))
+                        .into_any_element(),
+                };
                 match action {
                     Some(action) => this.child(
                         div()
@@ -147,10 +205,10 @@ impl RenderOnce for InfoCard {
                             .justify_between()
                             .gap_2()
                             .min_w_0()
-                            .child(div().min_w_0().truncate().child(eyebrow))
+                            .child(div().min_w_0().truncate().child(heading))
                             .child(action),
                     ),
-                    None => this.child(eyebrow),
+                    None => this.child(heading),
                 }
             })
             .children(children);

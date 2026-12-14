@@ -18,7 +18,6 @@ use crate::chrome::panels;
 use crate::chrome::{Chrome, SidebarRight};
 use crate::shared::confirm::Confirm;
 use crate::shared::powerbar::Powerbar;
-use crate::shared::profile::ProfileDialog;
 use i18n::t;
 use input::Refresh;
 use router::{Destination, Navigation, navigate, open_settings};
@@ -279,7 +278,7 @@ impl TitleBar {
             )
     }
 
-    /// The account button and the menu it opens: Profile, the listener's profile dialog, then
+    /// The account button and the menu it opens: Profile, the listener's own profile page, then
     /// Settings, then Log Out, which signs the Musicat account out and comes back
     /// to the welcome. Other services and kept accounts are managed in settings, not here.
     fn account(&self, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -297,7 +296,7 @@ impl TitleBar {
                     .item(
                         MenuItem::new("account-profile", t!("account-profile"))
                             .icon("icons/user-round.svg")
-                            .on_click(|_, window, cx| ProfileDialog::open(window, cx)),
+                            .on_click(|_, _, cx| navigate(Destination::Profile, cx)),
                     )
                     .item(
                         MenuItem::new("account-settings", t!("nav-settings"))
