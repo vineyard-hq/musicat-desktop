@@ -254,10 +254,12 @@ impl Held {
     /// Whether songs or albums are arriving here page by page with no snapshot shown in their
     /// place. Each such page grows the rows in place, which copies them whole while anything
     /// else still shares them, so a background reader should leave the shelf alone until then.
+    /// A primed shelf awaits every part before any load starts, so only a running load counts.
     fn filling(&self) -> bool {
-        [LibraryPart::Tracks, LibraryPart::Albums]
-            .into_iter()
-            .any(|part| self.awaited.contains(&part) && !self.stale.contains(&part))
+        !self.tasks.is_empty()
+            && [LibraryPart::Tracks, LibraryPart::Albums]
+                .into_iter()
+                .any(|part| self.awaited.contains(&part) && !self.stale.contains(&part))
     }
 
     /// Shared snapshot of this shelf's separate favorite tracks on a `Shape::Catalog` shelf,
@@ -9801,6 +9803,11 @@ mod tests {
     fn only_a_part_without_a_snapshot_fills_the_shelf() {
         let mut held = Held::empty(Shape::Saved);
         held.awaited = LibraryPart::ALL.to_vec();
+        held.stale = HashSet::from([LibraryPart::Tracks, LibraryPart::Playlists]);
+        // a partial snapshot awaits its missing albums, but nothing arrives until a load runs
+        assert!(!held.filling());
+
+        held.tasks.push(gpui::Task::ready(()));
         held.stale = LibraryPart::ALL.into_iter().collect();
         // a snapshot stays shared until its part swaps in whole
         assert!(!held.filling());
