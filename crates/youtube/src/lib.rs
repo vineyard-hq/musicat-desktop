@@ -18,6 +18,7 @@ mod search;
 mod segments;
 mod sponsorblock;
 mod subscriptions;
+mod uploads;
 mod wire;
 
 use std::path::PathBuf;

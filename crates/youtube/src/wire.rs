@@ -163,7 +163,7 @@ pub(crate) fn panel_item_content_kind(item: &Value, video_id: Option<&str>) -> C
 /// row `ytmusic` keeps such an id only through its plain artist fallback, since its album parse
 /// keeps `MPR` ids alone, so an upload credited only on the album column stays unknown. A row
 /// `ytmusic` already swapped for a catalogue song plays that song instead, so it no longer counts.
-fn uploaded(source: &ytmusic::Track) -> bool {
+pub(crate) fn uploaded(source: &ytmusic::Track) -> bool {
     source.is_video()
         && source
             .artists
