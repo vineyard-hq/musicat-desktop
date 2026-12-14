@@ -22,6 +22,12 @@ pub const DRY_LIMIT: u8 = 3;
 /// dropped as if it had run dry.
 pub const UNANSWERED_LIMIT: u8 = 4;
 
+/// How many times a radio's first page is asked about again while none of its tracks can be
+/// told song or video, before the start counts it as dry and moves on. Fewer than a running
+/// station gets, since the start replaces the queue once it lands, songs queued by hand
+/// meanwhile included.
+pub const START_UNANSWERED_LIMIT: u8 = 2;
+
 /// How long a station waits before asking again for its first unanswered stretch. Each retry
 /// after it waits twice as long, so an outage of the classification is never hammered.
 pub const UNANSWERED_WAIT: Duration = Duration::from_secs(5);
@@ -76,6 +82,12 @@ pub fn ran_dry(dry: u8) -> bool {
 /// `None` once [`UNANSWERED_LIMIT`] retries are spent, when the station is dropped.
 pub fn unanswered_retry(before: u8) -> Option<Duration> {
     (before < UNANSWERED_LIMIT).then(|| UNANSWERED_WAIT * 2u32.pow(before.into()))
+}
+
+/// How long a starting radio waits before asking about its unanswered first page again, as
+/// [`unanswered_retry`] does, `None` once [`START_UNANSWERED_LIMIT`] retries are spent.
+pub fn start_unanswered_retry(before: u8) -> Option<Duration> {
+    unanswered_retry(before).filter(|_| before < START_UNANSWERED_LIMIT)
 }
 
 /// Whether a queue with `ahead` tracks left to play is short enough to ask for more.
@@ -364,6 +376,21 @@ mod tests {
                 .into_iter()
                 .chain([None])
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_unanswered_radio_start_gives_up_sooner_than_a_station() {
+        let waits: Vec<_> = (0..=START_UNANSWERED_LIMIT)
+            .map(start_unanswered_retry)
+            .collect();
+        assert_eq!(
+            waits,
+            [
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_secs(10)),
+                None
+            ]
         );
     }
 

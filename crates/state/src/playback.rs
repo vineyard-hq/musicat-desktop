@@ -134,6 +134,8 @@ enum RecommendationTarget {
         next: Option<station::Next>,
         shuffled: bool,
         dry: u8,
+        /// How many times in a row this page came back without a verdict.
+        unanswered: u8,
     },
     Segue,
     Context,
@@ -3544,6 +3546,7 @@ impl Playback {
                     next,
                     shuffled,
                     dry,
+                    unanswered: 0,
                 },
                 cx,
             );
@@ -3630,6 +3633,53 @@ impl Playback {
             },
             cx,
         ));
+    }
+
+    /// Asks about a radio's first page again once `delay` has passed, as part of the same start,
+    /// which a later start or a cancel calls off. Letting music videos in ends the wait, and the
+    /// page plays as it is.
+    fn retry_start(
+        &mut self,
+        pending: Vec<Track>,
+        origin: Origin,
+        target: RecommendationTarget,
+        delay: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let start = self.starts;
+        let generation = self.queue.read(cx).station_generation();
+        let mut allow_pending = self.allow_pending.subscribe();
+        self.start_classification = Some(cx.spawn(async move |this, cx| {
+            let wait = cx.background_executor().timer(delay);
+            // letting music videos in plays the page at once
+            tokio::select! {
+                biased;
+                _ = allow_pending.changed() => {}
+                _ = wait => {}
+            }
+            this.update(cx, |this, cx| {
+                this.start_classification = None;
+                if this.starts != start {
+                    return;
+                }
+                if this.queue.read(cx).station_generation() != generation {
+                    return this.resume_after_lookup(cx);
+                }
+                match (this.include_music_videos, target) {
+                    (
+                        true,
+                        RecommendationTarget::Start {
+                            next,
+                            shuffled,
+                            dry,
+                            ..
+                        },
+                    ) => this.arrive(origin, pending, next, shuffled, dry, cx),
+                    (_, target) => this.resolve_pending(pending, &origin, target, cx),
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Drops the station the queue was playing, continuation and fetch alike, once the queue
@@ -4030,7 +4080,7 @@ impl Playback {
                     return;
                 }
                 let (mut songs, unanswered) = match (this.include_music_videos, resolved) {
-                    (true, _) => (pending, false),
+                    (true, _) => (pending.clone(), false),
                     (false, Some(resolved)) => (resolved.songs, resolved.unanswered),
                     // A second toggle restored filtering before this callback ran.
                     (false, None) => return this.resolve_pending(pending, &origin, target, cx),
@@ -4042,8 +4092,27 @@ impl Playback {
                     next,
                     shuffled,
                     dry,
+                    unanswered: tries,
                 } = target
                 {
+                    if songs.is_empty() && unanswered {
+                        // Not knowing is not running dry: wait and ask about the same page again.
+                        let Some(delay) = station::start_unanswered_retry(tries) else {
+                            log::warn!("playback: the radio's first page stayed unanswered");
+                            return this.continue_start(origin, next, shuffled, dry, cx);
+                        };
+                        log::info!(
+                            "playback: no verdict for the radio's first page, asking again in {}s",
+                            delay.as_secs()
+                        );
+                        let target = RecommendationTarget::Start {
+                            next,
+                            shuffled,
+                            dry,
+                            unanswered: tries + 1,
+                        };
+                        return this.retry_start(pending, origin, target, delay, cx);
+                    }
                     if songs.is_empty() {
                         return this.continue_start(origin, next, shuffled, dry, cx);
                     }
@@ -5596,7 +5665,8 @@ impl Playback {
     }
 
     /// Replaces the active sleep request, dropping its timer task when cancelled or superseded.
-    /// A timer that runs out while music plays pauses it and says so on a toast.
+    /// A timer that runs out while music plays pauses it and says so on a toast, and calls off
+    /// a start still on its way.
     pub fn set_sleep(&mut self, sleep: Option<Sleep>, cx: &mut Context<Self>) {
         if sleep == Some(Sleep::EndOfTrack) {
             self.unline();
@@ -5610,6 +5680,8 @@ impl Playback {
                     if this.wants_playing() {
                         Toasts::show(Outcome::Info, "toast-sleep-ended", cx);
                     }
+                    // a start still on its way would play once it lands
+                    this.cancel_collection_start(cx);
                     this.pause(cx);
                     cx.notify();
                 })
@@ -5629,7 +5701,8 @@ impl Playback {
         self.sleep_task = None;
         self.intent = Intent::Pause;
         self.pressed = Some(Instant::now());
-        self.fetch = None;
+        // a start still on its way would play once it lands
+        self.cancel_collection_start(cx);
         let Some(track) = self.playable_next(cx) else {
             // A pending radio page must not wake playback after the timer expires.
             self.leave_station();
