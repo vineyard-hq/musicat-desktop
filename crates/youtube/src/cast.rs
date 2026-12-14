@@ -18,11 +18,11 @@ use music::connect::{
 };
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::googlecast::{self, Channel, Found, Seen};
-use crate::lounge::{Account, Ended, Lounge, Screen};
+use crate::lounge::{Account, Ended, Held, Lounge, Screen, TURN, Turn};
 
 /// The YouTube receiver of a device with a screen, then the YouTube Music receiver a speaker
 /// runs instead, in the order a device is asked about them. Each names the theme a remote binds
@@ -71,7 +71,7 @@ pub(crate) fn start(remote: String, account: Option<Account>) -> Arc<Connect> {
         casts: Mutex::new(HashMap::new()),
         asked: Mutex::new(HashMap::new()),
         probes: AtomicU64::new(0),
-        term: RwLock::new(Term::default()),
+        term: Arc::new(RwLock::new(Term::default())),
     });
     tokio::spawn(
         Worker {
@@ -105,7 +105,7 @@ struct Shared {
     /// a screen's queue acts only if playback has not moved since it was asked. A move takes it
     /// for writing, so it waits briefly for a queued command already on its way to a screen, and
     /// every queued command asked before the move is dropped when its turn comes.
-    term: RwLock<Term>,
+    term: Arc<RwLock<Term>>,
 }
 
 /// The moves of playback asked for so far, which a queued command is checked against before it
@@ -350,9 +350,10 @@ async fn leave_ordered(
 /// Runs a command that waited in the queue of `screen`, unless playback moved since it was
 /// asked. One that `leaves` the screen ends the term first, so nothing queued after it acts on the
 /// screen. Any other holds the term while it is sent, for at most [`HOLD`], so a move waits for
-/// it to arrive rather than overtake it.
+/// it to arrive rather than overtake it. A resend on a session bound again lets go of the term
+/// while it binds and checks it once more.
 async fn act(shared: &Shared, screen: &str, asked: Asked, leaves: bool) {
-    let Asked { mut action, moves } = asked;
+    let Asked { action, moves } = asked;
     let result = match leaves {
         true => {
             let mut term = shared.term.write().await;
@@ -365,16 +366,23 @@ async fn act(shared: &Shared, screen: &str, asked: Asked, leaves: bool) {
             action.await
         }
         false => {
-            let term = shared.term.read().await;
+            let term = shared.term.clone().read_owned().await;
             if !term.holds(screen, moves, false) {
                 log::info!("youtube: playback moved off {screen} before a queued command");
                 return;
             }
+            let hold = Arc::new(Hold {
+                term: shared.term.clone(),
+                screen: screen.to_owned(),
+                moves,
+                held: Mutex::new(Some(term)),
+            });
+            let mut action = std::pin::pin!(TURN.scope(hold.clone(), action));
             match tokio::time::timeout(HOLD, &mut action).await {
                 Ok(result) => result,
                 // the screen is binding again, which a move need not wait out
                 Err(_) => {
-                    drop(term);
+                    hold.release();
                     action.await
                 }
             }
@@ -382,6 +390,30 @@ async fn act(shared: &Shared, screen: &str, asked: Asked, leaves: bool) {
     };
     if let Err(error) = result {
         log::warn!("youtube: queued control failed: {error:#}");
+    }
+}
+
+/// A queued command's hold on the term while it is sent, which it lets go of while the screen
+/// binds again and takes back before the resend.
+struct Hold {
+    term: Arc<RwLock<Term>>,
+    screen: String,
+    moves: u64,
+    held: Mutex<Option<OwnedRwLockReadGuard<Term>>>,
+}
+
+impl Turn for Hold {
+    fn release(&self) {
+        lock(&self.held).take();
+    }
+
+    fn again(&self) -> BoxFuture<'static, Option<Held>> {
+        let (term, screen, moves) = (self.term.clone(), self.screen.clone(), self.moves);
+        Box::pin(async move {
+            let term = term.read_owned().await;
+            term.holds(&screen, moves, false)
+                .then(|| Box::new(term) as Held)
+        })
     }
 }
 
@@ -1306,7 +1338,7 @@ mod tests {
             casts: Mutex::new(HashMap::from([("tv-1".to_owned(), cast)])),
             asked: Mutex::new(HashMap::new()),
             probes: AtomicU64::new(0),
-            term: RwLock::new(Term::default()),
+            term: Arc::new(RwLock::new(Term::default())),
         })
     }
 
@@ -1564,6 +1596,79 @@ mod tests {
         collect_outcomes(outcomes).await;
         drain(&shared).await;
         assert_eq!(*lock(&sent), ["u1"]);
+    }
+
+    /// Runs `action` as tv-1's queued command asked now, the way the screen's queue does.
+    async fn queued(
+        shared: &Arc<Shared>,
+        action: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> JoinHandle<()> {
+        let asked = Asked {
+            action: Box::pin(action),
+            moves: shared.term.read().await.moves,
+        };
+        let shared = shared.clone();
+        tokio::spawn(async move { act(&shared, "tv-1", asked, false).await })
+    }
+
+    #[tokio::test]
+    async fn a_command_resent_after_playback_moved_is_dropped() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shared = test_shared(&["seed"], None);
+        let (binding, bind) = oneshot::channel();
+        let (rebound, rebinding) = oneshot::channel::<()>();
+        let acting = queued(&shared, {
+            let sent = sent.clone();
+            // the session ran out, so the screen binds again before the command is resent
+            crate::lounge::resend(
+                async move {
+                    binding.send(()).ok();
+                    rebinding.await.ok();
+                    Ok(())
+                },
+                async move {
+                    lock(&sent).push("play");
+                    Ok(())
+                },
+            )
+        })
+        .await;
+        bind.await.unwrap();
+        // a transfer to another screen, which pauses this one, does not wait for the binding
+        shared.term.write().await.end();
+        rebound.send(()).unwrap();
+        acting.await.unwrap();
+        assert!(lock(&sent).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_waits_for_a_resend_that_outlasts_the_hold() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shared = test_shared(&["seed"], None);
+        let (arrived, arriving) = oneshot::channel::<()>();
+        let acting = queued(&shared, {
+            let sent = sent.clone();
+            crate::lounge::resend(async { Ok(()) }, async move {
+                lock(&sent).push("play");
+                arriving.await.ok();
+                Ok(())
+            })
+        })
+        .await;
+        tokio::time::sleep(HOLD + Duration::from_secs(1)).await;
+        let moving = tokio::spawn({
+            let (shared, sent) = (shared.clone(), sent.clone());
+            async move {
+                shared.term.write().await.end();
+                lock(&sent).push("move");
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*lock(&sent), ["play"]);
+        arrived.send(()).unwrap();
+        acting.await.unwrap();
+        moving.await.unwrap();
+        assert_eq!(*lock(&sent), ["play", "move"]);
     }
 
     #[tokio::test]
