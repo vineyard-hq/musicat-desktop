@@ -1217,6 +1217,8 @@ impl Search {
             self.following = Some(cx.observe(&source, |this, source, cx| {
                 this.keep_following(source, cx);
             }));
+            // Enter can land after the last preview but before the final category.
+            self.keep_following(source, cx);
             return true;
         }
 

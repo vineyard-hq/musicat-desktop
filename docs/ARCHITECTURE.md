@@ -29,7 +29,7 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
    only, so artists, albums and playlists come from YouTube Music and the library, and a
    SoundCloud song never adds its uploader or a single as a card of its own. Its credits
    still open the uploader. Both views include SoundCloud songs if they answer by
-   the time YouTube Music finishes, and wait for them only if YouTube Music has no matches.
+   the time YouTube Music finishes, and wait for them only if YouTube Music has no songs.
    Typing asks after a 150 ms pause. Enter takes over the quick search's request for the same
    query instead of sending another, and a complete answer is reused from memory for five
    minutes, for the same signed-in client only, and forgotten on sign-out.

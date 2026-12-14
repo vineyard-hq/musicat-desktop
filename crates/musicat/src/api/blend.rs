@@ -13,7 +13,7 @@ use anyhow::Result;
 use music::{Found, Track};
 
 /// Include the guest songs if they are ready by the time the primary catalogue answers.
-/// Only wait longer when the primary returned no matches or failed altogether.
+/// Wait for the guest whenever the primary has no songs, even if other categories matched.
 pub(super) async fn interactive(
     query: &str,
     primary: impl Future<Output = Found>,
@@ -24,11 +24,7 @@ pub(super) async fn interactive(
         biased;
         extra = &mut guest => merge(query, primary.await, extra),
         found = &mut primary => {
-            if found.tracks.as_ref().is_ok_and(|rows| !rows.is_empty())
-                || found.artists.as_ref().is_ok_and(|rows| !rows.is_empty())
-                || found.albums.as_ref().is_ok_and(|rows| !rows.is_empty())
-                || found.playlists.as_ref().is_ok_and(|rows| !rows.is_empty())
-            {
+            if found.tracks.as_ref().is_ok_and(|rows| !rows.is_empty()) {
                 return found;
             }
             merge(query, found, guest.await)
@@ -228,7 +224,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interactive_search_never_waits_for_guest_when_primary_has_matches() {
+    async fn interactive_search_never_waits_for_guest_when_primary_has_songs() {
         let primary = async { tracks_only(vec![yt_track("yt", "Song", "Artist", 180)]) };
         let result = tokio::time::timeout(
             Duration::from_secs(1),
@@ -237,6 +233,28 @@ mod tests {
         .await
         .expect("a stalled guest held up the primary answer");
         assert_eq!(result.tracks.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interactive_search_keeps_guest_songs_when_only_an_artist_matched() {
+        let primary = Found {
+            artists: Ok(vec![SavedArtist {
+                id: ItemId::provider("yt-artist"),
+                name: "Artist".into(),
+                ..SavedArtist::default()
+            }]),
+            ..tracks_only(Vec::new())
+        };
+        let result = interactive("artist", async { primary }, async {
+            tokio::task::yield_now().await;
+            Ok(vec![sc_track("sc", "Song", "Artist", 180)])
+        })
+        .await;
+        assert_eq!(result.artists.unwrap()[0].id, ItemId::provider("yt-artist"));
+        assert_eq!(
+            result.tracks.unwrap()[0].id,
+            Some(TrackId::outside("soundcloud", "sc"))
+        );
     }
 
     #[tokio::test]
