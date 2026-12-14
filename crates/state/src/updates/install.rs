@@ -28,24 +28,24 @@ const CASKROOMS: [&str; 4] = [
     "/usr/local/Caskroom/sonora-nightly",
 ];
 
-/// How this copy of Sonora was installed, which decides whether it may replace itself.
+/// How this copy of Musicat was installed, which decides whether it may replace itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Install {
     /// The Windows installer, which upgrades the install in place.
     #[cfg(target_os = "windows")]
     Setup,
-    /// An app bundle Sonora can write beside, outside Homebrew and the Nix store.
+    /// An app bundle Musicat can write beside, outside Homebrew and the Nix store.
     #[cfg(target_os = "macos")]
     Bundle(PathBuf),
     /// An AppImage, replaced file for file.
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     AppImage(PathBuf),
-    /// A package manager or a portable copy, either of which Sonora leaves alone.
+    /// A package manager or a portable copy, either of which Musicat leaves alone.
     Managed,
 }
 
 impl Install {
-    /// Works out how Sonora was installed, once per run.
+    /// Works out how Musicat was installed, once per run.
     pub(super) fn current() -> &'static Self {
         static CURRENT: OnceLock<Install> = OnceLock::new();
         CURRENT.get_or_init(detect)
@@ -89,7 +89,7 @@ impl Install {
 
     /// Puts a prepared update in place of the running copy and arranges for the new one to
     /// start once this process has quit, which the caller does right after. On Windows the
-    /// installer does both, and asks for elevation when Sonora was installed for all users.
+    /// installer does both, and asks for elevation when Musicat was installed for all users.
     pub(super) fn swap(&self, prepared: &Path) -> Result<()> {
         match self {
             #[cfg(target_os = "windows")]
@@ -142,7 +142,7 @@ fn detect() -> Install {
     }
 }
 
-/// A bundle counts when Sonora runs from its own `.app` in a folder it can write to. Homebrew's,
+/// A bundle counts when Musicat runs from its own `.app` in a folder it can write to. Homebrew's,
 /// one in the Nix store, one still on the disk image and one macOS translocated are left alone.
 #[cfg(target_os = "macos")]
 fn detect() -> Install {
@@ -195,7 +195,7 @@ fn writable(folder: &Path) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
 }
 
-/// Runs the Inno Setup installer silently. It waits for Sonora to quit, upgrades it and starts
+/// Runs the Inno Setup installer silently. It waits for Musicat to quit, upgrades it and starts
 /// it again. It is told which install to upgrade, since left to itself it picks whichever
 /// earlier install it finds first. An install for all users makes the installer ask for
 /// elevation.
@@ -247,7 +247,7 @@ fn for_everyone() -> bool {
     shared || !writable(&folder)
 }
 
-/// The folder the installer recorded for Sonora under `root`, read from its uninstall entry.
+/// The folder the installer recorded for Musicat under `root`, read from its uninstall entry.
 #[cfg(target_os = "windows")]
 fn install_location(root: windows_sys::Win32::System::Registry::HKEY) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};

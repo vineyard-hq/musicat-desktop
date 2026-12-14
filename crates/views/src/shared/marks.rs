@@ -1,4 +1,4 @@
-//! The marks of the services Sonora signs in to, read once from the slug or id that names them.
+//! The marks of the services Musicat signs in to, read once from the slug or id that names them.
 
 use gpui::{App, Hsla, rgb};
 use ui::ActiveTheme as _;

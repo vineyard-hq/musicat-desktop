@@ -14,7 +14,7 @@ use ui::{ActiveTheme as _, Copy, Cut, Look, Paste, SelectAll, Theme};
 /// How far one font size shortcut moves the size, the same step as the buttons in Settings.
 const FONT_STEP: f32 = 1.;
 
-/// Present while a tray click closes the window, so Sonora stays in the tray even with close to
+/// Present while a tray click closes the window, so Musicat stays in the tray even with close to
 /// tray turned off.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct HidingToTray;
@@ -70,7 +70,7 @@ pub fn guard_window_close(window: &Window, cx: &App) {
     window.on_window_should_close(cx, |_, cx| should_close_window(cx));
 }
 
-/// Closes the window into the tray. Sonora keeps running whatever the close to tray setting says,
+/// Closes the window into the tray. Musicat keeps running whatever the close to tray setting says,
 /// since the tray it was hidden from brings it back.
 #[cfg(target_os = "linux")]
 pub fn hide_to_tray(cx: &mut App) {
@@ -231,7 +231,7 @@ fn bind_keys(cx: &mut App) {
 }
 
 /// The menu bar. Only macOS draws one, so only macOS gets the Edit and Window menus and the
-/// application-menu items Cocoa users expect; the other platforms keep the one Sonora menu.
+/// application-menu items Cocoa users expect; the other platforms keep the one Musicat menu.
 fn menus() -> Vec<Menu> {
     let app = match cfg!(target_os = "macos") {
         true => vec![

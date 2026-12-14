@@ -53,7 +53,7 @@ fn main() -> ExitCode {
     if let Some(code) = webview::probed() {
         exit(code);
     }
-    // A command for the running Sonora is sent and answered here, without a log file, a
+    // A command for the running Musicat is sent and answered here, without a log file, a
     // runtime or a window. Older macOS adds a `-psn_` argument to a Finder launch.
     let args = std::env::args_os()
         .filter(|arg| !arg.to_string_lossy().starts_with("-psn_"))
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         single::Instance::Running => return ExitCode::SUCCESS,
         single::Instance::Failed => exit(1),
     };
-    // Only the instance that owns the socket may replace Sonora, never a hand-off to one that runs.
+    // Only the instance that owns the socket may replace Musicat, never a hand-off to one that runs.
     if state::start_staged(!args.is_empty()) {
         return ExitCode::SUCCESS;
     }
@@ -608,10 +608,10 @@ fn platform_handle(window: &gpui::Window) -> Option<*mut std::ffi::c_void> {
 }
 
 // DWM draws the caption buttons behind the client area, where an opaque window hides them
-// and a transparent or blurred one shows them beside Sonora's own. They come with
+// and a transparent or blurred one shows them beside Musicat's own. They come with
 // `WS_SYSMENU`, so that is the style to drop: `WS_CAPTION` has to stay, because DWM only
 // animates minimize, restore and close on a window that carries it. Alt+F4 and the taskbar
-// still close the window; only the Alt+Space menu goes, and Sonora's title bar has no use
+// still close the window; only the Alt+Space menu goes, and Musicat's title bar has no use
 // for it.
 #[cfg(target_os = "windows")]
 fn hide_system_caption(handle: *mut std::ffi::c_void) {

@@ -517,7 +517,7 @@ impl Devices {
         self.people.get(id).cloned()
     }
 
-    /// Whether Sonora itself is registered as a transfer target.
+    /// Whether Musicat itself is registered as a transfer target.
     pub fn can_transfer_here(&self) -> bool {
         self.mode == Mode::Publish
     }

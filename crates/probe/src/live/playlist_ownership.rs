@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use music::{MusicApi, MusicProvider, Playlist, ProviderSession};
 use youtube::YouTubeProvider;
 
-const NAME: &str = "Sonora live ownership test - safe to delete";
+const NAME: &str = "Musicat live ownership test - safe to delete";
 const QUERY: &str = "Rick Astley Never Gonna Give You Up";
 const VERIFY_ATTEMPTS: usize = 30;
 
@@ -88,7 +88,7 @@ async fn connected(provider: &dyn MusicProvider) -> Result<ProviderSession> {
     let session = provider
         .restore()
         .await?
-        .with_context(|| format!("{} has no stored Sonora session", provider.name()))?;
+        .with_context(|| format!("{} has no stored Musicat session", provider.name()))?;
     if !session.authenticated {
         bail!(
             "{} restored a guest session, not an account",

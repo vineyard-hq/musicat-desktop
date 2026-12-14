@@ -418,7 +418,7 @@ settings-rescan-tooltip = Vuelve a escanear toda la biblioteca
 settings-scan-walking = Escaneando…
 settings-scan-done = Listo en { $seconds } s
 settings-version = Versión
-settings-version-detail = La compilación de sonora que estás usando
+settings-version-detail = La compilación de Musicat que estás usando
 
 # A nightly's version followed by the shortened hash of the commit it was built from.
 settings-version-commit = { $version } ({ $commit })
@@ -435,7 +435,7 @@ settings-team-others = { $count ->
     [one] y { $count } colaborador más
    *[other] y { $count } colaboradores más
 }
-settings-notice = Copyright © 2026 Sonora Contributors. Sonora se distribuye sin ninguna garantía. Es software libre y puedes redistribuirlo según los términos de la Licencia Pública General de GNU, versión 3 o posterior. Sonora es un cliente no oficial.
+settings-notice = Copyright © 2026 Sonora Contributors. Musicat se distribuye sin ninguna garantía. Es software libre y puedes redistribuirlo según los términos de la Licencia Pública General de GNU, versión 3 o posterior. Musicat es un cliente no oficial.
 
 # themes
 theme-system = Sistema
@@ -464,22 +464,22 @@ pace-slow = Lenta
 pace-base = Estándar
 pace-quick = Rápida
 
-update-available = Ya está disponible Sonora { $version }
+update-available = Ya está disponible Musicat { $version }
 update-detail = Estás en la versión { $running }. Mira qué ha cambiado o actualiza ahora.
-update-detail-notes = Estás en la versión { $running }. Mira qué ha cambiado y luego actualiza Sonora igual que lo instalaste.
+update-detail-notes = Estás en la versión { $running }. Mira qué ha cambiado y luego actualiza Musicat igual que lo instalaste.
 update-notes = Novedades
 update-now = Actualizar
 update-failed = No se pudo instalar la actualización. Inténtalo de nuevo desde la página de versiones.
-update-ready = Sonora { $version } está listo
-update-ready-detail = Estás en la versión { $running }. La nueva versión se instala la próxima vez que se inicie Sonora, o reinicia ahora para cambiar de inmediato.
+update-ready = Musicat { $version } está listo
+update-ready-detail = Estás en la versión { $running }. La nueva versión se instala la próxima vez que se inicie Musicat, o reinicia ahora para cambiar de inmediato.
 update-restart = Reiniciar ahora
 update-never = No buscar actualizaciones
 update-checking = Buscando actualizaciones…
-update-latest = Sonora { $name } es la versión más reciente
+update-latest = Musicat { $name } es la versión más reciente
 update-check-failed = No se pudieron buscar actualizaciones
 update-managed = Tu gestor de paquetes mantiene esta compilación al día
-update-downloading = Descargando Sonora { $name }…
-update-fetching-detail = Sonora se reiniciará cuando termine la descarga.
+update-downloading = Descargando Musicat { $name }…
+update-fetching-detail = Musicat se reiniciará cuando termine la descarga.
 notice-never = No volver a mostrar
 requirement-audio-bridge-title = Musicat no puede conectar con tu servidor de sonido
 requirement-audio-bridge = { $server ->
@@ -492,18 +492,18 @@ requirement-web-engine-title = El inicio de sesión en el navegador no está dis
 requirement-web-engine = Instala webkit2gtk-4.1 para iniciar sesión en YouTube Music en una ventana del navegador. Mientras tanto, pega tus cookies.
 requirement-help = Qué instalar
 settings-check-updates = Buscar actualizaciones
-settings-check-updates-detail = Pregunta a GitHub al iniciar y cada pocas horas si hay una versión más reciente. Sonora la instala por su cuenta, salvo que un gestor de paquetes la mantenga actualizada, en cuyo caso te muestra qué ha cambiado
+settings-check-updates-detail = Pregunta a GitHub al iniciar y cada pocas horas si hay una versión más reciente. Musicat la instala por su cuenta, salvo que un gestor de paquetes la mantenga actualizada, en cuyo caso te muestra qué ha cambiado
 settings-auto-check = Buscar actualizaciones automáticamente
-settings-version-title = Sonora { $version }
+settings-version-title = Musicat { $version }
 settings-update-status-checking = Buscando actualizaciones…
-settings-update-status-found = Ya está disponible Sonora { $version }
-settings-update-status-ready = Sonora { $version } se instalará la próxima vez que se inicie Sonora
+settings-update-status-found = Ya está disponible Musicat { $version }
+settings-update-status-ready = Musicat { $version } se instalará la próxima vez que se inicie Musicat
 settings-update-status-managed = Tu gestor de paquetes mantiene esta compilación al día
-settings-update-status-failed = No se pudo conectar con GitHub la última vez que Sonora lo comprobó
+settings-update-status-failed = No se pudo conectar con GitHub la última vez que Musicat lo comprobó
 settings-update-status-latest = Al día · { $when }
 settings-update-status-never = Aún no se ha comprobado
 settings-auto-update = Instalar actualizaciones automáticamente
-settings-auto-update-detail = Descarga la nueva versión en segundo plano y la instala la próxima vez que se inicie Sonora. Si se desactiva, Sonora solo la ofrece
+settings-auto-update-detail = Descarga la nueva versión en segundo plano y la instala la próxima vez que se inicie Musicat. Si se desactiva, Musicat solo la ofrece
 settings-update-channel = Canal de versiones
 settings-update-channel-detail = Estable sigue las versiones publicadas. Nightly sigue la compilación de main que se genera cada noche, que recibe los cambios antes y se ha probado menos
 update-channel-stable = Estable

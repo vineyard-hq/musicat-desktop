@@ -1,4 +1,4 @@
-//! Which output device Sonora plays on, and what the stream on it runs at. Every engine mixes into
+//! Which output device Musicat plays on, and what the stream on it runs at. Every engine mixes into
 //! one stream on the chosen device, or on the system's default when none is chosen or the chosen
 //! one is not connected. A device picked in settings is opened first, with `open`; only once it
 //! opens does `choose_device` make it the one to play on, and the engines are restarted onto it.
@@ -22,7 +22,7 @@
 //! device go.
 //!
 //! Windows lists every device a second time under "Direct to hardware" too. Playing on one opens
-//! it in WASAPI's exclusive mode, through Sonora's own stream in `output_wasapi`, since cpal only
+//! it in WASAPI's exclusive mode, through Musicat's own stream in `output_wasapi`, since cpal only
 //! opens shared ones. There the stream is the hold: it reopens at each track's rate, and another
 //! app can take the device in between. A device another app plays on cannot be taken, so the
 //! stream opens shared on it instead and `hold_failure` says why.
@@ -115,7 +115,7 @@ const DIRECT: &str = "direct:";
 const DIRECT_COPIES: bool = cfg!(any(target_os = "macos", windows));
 
 /// How long a device that is in use is tried again before it is opened shared, since a stream of
-/// Sonora's own on it may still be closing.
+/// Musicat's own on it may still be closing.
 #[cfg(windows)]
 const EXCLUSIVE_WAIT: Duration = Duration::from_secs(1);
 
@@ -156,8 +156,8 @@ pub struct DeviceOption {
 
     /// Whether it is played on directly, for bit-perfect output: a sound card's own device,
     /// opened past the sound server, or on macOS and Windows a device's second listing, which
-    /// Sonora takes from every other app with hog mode or WASAPI's exclusive mode. Nothing else
-    /// can play on it while Sonora holds it, and on Linux it does not open while the server does.
+    /// Musicat takes from every other app with hog mode or WASAPI's exclusive mode. Nothing else
+    /// can play on it while Musicat holds it, and on Linux it does not open while the server does.
     pub direct: bool,
 
     /// What the sound server says of the sink, for one of its own outputs.
@@ -223,7 +223,7 @@ pub struct Failure {
     pub saved: bool,
 }
 
-/// How a program that plays on its own, such as Soloist, is pointed at one of Sonora's devices.
+/// How a program that plays on its own, such as Soloist, is pointed at one of Musicat's devices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     /// A sound server's sink by name, which a PulseAudio client takes from `PULSE_SINK`.
@@ -239,12 +239,12 @@ pub enum Server {
     PulseAudio,
 }
 
-/// The device Sonora holds when a direct device is chosen, and why a hold or a rate went wrong. The
+/// The device Musicat holds when a direct device is chosen, and why a hold or a rate went wrong. The
 /// hold is the chosen device's, never the system default's, which can change under it. Only macOS
 /// holds a device apart from its stream. On Windows the exclusive stream holds it, and `taken`
 /// says why the last one would not open.
 struct Hold {
-    /// The chosen device while Sonora has it to itself.
+    /// The chosen device while Musicat has it to itself.
     hog: Option<Hog>,
     /// Why the chosen device could not be taken the last time it was tried.
     taken: Option<String>,
@@ -387,7 +387,7 @@ impl DeviceSelection {
 /// open while this is held, so the engines join it rather than opening the device again.
 pub struct Opened {
     /// Only held, never read: it keeps a strong reference to the stream so it stays open. It is
-    /// `None` when the device was not opened ahead, as on Windows when a stream of Sonora's own
+    /// `None` when the device was not opened ahead, as on Windows when a stream of Musicat's own
     /// plays on it in the other mode, exclusive or shared, which has to close first.
     _device: Option<Arc<Device>>,
 }
@@ -406,14 +406,14 @@ pub struct DeviceInfo {
     /// channels, and integer samples wrap past full scale where floats clip.
     pub format: Format,
 
-    /// The buffer Sonora asks the device for, in frames.
+    /// The buffer Musicat asks the device for, in frames.
     pub buffer: u32,
 
     /// The rates `choose_rate` can open the device at, lowest first, the format's among them.
     /// Only that one where the system sets the rate itself.
     pub rates: Vec<u32>,
 
-    /// Whether the device is opened directly: a sound card's own device on Linux, a device Sonora
+    /// Whether the device is opened directly: a sound card's own device on Linux, a device Musicat
     /// holds on macOS, or one open exclusively on Windows. Only such a device is switched to the
     /// rate of each track.
     pub direct: bool,
@@ -459,7 +459,7 @@ struct Device {
     activity: Mutex<Activity>,
 }
 
-/// A stream on an output device: rodio's handle on a cpal stream, or on Windows Sonora's own
+/// A stream on an output device: rodio's handle on a cpal stream, or on Windows Musicat's own
 /// exclusive one.
 enum Stream {
     Shared(MixerDeviceSink),
@@ -619,7 +619,7 @@ impl Device {
     }
 
     /// Opens the device at the rate chosen in settings when it offers it, otherwise at the rate
-    /// it runs at, so nothing between here and the hardware converts what Sonora plays. With
+    /// it runs at, so nothing between here and the hardware converts what Musicat plays. With
     /// `exclusive` set it takes the device from every other app.
     fn open(device: cpal::Device, id: String, exclusive: bool) -> Result<Self> {
         let (wanted, chosen) = {
@@ -1138,7 +1138,7 @@ pub fn open(id: Option<&str>) -> Result<Opened> {
             .context("the device is not connected")?;
     }
     // on Windows a device's exclusive and shared streams shut each other out, so a stream of
-    // Sonora's own on it in the other mode has to close first, which it does once it is chosen
+    // Musicat's own on it in the other mode has to close first, which it does once it is chosen
     let exclusive = cfg!(windows) && direct.is_some();
     if cfg!(windows) && cpal_ident(&device).is_some_and(|id| open_in_other_mode(&id, exclusive)) {
         return Ok(Opened { _device: None });
@@ -1160,7 +1160,7 @@ pub fn choose_device(id: Option<String>) {
     announce_device_changes();
 }
 
-/// How another program reaches the device chosen in settings, or `None` while Sonora follows the
+/// How another program reaches the device chosen in settings, or `None` while Musicat follows the
 /// system's default, the device is not connected or nothing outside can share it. Asks the
 /// system, so call it off the UI thread.
 pub fn chosen_route() -> Option<Route> {
@@ -1258,7 +1258,7 @@ fn sync_hold_in_background() {
     thread::spawn(sync_hold);
 }
 
-/// Makes what Sonora holds the chosen device when that is a direct one, and nothing otherwise. A
+/// Makes what Musicat holds the chosen device when that is a direct one, and nothing otherwise. A
 /// device already held is kept, so this costs nothing when nothing changed. A device that is not
 /// connected is not an error: it is taken once it is. Only macOS holds a device, since on Linux
 /// opening a direct device is what keeps the sound server off it.
@@ -1340,7 +1340,7 @@ fn held_rates(current: u32) -> Option<Vec<u32>> {
 }
 
 /// Whether the device with cpal id `id` is played on directly: it is the chosen one, it is a
-/// direct device, and where that takes a hold, Sonora has it. On Windows only an exclusive stream
+/// direct device, and where that takes a hold, Musicat has it. On Windows only an exclusive stream
 /// plays directly, and it says so itself.
 fn played_directly(id: &str) -> bool {
     if cfg!(windows) {
@@ -1378,7 +1378,7 @@ fn set_hold_failure(failure: Option<String>) {
     }
 }
 
-/// Whether a stream of Sonora's own is open on the device with cpal id `id` exclusively when
+/// Whether a stream of Musicat's own is open on the device with cpal id `id` exclusively when
 /// `exclusive` is not set, or shared when it is.
 fn open_in_other_mode(id: &str, exclusive: bool) -> bool {
     // the lock is let go before the stream, whose drop can wait on the device
@@ -1482,7 +1482,7 @@ pub fn choose_rate(rate: Option<u32>) {
 }
 
 /// Has the stream on the device run at the rate now wanted: the track's while following tracks,
-/// otherwise the one chosen in settings. A device Sonora holds is set to it, and its stream
+/// otherwise the one chosen in settings. A device Musicat holds is set to it, and its stream
 /// follows once the device has. Any other is reopened at it, where it offers it. With no rate
 /// wanted a held device goes back to the rate it had before it was taken.
 fn reopen_at_wanted() {
@@ -1592,7 +1592,7 @@ pub fn system_audio_settings_uri(device: Option<&str>) -> Option<String> {
     }
 }
 
-/// Picks the device Sonora should play on right now.
+/// Picks the device Musicat should play on right now.
 ///
 /// 1. The device chosen in settings, if one is chosen, it is connected, and it has not failed to
 ///    open.
@@ -1691,7 +1691,7 @@ pub fn output_key(device: &str, port: Option<&Port>) -> String {
     }
 }
 
-/// The key an output saved by an older Sonora goes by now, or `None` when `key` is current.
+/// The key an output saved by an older Musicat goes by now, or `None` when `key` is current.
 /// Device rules once keyed a sound server's sink by its bare name, which cpal now puts behind its
 /// `pulseaudio` host.
 #[cfg(target_os = "linux")]
@@ -1703,7 +1703,7 @@ pub fn upgrade_output_key(key: &str) -> Option<String> {
     Some(format!("{}:{key}", cpal::HostId::PulseAudio))
 }
 
-/// The key an output saved by an older Sonora goes by now. Every key is current here, since only
+/// The key an output saved by an older Musicat goes by now. Every key is current here, since only
 /// Linux ever keyed a sound server's sink.
 #[cfg(not(target_os = "linux"))]
 pub fn upgrade_output_key(_key: &str) -> Option<String> {
@@ -1738,14 +1738,14 @@ fn forget_gone(host: &cpal::Host) {
     }
 }
 
-/// The host Sonora plays through. On Windows the calling thread joins COM's multithreaded
+/// The host Musicat plays through. On Windows the calling thread joins COM's multithreaded
 /// apartment first and stays in it until it exits.
 #[cfg(not(target_os = "linux"))]
 fn host() -> cpal::Host {
     // Every cpal call goes through here first, so a thread joins the multithreaded apartment
     // before cpal would put it in a single-threaded one. From a single-threaded apartment WASAPI
     // now and then fails to open the default device just after the system switches it, with
-    // `RPC_E_CHANGED_MODE`. A bare cpal program does not hit that, so something else in Sonora
+    // `RPC_E_CHANGED_MODE`. A bare cpal program does not hit that, so something else in Musicat
     // that uses COM plays a part, but from the multithreaded apartment the new default opens
     // every time. A thread already in an apartment, such as the UI thread, stays in it.
     #[cfg(windows)]
@@ -1810,7 +1810,7 @@ fn find_device(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
     host.device_by_id(&id)
 }
 
-/// The id Sonora saves for `device`, or `None` when cpal cannot read one. It is cpal's id, with an
+/// The id Musicat saves for `device`, or `None` when cpal cannot read one. It is cpal's id, with an
 /// ALSA sound card named rather than numbered, since the numbers change as cards come and go.
 fn cpal_ident(device: &cpal::Device) -> Option<String> {
     let id = device.id().ok()?;
@@ -2013,7 +2013,7 @@ impl Nudge {
     }
 }
 
-/// Whether opening a device failed because something else, perhaps a stream of Sonora's own that
+/// Whether opening a device failed because something else, perhaps a stream of Musicat's own that
 /// is still closing, holds it.
 fn is_busy(error: &anyhow::Error) -> bool {
     #[cfg(windows)]
@@ -2021,7 +2021,7 @@ fn is_busy(error: &anyhow::Error) -> bool {
         return true;
     }
     // rodio keeps cpal's error as the source of its own, which only Windows looks into, where
-    // an exclusive stream of Sonora's own can still be closing
+    // an exclusive stream of Musicat's own can still be closing
     #[cfg(windows)]
     if error.chain().any(|error| {
         error

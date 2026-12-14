@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum CommandType {
     /// Plain `sonora` or `sonora <paths|links>`: claims the instance or hands the items over.
     Launch(Vec<String>),
-    /// Answered by this process alone, whether or not Sonora runs.
+    /// Answered by this process alone, whether or not Musicat runs.
     Local(Local),
     /// Sent to the running instance, which is started first if the request allows it. The
     /// answer is printed in `Format`.
@@ -53,7 +53,7 @@ pub enum Request {
     Lyrics,
     /// Reads or changes whether the current track is a favorite. Stands for `sonora like`
     Like(Option<Switch>),
-    /// Closes the running Sonora the way its own Quit does, so it saves what it holds first.
+    /// Closes the running Musicat the way its own Quit does, so it saves what it holds first.
     /// Stands for `sonora quit`
     Quit,
 }
@@ -164,14 +164,14 @@ pub enum ProviderCommand {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionCommand {
-    /// Returns the session Sonora is in, if any. Stands for `sonora session`
+    /// Returns the session Musicat is in, if any. Stands for `sonora session`
     Status,
     /// Starts a session on the current provider. Stands for `sonora session start`
     Start,
     /// Joins the session a six-digit code names, or opens the dialog that takes one when none is
     /// given. Stands for `sonora session join [code]`
     Join(Option<String>),
-    /// Leaves the session, ending it when Sonora hosts it. Stands for `sonora session leave`
+    /// Leaves the session, ending it when Musicat hosts it. Stands for `sonora session leave`
     Leave,
 }
 
@@ -201,12 +201,12 @@ pub enum QueueCommand {
     ClearUpcoming,
 }
 
-/// Something to queue: a link of the current provider, or a file the running Sonora reads.
+/// Something to queue: a link of the current provider, or a file the running Musicat reads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Item {
     Link(String),
-    /// Always absolute, since the running Sonora sits in another folder.
+    /// Always absolute, since the running Musicat sits in another folder.
     Path(PathBuf),
     /// The best hit of this kind for a search on the current provider, the one `sonora search`
     /// lists first. It is queued alone. Stands for `sonora add -s <query>`

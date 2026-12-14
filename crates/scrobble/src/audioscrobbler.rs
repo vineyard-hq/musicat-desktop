@@ -25,7 +25,7 @@ const KEY_REFUSED: [u32; 2] = [10, 26];
 const REJECTED: [u32; 2] = [6, 7];
 
 const PAGE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n\
-    <html><body>Sonora is connected. You can close this window.</body></html>";
+    <html><body>Musicat is connected. You can close this window.</body></html>";
 
 /// Libre.fm issues no API accounts, so the key and secret its protocol still asks for are ours
 /// and constant.

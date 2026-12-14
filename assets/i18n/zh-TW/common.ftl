@@ -30,6 +30,7 @@ common-api-key = API 金鑰
 common-not-now = 稍後再說
 common-not-connected = 未連線
 common-sonora = Sonora
+common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = { $name } 的變體
 table-sorted-ascending = 遞增排列

@@ -1,5 +1,5 @@
 //! Links handed to the app from outside, by the system or on the command line, opened on the
-//! provider they belong to. Sonora's own `sonora:` links offer a theme to install, or name nothing
+//! provider they belong to. Musicat's own `sonora:` links offer a theme to install, or name nothing
 //! and only bring the window forward. Links going out are here too, when the provider's server
 //! has to make one before it can be copied.
 
@@ -57,13 +57,13 @@ impl Links {
         }
     }
 
-    /// Recognizes provider links and Sonora links without opening them or fetching short links.
+    /// Recognizes provider links and Musicat links without opening them or fetching short links.
     pub fn recognizes(&self, text: &str, cx: &App) -> bool {
         is_own_link(text) || self.session.read(cx).read_link(text).is_some()
     }
 
     /// Opens provider links, browser handoffs and theme offers, returning whether the link was handled.
-    /// A bare Sonora link opens nothing and leaves a pending link alone, since the caller raises the
+    /// A bare Musicat link opens nothing and leaves a pending link alone, since the caller raises the
     /// window. Any other recognized link cancels the previous resolution and waiting destination.
     pub fn open(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if !self.recognizes(text, cx) {
@@ -286,7 +286,7 @@ impl Links {
     }
 }
 
-/// Whether a Sonora link names nothing to open: the bare scheme, or `sonora://open` without a `url`.
+/// Whether a Musicat link names nothing to open: the bare scheme, or `sonora://open` without a `url`.
 fn is_bare_own_link(text: &str) -> bool {
     if !is_own_link(text) {
         return false;

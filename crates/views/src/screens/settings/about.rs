@@ -270,7 +270,7 @@ impl SettingsView {
             .gap_5()
             .child(img(APP_ICON).size(tile).flex_none())
             .child(
-                Label::new(t!("common-sonora"))
+                Label::new(t!("common-musicat"))
                     .title()
                     .heading("settings-about-name", 3),
             )
@@ -421,7 +421,7 @@ fn others(contributors: &Contributors, cx: &Context<SettingsView>) -> Option<imp
     Some(pill)
 }
 
-/// Notepad on Windows refuses a file that Sonora still writes to, so the button opens a copy.
+/// Notepad on Windows refuses a file that Musicat still writes to, so the button opens a copy.
 /// `File::open` shares write access, and `fs::copy` documents no share mode.
 fn snapshot(log: &Path) -> io::Result<PathBuf> {
     let copy = log.with_file_name("sonora.copy.log");

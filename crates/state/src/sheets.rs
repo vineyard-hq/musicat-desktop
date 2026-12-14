@@ -115,7 +115,7 @@ impl Sheets {
         }
     }
 
-    /// Deletes the token file of a lyrics source Sonora no longer asks, in every build. Release
+    /// Deletes the token file of a lyrics source Musicat no longer asks, in every build. Release
     /// builds also delete the old `lyrics.json` and every sheet stored by an older format, since
     /// sheets from before version 6 can hold lyrics from that source.
     pub(crate) fn migrate(&self) {

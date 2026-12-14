@@ -1,10 +1,10 @@
 //! The config an output device is opened in, and whether it still runs at the rate a stream was
-//! opened at. Sonora opens the device at the rate it really runs at and resamples every track to it
-//! with ardftsrc, so nothing between Sonora and the hardware converts it again. On Linux a rate
+//! opened at. Musicat opens the device at the rate it really runs at and resamples every track to it
+//! with ardftsrc, so nothing between Musicat and the hardware converts it again. On Linux a rate
 //! picked in settings is asked for instead, where the stream's rate reaches the hardware.
 //!
 //! On Windows the default config is the shared-mode engine's mix format. The engine invalidates a
-//! stream whose format changes, but cpal only hears of it while the stream runs, and Sonora pauses
+//! stream whose format changes, but cpal only hears of it while the stream runs, and Musicat pauses
 //! a stream nothing plays on, so the rate is watched there. On macOS the default config's rate is
 //! the hardware's nominal rate. cpal reports a change of it as an error on a stream opened on a
 //! named device, but not on one that follows the system default, so the rate is watched there too.

@@ -1,4 +1,4 @@
-//! Which of cpal's Linux hosts Sonora plays through, and what each one's device list holds. cpal
+//! Which of cpal's Linux hosts Musicat plays through, and what each one's device list holds. cpal
 //! picks PulseAudio when its socket answers, which PipeWire serves through `pipewire-pulse`, and
 //! ALSA otherwise. A sound server lists its outputs by the names the desktop shows, while ALSA
 //! lists every PCM its configuration defines.
@@ -57,7 +57,7 @@ struct ServerHost {
     listing_error: Option<cpal::Error>,
 }
 
-/// The host Sonora plays through. A PulseAudio host is made once and shared, and made again once
+/// The host Musicat plays through. A PulseAudio host is made once and shared, and made again once
 /// its connection to the server is lost, while an ALSA host is made afresh, so a server that
 /// starts later is still found.
 pub(super) fn host() -> Arc<cpal::Host> {
@@ -173,7 +173,7 @@ fn listen(heard: fn()) -> Result<()> {
         protocol::read_reply_message::<protocol::AuthReply>(&mut server, protocol::MAX_VERSION)?;
     let version = protocol::MAX_VERSION.min(auth.version);
     let mut props = protocol::Props::new();
-    props.set(protocol::Prop::ApplicationName, c"Sonora");
+    props.set(protocol::Prop::ApplicationName, c"Musicat");
     protocol::write_command_message(
         server.get_mut(),
         1,
@@ -293,7 +293,7 @@ fn client() -> Option<pulseaudio::Client> {
     if !is_server(&host()) {
         return None;
     }
-    let client = pulseaudio::Client::from_env(c"Sonora")
+    let client = pulseaudio::Client::from_env(c"Musicat")
         .inspect_err(|error| log::debug!("output: cannot reach the sound server: {error}"))
         .ok()?;
     *shared = Some(client.clone());
@@ -305,7 +305,7 @@ fn sink_id(name: &CStr) -> String {
     cpal::DeviceId::new(cpal::HostId::PulseAudio, name.to_string_lossy()).to_string()
 }
 
-/// What the server says of `sink`, in Sonora's terms.
+/// What the server says of `sink`, in Musicat's terms.
 fn of(sink: &SinkInfo) -> Sink {
     let ports: Vec<Port> = sink
         .ports

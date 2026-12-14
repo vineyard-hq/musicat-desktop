@@ -433,7 +433,7 @@ settings-rescan-tooltip = 전체 라이브러리 다시 스캔
 settings-scan-walking = 스캔 중…
 settings-scan-done = { $seconds }초 만에 완료됨
 settings-version = 버전
-settings-version-detail = 현재 실행 중인 Sonora 빌드 버전
+settings-version-detail = 현재 실행 중인 Musicat 빌드 버전
 
 # A nightly's version followed by the shortened hash of the commit it was built from.
 settings-version-commit = { $version } ({ $commit })
@@ -452,7 +452,7 @@ settings-team-others = { $count ->
 }
 # Under the team, a link to the page about how the project uses AI tools.
 settings-ai = 개발 과정에서 AI를 어떻게 사용하는지 알아보기
-settings-notice = Copyright © 2026 Sonora Contributors. Sonora는 어떠한 보증도 제공하지 않습니다. 본 프로그램은 자유 소프트웨어이며 GNU 일반 공중 사용 허가서(GPL) 버전 3 이상의 조건에 따라 재배포할 수 있습니다. Sonora는 비공식 클라이언트입니다.
+settings-notice = Copyright © 2026 Sonora Contributors. Musicat는 어떠한 보증도 제공하지 않습니다. 본 프로그램은 자유 소프트웨어이며 GNU 일반 공중 사용 허가서(GPL) 버전 3 이상의 조건에 따라 재배포할 수 있습니다. Musicat는 비공식 클라이언트입니다.
 
 # themes
 theme-system = 시스템
@@ -481,22 +481,22 @@ pace-slow = 느리게
 pace-base = 보통
 pace-quick = 빠르게
 
-update-available = Sonora { $version } 출시됨
+update-available = Musicat { $version } 출시됨
 update-detail = 현재 { $running } 버전을 사용 중입니다. 변경 사항을 확인하거나 지금 업데이트하세요.
-update-detail-notes = 현재 { $running } 버전을 사용 중입니다. 변경 사항을 확인한 후 설치한 방식대로 Sonora를 업데이트하세요.
+update-detail-notes = 현재 { $running } 버전을 사용 중입니다. 변경 사항을 확인한 후 설치한 방식대로 Musicat를 업데이트하세요.
 update-notes = 새로운 기능
 update-now = 업데이트
 update-failed = 업데이트를 설치하지 못했습니다. 릴리스 페이지에서 다시 시도하세요.
-update-ready = Sonora { $version } 준비됨
-update-ready-detail = 현재 { $running } 버전을 사용 중입니다. 새 버전은 다음에 Sonora를 시작할 때 설치되며, 지금 다시 시작하여 즉시 전환할 수도 있습니다.
+update-ready = Musicat { $version } 준비됨
+update-ready-detail = 현재 { $running } 버전을 사용 중입니다. 새 버전은 다음에 Musicat를 시작할 때 설치되며, 지금 다시 시작하여 즉시 전환할 수도 있습니다.
 update-restart = 지금 다시 시작
 update-never = 업데이트 확인 안 함
 update-checking = 업데이트 확인 중…
-update-latest = 최신 버전입니다. (Sonora { $name })
+update-latest = 최신 버전입니다. (Musicat { $name })
 update-check-failed = 업데이트를 확인할 수 없습니다.
 update-managed = 패키지 관리자가 이 빌드를 최신 상태로 유지합니다.
-update-downloading = Sonora { $name } 다운로드 중…
-update-fetching-detail = 다운로드가 완료되면 Sonora가 다시 시작됩니다.
+update-downloading = Musicat { $name } 다운로드 중…
+update-fetching-detail = 다운로드가 완료되면 Musicat가 다시 시작됩니다.
 notice-never = 다시 표시 안 함
 requirement-audio-bridge-title = Musicat이 사운드 서버에 연결할 수 없습니다.
 requirement-audio-bridge = { $server ->
@@ -509,18 +509,18 @@ requirement-web-engine-title = 브라우저 로그인을 사용할 수 없음
 requirement-web-engine = 브라우저 창에서 YouTube Music에 로그인하려면 webkit2gtk-4.1을 설치하세요. 설치 전까지는 쿠키를 직접 붙여넣어 로그인할 수 있습니다.
 requirement-help = 설치할 항목
 settings-check-updates = 업데이트 확인
-settings-check-updates-detail = 시작 시 및 몇 시간마다 GitHub에서 새 버전 출시 여부를 확인합니다. 패키지 관리자로 업데이트를 관리하는 경우 변경 내역을 안내하며, 그렇지 않은 경우 Sonora가 직접 업데이트를 설치합니다.
+settings-check-updates-detail = 시작 시 및 몇 시간마다 GitHub에서 새 버전 출시 여부를 확인합니다. 패키지 관리자로 업데이트를 관리하는 경우 변경 내역을 안내하며, 그렇지 않은 경우 Musicat가 직접 업데이트를 설치합니다.
 settings-auto-check = 자동으로 업데이트 확인하기
-settings-version-title = Sonora { $version }
+settings-version-title = Musicat { $version }
 settings-update-status-checking = 업데이트 확인 중…
-settings-update-status-found = Sonora { $version } 출시됨
-settings-update-status-ready = 다음에 Sonora를 시작할 때 Sonora { $version }이(가) 설치됩니다.
+settings-update-status-found = Musicat { $version } 출시됨
+settings-update-status-ready = 다음에 Musicat를 시작할 때 Musicat { $version }이(가) 설치됩니다.
 settings-update-status-managed = 패키지 관리자가 이 빌드를 최신 상태로 유지합니다.
 settings-update-status-failed = 마지막 확인 시 GitHub에 연결할 수 없었습니다.
 settings-update-status-latest = 최신 버전 · { $when }
 settings-update-status-never = 아직 확인하지 않음
 settings-auto-update = 자동으로 업데이트 설치하기
-settings-auto-update-detail = 백그라운드에서 새 버전을 다운로드하여 다음에 Sonora를 시작할 때 설치합니다. 끄면 업데이트 안내만 표시합니다.
+settings-auto-update-detail = 백그라운드에서 새 버전을 다운로드하여 다음에 Musicat를 시작할 때 설치합니다. 끄면 업데이트 안내만 표시합니다.
 settings-update-channel = 릴리스 채널
 settings-update-channel-detail = Stable은 정식 릴리스를 따릅니다. Nightly는 매일 밤 생성되는 main 브랜치 빌드를 따르며, 변경 사항을 가장 먼저 받아볼 수 있지만 테스트가 덜 진행되었을 수 있습니다.
 update-channel-stable = Stable

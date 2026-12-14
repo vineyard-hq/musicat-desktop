@@ -28,6 +28,7 @@ common-api-key = API キー
 common-not-now = 後で
 common-not-connected = 未接続
 common-sonora = Sonora
+common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = { $name } のバリエーション
 table-sorted-ascending = 昇順で並べ替え済み

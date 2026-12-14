@@ -18,7 +18,7 @@
    still make one album. Such an album is credited to the artists every track shares after
    splitting on `,`, `;`, `feat.`, `ft.` and `featuring`, or `Various Artists`.
 7. Scans are incremental. The index in `cache.sqlite` keeps every file's time, size and tags and
-   every folder's time, and a scan goes as deep as it is asked to. A quick scan (startup, Sonora's
+   every folder's time, and a scan goes as deep as it is asked to. A quick scan (startup, Musicat's
    own tag edits) lists a folder whose time has not moved from the index and opens none of its
    files. Update metadata lists every folder and stats every file, then reads the tags again of a
    file whose time or size moved. Rescan reads every file's tags again. Refresh on a library page

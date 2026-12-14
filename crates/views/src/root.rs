@@ -362,7 +362,7 @@ impl Root {
             this.screens
                 .settings
                 .update(cx, |view, cx| view.refresh_retired_player(cx));
-            // Pick up plays made on other devices while Sonora was in the background, off the
+            // Pick up plays made on other devices while Musicat was in the background, off the
             // window coming back to the foreground rather than a poll.
             Sonora::global(cx)
                 .history

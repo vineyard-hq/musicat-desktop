@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::{LOCAL_TRACK_PREFIX, OUTSIDE_TRACK_PREFIX, STATION_PREFIX};
 
 /// The id of a track, read once from its text form. The text of a provider's id is opaque and
-/// kept as it came, so only the ids Sonora makes itself carry a prefix to tell them apart.
+/// kept as it came, so only the ids Musicat makes itself carry a prefix to tell them apart.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TrackId {
     /// A song of the signed-in provider, by the provider's own id.

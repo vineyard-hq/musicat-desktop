@@ -1,6 +1,6 @@
 # cli
 
-Sonora's command line: control a running Sonora from a terminal or a script. 
+Musicat's command line: control a running Musicat from a terminal or a script. 
 It is the same `sonora` binary the app starts from, so there is nothing else to install.
 
 ```sh
@@ -13,7 +13,7 @@ sonora search crescent shaped depression | fzf | awk '{print $NF}' | xargs sonor
 
 | Command | What it does |
 |---|---|
-| `sonora` | Start Sonora, or bring the running one to the front |
+| `sonora` | Start Musicat, or bring the running one to the front |
 | `sonora <file\|link>...` | Play files, or open a provider's link, as a file manager's "Open With" does |
 | `sonora play` / `pause` / `toggle` | Resume, pause, or switch between the two |
 | `sonora play <file\|link>...` | Play now; the rest of the queue carries on after |
@@ -68,7 +68,7 @@ includes SoundCloud tracks or local files is rejected before any item is queued 
 
 `sonora playlist list --json` prints each playlist's `id`, which the other actions take. Track
 arguments are provider track ids, the `id` field of `sonora search --json`. An action answers once
-Sonora accepts the change; the app posts a toast when the provider finishes it, as it does for
+Musicat accepts the change; the app posts a toast when the provider finishes it, as it does for
 edits made in the UI. Use `--local` on `create` to make the playlist in the local library.
 
 ### Queueing
@@ -167,7 +167,7 @@ sonora search daft punk --json | jq -er '.[0].link | select(length > 0)'
 anything from a provider. Each track carries `id`, `title`, `artists`, `album`, `cover` and
 `duration`, and a `kind`: `context` for the collection being played, `queued` for a track added
 by hand, or `suggested` for a recommendation, when that is known. While another device is
-steered over YouTube Cast, only the tracks whose metadata Sonora has already read are
+steered over YouTube Cast, only the tracks whose metadata Musicat has already read are
 listed. At most 100 previous and 100 upcoming tracks are listed (`wire::QUEUE_LIMIT`), most
 recent previous and next upcoming first in play order, with `truncated` set when either was cut:
 
@@ -199,7 +199,7 @@ sonora watch | jq --unbuffered -r '.track.title // ""'
 sonora watch --position > nowplaying.json    # read by a stream overlay
 ```
 
-A line is `null` while nothing is loaded. It runs until stopped, and ends with code 0 when Sonora
+A line is `null` while nothing is loaded. It runs until stopped, and ends with code 0 when Musicat
 quits. With nothing reading its lines any more, as after `| head -1`, it ends at its next line, as
 `tail -f` does, so within a second with `--position` and at the next change without.
 
@@ -208,11 +208,11 @@ quits. With nothing reading its lines any more, as after `| head -1`, it ends at
 | Code | Meaning |
 |---|---|
 | 0 | Done |
-| 1 | Sonora refused the command, or did not answer |
+| 1 | Musicat refused the command, or did not answer |
 | 2 | The command line is wrong; nothing was sent |
-| 3 | Sonora is not running |
+| 3 | Musicat is not running |
 
-A command never starts Sonora: with none running it exits with 3.
+A command never starts Musicat: with none running it exits with 3.
 
 ### Completions
 
@@ -225,11 +225,11 @@ sonora completions fish > ~/.config/fish/completions/sonora.fish
 ## How it works
 
 A command starts a second, short-lived `sonora` process. It reads the command line, sends the
-command to the running Sonora over the instance socket, prints the answer and exits. It never
+command to the running Musicat over the instance socket, prints the answer and exits. It never
 opens a window, a log file or a runtime.
 
 ```
-sonora next                                     running Sonora
+sonora next                                     running Musicat
 ───────────                                     ──────────────
 cli::parse  → CommandType::Remote               single::serve reads one line
 single::connect, wire::exchange   ── request ─▶ state::Control::answer
@@ -237,7 +237,7 @@ single::connect, wire::exchange   ── request ─▶ state::Control::answer
 print, exit with its code         ◀── reply ───
 ```
 
-The socket is the one that keeps Sonora to a single instance. It lives where only your account
+The socket is the one that keeps Musicat to a single instance. It lives where only your account
 can reach it:
 
 | Platform | Socket |
@@ -246,9 +246,9 @@ can reach it:
 | macOS | the per-user temporary folder |
 | Windows | the named pipe `sonora.sock`, open to your account only |
 
-A debug build uses `sonora-dev.sock`, so it never talks to an installed Sonora.
+A debug build uses `sonora-dev.sock`, so it never talks to an installed Musicat.
 
-A Flatpak Sonora is reached from inside its sandbox, so run commands through it:
+A Flatpak Musicat is reached from inside its sandbox, so run commands through it:
 `flatpak run <id> next`.
 
 ### Protocol
@@ -274,7 +274,7 @@ The `quit` command waits for pending playlist removals. If a write fails or time
 Musicat stays open and replies with `quit-cancelled`. The command exits with a nonzero status.
 
 `v` is `wire::VERSION`. A line of another version is refused before its body is read, so an older
-or newer Sonora never misreads a command. Bump it on any change an older Sonora would misread.
+or newer Musicat never misreads a command. Bump it on any change an older Musicat would misread.
 The types of `body` are `commands::Request` and `wire::Reply`; they are the contract, so a field
 is added, never renamed or removed, without a bump.
 
@@ -313,9 +313,9 @@ The crate knows nothing of GPUI or of the app's state, so it can be built and re
 
 - **Messages through Fluent.** Errors, table headers, statuses and `--help` are in English in
   the code for now. They move to `assets/i18n/en-US/main.ftl`, in the language the running
-  Sonora uses or, for `--help` with none running, the system's.
+  Musicat uses or, for `--help` with none running, the system's.
 
-`lyrics` answers what Sonora already holds for the track shown, on the steered device while
+`lyrics` answers what Musicat already holds for the track shown, on the steered device while
 another is steered over YouTube Cast, and never looks anything up. Its `state` is `ready`,
 `loading`, `missing`, `instrumental`, `failed`, `disabled` when lyrics are off in the settings, or
 `idle` when nothing is loaded; only `ready` has `lines`. A synced text gives each line the time it

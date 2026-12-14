@@ -242,7 +242,7 @@ impl LoginView {
         }));
     }
 
-    /// The Sonora icon, the welcome and the line under it saying what the screen is waiting on.
+    /// The Musicat icon, the welcome and the line under it saying what the screen is waiting on.
     fn welcome(&self, status: SharedString, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let title = t!("login-welcome-title");

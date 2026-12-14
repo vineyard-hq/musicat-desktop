@@ -8,12 +8,12 @@ use serde_json::value::RawValue;
 
 use crate::commands::{Kind, Repeat, Request};
 
-/// The protocol both ends speak. Bump it on any change an older Sonora would misread.
+/// The protocol both ends speak. Bump it on any change an older Musicat would misread.
 pub const VERSION: u32 = 4;
 /// How long a non-streaming CLI client waits for a reply on sockets that support receive
 /// timeouts.
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Headroom ahead of [`CLIENT_TIMEOUT`] so the running Sonora stops and reports a timeout before
+/// Headroom ahead of [`CLIENT_TIMEOUT`] so the running Musicat stops and reports a timeout before
 /// a Unix client gives up and disconnects.
 const SERVER_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 /// Deadline for dispatch, search, queue preparation and the read before playlist removal.
@@ -29,7 +29,7 @@ struct Envelope<T> {
     body: T,
 }
 
-/// What the running Sonora answers to a request.
+/// What the running Musicat answers to a request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Reply {
@@ -59,7 +59,7 @@ pub enum Value {
     Session(Option<SessionInfo>),
     /// A read-only snapshot of the queue, as `sonora queue` prints it.
     Queue(QueueSnapshot),
-    /// The lyrics of the current track as Sonora holds them, as `sonora lyrics` prints them.
+    /// The lyrics of the current track as Musicat holds them, as `sonora lyrics` prints them.
     Lyrics(LyricsSnapshot),
     /// Whether the current track is a favorite, as `sonora like` prints it.
     Liked(bool),
@@ -241,7 +241,7 @@ pub struct SessionInfo {
     pub code: String,
     /// The slug of the provider the session plays from.
     pub provider: String,
-    /// Whether this Sonora hosts the session.
+    /// Whether this Musicat hosts the session.
     pub hosting: bool,
     /// Everyone in the session by name, the host first.
     pub members: Vec<String>,
@@ -350,12 +350,12 @@ pub struct Track {
     pub duration: u64,
 }
 
-/// Why the running Sonora refused a request. Each is turned into a Fluent message on the
+/// Why the running Musicat refused a request. Each is turned into a Fluent message on the
 /// side that prints it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Failure {
-    /// The request spoke another protocol version; this is the one the running Sonora speaks.
+    /// The request spoke another protocol version; this is the one the running Musicat speaks.
     Version(u32),
     /// The request was not a request at all.
     Malformed,
@@ -407,7 +407,7 @@ pub enum Failure {
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
-    /// The other end closed without a line. An older Sonora that never answers looks like this.
+    /// The other end closed without a line. An older Musicat that never answers looks like this.
     Closed,
     /// Waiting for the reply exceeded the socket receive timeout.
     TimedOut,
@@ -421,7 +421,7 @@ impl fmt::Display for Error {
         match self {
             Self::Io(error) => write!(f, "cannot use the socket: {error}"),
             Self::Closed => write!(f, "the other end closed without answering"),
-            Self::TimedOut => write!(f, "timed out waiting for the running Sonora to answer"),
+            Self::TimedOut => write!(f, "timed out waiting for the running Musicat to answer"),
             Self::Version(v) => write!(f, "the other end speaks protocol {v}, not {VERSION}"),
             Self::Malformed(error) => write!(f, "cannot decode the line: {error}"),
         }

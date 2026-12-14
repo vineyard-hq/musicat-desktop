@@ -47,7 +47,7 @@ const BLEND_SEEDS: usize = 24;
 pub enum Next {
     /// The continuation the provider handed out with the last stretch.
     Provider(String),
-    /// A radio Sonora blends from a collection: every seed song, none of which is ever played as
+    /// A radio Musicat blends from a collection: every seed song, none of which is ever played as
     /// part of it, and the one the next stretch starts at.
     Blend { seeds: Arc<[String]>, at: usize },
 }

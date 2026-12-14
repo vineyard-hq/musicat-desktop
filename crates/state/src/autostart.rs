@@ -20,7 +20,7 @@ const MARKER: &str = "X-Musicat-Prototype-Autostart=true";
 
 /// Keeps the system's launch-at-login entry in step with `AppSettings::launch_at_login`. Each
 /// launch applies the setting once: on writes the entry again, so it follows Sonora to wherever an
-/// update moved it, and off quietly removes one Sonora left behind. Writes land in the order they
+/// update moved it, and off quietly removes one Musicat left behind. Writes land in the order they
 /// were asked for. A write that fails flips the setting back and says so.
 pub struct Autostart {
     settings: Entity<AppSettings>,
@@ -111,7 +111,7 @@ impl Autostart {
     }
 }
 
-/// Adds Sonora's login entry when `on`, and removes it otherwise. Inside Flatpak the background
+/// Adds Musicat's login entry when `on`, and removes it otherwise. Inside Flatpak the background
 /// portal keeps the entry, since the sandbox cannot write the host's autostart folder. `launch`
 /// marks the first write of a launch, which for off only tidies up and on Windows leaves a Task
 /// Manager disable in place.
@@ -176,7 +176,7 @@ fn entry(on: bool) -> Result<()> {
          X-GNOME-Autostart-enabled=true\n{MARKER}\n",
         exec_quoted(&program)
     );
-    // the switch turns off after a failed write, so an older entry must not keep starting Sonora
+    // the switch turns off after a failed write, so an older entry must not keep starting Musicat
     write(&path, &file).inspect_err(|_| {
         remove_ours(&path).ok();
     })
@@ -200,7 +200,7 @@ fn remove_ours(path: &std::path::Path) -> Result<()> {
     }
 }
 
-/// Writes or removes a LaunchAgent that opens Sonora at login.
+/// Writes or removes a LaunchAgent that opens Musicat at login.
 #[cfg(target_os = "macos")]
 fn entry(on: bool) -> Result<()> {
     const LABEL: &str = "dev.musicat.prototype";
@@ -235,7 +235,7 @@ fn entry(on: bool) -> Result<()> {
 </plist>
 "#
     );
-    // the switch turns off after a failed write, so an older agent must not keep starting Sonora
+    // the switch turns off after a failed write, so an older agent must not keep starting Musicat
     write(&path, &file).inspect_err(|_| {
         remove(&path).ok();
     })
@@ -347,7 +347,7 @@ fn exec_quoted(program: &std::path::Path) -> String {
 }
 
 /// The launcher beside a binary that nixpkgs' `wrapProgram` renamed to `.name-wrapped`, since only
-/// the launcher sets the audio and GStreamer environment Sonora needs. Any other path comes back
+/// the launcher sets the audio and GStreamer environment Musicat needs. Any other path comes back
 /// as it is.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn launcher(program: std::path::PathBuf) -> std::path::PathBuf {

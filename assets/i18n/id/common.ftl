@@ -28,6 +28,7 @@ common-api-key = Kunci API
 common-not-now = Nanti saja
 common-not-connected = Tidak terhubung
 common-sonora = Sonora
+common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = Varian dari { $name }
 table-sorted-ascending = Diurutkan secara naik
