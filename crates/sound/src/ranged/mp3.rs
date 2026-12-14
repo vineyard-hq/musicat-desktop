@@ -45,6 +45,9 @@ const SETTLING: u64 = 2;
 /// reads the headers from the mark before it on.
 const STRIDE: u64 = 64;
 
+/// Where in a frame Symphonia looks for a VBRI tag, and the end of its id.
+const VBRI: std::ops::Range<usize> = 36..40;
+
 /// The encoders whose LAME extension Symphonia takes the encoder delay and padding from.
 const TRIMMING_ENCODERS: [&[u8; 4]; 3] = [b"LAME", b"Lavf", b"Lavc"];
 
@@ -208,6 +211,26 @@ impl Header {
         per_frame * top / u64::from(self.rate) + 1
     }
 
+    /// Whether the side information of the frame at the start of `frame` is all zeros, which
+    /// Symphonia asks of a frame before it reads a Xing or Info tag in it rather than audio.
+    fn blank(&self, frame: &[u8]) -> Option<bool> {
+        let start = 4 + 2 * usize::from(self.protected);
+        let side = frame.get(start..4 + self.side_info())?;
+        Some(side.iter().all(|&byte| byte == 0))
+    }
+
+    /// Whether the frame at the start of `frame` carries a Xing, Info or VBRI tag that Symphonia
+    /// would take for metadata rather than audio, erring towards yes. `None` when too little of
+    /// the frame is in `frame` to tell.
+    fn tagged(&self, frame: &[u8]) -> Option<bool> {
+        let at = 4 + self.side_info();
+        let needed = (at + 4).max(VBRI.end).min(self.length);
+        let frame = frame.get(..needed)?;
+        let xing = matches!(frame.get(at..at + 4), Some(b"Xing" | b"Info"))
+            && self.blank(frame) == Some(true);
+        Some(xing || frame.get(VBRI) == Some(b"VBRI"))
+    }
+
     /// How long the frame's side information is, which a Xing tag follows.
     pub(crate) fn side_info(&self) -> usize {
         match (self.version == MPEG1, self.mono) {
@@ -350,6 +373,7 @@ impl Layout {
                 return false;
             };
             frame.same(&self.frame)
+                && frame.tagged(&bytes[at..]) == Some(false)
                 && bytes
                     .get(at + frame.length..)
                     .and_then(Header::parse)
@@ -390,14 +414,20 @@ impl Index {
                 return;
             };
             match Header::parse(rest).filter(|found| found.similar(&layout.frame)) {
-                Some(found) => {
-                    self.read = self.at + 4;
-                    self.at += found.length as u64;
-                    self.next += 1;
-                    if self.next.is_multiple_of(STRIDE) {
-                        self.marks.push(self.at);
+                // Symphonia drops a tag frame part way through a stream without counting it, so
+                // past one the walk no longer counts frames as the decoder does.
+                Some(found) => match found.tagged(rest) {
+                    None => return,
+                    Some(true) => self.stopped = true,
+                    Some(false) => {
+                        self.read = self.at + 4;
+                        self.at += found.length as u64;
+                        self.next += 1;
+                        if self.next.is_multiple_of(STRIDE) {
+                            self.marks.push(self.at);
+                        }
                     }
-                }
+                },
                 None => self.stopped = true,
             }
         }
@@ -457,7 +487,7 @@ fn id3v2(bytes: &[u8]) -> Option<usize> {
 /// bitrate.
 fn info_tag(frame: &[u8], header: &Header) -> Option<(Option<u64>, Option<u64>)> {
     let at = 4 + header.side_info();
-    if frame.get(at..at + 4)? != b"Info" {
+    if frame.get(at..at + 4)? != b"Info" || !header.blank(frame)? {
         return None;
     }
     let field = |at: usize| {
@@ -679,6 +709,16 @@ pub(crate) mod tests {
         xing[4 + 32..4 + 36].copy_from_slice(b"Xing");
         assert_eq!(Layout::read(&crate::ranged::spool(&xing)), None, "xing");
 
+        // Symphonia reads an Info tag only behind zeroed side information, and plays a frame
+        // with any other side information as audio.
+        let mut playing = file.clone();
+        playing[5] |= 0x10;
+        assert_eq!(
+            Layout::read(&crate::ranged::spool(&playing)),
+            None,
+            "info frame played as audio"
+        );
+
         let (off, _) = cbr(600, 0, 336);
         assert_eq!(
             Layout::read(&crate::ranged::spool(&off)),
@@ -723,6 +763,33 @@ pub(crate) mod tests {
         file[starts[500] + 2] = 0xb2;
         assert_eq!(layout.sync(&file[byte - 1..]), None);
         assert_eq!(layout.sync(&[0u8; 2000]), None);
+
+        // A tag frame part way through, which Symphonia drops, is no frame to enter on.
+        let (mut joined, starts) = cbr(600, 0, 0);
+        let byte = layout.byte(300) as usize;
+        assert!(layout.sync(&joined[byte - 1..]).is_some());
+        joined[starts[300] + 36..starts[300] + 40].copy_from_slice(b"Info");
+        assert_eq!(layout.sync(&joined[byte - 1..]), None);
+    }
+
+    #[test]
+    fn an_index_stops_at_a_tag_frame_part_way_through() {
+        // Two encodes joined, the second keeping its Info frame, which Symphonia drops without
+        // counting it as audio.
+        let (mut file, starts) = cbr(300, 0, 0);
+        let layout = Layout::read(&crate::ranged::spool(&file)).unwrap();
+        file[starts[120] + 36..starts[120] + 40].copy_from_slice(b"Info");
+        let mut index = Index::new(&layout);
+        walk_in_pieces(&mut index, &layout, &file, 1000, 299);
+        assert!(matches!(index.place(&layout, 119), Place::Found { .. }));
+        assert_eq!(index.place(&layout, 120), Place::Unknown);
+        assert_eq!(index.place(&layout, 200), Place::Unknown);
+
+        // Side information that is not zeroed makes it an audio frame, which is counted.
+        file[starts[120] + 5] = 0x10;
+        let mut index = Index::new(&layout);
+        walk_in_pieces(&mut index, &layout, &file, 1000, 299);
+        assert!(matches!(index.place(&layout, 200), Place::Found { .. }));
     }
 
     #[test]

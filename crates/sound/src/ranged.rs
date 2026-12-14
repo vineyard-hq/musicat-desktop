@@ -722,6 +722,10 @@ impl<B: Body> File<B> {
     fn place(&self, main: &Stream<B>, layout: &mp3::Layout, frame: u64) -> mp3::Place {
         let mut index = lock(&self.frames);
         while let Some(start) = index.resume(frame) {
+            // A newer seek has taken over; the walk so far is kept for the next one.
+            if main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
+                break;
+            }
             let complete = main.done();
             let walked = main.with(|body, spool| {
                 let end = body.limit(spool, complete).min(start as usize + WALK_CHUNK);

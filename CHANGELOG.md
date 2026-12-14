@@ -72,7 +72,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - See songs, artists, albums and playlists as they arrive in quick search and on the results page.
 - Search shows YouTube Music matches without waiting for slower SoundCloud results.
 - Search lists only songs from SoundCloud, so its artists, albums and playlists no longer crowd YouTube Music's. Pasted SoundCloud links to artists, sets and likes still open.
-- Seeking in a SoundCloud song streamed as constant-bitrate MP3 jumps straight there, even past what has downloaded, rather than decoding from the start first.
+- Seeking in supported SoundCloud MP3 songs jumps straight there, even past what has downloaded, rather than decoding from the start first.
 - Search answers sooner while typing, shows a recent search again at once, and pressing Enter no longer asks for the same results twice.
 - Search from the Search tab and return to the genre browser directly from results.
 - SoundCloud songs show a logo beside the title, and song subtitles show the artist credits.
