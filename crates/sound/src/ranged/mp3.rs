@@ -5,10 +5,14 @@
 //! know where it is. A constant-bitrate file can: every frame is the same length but for the
 //! padding byte that keeps the average exact, so frame `k` starts within a byte of where
 //! arithmetic puts it. [`Layout`] holds that arithmetic for a file whose Info tag says it is
-//! constant and whose frames bear it out. [`Header`] and [`sync`] also serve framing and sync
-//! inspection elsewhere, such as packed MP3 HLS segments.
+//! constant and whose frames bear it out, and [`Index`] the frames a walk from the top has
+//! actually found, which is certain where the arithmetic is only expected. [`Header`] and
+//! [`sync`] also serve framing and sync inspection elsewhere, such as packed MP3 HLS segments.
 
 use std::time::Duration;
+
+use symphonia::core::checksum::Crc16AnsiLe;
+use symphonia::core::io::Monitor as _;
 
 use crate::stream::Spool;
 
@@ -32,6 +36,18 @@ const DECLARED_SLACK: u64 = 2;
 /// bits in MPEG-1 and eight in MPEG-2 and 2.5.
 const RESERVOIR: [usize; 2] = [511, 255];
 
+/// How many granules a decoder has to have decoded whole before its output is what a decode
+/// from the top gives: one to fill the overlap of the hybrid synthesis, one more for the history
+/// of the polyphase filterbank.
+const SETTLING: u64 = 2;
+
+/// Every how many frames an [`Index`] keeps where a frame starts. Finding any other frame
+/// reads the headers from the mark before it on.
+const STRIDE: u64 = 64;
+
+/// The encoders whose LAME extension Symphonia takes the encoder delay and padding from.
+const TRIMMING_ENCODERS: [&[u8; 4]; 3] = [b"LAME", b"Lavf", b"Lavc"];
+
 /// The layer III bitrates in kbit/s by the header's bitrate index, for MPEG-1 and then for
 /// MPEG-2 and 2.5.
 const BITRATES: [[u16; 15]; 2] = [
@@ -53,6 +69,8 @@ pub struct Header {
     /// The bitrate in bit/s.
     bitrate: u32,
     mono: bool,
+    /// Whether a CRC follows the header.
+    protected: bool,
     /// The whole frame in bytes, header included.
     pub(crate) length: usize,
 }
@@ -70,6 +88,41 @@ pub struct Layout {
     frame: Header,
     /// How many audio frames the Info tag says the file holds, when it says.
     frames: Option<u64>,
+    /// How many samples per channel a decoder from the top gives in all, when the LAME extension
+    /// has it trim padding off the end. A decoder entered part way does not know where that
+    /// padding starts, so it is cut there.
+    samples: Option<u64>,
+}
+
+/// The frames a walk from the first audio frame has found, one header after another, which
+/// places each of them exactly whatever the file's bitrate does. It grows as the download does,
+/// and stops for good at anything that is not a frame of the stream.
+#[derive(Debug, Default)]
+pub struct Index {
+    /// Where every [`STRIDE`]th frame starts, from the first.
+    marks: Vec<u64>,
+    /// The first frame whose header the walk has not read.
+    next: u64,
+    /// Where frame `next` starts.
+    at: u64,
+    /// The end of the last header the walk read.
+    read: u64,
+    /// Whether the walk met something other than a frame of the stream, past which it never
+    /// goes.
+    stopped: bool,
+}
+
+/// Where an [`Index`] puts a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Found by the walk: `hops` frames on from the frame starting at byte `mark`, with every
+    /// header on the way ending by byte `until`, which has arrived.
+    Found { mark: u64, hops: u64, until: u64 },
+    /// Past where the download has got to, along a walk that so far starts every frame where the
+    /// arithmetic puts it, so the arithmetic is taken for it.
+    Expected,
+    /// Past where the walk stopped, or where the walk has found the arithmetic wrong.
+    Unknown,
 }
 
 impl Header {
@@ -107,6 +160,7 @@ impl Header {
             rate,
             bitrate,
             mono: fourth >> 6 == 0x03,
+            protected: second & 0x01 == 0,
             length: (per_frame * bitrate / rate) as usize + usize::from((third >> 1) & 0x01),
         })
     }
@@ -165,16 +219,23 @@ impl Layout {
         let bytes = spool.view(0..spool.len().min(LAYOUT_CEILING)).ok()?;
         let tag = id3v2(&bytes)?;
         let info = Header::parse(bytes.get(tag..)?)?;
-        let (frames, declared) = info_tag(bytes.get(tag..tag + info.length)?, &info)?;
+        let tagged = bytes.get(tag..tag + info.length)?;
+        let (frames, declared) = info_tag(tagged, &info)?;
         let head = tag + info.length;
         let frame = Header::parse(bytes.get(head..)?)?;
         if !frame.similar(&info) {
             return None;
         }
+        // Without padding a decoder entered part way runs out where one from the top stops.
+        let padded = lame_trim(tagged, &info).filter(|&(_, padding)| padding > 0);
+        let samples = frames.zip(padded).map(|(frames, (delay, padding))| {
+            (frames * u64::from(info.samples_per_frame())).saturating_sub(delay + padding)
+        });
         let layout = Self {
             head,
             frame,
             frames,
+            samples,
         };
         if let (Some(frames), Some(declared)) = (frames, declared) {
             // LAME and ffmpeg count the Info frame in the size, and an encoder may count the
@@ -225,6 +286,13 @@ impl Layout {
         Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
     }
 
+    /// When a decoder from the top stops, when the encoder's padding is trimmed off its end.
+    /// A decoder entered part way has to be cut there to end the same.
+    pub(crate) fn end(&self) -> Option<Duration> {
+        let nanos = u128::from(self.samples?) * 1_000_000_000 / u128::from(self.frame.rate);
+        Some(Duration::from_nanos(u64::try_from(nanos).ok()?))
+    }
+
     /// The frame a seek to `at` enters on: far enough before the frame that holds `at` that the
     /// bit reservoir has refilled and the synthesis filters have settled by the time the decoder
     /// gets there, so what is heard from `at` on is what a decode from the top gives. `None`
@@ -239,16 +307,20 @@ impl Layout {
     }
 
     /// How many frames a decoder entering part way decodes before the one it is after: enough
-    /// for the reservoir to hold whatever that frame reaches back for, and one more for the
-    /// overlap of the synthesis filters.
+    /// for the reservoir to hold whatever a frame can reach back for, counting each frame at its
+    /// shortest, unpadded and with a CRC, and then [`SETTLING`] granules decoded whole.
     fn lead(&self) -> u64 {
-        let reservoir = RESERVOIR[usize::from(self.frame.version != MPEG1)];
-        let main_data = self
-            .frame
-            .length
-            .saturating_sub(4 + self.frame.side_info())
+        let mpeg1 = self.frame.version == MPEG1;
+        let reservoir = RESERVOIR[usize::from(!mpeg1)];
+        let shortest = self.frame.scaled_length() / u64::from(self.frame.rate);
+        let main_data = (shortest as usize)
+            .saturating_sub(4 + 2 + self.frame.side_info())
             .max(1);
-        reservoir.div_ceil(main_data) as u64 + 1
+        let granules = match mpeg1 {
+            true => 2,
+            false => 1,
+        };
+        reservoir.div_ceil(main_data) as u64 + SETTLING.div_ceil(granules)
     }
 
     /// How many bytes from one before a frame's arithmetic start [`Layout::sync`] needs: the
@@ -273,6 +345,79 @@ impl Layout {
                     .is_some_and(|next| next.same(&self.frame))
         })
     }
+}
+
+impl Index {
+    /// A walk that has yet to start, at the first audio frame of `layout`.
+    pub fn new(layout: &Layout) -> Self {
+        Self {
+            marks: vec![layout.head as u64],
+            next: 0,
+            at: layout.head as u64,
+            read: layout.head as u64,
+            stopped: false,
+        }
+    }
+
+    /// Where the walk goes on from to find frame `frame`: `None` once it has found it, or has
+    /// stopped for good.
+    pub(crate) fn resume(&self, frame: u64) -> Option<u64> {
+        (!self.stopped && self.next <= frame).then_some(self.at)
+    }
+
+    /// Walks on over `bytes`, which hold the file from byte `start`, until the start of frame
+    /// `until` is known or `bytes` run out. A header of another stream, or none at all where
+    /// the last frame ended, stops the walk for good.
+    pub(crate) fn walk(&mut self, layout: &Layout, bytes: &[u8], start: u64, until: u64) {
+        while !self.stopped && self.next < until {
+            let Some(rest) = self
+                .at
+                .checked_sub(start)
+                .and_then(|into| bytes.get(usize::try_from(into).ok()?..))
+                .filter(|rest| rest.len() >= 4)
+            else {
+                return;
+            };
+            match Header::parse(rest).filter(|found| found.similar(&layout.frame)) {
+                Some(found) => {
+                    self.read = self.at + 4;
+                    self.at += found.length as u64;
+                    self.next += 1;
+                    if self.next.is_multiple_of(STRIDE) {
+                        self.marks.push(self.at);
+                    }
+                }
+                None => self.stopped = true,
+            }
+        }
+    }
+
+    /// Where frame `frame` is, as far as the walk can tell. The arithmetic of `layout` is taken
+    /// past the walk only while every frame the walk found sits within a byte of it; the walk
+    /// cannot vouch for what has not arrived, so that rests on the Info tag being honest.
+    pub(crate) fn place(&self, layout: &Layout, frame: u64) -> Place {
+        if frame < self.next {
+            return Place::Found {
+                mark: self.marks[(frame / STRIDE) as usize],
+                hops: frame % STRIDE,
+                until: self.read,
+            };
+        }
+        match self.stopped || self.at.abs_diff(layout.byte(self.next)) > 1 {
+            true => Place::Unknown,
+            false => Place::Expected,
+        }
+    }
+}
+
+/// Where the frame `hops` frames on from the one at the start of `bytes` starts, reading each
+/// header on the way. `None` when one of them is not there.
+pub(crate) fn hop(bytes: &[u8], hops: u64) -> Option<usize> {
+    let mut at = 0;
+    for _ in 0..hops {
+        at += Header::parse(bytes.get(at..)?)?.length;
+    }
+    Some(at)
 }
 
 /// How long the ID3v2 tag at the start of `bytes` is, footer included, or zero when there is
@@ -315,6 +460,40 @@ fn info_tag(frame: &[u8], header: &Header) -> Option<(Option<u64>, Option<u64>)>
         _ => Some(field(at + 8 + 4 * usize::from(frames.is_some()))?),
     };
     Some((frames.filter(|&frames| frames > 0), bytes))
+}
+
+/// How many samples per channel Symphonia trims off the start and the end of a decode of the
+/// file whose Info frame is `frame`, read the way Symphonia reads them so a decoder entered part
+/// way ends where one from the top does. `None` when Symphonia takes no LAME extension from the
+/// frame.
+fn lame_trim(frame: &[u8], header: &Header) -> Option<(u64, u64)> {
+    let tag = 4 + header.side_info();
+    let flags = u32::from_be_bytes(frame.get(tag + 4..tag + 8)?.try_into().ok()?);
+    let fields = [(0x01, 4), (0x02, 4), (0x04, 100), (0x08, 4)];
+    let at = tag
+        + 8
+        + fields
+            .iter()
+            .filter(|(flag, _)| flags & flag != 0)
+            .map(|(_, length)| length)
+            .sum::<usize>();
+    let extension = frame.get(at..at + 24)?;
+    let encoder = extension.first_chunk::<4>()?;
+    let trim = u32::from_be_bytes([0, extension[21], extension[22], extension[23]]);
+    if frame.len() >= at + 36 && (header.protected || encoder == b"LAME") {
+        let written = u16::from_be_bytes([frame[at + 34], frame[at + 35]]);
+        let mut crc = Crc16AnsiLe::new(0);
+        crc.process_buf_bytes(&frame[..at + 34]);
+        if written != 0 && written != crc.crc() {
+            return None;
+        }
+    }
+    if !TRIMMING_ENCODERS.contains(&encoder) {
+        return Some((0, 0));
+    }
+    let delay = 529 + (trim >> 12);
+    let padding = (trim & 0xfff).saturating_sub(529);
+    Some((u64::from(delay), u64::from(padding)))
 }
 
 /// Where the first frame in `bytes` starts that the next frame follows straight after, which
@@ -436,12 +615,25 @@ pub(crate) mod tests {
         (file, starts.into_iter().map(|start| head + start).collect())
     }
 
-    /// Writes an ffmpeg-style LAME extension into the Info frame of a [`cbr`] file with an
-    /// ID3v2 tag of `tag` bytes, saying the encoder put `delay` samples in front and none after.
-    pub(crate) fn lame(file: &mut [u8], tag: usize, delay: u32) {
+    /// Writes a LAME extension by `encoder` into the Info frame of a [`cbr`] file with an
+    /// ID3v2 tag of `tag` bytes, saying the encoder put `delay` samples in front and `padding`
+    /// after, with no CRC.
+    pub(crate) fn lame_by(
+        file: &mut [u8],
+        tag: usize,
+        encoder: &[u8; 9],
+        delay: u32,
+        padding: u32,
+    ) {
         let at = tag + 4 + 32 + 16;
-        file[at..at + 9].copy_from_slice(b"Lavc61.19");
-        file[at + 21..at + 24].copy_from_slice(&(delay << 12).to_be_bytes()[1..]);
+        file[at..at + 9].copy_from_slice(encoder);
+        let trim = (delay << 12) | (padding + 529);
+        file[at + 21..at + 24].copy_from_slice(&trim.to_be_bytes()[1..]);
+    }
+
+    /// [`lame_by`] as ffmpeg writes it.
+    pub(crate) fn lame(file: &mut [u8], tag: usize, delay: u32, padding: u32) {
+        lame_by(file, tag, b"Lavc61.19", delay, padding);
     }
 
     #[test]
@@ -526,6 +718,16 @@ pub(crate) mod tests {
         // A 417-byte frame refills the 511-byte reservoir in two frames, and one more settles
         // the synthesis filters.
         assert_eq!(layout.lead(), 3);
+        let with = |header: [u8; 4]| Layout {
+            head: 0,
+            frame: Header::parse(&header).unwrap(),
+            frames: None,
+            samples: None,
+        };
+        // 320 kbit/s holds the reservoir in one frame.
+        assert_eq!(with([0xff, 0xfb, 0xe0, 0x00]).lead(), 2);
+        // An MPEG-2 frame is one granule, so settling takes two of them.
+        assert_eq!(with([0xff, 0xf3, 0x80, 0xc0]).lead(), 4);
         assert_eq!(
             layout.entry(layout.time(100) + Duration::from_millis(5)),
             Some(97)
@@ -537,5 +739,76 @@ pub(crate) mod tests {
             Some(596)
         );
         assert_eq!(layout.entry(layout.time(603)), None, "past the last frame");
+    }
+
+    /// `walk`s `index` over `file` in pieces of `piece` bytes, as a download brings them.
+    fn walk_in_pieces(index: &mut Index, layout: &Layout, file: &[u8], piece: usize, until: u64) {
+        while let Some(start) = index.resume(until) {
+            let end = file.len().min(start as usize + piece);
+            index.walk(layout, &file[start as usize..end], start, until + 1);
+            if index.resume(until) == Some(start) {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn an_index_finds_every_frame_it_walked_past() {
+        let (mut file, starts) = cbr(300, 0, 0);
+        let layout = Layout::read(&crate::ranged::spool(&file)).unwrap();
+        let mut index = Index::new(&layout);
+        walk_in_pieces(&mut index, &layout, &file[..starts[200]], 1000, 299);
+        for frame in [0, 1, 63, 64, 65, 150, 198] {
+            let Place::Found { mark, hops, until } = index.place(&layout, frame) else {
+                panic!("frame {frame} was walked past");
+            };
+            assert!(until as usize <= starts[200], "only what arrived");
+            let found = hop(&file[mark as usize..until as usize], hops).unwrap();
+            assert_eq!(
+                mark as usize + found,
+                starts[frame as usize],
+                "frame {frame}"
+            );
+        }
+        assert_eq!(index.place(&layout, 250), Place::Expected);
+
+        // Past a frame of another stream the walk stops, and nothing beyond it is taken on
+        // trust.
+        file[starts[220] + 1] = 0xf3;
+        walk_in_pieces(&mut index, &layout, &file, 1000, 299);
+        assert!(matches!(index.place(&layout, 219), Place::Found { .. }));
+        assert_eq!(index.place(&layout, 250), Place::Unknown);
+    }
+
+    #[test]
+    fn a_lame_trim_is_taken_as_symphonia_takes_it() {
+        let header = Header::parse(&FRAME).unwrap();
+        let (mut file, _) = cbr(20, 0, 0);
+        assert_eq!(
+            lame_trim(&file[..LENGTH], &header),
+            Some((0, 0)),
+            "no encoder"
+        );
+        lame(&mut file, 0, 576, 1000);
+        assert_eq!(lame_trim(&file[..LENGTH], &header), Some((529 + 576, 1000)));
+
+        // LAME always writes a CRC over the frame up to it, and a wrong one voids the extension.
+        lame_by(&mut file, 0, b"LAME3.100", 576, 1000);
+        let crc_at = 4 + 32 + 16 + 34;
+        assert_eq!(
+            lame_trim(&file[..LENGTH], &header),
+            Some((529 + 576, 1000)),
+            "zero"
+        );
+        file[crc_at] = 0x12;
+        assert_eq!(lame_trim(&file[..LENGTH], &header), None, "wrong");
+        let mut crc = Crc16AnsiLe::new(0);
+        crc.process_buf_bytes(&file[..crc_at]);
+        file[crc_at..crc_at + 2].copy_from_slice(&crc.crc().to_be_bytes());
+        assert_eq!(
+            lame_trim(&file[..LENGTH], &header),
+            Some((529 + 576, 1000)),
+            "right"
+        );
     }
 }

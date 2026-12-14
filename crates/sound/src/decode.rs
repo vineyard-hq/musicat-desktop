@@ -138,8 +138,12 @@ impl Progressive {
             .file
             .as_ref()
             .and_then(|file| file.enter(&stream, self.duration, at, &mut open));
-        let (decoder, skip) = match entered {
-            Some((decoder, start)) => (decoder, at.saturating_sub(start)),
+        let (decoder, skip, take) = match entered {
+            Some(entry) => (
+                entry.decoder,
+                at.saturating_sub(entry.start),
+                entry.end.map(|end| end.saturating_sub(at)),
+            ),
             None => {
                 ensure!(!cancel.cancelled(), "progressive seek interrupted");
                 let Some(decoder) = open(stream.reader()) else {
@@ -151,10 +155,10 @@ impl Progressive {
                             .map_or("cannot open progressive audio", String::as_str)
                     );
                 };
-                (decoder, at)
+                (decoder, at, None)
             }
         };
-        let mut trimmed = Trimmed::new(decoder, skip, None);
+        let mut trimmed = Trimmed::new(decoder, skip, take);
         let reached = trimmed.prime(|| cancel.cancelled());
         ensure!(!cancel.cancelled(), "progressive seek interrupted");
         if reached.is_none() {

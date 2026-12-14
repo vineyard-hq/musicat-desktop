@@ -14,8 +14,9 @@
 //!
 //! [`File`] puts those together for a plain audio file. It tells FLAC, Ogg and constant-bitrate
 //! MP3 apart by their first bytes and enters each the way its frames allow. An MP3 frame carries
-//! no time, so only a file whose Info tag and frames show a constant bitrate is entered, at the
-//! exact frame arithmetic places, and any other MP3 counts samples from the top. [`ogg`] holds
+//! no time, so only a file whose Info tag and frames show a constant bitrate is entered, at a
+//! frame a walk of the download's headers found or, past the download, the frame the bitrate
+//! arithmetic places, and any other MP3 counts samples from the top. [`ogg`] holds
 //! Ogg header parsing and [`mp3`] MPEG Layer III headers, sync and the constant-bitrate layout.
 
 pub mod mp3;
@@ -63,6 +64,9 @@ const LEADS: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(60)];
 /// than start another download there. It is a few seconds of lossless audio, which any
 /// connection that streams it brings in about as fast as a new request would.
 const NEARBY: u64 = 2 * 1024 * 1024;
+
+/// How much of the main download one step of an MP3 frame walk reads under the download's lock.
+const WALK_CHUNK: usize = 256 * 1024;
 
 /// Finds where a file's header ends in what has arrived of it, which is what a decoder entered
 /// part way needs in front of the frames. It answers `None` while too little has arrived to say
@@ -165,6 +169,18 @@ pub enum Kind {
 pub struct File<B = Plain> {
     kind: Kind,
     reach: Reach<B>,
+    /// The frames of an MP3 a walk over the main download has found, grown by every seek that
+    /// needs it to reach further.
+    frames: Mutex<mp3::Index>,
+}
+
+/// A decoder [`File::enter`] opened part way into a file.
+pub struct Entry<D> {
+    pub decoder: D,
+    /// Where in the track the decoder's first sample is.
+    pub start: Duration,
+    /// Where a decoder from the top would stop, when that is before this one runs out.
+    pub end: Option<Duration>,
 }
 
 /// What placing a time in a file by its bytes goes on: how long the track runs, how long the
@@ -627,14 +643,25 @@ impl<B: Body> File<B> {
     pub fn detect(main: &Stream<B>, reach: Reach<B>) -> Option<Arc<Self>> {
         let kind = main.with(|_, spool| Kind::detect(spool)).flatten()?;
         log::debug!("{}: can seek ahead as {kind:?}", reach.name);
-        Some(Arc::new(Self { kind, reach }))
+        let frames = match &kind {
+            Kind::Mp3(layout) => mp3::Index::new(layout),
+            Kind::Flac | Kind::Ogg => mp3::Index::default(),
+        };
+        Some(Arc::new(Self {
+            kind,
+            reach,
+            frames: Mutex::new(frames),
+        }))
     }
 
     /// Opens a decoder with `open` at `at` in a track of `length` that `main` is downloading,
     /// and says where it starts. FLAC and Ogg frames carry their time, so the decoder lands on
-    /// `at` exactly. A constant-bitrate MP3 is entered a few frames before `at` at a frame whose
-    /// index, and so whose time, its layout gives exactly, and the caller decodes forward from
-    /// the start it is told.
+    /// `at` exactly. A constant-bitrate MP3 is entered a few frames before `at`, and the caller
+    /// decodes forward from the start it is told. Where `main` holds that frame, a walk of the
+    /// frame headers from the top places it exactly. Past the download it is placed by the
+    /// bitrate arithmetic and checked only where it lands, which assumes, as the Info tag says,
+    /// that no frame between the end of the walk and the target changes bitrate: a file whose
+    /// changes cancel out in bytes would start whole frames away from `at`.
     ///
     /// `None` leaves the caller to open the file the way it would without a reach, as it does
     /// for a seek to the top, for FLAC and Ogg in a track already whole, and for an MP3 whose
@@ -645,7 +672,7 @@ impl<B: Body> File<B> {
         length: Duration,
         at: Duration,
         open: impl FnMut(Reader<B>) -> Option<D>,
-    ) -> Option<(D, Duration)> {
+    ) -> Option<Entry<D>> {
         let finder = match self.kind {
             Kind::Flac => flac_head,
             Kind::Ogg => ogg::head,
@@ -653,12 +680,26 @@ impl<B: Body> File<B> {
             // a seek into a track already downloaded is entered as well.
             Kind::Mp3(layout) => {
                 let frame = layout.entry(at)?;
-                let from = layout.byte(frame) - 1;
-                let sync = |bytes: &[u8]| layout.sync(bytes);
-                let decoder =
-                    self.reach
-                        .synced(main, layout.head, from, layout.window(), sync, open)?;
-                return Some((decoder, layout.time(frame)));
+                let decoder = match self.place(main, &layout, frame) {
+                    mp3::Place::Found { mark, hops, until } => {
+                        let window = usize::try_from(until - mark).ok()?;
+                        let hop = |bytes: &[u8]| mp3::hop(bytes, hops);
+                        self.reach
+                            .synced(main, layout.head, mark, window, hop, open)?
+                    }
+                    mp3::Place::Expected => {
+                        let from = layout.byte(frame) - 1;
+                        let sync = |bytes: &[u8]| layout.sync(bytes);
+                        self.reach
+                            .synced(main, layout.head, from, layout.window(), sync, open)?
+                    }
+                    mp3::Place::Unknown => return None,
+                };
+                return Some(Entry {
+                    decoder,
+                    start: layout.time(frame),
+                    end: layout.end(),
+                });
             }
         };
         if !ahead(main, at) {
@@ -666,7 +707,38 @@ impl<B: Body> File<B> {
         }
         let span = Span::measure(main, length, finder)?;
         let decoder = self.reach.enter(main, span, at, open)?;
-        Some((decoder, at))
+        Some(Entry {
+            decoder,
+            start: at,
+            end: None,
+        })
+    }
+}
+
+impl<B: Body> File<B> {
+    /// Where frame `frame` of the MP3 laid out as `layout` is, after walking the frames the main
+    /// download holds as far as that frame, a chunk at a time so the download is never held up
+    /// for long.
+    fn place(&self, main: &Stream<B>, layout: &mp3::Layout, frame: u64) -> mp3::Place {
+        let mut index = lock(&self.frames);
+        while let Some(start) = index.resume(frame) {
+            let complete = main.done();
+            let walked = main.with(|body, spool| {
+                let end = body.limit(spool, complete).min(start as usize + WALK_CHUNK);
+                if end < start as usize + 4 || body.ready(spool, start as usize..end).is_err() {
+                    return false;
+                }
+                let Ok(bytes) = spool.view(start as usize..end) else {
+                    return false;
+                };
+                index.walk(layout, &bytes, start, frame + 1);
+                true
+            });
+            if walked != Some(true) || index.resume(frame) == Some(start) {
+                break;
+            }
+        }
+        index.place(layout, frame)
     }
 }
 
@@ -1508,33 +1580,23 @@ mod tests {
             panic!("a constant file is entered");
         };
         let at = layout.time(1500) + Duration::from_millis(10);
-        let entry = layout.entry(at).unwrap();
-        let from = layout.byte(entry) - 1;
+        let from = layout.byte(layout.entry(at).unwrap()) - 1;
 
         // The main download has 60 frames; the one the seek needs is already running.
         let main = Stream::manual(Plain, Some(file.len() as u64));
         main.push(&file[..starts[60]]);
-        let ahead = Stream::manual(Plain, None);
-        ahead.push(&file[..layout.head]);
-        ahead.push(&file[from as usize..]);
-        ahead.finish_test(None);
+        let ahead = seeded_ahead(&file, layout.head, from);
         let (reach, range_starts) = counting_reach(&runtime);
         *lock(&reach.ahead) = Some(Ahead {
             stream: ahead,
             head: layout.head,
             from,
         });
-        let file_reach = File::detect(&main, reach).unwrap();
-        let (_, start) = file_reach
-            .enter(&main, duration, at, |reader| forward("test", reader))
-            .unwrap();
-        assert_eq!(start, layout.time(entry));
-
         let progressive = Arc::new(Progressive::new(
             "test",
             duration,
             main.clone(),
-            Some(file_reach),
+            File::detect(&main, reach),
         ));
         let entered = drain(
             Interrupter::Progressive(progressive)
@@ -1552,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn a_constant_mp3_already_downloaded_is_entered_rather_than_decoded_from_the_top() {
+    fn a_constant_mp3_already_downloaded_is_entered_and_ends_where_the_top_does() {
         use crate::decode::{Interrupter, Progressive};
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1560,29 +1622,15 @@ mod tests {
             .unwrap();
         let count = 800;
         let (mut file, _) = mp3::tests::cbr(count, 0, 0);
-        // A decoder from the top drops the encoder's delay, and one entered part way drops the
-        // same from where it enters, so both count the same time.
-        mp3::tests::lame(&mut file, 0, 576);
+        // A decoder from the top drops the encoder's delay and padding. One entered part way
+        // drops the same delay from where it enters, and is cut where the padding starts.
+        mp3::tests::lame(&mut file, 0, 576, 1000);
         let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
         let main = Stream::manual(Plain, Some(file.len() as u64));
         main.push(&file);
         main.finish_test(None);
         let (reach, range_starts) = counting_reach(&runtime);
         let file_reach = File::detect(&main, reach).unwrap();
-        let Kind::Mp3(layout) = file_reach.kind else {
-            panic!("a constant file is entered");
-        };
-
-        for at in [
-            Duration::from_millis(123),
-            Duration::from_secs(7),
-            duration - Duration::from_millis(200),
-        ] {
-            let (_, start) = file_reach
-                .enter(&main, duration, at, |reader| forward("test", reader))
-                .unwrap();
-            assert_eq!(start, layout.time(layout.entry(at).unwrap()));
-        }
         assert!(
             file_reach
                 .enter(&main, duration, Duration::from_millis(20), |reader| {
@@ -1591,25 +1639,29 @@ mod tests {
                 .is_none(),
             "a seek to the first frames decodes from the top"
         );
-
-        let at = Duration::from_secs_f64(11.37);
         let progressive = Arc::new(Progressive::new("test", duration, main, Some(file_reach)));
-        let entered = drain(
-            Interrupter::Progressive(progressive)
-                .prepare_seek()
-                .open(at)
-                .unwrap(),
-        );
+        for at in [
+            Duration::from_millis(123),
+            Duration::from_secs_f64(11.37),
+            duration - Duration::from_millis(200),
+        ] {
+            let entered = drain(
+                Interrupter::Progressive(progressive.clone())
+                    .prepare_seek()
+                    .open(at)
+                    .unwrap(),
+            );
+            let expected = counted(&file, duration, at);
+            assert!(
+                entered.abs_diff(expected) <= 2,
+                "at {at:?}: entered {entered}, counted {expected}"
+            );
+        }
         assert_eq!(range_starts.load(AtomicOrdering::SeqCst), 0);
-        let expected = counted(&file, duration, at);
-        assert!(
-            entered.abs_diff(expected) <= 2,
-            "entered {entered}, counted {expected}"
-        );
     }
 
     #[test]
-    fn a_constant_mp3_whose_frame_is_missing_falls_back_to_counting() {
+    fn an_mp3_whose_bitrate_changes_is_entered_only_where_its_frames_were_walked() {
         use crate::decode::{Interrupter, Progressive};
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1619,21 +1671,35 @@ mod tests {
         let (file, starts) = mp3::tests::cbr(count, 0, 0);
         let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
         let at = Duration::from_secs(25);
-        // Every frame from 700 on, past what the layout walks, is at 192 kbit/s, which the Info
-        // tag did not own up to.
+        // Every frame from 700 on, past what the layout checks, is at 192 kbit/s, which the
+        // Info tag did not own up to.
         let mut file = file[..starts[700]].to_vec();
         file.extend(mp3_frames([0xff, 0xfb, 0xb0, 0x00], 626, count - 700));
+
+        // Downloaded as far as frame 750, the walk finds the arithmetic wrong and the seek
+        // past it counts from the top.
+        let partial = Stream::manual(Plain, Some(file.len() as u64));
+        partial.push(&file[..starts[700] + 50 * 626]);
+        let (reach, range_starts) = counting_reach(&runtime);
+        let partial_reach = File::detect(&partial, reach).unwrap();
+        assert!(
+            partial_reach
+                .enter(&partial, duration, at, |reader| forward("test", reader))
+                .is_none()
+        );
+        assert_eq!(range_starts.load(AtomicOrdering::SeqCst), 0);
+
+        // Downloaded whole, the walk places every frame, so the seek is exact.
         let main = Stream::manual(Plain, Some(file.len() as u64));
         main.push(&file);
         main.finish_test(None);
         let (reach, _) = counting_reach(&runtime);
-        let file_reach = File::detect(&main, reach).unwrap();
-        assert!(
-            file_reach
-                .enter(&main, duration, at, |reader| forward("test", reader))
-                .is_none()
-        );
-        let progressive = Arc::new(Progressive::new("test", duration, main, Some(file_reach)));
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            duration,
+            main.clone(),
+            File::detect(&main, reach),
+        ));
         let entered = drain(
             Interrupter::Progressive(progressive)
                 .prepare_seek()
@@ -1641,6 +1707,101 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(entered, counted(&file, duration, at));
+    }
+
+    /// The balanced file that defeats any check made only around a seek's target: at 48 kHz,
+    /// with two 128 kbit/s frames swapped for one at 256 kbit/s past what the layout checks,
+    /// and one 128 kbit/s frame swapped for two at 64 kbit/s past `at`. Its frame and byte
+    /// totals stay exact, and every frame between the swaps starts where the arithmetic puts
+    /// it, one frame later in the track than the arithmetic says.
+    #[test]
+    fn a_balanced_bitrate_change_is_exact_downloaded_and_a_frame_early_past_the_download() {
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let count = 1200;
+        let mut file = vec![0xff, 0xfb, 0x94, 0x00];
+        file.resize(4 + 32, 0);
+        file.extend(b"Info");
+        file.extend(0x03u32.to_be_bytes());
+        file.extend((count as u32).to_be_bytes());
+        file.extend(((count + 1) as u32 * 384).to_be_bytes());
+        file.resize(384, 0);
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 600));
+        let swapped = file.len();
+        file.extend(mp3_frames([0xff, 0xfb, 0xd4, 0x00], 768, 1));
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 397));
+        file.extend(mp3_frames([0xff, 0xfb, 0x54, 0x00], 192, 2));
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 200));
+        assert_eq!(file.len(), (count + 1) * 384);
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 48_000.0);
+        let Some(Kind::Mp3(layout)) = Kind::detect(&spool(&file)) else {
+            panic!("the file passes for constant");
+        };
+        let at = layout.time(900) + Duration::from_millis(10);
+        let expected = counted(&file, duration, at);
+
+        // Downloaded, the walk places the entry frame exactly.
+        let whole = Stream::manual(Plain, Some(file.len() as u64));
+        whole.push(&file);
+        whole.finish_test(None);
+        let (reach, _) = counting_reach(&runtime);
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            duration,
+            whole.clone(),
+            File::detect(&whole, reach),
+        ));
+        let entered = drain(
+            Interrupter::Progressive(progressive)
+                .prepare_seek()
+                .open(at)
+                .unwrap(),
+        );
+        assert!(
+            entered.abs_diff(expected) <= 2,
+            "entered {entered}, counted {expected}"
+        );
+
+        // Past the download nothing shows the swap, so the seek takes the Info tag at its word
+        // and starts one 1152-sample frame early.
+        let from = layout.byte(layout.entry(at).unwrap()) - 1;
+        let main = Stream::manual(Plain, Some(file.len() as u64));
+        main.push(&file[..swapped]);
+        let (reach, _) = counting_reach(&runtime);
+        *lock(&reach.ahead) = Some(Ahead {
+            stream: seeded_ahead(&file, layout.head, from),
+            head: layout.head,
+            from,
+        });
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            duration,
+            main.clone(),
+            File::detect(&main, reach),
+        ));
+        let entered = drain(
+            Interrupter::Progressive(progressive)
+                .prepare_seek()
+                .open(at)
+                .unwrap(),
+        );
+        assert!(
+            entered.abs_diff(expected + 2 * 1152) <= 2,
+            "entered {entered}, counted {expected}"
+        );
+    }
+
+    /// A finished download of `file`'s first `head` bytes and then the file from byte `from`,
+    /// as a seek past the main download starts one.
+    fn seeded_ahead(file: &[u8], head: usize, from: u64) -> Stream<Plain> {
+        let ahead = Stream::manual(Plain, None);
+        ahead.push(&file[..head]);
+        ahead.push(&file[from as usize..]);
+        ahead.finish_test(None);
+        ahead
     }
 
     /// An Info header frame without a seek table carrying `frames` and `bytes`.
