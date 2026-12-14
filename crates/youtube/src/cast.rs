@@ -97,8 +97,8 @@ struct Shared {
     asked: Mutex<HashMap<String, u64>>,
     /// Numbers the probes, so one from before discovery stopped is told from its successor.
     probes: AtomicU64,
-    /// Counts the transfers asked for, so a move between screens still waiting on its source's
-    /// queue knows a later transfer replaced it.
+    /// Counts the transfers asked for, so a take-back still waiting on its screen's queue knows a
+    /// later transfer replaced it.
     transfers: AtomicU64,
 }
 
@@ -198,8 +198,7 @@ enum QueueItem {
 /// What a command to the screen has to wait for.
 #[derive(Clone, Copy)]
 enum Wait {
-    /// The listener's songs still on their way to the screen, which a take-back or transfer
-    /// reads. Nothing waits behind it, so a play pressed meanwhile is not sent after the
+    /// The listener's songs still on their way to the screen, which a take-back reads. Nothing waits behind it, so a play pressed meanwhile is not sent after the
     /// take-back paused the screen.
     Enqueues,
     /// The listener's songs, which a skip may play. A play, pause or seek pressed meanwhile
@@ -330,54 +329,37 @@ impl Worker {
     /// is made ready and becomes where playback is, so what is picked next starts there.
     async fn transfer(&self, device: &str) -> Result<()> {
         let now = lock(&self.shared.now).clone();
-        if let Some(now) = now {
-            if !hand(&self.shared, device, &now, now.live_position()).await? {
-                anyhow::bail!("nothing queued can play on {device}");
+        let (state, source) = match now {
+            Some(now) => (now, None),
+            None => {
+                let playing = {
+                    let casts = lock(&self.shared.casts);
+                    casts
+                        .iter()
+                        .filter(|(id, _)| *id != device)
+                        .filter_map(|(_, cast)| {
+                            Some((cast.lounge.clone()?, snapshot(cast)?, cast.handed_at))
+                        })
+                        .filter(|(_, state, _)| state.track.is_some())
+                        .max_by_key(|(_, state, at)| (state.playing, *at))
+                        .map(|(lounge, state, _)| (lounge, state))
+                };
+                let Some((lounge, state)) = playing else {
+                    return ready(&self.shared, device).await;
+                };
+                (Arc::new(state), Some(lounge))
             }
-            self.shared.out.send(Event::Command(Command::Released)).ok();
-            return Ok(());
-        }
-        let source = {
-            let casts = lock(&self.shared.casts);
-            casts
-                .iter()
-                .filter(|(id, _)| *id != device)
-                .filter_map(|(id, cast)| {
-                    let state = snapshot(cast)?;
-                    Some((id, cast.lounge.clone()?, state, cast.handed_at))
-                })
-                .filter(|(_, _, state, _)| state.track.is_some())
-                .max_by_key(|(_, _, state, at)| (state.playing, *at))
-                .map(|(id, lounge, _, _)| (id.clone(), lounge))
         };
-        let Some((source, lounge)) = source else {
-            return ready(&self.shared, device).await;
-        };
-        // the source's queue is read once the listener's songs on their way to it have landed,
-        // so they move too. The move answers its own failure, even when dropped before it runs.
-        let shared = self.shared.clone();
-        let screen = source.clone();
-        let failed = Unanswered::new(&self.shared, device);
-        let queued = ordered(&self.shared, &source, Wait::Enqueues, async move {
-            // a later transfer queued behind this one would read the source this pauses
-            if failed.replaced() {
-                log::info!(
-                    "youtube: a later transfer replaced the move to {}",
-                    failed.target
-                );
-                return Ok(());
-            }
-            match move_screen(&shared, &screen, &failed.target, lounge).await {
-                Ok(()) => failed.answer(),
-                Err(error) => log::warn!("youtube: casting failed: {error:#}"),
-            }
-            Ok(())
-        })
-        .await;
-        if let Err(error) = queued {
-            log::warn!("youtube: casting failed: {error:#}");
+        if !hand(&self.shared, device, &state, state.live_position()).await? {
+            anyhow::bail!("nothing queued can play on {device}");
         }
-        Ok(())
+        match source {
+            Some(source) => source.send("pause", Vec::new()).await,
+            None => {
+                self.shared.out.send(Event::Command(Command::Released)).ok();
+                Ok(())
+            }
+        }
     }
 
     /// Moves playback from the screen that has it back to this app, with the queue that was
@@ -413,68 +395,6 @@ impl Worker {
         })
         .await
     }
-}
-
-/// A move between screens not yet known to have reached its target. Dropped unanswered, as when
-/// it fails or the source's queue stops before it runs, it tells the app, which would otherwise
-/// wait on the target. A move a later transfer replaced stays quiet, since the app waits on that
-/// one now.
-struct Unanswered {
-    shared: Arc<Shared>,
-    target: String,
-    /// The transfers asked for when this one was, which a later transfer moves on.
-    asked: u64,
-    answered: bool,
-}
-
-impl Unanswered {
-    fn new(shared: &Arc<Shared>, target: &str) -> Self {
-        Self {
-            shared: shared.clone(),
-            target: target.to_owned(),
-            asked: shared.transfers.load(Ordering::Relaxed),
-            answered: false,
-        }
-    }
-
-    /// Whether a later transfer was asked for since this move was.
-    fn replaced(&self) -> bool {
-        self.shared.transfers.load(Ordering::Relaxed) != self.asked
-    }
-
-    /// Marks the move as having reached its target.
-    fn answer(mut self) {
-        self.answered = true;
-    }
-}
-
-impl Drop for Unanswered {
-    fn drop(&mut self) {
-        if !self.answered && !self.replaced() {
-            self.shared
-                .out
-                .send(Event::TransferFailed(std::mem::take(&mut self.target)))
-                .ok();
-        }
-    }
-}
-
-/// Hands what the screen of `source` plays to the screen of `target` and pauses the source. A
-/// source that stopped playing anything meanwhile leaves the target made ready.
-async fn move_screen(
-    shared: &Arc<Shared>,
-    source: &str,
-    target: &str,
-    lounge: Arc<Lounge>,
-) -> Result<()> {
-    let state = lock(&shared.casts).get(source).and_then(snapshot);
-    let Some(state) = state.filter(|state| state.track.is_some()) else {
-        return ready(shared, target).await;
-    };
-    if !hand(shared, target, &state, state.live_position()).await? {
-        anyhow::bail!("nothing queued can play on {target}");
-    }
-    lounge.send("pause", Vec::new()).await
 }
 
 /// Read the queue only once all earlier user enqueues have settled.
@@ -1344,40 +1264,6 @@ mod tests {
         // once the queue is idle, nothing waits any more
         command(Wait::Controls, "play").await.unwrap();
         assert_eq!(lock(&sent).last().unwrap(), "play");
-    }
-
-    #[tokio::test]
-    async fn a_screen_move_dropped_before_it_runs_tells_the_app() {
-        let mut shared = test_shared(&["seed"], None);
-        let (out, mut events) = unbounded_channel();
-        Arc::get_mut(&mut shared).unwrap().out = out;
-        let lounge = Arc::new(FakeLounge {
-            seen: Mutex::new(Vec::new()),
-            failures: HashMap::new(),
-        });
-        // the queue task is not polled before it is aborted, so the move stays queued
-        submit_enqueues(&shared, "tv-1", lounge, vec!["u1".to_owned()]);
-        let failed = Unanswered::new(&shared, "tv-2");
-        ordered(&shared, "tv-1", Wait::Enqueues, async move {
-            failed.answer();
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert!(events.try_recv().is_err());
-
-        let queuing = lock(&shared.casts).get_mut("tv-1").unwrap().queuing.take();
-        let queuing = queuing.unwrap();
-        queuing.abort();
-        queuing.await.ok();
-
-        assert!(matches!(events.try_recv(), Ok(Event::TransferFailed(device)) if device == "tv-2"));
-
-        // one a later transfer replaced owes the app nothing, even dropped before it runs
-        let replaced = Unanswered::new(&shared, "tv-2");
-        shared.transfers.fetch_add(1, Ordering::Relaxed);
-        drop(replaced);
-        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]
