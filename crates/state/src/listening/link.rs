@@ -113,6 +113,28 @@ impl Link {
         }
     }
 
+    /// Sends every command of `commands` or none of them: the lane takes the whole batch at once,
+    /// or says it cannot, as when it is gone or has no room for all of them. A batch it refused
+    /// never went out, so its edits are still the listener's to send.
+    pub fn send_all(&self, commands: Vec<Request>) -> bool {
+        if commands.is_empty() {
+            return true;
+        }
+        match self.requests.try_reserve_many(commands.len()) {
+            Ok(permits) => {
+                for (permit, command) in permits.zip(commands) {
+                    permit.send(command);
+                }
+                true
+            }
+            Err(TrySendError::Full(())) => {
+                log::warn!("listening: requests are backed up");
+                false
+            }
+            Err(TrySendError::Closed(())) => false,
+        }
+    }
+
     /// Lets go of the link and answers once what was sent last went out and the socket closed,
     /// or that was given up on.
     pub fn shut(self) -> impl Future<Output = ()> + use<> {
@@ -478,6 +500,48 @@ mod tests {
         run(url, "t".into(), Request::Resync, lanes, cancelled).await;
         let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
         assert!(accepted.is_err(), "the link connected after it was let go");
+    }
+
+    /// A batch of commands the lane has no room for is refused whole, so nothing of it goes out
+    /// and the edits it carried are still unsent, while one that fits goes out whole.
+    #[tokio::test]
+    async fn a_batch_of_commands_goes_out_whole_or_not_at_all() {
+        let (requests, mut outgoing) = mpsc::channel(REQUESTS);
+        let (control, _controls) = mpsc::channel(CONTROL);
+        let (_alive, _) = oneshot::channel();
+        let (_done, finished) = oneshot::channel();
+        let link = Link {
+            requests,
+            control,
+            _alive,
+            finished,
+        };
+        let command = |id| Request::Command {
+            id,
+            op: super::super::wire::Op::Remove {
+                entries: vec!["e1".into()],
+            },
+        };
+        for id in 0..REQUESTS as u64 - 1 {
+            assert!(link.send(command(id)));
+        }
+        assert!(!link.send_all(vec![command(100), command(101)]));
+        let mut queued = 0;
+        while outgoing.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, REQUESTS - 1, "part of a refused batch went out");
+        assert!(link.send_all(vec![command(100), command(101)]));
+        assert!(matches!(
+            outgoing.try_recv(),
+            Ok(Request::Command { id: 100, .. })
+        ));
+        assert!(matches!(
+            outgoing.try_recv(),
+            Ok(Request::Command { id: 101, .. })
+        ));
+        drop(outgoing);
+        assert!(!link.send_all(vec![command(102)]));
     }
 
     /// An end the app sends while the link waits to say it cannot keep up still goes out when

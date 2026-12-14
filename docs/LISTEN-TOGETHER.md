@@ -49,7 +49,9 @@ is then, and go out next, even when the room stops meanwhile or changes again be
 song taken out here takes out only the entry it was, never a copy someone else queued since. Skipping to the next copy of the song playing moves the room to that
 entry, and a `context` names the entry it was built for, so one racing another member's start is
 refused as stale. With more than 100 songs queued here, the room's entries past what it takes are
-never taken out, and a song the full room refuses says so. A song queued between
+never taken out, and a song the full room refuses says so. The collection after them is capped on
+its own, so a full hand queue never clears it, and a song queued here past a full room is taken
+out here with the same notice rather than wait unshared to play later. A song queued between
 two others names the entry it follows, and more songs than one command carries go in parts that
 land in order. A file or station playing here never pauses or seeks the room's song, while the
 room's last song playing out here moves the room on. A skipped revision asks for the whole room
@@ -103,10 +105,12 @@ out, quitting or joining another session, goes out once any write under way fini
 two seconds after; if it never arrives, the server frees the seat after its minute of grace. A
 host who joins another session leaves this one, which passes the host role on, as quitting does.
 Ending is confirmed: the host's session stays until the server answers `ended`, an end asked for
-while the link is down goes out once it is back, and one unanswered for ten seconds reconnects and
+while the link is down goes out once the seat is taken back, a repeated end waits for the one
+already out, and one unanswered for ten seconds reconnects and
 is sent again, until the session ends, the server refuses it, or the connection is given up. An
 end that goes out three times unanswered, whether its answer timed out or its link closed first,
-and however often the seat is taken back meanwhile, is given up: the app leaves, says the end was not confirmed, and the listener's own queue comes
+and however often the seat is taken back meanwhile, is given up; a connection that never seats
+the app spends none of those three: the app leaves, says the end was not confirmed, and the listener's own queue comes
 back.
 
 The app reads its own copy of each song, the current one first and the rest 25 at a time, for the
