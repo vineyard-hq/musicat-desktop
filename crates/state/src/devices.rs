@@ -1678,7 +1678,7 @@ impl Devices {
         if playing && !self.claimed {
             self.claimed = true;
             if local {
-                self.pause_elsewhere();
+                self.release_elsewhere();
             }
         }
         if !self.claimed || local {
@@ -1687,18 +1687,15 @@ impl Devices {
         Some(Arc::new(self.snapshot(cx)?))
     }
 
-    /// Pauses the other device that has playback while it plays. A report takes playback off it
-    /// on its own, but a local file sends none and would otherwise play over it.
-    fn pause_elsewhere(&self) {
-        let playing = self
-            .roster
-            .elsewhere
-            .as_ref()
-            .filter(|elsewhere| elsewhere.state.playing);
-        if let (Some(link), Some(elsewhere)) = (&self.link, playing) {
+    /// Tells the other device that has playback that this app took it, so it pauses and drops
+    /// whatever still waits to play there. A report takes playback off it on its own, but a local
+    /// file sends none and would otherwise play over it. A paused device is told too, since a
+    /// skip or play still on its way would start it again.
+    fn release_elsewhere(&self) {
+        if let (Some(link), Some(elsewhere)) = (&self.link, &self.roster.elsewhere) {
             link.send(Request::Control(
                 elsewhere.device.id.clone(),
-                Command::Pause,
+                Command::Released,
             ));
         }
     }
