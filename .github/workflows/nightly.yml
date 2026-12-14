@@ -22,7 +22,7 @@ jobs:
   # nightly was built from. A manual run always builds. Either way the build is main, never another
   # branch.
   gate:
-    if: vars.MUSICAT_NIGHTLY == 'true' && (github.repository == 'vincentt-cmd/musicat-native' && github.ref == 'refs/heads/main')
+    if: vars.MUSICAT_NIGHTLY == 'true' && (github.repository == 'vineyard-hq/musicat-desktop' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     outputs:
       number: ${{ steps.decide.outputs.number }}

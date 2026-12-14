@@ -91,6 +91,15 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
 
+      # A commit from before the cutover still names Sonora's cache in its flake, so a build of it
+      # pushed here would never be fetched and a channel moved to it would build from source.
+      - name: check the flake reads this cache
+        run: |
+          if ! grep -q '"https://musicat.cachix.org"' flake.nix; then
+            echo "::error::flake.nix at this commit does not substitute from musicat.cachix.org"
+            exit 1
+          fi
+
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
       - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
