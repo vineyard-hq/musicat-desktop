@@ -353,16 +353,13 @@ impl Worker {
         let shared = self.shared.clone();
         let screen = source.clone();
         let failed = Unanswered::new(&self.shared, device);
-        let asked = self.shared.transfers.load(Ordering::Relaxed);
         let queued = ordered(&self.shared, &source, Wait::Enqueues, async move {
             // a later transfer queued behind this one would read the source this pauses
-            if shared.transfers.load(Ordering::Relaxed) != asked {
+            if failed.replaced() {
                 log::info!(
                     "youtube: a later transfer replaced the move to {}",
                     failed.target
                 );
-                // the app already waits on the newer transfer, so this one owes it no failure
-                failed.answer();
                 return Ok(());
             }
             match move_screen(&shared, &screen, &failed.target, lounge).await {
@@ -409,23 +406,32 @@ impl Worker {
 
 /// A move between screens not yet known to have reached its target. Dropped unanswered, as when
 /// it fails or the source's queue stops before it runs, it tells the app, which would otherwise
-/// wait on the target.
+/// wait on the target. A move a later transfer replaced stays quiet, since the app waits on that
+/// one now.
 struct Unanswered {
-    out: UnboundedSender<Event>,
+    shared: Arc<Shared>,
     target: String,
+    /// The transfers asked for when this one was, which a later transfer moves on.
+    asked: u64,
     answered: bool,
 }
 
 impl Unanswered {
-    fn new(shared: &Shared, target: &str) -> Self {
+    fn new(shared: &Arc<Shared>, target: &str) -> Self {
         Self {
-            out: shared.out.clone(),
+            shared: shared.clone(),
             target: target.to_owned(),
+            asked: shared.transfers.load(Ordering::Relaxed),
             answered: false,
         }
     }
 
-    /// Marks the move as settled: it reached its target, or a later transfer took its place.
+    /// Whether a later transfer was asked for since this move was.
+    fn replaced(&self) -> bool {
+        self.shared.transfers.load(Ordering::Relaxed) != self.asked
+    }
+
+    /// Marks the move as having reached its target.
     fn answer(mut self) {
         self.answered = true;
     }
@@ -433,8 +439,9 @@ impl Unanswered {
 
 impl Drop for Unanswered {
     fn drop(&mut self) {
-        if !self.answered {
-            self.out
+        if !self.answered && !self.replaced() {
+            self.shared
+                .out
                 .send(Event::TransferFailed(std::mem::take(&mut self.target)))
                 .ok();
         }
@@ -1340,6 +1347,12 @@ mod tests {
         queuing.await.ok();
 
         assert!(matches!(events.try_recv(), Ok(Event::TransferFailed(device)) if device == "tv-2"));
+
+        // one a later transfer replaced owes the app nothing, even dropped before it runs
+        let replaced = Unanswered::new(&shared, "tv-2");
+        shared.transfers.fetch_add(1, Ordering::Relaxed);
+        drop(replaced);
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]
