@@ -20,9 +20,9 @@ use state::{
     AppSettings, Cover, FullscreenControlsAutohide, Playback, PlaybackState, Queue, SideTab, Sonora,
 };
 use ui::{
-    ActiveTheme as _, Artwork, Badge, Button, Flight, Label, Motion, Motioned as _, Popup, Room,
-    Scrollbar, Scrubber, ScrubberState, Springs, Sprung, TabBar, Text, Veiled as _, Zoom, clock,
-    snapped,
+    ActiveTheme as _, Artwork, Badge, Button, Flight, Label, Motion, Motioned as _, NextControl,
+    Popup, PreviousControl, Room, Scrollbar, Scrubber, ScrubberState, Springs, Sprung, TabBar,
+    Text, Veiled as _, Zoom, clock, snapped,
 };
 
 use crate::chrome::{
@@ -156,6 +156,8 @@ pub struct FullscreenView {
     /// `is_window_hovered` with whether the window has focus, so only the exit event tells there.
     left: bool,
     awake: bool,
+    /// Whether a control of the view holds the keyboard, which keeps the controls awake.
+    keyed: bool,
     hidden: SpringState,
     spring_beat: Instant,
     rest: Option<Task<()>>,
@@ -305,6 +307,7 @@ impl FullscreenView {
             inside: true,
             left: false,
             awake: true,
+            keyed: false,
             hidden: SpringState {
                 position: 0.,
                 velocity: 0.,
@@ -474,6 +477,23 @@ impl FullscreenView {
         self.poke(cx);
     }
 
+    /// Moves the keyboard to the next control, or with `forward` false the one before. Asleep
+    /// controls are hidden and out of the Tab order, so Tab wakes them and moves once they have
+    /// drawn again.
+    fn tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awake {
+            self.poke(cx);
+            super::step_controls(forward, window, cx);
+            return;
+        }
+        cx.show_cursor();
+        self.stir(cx);
+        // The first frame draws the woken controls and the next one moves through them.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| super::step_controls(forward, window, cx));
+        });
+    }
+
     fn poke(&mut self, cx: &mut Context<Self>) {
         if self.awake && self.last_moved.elapsed() < WAKE_DEBOUNCE {
             return;
@@ -497,6 +517,7 @@ impl FullscreenView {
             || self.over_volume.is_some()
             || self.scrollbar_held(cx);
         (self.inside && parked)
+            || self.keyed
             || self.volume.held
             || self.pending.is_some()
             || self.context_menu.is_some()
@@ -1633,6 +1654,9 @@ impl Render for FullscreenView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let me = cx.entity_id();
+        self.keyed = window.last_input_was_keyboard()
+            && self.focus.contains_focused(window, cx)
+            && !self.focus.is_focused(window);
         // The cover's flight reports its zoom as it prepaints, after the artwork read it.
         let zoomed = self.cover_zoom.get();
         let viewport = window.viewport_size();
@@ -1905,7 +1929,10 @@ impl Render for FullscreenView {
             .aria_label(t!("player-fullscreen"))
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
-            .map(super::tab_through)
+            .on_action(cx.listener(|this, _: &NextControl, window, cx| this.tab(true, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousControl, window, cx| this.tab(false, window, cx)),
+            )
             .relative()
             .flex()
             .flex_col()

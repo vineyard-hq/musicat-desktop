@@ -2,7 +2,7 @@ pub(crate) mod fullscreen;
 pub(crate) mod workspace;
 
 use gpui::{AnyView, App, InteractiveElement, KeyContext, Window};
-use ui::{NextControl, PreviousControl};
+use ui::{Modal, NextControl, PreviousControl};
 
 use crate::chrome::{Footing, TitleBarOptions};
 
@@ -26,6 +26,18 @@ pub(crate) fn shell_context(name: &'static str) -> KeyContext {
 /// Lets Tab and Shift-Tab walk the buttons, switches and sliders of a shell's `root`, in the
 /// order they are drawn.
 pub(crate) fn tab_through<E: InteractiveElement>(root: E) -> E {
-    root.on_action(|_: &NextControl, window, cx| window.focus_next(cx))
-        .on_action(|_: &PreviousControl, window, cx| window.focus_prev(cx))
+    root.on_action(|_: &NextControl, window, cx| step_controls(true, window, cx))
+        .on_action(|_: &PreviousControl, window, cx| step_controls(false, window, cx))
+}
+
+/// Moves the keyboard to the next control, or with `forward` false the one before. A modal
+/// drawn over the shell keeps the keyboard, so Tab never walks the controls behind it.
+pub(crate) fn step_controls(forward: bool, window: &mut Window, cx: &mut App) {
+    if Modal::any_open(window, cx) {
+        return;
+    }
+    match forward {
+        true => window.focus_next(cx),
+        false => window.focus_prev(cx),
+    }
 }
