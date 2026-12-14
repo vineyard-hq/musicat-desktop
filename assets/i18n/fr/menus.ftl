@@ -110,7 +110,7 @@ playlist-create-shelf = Enregistrer dans
 playlist-edit-title = Modifier la playlist
 playlist-cover-choose = Choisir une image
 playlist-cover-remove = Retirer la couverture
-playlist-cover-unopenable = Sonora ne peut pas ouvrir ce fichier
+playlist-cover-unopenable = Musicat ne peut pas ouvrir ce fichier
 playlist-cover-too-large = Cette image dépasse 40 Mo
 playlist-cover-not-a-picture = Ce fichier n'est pas une image JPEG, PNG ou WebP
 

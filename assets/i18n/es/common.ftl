@@ -110,7 +110,7 @@ downloads-cancel-all = Cancelar todas las descargas
 app-sign-out = Cerrar sesión
 app-quit = Salir
 app-settings = Ajustes…
-app-hide = Ocultar Sonora
+app-hide = Ocultar Musicat
 app-hide-others = Ocultar otros
 app-show-all = Mostrar todo
 app-edit = Edición
@@ -123,7 +123,7 @@ window-maximize = Maximizar
 window-restore = Restaurar
 
 # tray menu
-tray-show = Mostrar Sonora
+tray-show = Mostrar Musicat
 tray-play = Reproducir
 tray-pause = Pausar
 

@@ -59,7 +59,7 @@ equalizer-skipped-more = ほか{ $count ->
        *[other] { $count }件
     }
 equalizer-skip-unknown-type = 不明なフィルタータイプ { $name }
-equalizer-skip-unreadable = Sonora が読み込めるフィルターではありません
+equalizer-skip-unreadable = Musicat が読み込めるフィルターではありません
 equalizer-skip-no-frequency = 周波数がありません
 equalizer-skip-no-gain = ゲインがありません
 equalizer-skip-no-width = Q または帯域幅がありません
@@ -98,14 +98,14 @@ equalizer-overload-slight = 0.1 dB 未満のクリッピング
 equalizer-lower-preamp = プリアンプを下げる
 equalizer-level = レベル
 equalizer-status-bit-perfect = ビットパーフェクト
-equalizer-status-bit-perfect-detail = Sonora からはビットパーフェクト
+equalizer-status-bit-perfect-detail = Musicat からはビットパーフェクト
 equalizer-status-server = その後サウンドサーバーが { $khz } kHz に変換します
 equalizer-status-altered = ビットパーフェクトでない理由:
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = 音量
 equalizer-status-normalized = 平準化
-equalizer-status-direct = Soloist が再生し、Sonora を経由しません
+equalizer-status-direct = 出力デバイスで直接再生
 equalizer-status-rate = { $from } → { $to } kHz
 equalizer-status-bits = { $from } → { $to }ビット
 equalizer-status-float = 浮動小数点 → { $to }ビット

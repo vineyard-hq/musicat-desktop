@@ -108,7 +108,7 @@ downloads-cancel-all = Hủy tất cả lượt tải xuống
 app-sign-out = Đăng xuất
 app-quit = Thoát
 app-settings = Cài đặt…
-app-hide = Ẩn Sonora
+app-hide = Ẩn Musicat
 app-hide-others = Ẩn ứng dụng khác
 app-show-all = Hiện tất cả
 app-edit = Sửa
@@ -121,7 +121,7 @@ window-maximize = Phóng to
 window-restore = Khôi phục
 
 # tray menu
-tray-show = Hiện Sonora
+tray-show = Hiện Musicat
 tray-play = Phát
 tray-pause = Tạm dừng
 

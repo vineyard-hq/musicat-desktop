@@ -62,7 +62,7 @@ equalizer-skipped-more = und { $count ->
        *[other] { $count } weitere
     }
 equalizer-skip-unknown-type = unbekannter Filtertyp { $name }
-equalizer-skip-unreadable = kein Filter, den Sonora lesen kann
+equalizer-skip-unreadable = kein Filter, den Musicat lesen kann
 equalizer-skip-no-frequency = keine Frequenz
 equalizer-skip-no-gain = keine Verstärkung
 equalizer-skip-no-width = kein Q und keine Bandbreite
@@ -102,14 +102,14 @@ equalizer-overload-slight = Übersteuert um weniger als 0,1 dB
 equalizer-lower-preamp = Vorverstärkung senken
 equalizer-level = Pegel
 equalizer-status-bit-perfect = Bitgenau
-equalizer-status-bit-perfect-detail = Bitgenau aus Sonora
+equalizer-status-bit-perfect-detail = Bitgenau aus Musicat
 equalizer-status-server = Der Soundserver wandelt es dann in { $khz } kHz um
 equalizer-status-altered = Nicht bitgenau wegen:
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = Lautstärke
 equalizer-status-normalized = Angeglichen
-equalizer-status-direct = Von Soloist gespielt, an Sonora vorbei
+equalizer-status-direct = Direkt auf dem Ausgabegerät gespielt
 equalizer-status-rate = { $from } → { $to } kHz
 equalizer-status-bits = { $from } → { $to } Bit
 equalizer-status-float = Float → { $to } Bit
