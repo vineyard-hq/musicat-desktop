@@ -29,7 +29,7 @@ use crate::playback::Hold;
 use crate::{Io, Outcome, Playback, Queue, Session, SessionEvent, SessionState, Shelf, Toasts};
 use link::{Heard, Link};
 use mirror::{Changed, Local, Mirror, Now, Shared, rebase};
-use wire::{Reason, Reply, Request, WireTrack};
+use wire::{Reason, Reply, Request, Token, WireTrack};
 
 /// How many digits a session code has.
 pub const CODE_LENGTH: usize = 6;
@@ -81,6 +81,8 @@ pub struct Room {
     pub members: Vec<Member>,
     /// The id the server knows this app's seat by.
     you: String,
+    /// What a reconnect proves the seat with, as the latest `joined` gave it.
+    resume: Token,
 }
 
 impl Room {
@@ -552,23 +554,13 @@ impl Listening {
         }
     }
 
-    /// The request that seats this app: a new session, or the one a code names, which is also
-    /// how a dropped connection takes its seat back.
+    /// The request that seats this app: a new session, the one a code names, or after a dropped
+    /// connection the seat it held, which never seats it anew.
     fn first_request(&self, cx: &App) -> Option<Request> {
         let session = self.session.read(cx);
         let current = session
             .provider_slug()
             .filter(|_| session.client().is_some());
-        let code = match (&self.room, self.intent.as_ref()?) {
-            (Some(room), _) => room.code.clone(),
-            (None, Intent::Join(code)) => code.clone(),
-            (None, Intent::Create) => {
-                return Some(Request::Create {
-                    provider: current?.to_owned(),
-                    features: Vec::new(),
-                });
-            }
-        };
         let mut providers: Vec<String> = session
             .connected()
             .map(|info| info.slug.to_owned())
@@ -579,12 +571,12 @@ impl Listening {
         {
             providers.push(current.to_owned());
         }
-        Some(Request::Join {
-            code,
+        seat_request(
+            self.room.as_ref(),
+            self.intent.as_ref()?,
+            current,
             providers,
-            provider: current.map(str::to_owned),
-            features: Vec::new(),
-        })
+        )
     }
 
     /// Asks the Musicat API for a ticket, then opens the link with it. Every connection takes a
@@ -682,6 +674,7 @@ impl Listening {
                 code,
                 provider,
                 you,
+                resume,
                 members,
                 state,
             } => self.joined(
@@ -690,6 +683,7 @@ impl Listening {
                     provider,
                     members,
                     you,
+                    resume,
                 },
                 state,
                 cx,
@@ -804,11 +798,14 @@ impl Listening {
             }
             return;
         }
+        // a seat asked back after a dropped connection is never traded for a new one: whatever
+        // the refusal, the session is given up and the listener's own queue comes back
         let rejoining = self.room.is_some();
         self.reset(cx);
         let key = match reason {
             Reason::NotFound if rejoining => "toast-session-ended",
             Reason::NotFound => "toast-session-not-found",
+            Reason::Gone => "toast-session-lost",
             Reason::Full => "toast-session-full",
             Reason::RateLimited => "toast-session-rate-limited",
             Reason::TooMany => "toast-session-too-many",
@@ -1638,6 +1635,38 @@ fn signed(event: &SessionEvent, seat: Seat) -> Signed {
     }
 }
 
+/// The request that seats this app. A dropped connection asks back the seat `room` holds, with
+/// its token, and never joins by code, so a seat removed meanwhile or a code handed to another
+/// session is never joined without the listener deciding to.
+fn seat_request(
+    room: Option<&Room>,
+    intent: &Intent,
+    current: Option<&str>,
+    providers: Vec<String>,
+) -> Option<Request> {
+    let provider = current.map(str::to_owned);
+    match (room, intent) {
+        (Some(room), _) => Some(Request::Resume {
+            code: room.code.clone(),
+            member: room.you.clone(),
+            token: room.resume.clone(),
+            providers,
+            provider,
+            features: Vec::new(),
+        }),
+        (None, Intent::Join(code)) => Some(Request::Join {
+            code: code.clone(),
+            providers,
+            provider,
+            features: Vec::new(),
+        }),
+        (None, Intent::Create) => Some(Request::Create {
+            provider: current?.to_owned(),
+            features: Vec::new(),
+        }),
+    }
+}
+
 /// The songs of `queue` a command may name, by id: the current one and what the room sees of
 /// what follows.
 fn local_songs(queue: &Queue) -> HashMap<TrackId, Track> {
@@ -1715,7 +1744,8 @@ mod tests {
     use music::TrackId;
 
     use super::{
-        Changed, Mark, PublishBaseline, Seat, SessionEvent, Signed, apply_track_switch, signed,
+        Changed, Intent, Mark, PublishBaseline, Request, Room, Seat, SessionEvent, Signed,
+        apply_track_switch, seat_request, signed,
     };
 
     fn mark(track: &str, playing: bool, upcoming: &[(&str, bool)]) -> Mark {
@@ -1847,6 +1877,44 @@ mod tests {
                 }
             ),
             Signed::Leave
+        );
+    }
+
+    /// A dropped connection only ever asks back the seat it held, with that seat's token, even
+    /// when the listener first joined by code; a code alone seats this app only before it holds
+    /// a seat, as the listener asked.
+    #[test]
+    fn a_reconnect_asks_back_its_own_seat_and_never_joins() {
+        let providers = || vec!["youtube".to_owned()];
+        let join = Intent::Join("123456".into());
+        let room = Room {
+            code: "123456".into(),
+            provider: "youtube".into(),
+            members: Vec::new(),
+            you: "m2".into(),
+            resume: serde_json::from_value(serde_json::json!("secret")).unwrap(),
+        };
+        for intent in [&join, &Intent::Create] {
+            let Some(Request::Resume {
+                code,
+                member,
+                token,
+                ..
+            }) = seat_request(Some(&room), intent, Some("youtube"), providers())
+            else {
+                panic!("a seated app resumes");
+            };
+            assert_eq!((code.as_str(), member.as_str()), ("123456", "m2"));
+            assert_eq!(token, room.resume);
+        }
+        assert!(matches!(
+            seat_request(None, &join, Some("youtube"), providers()),
+            Some(Request::Join { code, .. }) if code == "123456"
+        ));
+        assert!(seat_request(None, &Intent::Create, None, providers()).is_none());
+        assert!(
+            !format!("{room:?}").contains("secret"),
+            "the token stays out of logs"
         );
     }
 

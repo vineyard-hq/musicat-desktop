@@ -31,9 +31,21 @@ pub(crate) enum Request {
         provider: String,
         features: Vec<String>,
     },
-    /// Joins the session `code` names, or takes this account's seat in it back.
+    /// Joins the session `code` names, as the listener decided to. A seat this account holds
+    /// there from another device is taken over.
     Join {
         code: String,
+        providers: Vec<String>,
+        provider: Option<String>,
+        features: Vec<String>,
+    },
+    /// Takes back the seat `member` after the connection dropped, proven with the token the
+    /// seat's last `joined` carried. It never seats this app anew: a seat that is gone is
+    /// refused as `gone`.
+    Resume {
+        code: String,
+        member: String,
+        token: Token,
         providers: Vec<String>,
         provider: Option<String>,
         features: Vec<String>,
@@ -107,10 +119,12 @@ pub(crate) enum Reply {
         #[allow(dead_code)]
         account: String,
     },
+    /// This app holds the seat `you` now. `resume` is what a reconnect proves it with.
     Joined {
         code: String,
         provider: String,
         you: String,
+        resume: Token,
         members: Vec<Member>,
         state: State,
     },
@@ -170,8 +184,23 @@ pub(crate) enum Reason {
     Stale,
     QueueFull,
     Invalid,
+    /// The seat a resume asked for is not there any more: it was let go, removed by the host or
+    /// taken over from another device.
+    Gone,
     #[serde(other)]
     Unknown,
+}
+
+/// The secret a seat is taken back with after a dropped connection. The server makes a new one
+/// each time the seat is taken, tells it to this app alone, and it is never written to a log.
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub(crate) struct Token(String);
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(..)")
+    }
 }
 
 /// A person in a session, as the server lists them. The name and picture come from the
@@ -420,6 +449,18 @@ mod tests {
                 features: vec![],
             }),
             find("join", None)
+        );
+        let resume = find("resume", None);
+        assert_eq!(
+            written(&Request::Resume {
+                code: "123456".into(),
+                member: "m2".into(),
+                token: Token(resume["token"].as_str().unwrap().into()),
+                providers: vec!["youtube".into()],
+                provider: Some("youtube".into()),
+                features: vec![],
+            }),
+            resume
         );
         assert_eq!(
             written(&Request::Command {

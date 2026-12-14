@@ -25,6 +25,13 @@ it. An API without a listen together server, or an older one, never shows the co
    back after another account signed in is dropped. A link let go of while it connects, as on
    signing out, sends neither the ticket nor `create` or `join`; one let go of after that sends a
    `leave` behind them.
+4. A dropped connection takes its seat back with `resume`, naming the seat and the token its
+   last `joined` carried, never with `join`. The server makes a new token every time the seat is
+   taken and tells it to this app alone, and the app keeps it out of its logs. A seat the host
+   removed meanwhile, one let go after its minute of grace, one taken over from another device,
+   or a code that now names another session is refused as `gone`: the app gives the session up
+   and brings the listener's own queue back rather than joining afresh. Joining by code is only
+   ever the listener's own decision.
 
 In a debug build, `MUSICAT_LISTEN_TOGETHER_URL` points the link at another server, such as one run
 locally. The ticket still comes from the API, so that server needs the API's secret.

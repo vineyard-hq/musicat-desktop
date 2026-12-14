@@ -12,6 +12,7 @@
     { "type": "hello", "version": 2, "ticket": "t" },
     { "type": "create", "provider": "youtube", "features": [] },
     { "type": "join", "code": "123456", "providers": ["youtube"], "provider": "youtube", "features": [] },
+    { "type": "resume", "code": "123456", "member": "m2", "token": "r2Vz7mQKc0dF3hNw9xYpL1aBtUoE5sGiJkMnPqRvWxZ", "providers": ["youtube"], "provider": "youtube", "features": [] },
     { "type": "command", "id": 1, "op": { "op": "start", "track": { "id": "dQw4w9WgXcQ", "name": "Song", "artists": "Artist", "album": "Album", "duration": 213000, "isrc": "GBARL9300135", "cover": "https://i.ytimg.com/vi/x/hq.jpg" }, "context": [{ "id": "abcdefghijk", "name": "Next", "duration": 1000 }], "position": 0, "playing": true } },
     { "type": "command", "id": 2, "op": { "op": "advance", "from": "e1", "to": null, "position": 0, "playing": true } },
     { "type": "command", "id": 3, "op": { "op": "set", "from": "e3", "playing": false, "position": 42000 } },
@@ -28,7 +29,7 @@
   ],
   "replies": [
     { "type": "welcome", "account": "0b5f4c1e-7d1a-4c55-9f4e-2a6f1c3d9e10", "now": 1800000001000 },
-    { "type": "joined", "code": "123456", "provider": "youtube", "needs": [], "you": "m2", "members": [{ "id": "m1", "name": "Alice", "host": true }, { "id": "m2", "name": "Bob", "host": false, "away": true, "provider": "youtube" }], "state": { "revision": 3, "current": "e1", "playing": true, "position": 1000, "at": 1800000000500, "queue": ["e3"], "context": ["e2"], "tracks": [{ "entry": "e1", "by": "m1", "track": { "id": "dQw4w9WgXcQ", "name": "Song", "duration": 213000 } }, { "entry": "e3", "by": "m2", "track": { "id": "zzzzzzzzzzz", "service": "soundcloud", "name": "Outside", "duration": 0 } }, { "entry": "e2", "by": "m1", "track": { "id": "abcdefghijk", "name": "Next", "duration": 1000 } }] }, "now": 1800000001000 },
+    { "type": "joined", "code": "123456", "provider": "youtube", "needs": [], "you": "m2", "resume": "r2Vz7mQKc0dF3hNw9xYpL1aBtUoE5sGiJkMnPqRvWxZ", "members": [{ "id": "m1", "name": "Alice", "host": true }, { "id": "m2", "name": "Bob", "host": false, "away": true, "provider": "youtube" }], "state": { "revision": 3, "current": "e1", "playing": true, "position": 1000, "at": 1800000000500, "queue": ["e3"], "context": ["e2"], "tracks": [{ "entry": "e1", "by": "m1", "track": { "id": "dQw4w9WgXcQ", "name": "Song", "duration": 213000 } }, { "entry": "e3", "by": "m2", "track": { "id": "zzzzzzzzzzz", "service": "soundcloud", "name": "Outside", "duration": 0 } }, { "entry": "e2", "by": "m1", "track": { "id": "abcdefghijk", "name": "Next", "duration": 1000 } }] }, "now": 1800000001000 },
     { "type": "members", "members": [{ "id": "m1", "name": "Alice", "host": true }], "needs": [] },
     { "type": "update", "by": "m1", "state": { "revision": 4, "current": "e1", "playing": false, "position": 42000, "at": 1800000002000 } },
     { "type": "snapshot", "state": { "revision": 0, "current": null, "playing": false, "position": 0, "at": 0, "queue": [], "context": [] } },
@@ -39,6 +40,7 @@
     { "type": "kicked" },
     { "type": "replaced" },
     { "type": "error", "reason": "provider", "provider": "youtube" },
-    { "type": "error", "reason": "unauthorized" }
+    { "type": "error", "reason": "unauthorized" },
+    { "type": "error", "reason": "gone" }
   ]
 }
