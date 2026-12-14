@@ -20,8 +20,13 @@ pub struct Tags {
     io: Io,
     track: Option<Track>,
     state: TagState,
+    /// Whether a save is under way. It outlives the editor, so another track's editor waits
+    /// for it before saving.
     saving: bool,
     task: Option<Task<()>>,
+    /// The save under way. Closing the editor leaves it running, since a save that changed
+    /// files still has to tell the person and have the library read them again.
+    save: Option<Task<()>>,
 }
 
 impl Tags {
@@ -41,6 +46,7 @@ impl Tags {
             state: TagState::Loading,
             saving: false,
             task: None,
+            save: None,
         }
     }
 
@@ -59,7 +65,6 @@ impl Tags {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.task = None;
         self.track = None;
-        self.saving = false;
         cx.notify();
     }
 
@@ -73,7 +78,6 @@ impl Tags {
 
         self.track = Some(track);
         self.state = TagState::Loading;
-        self.saving = false;
         cx.notify();
 
         let io = self.io.clone();
@@ -115,7 +119,8 @@ impl Tags {
         let has_local_folder = !self.session.read(cx).local_paths().is_empty();
         let keep_dates = self.settings.read(cx).keep_tag_dates();
         let library = self.library.clone();
-        self.task = Some(cx.spawn(async move |this, cx| {
+        let saved = id.clone();
+        self.save = Some(cx.spawn(async move |this, cx| {
             let written = join(io.spawn(async move {
                 editor?
                     .set_track_tags(&id.to_string(), tags, keep_dates)
@@ -136,7 +141,10 @@ impl Tags {
                 }
                 match (written, partial) {
                     (Ok(()), _) => {
-                        this.track = None;
+                        // the editor may have been closed, or opened on another track, meanwhile
+                        if this.track.as_ref().and_then(|track| track.id.as_ref()) == Some(&saved) {
+                            this.track = None;
+                        }
                         Toasts::linked(Outcome::Done, "toast-tags-saved", name, target, cx);
                     }
                     (Err(error), Some(partial)) => {
