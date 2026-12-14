@@ -10,10 +10,11 @@ use music::{LyricsHit, LyricsProvider, LyricsQuery};
 const SOURCE: &str = lyrics::LRC_RED;
 const SEARCH: &str = "https://lrc.red/api/v1";
 const TRUST: u32 = 180;
+/// lrc.red asks every client to name itself with a link and a contact email.
 const AGENT: &str = concat!(
     "musicat/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/vineyard-hq/musicat-desktop)"
+    " (https://github.com/vineyard-hq/musicat-desktop; musicat@vinn.network)"
 );
 
 /// The lrc.red catalogue of Apple Music lyrics. Its terms ask every client to name itself with a
