@@ -696,13 +696,13 @@ enum Opening {
 
 impl SeekGate {
     /// Bumps the sequence, enqueues the job from `make`, and interrupts any blocking read or
-    /// older seek on the audio thread while holding the gate lock.
+    /// older seek on the audio thread while holding the gate lock. Returns the job's sequence.
     fn issue<F: Fetch>(
         &self,
         cue: &Cue,
         jobs: &std::sync::mpsc::Sender<Job<F>>,
         make: impl FnOnce(u64) -> Job<F>,
-    ) {
+    ) -> u64 {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.issued = state.issued.wrapping_add(1);
         let seq = state.issued;
@@ -714,6 +714,7 @@ impl SeekGate {
         if let Some(interrupter) = &state.interrupter {
             interrupter.interrupt();
         }
+        seq
     }
 
     /// Arm only the generation this job opened. An older decoder must never rearm a cue
@@ -756,14 +757,52 @@ impl SeekGate {
     }
 
     /// Runs `acknowledge` only while no seek or stop has cleared `cue`, serialized with
-    /// [`issue`](Self::issue).
-    fn acknowledge_if_ready(&self, cue: &Cue, acknowledge: impl FnOnce()) -> bool {
-        let _state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    /// [`issue`](Self::issue). It is handed the sequence of the last command issued, so a
+    /// command with a later one is known to have come after it.
+    fn acknowledge_if_ready(&self, cue: &Cue, acknowledge: impl FnOnce(u64)) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if cue.cleared() {
             return false;
         }
-        acknowledge();
+        acknowledge(state.issued);
         true
+    }
+
+    /// Opens a gapless follower at its start through `open`, with the gate holding the
+    /// follower's `interrupter` from before the open begins, so a stop, load or seek issued while
+    /// an open blocks on the network interrupts the follower rather than the track that ended. A
+    /// follower that such a command overtook, before or during its open, goes back in `queued` to
+    /// wait for it, since a seek reopens the track it follows and keeps it lined up behind.
+    fn open_follower<L: Clone, P>(
+        &self,
+        cue: &Cue,
+        interrupter: Option<Interrupter>,
+        (active, loaded): (&Active, L),
+        queued: &mut Option<(Active, L)>,
+        open: impl FnOnce(Opening, L) -> Result<P, OpenError>,
+    ) -> Option<P> {
+        let (opening, issued) = {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if cue.cleared() {
+                *queued = Some((active.clone(), loaded));
+                return None;
+            }
+            state.interrupter = interrupter;
+            let opening = match &state.interrupter {
+                Some(handle) => Opening::Seek(Duration::ZERO, handle.prepare_seek()),
+                None => Opening::Provider(Duration::ZERO),
+            };
+            (opening, state.issued)
+        };
+        match open(opening, loaded.clone()) {
+            Ok(opened) => Some(opened),
+            Err(_) => {
+                if self.superseded(issued) {
+                    *queued = Some((active.clone(), loaded));
+                }
+                None
+            }
+        }
     }
 
     /// Waits for any in-flight [`issue`](Self::issue) to finish interrupting, then reports
@@ -792,6 +831,9 @@ struct Joined {
     next: Option<(Active, Option<Duration>)>,
     /// Present when `ended` stopped with a terminal error; carries whether it timed out.
     failure: Option<bool>,
+    /// The sequence of the last command the seek gate had issued when the audio thread claimed
+    /// this end. A seek with a later one was issued after the claim, so it moved `next`.
+    claimed: u64,
 }
 
 /// Moves `current` on to what the audio thread is decoding, as long as the load it reports ending
@@ -828,14 +870,38 @@ fn flush_first_write(
     }
 }
 
+/// Where a seek moved the track that follows `join`, when the listener issued it after the audio
+/// thread claimed the end. `sought` is the sequence of the seek whose `Seeked` is still waiting in
+/// `announcing`. The seek gate orders the claim and the seek, and a seek that comes after the claim
+/// lands on whatever is sounding by then, which is the track that followed.
+fn crossed_seek(
+    announcing: Option<&PlaybackEvent>,
+    sought: Option<u64>,
+    join: &Joined,
+) -> Option<Duration> {
+    match announcing {
+        Some(PlaybackEvent::Seeked { at, .. })
+            if join.failure.is_none()
+                && join.next.is_some()
+                && sought.is_some_and(|seq| seq > join.claimed) =>
+        {
+            Some(*at)
+        }
+        _ => None,
+    }
+}
+
 /// Applies an audio-thread join or failure to the engine's active load, ignoring stale reports from
-/// an earlier load even when its replacement shares the same track id.
+/// an earlier load even when its replacement shares the same track id. `crossed` is where a seek
+/// that crossed the join moved the track that follows, which then starts there once its audio is
+/// heard rather than from its beginning.
 fn apply_join(
     current: &mut Option<Active>,
     segued: &mut Option<Active>,
     announcing: &mut Option<PlaybackEvent>,
     events: &UnboundedSender<PlaybackEvent>,
     join: Joined,
+    crossed: Option<Duration>,
 ) {
     let ended = join.ended.id.clone();
     let duration = join.next.as_ref().and_then(|(_, length)| *length);
@@ -872,13 +938,17 @@ fn apply_join(
         .ok();
     if let Some(next) = current {
         announce_length(events, &next.id, duration);
-        events
-            .send(PlaybackEvent::Playing {
-                id: Some(next.id.clone()),
-                request: next.request,
-                at: Duration::ZERO,
-            })
-            .ok();
+        let start = PlaybackEvent::Playing {
+            id: Some(next.id.clone()),
+            request: next.request,
+            at: crossed.unwrap_or_default(),
+        };
+        match crossed {
+            Some(_) => *announcing = Some(start),
+            None => {
+                events.send(start).ok();
+            }
+        }
     }
 }
 
@@ -1018,6 +1088,9 @@ async fn dispatch<F: Fetch>(
     // where the track being fetched will open. A seek while it loads moves this rather than the
     // decoder, since the decoder for it does not exist yet.
     let mut hold = Duration::ZERO;
+    // the sequence of the last seek sent to the audio thread, which tells a seek that crossed a
+    // gapless join from one the track that ended took before it ended
+    let mut sought: Option<u64> = None;
     let (fetched, mut arrivals) = unbounded_channel::<Fetched<F>>();
     // the wait on the current track's download, so the state hears when all of it is in
     let mut watching = None;
@@ -1043,8 +1116,16 @@ async fn dispatch<F: Fetch>(
                 let before = current.clone();
                 // A join heard while a load is fetching comes from the decoder that load stopped.
                 if inflight.is_none() {
-                    flush_first_write(&mut written, &cue, &mut announcing, &events);
-                    apply_join(&mut current, &mut segued, &mut announcing, &events, join);
+                    // A seek that crossed the join belongs to the track that follows, so its
+                    // first audio is announced after the end, as that track's start.
+                    let crossed = crossed_seek(announcing.as_ref(), sought, &join);
+                    if crossed.is_none() {
+                        flush_first_write(&mut written, &cue, &mut announcing, &events);
+                    }
+                    apply_join(&mut current, &mut segued, &mut announcing, &events, join, crossed);
+                    if crossed.is_some() {
+                        flush_first_write(&mut written, &cue, &mut announcing, &events);
+                    }
                 }
                 if !same_active(current.as_ref(), before.as_ref()) {
                     watch_ahead(&fetch, &current, &mut ahead, &downloads, &mut watching);
@@ -1266,7 +1347,7 @@ async fn dispatch<F: Fetch>(
                                 at: position,
                             },
                         });
-                        seek_gate.issue(&cue, &jobs, |seq| Job::Seek { position, seq });
+                        sought = Some(seek_gate.issue(&cue, &jobs, |seq| Job::Seek { position, seq }));
                     }
                     Command::Gain(level) => {
                         jobs.send(Job::Gain(level)).ok();
@@ -1891,9 +1972,12 @@ fn audio_loop<F: Fetch>(
             written = 0;
             playing = false;
             paced.pause();
-        } else if let Some(Join {
-            ended, next, at, ..
-        }) = take_clean_join(&mut joining, cue.played(), &cue, &seek_gate)
+        } else if let Some((
+            Join {
+                ended, next, at, ..
+            },
+            claimed,
+        )) = take_clean_join(&mut joining, cue.played(), &cue, &seek_gate)
         {
             let follows = next.is_some();
             joins
@@ -1901,6 +1985,7 @@ fn audio_loop<F: Fetch>(
                     ended,
                     next,
                     failure: None,
+                    claimed,
                 })
                 .ok();
             heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
@@ -1989,6 +2074,7 @@ fn audio_loop<F: Fetch>(
                                         ended: active.clone(),
                                         next: None,
                                         failure: Some(error.timed_out()),
+                                        claimed: seq,
                                     })
                                     .ok();
                             });
@@ -2020,16 +2106,23 @@ fn audio_loop<F: Fetch>(
                     {
                         let duration = fetch.length(&loaded);
                         active.request = join.ended.request;
-                        current = Playing::open(
-                            fetch.as_ref(),
-                            &active,
-                            loaded,
-                            Opening::Provider(Duration::ZERO),
-                            written,
-                            normalise,
-                            &events,
-                        )
-                        .ok();
+                        current = seek_gate.open_follower(
+                            &cue,
+                            fetch.interrupter(&loaded),
+                            (&active, loaded),
+                            &mut queued,
+                            |opening, loaded| {
+                                Playing::open(
+                                    fetch.as_ref(),
+                                    &active,
+                                    loaded,
+                                    opening,
+                                    written,
+                                    normalise,
+                                    &events,
+                                )
+                            },
+                        );
                         seek_gate.set(current.as_ref().and_then(|held| held.source.interrupter()));
                         if current.is_some() {
                             join.next = Some((active, duration));
@@ -2096,7 +2189,7 @@ fn audio_loop<F: Fetch>(
                         continue;
                     }
                     if has_track
-                        && !seek_gate.acknowledge_if_ready(&cue, || {
+                        && !seek_gate.acknowledge_if_ready(&cue, |_| {
                             if let Some(mark) = heard.get() {
                                 events
                                     .send(PlaybackEvent::Paused {
@@ -2155,6 +2248,7 @@ fn audio_loop<F: Fetch>(
                                         ended: join.ended.clone(),
                                         next: None,
                                         failure: Some(error.timed_out()),
+                                        claimed: seq,
                                     })
                                     .ok();
                             });
@@ -2208,6 +2302,7 @@ fn audio_loop<F: Fetch>(
                                                 ended: active.clone(),
                                                 next: None,
                                                 failure: Some(error.timed_out()),
+                                                claimed: seq,
                                             })
                                             .ok();
                                     });
@@ -2314,16 +2409,23 @@ fn audio_loop<F: Fetch>(
                 let next = next.and_then(|(mut active, loaded)| {
                     active.request = request;
                     let duration = fetch.length(&loaded);
-                    current = Playing::open(
-                        fetch.as_ref(),
-                        &active,
-                        loaded,
-                        Opening::Provider(Duration::ZERO),
-                        0,
-                        normalise,
-                        &events,
-                    )
-                    .ok();
+                    current = seek_gate.open_follower(
+                        &cue,
+                        fetch.interrupter(&loaded),
+                        (&active, loaded),
+                        &mut queued,
+                        |opening, loaded| {
+                            Playing::open(
+                                fetch.as_ref(),
+                                &active,
+                                loaded,
+                                opening,
+                                0,
+                                normalise,
+                                &events,
+                            )
+                        },
+                    );
                     current.as_ref().map(|_| (active, duration))
                 });
                 seek_gate.set(current.as_ref().and_then(|held| held.source.interrupter()));
@@ -2368,20 +2470,23 @@ fn audio_loop<F: Fetch>(
     }
 }
 
-/// Claim a clean end under the command lock. A seek that cleared the cue
-/// first still needs the draining decoder so it can reopen that track.
+/// Claim a clean end under the command lock, with the sequence of the last command issued before
+/// the claim. A seek that cleared the cue first still needs the draining decoder so it can reopen
+/// that track. One issued after the claim moves whatever follows it.
 fn take_clean_join<F: Fetch>(
     joining: &mut Option<Join<F>>,
     played: u64,
     cue: &Cue,
     gate: &SeekGate,
-) -> Option<Join<F>> {
+) -> Option<(Join<F>, u64)> {
     let join = joining.as_ref()?;
     if join.failure.is_some() || played < join.at {
         return None;
     }
     let mut finished = None;
-    gate.acknowledge_if_ready(cue, || finished = joining.take());
+    gate.acknowledge_if_ready(cue, |claimed| {
+        finished = joining.take().map(|join| (join, claimed));
+    });
     finished
 }
 
@@ -2405,7 +2510,7 @@ fn settle_failed_join<F: Fetch>(
         return false;
     }
     let ended = join.ended.clone();
-    if !seek_gate.acknowledge_if_ready(cue, || {
+    if !seek_gate.acknowledge_if_ready(cue, |claimed| {
         cue.clear();
         heard.set(None);
         joins
@@ -2413,6 +2518,7 @@ fn settle_failed_join<F: Fetch>(
                 ended,
                 next: None,
                 failure: Some(timed_out),
+                claimed,
             })
             .ok();
     }) {
@@ -2477,7 +2583,7 @@ fn acknowledge_resume(
     seek_gate: &SeekGate,
     events: &UnboundedSender<PlaybackEvent>,
 ) -> bool {
-    seek_gate.acknowledge_if_ready(cue, || {
+    seek_gate.acknowledge_if_ready(cue, |_| {
         if let Some(mark) = heard.get()
             && adopt.is_none_or(|(load, _)| mark.load == load)
         {
@@ -3016,6 +3122,7 @@ mod tests {
                     ended: active(1, "one", request),
                     next: Some((active(2, "two", request), None)),
                     failure: None,
+                    claimed: 0,
                 },
             ),
             Some(request)
@@ -3036,6 +3143,7 @@ mod tests {
                     ended: active(1, "one", old),
                     next: Some((active(2, "two", old), None)),
                     failure: None,
+                    claimed: 0,
                 },
             ),
             None
@@ -3054,6 +3162,7 @@ mod tests {
                     ended: active(1, "one", request),
                     next: None,
                     failure: None,
+                    claimed: 0,
                 },
             ),
             Some(request)
@@ -3090,7 +3199,9 @@ mod tests {
                 ended: active(1, "clip", request),
                 next: None,
                 failure: None,
+                claimed: 0,
             },
+            None,
         );
         assert_eq!(
             rx.try_recv().unwrap(),
@@ -3121,7 +3232,9 @@ mod tests {
                     ended: active(load, "same", ended_request),
                     next: Some((active(3, "next", ended_request), None)),
                     failure: None,
+                    claimed: 0,
                 },
+                None,
             );
             if load == 1 {
                 assert!(rx.try_recv().is_err());
@@ -3169,7 +3282,9 @@ mod tests {
                 ended: active(1, "same", stale),
                 next: None,
                 failure: Some(true),
+                claimed: 0,
             },
+            None,
         );
         assert_eq!(current, Some(active(2, "same", replacement)));
         assert_eq!(segued, Some(active(3, "next", replacement)));
@@ -3185,7 +3300,9 @@ mod tests {
                 ended: active(2, "same", replacement),
                 next: None,
                 failure: Some(true),
+                claimed: 0,
             },
+            None,
         );
         assert_eq!(current, None);
         assert_eq!(segued, None);
@@ -3264,7 +3381,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Job::Resume { adopt: None })));
         assert!(defer_control(false, true, &cue));
         let mut emitted = false;
-        assert!(!gate.acknowledge_if_ready(&cue, || emitted = true));
+        assert!(!gate.acknowledge_if_ready(&cue, |_| emitted = true));
         assert!(!emitted);
         let mut pending_control = Some(Job::<Clips>::Resume { adopt: None });
 
@@ -3287,7 +3404,7 @@ mod tests {
             ready_control(&mut pending_control, true, &cue),
             Some(Job::Resume { adopt: None })
         ));
-        assert!(gate.acknowledge_if_ready(&cue, || emitted = true));
+        assert!(gate.acknowledge_if_ready(&cue, |_| emitted = true));
         assert!(emitted);
 
         // A cleared cue with no active or pending track must not stash a stray control.
@@ -3445,7 +3562,14 @@ mod tests {
             request,
             at: Duration::ZERO,
         });
-        apply_join(&mut current, &mut segued, &mut announcing, &events, settled);
+        apply_join(
+            &mut current,
+            &mut segued,
+            &mut announcing,
+            &events,
+            settled,
+            None,
+        );
         assert_eq!(current, None);
         assert_eq!(segued, None);
         assert!(announcing.is_none());
@@ -3762,7 +3886,9 @@ mod tests {
                 ended: active(2, "two", old),
                 next: Some((active(3, "three", old), None)),
                 failure: None,
+                claimed: 0,
             },
+            None,
         );
         assert_eq!(engine_current, Some(active(3, "three", fresh)));
         assert_eq!(engine_segued, Some(active(3, "three", fresh)));
@@ -4043,5 +4169,181 @@ mod tests {
                 at: Duration::from_secs(12),
             }
         );
+    }
+
+    /// A seek the listener issues after the audio thread claimed a gapless join, but before the
+    /// engine read that join, lands on the track that follows. The engine must announce that
+    /// track starting where the seek put it, after the end, rather than a seek in the track that
+    /// ended followed by the next one from its start.
+    #[tokio::test]
+    async fn a_seek_that_crosses_a_gapless_join_starts_the_next_track_where_it_landed() {
+        let (commands, command_rx) = unbounded_channel();
+        let (events_tx, event_rx) = unbounded_channel();
+        let mut events: Box<dyn PlaybackEvents> = Box::new(Events(event_rx));
+        let (cue, written) = Cue::new();
+        let (jobs, job_rx) = channel();
+        let (joins, joined) = unbounded_channel();
+        let (_changed, gone) = unbounded_channel();
+        let seek_gate = SeekGate::default();
+        let audio = AudioLink {
+            cue: cue.clone(),
+            written,
+            gone,
+            heard: Heard::default(),
+            seek_gate: seek_gate.clone(),
+            jobs,
+            joined,
+        };
+        tokio::spawn(dispatch(
+            Arc::new(GatedFetch::default()),
+            config().tuning,
+            command_rx,
+            events_tx,
+            audio,
+        ));
+        let (first, next) = (TrackId::from("first"), TrackId::from("next"));
+        let request = PlayRequest::fresh();
+        commands
+            .send(Command::Load {
+                request,
+                id: first.clone(),
+                at: None,
+                play: true,
+                seamless: false,
+            })
+            .unwrap();
+        let job_rx = &job_rx;
+        let job = |wanted: fn(&Job<GatedFetch>) -> bool| {
+            tokio::time::timeout(PATIENCE, async move {
+                loop {
+                    match job_rx.try_recv() {
+                        Ok(job) if wanted(&job) => break job,
+                        Err(TryRecvError::Disconnected) => panic!("engine stopped"),
+                        _ => tokio::task::yield_now().await,
+                    }
+                }
+            })
+        };
+        let Job::Play {
+            active, seq: play, ..
+        } = job(|job| matches!(job, Job::Play { .. })).await.unwrap()
+        else {
+            unreachable!()
+        };
+        seek_gate.arm(play, &cue, false);
+        until(&mut events, |event| {
+            matches!(event, PlaybackEvent::Playing { .. })
+        })
+        .await;
+
+        // The audio thread claims the end under the gate before the seek is issued, and the
+        // engine handles the seek before it reads that join.
+        commands
+            .send(Command::Seek(Duration::from_secs(90)))
+            .unwrap();
+        let Job::Seek { seq: seek, .. } = job(|job| matches!(job, Job::Seek { .. })).await.unwrap()
+        else {
+            unreachable!()
+        };
+        let following = Active {
+            load: LoadId(99),
+            id: next.clone(),
+            request,
+        };
+        joins
+            .send(Joined {
+                ended: active,
+                next: Some((following, None)),
+                failure: None,
+                claimed: play,
+            })
+            .unwrap();
+        // The seek moved the track that followed, and its first audio is already out.
+        seek_gate.arm(seek, &cue, false);
+
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(PlaybackEvent::Playing { .. })) {
+            let event = until(&mut events, |event| {
+                matches!(
+                    event,
+                    PlaybackEvent::Playing { .. }
+                        | PlaybackEvent::Seeked { .. }
+                        | PlaybackEvent::Ended { .. }
+                )
+            })
+            .await;
+            seen.push(event);
+        }
+        assert_eq!(
+            seen,
+            [
+                PlaybackEvent::Ended {
+                    id: Some(first),
+                    request,
+                },
+                PlaybackEvent::Playing {
+                    id: Some(next),
+                    request,
+                    at: Duration::from_secs(90),
+                },
+            ]
+        );
+    }
+
+    /// A body that never arrives, so a decoder opened over it blocks until it is interrupted.
+    struct Stalled;
+
+    impl sound::stream::Source for Stalled {
+        async fn chunk(&mut self) -> Result<Option<bytes::Bytes>> {
+            std::future::pending().await
+        }
+    }
+
+    /// A stop issued while a gapless follower's decoder is blocked opening interrupts that open,
+    /// and the follower goes back in the queue, rather than the stop interrupting the track that
+    /// ended and leaving the audio thread waiting on the network.
+    #[tokio::test]
+    async fn a_stop_interrupts_a_follower_blocked_opening() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        let (jobs, _job_rx) = channel::<Job<GatedFetch>>();
+        let download = sound::stream::Stream::pulling(Stalled, None, sound::stream::Plain);
+        let follower = Interrupter::Progressive(Arc::new(sound::decode::Progressive::new(
+            "test",
+            Duration::from_secs(10),
+            download,
+            None,
+        )));
+        let (opening_tx, opening_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let opener = gate.clone();
+        let cue_audio = cue.clone();
+        std::thread::spawn(move || {
+            let active = active(2, "next", PlayRequest::fresh());
+            let mut queued = None;
+            let opened = opener.open_follower(
+                &cue_audio,
+                Some(follower),
+                (&active, ()),
+                &mut queued,
+                |opening, ()| {
+                    opening_tx.send(()).ok();
+                    match opening {
+                        Opening::Seek(at, prepared) => prepared.open(at).map_err(OpenError::Failed),
+                        Opening::Provider(_) => Err(OpenError::Unavailable),
+                    }
+                },
+            );
+            done_tx
+                .send((opened.is_some(), queued.map(|(active, ())| active.id)))
+                .ok();
+        });
+        opening_rx.recv_timeout(PATIENCE).unwrap();
+        gate.issue(&cue, &jobs, |_| Job::Stop);
+        let (opened, queued) = done_rx
+            .recv_timeout(PATIENCE)
+            .expect("the follower's open was never interrupted");
+        assert!(!opened);
+        assert_eq!(queued, Some(TrackId::from("next")));
     }
 }
