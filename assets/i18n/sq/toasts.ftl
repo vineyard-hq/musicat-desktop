@@ -3,7 +3,7 @@ toast-playlist-renamed = Lista e luajtjes u riemërtua
 toast-playlist-updated = Lista e luajtjes u përditësua
 toast-playlist-cover-changed = Kopertina e listës së luajtjes u ndryshua
 toast-playlist-cover-removed = Kopertina e listës së luajtjes u hoq
-toast-playlist-reorder-unsupported = Ky shërbim nuk e lejon Sonora të ndryshojë renditjen e një liste luajtjeje
+toast-playlist-reorder-unsupported = Ky shërbim nuk e lejon Musicat të ndryshojë renditjen e një liste luajtjeje
 toast-playlist-reorder-ruled = Kjo listë luajtjeje renditet sipas rregullave të saj. Ndrysho renditjen te Rregullat inteligjente
 toast-playlist-ruled = Kjo listë luajtjeje i zgjedh vetë këngët nga rregullat e saj
 toast-playlist-deleted = Lista e luajtjes u fshi
@@ -42,7 +42,6 @@ toast-next-artist = Artisti luhet i radhës
 toast-last-artist = Artisti luhet i fundit
 toast-queue-failed = Nuk mund të shtohej në radhë
 toast-transfer-failed = Nuk mund të luhej në atë pajisje
-toast-queue-local-elsewhere = Skedarët lokalë nuk mund të shtohen në radhë në një pajisje tjetër
 toast-queued-tracks = { $count ->
     [one] { $count } këngë u shtua në radhë
    *[other] { $count } këngë u shtuan në radhë
@@ -65,7 +64,7 @@ toast-sleep-ended = Kohëmatësi i gjumit përfundoi
 toast-radio-failed = Radio për { $name } nuk mund të nisej
 toast-similar-failed = Nuk u gjetën këngë të ngjashme me { $name }
 toast-open-failed = { $name } nuk mund të hapej
-toast-open-unsupported = { $name } nuk është skedar audio që Sonora mund ta luajë
+toast-open-unsupported = { $name } nuk është skedar audio që Musicat mund ta luajë
 toast-open-all-failed = { $count ->
     [one] { $count } skedar nuk mund të hapej
    *[other] { $count } skedarë nuk mund të hapeshin
@@ -74,7 +73,7 @@ toast-open-some-failed = Disa skedarë nuk mund të hapeshin
 toast-keys-error = Gabim në çelësin e luajtjes
 toast-why = Pse?
 toast-sign-in-to-play = { $name } transmeton vetëm për një dëgjues të lidhur
-toast-restore-failed = { $name } nuk mundi të rihynte, kështu që Sonora vazhdoi pa të
+toast-restore-failed = { $name } nuk mundi të rihynte, kështu që Musicat vazhdoi pa të
 toast-session-invalidated = Seanca jote e { $name } u zhvlerësua
 toast-sign-in = Hyr
 toast-track-unplayable = { $name } nuk mund të luhej
@@ -174,7 +173,7 @@ toast-link-copied = Lidhja u kopjua
 toast-lyrics-copied = Tekstet u kopjuan
 toast-link-sign-in = Hyr te { $name } për ta hapur këtë lidhje
 toast-keybind-taken = { $name } nuk e ka më atë shkurtore
-toast-link-unreadable = Kjo lidhje nuk të çon diku që Sonora mund ta hapë
+toast-link-unreadable = Kjo lidhje nuk të çon diku që Musicat mund ta hapë
 toast-theme-link-unreadable = Ajo lidhje teme është e dëmtuar ose përmban diçka tjetër nga një temë
 toast-theme-install-failed = { $name } nuk mund të instalohet
 toast-theme-delete-failed = { $name } nuk mund të fshihet

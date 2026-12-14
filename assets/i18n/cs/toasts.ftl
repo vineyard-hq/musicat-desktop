@@ -3,7 +3,7 @@ toast-playlist-renamed = Playlist přejmenován
 toast-playlist-updated = Playlist upraven
 toast-playlist-cover-changed = Obal playlistu změněn
 toast-playlist-cover-removed = Obal playlistu odebrán
-toast-playlist-reorder-unsupported = Tato služba Sonoře nedovolí měnit pořadí v playlistu
+toast-playlist-reorder-unsupported = Tato služba Musicatu nedovolí měnit pořadí v playlistu
 toast-playlist-reorder-ruled = Tento playlist je řazený podle svých pravidel. Řazení změníš v Chytrých pravidlech
 toast-playlist-ruled = Tento playlist si vybírá skladby sám podle svých pravidel
 toast-playlist-deleted = Playlist smazán
@@ -43,7 +43,7 @@ toast-next-artist = Interpret se přehrá jako další
 toast-last-artist = Interpret se přehrá jako poslední
 toast-queue-failed = Toto se nepodařilo přidat do fronty
 toast-transfer-failed = Na tomto zařízení se nepodařilo přehrávat
-toast-queue-local-elsewhere = Místní soubory nelze přidat do fronty na jiném zařízení
+toast-queue-local-elsewhere = Při odesílání do zařízení lze do fronty přidat jen skladby z YouTube Music
 toast-queued-tracks = { $count ->
     [one] { $count } skladba přidána do fronty
     [few] { $count } skladby přidány do fronty
@@ -70,7 +70,7 @@ toast-sleep-ended = Časovač usnutí skončil
 toast-radio-failed = Rádio pro { $name } se nepodařilo spustit
 toast-similar-failed = Ke skladbě { $name } se nepodařilo najít podobné skladby
 toast-open-failed = { $name } se nepodařilo otevřít
-toast-open-unsupported = { $name } není zvukový soubor, který Sonora umí přehrát
+toast-open-unsupported = { $name } není zvukový soubor, který Musicat umí přehrát
 toast-open-all-failed = { $count ->
     [one] { $count } soubor se nepodařilo otevřít
     [few] { $count } soubory se nepodařilo otevřít
@@ -82,7 +82,7 @@ toast-why = Proč?
 toast-sign-in-to-play = { $name } lze streamovat jen po přihlášení
 toast-plan-refused = Služba { $name } přehrává hudbu jen s placeným předplatným
 toast-plan-upgrade = Zobrazit tarify
-toast-restore-failed = Službu { $name } se nepodařilo znovu přihlásit, a tak Sonora pokračovala bez ní
+toast-restore-failed = Službu { $name } se nepodařilo znovu přihlásit, a tak Musicat pokračoval bez ní
 toast-session-invalidated = Tvoje relace { $name } byla zneplatněna
 toast-sign-in = Přihlásit se
 toast-track-unplayable = { $name } se nepodařilo přehrát
@@ -191,13 +191,13 @@ toast-downloads-cancelled = { $count ->
 }
 toast-settings-broken = Oprav řádek { $name } v settings.json, aby se změny uložily
 toast-tray-unavailable = Systémová lišta není k dispozici, ikonu nelze zobrazit
-toast-autostart-failed = Nepodařilo se změnit, zda se Sonora otevře po přihlášení
+toast-autostart-failed = Nepodařilo se změnit, zda se Musicat otevře po přihlášení
 toast-link-copied = Odkaz zkopírován
 toast-share-failed = Server nedokázal vytvořit odkaz ke sdílení
 toast-lyrics-copied = Text zkopírován
 toast-link-sign-in = Pro otevření tohoto odkazu se přihlas k { $name }
 toast-keybind-taken = { $name } už tuto zkratku nemá
-toast-link-unreadable = Tento odkaz Sonora neumí otevřít
+toast-link-unreadable = Tento odkaz Musicat neumí otevřít
 toast-theme-link-unreadable = Odkaz na motiv je poškozený nebo obsahuje něco jiného než motiv
 toast-theme-install-failed = { $name } nelze nainstalovat
 toast-theme-delete-failed = { $name } nelze smazat

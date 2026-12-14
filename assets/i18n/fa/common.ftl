@@ -110,7 +110,7 @@ downloads-cancel-all = لغو همه دانلودها
 app-sign-out = خروج از حساب
 app-quit = خروج
 app-settings = تنظیمات…
-app-hide = پنهان کردن Sonora
+app-hide = پنهان کردن Musicat
 app-hide-others = پنهان کردن بقیه
 app-show-all = نمایش همه
 app-edit = ویرایش
@@ -123,7 +123,7 @@ window-maximize = بیشینه کردن
 window-restore = بازگرداندن
 
 # tray menu
-tray-show = نمایش Sonora
+tray-show = نمایش Musicat
 tray-play = پخش
 tray-pause = مکث
 

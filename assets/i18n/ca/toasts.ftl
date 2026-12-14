@@ -3,7 +3,7 @@ toast-playlist-renamed = S'ha canviat el nom de la llista de reproducció
 toast-playlist-updated = S'ha actualitzat la llista de reproducció
 toast-playlist-cover-changed = S'ha canviat la portada de la llista de reproducció
 toast-playlist-cover-removed = S'ha tret la portada de la llista de reproducció
-toast-playlist-reorder-unsupported = Aquest servei no permet que Sonora canviï l'ordre d'una llista de reproducció
+toast-playlist-reorder-unsupported = Aquest servei no permet que Musicat canviï l'ordre d'una llista de reproducció
 toast-playlist-reorder-ruled = Aquesta llista s'ordena segons les seves regles. Canvia'n l'ordre a «Regles intel·ligents»
 toast-playlist-ruled = Aquesta llista tria les cançons segons les seves regles
 toast-playlist-deleted = S'ha suprimit la llista de reproducció
@@ -43,7 +43,7 @@ toast-next-artist = L'artista es reproduirà a continuació
 toast-last-artist = L'artista es reproduirà al final
 toast-queue-failed = No s'ha pogut afegir a la cua
 toast-transfer-failed = No s'ha pogut reproduir en aquest dispositiu
-toast-queue-local-elsewhere = Els fitxers locals no es poden afegir a la cua d'un altre dispositiu
+toast-queue-local-elsewhere = Mentre emets, només es poden afegir a la cua pistes de YouTube Music
 toast-queued-tracks = { $count ->
     [one] S'ha afegit { $count } pista a la cua
    *[other] S'han afegit { $count } pistes a la cua
@@ -66,7 +66,7 @@ toast-sleep-ended = S'ha acabat el temporitzador de repòs
 toast-radio-failed = No s'ha pogut iniciar la ràdio de { $name }
 toast-similar-failed = No s'han pogut trobar pistes similars a { $name }
 toast-open-failed = No s'ha pogut obrir { $name }
-toast-open-unsupported = { $name } no és un fitxer d'àudio que Sonora pugui reproduir
+toast-open-unsupported = { $name } no és un fitxer d'àudio que Musicat pugui reproduir
 toast-open-all-failed = { $count ->
     [one] No s'ha pogut obrir { $count } fitxer
    *[other] No s'han pogut obrir { $count } fitxers
@@ -75,7 +75,7 @@ toast-open-some-failed = No s'han pogut obrir alguns fitxers
 toast-keys-error = Error amb la clau de reproducció
 toast-why = Per què?
 toast-sign-in-to-play = { $name } només permet la reproducció en línia amb una sessió iniciada
-toast-restore-failed = No s'ha pogut tornar a iniciar la sessió a { $name } i Sonora ha continuat sense aquest servei
+toast-restore-failed = No s'ha pogut tornar a iniciar la sessió a { $name } i Musicat ha continuat sense aquest servei
 toast-session-invalidated = S'ha invalidat la teva sessió de { $name }
 toast-sign-in = Inicia la sessió
 toast-track-unplayable = No s'ha pogut reproduir { $name }
@@ -175,7 +175,7 @@ toast-link-copied = S'ha copiat l'enllaç
 toast-lyrics-copied = S'ha copiat la lletra
 toast-link-sign-in = Inicia la sessió a { $name } per obrir aquest enllaç
 toast-keybind-taken = { $name } ja no té aquesta drecera
-toast-link-unreadable = Sonora no pot obrir el contingut d'aquest enllaç
+toast-link-unreadable = Musicat no pot obrir el contingut d'aquest enllaç
 toast-theme-link-unreadable = L'enllaç està malmès o porta a un contingut que no és un tema
 toast-theme-install-failed = No es pot instal·lar { $name }
 toast-theme-delete-failed = No es pot suprimir { $name }

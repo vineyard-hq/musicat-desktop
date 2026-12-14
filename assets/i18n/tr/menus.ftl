@@ -100,7 +100,7 @@ playlist-create-shelf = Kaydedilecek yer
 playlist-edit-title = Çalma listesini düzenle
 playlist-cover-choose = Resim seç
 playlist-cover-remove = Kapağı kaldır
-playlist-cover-unopenable = Sonora bu dosyayı açamıyor
+playlist-cover-unopenable = Musicat bu dosyayı açamıyor
 playlist-cover-too-large = Bu resim 40 MB’tan büyük
 playlist-cover-not-a-picture = Bu dosya JPEG, PNG veya WebP resmi değil
 

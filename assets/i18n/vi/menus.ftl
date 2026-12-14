@@ -103,7 +103,7 @@ playlist-create-shelf = Lưu vào
 playlist-edit-title = Sửa danh sách phát
 playlist-cover-choose = Chọn ảnh
 playlist-cover-remove = Xóa ảnh bìa
-playlist-cover-unopenable = Sonora không mở được tệp này
+playlist-cover-unopenable = Musicat không mở được tệp này
 playlist-cover-too-large = Ảnh này lớn hơn 40 MB
 playlist-cover-not-a-picture = Tệp này không phải ảnh JPEG, PNG hoặc WebP
 

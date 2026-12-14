@@ -62,7 +62,7 @@ equalizer-skipped-more = dhe { $count ->
        *[other] { $count } të tjerë
     }
 equalizer-skip-unknown-type = lloj i panjohur filtri { $name }
-equalizer-skip-unreadable = nuk është filtër që Sonora mund ta lexojë
+equalizer-skip-unreadable = nuk është filtër që Musicat mund ta lexojë
 equalizer-skip-no-frequency = pa frekuencë
 equalizer-skip-no-gain = pa përforcim
 equalizer-skip-no-width = pa Q ose gjerësi brezi
@@ -102,14 +102,14 @@ equalizer-overload-slight = Prerje nën 0,1 dB
 equalizer-lower-preamp = Ul paraamplifikimin
 equalizer-level = Niveli
 equalizer-status-bit-perfect = Bit-perfect
-equalizer-status-bit-perfect-detail = Bit-perfect nga Sonora
+equalizer-status-bit-perfect-detail = Bit-perfect nga Musicat
 equalizer-status-server = Serveri i zërit pastaj e konverton në { $khz } kHz
 equalizer-status-altered = Jo bit-perfect për shkak të:
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = Volumi
 equalizer-status-normalized = Normalizuar
-equalizer-status-direct = Luhet nga Soloist, duke anashkaluar Sonora
+equalizer-status-direct = Luhet drejtpërdrejt në pajisjen dalëse
 equalizer-status-rate = { $from } → { $to } kHz
 equalizer-status-bits = { $from } → { $to } bit
 equalizer-status-float = Float → { $to } bit

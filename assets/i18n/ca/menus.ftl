@@ -111,7 +111,7 @@ playlist-create-shelf = Desa a
 playlist-edit-title = Edita la llista de reproducció
 playlist-cover-choose = Tria una imatge
 playlist-cover-remove = Treu la portada
-playlist-cover-unopenable = Sonora no pot obrir aquest fitxer
+playlist-cover-unopenable = Musicat no pot obrir aquest fitxer
 playlist-cover-too-large = Aquesta imatge supera els 40 MB
 playlist-cover-not-a-picture = El fitxer no és una imatge JPEG, PNG ni WebP
 

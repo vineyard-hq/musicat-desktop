@@ -108,7 +108,7 @@ downloads-cancel-all = すべてのダウンロードをキャンセル
 app-sign-out = サインアウト
 app-quit = 終了
 app-settings = 設定…
-app-hide = Sonoraを隠す
+app-hide = Musicat を隠す
 app-hide-others = ほかを隠す
 app-show-all = すべてを表示
 app-edit = 編集
@@ -121,7 +121,7 @@ window-maximize = 最大化
 window-restore = 元に戻す
 
 # tray menu
-tray-show = Sonora を表示
+tray-show = Musicat を表示
 tray-play = 再生
 tray-pause = 一時停止
 

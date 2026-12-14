@@ -64,7 +64,7 @@ equalizer-skipped-more = і ще { $count ->
        *[other] { $count }
     }
 equalizer-skip-unknown-type = невідомий тип фільтра { $name }
-equalizer-skip-unreadable = фільтр, який Sonora не може прочитати
+equalizer-skip-unreadable = фільтр, який Musicat не може прочитати
 equalizer-skip-no-frequency = немає частоти
 equalizer-skip-no-gain = немає підсилення
 equalizer-skip-no-width = немає Q або ширини смуги
@@ -106,14 +106,14 @@ equalizer-overload-slight = Перевантаження менш ніж на 0,
 equalizer-lower-preamp = Знизити передпідсилення
 equalizer-level = Рівень
 equalizer-status-bit-perfect = Bit-perfect
-equalizer-status-bit-perfect-detail = Sonora передає сигнал bit-perfect
+equalizer-status-bit-perfect-detail = Musicat передає сигнал bit-perfect
 equalizer-status-server = Далі звуковий сервер перетворює його на { $khz } кГц
 equalizer-status-altered = Не bit-perfect через:
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = Гучність
 equalizer-status-normalized = Нормалізація
-equalizer-status-direct = Грає Soloist, в обхід Sonora
+equalizer-status-direct = Відтворюється безпосередньо на пристрої виведення
 equalizer-status-rate = { $from } → { $to } кГц
 equalizer-status-bits = { $from } → { $to } біт
 equalizer-status-float = Float → { $to } біт

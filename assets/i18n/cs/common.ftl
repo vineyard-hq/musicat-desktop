@@ -112,7 +112,7 @@ downloads-cancel-all = Zrušit všechna stahování
 app-sign-out = Odhlásit se
 app-quit = Ukončit
 app-settings = Nastavení…
-app-hide = Skrýt Sonoru
+app-hide = Skrýt Musicat
 app-hide-others = Skrýt ostatní
 app-show-all = Zobrazit vše
 app-edit = Upravit
@@ -125,7 +125,7 @@ window-maximize = Maximalizovat
 window-restore = Obnovit
 
 # tray menu
-tray-show = Zobrazit Sonoru
+tray-show = Zobrazit Musicat
 tray-play = Přehrát
 tray-pause = Pozastavit
 
@@ -259,4 +259,4 @@ nav-return-top = Zpět nahoru
 
 # power
 wake-reason = Hraje hudba
-autostart-reason = Otevřít Sonoru po přihlášení
+autostart-reason = Otevřít Musicat po přihlášení

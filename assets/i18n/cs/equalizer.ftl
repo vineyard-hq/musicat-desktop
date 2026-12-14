@@ -64,7 +64,7 @@ equalizer-skipped-more = a { $count ->
        *[other] { $count } dalších
     }
 equalizer-skip-unknown-type = neznámý typ filtru { $name }
-equalizer-skip-unreadable = není filtr, který Sonora umí přečíst
+equalizer-skip-unreadable = není filtr, který Musicat umí přečíst
 equalizer-skip-no-frequency = chybí frekvence
 equalizer-skip-no-gain = chybí zisk
 equalizer-skip-no-width = chybí Q nebo šířka pásma
@@ -106,14 +106,14 @@ equalizer-overload-slight = Přebuzení pod 0,1 dB
 equalizer-lower-preamp = Snížit předzesílení
 equalizer-level = Úroveň
 equalizer-status-bit-perfect = Bit-perfect
-equalizer-status-bit-perfect-detail = Bit-perfect ze Sonory
+equalizer-status-bit-perfect-detail = Bit-perfect z Musicatu
 equalizer-status-server = Zvukový server ho pak převede na { $khz } kHz
 equalizer-status-altered = Není bit-perfect kvůli:
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = Hlasitost
 equalizer-status-normalized = Normalizace
-equalizer-status-direct = Přehrává Soloist, mimo Sonoru
+equalizer-status-direct = Přehrává se přímo na výstupním zařízení
 equalizer-status-rate = { $from } → { $to } kHz
 equalizer-status-bits = { $from } → { $to } bit
 equalizer-status-float = Float → { $to } bit
