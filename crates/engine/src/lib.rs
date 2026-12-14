@@ -1924,6 +1924,10 @@ struct Join<F: Fetch> {
     /// When the device will have played out the end of `ended`, for a join that reopens, from
     /// the moment the queue was heard to its end while playing.
     drained: Option<Instant>,
+    /// Whether the output has reopened for the track that follows. That track is then written,
+    /// and the join is claimed on a later pass, once a pause or seek taken off the queue
+    /// meanwhile has been answered and the first of the track is queued.
+    reopened: bool,
 }
 
 impl<F: Fetch> Join<F> {
@@ -1985,7 +1989,9 @@ fn audio_loop<F: Fetch>(
         let idle = current.is_none()
             || !playing
             || paced.full()
-            || joining.as_ref().is_some_and(|join| join.reopen)
+            || joining
+                .as_ref()
+                .is_some_and(|join| join.reopen && !join.reopened)
             || current
                 .as_ref()
                 .is_some_and(|held| held.source.is_interrupted());
@@ -2032,30 +2038,43 @@ fn audio_loop<F: Fetch>(
         });
 
         // A join that reopens the output waits for the end to be heard and played out of the
-        // device, answering commands meanwhile, and reopens before it is claimed, so the app
-        // moves on to the next track only once that track can be heard, and only while playing.
-        // A pause or stop already taken off the queue goes first, against the ending track, and
-        // the drain starts again once playback resumes.
+        // device, answering commands meanwhile, then reopens and writes the next track. It is
+        // claimed on a later pass, once that track is queued and no pause, stop or seek taken off
+        // the queue meanwhile holds it back, so the app moves on to the next track only once it
+        // can be heard. A pause or stop before the reopen restarts the drain on resume; one after
+        // it is answered against the ending track, which the app still shows.
+        let mut reopen_at = None;
         if let Some(join) = joining.as_mut().filter(|join| join.reopen) {
             let halting = matches!(job, Some(Job::Pause | Job::Stop));
             let heard_out = playing && !halting && !cue.cleared() && cue.played() >= join.at;
             match (heard_out, join.drained) {
+                (true, _) if join.reopened => join.reopen = written <= join.at,
                 (false, _) => join.drained = None,
                 (true, None) => join.drained = Some(Instant::now() + paced.drain()),
                 (true, Some(until)) if Instant::now() >= until => {
-                    join.reopen = false;
                     join.drained = None;
-                    if let Some(following) = &current {
-                        paced = match paced.reopen_at(following.rate) {
-                            Ok(reopened) => reopened,
-                            Err(_) => return,
-                        };
-                        if paced.play().is_err() {
-                            return;
-                        }
+                    match &current {
+                        Some(following) => reopen_at = Some(following.rate),
+                        None => join.reopen = false,
                     }
                 }
                 (true, Some(_)) => {}
+            }
+        }
+        if let Some(rate) = reopen_at {
+            paced = match paced.reopen_at(rate) {
+                Ok(reopened) => reopened,
+                Err(_) => {
+                    end_before_lost_output(&mut joining, &cue, &seek_gate, &joins, &changed);
+                    return;
+                }
+            };
+            if paced.play_quietly().is_err() {
+                end_before_lost_output(&mut joining, &cue, &seek_gate, &joins, &changed);
+                return;
+            }
+            if let Some(join) = joining.as_mut() {
+                join.reopened = true;
             }
         }
 
@@ -2151,7 +2170,10 @@ fn audio_loop<F: Fetch>(
                             // rate in place
                             paced = match paced.reopen_at(opened.rate) {
                                 Ok(reopened) => reopened,
-                                Err(_) => return,
+                                Err(_) => {
+                                    changed.send(()).ok();
+                                    return;
+                                }
                             };
                             heard.set(Some(opened.mark(paced.rate())));
                             current = Some(opened);
@@ -2333,6 +2355,19 @@ fn audio_loop<F: Fetch>(
                     ) {
                         Ok(opened) => {
                             seek_gate.set(opened.source.interrupter());
+                            // the output already reopened for the next track goes back to this
+                            // one's rate, which the seek has cleared everything queued at
+                            if join.reopened {
+                                let rate = opened.rate;
+                                paced = match paced.reopen_at(rate) {
+                                    Ok(reopened) => reopened,
+                                    Err(_) => {
+                                        heard.set(Some(opened.mark(rate)));
+                                        changed.send(()).ok();
+                                        return;
+                                    }
+                                };
+                            }
                             current = Some(opened);
                             if seek_gate.superseded(seq) {
                                 continue;
@@ -2566,6 +2601,7 @@ fn audio_loop<F: Fetch>(
                     failure: error.as_deref().map(music::trouble::timed_out),
                     reopen,
                     drained: None,
+                    reopened: false,
                 });
                 continue;
             }
@@ -2579,6 +2615,34 @@ fn audio_loop<F: Fetch>(
             Err(_) => return,
         }
     }
+}
+
+/// Hands the app the end of a track that was heard to its last sample while the output failed to
+/// reopen at the rate of the track after it, and only then reports the output gone. The app moves
+/// on from that end as from any, its queue and an end-of-track sleep timer included, before it
+/// rebuilds the engine, which then starts the next track afresh.
+fn end_before_lost_output<F: Fetch>(
+    joining: &mut Option<Join<F>>,
+    cue: &Cue,
+    gate: &SeekGate,
+    joins: &UnboundedSender<Joined>,
+    changed: &UnboundedSender<()>,
+) {
+    if let Some(join) = joining.as_mut() {
+        join.reopen = false;
+        join.next = None;
+    }
+    if let Some((Join { ended, .. }, claimed)) = take_clean_join(joining, cue.played(), cue, gate) {
+        joins
+            .send(Joined {
+                ended,
+                next: None,
+                failure: None,
+                claimed,
+            })
+            .ok();
+    }
+    changed.send(()).ok();
 }
 
 /// Claim a clean end under the command lock, with the sequence of the last command issued before
@@ -3600,6 +3664,7 @@ mod tests {
             failure,
             reopen: false,
             drained: None,
+            reopened: false,
         }
     }
 
@@ -3715,6 +3780,29 @@ mod tests {
         assert!(joining.is_some());
         cue.arm();
         assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_some());
+        assert!(joining.is_none());
+    }
+
+    /// When the output will not reopen at the next track's rate, the end that was heard still
+    /// reaches the app, without the next track and ahead of the lost output, so the queue and an
+    /// end-of-track sleep timer move on from it before the engine is rebuilt.
+    #[test]
+    fn a_failed_rate_reopen_hands_over_the_end_before_the_loss() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let request = PlayRequest::fresh();
+        let next = Some((active(2, "two", request), None));
+        let mut join = test_join(active(1, "one", request), next, 0, None);
+        join.reopen = true;
+        let mut joining = Some(join);
+        let (joins, mut joined) = unbounded_channel();
+        let (changed, mut lost) = unbounded_channel();
+        end_before_lost_output(&mut joining, &cue, &gate, &joins, &changed);
+        let ended = joined.try_recv().expect("the end is handed over");
+        assert_eq!(ended.ended.id, TrackId::from("one"));
+        assert!(ended.next.is_none() && ended.failure.is_none());
+        assert!(lost.try_recv().is_ok());
         assert!(joining.is_none());
     }
 

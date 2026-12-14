@@ -390,14 +390,20 @@ impl Paced {
     }
 
     pub fn play(&mut self) -> Result<(), Gone> {
+        self.play_quietly().map_err(|_| self.disconnected())
+    }
+
+    /// `play`, leaving the engine untold when the output is gone, for a caller that has to
+    /// settle what was heard before it reports the loss.
+    pub fn play_quietly(&mut self) -> Result<(), Gone> {
         if self.output.failed() {
-            return Err(self.disconnected());
+            return Err(Gone);
         }
         self.queue.draining = false;
         self.output.play();
         // a stream that paused on a device the system no longer plays on retires as it wakes
         if self.output.failed() {
-            return Err(self.disconnected());
+            return Err(Gone);
         }
         Ok(())
     }
@@ -488,8 +494,9 @@ impl Paced {
     /// played out or been cleared. An exclusive stream that has to reopen at the new rate is
     /// opened again in place on the same device, paused, with the same cue, volume, equalizer and
     /// analysers, and every other stream follows as `follow_rate` has it. When the same device
-    /// will not open exclusively again the engine is told the output is gone, so its rebuild
-    /// picks whatever plays instead.
+    /// will not open exclusively again this fails without telling the engine, so the caller can
+    /// settle what was heard first and then report the output gone, whose rebuild picks whatever
+    /// plays instead.
     pub fn reopen_at(self, rate: u32) -> Result<Self, Gone> {
         if !self.output.retire_for_rate(rate, &self.changed) {
             self.follow_rate(rate);
@@ -510,7 +517,6 @@ impl Paced {
             }
             Err(error) => {
                 log::warn!("sink: cannot reopen the output at the track's rate: {error:#}");
-                changed.send(()).ok();
                 Err(Gone)
             }
         }
