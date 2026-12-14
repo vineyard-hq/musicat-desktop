@@ -2405,7 +2405,10 @@ impl Playback {
         if self.awaits_details(track, cx) {
             self.track = Some(track.clone());
             self.load = None;
-            self.wait_for_file(id, at, cx);
+            // the load was asked to play, so the answer plays it whatever played before
+            self.hold(at, cx);
+            self.intent = Intent::Play;
+            self.deferred_load = Some(id);
             self.look_up_bare(cx);
             return false;
         }
@@ -5702,6 +5705,7 @@ impl Playback {
                         log::warn!("playback: cannot look up the restored queue: {error:#}");
                         this.missed.extend(ids);
                         this.play_bare_current(cx);
+                        this.look_up_bare(cx);
                         return;
                     }
                 };
@@ -5754,7 +5758,7 @@ impl Playback {
     /// Takes up the current track once its lookup has answered, or failed, as the one to play,
     /// and plays it when the listener pressed play meanwhile. One the account could not answer
     /// for plays as it was saved, as it would offline.
-    fn play_bare_current(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn play_bare_current(&mut self, cx: &mut Context<Self>) {
         let current = self.queue.read(cx).current().cloned();
         let same = |track: &Track| current.as_ref().is_some_and(|now| now.id == track.id);
         if let Some(fresh) = current.clone()
