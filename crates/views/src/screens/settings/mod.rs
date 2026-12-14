@@ -139,7 +139,6 @@ enum Slot {
     SponsorBlock,
     SkipAiMusic,
     IncludeMusicVideos,
-    ClassifyOnline,
     KeepTracks,
     CacheSize,
     CacheUsage,
@@ -1195,10 +1194,6 @@ impl SettingsView {
                 t!("settings-skip-ai-music"),
                 t!("settings-skip-ai-music-detail"),
             ),
-            Slot::ClassifyOnline => (
-                t!("settings-classify-online"),
-                t!("settings-classify-online-detail"),
-            ),
             Slot::IncludeMusicVideos => (
                 t!("settings-include-music-videos"),
                 t!("settings-include-music-videos-detail"),
@@ -1422,7 +1417,6 @@ impl SettingsView {
             Slot::Gapless => self.gapless_row(cx),
             Slot::SponsorBlock => self.sponsorblock_row(cx),
             Slot::SkipAiMusic => self.skip_ai_music_row(cx),
-            Slot::ClassifyOnline => self.classify_online_row(cx),
             Slot::IncludeMusicVideos => self.include_music_videos_row(cx),
             Slot::KeepTracks => self.keep_tracks_row(cx),
             Slot::CacheSize => self.cache_size_row(window, cx),
