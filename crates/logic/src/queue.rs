@@ -1102,11 +1102,12 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Removes matching occurrences from the remaining play order and its shuffle source.
     /// The same track can be queued by hand and recommended independently.
     pub fn remove_matching(&mut self, remove: impl Fn(QueueEntry<'_, O>) -> bool) {
+        // a replay row sits under its own uid, but its source entry is keyed by the occurrence
         let heard: HashSet<String> = self
             .past
             .iter()
             .chain(self.current.as_ref())
-            .map(|entry| entry.uid.clone())
+            .flat_map(|entry| [entry.uid.clone(), entry.source_uid().to_owned()])
             .collect();
         let marked = |entry: &Entry<O>| remove(entry.view());
         let before = self.upcoming.len() + self.source.len();
@@ -2047,6 +2048,21 @@ mod tests {
         );
         assert_eq!(restored.upcoming().filter(|t| t.name == "clip").count(), 1);
         assert_eq!(restored.upcoming().filter(|t| t.name == "audio").count(), 1);
+    }
+
+    #[test]
+    fn removing_a_song_keeps_the_source_entry_of_a_replay_now_playing() {
+        let mut order = super::Order::<()>::new(true);
+        order.source = vec![entry("a"), entry("b")];
+        let mut replay = entry("a");
+        replay.uid = "test-replay".to_owned();
+        replay.replay_of = Some("test-a".to_owned());
+        order.current = Some(replay);
+        order.upcoming = VecDeque::from(vec![entry("b")]);
+
+        order.remove_matching(|entry| entry.track.name == "a");
+
+        assert_eq!(ids(&order.source.iter().cloned().collect()), ["a", "b"]);
     }
 
     fn entry(id: &str) -> Entry<()> {
