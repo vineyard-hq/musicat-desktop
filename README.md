@@ -25,9 +25,12 @@ Run this command from the repository root.
 cargo run --locked --release --package sonora
 ```
 
-If an older build can no longer connect, update to a build that uses
-`https://api.musicat.studio`. Remove any old `MUSICAT_API_URL` override before
-restarting. You may need to sign in again in your browser.
+If your account disappears after an update, **check for offline downloads or an
+unfinished sign-out before signing in again**. A new sign-in can replace the old
+credential. See [Recover a saved sign-in](docs/ARCHITECTURE.md#recover-a-saved-sign-in).
+
+To reconnect, use a build that targets `https://api.musicat.studio`, remove any
+outdated `MUSICAT_API_URL` override and restart. Sign in through your browser if prompted.
 
 ## Contributing
 

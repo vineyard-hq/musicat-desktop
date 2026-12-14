@@ -116,6 +116,24 @@ If Musicat cannot read or verify a saved credential, it keeps the session and cr
 in place. Restoring keychain access can resolve a temporary read failure. A malformed
 credential or one belonging to another service requires separate recovery before sign-out.
 
+### Recover a saved sign-in
+
+Changing the API address can make Desktop start signed out even though the old
+credential is still in the keychain. Desktop cannot use that credential to identify
+offline downloads or verify who owns the data to erase. An empty account screen
+does not confirm sign-out. Cleanup requests already recorded can still retry.
+
+Before signing in again, disconnect from the network. Restart the same profile with
+the build that saved the credential, or run the current build with
+`MUSICAT_API_URL` set to the exact address you used before. Keep the original client ID.
+If the saved credential is still usable, you can access the account’s downloads in
+offline mode. If you meant to sign out, complete sign-out there and check that
+cleanup finishes. Signing out removes the account’s downloads.
+
+The default profile has one keychain entry. Once a new sign-in replaces it,
+switching the address back cannot recover the previous credential. To reconnect
+to the current service, quit Desktop, remove the override and restart the updated build online.
+
 ## Playlists and library
 
 A playlist stores each song once, identified by its service and track ID. Saving the queue
@@ -180,7 +198,7 @@ to local-only mode without deleting remote data.
 ## Shared playback
 
 When `GET /me` reports `listen_together: true`, a signed-in user can share playback
-and a queue. Leaving restores the user's own queue. See [Listen together](LISTEN-TOGETHER.md)
+and a queue. Leaving restores the active provider’s saved queue. See [Listen together](LISTEN-TOGETHER.md)
 for connection and recovery behaviour.
 
 ## Local development

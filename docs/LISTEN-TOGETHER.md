@@ -33,7 +33,8 @@ it. If the flag is missing or false, Desktop hides the control.
    ever the listener's own decision.
 
 In a debug build, `MUSICAT_LISTEN_TOGETHER_URL` points the link at another server, such as one run
-locally. Use a trusted test endpoint. Desktop sends it a ticket from the configured API.
+locally. Use a trusted test endpoint configured with the same ticket secret as the test
+API. Desktop sends the endpoint a ticket from that API. Never put the secret in Desktop.
 
 ## Keeping in step
 
