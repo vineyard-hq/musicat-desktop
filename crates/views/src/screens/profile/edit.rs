@@ -5,7 +5,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Focusable as _, PathPromptOptions, Pixels, Window, div};
 use i18n::t;
-use logic::profile::{BIO_MAX, Draft, DraftError, NAME_MAX};
+use logic::profile::{BIO_MAX, Draft, DraftError, HANDLE_LEN, NAME_MAX};
 use ui::{
     ActiveTheme as _, Avatar, Button, Field, Form, Initials, Label, Modal, SpokenLabel, Text,
 };
@@ -185,6 +185,13 @@ impl ProfileView {
                     .field(
                         Field::new(&self.handle, cx)
                             .label(t!("profile-edit-handle"))
+                            // counted as the draft keeps it, so it agrees with what is wrong
+                            .aside(used(
+                                "profile-edit-handle-count",
+                                draft.tidied().handle.chars().count(),
+                                *HANDLE_LEN.end(),
+                                cx,
+                            ))
                             .error(handle_error),
                     )
                     .field(

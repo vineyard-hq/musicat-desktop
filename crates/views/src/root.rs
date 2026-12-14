@@ -823,9 +823,20 @@ impl Root {
                 let home = self.screens.home.clone();
                 Box::new(move |cx| home.read(cx).is_loading(cx))
             }
-            Destination::History | Destination::Profile => {
+            Destination::History => {
                 let history = Sonora::global(cx).history.clone();
                 Box::new(move |cx| matches!(history.read(cx).state(), HistoryState::Loading))
+            }
+            // the cards read the history and the library of the shelf the session leads with
+            Destination::Profile => {
+                let history = Sonora::global(cx).history.clone();
+                let session = Sonora::global(cx).session.clone();
+                let library = library.clone();
+                Box::new(move |cx| {
+                    let shelf = session.read(cx).primary_shelf();
+                    matches!(history.read(cx).state(), HistoryState::Loading)
+                        || matches!(library.read(cx).state(shelf), LibraryState::Loading)
+                })
             }
             Destination::Releases => {
                 let releases = Sonora::global(cx).releases.clone();
@@ -1215,6 +1226,8 @@ impl Root {
             return shell;
         }
         clear_listing(cx);
+        // a page shown again in place, as a reconnect does, is not a visit from elsewhere
+        let arrived = self.screens.beneath.as_ref() != Some(&page);
         self.screens.beneath = Some(page.clone());
 
         let mut toolbar = None;
@@ -1273,7 +1286,7 @@ impl Root {
             }
             Destination::Profile => {
                 let profile = self.screens.profile.clone();
-                profile.update(cx, |profile, cx| profile.open(cx));
+                profile.update(cx, |profile, cx| profile.open(arrived, cx));
                 profile.into()
             }
             Destination::Artist(id) => {

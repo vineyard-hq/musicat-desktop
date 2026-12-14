@@ -25,7 +25,8 @@ use logic::profile::{CardKind, Draft, Layout, Range, plays_since};
 use music::{ItemId, UserProfile};
 use state::{PlaybackState, Session, SessionState, Sonora};
 use ui::{
-    ActiveTheme as _, Button, Input, Label, ModalFocus, Popovers, Room, Scrollbar, Text, corners,
+    ActiveTheme as _, Button, Input, Label, ModalFocus, Popovers, Room, Scrollbar, Text, Vacancy,
+    corners,
 };
 
 use crate::chrome::Chrome;
@@ -111,10 +112,11 @@ impl ProfileView {
             sonora.playback.clone(),
         );
         // a switch to another account starts afresh, so a draft, a picture still being chosen
-        // or a card in hand never lands on the account that came after
+        // or a card in hand never lands on the account that came after. Going offline or
+        // signing back in to the same account keeps what is open.
         cx.observe(&session, |this: &mut Self, _, cx| {
             let account = this.account(cx).map(|account| account.id);
-            if account != this.owner {
+            if account.is_some() && account != this.owner {
                 this.owner = account;
                 this.reset(cx);
                 this.focus.clear();
@@ -155,15 +157,20 @@ impl ProfileView {
         }
     }
 
-    /// Readies the page for a visit: no editor, chooser, menu or Customize left open from
-    /// before, and the history asked for again so its plays are current. Where the page was
+    /// Readies the page for a visit, asking for the history again so its plays are current. A
+    /// visit from another page, `arrived`, also starts with no editor, chooser, menu or Customize
+    /// left open from before, while the page shown again in place keeps them. Where the page was
     /// scrolled to stays, as on every page that is kept between visits.
-    pub(crate) fn open(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open(&mut self, arrived: bool, cx: &mut Context<Self>) {
         let history = Sonora::global(cx).history.clone();
         history.update(cx, |history, cx| history.refresh(cx));
-        self.reset(cx);
-        self.focus.clear();
-        self.owner = self.account(cx).map(|account| account.id);
+        if arrived {
+            self.reset(cx);
+            self.focus.clear();
+        }
+        if let Some(account) = self.account(cx) {
+            self.owner = Some(account.id);
+        }
         cx.notify();
     }
 
@@ -383,11 +390,23 @@ impl ProfileView {
 
 impl Render for ProfileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // the page belongs to the account that is signed in
-        if self.account(cx).is_none() {
-            return div().into_any_element();
-        }
         let theme = *cx.theme();
+        // the page belongs to the account that is signed in, which an offline session cannot
+        // name, so it says why it is empty rather than showing nothing
+        if self.account(cx).is_none() {
+            return div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    Vacancy::new(t!("profile-unavailable"))
+                        .icon(FALLBACK)
+                        .detail(t!("profile-unavailable-detail"))
+                        .spoken("profile-unavailable"),
+                )
+                .into_any_element();
+        }
         let pad = theme.metrics.inset;
         let width = Page::content_width(window, pad * 2., cx);
         let frame = Frame {
@@ -413,7 +432,9 @@ impl Render for ProfileView {
                         .bottom(Chrome::bottom(cx))
                         .pt(theme.metrics.pad)
                         .pb(theme.metrics.pad * 2.)
-                        .bg(theme.background),
+                        .bg(theme.background)
+                        // the band hides the cards under it, so it takes their clicks too
+                        .block_mouse_except_scroll(),
                 )
                 .child(tray)
         });
