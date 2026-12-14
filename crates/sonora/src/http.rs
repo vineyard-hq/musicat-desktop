@@ -22,6 +22,11 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 
 const USER_AGENT: &str = "sonora";
+/// How long one image request may take from start to the last byte. A stalled download stays
+/// in the flights until it ends, so this is what lets a later request for the url try again.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long opening a connection to an image server may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const CACHE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CACHE_SWEEP: Duration = Duration::from_secs(60 * 60);
@@ -70,6 +75,8 @@ impl Client {
         Self {
             inner: music::tls::preconfigure(reqwest::Client::builder())
                 .user_agent(USER_AGENT)
+                .timeout(REQUEST_TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
                 .build()
                 .unwrap_or_default(),
             handle: handle.clone(),
