@@ -5,7 +5,7 @@ mod catalog;
 mod playback;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
@@ -20,6 +20,12 @@ const API: &str = "https://api-v2.soundcloud.com/";
 const DOCUMENT_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+/// A refusal soon after a discovery is about the resource, such as a region or subscriber
+/// lock, not about the application id, which SoundCloud rotates far less often than this.
+const REDISCOVERY_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+/// After a failed discovery the kept id may really be retired, so a refusal tries again much
+/// sooner, though still not on every request.
+const FAILED_DISCOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// A guest client, created without making a request or loading any account credentials.
 pub fn guest() -> Arc<dyn GuestCatalog> {
@@ -46,31 +52,29 @@ struct CachedApplication {
     id: Option<String>,
     generation: u64,
     last_failure: Option<String>,
+    /// When the last discovery finished, successful or not. `last_failure` says which.
+    discovered: Option<Instant>,
 }
 
-/// If the caller's request deadline interrupts a refresh, the next search must
-/// rediscover the rejected id with the full discovery budget before querying.
-struct Refresh<'a> {
-    cache: &'a ApplicationCache,
-    generation: u64,
-}
-
-impl Drop for Refresh<'_> {
-    fn drop(&mut self) {
-        let mut state = self
-            .cache
-            .cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.generation == self.generation {
-            state.id = None;
-        }
+impl CachedApplication {
+    /// The cached id, unless the caller was refused with it and it may be worth replacing. Within
+    /// the cooldown a refused id is kept, so a refusal fails alone instead of rediscovering. The
+    /// cooldown is shorter after a failed discovery.
+    fn usable(&self, rejected: Option<&str>) -> Option<String> {
+        let id = self.id.as_deref()?;
+        let cooldown = match self.last_failure {
+            Some(_) => FAILED_DISCOVERY_COOLDOWN,
+            None => REDISCOVERY_COOLDOWN,
+        };
+        let settled = self.discovered.is_some_and(|at| at.elapsed() < cooldown);
+        (Some(id) != rejected || settled).then(|| id.to_owned())
     }
 }
 
 impl ApplicationCache {
     /// Returns a usable cached application id without waiting on the refresh mutex, or
-    /// coordinates a single-flight discovery when no usable id is cached.
+    /// coordinates a single-flight discovery when no usable id is cached. A failed or
+    /// interrupted rediscovery keeps the refused id, which may only have been refused one resource.
     async fn resolve<F, Fut>(&self, rejected: Option<&str>, discover: F) -> Result<String>
     where
         F: FnOnce() -> Fut,
@@ -81,10 +85,8 @@ impl ApplicationCache {
                 .cached
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(id) = state.id.as_deref()
-                && Some(id) != rejected
-            {
-                return Ok(id.to_owned());
+            if let Some(id) = state.usable(rejected) {
+                return Ok(id);
             }
             state.generation
         };
@@ -95,10 +97,8 @@ impl ApplicationCache {
                 .cached
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(id) = state.id.as_deref()
-                && Some(id) != rejected
-            {
-                return Ok(id.to_owned());
+            if let Some(id) = state.usable(rejected) {
+                return Ok(id);
             }
             if state.generation != seen {
                 if let Some(failure) = state.last_failure.as_deref() {
@@ -110,35 +110,47 @@ impl ApplicationCache {
             }
         }
 
-        let _refreshing = rejected.map(|_| Refresh {
-            cache: self,
-            generation: seen,
-        });
-        match tokio::time::timeout(DISCOVERY_TIMEOUT, discover())
+        let found = tokio::time::timeout(DISCOVERY_TIMEOUT, discover())
             .await
-            .context("timed out identifying the soundcloud guest application")?
-        {
+            .context("timed out identifying the soundcloud guest application")
+            .and_then(|found| found);
+        let mut state = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        state.discovered = Some(Instant::now());
+        match found {
             Ok(id) => {
-                let mut state = self
-                    .cached
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.id = Some(id.clone());
                 state.last_failure = None;
-                state.generation = state.generation.wrapping_add(1);
                 Ok(id)
             }
             Err(error) => {
-                let mut state = self
-                    .cached
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.id = None;
                 state.last_failure = Some(format!("{error:#}"));
-                state.generation = state.generation.wrapping_add(1);
                 Err(error)
             }
         }
+    }
+}
+
+impl ApplicationCache {
+    /// Rediscovers after a refusal in a task of its own, so a caller whose deadline gives up
+    /// leaves the discovery running and later callers pick up its result.
+    async fn refresh_detached<F, Fut>(
+        self: &Arc<Self>,
+        rejected: &str,
+        discover: F,
+    ) -> Result<String>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<String>> + Send + 'static,
+    {
+        let cache = self.clone();
+        let rejected = rejected.to_owned();
+        tokio::spawn(async move { cache.resolve(Some(&rejected), discover).await })
+            .await
+            .context("soundcloud discovery stopped")?
     }
 }
 
@@ -174,8 +186,17 @@ impl Client {
     /// One discovery per session, shared by concurrent searches. Unrelated cached requests
     /// read the cached id directly while concurrent refusals coalesce onto a single refresh.
     async fn application(&self, rejected: Option<&str>) -> Result<String> {
+        let Some(rejected) = rejected else {
+            return self
+                .application
+                .resolve(None, || self.discover_application())
+                .await;
+        };
+        let client = self.clone();
         self.application
-            .resolve(rejected, || self.discover_application())
+            .refresh_detached(rejected, move || async move {
+                client.discover_application().await
+            })
             .await
     }
 
@@ -448,12 +469,99 @@ mod tests {
         assert_eq!(identifier(&format!(r#"client_id:"{id}1""#)), None);
     }
 
+    /// Lets the next refusal rediscover, as it would once the cooldown has passed.
+    fn expire(cache: &ApplicationCache) {
+        cache.cached.lock().unwrap().discovered = None;
+    }
+
+    #[tokio::test]
+    async fn refusal_soon_after_discovery_keeps_the_id() {
+        let cache = ApplicationCache::default();
+        cache
+            .resolve(None, || async { Ok("current".to_owned()) })
+            .await
+            .unwrap();
+        let unexpected = || async { bail!("unexpected rediscovery") };
+        for _ in 0..3 {
+            assert_eq!(
+                cache.resolve(Some("current"), unexpected).await.unwrap(),
+                "current"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_rediscovery_retries_sooner_than_a_successful_one() {
+        let cache = ApplicationCache::default();
+        cache
+            .resolve(None, || async { Ok("kept".to_owned()) })
+            .await
+            .unwrap();
+        let backdate = |cache: &ApplicationCache| {
+            let since = FAILED_DISCOVERY_COOLDOWN + Duration::from_secs(1);
+            cache.cached.lock().unwrap().discovered = Instant::now().checked_sub(since);
+        };
+        let unexpected = || async { bail!("unexpected rediscovery") };
+        // Past the failure cooldown but within the success cooldown, a good id is kept.
+        backdate(&cache);
+        assert_eq!(
+            cache.resolve(Some("kept"), unexpected).await.unwrap(),
+            "kept"
+        );
+
+        expire(&cache);
+        let failed = cache.resolve(Some("kept"), || async { bail!("discovery failed") });
+        assert!(failed.await.is_err());
+        // Right after the failure the kept id still answers without another discovery.
+        assert_eq!(
+            cache.resolve(Some("kept"), unexpected).await.unwrap(),
+            "kept"
+        );
+        // Once the shorter failure cooldown has passed, a refusal rediscovers.
+        backdate(&cache);
+        assert_eq!(
+            cache
+                .resolve(Some("kept"), || async { Ok("fresh".to_owned()) })
+                .await
+                .unwrap(),
+            "fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_refresh_finishes_after_its_caller_gives_up() {
+        let cache = Arc::new(ApplicationCache::default());
+        cache
+            .resolve(None, || async { Ok("expired".to_owned()) })
+            .await
+            .unwrap();
+        expire(&cache);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let caller = cache.refresh_detached("expired", move || async move {
+            wait.await?;
+            Ok("fresh".to_owned())
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), caller)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        // The next refusal waits on the discovery still running rather than starting another.
+        let unexpected = || async { bail!("unexpected second discovery") };
+        assert_eq!(
+            cache.resolve(Some("expired"), unexpected).await.unwrap(),
+            "fresh"
+        );
+    }
+
     #[tokio::test]
     async fn cached_search_does_not_wait_for_a_refresh_or_repeat_it() {
         let cache = ApplicationCache::default();
         let discover = || async { Ok("original".to_owned()) };
         cache.resolve(None, discover).await.unwrap();
         for fresh in ["original", "updated"] {
+            expire(&cache);
             // Hold one refresh open and poll the two other callers deterministically.
             let (release, wait) = tokio::sync::oneshot::channel();
             let mut refresh = std::pin::pin!(cache.resolve(Some("original"), || async {
@@ -477,22 +585,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_refusal_refresh_forces_discovery_before_the_next_search() {
+    async fn cancelled_refusal_refresh_keeps_the_refused_id() {
         let cache = ApplicationCache::default();
         cache
-            .resolve(None, || async { Ok("expired".to_owned()) })
+            .resolve(None, || async { Ok("current".to_owned()) })
             .await
             .unwrap();
-        let mut refresh = Box::pin(cache.resolve(Some("expired"), std::future::pending));
+        expire(&cache);
+        let mut refresh = Box::pin(cache.resolve(Some("current"), std::future::pending));
         assert!(futures::poll!(&mut refresh).is_pending());
         drop(refresh);
-        assert_eq!(
-            cache
-                .resolve(None, || async { Ok("fresh".to_owned()) })
-                .await
-                .unwrap(),
-            "fresh"
-        );
+        let unexpected = || async { bail!("unexpected discovery") };
+        assert_eq!(cache.resolve(None, unexpected).await.unwrap(), "current");
     }
 
     #[tokio::test]
@@ -543,7 +647,9 @@ mod tests {
             "original"
         );
 
-        // Warm-cache refusal failure coalesces while unrelated cached reads still proceed.
+        // A failed refresh keeps the refused id and coalesces its waiters onto it, while
+        // unrelated cached reads still proceed.
+        expire(&cache);
         let (release, wait) = tokio::sync::oneshot::channel();
         let mut first = std::pin::pin!(cache.resolve(Some("original"), || async {
             wait.await?;
@@ -566,15 +672,11 @@ mod tests {
                 .to_string()
                 .contains("refresh discovery failed")
         );
-        assert!(
-            waiter
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("refresh discovery failed")
-        );
+        assert_eq!(waiter.await.unwrap(), "original");
+        assert_eq!(cache.resolve(None, unexpected).await.unwrap(), "original");
 
-        // A later caller after the failed attempt can start a fresh refresh and recover.
+        // Once the cooldown has passed, a later refusal can start a fresh refresh and recover.
+        expire(&cache);
         assert_eq!(
             cache
                 .resolve(Some("original"), || async { Ok("recovered".to_owned()) })

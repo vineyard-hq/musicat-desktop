@@ -31,6 +31,8 @@ struct Recording {
 pub(crate) struct Transcoding {
     url: String,
     preset: String,
+    /// `hq` marks a subscriber's rendition, which a guest is refused.
+    quality: String,
     #[serde(default)]
     snipped: bool,
     format: Format,
@@ -120,13 +122,19 @@ impl Transcoding {
         Some(url.into())
     }
 
+    /// Subscriber renditions go last: a guest is refused them, and each refusal costs an
+    /// attempt before the rendition it can play.
     fn priority_for(&self, track_id: u64) -> u8 {
-        match self.encoding_for(track_id) {
+        let rank = match self.encoding_for(track_id) {
             Some(Encoding::Aac { kbps: 160 }) => 0,
             Some(Encoding::Aac { .. }) => 1,
             Some(Encoding::Mp3 { .. }) if self.format.protocol == "hls" => 2,
             Some(Encoding::Mp3 { .. }) => 3,
             _ => 4,
+        };
+        match self.quality.as_str() {
+            "hq" => rank + 5,
+            _ => rank,
         }
     }
 }
@@ -858,6 +866,7 @@ mod tests {
     #[test]
     fn full_aac_precedes_fallbacks_but_previews_and_drm_never_play() {
         let mut formats: Vec<Transcoding> = serde_json::from_str(r#"[
+            {"url":"/stream","preset":"aac_256k","quality":"hq","format":{"protocol":"hls","mime_type":"audio/mp4"}},
             {"url":"/stream","preset":"mp3","format":{"protocol":"progressive","mime_type":"audio/mpeg"}},
             {"url":"/stream","preset":"aac_96k","format":{"protocol":"hls","mime_type":"audio/mp4"}},
             {"url":"/stream","preset":"aac_160k","snipped":true,"format":{"protocol":"hls","mime_type":"audio/mp4"}},
@@ -873,7 +882,8 @@ mod tests {
             [
                 Encoding::Aac { kbps: 160 },
                 Encoding::Aac { kbps: 96 },
-                Encoding::Mp3 { kbps: 128 }
+                Encoding::Mp3 { kbps: 128 },
+                Encoding::Aac { kbps: 256 }
             ]
         );
         for url in [
