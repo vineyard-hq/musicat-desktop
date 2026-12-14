@@ -13,11 +13,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MASTER = ROOT / "assets" / "icon.svg"
+# The cut drawn for small sizes: sturdier ears, thicker grooves and a wider spindle hole.
+SMALL = ROOT / "assets" / "icon-small.svg"
+# The glyph alone, drawn larger since no container stands around it.
+TRAY = ROOT / "assets" / "icon-tray.svg"
 
 LINUX_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512]
 WINDOWS_SIZES = [16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 256]
 TRAY_SIZES = [18, 36]
-TRAY_STROKE = 3.2
 
 ICNS_TYPES = [
     ("icp4", 16, 1),
@@ -37,14 +40,17 @@ SQUIRCLE_RADIUS = 185.4 / 824
 SQUIRCLE_SMOOTHING = 0.6
 WINDOWS_RADIUS = 0.1875
 
-OPTICAL_STROKE = [(16, 4.0), (24, 3.2), (32, 2.8), (48, 2.3)]
+# The largest displayed size, before any Retina scaling, that takes the small cut.
+SMALL_UNTIL = 24
+# How much of its drawn size the glyph keeps in the circle, whose corners cut closer to the ears.
+ROUND_GLYPH = 0.93
 
 ICON_CANVAS = 1024
 NAMED_COLORS = {"white": "#ffffff", "black": "#000000"}
 
 
 class Master:
-    """Reads the background and equalizer bars shared by the platform icons."""
+    """Reads the background and the one filled glyph path of a master drawing."""
 
     def __init__(self, path):
         if not path.exists():
@@ -55,48 +61,53 @@ class Master:
 
         box = svg.get("viewBox")
         if box is None:
-            sys.exit("icons: master has no viewBox")
+            sys.exit(f"icons: {path.name} has no viewBox")
 
         _, _, width, height = (float(n) for n in box.split())
         if width != height:
-            sys.exit("icons: master viewBox is not square")
+            sys.exit(f"icons: {path.name} viewBox is not square")
         self.span = width
 
         rect = svg.find(f"{ns}rect")
         self.background = rect.get("fill") if rect is not None else "white"
 
-        self.bars = []
-        for path_el in svg.iterfind(f"{ns}path"):
-            match = re.fullmatch(
-                r"M(-?[\d.]+) (-?[\d.]+)V(-?[\d.]+)", path_el.get("d").strip()
+        paths = svg.findall(f"{ns}path")
+        if len(paths) != 1:
+            sys.exit(f"icons: {path.name} needs exactly one glyph path, found {len(paths)}")
+        self.outline = paths[0].get("d").strip()
+        self.foreground = paths[0].get("fill", "black")
+        self.rule = paths[0].get("fill-rule", "nonzero")
+
+    def glyph(self, scale=1.0):
+        """Draws the glyph, scaled about the middle of the canvas."""
+        transform = ""
+        if scale != 1.0:
+            half = self.span / 2
+            transform = (
+                f' transform="translate({half:g} {half:g}) scale({scale:g})'
+                f' translate({-half:g} {-half:g})"'
             )
-            if not match:
-                sys.exit(f"icons: unsupported path {path_el.get('d')!r}")
-            self.bars.append(tuple(float(n) for n in match.groups()))
-            self.foreground = path_el.get("stroke", "black")
-            self.stroke = float(path_el.get("stroke-width", 2))
-            self.cap = path_el.get("stroke-linecap", "round")
-
-        if not self.bars:
-            sys.exit("icons: master has no bars")
-
-    def glyph(self, stroke):
-        return "\n".join(
-            f'  <path d="M{x} {y0}V{y1}" stroke="{self.foreground}"'
-            f' stroke-width="{stroke:g}" stroke-linecap="{self.cap}"/>'
-            for x, y0, y1 in self.bars
+        return (
+            f'  <path d="{self.outline}" fill="{self.foreground}"'
+            f' fill-rule="{self.rule}"{transform}/>'
         )
 
 
-def stroke_for(pixels, master):
-    """Raises small glyphs to the optical minimum for their displayed size, before any Retina scaling.
+class Masters:
+    """The drawing for large sizes, the cut for small ones and the tray glyph."""
 
-    The master stroke wins when it is already thicker, so bars never merge at small sizes.
-    """
-    for limit, width in OPTICAL_STROKE:
-        if pixels <= limit:
-            return max(width, master.stroke)
-    return master.stroke
+    def __init__(self):
+        self.large = Master(MASTER)
+        self.small = Master(SMALL)
+        self.tray = Master(TRAY)
+        if self.small.span != self.large.span:
+            sys.exit("icons: the small cut and the master differ in size")
+        self.span = self.large.span
+        self.background = self.large.background
+
+    def at(self, pixels):
+        """The drawing to show at `pixels` displayed pixels."""
+        return self.small if pixels <= SMALL_UNTIL else self.large
 
 
 def squircle(side, radius, smoothing):
@@ -153,7 +164,7 @@ def round_svg(master, pixels):
         f' height="{master.span:g}" viewBox="0 0 {master.span:g} {master.span:g}">\n'
         f'  <circle cx="{half:g}" cy="{half:g}" r="{half:g}"'
         f' fill="{master.background}"/>\n'
-        f"{master.glyph(stroke_for(pixels, master))}\n"
+        f"{master.at(pixels).glyph(ROUND_GLYPH)}\n"
         f"</svg>\n"
     )
 
@@ -165,7 +176,7 @@ def squircle_svg(master, pixels):
     inset = (canvas - side) / 2
     scale = side / master.span
     path = squircle(side, side * SQUIRCLE_RADIUS, SQUIRCLE_SMOOTHING)
-    glyph = master.glyph(stroke_for(pixels * SQUIRCLE_FILL, master))
+    glyph = master.at(pixels * SQUIRCLE_FILL).glyph()
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{canvas:g}"'
         f' height="{canvas:g}" viewBox="0 0 {canvas:g} {canvas:g}">\n'
@@ -186,16 +197,17 @@ def readme_svg(master):
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{master.span:g}"'
         f' height="{master.span:g}" viewBox="0 0 {master.span:g} {master.span:g}">\n'
         f'  <path d="{path}" fill="{master.background}"/>\n'
-        f"{master.glyph(master.stroke)}\n"
+        f"{master.large.glyph()}\n"
         f"</svg>\n"
     )
 
 
 def template_svg(master):
+    tray = master.tray
     return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{master.span:g}"'
-        f' height="{master.span:g}" viewBox="0 0 {master.span:g} {master.span:g}">\n'
-        f"{master.glyph(max(TRAY_STROKE, master.stroke))}\n"
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{tray.span:g}"'
+        f' height="{tray.span:g}" viewBox="0 0 {tray.span:g} {tray.span:g}">\n'
+        f"{tray.glyph()}\n"
         f"</svg>\n"
     )
 
@@ -207,17 +219,17 @@ def rounded_svg(master, pixels):
         f' height="{master.span:g}" viewBox="0 0 {master.span:g} {master.span:g}">\n'
         f'  <rect width="{master.span:g}" height="{master.span:g}"'
         f' rx="{radius:g}" ry="{radius:g}" fill="{master.background}"/>\n'
-        f"{master.glyph(stroke_for(pixels, master))}\n"
+        f"{master.at(pixels).glyph()}\n"
         f"</svg>\n"
     )
 
 
 def layer_svg(master):
-    """Draws the bars alone on the Icon Composer canvas, leaving the background to icon.json."""
+    """Draws the glyph alone on the Icon Composer canvas, leaving the background to icon.json."""
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{ICON_CANVAS}"'
         f' height="{ICON_CANVAS}" viewBox="0 0 {master.span:g} {master.span:g}">\n'
-        f"{master.glyph(master.stroke)}\n"
+        f"{master.large.glyph()}\n"
         f"</svg>\n"
     )
 
@@ -355,7 +367,7 @@ def main():
     if not shutil.which("rsvg-convert"):
         sys.exit("icons: rsvg-convert missing, run under `nix shell nixpkgs#librsvg`")
 
-    master = Master(MASTER)
+    master = Masters()
     assets = ROOT / "assets"
 
     with tempfile.TemporaryDirectory() as tmp:

@@ -1,0 +1,53 @@
+name: macOS app icon
+
+# Only Xcode's actool can compile the layered icon macOS 26 draws in its dark, clear and tinted
+# styles, so a change to the icon masters is compiled here and handed back as an artifact to
+# commit, rather than needing a Mac at hand.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - assets/icon.svg
+      - assets/icon-small.svg
+      - assets/icon-tray.svg
+      - scripts/generate-icons.py
+      - .github/workflows/icons.yml
+
+permissions:
+  contents: read
+
+jobs:
+  icon:
+    name: compile the layered app icon
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Icon Composer bundles compile with Xcode 26 or later only.
+      - name: pick xcode 26
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$xcode" ]; then
+            echo "no Xcode 26 on this runner" >&2
+            ls -d /Applications/Xcode*.app >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcrun actool --version
+
+      - name: rsvg-convert
+        run: brew install librsvg
+
+      - name: generate
+        run: python3 scripts/generate-icons.py
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-icon
+          path: |
+            assets/macos/Assets.car
+            assets/macos/sonora.icon
+          if-no-files-found: error
