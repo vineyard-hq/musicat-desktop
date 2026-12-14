@@ -4048,7 +4048,11 @@ fn remove_deleted_from_resumes(
     let mut prune = |resume: &mut Resume| {
         if resume.provider != provider
             || resume.account.as_deref() != Some(account)
-            || !resume.ids().any(deleted)
+            // a file kept only in the collection's own order counts too
+            || !resume
+                .ids()
+                .chain(resume.source.iter().map(|mark| &mark.id))
+                .any(deleted)
         {
             return false;
         }

@@ -1036,7 +1036,8 @@ impl History {
         // a seek that stalls the sound parks the clock while the state stays Playing
         let playing = current.is_some() && playback.sounding();
         listen.listening(playing, Instant::now());
-        if !playing || !self.earned(cx) {
+        // a pause can close the stretch that earned the play, so it counts paused too
+        if !self.earned(cx) {
             return;
         }
         if let Some(listen) = self.listen.as_mut() {
