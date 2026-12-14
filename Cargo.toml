@@ -61,8 +61,8 @@ env_logger = "0.11"
 fastrand = "2.5"
 futures = "0.3"
 fluent-bundle = "0.16"
-gpui = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "0bb469754e04d8fdcb6e0eb8967985773c6bb0aa" }
-gpui_platform = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "0bb469754e04d8fdcb6e0eb8967985773c6bb0aa", features = [
+gpui = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "2efb6d091483f3913df162bbe33e6d8500954822" }
+gpui_platform = { git = "https://github.com/vincentt-cmd/gpui-musicat", rev = "2efb6d091483f3913df162bbe33e6d8500954822", features = [
     "font-kit",
     "wayland",
     "x11",

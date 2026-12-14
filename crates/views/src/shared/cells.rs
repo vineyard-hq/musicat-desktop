@@ -654,7 +654,7 @@ impl RenderOnce for TitleCell {
             .flex_col()
             .items_start()
             .justify_center()
-            .gap_0p5()
+            .gap_1p5()
             .when_some(color, |this, color| this.text_color(color))
             .child(top)
             .child(under)

@@ -70,7 +70,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
 - Unknown tracks are always checked with Musicat to keep music videos out of automatic queues, so the setting is gone.
 - Musicat deletes the sign-ins, downloads and cached songs that Spotify, Apple Music, Tidal, Deezer, Jellyfin, Plex and Subsonic left on this device, including downloaded audio files. Settings → Storage shows any folder it could not delete.
-- Improve small text readability on Windows and tighten the spacing between track titles and artists.
 - Pressing Enter opens full results immediately when quick search has finished.
 - Search stays responsive while matching songs in large libraries.
 - Keep YouTube Music, SoundCloud and local files as music sources and remove internet radio stations.
@@ -90,7 +89,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Search shows a more compact Best match with larger artwork and a three-song preview.
 - Switch Settings categories with Ctrl+Tab or Ctrl+Shift+Tab and read long labels in narrow windows.
 - Scrolling, synced lyrics and the fullscreen visualizer redraw less of the window.
-- Musicat now uses SF Pro at 15 px by default.
+- Musicat uses Inter at 14 px by default.
 - Buttons leave more room between their icon and their label.
 - Settings group each section's options on a panel under its heading, with less empty space, and pages use more of the dialog's width.
 - Settings open over the current page. Press Escape to return. Account settings are separate from streaming services.

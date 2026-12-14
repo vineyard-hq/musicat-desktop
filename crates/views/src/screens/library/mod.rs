@@ -16,7 +16,7 @@ use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FontWeight, MouseButton, Pixels, Point, Render,
-    ScrollHandle, SharedString, WeakEntity, Window, div, point, px,
+    ScrollHandle, SharedString, WeakEntity, Window, div, point, px, relative,
 };
 use i18n::t;
 use music::features::SongArrival;
@@ -27,9 +27,9 @@ use state::{
     Playback, Scan, Shelf, Sonora,
 };
 use ui::{
-    ActiveTheme as _, Button, Card, Deck, FilterChange, Label, Mode, Pin, Pinnable, Popovers,
-    Popup, Scrollbar, Sort, SortAxis, TITLE_LEADING, TableDelegate, TableEvent, TableSource,
-    TableState, Text, Vacancy, runtime, scrolled, snapped,
+    ActiveTheme as _, Button, Card, Deck, FilterChange, LEADING, Label, Mode, Pin, Pinnable,
+    Popovers, Popup, Scrollbar, Sort, SortAxis, TableDelegate, TableEvent, TableSource, TableState,
+    Text, Vacancy, runtime, scrolled, snapped,
 };
 
 use crate::shared::album_grid::{AlbumTiles, CardGrid, TileLook};
@@ -1621,11 +1621,12 @@ fn head(display: usize, label: SharedString) -> AnyElement {
         .heading(("library-group", display), 2)
         .w_full()
         .pt_2()
+        .line_height(relative(LEADING))
         .into_any_element()
 }
 
 fn head_height(window: &Window, cx: &App) -> Pixels {
-    let title = px((cx.theme().text(Text::Title) / px(1.) * TITLE_LEADING).round());
+    let title = px((cx.theme().text(Text::Title) / px(1.) * LEADING).round());
 
     snapped(head_lead(window) + title, window)
 }

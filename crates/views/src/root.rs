@@ -1027,7 +1027,7 @@ impl Root {
         match &self.font {
             Some((name, font)) if *name == key => font.clone(),
             _ => {
-                let font = ui_font(chosen);
+                let font = ui_font(chosen, persian);
                 self.font = Some((key, font.clone()));
                 font
             }
@@ -1311,12 +1311,13 @@ impl Root {
     }
 }
 
-const FALLBACK_FONT: &str = "Inter";
+const UI_FONT: &str = "Inter";
 /// The embedded Hangul-only font that draws Korean. It has no Latin, so it is never offered as
 /// the interface font.
 pub(crate) const HANGUL_FONT: &str = "Sonora Hangul";
 
-/// Persian needs its own line metrics to sit correctly in buttons.
+/// The embedded font that takes over from Inter while Persian is active. Persian text that falls
+/// back from Inter keeps Inter's line metrics and sits too low in buttons.
 const VAZIRMATN: &str = "Vazirmatn";
 
 const SCRIPTS: [&str; 20] = [
@@ -1345,39 +1346,32 @@ const SCRIPTS: [&str; 20] = [
 /// The font the window is set in, for a view drawn outside the root such as a dragged card.
 pub(crate) fn window_font(cx: &App) -> Font {
     let chosen = Sonora::global(cx).settings.read(cx).font();
-    ui_font(chosen)
+    ui_font(chosen, i18n::language() == i18n::Language::Persian)
 }
 
-fn ui_font(chosen: &str) -> Font {
-    let family = match chosen {
-        SYSTEM_FONT => default_family(),
-        family => family,
-    };
-    Font {
-        fallbacks: Some(scripts(family != VAZIRMATN && family != FALLBACK_FONT).clone()),
-        ..font(SharedString::from(family.to_owned()))
+fn ui_font(chosen: &str, persian: bool) -> Font {
+    match chosen == SYSTEM_FONT {
+        true => Font {
+            fallbacks: Some(scripts(false).clone()),
+            ..font(match persian {
+                true => VAZIRMATN,
+                false => UI_FONT,
+            })
+        },
+        false => Font {
+            fallbacks: Some(scripts(true).clone()),
+            ..font(SharedString::from(chosen.to_owned()))
+        },
     }
 }
 
-/// The bundled face used by both the window and the font picker.
-pub(crate) fn default_family() -> &'static str {
-    match i18n::language() {
-        i18n::Language::Persian => VAZIRMATN,
-        _ => "SF Pro",
-    }
-}
-
-fn scripts(include_inter: bool) -> &'static FontFallbacks {
+fn scripts(custom: bool) -> &'static FontFallbacks {
     static BUNDLED: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
     static CHOSEN: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
     let named = || SCRIPTS.iter().map(|name| (*name).to_owned());
-    match include_inter {
+    match custom {
         true => CHOSEN.get_or_init(|| {
-            FontFallbacks::from_fonts(
-                std::iter::once(FALLBACK_FONT.to_owned())
-                    .chain(named())
-                    .collect(),
-            )
+            FontFallbacks::from_fonts(std::iter::once(UI_FONT.to_owned()).chain(named()).collect())
         }),
         false => BUNDLED.get_or_init(|| FontFallbacks::from_fonts(named().collect())),
     }
@@ -1798,7 +1792,6 @@ impl Render for Root {
             .relative()
             .flex()
             .font(self.font(cx))
-            .line_height(gpui::relative(ui::LEADING))
             .flex_col()
             // Under a fractional scale a whole number of logical pixels can end between two
             // device pixels. Laying the root out on the device grid keeps everything hung from

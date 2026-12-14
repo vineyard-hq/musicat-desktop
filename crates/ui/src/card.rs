@@ -35,8 +35,8 @@ const SCRIM_RATIO: f32 = 0.45;
 const SCRIM_MIN: Pixels = px(14.);
 /// The mark a glance card lays over its cover while what it names is playing.
 const PLAYING_GLYPH: &str = "icons/audio-lines.svg";
-/// The room between a card's title and its caption in rems, the `gap_0p5` of a track row.
-const TEXT_GAP: f32 = 0.125;
+/// The room between a card's title and its caption in rems, the `gap_1p5` of a track row.
+const TEXT_GAP: f32 = 0.375;
 
 pub const CARD_GROUP: &str = "card";
 

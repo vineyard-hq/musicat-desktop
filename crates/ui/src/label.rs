@@ -158,7 +158,6 @@ impl Label {
                 Look::Title => this
                     .flex_none()
                     .text_size(theme.text(Text::Title))
-                    .line_height(gpui::relative(crate::TITLE_LEADING))
                     .font_weight(FontWeight::SEMIBOLD),
                 Look::Vacant => this
                     .flex()

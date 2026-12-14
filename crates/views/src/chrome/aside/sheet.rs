@@ -1527,8 +1527,7 @@ impl LyricsSheet {
             .when(hugs_end(line.voice, sung.mirrored), |this| {
                 this.items_end().text_right()
             })
-            // Preserve the optical design used to wrap the line as it grows.
-            .child(primary.optical_size(active_verse_size(verse)))
+            .child(primary)
             .when_some(romanized, |this, text| {
                 this.child(romanized_lyrics_lane(text, lane_size, &theme))
             })

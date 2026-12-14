@@ -353,8 +353,7 @@ fn period_heading(period: ReleasePeriod, cx: &App) -> AnyElement {
         .flex()
         .items_end()
         .text_size(theme.text(Text::Title))
-        .line_height(gpui::relative(ui::TITLE_LEADING))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::BOLD)
         .into_any_element()
 }
 

@@ -10,7 +10,7 @@ use gpui::{
     MouseUpEvent, Pixels, Point, Render, ScrollEvent, SharedString, SpringConfig, SpringState,
     Stateful, StyleRefinement, Task, TextRun, TextShadow,
 };
-use gpui::{Div, Window, anchored, canvas, div, px, rems};
+use gpui::{Div, Window, anchored, canvas, div, phi, px, rems};
 use i18n::t;
 use input::{
     ToggleFullscreen, ToggleLyrics, ToggleQueue, ToggleWindowFullscreen, WORKSPACE_CONTEXT,
@@ -884,7 +884,6 @@ impl FullscreenView {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(theme.text(Text::Title))
-                            .line_height(gpui::relative(ui::TITLE_LEADING))
                             .font_weight(FontWeight::SEMIBOLD)
                             .when_some(album, |this, album| {
                                 this.cursor_pointer()
@@ -1682,18 +1681,15 @@ impl Render for FullscreenView {
         };
         // Everything the cover shares the column with, measured rather than guessed: the title
         // bar above it, the gap down to the meta line, the meta itself, the gap under it and
-        // the page's bottom padding. A short window has to shrink the cover, since
+        // the page's bottom padding. Neither meta row sets a line height, so both stand at
+        // GPUI's own leading. A window too short for all of it has to shrink the cover, since
         // the column centres what it cannot fit and the top edge is what goes.
         let rem = window.rem_size();
-        let line = |step: Text, leading: f32| (theme.text(step) * leading).round();
+        let line = |step: Text| phi().to_pixels(theme.text(step).into(), rem).round();
         // Below `Room::Wide` the title lives in the bar along the bottom instead.
         let meta = match narrow {
             true => Pixels::ZERO,
-            false => {
-                line(Text::Title, ui::TITLE_LEADING)
-                    + rem * META_GAP
-                    + line(Text::Body, ui::LEADING)
-            }
+            false => line(Text::Title) + rem * META_GAP + line(Text::Body),
         };
         // The controls fill the split column, so beside no panel they stop at the column's width
         // too and a panel coming or going never stretches them while they fly.

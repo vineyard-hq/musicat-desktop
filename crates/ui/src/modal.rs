@@ -472,7 +472,7 @@ impl RenderOnce for Modal {
                                         .child(
                                             div()
                                                 .text_size(heading)
-                                                .line_height(gpui::relative(crate::STACKED_LEADING))
+                                                .line_height(heading)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(title),
                                         )

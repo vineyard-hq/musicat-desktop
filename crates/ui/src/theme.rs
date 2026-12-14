@@ -8,7 +8,7 @@ use gpui::{
 use i18n::t;
 use serde::{Deserialize, Serialize};
 
-use crate::metrics::{DEFAULT_FONT_SIZE, Metrics, Rounding, RowSize, Text};
+use crate::metrics::{Metrics, Rounding, RowSize, Text};
 use crate::motion::mix;
 use crate::palette::CoverPalette;
 
@@ -531,7 +531,7 @@ impl Theme {
             status_warning: rgb(0xfbbf24).into(),
             status_info: rgb(0x60a5fa).into(),
             radius: px(6.),
-            font_size: px(DEFAULT_FONT_SIZE),
+            font_size: px(14.),
             metrics: Metrics::default(),
             transparent: false,
             opacity: 1.,
@@ -579,7 +579,7 @@ impl Theme {
             status_warning: rgb(0xd97706).into(),
             status_info: rgb(0x2563eb).into(),
             radius: px(6.),
-            font_size: px(DEFAULT_FONT_SIZE),
+            font_size: px(14.),
             metrics: Metrics::default(),
             transparent: false,
             opacity: 1.,

@@ -192,7 +192,6 @@ settings-language-none = No languages found
 settings-typeface = Font
 settings-typeface-detail = The typeface Musicat uses across the interface
 settings-typeface-system = Default
-settings-typeface-current = Default ({ $family })
 settings-typeface-search = Search a font
 settings-typeface-none = No fonts found
 settings-server-side-decorations = Server-side decorations
