@@ -71,10 +71,11 @@ impl CachedApplication {
     /// The cached id, unless the caller was refused with it and it may be worth replacing. Within
     /// the cooldown a refused id is kept, so a refusal fails alone instead of rediscovering,
     /// unless several different resources were refused with it and none served. The cooldown is
-    /// shorter after a failed discovery.
+    /// shorter after a failed discovery, and nothing cuts it shorter still.
     fn usable(&self, rejected: Option<&str>) -> Option<String> {
         let id = self.id.as_deref()?;
-        let settled = self.within_cooldown() && (self.early || !self.refused_everywhere());
+        let settled = self.within_cooldown()
+            && (self.early || self.last_failure.is_some() || !self.refused_everywhere());
         (Some(id) != rejected || settled).then(|| id.to_owned())
     }
 
@@ -605,7 +606,11 @@ mod tests {
         expire(&cache);
         let failed = cache.resolve(Some("kept"), || async { bail!("discovery failed") });
         assert!(failed.await.is_err());
-        // Right after the failure the kept id still answers without another discovery.
+        // Right after the failure the kept id still answers without another discovery, even once
+        // several resources are refused with it.
+        for resource in ["/tracks/1", "/tracks/2", "/tracks/3"] {
+            cache.refused("kept", resource);
+        }
         assert_eq!(
             cache.resolve(Some("kept"), unexpected).await.unwrap(),
             "kept"
