@@ -13,8 +13,8 @@ use music::features::Playcounts;
 use router::{Destination, LibraryTab, NavigationEvent, back, forward, navigate};
 use state::{
     ArtistDetail, BrowsePage, Detail, FolderShuffle, GenreDetails, Genres, HistoryState, Home, Io,
-    Library, LibraryState, Network, Playback, Profile, Queue, Reconnected, SYSTEM_FONT, Scan,
-    Search, Session, SessionState, Shelf, SideTab, SongDetail, Sonora,
+    Library, LibraryPart, LibraryState, Network, Playback, Profile, Queue, Reconnected,
+    SYSTEM_FONT, Scan, Search, Session, SessionState, Shelf, SideTab, SongDetail, Sonora,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ui::WindowFrame;
@@ -834,8 +834,12 @@ impl Root {
                 let library = library.clone();
                 Box::new(move |cx| {
                     let shelf = session.read(cx).primary_shelf();
+                    // a refresh keeps a loaded shelf ready and waits on its parts instead
+                    let library = library.read(cx);
                     matches!(history.read(cx).state(), HistoryState::Loading)
-                        || matches!(library.read(cx).state(shelf), LibraryState::Loading)
+                        || [LibraryPart::Playlists, LibraryPart::Albums]
+                            .into_iter()
+                            .any(|part| library.loading(shelf, part))
                 })
             }
             Destination::Releases => {
