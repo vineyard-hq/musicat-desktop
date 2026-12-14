@@ -225,7 +225,7 @@ pub(in crate::screens::settings) fn preview(
         false => provider,
     };
 
-    let listening: SharedString = match name {
+    let listening: SharedString = match name.shown(hidden) {
         DiscordName::Sonora => MUSICAT.into(),
         DiscordName::Music => t!("settings-discord-preview-music"),
         DiscordName::Title => sample.title.clone(),

@@ -126,6 +126,22 @@ impl DiscordName {
         }
     }
 
+    /// Whether this name is read off the track, so hidden details must not send it.
+    pub fn names_track(self) -> bool {
+        match self {
+            Self::Sonora | Self::Music => false,
+            Self::Title | Self::Artist | Self::AlbumArtist | Self::ArtistTitle => true,
+        }
+    }
+
+    /// The name hidden details leave: a name read off the track says Music instead.
+    pub fn shown(self, hidden: bool) -> Self {
+        match hidden && self.names_track() {
+            true => Self::Music,
+            false => self,
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Sonora => "common-musicat",

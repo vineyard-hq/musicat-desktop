@@ -411,8 +411,8 @@ impl Discord {
         }
         let session = self.session.read(cx);
         let provider = track.id.as_ref().and_then(|id| session.provider_for(id));
-        let named = listening(settings.discord_name(), track);
         let hidden = settings.discord_without_details();
+        let named = listening(settings.discord_name().shown(hidden), track);
         let badge = self.badge(settings.discord_badge(), track, provider, hidden, cx);
         if hidden {
             return Shown::On(Box::new(Presence {
@@ -995,6 +995,19 @@ mod tests {
         let track = track("New Order, Arthur Baker", "  ");
         let name = listening(DiscordName::AlbumArtist, &track);
         assert_eq!(name.as_deref(), Some(MUSIC));
+    }
+
+    #[test]
+    fn hidden_details_keep_the_track_out_of_the_status_name() {
+        let track = track("New Order", "New Order");
+        for name in DiscordName::ALL
+            .into_iter()
+            .filter(|name| name.names_track())
+        {
+            let shown = listening(name.shown(true), &track);
+            assert_eq!(shown.as_deref(), Some(MUSIC), "{name:?} leaked the track");
+        }
+        assert_eq!(listening(DiscordName::Sonora.shown(true), &track), None);
     }
 
     #[test]
