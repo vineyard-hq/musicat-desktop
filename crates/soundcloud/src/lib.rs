@@ -5,6 +5,7 @@ mod catalog;
 mod playback;
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,8 @@ struct Client {
 struct ApplicationCache {
     cached: std::sync::Mutex<CachedApplication>,
     refresh: Mutex<()>,
+    /// Keys the hash a refused request is remembered by, fresh for each session.
+    resource_keys: RandomState,
 }
 
 #[derive(Default)]
@@ -59,9 +62,9 @@ struct CachedApplication {
     last_failure: Option<String>,
     /// When the last discovery finished, successful or not. `last_failure` says which.
     discovered: Option<Instant>,
-    /// Paths refused with `id` since it last served one or was discovered, up to
-    /// `REFUSED_RESOURCES`. Never logged.
-    refused: HashSet<String>,
+    /// Keyed hashes of the requests refused with `id` since it last served one or was
+    /// discovered, up to `REFUSED_RESOURCES`. Never logged.
+    refused: HashSet<u64>,
     /// The last discovery ran inside the cooldown because of `refused`, so another may not until
     /// the cooldown ends. This bounds the cost of locks that happen to cluster.
     early: bool,
@@ -93,16 +96,18 @@ impl CachedApplication {
 }
 
 impl ApplicationCache {
-    /// Notes that `id` was refused `resource`, the request's path alone. A query can carry a
-    /// playback grant, so it is never kept. Only the cached id counts, so a request still in
-    /// flight with a replaced id changes nothing.
+    /// Notes that `id` was refused `resource`, a request URL without the id. Requests that differ
+    /// only in their query count apart, but only a keyed hash is kept, since a query can carry a
+    /// playback grant. Only the cached id counts, so a request still in flight with a replaced id
+    /// changes nothing.
     fn refused(&self, id: &str, resource: &str) {
+        let resource = self.resource_keys.hash_one(resource);
         let mut state = self
             .cached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.id.as_deref() == Some(id) && !state.refused_everywhere() {
-            state.refused.insert(resource.to_owned());
+            state.refused.insert(resource);
         }
     }
 
@@ -306,7 +311,7 @@ impl Client {
                 .map_err(reqwest::Error::without_url)?;
             let status = response.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                self.application.refused(&id, url.path());
+                self.application.refused(&id, url.as_str());
             } else if status.is_success()
                 || matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
             {
@@ -581,6 +586,29 @@ mod tests {
         }
         assert_eq!(
             cache.resolve(Some("fresh"), unexpected).await.unwrap(),
+            "fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_links_count_apart_without_keeping_their_text() {
+        let cache = ApplicationCache::default();
+        cache
+            .resolve(None, || async { Ok("retired".to_owned()) })
+            .await
+            .unwrap();
+        for target in ["a", "b", "c"] {
+            cache.refused(
+                "retired",
+                &format!("{API}resolve?url=https://soundcloud.com/{target}"),
+            );
+        }
+        // Only keyed hashes are held, never the path or a query that may carry a grant.
+        let held: HashSet<u64> = cache.cached.lock().unwrap().refused.clone();
+        assert_eq!(held.len(), REFUSED_RESOURCES);
+        let fresh = || async { Ok("fresh".to_owned()) };
+        assert_eq!(
+            cache.resolve(Some("retired"), fresh).await.unwrap(),
             "fresh"
         );
     }
