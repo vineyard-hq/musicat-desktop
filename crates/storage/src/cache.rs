@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context as _, Result};
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::{File, Pooled};
@@ -47,27 +48,27 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS artist_pages_scope ON artist_pages (scope);";
 
 const READ: &str = "SELECT value FROM snapshots WHERE key = ?";
-/// The largest `saved_at` under prefix `?1`, or `NULL` when none exist.
-const MAX_SAVED_AT: &str =
-    "SELECT MAX(saved_at) FROM snapshots WHERE substr(key, 1, length(?1)) = ?1";
+/// The largest `saved_at` under the prefix range `?1`..`?2`, or `NULL` when none exist. Every
+/// prefix query reads a key range so it walks the primary key instead of the whole table.
+const MAX_SAVED_AT: &str = "SELECT MAX(saved_at) FROM snapshots WHERE key >= ?1 AND key < ?2";
 const WRITE: &str = "INSERT INTO snapshots (key, value, saved_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, saved_at = excluded.saved_at
      WHERE NOT ? OR excluded.saved_at > snapshots.saved_at";
 const WRITE_OVERRIDE: &str = "INSERT INTO snapshots (key, value, saved_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value,
          saved_at = max(snapshots.saved_at, excluded.saved_at)";
-/// Drops the snapshots under prefix `?1` saved before `?2`.
+/// Drops the snapshots under the prefix range `?1`..`?3` saved before `?2`.
 const TRIM_SNAPSHOTS_OLD: &str =
-    "DELETE FROM snapshots WHERE substr(key, 1, length(?1)) = ?1 AND saved_at < ?2";
-/// Drops all but the `?2` snapshots under prefix `?1` saved last.
-const TRIM_SNAPSHOTS_COUNT: &str = "DELETE FROM snapshots WHERE substr(key, 1, length(?1)) = ?1
-     AND key NOT IN (SELECT key FROM snapshots WHERE substr(key, 1, length(?1)) = ?1
+    "DELETE FROM snapshots WHERE key >= ?1 AND key < ?3 AND saved_at < ?2";
+/// Drops all but the `?2` snapshots under the prefix range `?1`..`?3` saved last.
+const TRIM_SNAPSHOTS_COUNT: &str = "DELETE FROM snapshots WHERE key >= ?1 AND key < ?3
+     AND key NOT IN (SELECT key FROM snapshots WHERE key >= ?1 AND key < ?3
      ORDER BY saved_at DESC, key LIMIT ?2)";
-/// Drops the snapshots under prefix `?1` saved longest ago until the rest hold at most `?2`
-/// bytes of text, counted as UTF-8 bytes rather than characters.
+/// Drops the snapshots under the prefix range `?1`..`?3` saved longest ago until the rest hold
+/// at most `?2` bytes of text, counted as UTF-8 bytes rather than characters.
 const TRIM_SNAPSHOTS_BYTES: &str = "DELETE FROM snapshots WHERE key IN (SELECT key FROM
      (SELECT key, SUM(length(CAST(value AS BLOB))) OVER (ORDER BY saved_at DESC, key) AS held
-      FROM snapshots WHERE substr(key, 1, length(?1)) = ?1) WHERE held > ?2)";
+      FROM snapshots WHERE key >= ?1 AND key < ?3) WHERE held > ?2)";
 /// Drops all but the most recently stored lyrics, walking `lyrics_stored` rather than sorting.
 const TRIM_LYRICS: &str = "DELETE FROM lyrics WHERE key NOT IN
      (SELECT key FROM lyrics ORDER BY stored DESC LIMIT ?)";
@@ -164,7 +165,7 @@ impl Cache {
         connection
             .prepare_cached(MAX_SAVED_AT)
             .context("cannot read the latest cached timestamp")?
-            .query_row(params![prefix], |row| row.get(0))
+            .query_row(params![prefix, prefix_end(prefix)], |row| row.get(0))
             .context("cannot read the latest cached timestamp")
     }
 
@@ -244,18 +245,19 @@ impl Cache {
     /// last, then the oldest until the rest hold at most `bytes` of text. The prefix is matched
     /// as written, never as a pattern.
     pub fn trim(&self, prefix: &str, before: i64, count: usize, bytes: usize) -> Result<()> {
+        let end = prefix_end(prefix);
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
             .context("cannot start trimming cached values")?;
         transaction
-            .execute(TRIM_SNAPSHOTS_OLD, params![prefix, before])
+            .execute(TRIM_SNAPSHOTS_OLD, params![prefix, before, end])
             .context("cannot drop old cached values")?;
         transaction
-            .execute(TRIM_SNAPSHOTS_COUNT, params![prefix, count as i64])
+            .execute(TRIM_SNAPSHOTS_COUNT, params![prefix, count as i64, end])
             .context("cannot drop cached values over the count")?;
         transaction
-            .execute(TRIM_SNAPSHOTS_BYTES, params![prefix, bytes as i64])
+            .execute(TRIM_SNAPSHOTS_BYTES, params![prefix, bytes as i64, end])
             .context("cannot drop cached values over the size")?;
         transaction
             .commit()
@@ -268,8 +270,8 @@ impl Cache {
         let connection = self.open()?;
         connection
             .execute(
-                "DELETE FROM snapshots WHERE substr(key, 1, length(?1)) = ?1",
-                params![prefix],
+                "DELETE FROM snapshots WHERE key >= ?1 AND key < ?2",
+                params![prefix, prefix_end(prefix)],
             )
             .context("cannot drop cached values")?;
         Ok(())
@@ -422,6 +424,22 @@ impl Cache {
     }
 }
 
+/// The first value past every key that starts with `prefix`: the prefix with its last character
+/// raised by one, which sorts after all of them because UTF-8 keeps code point order. An empty
+/// prefix, or one of nothing but the last code point, has no such text, so it answers an empty
+/// blob, which sqlite sorts after every text.
+fn prefix_end(prefix: &str) -> Value {
+    let mut end: Vec<char> = prefix.chars().collect();
+    while let Some(last) = end.pop() {
+        let raised = (u32::from(last) + 1..=u32::from(char::MAX)).find_map(char::from_u32);
+        if let Some(raised) = raised {
+            end.push(raised);
+            return Value::Text(end.into_iter().collect());
+        }
+    }
+    Value::Blob(Vec::new())
+}
+
 /// Adds the banner column to an older folder index and drops its rows so the next scan lists
 /// every folder once to pick up existing artist banners.
 fn migrate(connection: &Connection) -> Result<()> {
@@ -540,5 +558,26 @@ mod tests {
         cache.write("px/c", "3", 999).unwrap();
         assert_eq!(cache.max_saved_at("p_/").unwrap(), Some(300));
         assert_eq!(cache.max_saved_at("other/").unwrap(), None);
+    }
+
+    /// A prefix query walks the primary key rather than every snapshot in the cache.
+    #[test]
+    fn prefix_queries_search_the_key_index() {
+        let cache = cache("snapshots-prefix-index");
+        let connection = cache.open().unwrap();
+        let plan: String = connection
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {MAX_SAVED_AT}"),
+                params!["p/", prefix_end("p/")],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("SEARCH"), "{plan}");
+        cache.write("p\u{10FFFF}", "1", 1).unwrap();
+        cache.write("p\u{10FFFF}x", "2", 2).unwrap();
+        cache.write("q", "3", 3).unwrap();
+        assert_eq!(cache.max_saved_at("p\u{10FFFF}").unwrap(), Some(2));
+        cache.forget_exactly("p\u{10FFFF}").unwrap();
+        assert_eq!(cache.max_saved_at("").unwrap(), Some(3));
     }
 }
