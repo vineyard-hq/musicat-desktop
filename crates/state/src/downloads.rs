@@ -1815,10 +1815,10 @@ impl Downloads {
     }
 
     /// What the progress views show, at the precision they draw it: each running download's
-    /// share in tenths of a percent, and the remaining count, share, rest and wait. Two equal
+    /// share in whole tenths of a percent, and the remaining count, share, rest and wait. Two equal
     /// snapshots draw the same, so the ticker skips a redraw between them.
     fn shown(&self) -> Shown {
-        let permille = |fraction: f32| (fraction.clamp(0., 1.) * 1000.).round() as u16;
+        let permille = |fraction: f32| (fraction.clamp(0., 1.) * 1000.).floor() as u16;
         let mut running: Vec<(u64, Option<u16>)> = self
             .running
             .values()
