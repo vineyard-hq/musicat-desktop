@@ -16,6 +16,7 @@ pub mod link;
 mod models;
 pub mod order;
 pub mod outside;
+pub mod playlist_file;
 pub mod potoken;
 pub mod progress;
 mod redact;
