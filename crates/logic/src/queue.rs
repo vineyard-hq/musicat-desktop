@@ -1496,6 +1496,16 @@ impl<O: Clone + PartialEq> Order<O> {
     /// and the next `window` of the collection's, each with whether it was queued by hand. Local
     /// files and suggestions are never shared.
     pub fn shared_upcoming(&self, window: usize) -> impl Iterator<Item = (&Track, bool)> {
+        self.shared_upcoming_rows(window)
+            .map(|(_, track, queued)| (track, queued))
+    }
+
+    /// [`Self::shared_upcoming`] with the uid of each row, so a session can take out one row
+    /// without naming its song, which a collection or another hand-queued row may hold too.
+    pub fn shared_upcoming_rows(
+        &self,
+        window: usize,
+    ) -> impl Iterator<Item = (&str, &Track, bool)> {
         let mut left = window;
         self.upcoming
             .iter()
@@ -1508,7 +1518,25 @@ impl<O: Clone + PartialEq> Order<O> {
                     true
                 }
             })
-            .map(|entry| (entry.track.as_ref(), entry.kind == QueueKind::Queued))
+            .map(|entry| {
+                (
+                    entry.uid.as_str(),
+                    entry.track.as_ref(),
+                    entry.kind == QueueKind::Queued,
+                )
+            })
+    }
+
+    /// Drops the upcoming rows whose uid `rows` names and nothing else, so every other row, its
+    /// kind, origin and place kept, stays as it was.
+    pub fn remove_upcoming_rows(&mut self, rows: &HashSet<&str>) {
+        let before = self.upcoming.len();
+        self.upcoming
+            .retain(|entry| !rows.contains(entry.uid.as_str()));
+        if before != self.upcoming.len() {
+            self.bump_entries();
+            self.changed();
+        }
     }
 
     /// Makes `tracks` what plays after the current track, as a Sonora Session shares it, each
@@ -2093,6 +2121,45 @@ mod tests {
         );
         assert_eq!(restored.upcoming().filter(|t| t.name == "clip").count(), 1);
         assert_eq!(restored.upcoming().filter(|t| t.name == "audio").count(), 1);
+    }
+
+    /// Taking out one hand-queued row keeps the collection whole, even when the row holds a
+    /// song the collection holds too, and leaves the other copies where they were.
+    #[test]
+    fn removing_a_row_keeps_the_collection_and_other_copies() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("a"), track("b"), track("c")], 0, Some("album"));
+        order.insert([track("c"), track("b")], None, super::QueuePlacement::End);
+        let rows: Vec<(String, String, bool)> = order
+            .shared_upcoming_rows(20)
+            .map(|(uid, track, queued)| (uid.to_owned(), track.name.clone(), queued))
+            .collect();
+        let names = |order: &super::Order<&str>| {
+            order
+                .shared_upcoming(20)
+                .map(|(track, queued)| (track.name.clone(), queued))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&order),
+            [
+                ("c".to_owned(), true),
+                ("b".to_owned(), true),
+                ("b".to_owned(), false),
+                ("c".to_owned(), false)
+            ]
+        );
+        let row = rows[1].0.as_str();
+        order.remove_upcoming_rows(&[row].into_iter().collect());
+        assert_eq!(
+            names(&order),
+            [
+                ("c".to_owned(), true),
+                ("b".to_owned(), false),
+                ("c".to_owned(), false)
+            ]
+        );
+        assert_eq!(order.origin(), Some(&"album"));
     }
 
     #[test]

@@ -235,6 +235,15 @@ impl Queue {
         self.edit(cx, |order| order.remove_upcoming(ids));
     }
 
+    /// Drops the upcoming rows whose uid `rows` names, leaving every other row as it was.
+    pub(crate) fn remove_upcoming_rows(
+        &mut self,
+        rows: &std::collections::HashSet<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(cx, |order| order.remove_upcoming_rows(rows));
+    }
+
     /// Drops every occurrence of `ids` and says whether the current track was one of them.
     pub fn remove_tracks(&mut self, ids: &[TrackId], cx: &mut Context<Self>) -> bool {
         self.edit(cx, |order| order.remove_tracks(ids))

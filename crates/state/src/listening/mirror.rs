@@ -142,12 +142,14 @@ impl Mirror {
     }
 
     /// Takes one update, which has to follow the revision held here.
-    pub fn update(&mut self, state: State) -> Result<(), Gap> {
+    /// Returns whether this revision changed the playing entry, even between copies of a song.
+    pub fn update(&mut self, state: State) -> Result<bool, Gap> {
         if state.revision != self.revision + 1 {
             return Err(Gap);
         }
+        let moved = self.current != state.current;
         self.apply(state);
-        Ok(())
+        Ok(moved)
     }
 
     fn apply(&mut self, state: State) {
@@ -406,7 +408,7 @@ pub(crate) fn rebase(
 
 /// For each song of `local`, the place in `published` it stays at, pairing the longest run of
 /// songs both keep in the same order, so a copy taken out is told from one kept.
-fn common(published: &[TrackId], local: &[TrackId]) -> Vec<Option<usize>> {
+pub(crate) fn common(published: &[TrackId], local: &[TrackId]) -> Vec<Option<usize>> {
     let (rows, columns) = (published.len(), local.len());
     // longest[i][j]: how many songs `published[i..]` and `local[j..]` keep in common
     let mut longest = vec![vec![0usize; columns + 1]; rows + 1];
@@ -904,9 +906,26 @@ mod tests {
             tracks: vec![],
         };
         assert_eq!(mirror.update(next(7)), Err(Gap));
-        assert_eq!(mirror.update(next(6)), Ok(()));
+        assert_eq!(mirror.update(next(6)), Ok(false));
         assert!(!mirror.shared().playing);
         assert_eq!(mirror.shared().track_id(), Some(&id("a")));
+    }
+
+    #[test]
+    fn a_queue_echo_does_not_claim_a_remote_advance_between_copies() {
+        let mut mirror = room(&[("e2", "a")], &[]);
+        let update = |revision| State {
+            revision,
+            current: Some("e2".into()),
+            playing: true,
+            position: 0,
+            at: 1,
+            queue: Some(vec![]),
+            context: None,
+            tracks: vec![],
+        };
+        assert_eq!(mirror.update(update(6)), Ok(true));
+        assert_eq!(mirror.update(update(7)), Ok(false));
     }
 
     /// A song no provider here could play is left out of what plays, without taking it from
