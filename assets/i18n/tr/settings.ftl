@@ -211,7 +211,7 @@ settings-discord-show-paused-detail = Parça duraklatılmışken de durumu Disco
 settings-discord-anonymous = Ayrıntıları gizle
 settings-discord-anonymous-detail = Başlık, sanatçı ya da kapak olmadan yalnızca müzik çaldığını bildir
 settings-discord-buttons = Düğmeler
-settings-discord-buttons-detail = Durumun altında, arkadaşlarının parçayı kendi servisinde açabileceği bir bağlantı
+settings-discord-buttons-detail = Durumun altında, arkadaşlarının parçayı geldiği hizmette açabileceği bir bağlantı
 
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Discord durumunun önizlemesi
@@ -368,7 +368,7 @@ settings-group-youtube-cast = Google Cast
 settings-adaptive-menu = Uyarlanabilir bağlam menüsü
 settings-adaptive-menu-detail = Satırın zaten gösterdiği albüm ya da sanatçı gibi girdileri dışarıda bırakır
 settings-accounts = Akış servisleri
-settings-accounts-detail = Musicat, YouTube Music ve SoundCloud her zaman açık. İki misafir hizmetinde de hiçbirinde oturum açmadan arama yapabilirsin.
+settings-accounts-detail = Musicat, YouTube Music ve SoundCloud her zaman açık. Hiçbirinde oturum açmadan iki misafir hizmetinde de arama yapabilirsin.
 settings-provider-current = Kullanımda
 settings-provider-signed-in = Oturum açık
 settings-provider-sign-in = Oturum aç

@@ -481,7 +481,7 @@ requirement-audio-bridge = { $server ->
    *[pipewire] PipeWire працює, але ALSA не має до нього маршруту, тож нічого не чути. Встановіть pipewire-alsa і перезапустіть Musicat.
 }
 requirement-audio-output-title = Немає виведення звуку
-requirement-audio-output = Musicat не вдалося відкрити аудіопристрій, тож нічого не чути. Перевірте, чи пристрій підключено й чи не зайнятий він іншим застосунком.
+requirement-audio-output = Застосунку Musicat не вдалося відкрити аудіопристрій, тож нічого не чути. Перевірте, чи пристрій підключено й чи не зайнятий він іншим застосунком.
 requirement-web-engine-title = Вхід через браузер недоступний
 requirement-web-engine = Встановіть webkit2gtk-4.1, щоб входити в YouTube Music у вікні браузера. А поки вставте cookie вручну.
 requirement-help = Що встановити
