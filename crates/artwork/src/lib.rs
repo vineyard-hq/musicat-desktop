@@ -191,6 +191,8 @@ impl Default for ArtworkSearch {
     fn default() -> Self {
         let http = music::tls::preconfigure(reqwest::Client::builder())
             .connect_timeout(CONNECT_TIMEOUT)
+            // it fetches covers too, and an inflated reply could outgrow memory
+            .no_gzip()
             .build()
             .unwrap_or_else(|_| music::tls::client());
         Self { http }
