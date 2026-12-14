@@ -2331,7 +2331,7 @@ fn evict(root: &Path, room: u64) -> u64 {
 }
 
 /// Sonora's vault folder, `$XDG_CACHE_HOME/sonora/vault`.
-fn standard_root() -> PathBuf {
+pub(crate) fn standard_root() -> PathBuf {
     crate::credentials::root().join("vault")
 }
 
@@ -2352,7 +2352,7 @@ fn footprint(path: &Path) -> u64 {
 }
 
 /// Sonora's downloads folder, `$XDG_DATA_HOME/sonora/downloads`.
-fn pinned_root() -> PathBuf {
+pub(crate) fn pinned_root() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join(instance::Instance::current().folder())

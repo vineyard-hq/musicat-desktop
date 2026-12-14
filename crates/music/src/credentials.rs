@@ -8,15 +8,9 @@ use anyhow::{Context as _, Result};
 pub const FILE: &str = "credentials.json";
 
 /// What each provider used to keep beside its sign-in in the cache folder, by slug. These files
-/// move into the accounts folder on the first launch that finds them there.
-const MOVED: &[(&str, &[&str])] = &[
-    ("apple", &[FILE, "bearer.json"]),
-    ("deezer", &[FILE]),
-    ("spotify", &[FILE, "device-id"]),
-    ("subsonic", &[FILE]),
-    ("tidal", &[FILE]),
-    ("youtube", &[FILE, "cookies.json"]),
-];
+/// move into the accounts folder on the first launch that finds them there. The retired
+/// providers are left out, so no launch moves back a sign-in [`crate::retired`] removes.
+const MOVED: &[(&str, &[&str])] = &[("youtube", &[FILE, "cookies.json"])];
 
 /// What joins a provider's slug to the suffix that names one of its further accounts, as in
 /// `subsonic-19a3f2b1c4d`. No provider's own slug contains it.
@@ -42,41 +36,6 @@ pub fn root() -> PathBuf {
 pub fn dir(slug: &str) -> PathBuf {
     MIGRATION.call_once(migrate);
     accounts().join(slug)
-}
-
-/// The slugs of the providers Musicat no longer has, whose sign-ins may still be on disk. Every
-/// account of one is a folder named by its slug or by its slug with a [`SLOT`] suffix.
-const RETIRED: &[&str] = &[
-    "apple", "deezer", "jellyfin", "plex", "spotify", "subsonic", "tidal",
-];
-
-/// Existing private folders from the retired player and the retired providers' sign-ins. Reveal
-/// them only on request, without opening credentials or triggering the sign-in migration.
-pub fn retired_player_folders() -> Vec<PathBuf> {
-    player_folders(&accounts(), &root())
-}
-
-fn player_folders(accounts: &Path, cache: &Path) -> Vec<PathBuf> {
-    let mut signed_in: Vec<PathBuf> = std::fs::read_dir(accounts)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| RETIRED.contains(&kind(name)))
-        })
-        .map(|entry| entry.path())
-        .filter(|folder| folder.is_dir())
-        .collect();
-    // Soloist's pairing folder sits inside the Spotify sign-in, so it shows with that one
-    signed_in.sort();
-    let media = cache.join("soloist");
-    if media.is_dir() {
-        signed_in.push(media);
-    }
-    signed_in
 }
 
 /// The provider a slug belongs to. A provider's first account goes by the provider's own slug,
@@ -177,7 +136,7 @@ pub fn remove(path: &Path) {
 
 /// The folder that holds every provider's accounts folder. It falls back to the temp dir like
 /// the cache root, and [`write`] refuses to store anything under that fallback.
-fn accounts() -> PathBuf {
+pub(crate) fn accounts() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join(instance::Instance::current().folder())
@@ -268,27 +227,5 @@ mod tests {
         let message = format!("{error:#}");
         assert!(!message.contains("private-user"));
         assert!(!message.contains("account-secret"));
-    }
-
-    #[test]
-    fn cleanup_offers_only_retired_folders_in_this_instance() {
-        let dir = tempfile::tempdir().unwrap();
-        let accounts = dir.path().join("accounts");
-        let cache = dir.path().join("cache");
-        for kept in ["youtube", "musicat", "soundcloud", "local"] {
-            std::fs::create_dir_all(accounts.join(kept)).unwrap();
-        }
-        assert!(player_folders(&accounts, &cache).is_empty());
-        let media = cache.join("soloist");
-        std::fs::create_dir_all(&media).unwrap();
-        let plex = accounts.join("plex-19a3f2b1c4d");
-        std::fs::create_dir_all(&plex).unwrap();
-        assert_eq!(
-            player_folders(&accounts, &cache),
-            [plex.clone(), media.clone()]
-        );
-        let spotify = accounts.join("spotify");
-        std::fs::create_dir_all(spotify.join("soloist")).unwrap();
-        assert_eq!(player_folders(&accounts, &cache), [plex, spotify, media]);
     }
 }

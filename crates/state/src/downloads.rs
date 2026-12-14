@@ -3481,6 +3481,36 @@ fn find_in_sets(sets: &HashMap<(Collection, ItemId), Set>, id: &str) -> Option<T
         .cloned()
 }
 
+/// Removes the download lists of the providers Musicat no longer has: their tracks, the
+/// releases still owed and their downloaded albums and playlists. A list is named by its
+/// provider's slug, alone or before a `/` and the account, so a Musicat account's or a
+/// remaining provider's list is never matched. Answers how many rows went.
+pub(crate) fn forget_retired(database: &Database) -> Result<usize> {
+    const TABLES: [&str; 3] = ["downloads", "pending_download_releases", "downloaded_sets"];
+    let mut connection = database.open().context("cannot open the downloads list")?;
+    let transaction = connection.transaction()?;
+    let mut gone = 0;
+    for table in TABLES {
+        let owners = transaction
+            .prepare(&format!("SELECT DISTINCT provider FROM {table}"))?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for owner in owners {
+            let slug = owner
+                .split_once('/')
+                .map_or(owner.as_str(), |(slug, _)| slug);
+            if music::retired::is_retired(slug) {
+                gone += transaction.execute(
+                    &format!("DELETE FROM {table} WHERE provider = ?"),
+                    params![owner],
+                )?;
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(gone)
+}
+
 #[cfg(test)]
 mod tests {
     use music::TrackId;
@@ -4739,5 +4769,62 @@ mod tests {
         let restored = store.restore(provider).unwrap();
         let ids: Vec<&str> = restored.tracks.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, vec!["z-first", "m-second", "a-third"]);
+    }
+
+    #[test]
+    fn forgetting_retired_lists_keeps_every_remaining_owner() {
+        let (_dir, db, _) = test_store();
+        let owners = [
+            "spotify",
+            "subsonic-19a3f2b1c4d",
+            "plex/acct-9",
+            "youtube",
+            "soundcloud",
+            "local",
+            "musicat-account/acct-1",
+        ];
+        {
+            let connection = db.open().unwrap();
+            for owner in owners {
+                connection
+                    .execute(
+                        "INSERT INTO downloads (provider, track_id, single, done, added_at)
+                         VALUES (?, 't', 1, 1, 0)",
+                        params![owner],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO pending_download_releases (provider, track_id) VALUES (?, 't')",
+                        params![owner],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO downloaded_sets (provider, kind, set_id, value, added_at)
+                         VALUES (?, 'album', 's', '{}', 0)",
+                        params![owner],
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(forget_retired(&db).unwrap(), 9);
+        assert_eq!(forget_retired(&db).unwrap(), 0);
+        let connection = db.open().unwrap();
+        for table in ["downloads", "pending_download_releases", "downloaded_sets"] {
+            let mut left = connection
+                .prepare(&format!("SELECT provider FROM {table} ORDER BY provider"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            left.sort();
+            assert_eq!(
+                left,
+                ["local", "musicat-account/acct-1", "soundcloud", "youtube"],
+                "{table}"
+            );
+        }
     }
 }
