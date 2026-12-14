@@ -30,10 +30,11 @@ pub(crate) fn tab_through<E: InteractiveElement>(root: E) -> E {
         .on_action(|_: &PreviousControl, window, cx| step_controls(false, window, cx))
 }
 
-/// Moves the keyboard to the next control, or with `forward` false the one before. A modal
-/// drawn over the shell keeps the keyboard, so Tab never walks the controls behind it.
+/// Moves the keyboard to the next control, or with `forward` false the one before. While a
+/// modal is drawn over the shell, Tab walks the modal's controls and never the ones behind it.
 pub(crate) fn step_controls(forward: bool, window: &mut Window, cx: &mut App) {
     if Modal::any_open(window, cx) {
+        Modal::step(forward, window, cx);
         return;
     }
     match forward {

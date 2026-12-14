@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, FontWeight, Global, MouseButton,
-    Pixels, Point, ScrollEvent, SharedString, StyleRefinement, Subscription, WeakEntity, Window,
-    WindowId, anchored, deferred, div, point, px,
+    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, FontWeight, Global, KeyContext,
+    MouseButton, Pixels, Point, ScrollEvent, SharedString, StyleRefinement, Subscription,
+    WeakEntity, Window, WindowId, anchored, deferred, div, point, px,
 };
 
 use crate::button::Button;
@@ -17,11 +17,15 @@ use crate::linger::Linger;
 use crate::menu::{ESCAPE_KEY, menu_open};
 use crate::metrics::{Rounding, Text, snapped};
 use crate::motion::Rising as _;
+use crate::reach::{NextControl, PreviousControl};
 use crate::scrollbar::Scrollbar;
 use crate::scroller::MiddleScrolling as _;
 use crate::shield::Shield;
 use crate::theme::ActiveTheme as _;
 use crate::window_drag::{CaptionButtons, WindowDrag as _};
+
+/// The key context of an open dialog, where Tab walks the dialog's own controls.
+pub const DIALOG_CONTEXT: &str = "Dialog";
 
 /// How many covers wide a dialog is.
 const WIDTH: f32 = 2.75;
@@ -166,8 +170,23 @@ impl EscapeGuard {
     }
 }
 
-/// Lives in a modal's element state for as long as the modal is drawn.
-struct Drawn;
+/// Lives in a modal's element state for as long as the modal is drawn, with the focus handle
+/// whose subtree holds the dialog's controls.
+struct Drawn {
+    own: FocusHandle,
+    /// The caller's focus handle, which stands for the dialog when it has one.
+    given: RefCell<Option<FocusHandle>>,
+}
+
+impl Drawn {
+    /// The focus handle whose subtree holds the dialog's controls.
+    fn scope(&self) -> FocusHandle {
+        self.given
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.own.clone())
+    }
+}
 
 /// The modals currently drawn in each window, kept as weak handles to their element state so a
 /// modal that stops rendering drops out automatically.
@@ -314,6 +333,22 @@ impl Modal {
         bar.read(cx).scroll().set_offset(Point::default());
     }
 
+    /// Moves the keyboard to the next control of the topmost dialog in `window`, or with
+    /// `forward` false the one before, wrapping inside the dialog. Focus outside it moves in.
+    pub fn step(forward: bool, window: &mut Window, cx: &mut App) {
+        let id = window.window_handle().window_id();
+        let scope = cx.try_global::<OpenModals>().and_then(|open| {
+            open.0
+                .iter()
+                .rev()
+                .filter(|(at, _)| *at == id)
+                .find_map(|(_, drawn)| drawn.upgrade())
+        });
+        if let Some(scope) = scope.map(|drawn| drawn.read(cx).scope()) {
+            step_within(&scope, forward, window, cx);
+        }
+    }
+
     /// Whether any modal is currently drawn in `window`, with or without a focus handle.
     pub fn any_open(window: &Window, cx: &App) -> bool {
         let window = window.window_handle().window_id();
@@ -360,8 +395,13 @@ impl RenderOnce for Modal {
         let drawn = window.use_keyed_state(
             ElementId::NamedChild(Arc::new(id.clone()), "open".into()),
             cx,
-            |_, _| Drawn,
+            |_, cx| Drawn {
+                own: cx.focus_handle(),
+                given: RefCell::default(),
+            },
         );
+        drawn.read(cx).given.replace(focus.clone());
+        let own = drawn.read(cx).own.clone();
         track_open(window_id, drawn.downgrade(), cx);
         let mark = LATEST.with(|latest| {
             latest.set(latest.get() + 1);
@@ -592,12 +632,26 @@ impl RenderOnce for Modal {
                 .position(point(Pixels::ZERO, Pixels::ZERO))
                 .child(frame),
         );
+        // Tab walks the dialog's own controls and wraps inside it, never reaching the page behind.
+        let mut context = KeyContext::default();
+        context.add(DIALOG_CONTEXT);
+        let walked = |this: Div, scope: FocusHandle| {
+            let back = scope.clone();
+            this.on_action(move |_: &NextControl, window, cx| step_within(&scope, true, window, cx))
+                .on_action(move |_: &PreviousControl, window, cx| {
+                    step_within(&back, false, window, cx)
+                })
+        };
         match focus {
             Some(focus) => div()
                 .absolute()
                 .inset_0()
-                .key_context(FORM_CONTEXT)
+                .key_context({
+                    context.add(FORM_CONTEXT);
+                    context
+                })
                 .track_focus(&focus)
+                .map(|this| walked(this, focus.clone()))
                 .when_some(dismiss, |this, dismiss| {
                     this.on_action(move |_: &crate::Dismiss, window, cx| {
                         cx.stop_propagation();
@@ -612,7 +666,14 @@ impl RenderOnce for Modal {
                 })
                 .child(popup)
                 .into_any_element(),
-            None => popup.into_any_element(),
+            // The popup is deferred and takes no room, so the wrapper has none for a press to
+            // land on and focus there never moves but by Tab.
+            None => div()
+                .key_context(context)
+                .track_focus(&own)
+                .map(|this| walked(this, own.clone()))
+                .child(popup)
+                .into_any_element(),
         }
     }
 }
@@ -657,6 +718,30 @@ fn title_band(
         )
         .children(gap(false))
         .into_any_element()
+}
+
+/// Moves the keyboard through the window's Tab order to the next control inside `scope`, or
+/// with `forward` false the one before. The window's order wraps, so the walk wraps inside the
+/// dialog, and it stops where it began when the dialog has no control to reach.
+fn step_within(scope: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
+    let mut first = None;
+    loop {
+        match forward {
+            true => window.focus_next(cx),
+            false => window.focus_prev(cx),
+        }
+        let Some(focused) = window.focused(cx) else {
+            return;
+        };
+        if focused != *scope && scope.contains_focused(window, cx) {
+            return;
+        }
+        match &first {
+            Some(first) if *first == focused => return,
+            Some(_) => {}
+            None => first = Some(focused),
+        }
+    }
 }
 
 /// Records `drawn` as an open modal in `window` and prunes any modals that stopped rendering.
@@ -748,5 +833,66 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| Modal::any_open(window, cx)));
+    }
+
+    /// A page with one button behind an open dialog that holds two.
+    struct Behind {
+        focus: FocusHandle,
+    }
+
+    /// A button that acts, so the keyboard can reach it.
+    fn button(name: &'static str) -> Button {
+        Button::new(name).label(name).on_click(|_, _, _| {})
+    }
+
+    impl Render for Behind {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(button("behind")).child(
+                Modal::new("walked", "Walked")
+                    .focus(&self.focus)
+                    .action(button("keep"))
+                    .action(button("drop")),
+            )
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_walks_a_dialog_and_wraps_inside_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", NextControl, Some(DIALOG_CONTEXT)),
+                gpui::KeyBinding::new("shift-tab", PreviousControl, Some(DIALOG_CONTEXT)),
+            ]);
+        });
+        let (host, cx) = cx.add_window_view(|_, cx| Behind {
+            focus: cx.focus_handle(),
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = host.read(cx).focus.clone();
+            focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        // each Tab lands inside the dialog, and the third wraps back to its first control
+        let mut walk = |keys: &str| {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let inside = window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains(DIALOG_CONTEXT));
+                assert!(inside, "{keys} left the dialog");
+                window.focused(cx)
+            })
+        };
+        let first = walk("tab");
+        let second = walk("tab");
+        assert_ne!(first, second);
+        assert_eq!(walk("tab"), first);
+        assert_eq!(walk("shift-tab"), second);
     }
 }

@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 
 use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
-    Activate, Backspace, BackspaceToStart, BackspaceWord, CONTROL_CONTEXT, Copy, Cut, Delete,
-    DeleteToEnd, DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left,
-    MENU_CONTEXT, MoveRowDown, MoveRowUp, NextControl, NextField, PageDown, PageUp, Paste,
-    PreviousControl, PreviousField, RedoEdit, Remove, Right, SLIDER_CONTEXT, SelectAll,
-    SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft, SelectNext,
-    SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette, Space,
-    Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
+    Activate, Backspace, BackspaceToStart, BackspaceWord, CONTROL_CONTEXT, Copy, Cut,
+    DIALOG_CONTEXT, Delete, DeleteToEnd, DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home,
+    INPUT_CONTEXT, Left, MENU_CONTEXT, MoveRowDown, MoveRowUp, NextControl, NextField, PageDown,
+    PageUp, Paste, PreviousControl, PreviousField, RedoEdit, Remove, Right, SLIDER_CONTEXT,
+    SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft,
+    SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette,
+    Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
 };
 
 mod shortcuts;
@@ -257,6 +257,9 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, editing),
         KeyBinding::new("space", Space, editing),
         KeyBinding::new("escape", Dismiss, editing),
+        // a dialog walks its own controls, after any form inside it had the chance to
+        KeyBinding::new("tab", NextControl, Some(DIALOG_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousControl, Some(DIALOG_CONTEXT)),
         KeyBinding::new("enter", Submit, form),
         KeyBinding::new("escape", Dismiss, form),
         KeyBinding::new("tab", NextField, form),

@@ -474,11 +474,12 @@ impl Render for Workspace {
             .min_h_0()
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
+            // Tab with focus left behind a dialog moves it into the dialog
+            .map(super::tab_through)
             // a dialog over the page keeps the page's list keys to itself, so a key pressed in
             // settings never walks or plays the rows beneath it
             .when(self.dialog.is_none(), |this| {
-                super::tab_through(this)
-                    .on_action(on_listing_focus::<SelectNext>(Listing::select_next))
+                this.on_action(on_listing_focus::<SelectNext>(Listing::select_next))
                     .on_action(on_listing_focus::<SelectPrevious>(Listing::select_previous))
                     .on_action(on_listing_focus::<PageDown>(Listing::page_down))
                     .on_action(on_listing_focus::<PageUp>(Listing::page_up))
