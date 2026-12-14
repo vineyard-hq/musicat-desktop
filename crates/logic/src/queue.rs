@@ -902,8 +902,11 @@ impl<O: Clone + PartialEq> Order<O> {
                         }
                         Arc::new(updated)
                     });
-                entry.track = Arc::clone(copy);
-                changed = true;
+                // keeping the saved kind may leave the entry exactly as it was
+                if entry.track != *copy {
+                    entry.track = Arc::clone(copy);
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -2065,6 +2068,8 @@ mod tests {
         let current = order.current().unwrap();
         assert_eq!(current.name, "renamed");
         assert_eq!(current.content_kind, music::ContentKind::Unspecified);
+        // the same answer again changes nothing, so no revision or redraw follows
+        assert!(!order.refresh(|_| Some(&fresh)));
     }
 
     fn entry(id: &str) -> Entry<()> {
