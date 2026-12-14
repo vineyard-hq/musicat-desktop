@@ -28,7 +28,7 @@ pub use wire::Member;
 use crate::playback::Hold;
 use crate::{Io, Outcome, Playback, Queue, Session, SessionEvent, SessionState, Shelf, Toasts};
 use link::{Heard, Link};
-use mirror::{Changed, Local, Mirror, Now, Shared, rebase};
+use mirror::{Changed, Local, Mirror, Now, Shared, common, rebase};
 use wire::{Reason, Reply, Request, Token, WireTrack};
 
 /// How many digits a session code has.
@@ -762,7 +762,7 @@ impl Listening {
                 }
                 let ours = self.room.as_ref().is_some_and(|room| room.you == by);
                 match (ours, self.pending.is_empty()) {
-                    (true, _) => {}
+                    (true, _) => self.bind_own(),
                     (false, true) => self.follow_room(cx),
                     (false, false) => self.behind = true,
                 }
@@ -804,6 +804,20 @@ impl Listening {
             Reply::Error { reason, provider } => self.refused(reason, provider, cx),
         }
         cx.notify();
+    }
+
+    /// Binds the room entry this app's own command moved to to the place here it published,
+    /// so the room moving on from it is told apart from the echo, and a later move to another
+    /// copy of the same song switches here rather than being taken for a pause.
+    fn bind_own(&mut self) {
+        let shared = self.mirror.shared();
+        let current = shared
+            .current
+            .as_ref()
+            .and_then(|(entry, track)| Some((entry.as_str(), track.id.as_ref()?)));
+        if let Some(applied) = own_echo(current, self.baseline.mark.as_ref()) {
+            self.applied = Some(applied);
+        }
     }
 
     /// Takes the seat the server gave: the whole room, and on first joining, the listener's own
@@ -921,13 +935,13 @@ impl Listening {
             }
             return;
         }
-        // an end lost with its link as often as it may go is given up, not sent once more
-        if end_spent(self.ending, self.end_tries) {
-            return self.end_unanswered(cx);
-        }
-        if self.retries >= RETRIES {
-            self.reset(cx);
-            return Toasts::show(Outcome::Failed, "toast-session-lost", cx);
+        match give_up(self.ending, self.end_tries, self.retries) {
+            Some(GiveUp::End) => return self.end_unanswered(cx),
+            Some(GiveUp::Session) => {
+                self.reset(cx);
+                return Toasts::show(Outcome::Failed, "toast-session-lost", cx);
+            }
+            None => {}
         }
         let wait = Duration::from_secs(1 << self.retries.min(4));
         self.retries += 1;
@@ -1625,7 +1639,8 @@ impl Listening {
 
     /// Takes out the songs queued here that the room's full hand queue has no place for, and
     /// says so, rather than keep them here unshared to play for everyone once a place frees up.
-    /// Only songs the room never held go; a room entry past the cap here stays.
+    /// Only those rows go: the room's entries, the collection and everything else stay as they
+    /// are.
     fn trim_overflow(&mut self, cx: &mut Context<Self>) {
         let queue = self.queue.read(cx);
         if queued_here(queue) <= UPCOMING {
@@ -1637,27 +1652,18 @@ impl Listening {
             .as_ref()
             .map(Mark::queued)
             .unwrap_or_default();
-        let here: Vec<TrackId> = shared(queue)
-            .filter(|(_, queued)| *queued)
-            .filter_map(|(track, _)| track.id.clone())
-            .collect();
-        let over: HashSet<usize> = overflow(&published, &here).into_iter().collect();
+        // each row by its uid, so taking one out never touches another holding the same song
+        let (rows, here): (Vec<String>, Vec<TrackId>) = shared_rows(queue)
+            .filter(|(_, _, queued)| *queued)
+            .filter_map(|(row, track, _)| Some((row.to_owned(), track.id.clone()?)))
+            .unzip();
+        let over = overflow(&published, &here);
         if over.is_empty() {
             return;
         }
-        let mut at = 0;
-        let tracks: Vec<(Track, bool)> = shared(queue)
-            .filter(|(_, queued)| {
-                if !*queued {
-                    return true;
-                }
-                at += 1;
-                !over.contains(&(at - 1))
-            })
-            .map(|(track, queued)| (track.clone(), queued))
-            .collect();
+        let over: HashSet<&str> = over.into_iter().map(|at| rows[at].as_str()).collect();
         self.queue
-            .update(cx, |queue, cx| queue.share_upcoming(tracks, cx));
+            .update(cx, |queue, cx| queue.remove_upcoming_rows(&over, cx));
         Toasts::show(Outcome::Info, "toast-session-queue-full", cx);
     }
 
@@ -1900,9 +1906,14 @@ fn queued_here(queue: &Queue) -> usize {
 /// collection's next `WINDOW`, each with whether it was queued by hand. Songs without an id and
 /// files on this disk are left out.
 fn shared(queue: &Queue) -> impl Iterator<Item = (&Track, bool)> {
+    shared_rows(queue).map(|(_, track, queued)| (track, queued))
+}
+
+/// [`shared`] with the uid of each row in the queue here.
+fn shared_rows(queue: &Queue) -> impl Iterator<Item = (&str, &Track, bool)> {
     queue
-        .shared_upcoming(WINDOW)
-        .filter(|(track, _)| track.id.as_ref().is_some_and(|id| !id.is_local()))
+        .shared_upcoming_rows(WINDOW)
+        .filter(|(_, track, _)| track.id.as_ref().is_some_and(|id| !id.is_local()))
 }
 
 /// `upcoming` with no more than `UPCOMING` of its songs queued by hand, and every song of the
@@ -1920,26 +1931,27 @@ fn capped<T>(upcoming: impl Iterator<Item = (T, bool)>) -> impl Iterator<Item = 
     })
 }
 
-/// Where in `here`, the songs queued by hand here, the ones past the room's `UPCOMING` sit that
-/// the room never held: songs `published`, the hand queue as last shared, does not name. The
-/// room has no place for them, so they would wait unshared and later play for everyone without
-/// anyone being told. A song past the cap that the room holds is never among them, so nothing
-/// another member queued is taken out.
+/// Where in `here`, the songs queued by hand here, sit the new ones the room's `UPCOMING` has no
+/// place for: songs `published`, the hand queue as last shared, does not name, past the places
+/// the room's own entries leave, wherever they were put. The room would refuse them, so they
+/// would wait unshared and later play for everyone without anyone being told. Every entry kept
+/// from `published`, each copy of a song included, stays, so nothing another member queued is
+/// taken out, and of the new songs the first ones put in order keep the places left.
 fn overflow(published: &[TrackId], here: &[TrackId]) -> Vec<usize> {
-    let mut known: HashMap<&TrackId, usize> = HashMap::new();
-    for id in published {
-        *known.entry(id).or_default() += 1;
-    }
-    let mut over = Vec::new();
-    for (at, id) in here.iter().enumerate() {
-        let held = known.get_mut(id).filter(|left| **left > 0);
-        match held {
-            Some(left) => *left -= 1,
-            None if at >= UPCOMING => over.push(at),
-            None => {}
-        }
-    }
-    over
+    let matched = common(published, here);
+    let mut left = UPCOMING.saturating_sub(matched.iter().flatten().count());
+    matched
+        .iter()
+        .enumerate()
+        .filter(|(_, kept)| kept.is_none())
+        .filter_map(|(at, _)| match left {
+            0 => Some(at),
+            _ => {
+                left -= 1;
+                None
+            }
+        })
+        .collect()
 }
 
 /// The ids of what the room sees of `queue`'s upcoming tracks: those queued by hand and the next
@@ -1970,6 +1982,19 @@ fn switches(
 ) -> bool {
     here != Some(to)
         || applied.is_some_and(|applied| applied.entry != entry && applied.row.as_deref() == row)
+}
+
+/// The entry to take as applied once the room echoes this app's own command: the room's
+/// `current` entry, bound to the place here last published, when the room plays the song
+/// published. The published place is the one the command was made from, so a move made here
+/// since still reads as one of its own.
+fn own_echo(current: Option<(&str, &TrackId)>, published: Option<&Mark>) -> Option<Applied> {
+    let (entry, song) = current?;
+    let published = published?;
+    (published.track.as_ref() == Some(song)).then(|| Applied {
+        entry: entry.to_owned(),
+        row: published.row.clone(),
+    })
 }
 
 /// Applies a session track switch: moves on to an existing upcoming entry or starts the new track,
@@ -2038,6 +2063,27 @@ fn end_spent(ending: Option<Instant>, end_tries: u32) -> bool {
     ending.is_some() && end_tries >= END_TRIES
 }
 
+/// What a dropped connection gives up on instead of trying again.
+#[derive(Debug, PartialEq, Eq)]
+enum GiveUp {
+    /// The end asked for was never confirmed, which the listener is told as such.
+    End,
+    /// The session could not be reached again.
+    Session,
+}
+
+/// Whether a dropped connection is given up: an end lost with its link as often as it may go is
+/// never sent once more, and once the reconnects run out, an end still unconfirmed is reported
+/// as unanswered rather than as a lost session.
+fn give_up(ending: Option<Instant>, end_tries: u32, retries: u32) -> Option<GiveUp> {
+    match (end_spent(ending, end_tries), retries >= RETRIES) {
+        (true, _) => Some(GiveUp::End),
+        (false, true) if ending.is_some() => Some(GiveUp::End),
+        (false, true) => Some(GiveUp::Session),
+        (false, false) => None,
+    }
+}
+
 fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
 }
@@ -2051,9 +2097,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ANSWER, Applied, Changed, END_TRIES, Intent, Mark, Overdue, PublishBaseline, Request, Room,
-        Seat, SessionEvent, Signed, UPCOMING, Waits, apply_track_switch, capped, end_due,
-        end_spent, overdue, overflow, seat_request, signed, switches,
+        ANSWER, Applied, Changed, END_TRIES, GiveUp, Intent, Mark, Overdue, PublishBaseline,
+        RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING, Waits, apply_track_switch,
+        capped, end_due, end_spent, give_up, overdue, overflow, own_echo, seat_request, signed,
+        switches,
     };
 
     fn mark(track: &str, playing: bool, upcoming: &[(&str, bool)]) -> Mark {
@@ -2323,16 +2370,17 @@ mod tests {
         assert_eq!(over.last(), Some(&(song("c"), false)));
     }
 
-    /// Songs queued here past the room's cap that the room never held are the ones taken out,
-    /// so they never wait unshared to play later; a room entry pushed past the cap by a song
-    /// played next stays, so nothing another member queued is taken out.
+    /// New songs the room's full hand queue has no place for are the ones taken out, wherever
+    /// they were put, so they never wait unshared to play later; every room entry stays, so
+    /// nothing another member queued is taken out.
     #[test]
     fn only_songs_the_room_never_held_overflow() {
         let room: Vec<TrackId> = (0..UPCOMING).map(|n| song(&format!("r{n}"))).collect();
         let appended: Vec<TrackId> = room.iter().cloned().chain([song("new")]).collect();
         assert_eq!(overflow(&room, &appended), [UPCOMING]);
+        // a song played next into a full room has no place either, wherever it was put
         let next: Vec<TrackId> = [song("new")].into_iter().chain(room.clone()).collect();
-        assert!(overflow(&room, &next).is_empty());
+        assert_eq!(overflow(&room, &next), [0]);
         // of an album queued into a room with space for some of it, the rest overflows
         let some = &room[..90];
         let album: Vec<TrackId> = (0..30).map(|n| song(&format!("s{n}"))).collect();
@@ -2341,6 +2389,71 @@ mod tests {
         // another copy of a song the room holds is still a song it never held
         let copy: Vec<TrackId> = room.iter().cloned().chain([song("r0")]).collect();
         assert_eq!(overflow(&room, &copy), [UPCOMING]);
+    }
+
+    /// A song played next into a full room whose queue holds copies of one song is the one taken
+    /// out, never one of the room's copies, even when it is another copy of that song.
+    #[test]
+    fn a_full_room_keeps_its_copies_of_a_song() {
+        let room: Vec<TrackId> = (0..UPCOMING)
+            .map(|n| song(&format!("r{}", n.min(2))))
+            .collect();
+        let next: Vec<TrackId> = [song("r2")].into_iter().chain(room.clone()).collect();
+        let over = overflow(&room, &next);
+        assert_eq!(over.len(), 1);
+        let kept: Vec<TrackId> = next
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !over.contains(at))
+            .map(|(_, id)| id.clone())
+            .collect();
+        assert_eq!(kept, room);
+        // with a place free, the song played next keeps it
+        assert!(overflow(&room[1..], &next[..UPCOMING]).is_empty());
+    }
+
+    /// Three copies of one song: moving on here from the first to the second binds the room's
+    /// echo of it to the place here that plays, so the room then moving on to the third
+    /// switches here once, and a pause or seek of the second does not.
+    #[test]
+    fn a_room_move_after_an_own_move_between_copies_switches_once() {
+        let a = song("a");
+        let mut applied = Applied {
+            entry: "e1".into(),
+            row: Some("row1".into()),
+        };
+        // the listener moved on to row2 here, and published it
+        let published = Mark {
+            row: Some("row2".into()),
+            ..mark("a", true, &[("a", true)])
+        };
+        assert!(!switches(Some(&a), Some("row2"), &a, "e2", Some(&applied)));
+        // before the fix the echo left `applied` at e1, and e3 then never switched
+        assert!(!switches(Some(&a), Some("row2"), &a, "e3", Some(&applied)));
+        applied = own_echo(Some(("e2", &a)), Some(&published)).expect("the echo binds");
+        assert_eq!(
+            applied,
+            Applied {
+                entry: "e2".into(),
+                row: Some("row2".into()),
+            }
+        );
+        assert!(!switches(Some(&a), Some("row2"), &a, "e2", Some(&applied)));
+        assert!(switches(Some(&a), Some("row2"), &a, "e3", Some(&applied)));
+        // an echo of a song not published here binds nothing
+        assert_eq!(own_echo(Some(("e9", &song("b"))), Some(&published)), None);
+    }
+
+    /// A host whose end is still unconfirmed when the reconnects run out is told the end went
+    /// unanswered, not that the session was lost.
+    #[test]
+    fn an_end_never_confirmed_is_reported_as_unanswered() {
+        let asked = Some(Instant::now());
+        assert_eq!(give_up(asked, 0, RETRIES), Some(GiveUp::End));
+        assert_eq!(give_up(asked, END_TRIES, 0), Some(GiveUp::End));
+        assert_eq!(give_up(None, 0, RETRIES), Some(GiveUp::Session));
+        assert_eq!(give_up(asked, 1, RETRIES - 1), None);
+        assert_eq!(give_up(None, 0, 0), None);
     }
 
     /// The room moving on to another copy of the song playing switches to it here, even while

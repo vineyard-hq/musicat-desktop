@@ -406,7 +406,7 @@ pub(crate) fn rebase(
 
 /// For each song of `local`, the place in `published` it stays at, pairing the longest run of
 /// songs both keep in the same order, so a copy taken out is told from one kept.
-fn common(published: &[TrackId], local: &[TrackId]) -> Vec<Option<usize>> {
+pub(crate) fn common(published: &[TrackId], local: &[TrackId]) -> Vec<Option<usize>> {
     let (rows, columns) = (published.len(), local.len());
     // longest[i][j]: how many songs `published[i..]` and `local[j..]` keep in common
     let mut longest = vec![vec![0usize; columns + 1]; rows + 1];
