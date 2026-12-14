@@ -68,7 +68,7 @@ impl Version {
 }
 
 /// The qualifiers of a title: what follows a ` - ` and what sits in brackets, lowercased.
-fn qualifiers(title: &str) -> Vec<String> {
+pub fn qualifiers(title: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut depth = 0usize;
     let mut current = String::new();
@@ -114,6 +114,15 @@ fn qualifiers(title: &str) -> Vec<String> {
             .skip(1)
             .map(|part| part.trim().to_lowercase()),
     );
+    found
+}
+
+/// The versions one lowercased qualifier of [`qualifiers`] names, in a fixed order, so a caller
+/// can tell which qualifier named which version. A credit such as `feat. …` names none.
+pub fn named_by(qualifier: &str) -> Vec<Version> {
+    let mut found = Vec::new();
+    named(qualifier, &mut found);
+    found.sort();
     found
 }
 
