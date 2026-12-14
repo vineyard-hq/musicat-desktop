@@ -361,6 +361,8 @@ impl Worker {
                     "youtube: a later transfer replaced the move to {}",
                     failed.target
                 );
+                // the app already waits on the newer transfer, so this one owes it no failure
+                failed.answer();
                 return Ok(());
             }
             match move_screen(&shared, &screen, &failed.target, lounge).await {
@@ -406,8 +408,8 @@ impl Worker {
 }
 
 /// A move between screens not yet known to have reached its target. Dropped unanswered, as when
-/// it fails, a later transfer replaces it or the source's queue stops before it runs, it tells
-/// the app, which would otherwise wait on the target.
+/// it fails or the source's queue stops before it runs, it tells the app, which would otherwise
+/// wait on the target.
 struct Unanswered {
     out: UnboundedSender<Event>,
     target: String,
@@ -423,7 +425,7 @@ impl Unanswered {
         }
     }
 
-    /// Marks the move as having reached its target.
+    /// Marks the move as settled: it reached its target, or a later transfer took its place.
     fn answer(mut self) {
         self.answered = true;
     }
