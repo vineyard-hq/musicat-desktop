@@ -805,6 +805,23 @@ impl Device {
         listeners.push(changed);
     }
 
+    /// `listen`, only while the stream is live, as one step with any retirement: a stream
+    /// retired before it is not listened to, and one retired after it tells `changed`. Returns
+    /// whether `changed` now listens.
+    fn listen_if_live(&self, changed: UnboundedSender<()>) -> bool {
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // `retire_but` marks the stream stale before it takes this lock to tell the listeners
+        if !self.live() {
+            return false;
+        }
+        listeners.retain(|listener| !listener.is_closed());
+        listeners.push(changed);
+        true
+    }
+
     /// Marks the stream stale and tells every output on it to reopen.
     fn retire(&self) {
         self.retire_but(None);
@@ -1000,17 +1017,20 @@ impl Output {
     /// hears when the stream has to reopen, playing or not.
     pub fn open(chain: Chain, changed: UnboundedSender<()>) -> Result<Self> {
         let output = Self::on(Device::acquire()?, chain);
-        output.listen(changed);
+        output.device.listen(changed);
         Ok(output)
     }
 
-    /// Has `changed` hear from now on when the stream this output plays on has to reopen.
-    pub fn listen(&self, changed: UnboundedSender<()>) {
-        self.device.listen(changed);
+    /// Has `changed` hear from now on when the stream this output plays on has to reopen, only
+    /// while the stream is live, checked as one step with the registration.
+    /// Returns `false` for a stream already failed or retired, which then tells `changed` nothing,
+    /// so the caller reports that loss itself.
+    pub fn listen_if_live(&self, changed: UnboundedSender<()>) -> bool {
+        self.device.listen_if_live(changed)
     }
 
     /// An output on the stream `device` holds, as `open` describes, that nothing hears the
-    /// stream through until `listen`.
+    /// stream through until it listens.
     fn on(device: Arc<Device>, chain: Chain) -> Self {
         let (sink, source) = rodio::Player::new();
         let format = audio::PublishedFormat::default();
@@ -1105,7 +1125,7 @@ impl Output {
 
     /// This output on the exclusive stream of the same device again, once `retire_for_rate` has
     /// retired the one it played on, with the same chain. Nothing hears the new stream through it
-    /// until `listen`. It fails rather than fall back to another device or to a shared stream.
+    /// until `listen_if_live`. It fails rather than fall back to another device or to a shared stream.
     pub fn reopen(self) -> Result<Self> {
         let chain = self.chain();
         let id = self.device.info.id.clone();

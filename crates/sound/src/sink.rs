@@ -520,12 +520,12 @@ impl Paced {
         if play {
             reopened.play_quietly()?;
         }
-        // a stream lost before this is the caller's to report, after what was heard is settled
-        reopened.output.listen(reopened.changed.clone());
-        if reopened.output.failed() {
-            return Err(Gone);
+        // A stream lost before this is the caller's to report, after what was heard is settled.
+        // Once the engine listens, a loss reaches it the ordinary way.
+        match reopened.output.listen_if_live(reopened.changed.clone()) {
+            true => Ok(reopened),
+            false => Err(Gone),
         }
-        Ok(reopened)
     }
 
     /// The short wait between looks at the queue, for a writer that has to see the moment a
