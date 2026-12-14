@@ -190,11 +190,6 @@ impl Queue {
         revived
     }
 
-    /// Stops naming `ids` as tracks still to look up, found or not.
-    pub(crate) fn looked_up(&mut self, ids: &[TrackId]) {
-        self.order.looked_up(ids);
-    }
-
     /// Restores an exact synced playback queue (`past`, `current`, `upcoming`) in order without
     /// reshuffling, leaving local origins unset.
     pub(crate) fn restore_synced(
@@ -514,6 +509,7 @@ fn sync_stub(track: Track) -> Option<Stub> {
         occurrence: None,
         released: track.release_date,
         ai: track.meta.ai,
+        bare: false,
     })
 }
 

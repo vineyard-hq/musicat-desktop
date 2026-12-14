@@ -111,6 +111,10 @@ pub struct Stub {
     /// Whether the service marked the track as made by AI when it listed it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ai: bool,
+    /// Whether the track was saved before it could be looked up, so it has no details yet and is
+    /// looked up again once restored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
 }
 
 /// A track of a saved queue kept by its id alone, with where it came from, so a long queue stays
@@ -394,6 +398,7 @@ fn stub(track: &Track) -> Option<Stub> {
         occurrence: None,
         released: track.release_date,
         ai: track.meta.ai,
+        bare: false,
     })
 }
 
@@ -461,6 +466,7 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         stub.recommended = mark.recommended;
         stub.occurrence = mark.occurrence;
         stub.from = mark.from;
+        stub.bare = entry.bare;
         Some(stub)
     };
     let past = past[past.len().saturating_sub(KEPT_PAST)..]
@@ -873,9 +879,11 @@ impl<O: Clone + PartialEq> Order<O> {
             let recommended = stub.recommended;
             let origin = stub.from.and_then(|index| origins.get(index).cloned());
             let occurrence = stub.occurrence;
+            let bare = stub.bare;
             let entry = Entry {
                 manual,
                 recommended,
+                bare,
                 ..Entry::new(hydrate(stub), origin, kind)
             };
             place(entry, occurrence)
@@ -944,32 +952,38 @@ impl<O: Clone + PartialEq> Order<O> {
         self.current().cloned()
     }
 
-    /// The ids of up to `limit` tracks that came back bare from a saved queue, the current one
-    /// and the soonest to play first, for the owner to look up.
-    pub fn bare(&self, limit: usize) -> Vec<TrackId> {
+    /// The ids of up to `limit` tracks that came back bare from a saved queue and that `wanted`
+    /// accepts, the current one and the soonest to play first, for the owner to look up.
+    pub fn bare(&self, limit: usize, wanted: impl Fn(&TrackId) -> bool) -> Vec<TrackId> {
         let mut seen = HashSet::new();
         self.current
             .iter()
             .chain(self.upcoming.iter())
             .filter(|entry| entry.bare)
             .filter_map(Entry::id)
-            .filter(|id| seen.insert(*id))
+            .filter(|id| wanted(id) && seen.insert(*id))
             .take(limit)
             .cloned()
             .collect()
     }
 
-    /// Stops naming `ids` as bare once they were looked up, found or not, so a track the
-    /// provider could not answer for is never asked about again.
-    pub fn looked_up(&mut self, ids: &[TrackId]) {
-        let asked: HashSet<&TrackId> = ids.iter().collect();
-        self.past
-            .iter_mut()
-            .chain(self.current.iter_mut())
-            .chain(self.upcoming.iter_mut())
-            .chain(self.source.iter_mut())
-            .filter(|entry| entry.id().is_some_and(|id| asked.contains(id)))
-            .for_each(|entry| entry.bare = false);
+    /// Whether the current track came back bare and has not been looked up yet.
+    pub fn current_bare(&self) -> bool {
+        self.current.as_ref().is_some_and(|entry| entry.bare)
+    }
+
+    /// Whether `id` is still to be looked up somewhere ahead, so it is not handed to an engine.
+    pub fn is_bare(&self, id: &TrackId) -> bool {
+        self.current
+            .iter()
+            .chain(self.upcoming.iter())
+            .any(|entry| entry.bare && entry.id() == Some(id))
+    }
+
+    /// How many upcoming tracks in a row, from the next one, have their details, which is how
+    /// far an engine may line up.
+    pub fn settled_ahead(&self) -> usize {
+        self.upcoming.iter().take_while(|entry| !entry.bare).count()
     }
 
     /// Drops the recommendations, saying whether there were any.
@@ -2977,9 +2991,22 @@ mod tests {
         assert_eq!(restored, shuffled);
         // the tracks past the ones kept whole come back bare, soonest first
         assert_eq!(
-            revived.bare(1),
+            revived.bare(1, |_| true),
             [shuffled[super::KEPT_UPCOMING].clone().unwrap()]
         );
+
+        // a save before the lookups answer keeps the bare rows bare, the current one too
+        let mut moved = super::Order::new(true);
+        moved.revive(revived.record("test").unwrap());
+        for _ in 0..=super::KEPT_UPCOMING {
+            moved.advance();
+        }
+        let again = moved.record("test").unwrap();
+        assert!(again.current.as_ref().is_some_and(|stub| stub.bare));
+        assert!(again.upcoming.iter().all(|stub| stub.bare));
+        let mut restored = super::Order::new(true);
+        restored.revive(again);
+        assert!(restored.current_bare());
 
         revived.set_shuffle(false);
         let names: Vec<_> = revived.upcoming().map(|t| t.id.clone()).collect();

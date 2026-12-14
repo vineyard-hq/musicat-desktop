@@ -1326,6 +1326,9 @@ pub struct Playback {
     vetting: Option<Task<()>>,
     /// The account being asked about tracks a restored queue kept by id alone.
     looking_up: Option<Task<()>>,
+    /// Tracks kept by id alone that the account did not answer for in this pass, left out of the
+    /// lookups until the next sign-in or reconnect asks about them again.
+    missed: HashSet<TrackId>,
     /// Set while the queue on show was restored before the account said which of its songs it
     /// may still play, so it is checked once the account is signed in and reachable.
     unvetted: bool,
@@ -1705,6 +1708,7 @@ impl Playback {
             stored: Duration::ZERO,
             vetting: None,
             looking_up: None,
+            missed: HashSet::new(),
             unvetted: false,
             sleep: None,
             sleep_task: None,
@@ -2395,6 +2399,14 @@ impl Playback {
                 self.load = None;
                 self.wait_for_file(id, at, cx);
             }
+            return false;
+        }
+        // a track a restored queue kept by id alone is looked up before an engine gets it
+        if self.awaits_details(track, cx) {
+            self.track = Some(track.clone());
+            self.load = None;
+            self.wait_for_file(id, at, cx);
+            self.look_up_bare(cx);
             return false;
         }
         if lane == Lane::Outside && !self.ensure_outside(&id, cx) {
@@ -4578,7 +4590,7 @@ impl Playback {
         if next
             .id
             .as_ref()
-            .is_some_and(|id| self.reason(id, cx).is_some())
+            .is_some_and(|id| self.reason(id, cx).is_some() || queue.is_bare(id))
         {
             self.preloaded = None;
             return;
@@ -4890,7 +4902,11 @@ impl Playback {
         let queue = self.queue.read(cx);
         // the line ends at a song the provider cannot play, such as a local file, which another
         // engine plays in between
-        let upcoming = queue.connect_upcoming().take(lined_up(queue)).collect();
+        // and before a song still to be looked up, which has no details to fetch it by yet
+        let upcoming = queue
+            .connect_upcoming()
+            .take(lined_up(queue).min(queue.settled_ahead()))
+            .collect();
         engine.lineup(upcoming);
     }
 
@@ -5478,7 +5494,9 @@ impl Playback {
         };
         // an account song of a restored queue waits for the account to vouch for it, so a song
         // it lost is never fetched before the check drops it
-        if (self.unvetted || self.vetting.is_some()) && id.provider().is_some() {
+        if (self.unvetted || self.vetting.is_some() || self.queue.read(cx).is_bare(id))
+            && id.provider().is_some()
+        {
             return;
         }
         // holding it paused asks its service for it, which the listener may have turned off or
@@ -5541,8 +5559,13 @@ impl Playback {
     /// The restored song is held ready to play only once the answer is in.
     fn vet(&mut self, cx: &mut Context<Self>) {
         // the queue on show during a listen together session is the session's
-        if self.together || !self.unvetted || self.vetting.is_some() {
+        if self.together || self.vetting.is_some() {
             return;
+        }
+        // a sign-in or reconnect asks again about the tracks the last lookups missed
+        self.missed.clear();
+        if !self.unvetted {
+            return self.look_up_bare(cx);
         }
         let session = self.session.read(cx);
         let Some(client) = session.client() else {
@@ -5636,22 +5659,19 @@ impl Playback {
         ));
     }
 
-    /// Looks up the next batch of the tracks a restored queue kept by id alone, soonest first, so
-    /// they show and play as the account has them now. Each answer asks for the next batch, until
-    /// none is left. A track the account dropped goes when its answers are whole, and one it
-    /// could not answer for stays as it is. A failed lookup is tried again at the next change of
-    /// the queue.
+    /// Looks up the next batch of the tracks a restored queue kept by id alone, the current one
+    /// and the soonest first, so they show and play as the account has them now. Each answer
+    /// asks for the next batch, until none is left. A track the account dropped goes when its
+    /// answers are whole; one a partial answer left out stays bare and is asked about again at
+    /// the next sign-in or reconnect, as is a batch that failed.
     fn look_up_bare(&mut self, cx: &mut Context<Self>) {
-        if self.looking_up.is_some() || self.vetting.is_some() || self.unvetted {
+        if !self.may_look_up(cx) || self.looking_up.is_some() {
             return;
         }
-        let ids: Vec<TrackId> = self
-            .queue
-            .read(cx)
-            .bare(BARE_BATCH)
-            .into_iter()
-            .filter(|id| id.provider().is_some())
-            .collect();
+        let missed = &self.missed;
+        let ids = self.queue.read(cx).bare(BARE_BATCH, |id| {
+            id.provider().is_some() && !missed.contains(id)
+        });
         if ids.is_empty() {
             return;
         }
@@ -5670,7 +5690,9 @@ impl Playback {
             move |this: &mut Self, read, cx| {
                 this.looking_up = None;
                 let session = this.session.read(cx);
-                if session.saved_account() != account {
+                // the queue on show belongs to a listen together session started meanwhile, and
+                // the listener's own is looked up once it comes back
+                if session.saved_account() != account || this.together {
                     return;
                 }
                 let whole = session.answers_whole();
@@ -5678,17 +5700,17 @@ impl Playback {
                     Ok(read) => read,
                     Err(error) => {
                         log::warn!("playback: cannot look up the restored queue: {error:#}");
+                        this.missed.extend(ids);
+                        this.play_bare_current(cx);
                         return;
                     }
                 };
-                let gone: Vec<TrackId> = ids
-                    .iter()
-                    .filter(|_| whole && !read.is_empty())
+                let (gone, missed): (Vec<TrackId>, Vec<TrackId>) = ids
+                    .into_iter()
                     .filter(|id| id.provider().is_some_and(|song| !read.contains_key(song)))
-                    .cloned()
-                    .collect();
+                    .partition(|_| whole);
+                this.missed.extend(missed);
                 this.queue.update(cx, |queue, cx| {
-                    queue.looked_up(&ids);
                     queue.refresh(|id| read.get(&id.to_string()), cx);
                     if !this.include_music_videos {
                         queue.filter_radio(cx);
@@ -5700,10 +5722,61 @@ impl Playback {
                 if !gone.is_empty() {
                     this.remove_from_queue(&gone, cx);
                 }
+                this.play_bare_current(cx);
                 this.look_up_bare(cx);
             },
             cx,
         ));
+    }
+
+    /// Whether tracks kept by id alone can be looked up now: signed in, the restored queue
+    /// checked, and no listen together session showing its own queue.
+    fn may_look_up(&self, cx: &App) -> bool {
+        !self.together
+            && !self.unvetted
+            && self.vetting.is_none()
+            && self.session.read(cx).client().is_some()
+    }
+
+    /// Whether `track` is the current one and still to be looked up, with a lookup able to
+    /// answer for it, so loading it waits rather than hand an engine a song with no details.
+    fn awaits_details(&self, track: &Track, cx: &App) -> bool {
+        let queue = self.queue.read(cx);
+        let Some(id) = track.id.as_ref().filter(|id| id.provider().is_some()) else {
+            return false;
+        };
+        queue.current_bare()
+            && queue.current().and_then(|current| current.id.as_ref()) == Some(id)
+            && !self.missed.contains(id)
+            && self.may_look_up(cx)
+    }
+
+    /// Takes up the current track once its lookup has answered, or failed, as the one to play,
+    /// and plays it when the listener pressed play meanwhile. One the account could not answer
+    /// for plays as it was saved, as it would offline.
+    fn play_bare_current(&mut self, cx: &mut Context<Self>) {
+        let current = self.queue.read(cx).current().cloned();
+        let same = |track: &Track| current.as_ref().is_some_and(|now| now.id == track.id);
+        if let Some(fresh) = current.clone()
+            && self.track.as_ref().is_some_and(same)
+        {
+            self.track = Some(fresh);
+        }
+        if !self.resume_ready && self.resume_at.is_some() && self.deferred_load.is_none() {
+            self.prepare_resume(cx);
+        }
+        let Some(id) = self.deferred_load.clone() else {
+            return;
+        };
+        let waiting = current.as_ref().and_then(|track| track.id.as_ref()) == Some(&id)
+            && self.track.as_ref().and_then(|track| track.id.as_ref()) == Some(&id);
+        if !waiting || self.awaits_details(&current.unwrap_or_default(), cx) {
+            return;
+        }
+        self.deferred_load = None;
+        if self.intent == Intent::Play {
+            self.reload_and_seek(self.position, cx);
+        }
     }
 
     /// Restores a saved queue the account was asked about, its songs as `read` has them now.
@@ -6023,6 +6096,17 @@ impl Playback {
 
         let position = Duration::from_secs_f32(total.as_secs_f32() * fraction.clamp(0., 1.));
         self.seek(position, cx);
+    }
+
+    /// Whether sound is moving now: playing, and not parked behind a seek that has yet to land.
+    pub fn sounding(&self) -> bool {
+        self.state == PlaybackState::Playing && self.clock.since.is_some()
+    }
+
+    /// The queue occurrence the current track plays as, which tells two plays of the same song
+    /// apart.
+    pub fn occurrence<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        self.queue.read(cx).current_uid()
     }
 
     /// How many seeks the listener asked for since launch.
