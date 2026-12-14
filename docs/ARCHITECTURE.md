@@ -27,6 +27,9 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
 2. **Browse.** Home comes from YouTube Music. Quick search and the results page show
    YouTube Music categories as they arrive. They include SoundCloud if it answers by
    the time YouTube Music finishes, and wait for it only if YouTube Music has no matches.
+   Typing asks after a 150 ms pause. Enter takes over the quick search's request for the same
+   query instead of sending another, and a complete answer is reused from memory for five
+   minutes, for the same signed-in client only, and forgotten on sign-out.
    The command line still waits for both catalogues. Public SoundCloud links resolve directly, including
    `soundcloud.com/<user>/likes`. Open an artist, set or likes list and choose **Create playlist**
    to copy playable tracks into Musicat. Artist imports follow public uploads beyond
