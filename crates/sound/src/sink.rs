@@ -4,7 +4,7 @@
 //! waits on either.
 
 use std::num::NonZero;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -343,6 +343,19 @@ pub struct Paced {
     output: Output,
     queue: Queue,
     changed: UnboundedSender<()>,
+    /// Set while a [`Hush`] holds the player paused and `pause` has not taken it over.
+    hushed: Arc<AtomicBool>,
+}
+
+/// Pauses a [`Paced`] output from another thread, at once, for a pause that cannot wait until
+/// the thread writing to it is free, as when that thread is blocked on the network. Only the
+/// player stops, so what is queued stays queued and the count of what was heard stands still.
+/// The writing thread's own `pause` takes the hush over, and until it does, a hush can be
+/// lifted again.
+#[derive(Clone)]
+pub struct Hush {
+    player: Arc<rodio::Player>,
+    hushed: Arc<AtomicBool>,
 }
 
 /// What one player is fed, all at the device's rate already, so a pause or a clear acts on it at
@@ -381,10 +394,20 @@ impl Paced {
             output,
             queue,
             changed,
+            hushed: Arc::default(),
         })
     }
 
+    /// A handle that pauses this output from another thread.
+    pub fn hush(&self) -> Hush {
+        Hush {
+            player: self.queue.player.clone(),
+            hushed: self.hushed.clone(),
+        }
+    }
+
     pub fn play(&mut self) -> Result<(), Gone> {
+        self.hushed.store(false, Ordering::Relaxed);
         if self.output.failed() {
             return Err(self.disconnected());
         }
@@ -402,6 +425,7 @@ impl Paced {
     /// filtering the silence of a paused player for as long as another engine plays. The first
     /// chunk queued after that pauses the player again.
     pub fn pause(&mut self) {
+        self.hushed.store(false, Ordering::Relaxed);
         match self.queue.cue.cleared() {
             true => {
                 self.output.rest();
@@ -476,6 +500,37 @@ impl Paced {
     pub fn disconnected(&self) -> Gone {
         self.changed.send(()).ok();
         Gone
+    }
+}
+
+impl Hush {
+    /// Pauses the player now.
+    pub fn hush(&self) {
+        self.hushed.store(true, Ordering::Relaxed);
+        self.player.pause();
+    }
+
+    /// Plays the player again, if the output's own `pause` or `play` has not taken over since
+    /// [`hush`](Self::hush). Once one has, the output is the writing thread's to resume.
+    pub fn lift(&self) {
+        if self.hushed.swap(false, Ordering::Relaxed) {
+            self.player.play();
+        }
+    }
+
+    /// A hush over a player no output plays, for a test of what pauses it.
+    #[doc(hidden)]
+    pub fn detached() -> Self {
+        Self {
+            player: Arc::new(rodio::Player::new().0),
+            hushed: Arc::default(),
+        }
+    }
+
+    /// Whether the player is paused, for a test.
+    #[doc(hidden)]
+    pub fn paused(&self) -> bool {
+        self.player.is_paused()
     }
 }
 
@@ -670,6 +725,24 @@ mod tests {
     use crate::audio::{Meter, Volume};
     use crate::equalizer::{Curve, EqualizerWriter};
     use crate::spectrum::{Analyzer, Spectrum};
+
+    /// A hush pauses the player at once. Lifting it plays again only until the output's own
+    /// pause takes it over, so a lift never starts a player its writing thread paused itself.
+    #[test]
+    fn a_hush_lifts_only_until_the_output_takes_it_over() {
+        let hush = Hush::detached();
+        hush.player.play();
+        hush.hush();
+        assert!(hush.paused());
+        hush.lift();
+        assert!(!hush.paused());
+
+        hush.hush();
+        // what `Paced::pause` does as the audio thread takes the pause
+        hush.hushed.store(false, Ordering::Relaxed);
+        hush.lift();
+        assert!(hush.paused());
+    }
 
     /// A stereo track comes out the same whichever way the mono one before it stopped: on its
     /// own, or cut short by a skip with more of its packets still queued. A sample counted into
