@@ -4603,6 +4603,8 @@ impl Playback {
     fn station_gave_up(&mut self, cx: &mut Context<Self>) {
         match self.intent {
             Intent::Pause => self.finish_exhausted(cx),
+            // a song queued by hand while the station waited plays next, as it would have
+            Intent::Play if self.queue.read(cx).has_next() => self.resume_after_lookup(cx),
             Intent::Play => self.stranded(cx),
         }
     }
@@ -4879,7 +4881,11 @@ impl Playback {
     /// listener changes repeat while its autoplay request is in flight.
     fn finish_exhausted(&mut self, cx: &mut Context<Self>) {
         if self.track.is_none() && !self.queue.read(cx).has_next() {
-            self.fetch = None;
+            // a collection the listener asked for meanwhile is still on its way and keeps its
+            // fetch; only an autoplay fetch, which has no press behind it, is let go
+            if self.sought.is_none() {
+                self.fetch = None;
+            }
             self.queue.update(cx, |queue, cx| queue.finish(cx));
             cx.notify();
         }
