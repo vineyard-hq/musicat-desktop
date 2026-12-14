@@ -1229,6 +1229,8 @@ impl RenderOnce for Menu {
                     this.aria_toggled(gpui::accesskit::Toggled::True)
                 })
                 .when_some(expanded, |this, open| this.aria_expanded(open))
+                // the row the keys reached reads as focused while the panel holds the keyboard
+                .when(cursor == Some(place), |this| this.aria_active_descendant())
                 .when_else(
                     disabled,
                     |this| this.text_color(theme.muted_foreground).cursor_default(),
