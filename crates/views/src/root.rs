@@ -297,8 +297,11 @@ impl Root {
                 scroll,
                 left,
             } = event;
-            // the page left keeps where it stood, for a step back or forward to it
-            if let Some(left) = *left {
+            // the page left keeps where it stood, for a step back or forward to it. A covering
+            // screen keeps none, since the page beneath it kept its own when it was covered.
+            if let Some(left) = *left
+                && !this.covered()
+            {
                 let offset = this.leaving_offset(left, cx);
                 navigation.update(cx, |navigation, _| navigation.leave(left, offset));
             }
@@ -1350,6 +1353,12 @@ impl Root {
         }
     }
 
+    /// Whether a screen covers the workspace page, the fullscreen player or settings, so the
+    /// page beneath cannot be scrolled and keeps the offset it had when it was covered.
+    fn covered(&self) -> bool {
+        self.view == RootView::Fullscreen || self.screens.settings_open
+    }
+
     /// How far down to save the page of `left` as. A page still being restored for that visit,
     /// through the scrollbar it still shows, saves where it is going rather than where it got.
     fn leaving_offset(&self, left: Visit, cx: &App) -> Pixels {
@@ -1506,7 +1515,10 @@ impl Root {
         // the page beneath keeps its listing claimed while settings stand over it, since the
         // workspace holds back the list keys while a dialog is up, so closing finds them working
         if kept {
-            self.resume_page_scroll(&page, scroll, cx);
+            // only settings closing bring the page back into view, with its own visit's offset
+            if !settings {
+                self.resume_page_scroll(&page, scroll, cx);
+            }
             cx.notify();
             return shell;
         }
@@ -1632,7 +1644,9 @@ impl Root {
         match (moved, scroll) {
             (true, Scroll::At(at)) => self.restore_page_scroll(&page_shown, at, cx),
             (true, _) => {}
-            (false, scroll) => self.resume_page_scroll(&page_shown, scroll, cx),
+            // the fullscreen player closing brings the page beneath back into view
+            (false, scroll) if shell => self.resume_page_scroll(&page_shown, scroll, cx),
+            (false, _) => {}
         }
         cx.notify();
         true
