@@ -445,6 +445,9 @@ async fn attempt_open(
         }
         None => Recording::through(audio),
     };
+    // The stream host's own download stops at a few failures in a row, however quickly they
+    // come, so it is asked again the way a ranged download is, and a reader waits as long.
+    let audio = ranged::Patient::new("yt", audio);
     let stream = tokio::time::timeout(PATIENCE, Stream::pulling(audio, total, Plain).primed())
         .await
         .context("stream preroll timed out")??;
