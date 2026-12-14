@@ -1023,7 +1023,7 @@ impl Search {
             return;
         }
         let follow = quick
-            .filter(|source| source.read(cx).is_asking(trimmed))
+            .filter(|source| source.read(cx).progress().is_asking(trimmed))
             .cloned();
         if let Some(source) = &follow {
             source.read(cx).hurry.notify_one();
@@ -1042,8 +1042,10 @@ impl Search {
     /// Takes `from`'s completed, ranked answer to `trimmed` as this search's own, unless this
     /// search holds an answer to it at least as fresh. Returns whether it was taken.
     fn adopt(&mut self, trimmed: &str, from: &Search) -> bool {
-        if !from.is_ready_for(trimmed)
-            || !can_adopt_answer(self.answer_revision_for(trimmed), from.answer_revision)
+        if from
+            .progress()
+            .handoff(trimmed, self.answer_revision_for(trimmed))
+            != Handoff::Adopt
         {
             return false;
         }
@@ -1066,14 +1068,16 @@ impl Search {
         true
     }
 
-    /// Whether this search is still asking the provider for the plain-text query `trimmed`, or
-    /// ranking the answer it just received.
-    fn is_asking(&self, trimmed: &str) -> bool {
-        !trimmed.is_empty()
-            && self.query == trimmed
-            && self.linked.is_none()
-            && ((self.loading && self.task.is_some())
-                || (self.served.as_deref() == Some(trimmed) && self.is_loading()))
+    /// Where this search stands on its query, as a search following it sees it.
+    fn progress(&self) -> Progress<'_> {
+        Progress {
+            query: &self.query,
+            linked: self.linked.is_some(),
+            served: self.served.as_deref(),
+            answer_revision: self.answer_revision,
+            asking: self.loading && self.task.is_some(),
+            busy: self.is_loading(),
+        }
     }
 
     /// Called whenever the search this one follows changes: takes its answer once it is ranked,
@@ -1082,18 +1086,25 @@ impl Search {
     fn keep_following(&mut self, source: Entity<Self>, cx: &mut Context<Self>) {
         let query = self.query.clone();
         let from = source.read(cx);
-        if self.adopt(&query, from) {
-            self.fetch_portraits(cx);
-            cx.notify();
-            return;
-        }
-        if from.is_asking(&query) {
-            if let Some(preview) = &from.preview_hits {
-                self.preview_hits = Some(preview.clone());
-                self.preview_generation = self.rank_generation;
+        match from
+            .progress()
+            .handoff(&query, self.answer_revision_for(&query))
+        {
+            Handoff::Adopt => {
+                self.adopt(&query, from);
+                self.fetch_portraits(cx);
                 cx.notify();
+                return;
             }
-            return;
+            Handoff::Wait => {
+                if let Some(preview) = &from.preview_hits {
+                    self.preview_hits = Some(preview.clone());
+                    self.preview_generation = self.rank_generation;
+                    cx.notify();
+                }
+                return;
+            }
+            Handoff::TakeOver => {}
         }
         self.following = None;
         self.loading = false;
@@ -1103,17 +1114,7 @@ impl Search {
     /// The revision of this search's latest plain-text provider answer (complete or partial) for
     /// `trimmed`, if any, including while a retry or background rank is still running.
     fn answer_revision_for(&self, trimmed: &str) -> Option<u64> {
-        (self.query == trimmed && self.linked.is_none())
-            .then_some(self.answer_revision)
-            .flatten()
-    }
-
-    /// Whether this search holds a fully served, ranked plain-text answer for `trimmed`.
-    fn is_ready_for(&self, trimmed: &str) -> bool {
-        !trimmed.is_empty()
-            && self.served.as_deref() == Some(trimmed)
-            && self.answer_revision_for(trimmed).is_some()
-            && !self.is_loading()
+        self.progress().answer_revision_for(trimmed)
     }
 
     /// Starts asking for `query`, after the typing pause when `debounce` is set. A complete
@@ -1225,11 +1226,7 @@ impl Search {
         let revision = next_answer_revision();
         self.task = Some(cx.spawn(async move |this, cx| {
             if debounce {
-                let pause = cx.background_executor().timer(TYPING_PAUSE);
-                tokio::select! {
-                    () = pause => {}
-                    () = hurry.notified() => {}
-                }
+                pause_unless_hurried(cx.background_executor().timer(TYPING_PAUSE), &hurry).await;
             }
 
             let mut asked = query.clone();
@@ -2055,6 +2052,78 @@ fn complete_catalog(found: &Found) -> Option<Catalog> {
         playlists: found.playlists.as_ref().ok()?.clone(),
         artists: found.artists.as_ref().ok()?.clone(),
     })
+}
+
+/// Waits out `pause` unless `hurry` is notified first. A notification sent before the wait
+/// begins still cuts it short, so Enter pressed in the same frame as the last keystroke counts.
+async fn pause_unless_hurried(pause: impl Future<Output = ()>, hurry: &Notify) {
+    tokio::select! {
+        () = pause => {}
+        () = hurry.notified() => {}
+    }
+}
+
+/// What a search following another one's request does each time that search changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    /// Take its ranked, complete answer.
+    Adopt,
+    /// Keep waiting, since its request or the ranking of its answer is still running.
+    Wait,
+    /// Ask the provider itself, since that search moved on or ended without a complete answer.
+    TakeOver,
+}
+
+/// Where a search stands on its query: all a search following its request needs to know.
+#[derive(Clone, Copy)]
+struct Progress<'a> {
+    query: &'a str,
+    linked: bool,
+    served: Option<&'a str>,
+    answer_revision: Option<u64>,
+    /// Waiting out the typing pause or the provider's answer.
+    asking: bool,
+    /// Asking, ranking, or ranking again against arriving library pages.
+    busy: bool,
+}
+
+impl Progress<'_> {
+    /// The revision of the latest plain-text provider answer (complete or partial) for
+    /// `trimmed`, if any, including while a retry or background rank is still running.
+    fn answer_revision_for(&self, trimmed: &str) -> Option<u64> {
+        (self.query == trimmed && !self.linked)
+            .then_some(self.answer_revision)
+            .flatten()
+    }
+
+    /// Whether this holds a fully served, ranked plain-text answer for `trimmed`.
+    fn is_ready_for(&self, trimmed: &str) -> bool {
+        !trimmed.is_empty()
+            && self.served == Some(trimmed)
+            && self.answer_revision_for(trimmed).is_some()
+            && !self.busy
+    }
+
+    /// Whether this is still asking the provider for the plain-text query `trimmed`, or ranking
+    /// the complete answer it just received.
+    fn is_asking(&self, trimmed: &str) -> bool {
+        !trimmed.is_empty()
+            && self.query == trimmed
+            && !self.linked
+            && (self.asking || (self.served == Some(trimmed) && self.busy))
+    }
+
+    /// What a search asking `trimmed`, and holding an answer to it at revision `held`, does
+    /// about this progress.
+    fn handoff(&self, trimmed: &str, held: Option<u64>) -> Handoff {
+        if self.is_ready_for(trimmed) && can_adopt_answer(held, self.answer_revision) {
+            Handoff::Adopt
+        } else if self.is_asking(trimmed) {
+            Handoff::Wait
+        } else {
+            Handoff::TakeOver
+        }
+    }
 }
 
 /// Whether a completed answer at `incoming` should replace `current`.
@@ -5296,5 +5365,103 @@ mod tests {
             ..Found::failed(anyhow::anyhow!("refused"))
         };
         assert!(complete_catalog(&partial).is_none());
+    }
+
+    fn leader(query: &str) -> Progress<'_> {
+        Progress {
+            query,
+            linked: false,
+            served: None,
+            answer_revision: None,
+            asking: false,
+            busy: false,
+        }
+    }
+
+    #[test]
+    fn enter_waits_on_the_same_request_until_its_complete_answer_is_ranked() {
+        // waiting out the typing pause, then streaming the provider's answer
+        let asking = Progress {
+            asking: true,
+            busy: true,
+            ..leader("queen")
+        };
+        assert_eq!(asking.handoff("queen", None), Handoff::Wait);
+        // the complete answer is in and still ranking, or ranking again as library pages land
+        let ranking = Progress {
+            served: Some("queen"),
+            answer_revision: Some(7),
+            busy: true,
+            ..leader("queen")
+        };
+        assert_eq!(ranking.handoff("queen", None), Handoff::Wait);
+        let ranked = Progress {
+            busy: false,
+            ..ranking
+        };
+        assert_eq!(ranked.handoff("queen", None), Handoff::Adopt);
+        assert_eq!(ranked.handoff("queen", Some(6)), Handoff::Adopt);
+    }
+
+    #[test]
+    fn enter_asks_itself_once_the_followed_request_cannot_answer() {
+        let ranked = Progress {
+            served: Some("queen"),
+            answer_revision: Some(7),
+            ..leader("queen")
+        };
+        // a newer answer of its own is never swapped for an older one, nor waited on forever
+        assert_eq!(ranked.handoff("queen", Some(9)), Handoff::TakeOver);
+        // a partial answer leaves the query unserved, so Enter asks again for all of it
+        let partial = Progress {
+            answer_revision: Some(7),
+            ..leader("queen")
+        };
+        assert_eq!(partial.handoff("queen", None), Handoff::TakeOver);
+        let ranking_partial = Progress {
+            busy: true,
+            ..partial
+        };
+        assert_eq!(ranking_partial.handoff("queen", None), Handoff::TakeOver);
+        assert_eq!(leader("queen").handoff("queen", None), Handoff::TakeOver);
+        // the quick search moved on to another query, a link, or was emptied
+        let moved_on = Progress {
+            asking: true,
+            busy: true,
+            ..leader("queens")
+        };
+        assert_eq!(moved_on.handoff("queen", None), Handoff::TakeOver);
+        let linked = Progress {
+            linked: true,
+            ..moved_on
+        };
+        assert_eq!(linked.handoff("queens", None), Handoff::TakeOver);
+        assert_eq!(leader("").handoff("", None), Handoff::TakeOver);
+    }
+
+    #[test]
+    fn a_hurry_ends_the_typing_pause_even_when_sent_before_it_begins() {
+        use futures::FutureExt as _;
+
+        let hurry = Notify::new();
+        hurry.notify_one();
+        assert!(
+            pause_unless_hurried(std::future::pending(), &hurry)
+                .now_or_never()
+                .is_some()
+        );
+
+        let hurry = Notify::new();
+        let mut pausing = std::pin::pin!(pause_unless_hurried(std::future::pending(), &hurry));
+        assert!(pausing.as_mut().now_or_never().is_none());
+        hurry.notify_one();
+        assert!(pausing.as_mut().now_or_never().is_some());
+
+        let unhurried = Notify::new();
+        assert!(
+            pause_unless_hurried(std::future::ready(()), &unhurried)
+                .now_or_never()
+                .is_some()
+        );
     }
 }
