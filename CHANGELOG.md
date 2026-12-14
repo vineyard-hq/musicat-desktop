@@ -112,7 +112,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - After deleting many local songs on a slow drive, playing or skipping to the next song no longer waits minutes.
-- Synced lyrics and long playlists scroll more smoothly during playback.
+- Long playlists scroll more smoothly.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
