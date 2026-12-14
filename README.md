@@ -37,12 +37,13 @@ outdated `MUSICAT_API_URL` override and restart. Sign in through your browser if
 Musicat plays through ALSA, so on a desktop running a sound server it needs the ALSA plugin for
 that server:
 
-| Sound server | Package |
-| --- | --- |
-| PipeWire | `pipewire-alsa` |
-| PulseAudio | `pulseaudio-alsa` |
+| Sound server | Arch | Debian and Ubuntu | Fedora |
+| --- | --- | --- | --- |
+| PipeWire | `pipewire-alsa` | `pipewire-alsa` | `pipewire-alsa` |
+| PulseAudio | `pulseaudio-alsa` | `libasound2-plugins` | `alsa-plugins-pulseaudio` |
 
-Signing in to YouTube Music in a browser window needs `webkit2gtk-4.1`. Without it, paste your
+Signing in to YouTube Music in a browser window needs WebKitGTK 4.1: `webkit2gtk-4.1` on Arch,
+`libwebkit2gtk-4.1-0` on Debian and Ubuntu, and `webkit2gtk4.1` on Fedora. Without it, paste your
 cookies instead.
 
 ## Contributing
