@@ -127,7 +127,8 @@ impl Carried {
     }
 
     /// Whether `account`'s server checkpoint, read as `remote`, still holds these rows: it is
-    /// the continued one, or one this device wrote since, since every such write carried them.
+    /// the continued one, or one this device wrote since while still playing through it, so
+    /// the rows are this device's to put back.
     /// Another device's newer checkpoint may have meant to drop them.
     fn holds(
         &self,
@@ -152,26 +153,38 @@ impl Carried {
         })
     }
 
-    /// The rows to send with `write` for `account` from a queue at `generation`, with gaps
-    /// counted over the write's own queue. `None` once the listener's queue no longer plays
-    /// through the checkpoint's: another account, a new queue, an edit or a shuffle leaves no
-    /// place to put them back, so the rows are let go. The write may only have moved on within
-    /// it, and leave out its oldest past songs only because the past is full.
+    /// The rows to send with `write` for `account` from a queue at `generation` whose songs
+    /// that travel are `whole`, with gaps counted over the write's own queue. `None` once the
+    /// listener's queue no longer plays exactly the checkpoint's: another account, a new queue,
+    /// an edit or a shuffle leaves no place to put them back, so the rows are let go. The write
+    /// leaves out its oldest past songs only because the past is full, or its last upcoming
+    /// songs only because the upcoming list is. Rows beside songs it leaves out are not sent with
+    /// it.
     fn place(
         &self,
         write: &PlaybackWrite,
+        whole: &[String],
         generation: u64,
         account: Option<&(String, String)>,
     ) -> Option<Vec<Unread>> {
-        if generation != self.generation || account != Some(&self.account) {
+        if generation != self.generation
+            || account != Some(&self.account)
+            || whole != self.queue.as_slice()
+        {
             return None;
         }
         let sent = queue_ids(&write.past, &write.current, &write.upcoming)?;
-        if !self.queue.ends_with(&sent) {
-            return None;
-        }
-        let dropped = self.queue.len() - sent.len();
-        if dropped > 0 && write.past.len() < PLAYBACK_PAST_LIMIT {
+        let left_out = self.queue.len().checked_sub(sent.len())?;
+        let full_past = write.past.len() >= PLAYBACK_PAST_LIMIT;
+        let full_upcoming = write.upcoming.len() >= PLAYBACK_UPCOMING_LIMIT;
+        // both lists full send every song a checkpoint holds, so at most one side leaves any out
+        let dropped = match (left_out, full_past, full_upcoming) {
+            (0, _, _) => 0,
+            (_, true, false) => left_out,
+            (_, false, true) => 0,
+            _ => return None,
+        };
+        if self.queue[dropped..dropped + sent.len()] != sent[..] {
             return None;
         }
         Some(
@@ -179,7 +192,10 @@ impl Carried {
                 .iter()
                 .filter_map(|row| {
                     Some(Unread {
-                        gap: row.gap.checked_sub(dropped)?,
+                        gap: row
+                            .gap
+                            .checked_sub(dropped)
+                            .filter(|gap| *gap <= sent.len())?,
                         row: row.row.clone(),
                     })
                 })
@@ -557,20 +573,21 @@ impl Playback {
         let Some(carried) = self.sync.carried.take() else {
             return;
         };
-        let Some(sync) = self.sync_feature(cx) else {
+        // which songs travel is the provider's to say, whether or not sync can reach it now
+        let Some(sync) = self
+            .session
+            .read(cx)
+            .features_of(Shelf::Streaming)
+            .get::<dyn PlaybackSync>()
+        else {
             return;
         };
         let queue = self.queue.read(cx);
-        let ids: Option<Vec<String>> = queue
+        let tracks = queue
             .past()
             .chain(queue.current())
-            .chain(queue.chosen_upcoming())
-            .filter(|track| is_eligible_track(&*sync, track))
-            .map(|track| track.provider_id().map(str::to_owned))
-            .collect();
-        let Some(ids) = ids else {
-            return;
-        };
+            .chain(queue.chosen_upcoming());
+        let ids = eligible_ids(&*sync, tracks);
         self.sync.carried = carried.rewound(before, queue.generation(), queue.shuffle(), &ids);
     }
 
@@ -1216,7 +1233,9 @@ impl Playback {
                 let generation = self.queue.read(cx).generation();
                 let account = self.sync_account(cx);
                 if let Some(carried) = &self.sync.carried {
-                    match carried.place(&write, generation, account.as_ref()) {
+                    let whole =
+                        eligible_ids(&*sync, past.iter().chain([&current]).chain(&upcoming));
+                    match carried.place(&write, &whole, generation, account.as_ref()) {
                         Some(unread) => write.unread = unread,
                         None => self.sync.carried = None,
                     }
@@ -1408,6 +1427,18 @@ fn is_eligible_track(sync: &dyn PlaybackSync, track: &Track) -> bool {
     track.provider_id().is_some()
         && ListenMode::of(Some(track)).holds_place()
         && sync.syncs_track(track)
+}
+
+/// Provider ids of the songs among `tracks` that may travel through [`PlaybackSync`], in order.
+fn eligible_ids<'a>(
+    sync: &dyn PlaybackSync,
+    tracks: impl IntoIterator<Item = &'a Track>,
+) -> Vec<String> {
+    tracks
+        .into_iter()
+        .filter(|track| is_eligible_track(sync, track))
+        .filter_map(|track| track.provider_id().map(str::to_owned))
+        .collect()
 }
 
 /// Strips local-only metadata from `track` before handing it to [`PlaybackSync`], keeping only
@@ -1883,6 +1914,22 @@ mod tests {
             )
             .unwrap()
         };
+        // what the listener's queue sends, beside every song of it that travels
+        let place = |carried: &Carried,
+                     past: &[String],
+                     current: &str,
+                     upcoming: &[&str],
+                     generation,
+                     account: Option<&(String, String)>| {
+            let whole: Vec<String> = past
+                .iter()
+                .map(String::as_str)
+                .chain([current])
+                .chain(upcoming.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            carried.place(&write(past, current, upcoming), &whole, generation, account)
+        };
         let account = || ("musicat".to_owned(), "listener".to_owned());
         let gaps = |unread: Option<Vec<Unread>>| {
             unread.map(|rows| rows.iter().map(|row| row.gap).collect::<Vec<_>>())
@@ -1897,20 +1944,20 @@ mod tests {
         };
         let carried = Carried::of(&snapshot, 5, Some(account())).unwrap();
         assert_eq!(
-            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 5, Some(&account()))),
+            gaps(place(&carried, &ids(&[b, a]), c, &[], 5, Some(&account()))),
             Some(vec![0, 1, 2])
         );
         // a new queue that happens to be a suffix, an edit, or another queue generation
         assert_eq!(
-            gaps(carried.place(&write(&ids(&[a]), c, &[]), 5, Some(&account()))),
+            gaps(place(&carried, &ids(&[a]), c, &[], 5, Some(&account()))),
             None
         );
         assert_eq!(
-            gaps(carried.place(&write(&ids(&[b]), c, &[a]), 5, Some(&account()))),
+            gaps(place(&carried, &ids(&[b]), c, &[a], 5, Some(&account()))),
             None
         );
         assert_eq!(
-            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 6, Some(&account()))),
+            gaps(place(&carried, &ids(&[b, a]), c, &[], 6, Some(&account()))),
             None
         );
         assert_eq!(
@@ -1936,7 +1983,7 @@ mod tests {
         assert!(!carried.holds(read(THIS_DEVICE, 4).as_ref(), THIS_DEVICE, Some(&other)));
         assert!(!carried.holds(read(OTHER_DEVICE, 3).as_ref(), THIS_DEVICE, None));
         assert_eq!(
-            gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 5, Some(&other))),
+            gaps(place(&carried, &ids(&[b, a]), c, &[], 5, Some(&other))),
             None
         );
 
@@ -1945,7 +1992,7 @@ mod tests {
         let rewound = carried.clone().rewound(5, 9, false, &continued).unwrap();
         assert_eq!(rewound.generation, 9);
         assert_eq!(
-            gaps(rewound.place(&write(&[], b, &[a, c]), 9, Some(&account()))),
+            gaps(place(&rewound, &[], b, &[a, c], 9, Some(&account()))),
             Some(vec![0, 1, 2])
         );
         assert_eq!(carried.clone().rewound(6, 9, false, &continued), None);
@@ -1964,11 +2011,43 @@ mod tests {
             ..snapshot_from(OTHER_DEVICE, 3, 1)
         };
         let carried = Carried::of(&snapshot, 5, Some(account())).unwrap();
-        let mut moved = full[1..].to_vec();
+        let mut moved = full;
         moved.push(a.to_owned());
         assert_eq!(
-            gaps(carried.place(&write(&moved, c, &[]), 5, Some(&account()))),
+            gaps(place(&carried, &moved, c, &[], 5, Some(&account()))),
             Some(vec![0, PLAYBACK_PAST_LIMIT])
+        );
+
+        // Previous with a full upcoming list leaves out its last song, and the row after it.
+        let full: Vec<String> = (0..PLAYBACK_UPCOMING_LIMIT)
+            .map(|i| format!("up{i:09}"))
+            .collect();
+        let snapshot = PlaybackSnapshot {
+            past: vec![yt_track(b, b)],
+            current: yt_track(a, a),
+            upcoming: full.iter().map(|id| yt_track(id, id)).collect(),
+            unread: vec![
+                row(0),
+                row(PLAYBACK_UPCOMING_LIMIT + 1),
+                row(PLAYBACK_UPCOMING_LIMIT + 2),
+            ],
+            ..snapshot_from(OTHER_DEVICE, 3, 1)
+        };
+        let carried = Carried::of(&snapshot, 5, Some(account())).unwrap();
+        let upcoming: Vec<&str> = [a]
+            .into_iter()
+            .chain(full.iter().map(String::as_str))
+            .collect();
+        assert_eq!(
+            gaps(place(&carried, &[], b, &upcoming, 5, Some(&account()))),
+            Some(vec![0, PLAYBACK_UPCOMING_LIMIT + 1])
+        );
+        // a song queued past the end the write leaves out is still an edit
+        let mut edited = upcoming;
+        edited.push("zzzzzzzzzzz");
+        assert_eq!(
+            gaps(place(&carried, &[], b, &edited, 5, Some(&account()))),
+            None
         );
     }
 
