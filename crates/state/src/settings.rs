@@ -46,16 +46,14 @@ use crate::updates::{Channel, updates_itself};
 use crate::{Hit, Musicat, Outcome, Repeat, Toasts, Whence};
 
 /// The small picture on the Discord status's cover. `Artist` is the track's first artist's
-/// picture and `Musicat` Musicat's icon, saved as `sonora` so builds from before the rename still
-/// read it. Settings saved before the choice existed, and ones that chose the provider badge
-/// since removed, read as `Off`.
+/// picture and `Musicat` Musicat's icon. Settings saved before the choice existed, and ones that
+/// chose the provider badge since removed, read as `Off`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscordBadge {
     #[default]
     Off,
     Artist,
-    #[serde(rename = "sonora")]
     Musicat,
 }
 
@@ -94,15 +92,14 @@ impl<'de> Deserialize<'de> for DiscordBadge {
     }
 }
 
-/// What the Discord status calls itself. `Musicat` leaves Discord's own name, Musicat. It is saved
-/// as `sonora`, its name before the rename, so older builds still read it, and also reads the
-/// provider name since removed.
+/// What the Discord status calls itself. `Musicat` leaves Discord's own name, Musicat, and is also
+/// what the provider name since removed and the name from before the rename read as.
 /// `AlbumArtist` is who the album is credited to, and `ArtistTitle` shows as "Artist - Title".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscordName {
     #[default]
-    #[serde(rename = "sonora", alias = "musicat", alias = "provider")]
+    #[serde(alias = "sonora", alias = "provider")]
     Musicat,
     Music,
     Title,
@@ -4189,7 +4186,7 @@ mod tests {
     use ui::PinKind;
 
     #[test]
-    fn discord_choices_keep_the_name_older_builds_read() {
+    fn discord_choices_save_as_musicat_and_read_the_old_name() {
         for saved in ["\"sonora\"", "\"musicat\""] {
             let badge: DiscordBadge = serde_json::from_str(saved).unwrap();
             assert_eq!(badge, DiscordBadge::Musicat);
@@ -4198,11 +4195,11 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_string(&DiscordBadge::Musicat).unwrap(),
-            "\"sonora\""
+            "\"musicat\""
         );
         assert_eq!(
             serde_json::to_string(&DiscordName::Musicat).unwrap(),
-            "\"sonora\""
+            "\"musicat\""
         );
     }
 
