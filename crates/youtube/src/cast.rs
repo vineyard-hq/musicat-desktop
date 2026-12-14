@@ -894,9 +894,13 @@ async fn watch(shared: Arc<Shared>, device: String, lounge: Arc<Lounge>, mut rep
                 if reported.playing && cast.paused.is_some() && reported.video == cast.paused {
                     cast.paused = None;
                     let lounge = lounge.clone();
-                    cast.pausing = Some(tokio::spawn(async move {
+                    let pausing = tokio::spawn(async move {
                         lounge.send("pause", Vec::new()).await.ok();
-                    }));
+                    });
+                    // one pause at a time, so a play or handoff can still call off any of them
+                    if let Some(earlier) = cast.pausing.replace(pausing) {
+                        earlier.abort();
+                    }
                 }
                 cast.reported = reported.clone();
                 refused
@@ -1038,6 +1042,7 @@ async fn leave(shared: &Shared, device: &str) {
     if let Some(pausing) = cast.pausing.take() {
         pausing.abort();
     }
+    // a paused handoff keeps its marker: the screen may start it only after this pause arrives
     let device = device.to_owned();
     cast.pausing = Some(tokio::spawn(async move {
         if let Err(error) = lounge.send("pause", Vec::new()).await {
