@@ -12,7 +12,7 @@ YouTube Music and SoundCloud as a guest. Only the Musicat account requires sign-
 | Screens, player controls and reusable widgets | [`views`](../crates/views/src) and [`ui`](../crates/ui/src) |
 | Sign-in and session restoration | [`identity`](../crates/identity/src) and [`state/src/session.rs`](../crates/state/src/session.rs) |
 | Playlists and library sync | [`musicat/src/api.rs`](../crates/musicat/src/api.rs) and [`library.rs`](../crates/musicat/src/api/library.rs) |
-| Title bar suggestions and search ranking | [`powerbar.rs`](../crates/views/src/shared/powerbar.rs) and [`search.rs`](../crates/state/src/search.rs) |
+| Search suggestions and ranking | [`powerbar.rs`](../crates/views/src/shared/powerbar.rs) and [`search.rs`](../crates/state/src/search.rs) |
 | Catalogue search, recommendations and streams | [`youtube`](../crates/youtube/src) |
 | Queue order and playback | [`logic`](../crates/logic/src), [`state`](../crates/state/src), [`engine`](../crates/engine/src) and [`sound`](../crates/sound/src) |
 | Playback and history sync | [`music/src/sync.rs`](../crates/music/src/sync.rs), [`musicat/src/api/sync.rs`](../crates/musicat/src/api/sync.rs), [`state/src/history/sync.rs`](../crates/state/src/history/sync.rs) and [`state/src/playback/sync.rs`](../crates/state/src/playback/sync.rs) |

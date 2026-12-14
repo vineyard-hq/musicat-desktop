@@ -169,6 +169,7 @@ powerbar-song = Go to song
 # search page
 search-placeholder = What do you want to listen to?
 search-browse = Browse
+search-back-to-browse = Back to Browse
 search-press-enter = Press Enter to see every match
 search-submit = Search
 search-filter-all = All

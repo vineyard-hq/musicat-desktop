@@ -13,11 +13,10 @@ use ui::{
     ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popup, RailScroll, Spin,
 };
 
+use crate::chrome::SidebarRight;
 use crate::chrome::downloads::DownloadsButton;
 use crate::chrome::panels;
-use crate::chrome::{Chrome, SidebarRight};
 use crate::shared::confirm::Confirm;
-use crate::shared::powerbar::Powerbar;
 use i18n::t;
 use input::Refresh;
 use router::{Destination, Navigation, navigate, open_settings};
@@ -25,9 +24,6 @@ use state::{AppSettings, Item, Slot, Sonora};
 
 /// The rule between the current screen's controls and the account and sidebar segment.
 const SEGMENT_RULE: Pixels = px(1.);
-/// Regular control widths for the five playlist tools, the account and sidebar buttons,
-/// their gaps and the divider. Keep the same allowance when a page uses fewer tools.
-const TRAILING_CONTROLS: f32 = 9.;
 /// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
 /// An empty `SONORA_BRANCH` set for the build reaches rustc as it is, so it counts as none.
 const BRANCH: Option<&str> = match option_env!("SONORA_BRANCH") {
@@ -88,7 +84,6 @@ pub(crate) enum TitleBarEvent {
 }
 
 pub(crate) struct TitleBar {
-    powerbar: Entity<Powerbar>,
     navigation: Entity<Navigation>,
     settings: Entity<AppSettings>,
     options: TitleBarOptions,
@@ -107,7 +102,7 @@ pub(crate) struct TitleBar {
 impl EventEmitter<TitleBarEvent> for TitleBar {}
 
 impl TitleBar {
-    pub fn new(powerbar: Entity<Powerbar>, cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let navigation = router::trail(cx);
         let settings = Sonora::global(cx).settings.clone();
 
@@ -119,11 +114,7 @@ impl TitleBar {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         cx.observe(&Sonora::global(cx).session.clone(), |_, _, cx| cx.notify())
             .detach();
-        cx.observe(&powerbar, |_, _, cx| cx.notify()).detach();
-        let chrome = Chrome::entity(cx);
-        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         Self {
-            powerbar,
             navigation,
             settings,
             options: TitleBarOptions::default(),
@@ -359,16 +350,12 @@ impl Render for TitleBar {
         let menu = self.menu(window, cx);
         let theme = *cx.theme();
         let height = ui::snapped(theme.metrics.title_bar, window);
-        // On a narrow window the field borrows the space of the page tools while editing.
-        let editing = self.powerbar.read(cx).is_open();
-        let wide = Chrome::room(window, cx).fits(ui::Room::Roomy);
-        let expanded = editing && !wide;
-        let navigation = self.options.navigation && !expanded;
+        let navigation = self.options.navigation;
         let sidebar_right = self
             .options
             .sidebar_right
-            .filter(|_| !expanded && SidebarRight::available(window));
-        let content = self.options.content.clone().filter(|_| !expanded);
+            .filter(|_| SidebarRight::available(window));
+        let content = self.options.content.clone();
         let window_fullscreen = window.is_fullscreen();
         let settings = self.settings.read(cx);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -395,30 +382,6 @@ impl Render for TitleBar {
         let caption = (cfg!(target_os = "windows") && decorated && traffic_light.is_none())
             .then_some(leading);
         cx.set_global(ui::CaptionButtons { leading: caption });
-
-        // The two sides share all spare width equally. Size the middle against the whole
-        // window so neither the caption buttons nor a change of page moves its midpoint.
-        let control = theme.metrics.control;
-        let caption_width = match decorated {
-            true => height * 3.,
-            false => Pixels::ZERO,
-        };
-        let side = match navigation {
-            true => control * TRAILING_CONTROLS + caption_width,
-            false => caption_width + theme.metrics.inset,
-        };
-        // On a small window the caption buttons and a full page toolbar compete for
-        // the same half. Keep the account button beside navigation at those widths.
-        let available = Chrome::window_width(window) - side * 2.;
-        let minimum = match wide {
-            true => control * 3.,
-            false => control,
-        };
-        let account_left = navigation && decorated && !leading && available < minimum;
-        let search_width = match navigation && !wide {
-            true => control,
-            false => available.max(minimum).min(Powerbar::max_width(cx)),
-        };
 
         div()
             .id("title-bar")
@@ -458,7 +421,7 @@ impl Render for TitleBar {
             .child(
                 div()
                     .flex()
-                    .flex_1()
+                    .flex_none()
                     .min_w_0()
                     .items_center()
                     .child(
@@ -484,22 +447,10 @@ impl Render for TitleBar {
                             .when(navigation, |this| this.child(self.toggle(cx))),
                     )
                     .when(navigation, |this| this.child(start))
-                    .when(account_left, |this| this.child(self.account(cx)))
-                    .when(!expanded && dev_badge_shown(), |this| {
+                    .when(dev_badge_shown(), |this| {
                         this.child(div().min_w_0().child(dev_badge()))
                     }),
             )
-            .when(navigation || editing, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .w(search_width)
-                        .child(self.powerbar.clone()),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -525,7 +476,7 @@ impl Render for TitleBar {
                                         .child(self.downloads.clone()),
                                 )
                             })
-                            .map(|this| match (navigation && !account_left, content) {
+                            .map(|this| match (navigation, content) {
                                 (true, Some(content)) => {
                                     this.child(content).child(Self::segment_rule(cx))
                                 }
@@ -537,8 +488,7 @@ impl Render for TitleBar {
                                 true => this.pr_1(),
                                 false => this.pr_3(),
                             })
-                            // At the smallest window sizes a full toolbar may no longer fit
-                            // between search and the caption buttons. Keep every tool reachable.
+                            // Keep every tool reachable even when the full toolbar cannot fit.
                             .map(|row| {
                                 RailScroll::open("title-tools", window, cx).surface(
                                     row,
@@ -554,11 +504,8 @@ impl Render for TitleBar {
                                 .flex_none()
                                 .items_center()
                                 .gap_1()
-                                .when(!account_left || sidebar_right.is_some(), |row| row.pr_3())
-                                .when(navigation, |this| this.child(end))
-                                .when(navigation && !account_left, |this| {
-                                    this.child(self.account(cx))
-                                })
+                                .pr_3()
+                                .when(navigation, |this| this.child(end).child(self.account(cx)))
                                 .when_some(sidebar_right, |this, open| {
                                     this.child(self.lyrics_toggle(open, cx))
                                 }),

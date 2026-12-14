@@ -27,10 +27,11 @@ use crate::shared::ahead::CardAhead as _;
 use crate::shared::album_grid::{CardGrid, CardLayout};
 use crate::shared::artist_links::ArtistLinks as _;
 use crate::shared::cards;
-use crate::shared::hits::{HitActions as _, HitCard as _, KindName as _, version_names};
+use crate::shared::hits::{HitActions as _, HitCard as _, KindName as _};
 use crate::shared::menus::{Item, ItemMenu};
 use crate::shared::page::Page;
 use crate::shared::pins::Pinned as _;
+use crate::shared::powerbar::Powerbar;
 use crate::shared::shelves;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
@@ -323,6 +324,7 @@ impl AllGroups {
 /// Browse genres before a search and show the submitted results by category.
 pub(crate) struct SearchView {
     search: Entity<Search>,
+    field: Entity<Powerbar>,
     genres: Entity<Genres>,
     playback: Entity<Playback>,
     playback_status: PlaybackStatus,
@@ -339,6 +341,7 @@ pub(crate) struct SearchView {
 impl SearchView {
     pub(crate) fn new(
         search: Entity<Search>,
+        field: Entity<Powerbar>,
         genres: Entity<Genres>,
         playback: Entity<Playback>,
         cx: &mut Context<Self>,
@@ -368,6 +371,7 @@ impl SearchView {
 
         Self {
             search,
+            field,
             genres,
             playback,
             playback_status: current_playback,
@@ -386,6 +390,18 @@ impl SearchView {
     pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Puts keyboard focus in the in-page search field when the Search tab is opened.
+    pub(crate) fn focus_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.field
+            .update(cx, |field, cx| field.focus_field(window, cx));
+    }
+
+    /// Clears the submitted search and returns to the genre browser.
+    fn browse_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_for("", None, cx);
+        self.focus_field(window, cx);
     }
 
     /// The query currently submitted to this search page, or empty while browsing.
@@ -411,6 +427,8 @@ impl SearchView {
         }
         self.search
             .update(cx, |search, cx| search.submit(trimmed, quick, cx));
+        self.field
+            .update(cx, |field, cx| field.set_query(trimmed.to_owned(), cx));
         cx.notify();
     }
 
@@ -829,6 +847,10 @@ impl SearchView {
         let me = cx.entity().downgrade();
         let noun = kind.noun();
         let meta = hit.meta(false);
+        let song = match hit {
+            Hit::Song(track) => Some(track.as_ref()),
+            _ => None,
+        };
         let card = cards::marked_local(Card::new("best", title), hit.marks_local(cx))
             .art(art)
             .cover(cover(hit))
@@ -838,13 +860,19 @@ impl SearchView {
                 matches!(hit, Hit::Song(track) if track.explicit),
                 Card::explicit,
             )
+            .when_some(song, cards::marked_soundcloud)
             .when(self.current(hit), |card| card.tint(theme.primary))
             .size(Text::Title)
             .weight(FontWeight::BOLD)
-            .meta(div().flex().min_w_0().gap_1().map(|line| {
-                match meta == noun || meta.is_empty() {
-                    true => line.child(noun.clone()),
-                    false => line.child(div().flex_none().child(kind.tag())).child(
+            .when(song.is_none() || !meta.is_empty(), |card| {
+                card.meta(div().flex().min_w_0().gap_1().map(|line| {
+                    if song.is_none() && (meta == noun || meta.is_empty()) {
+                        return line.child(noun.clone());
+                    }
+                    line.when(song.is_none(), |this| {
+                        this.child(div().flex_none().child(kind.tag()))
+                    })
+                    .child(
                         InlineLinks::artists(
                             "best-artist-link",
                             artists,
@@ -852,9 +880,9 @@ impl SearchView {
                             theme.muted_foreground,
                         )
                         .truncate(),
-                    ),
-                }
-            }))
+                    )
+                }))
+            })
             .gap_4()
             .p_4()
             .bg(match chosen {
@@ -1376,10 +1404,6 @@ impl SearchView {
         let current = track.id.is_some() && track.id == self.playback_status.0;
         let playing = current && self.playback_status.1 == Some(true);
         let artists = SharedString::from(track.artists.clone());
-        let meta = match version_names(track) {
-            Some(versions) => SharedString::from(format!("{versions} · {artists}")),
-            None => artists,
-        };
         let start = {
             let me = me.clone();
             let track = track.clone();
@@ -1397,7 +1421,7 @@ impl SearchView {
         let start = Rc::new(start);
         let press = start.clone();
         let play: Play = Box::new(move |event, window, cx| start(event, window, cx));
-        Card::new((outside.kind, place), track.name.clone())
+        cards::marked_soundcloud(Card::new((outside.kind, place), track.name.clone()), track)
             .cover(track.cover.as_deref().map(str::to_owned))
             .fallback("icons/music.svg")
             .when(current, |card| card.tint(theme.primary))
@@ -1411,7 +1435,7 @@ impl SearchView {
                     .font_features(tabular())
                     .child(clock(track.duration)),
             )
-            .meta(ClippedText::new("meta", meta))
+            .meta(ClippedText::new("meta", artists))
             .when(track.playable, |card| {
                 card.play(playing, play)
                     .press(move |event, window, cx| press(event, window, cx))
@@ -1588,6 +1612,29 @@ impl Render for SearchView {
             .on_action(cx.listener(Self::activate_hit))
             .on_action(cx.listener(Self::queue_hit))
             .on_action(cx.listener(Self::deselect_hit))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .map(|this| gutter.pad(this))
+                    .pb(pad)
+                    .when(asked, |this| {
+                        this.child(
+                            Button::new("search-back-to-browse")
+                                .ghost()
+                                .icon("icons/chevron-left.svg")
+                                .label(t!("search-browse"))
+                                .name(t!("search-back-to-browse"))
+                                .tooltip("search-back-to-browse")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_again(window, cx);
+                                })),
+                        )
+                    })
+                    .child(div().min_w_0().flex_1().child(self.field.clone())),
+            )
             .when(show_filters, |this| this.child(self.filter_bar(gutter, cx)))
             .child(body)
             .when_some(context_menu, |this, menu| this.child(menu))

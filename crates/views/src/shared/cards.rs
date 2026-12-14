@@ -2,7 +2,7 @@ use gpui::prelude::*;
 use gpui::{App, ElementId, Entity, FontWeight, SharedString, div};
 use i18n::t;
 use music::{
-    Album, ArtistRef, Genre, GenreItem, ItemId, Playlist, ReleaseType, SavedArtist, Track,
+    Album, ArtistRef, Genre, GenreItem, ItemId, Playlist, ReleaseType, SavedArtist, Track, TrackId,
 };
 use router::{Destination, navigate};
 use state::{Folder, Origin, Peek, Playback, Sonora};
@@ -495,6 +495,14 @@ pub(crate) fn marked_local(card: Card, local: bool) -> Card {
         true => card.mark(crate::shared::blend::LOCAL_MARK, t!("song-local")),
         false => card,
     }
+}
+
+/// Marks a SoundCloud track beside its title and in the card's accessible description.
+pub(crate) fn marked_soundcloud(card: Card, track: &Track) -> Card {
+    card.when(
+        track.id.as_ref().and_then(TrackId::service) == Some(music::SOUNDCLOUD),
+        |card| card.mark("icons/soundcloud.svg", t!("settings-source-soundcloud")),
+    )
 }
 
 pub(crate) fn imported_playlist_card(
