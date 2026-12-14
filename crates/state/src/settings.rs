@@ -458,6 +458,13 @@ impl Picked {
     fn belongs_to(&self, scope: &PinScope) -> bool {
         self.slug == scope.slug && self.account == scope.account
     }
+
+    /// Whether clearing the search history of `scope` drops this pick. An account's clear also
+    /// takes the provider's unscoped picks from an older build, which no account is ever shown.
+    fn cleared_by(&self, scope: &PinScope) -> bool {
+        self.belongs_to(scope)
+            || (self.slug == scope.slug && self.account.is_none() && scope.account.is_some())
+    }
 }
 
 /// Retired station hits must not prevent the rest of an older queue and settings from loading.
@@ -4189,7 +4196,7 @@ fn ensure_sync_device_id(slot: &mut Option<String>) -> (String, bool) {
 /// removed.
 fn clear_picks(picks: &mut Vec<Picked>, scopes: &[PinScope]) -> bool {
     let kept = picks.len();
-    picks.retain(|picked| !scopes.iter().any(|scope| picked.belongs_to(scope)));
+    picks.retain(|picked| !scopes.iter().any(|scope| picked.cleared_by(scope)));
     picks.len() != kept
 }
 
@@ -5372,5 +5379,33 @@ mod tests {
         let saved = store.load().unwrap().unwrap();
         assert_eq!(saved.picks.len(), 1);
         assert_eq!(saved.picks[0].slug, "spotify");
+    }
+
+    #[test]
+    fn clearing_an_accounts_searches_drops_the_unscoped_picks_it_hides() {
+        let pick = |slug: &str, account: Option<&str>| Picked {
+            account: account.map(str::to_owned),
+            slug: slug.to_owned(),
+            hit: Hit::Artist(crate::ArtistHit {
+                name: String::from("Artist"),
+                id: Some(music::ItemId::provider("artist")),
+                cover: None,
+                saved: 0,
+            }),
+        };
+        let mut history = vec![
+            pick("musicat-account", None),
+            pick("musicat-account", Some("b")),
+            pick("youtube", None),
+        ];
+        assert!(clear_picks(
+            &mut history,
+            &[PinScope::account("musicat-account", "a")]
+        ));
+        let left: Vec<_> = history
+            .iter()
+            .map(|picked| (picked.slug.as_str(), picked.account.as_deref()))
+            .collect();
+        assert_eq!(left, [("musicat-account", Some("b")), ("youtube", None)]);
     }
 }

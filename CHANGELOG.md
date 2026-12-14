@@ -68,6 +68,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Unknown tracks are always checked with Musicat to keep music videos out of automatic queues, so the setting is gone.
+- Musicat deletes the sign-ins, downloads and cached songs that Spotify, Apple Music, Tidal, Deezer, Jellyfin, Plex and Subsonic left on this device, including downloaded audio files. Settings → Storage shows any folder it could not delete.
 - Improve small text readability on Windows and tighten the spacing between track titles and artists.
 - Pressing Enter opens full results immediately when quick search has finished.
 - Search stays responsive while matching songs in large libraries.
@@ -119,6 +120,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Removing a song from the queue no longer drops a replayed song from the order shuffle returns to.
 - SoundCloud songs start sooner, sets with many removed songs still open, and seeking in a SoundCloud song no longer stops it with an error.
 - Pausing or seeking right after skipping a song on a YouTube Music cast screen now applies to the new song.
+- Clear search history also removes searches saved by an earlier version before you signed in to Musicat.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.

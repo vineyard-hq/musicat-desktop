@@ -18,12 +18,9 @@ crates/
               (no GPUI)
   sound/      the real-time sound path: decoders, progressive download, equalizer, analysers,
               paced output queue, output devices (no models, no GPUI)
-  engine/     the one playback engine every provider plays through, Spotify included
-  spotify/ youtube/ apple/ tidal/ deezer/ subsonic/ jellyfin/ plex/ local/
+  engine/     the one playback engine every provider plays through
+  youtube/ soundcloud/ local/
               one crate per provider
-  spotifyapis/
-              Spotify's own protocol: OAuth, access point, spclient, dealer websocket and protobufs
-  soloist/    Spotify's headless player: its download, pairing and the engine that drives it
   scrobble/   scrobbling to Last.fm, Libre.fm, ListenBrainz, Maloja and teal.fm
   lyrics/     LRC and TTML parsing, romanisation and the ranking of what every source found
   lyric-sources/
@@ -41,7 +38,6 @@ crates/
   icons/      the icon packs: registry, active pack, path resolution, AssetSource
   embed/      build-script helper that walks a folder and writes include_bytes! literals
   webview/    a native browser window over a throwaway session, for cookie sign-ins and PO tokens
-  widevine/   the Widevine CDM host, pssh and CENC fMP4 parsing, for any DRM'd provider
 ```
 
 Dependency direction is strict. Do not create a back edge:
@@ -55,12 +51,9 @@ sonora → views → state → logic → lyrics → music → sound
          sonora → lyric-sources → lyrics
          providers, state, views → lyrics
          state → artwork → music
-         spotify → soloist → music
-         spotify → spotifyapis
-         state, views → soloist, scrobble → music
+         state, views → scrobble → music
          state, local → storage
          state → webview
-         music → widevine
          all ui-side crates → ui, router, input → ui → gpui
          every ui-side crate → i18n, icons → gpui
          every crate that names a folder, the pipe or the keychain → instance (no dependencies)
@@ -68,8 +61,8 @@ sonora → views → state → logic → lyrics → music → sound
 
 - `state` and `views` see only the traits and models of `music`, never a provider crate, so a
   change to a provider rebuilds that provider and `sonora` alone. Only `sonora/src/main.rs` names
-  a concrete provider. Soloist, scrobbling, lyrics and cover lookup are not providers, so `state`
-  and `views` reach them as the `soloist`, `scrobble`, `lyrics` and `artwork` crates.
+  a concrete provider. Scrobbling, lyrics and cover lookup are not providers, so `state` and
+  `views` reach them as the `scrobble`, `lyrics` and `artwork` crates.
 - A provider never depends on another provider. For example, `sonora` passes a guest
   YouTube Music session to `musicat` through the shared `ProviderSession` type. Put shared
   code in `music`, in `lyrics` when it reads or ranks lyrics, or in `sound` for the sound path.
@@ -81,14 +74,11 @@ sonora → views → state → logic → lyrics → music → sound
 - `engine` is the one playback engine and `sound::stream` the one progressive download. A
   provider implements `engine::Fetch` and `stream::Body` rather than writing its own. The engine
   applies loudness normalisation, so a provider only reports a track's level through
-  `Fetch::loudness`. Soloist is the one exception, because Spotify's own player decodes and
-  normalises in its own process.
+  `Fetch::loudness`.
 - `sound` and `engine` are built at `opt-level = 3` in debug builds, every other crate at the
   default. Generic code compiles in the crate that names its types, so a provider hands the
   engine a `sound::decode::Decoded` over a `decode::Media`, never a decoder type of its own, and
   anything that touches every sample lives in `sound` behind a non-generic function.
-- `music::drm` is the only way `state` and `views` reach protected playback. The CDM is never
-  shipped in any artefact or package.
 
 ## Rules
 
@@ -96,8 +86,7 @@ sonora → views → state → logic → lyrics → music → sound
   `crates/views/src/chrome/` first, and extend an element with a builder method rather than
   writing a sibling.
 - **Never call the Spotify Web API.** No `reqwest` to `api.spotify.com`, no client secret, no
-  `rspotify`. Spotify data comes from spclient through `spotifyapis`, and auth uses Spotify's own
-  client id in `crates/spotify/src/auth.rs`.
+  `rspotify`. Musicat has no Spotify provider, so nothing needs one.
 - **Preserve lyrics timing and credits.** Verify each source’s endpoint and access terms before
   relying on it. Match the exact recording and preserve native timing, source attribution and
   owner corrections. Never commit credentials or raw copyrighted lyrics.
@@ -115,7 +104,7 @@ sonora → views → state → logic → lyrics → music → sound
   tooltip). Keep ids stable across frames and unique within a list: wrap rows in
   `div().id(("kind", stable_id))` with `aria_position_in_set`/`aria_size_of_set`, never a bare
   row index. Extend `crates/ui/tests/a11y_tree.rs` with every new primitive.
-- **Network work runs on tokio.** Anything touching `MusicApi`, `spotifyapis` or sockets goes inside
+- **Network work runs on tokio.** Anything touching `MusicApi` or sockets goes inside
   `Io::global(cx).spawn`, awaited from `cx.spawn` and applied in `this.update` ending with
   `cx.notify()`. Store the returned `Task` in a field and never detach a data load. Network-backed
   features belong in a `state` entity, not a view. An entity that caches provider data clears on
@@ -152,7 +141,7 @@ sonora → views → state → logic → lyrics → music → sound
   the type's own reader: `TrackId::from`, `ItemId::read`, `state::pinned_item`,
   `state::pinned_track`. A value made inside the app is built with its constructor
   (`ItemId::provider`, `ItemId::local`, `Shelf::id`), never from text. A provider crate reads its
-  service's own formats (Spotify URIs, YouTube browse ids, Apple's `l.` library ids) and keeps
+  service's own formats (YouTube browse ids, video ids and playlist ids) and keeps
   two facts in two fields rather than joining them into one string to split later. In `state`,
   `views` and `logic`, `starts_with`, `strip_prefix` or `split_once` on an id is a bug.
 - **Optional capabilities are features.** `MusicApi` holds what every provider does. Whatever
@@ -207,7 +196,7 @@ apart from the installed Musicat, so it starts signed out and never touches the 
 person's own. Every folder, the pipe and the keychain entry come from `instance::Instance`; never
 spell the folder name anywhere else.
 `.cargo/config.toml` links with mold on `x86_64-unknown-linux-gnu`, so mold must be on PATH, or
-build with `RUSTFLAGS=""`. `crates/widevine` compiles C++, so a C++ compiler is needed too.
+build with `RUSTFLAGS=""`.
 `dx serve --hot-patch` patches a running debug build in about a second on every save. The first
 build is a full one into its own `desktop-dev` profile. `RUSTC_WRAPPER=` keeps sccache out, since a
 sccache server of another version fails the build. A changed struct layout, a dependency, gpui or
