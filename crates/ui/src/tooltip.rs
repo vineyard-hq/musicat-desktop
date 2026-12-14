@@ -59,8 +59,8 @@ pub struct Tooltip {
     text: SharedString,
     /// The keys bound to what the element does, drawn after the text.
     keys: Option<SharedString>,
-    /// Whether the bubble draws yet.
-    shown: bool,
+    /// Whether the bubble draws yet, counted among the tooltips showing while it does.
+    shown: Option<Shown>,
     /// Shows the bubble once `DELAY` has passed.
     _reveal: Option<Task<()>>,
     /// The text its element asks for this frame, read in place of `text` so a tooltip already up
@@ -129,6 +129,11 @@ pub struct FocusTip {
     perch: Perch,
 }
 
+/// Counts a tooltip among those showing for as long as it is kept, and notes when it closed, so
+/// the next tooltip within `WARM` shows at once. A focused element's tooltip keeps one in its
+/// element state, so it counts as much as one the pointer raised.
+struct Shown;
+
 impl<E: StatefulInteractiveElement + ParentElement> Tipped for E {
     fn tip(self, key: impl Into<SharedString>, perch: Perch) -> Self {
         attach(self, key.into(), None, false, perch)
@@ -153,7 +158,7 @@ impl Tooltip {
         Self {
             text,
             keys: None,
-            shown: false,
+            shown: None,
             _reveal: None,
             live: None,
             raw,
@@ -191,22 +196,24 @@ impl Tooltip {
     }
 
     fn show(&mut self) {
-        if self.shown {
-            return;
+        if self.shown.is_none() {
+            self.shown = Some(Shown::new());
         }
-        self.shown = true;
+    }
+}
+
+impl Shown {
+    fn new() -> Self {
         SHOWING.with(|showing| {
             let (count, closed) = showing.get();
             showing.set((count + 1, closed));
         });
+        Self
     }
 }
 
-impl Drop for Tooltip {
+impl Drop for Shown {
     fn drop(&mut self) {
-        if !self.shown {
-            return;
-        }
         SHOWING.with(|showing| {
             let (count, _) = showing.get();
             showing.set((count.saturating_sub(1), Some(Instant::now())));
@@ -272,6 +279,12 @@ impl Element for FocusTip {
         window: &mut Window,
         cx: &mut App,
     ) {
+        window.with_global_id("focus-tip".into(), |global_id, window| {
+            window.with_element_state(global_id, |shown: Option<Rc<Shown>>, _| {
+                let shown = shown.unwrap_or_else(|| Rc::new(Shown::new()));
+                ((), shown)
+            })
+        });
         let text = i18n::lookup(&self.key, None);
         let beside = Beside {
             host: bounds,
@@ -439,7 +452,7 @@ impl Element for ClippedText {
 
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.shown {
+        if self.shown.is_none() {
             return div().into_any_element();
         }
         let follow = self.perch == Perch::Follow;
