@@ -1276,6 +1276,27 @@ pub(super) mod tests {
         assert_eq!(rescanned.tracks[0].added_at, Some(1_000_000));
     }
 
+    /// A file a failed save left unreadable stays in the library as unplayable with the tags last
+    /// read from it, rather than leaving it.
+    #[test]
+    fn a_file_a_failed_save_broke_stays_as_unplayable() {
+        let _scanning = alone();
+        let (_root, dir, index) = scratch();
+        let track = dir.join("track.flac");
+        fs::create_dir_all(&dir).unwrap();
+        flac(&track, &["TITLE=Old"]);
+        let roots = std::slice::from_ref(&dir);
+        assert!(scan(roots, &dir, &index).tracks[0].playable);
+
+        fs::write(&track, b"half written").unwrap();
+        index.reread(std::slice::from_ref(&track));
+
+        let rescanned = scan(roots, &dir, &index);
+        assert_eq!(rescanned.tracks.len(), 1);
+        assert_eq!(rescanned.tracks[0].name, "Old");
+        assert!(!rescanned.tracks[0].playable);
+    }
+
     /// A new file as long as one that left and the same at its start, middle and end, but not
     /// between them, is not taken for that file moved, while a rename still is.
     #[test]

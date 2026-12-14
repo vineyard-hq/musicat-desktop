@@ -1724,10 +1724,17 @@ fn save_tags(
     if !siblings.is_empty() {
         tags::check_writable(path)?;
     }
+    // A save that edited a file where it is, as one with other hard links is, may have changed
+    // it before it failed, so the next scan looks at that file again. Its last tags stay known,
+    // so a file that no longer reads stays in the library as unplayable.
     let mut written = Vec::new();
+    let mut reread = Vec::new();
     let mut saved = Ok(());
     for sibling in siblings {
         if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
+            if tags::InPlace::caused(&error) {
+                reread.push(sibling);
+            }
             saved = Err(error);
             break;
         }
@@ -1736,11 +1743,15 @@ fn save_tags(
     let dated = written.len();
     if saved.is_ok() {
         saved = tags::write_planned(path, updated, plan);
-        if saved.is_ok() {
-            written.push(path.to_path_buf());
+        let touched = match &saved {
+            Ok(()) => Some(&mut written),
+            Err(error) => tags::InPlace::caused(error).then_some(&mut reread),
+        };
+        if let Some(touched) = touched {
+            touched.push(path.to_path_buf());
             // the file a link names may sit in the index under another album
-            written.extend(real.filter(|real| real != path));
-            written.extend(aliases);
+            touched.extend(real.filter(|real| real != path));
+            touched.extend(aliases);
         }
     }
     // the person's other files changed, so the error says so rather than look like nothing did
@@ -1751,6 +1762,7 @@ fn save_tags(
     // would trust the old tags. Dropping the rows of every file written, even when a later
     // one failed, is what makes it read them again.
     index.forget(&written);
+    index.reread(&reread);
     saved
 }
 
