@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use reqwest::Url;
@@ -305,6 +305,9 @@ impl Drop for SessionGuard {
     }
 }
 
+/// A decoder opened at a seek target, its first sample, and the prefetch session behind it.
+type Opened = (rodio::Decoder<'static, Media>, f32, Option<SessionGuard>);
+
 /// Continuous VOD HLS decoder held inside [`Decoded`] supporting direct EXTINF seeking.
 pub(crate) struct HlsDecoder {
     shared: Arc<Shared>,
@@ -349,10 +352,10 @@ impl Stream {
     fn open_in_epoch(&self, at: Duration, epoch: u64) -> Result<Decoded> {
         self.shared.check_open(epoch)?;
         let (decoder, first, session) = match self.shared.locate(at) {
-            Some((index, offset)) => {
-                let (decoder, first, session) = self.shared.open_at(index, offset, epoch)?;
-                (Some(decoder), Some(first), session)
-            }
+            Some((index, offset)) => match self.shared.open_at(index, offset, epoch)? {
+                Some((decoder, first, session)) => (Some(decoder), Some(first), session),
+                None => (None, None, None),
+            },
             None => (None, None, None),
         };
         Ok(Decoded::hls(HlsDecoder {
@@ -887,13 +890,15 @@ impl Shared {
     }
 
     /// Opens a fresh continuous decoder at `(index, offset)` and starts bounded prefetch from
-    /// `index + 1`.
+    /// `index + 1`. A target in the missing tail of a segment shorter than its `#EXTINF`, which
+    /// validation accepts within a tolerance, opens at the next segment instead, or answers
+    /// `None` for the end of the stream when there is none.
     fn open_at(
         self: &Arc<Self>,
         index: usize,
         offset: Duration,
         open_epoch: u64,
-    ) -> Result<(rodio::Decoder<'static, Media>, f32, Option<SessionGuard>)> {
+    ) -> Result<Option<Opened>> {
         let first = self.segment_blocking(index, open_epoch)?;
         let has_more = index + 1 < self.segment_count();
         let session = match has_more {
@@ -925,8 +930,9 @@ impl Shared {
         }
 
         self.check_open(open_epoch)?;
-        // Limit the trim and first-sample check to the selected segment. A truncated
-        // segment must never borrow audio from its successor to reach the requested time.
+        // Limit the trim and first-sample check to the selected segment. A short segment
+        // must never borrow audio from its successor to reach the requested time.
+        let mut short = false;
         if !offset.is_zero() {
             let frames = (offset.as_secs_f64() * f64::from(self.sample_rate)).round() as u64;
             let skip_samples = frames.saturating_mul(u64::from(self.channels));
@@ -935,15 +941,24 @@ impl Shared {
                     self.check_open(open_epoch)?;
                 }
                 if decoder.next().is_none() {
-                    self.check_open(open_epoch)?;
-                    bail!("hls audio ended before the seek target");
+                    short = true;
+                    break;
                 }
             }
         }
         self.check_open(open_epoch)?;
-        let Some(first_sample) = decoder.next() else {
+        let first_sample = match short {
+            true => None,
+            false => decoder.next(),
+        };
+        let Some(first_sample) = first_sample else {
             self.check_open(open_epoch)?;
-            bail!("hls audio ended before the seek target");
+            ensure!(!offset.is_zero(), "hls audio ended before the seek target");
+            drop((decoder, session));
+            return match index + 1 < self.segment_count() {
+                true => self.open_at(index + 1, Duration::ZERO, open_epoch),
+                false => Ok(None),
+            };
         };
 
         self.check_open(open_epoch)?;
@@ -951,7 +966,7 @@ impl Shared {
         if let Some(session) = &session {
             spawn_prefetch(self.clone(), session.queue.clone(), index + 1);
         }
-        Ok((decoder, first_sample, session))
+        Ok(Some((decoder, first_sample, session)))
     }
 }
 
@@ -998,10 +1013,15 @@ impl HlsDecoder {
         };
 
         match self.shared.open_at(index, offset, open_epoch) {
-            Ok((decoder, first, session)) => {
+            Ok(Some((decoder, first, session))) => {
                 self.decoder = Some(decoder);
                 self.first = Some(first);
                 self.session = session;
+                self.epoch = open_epoch;
+                Ok(())
+            }
+            Ok(None) => {
+                self.decoder = None;
                 self.epoch = open_epoch;
                 Ok(())
             }
@@ -1433,10 +1453,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn truncated_segments_cannot_satisfy_an_in_range_seek() {
+    async fn seeks_into_a_short_segment_tail_go_on_from_the_next_segment() {
         // 147 frames (exactly 3.840 s at 44.1 kHz) is within codec-padding tolerance of 4.0 s
         // EXTINF, so it loads cleanly. Seeking to 3.840 s (exact exhaustion) or 3.950 s (mid-skip)
-        // must fail instead of borrowing from segment 1 or confirming an immediate EOF.
+        // never borrows from segment 1 to reach the target: it goes on from segment 1's start, and
+        // in the last segment it ends the stream as playing through would.
         let base = Url::parse("https://cdn.test/truncated/playlist.m3u8").unwrap();
         let source = Arc::new(MockSource {
             base_url: base.clone(),
@@ -1449,17 +1470,29 @@ mod tests {
         });
         let stream = Stream::load(source).await.unwrap();
         tokio::task::spawn_blocking(move || {
-            for target in [
-                Duration::from_millis(3_840),
-                Duration::from_millis(3_950),
-                Duration::from_millis(7_840),
-                Duration::from_millis(7_950),
+            let drain = |decoded: &mut Decoded| {
+                let mut samples = 0usize;
+                loop {
+                    let batch = decoded.take(4096, 1.0, Vec::new());
+                    if batch.is_empty() {
+                        break samples;
+                    }
+                    samples += batch.len();
+                }
+            };
+            for (target, left) in [
+                (Duration::from_millis(3_840), 147 * 1152 * 2),
+                (Duration::from_millis(3_950), 147 * 1152 * 2),
+                (Duration::from_millis(7_840), 0),
+                (Duration::from_millis(7_950), 0),
             ] {
-                assert!(stream.open_at(target).is_err(), "open_at({target:?})");
-                assert!(
-                    stream.open().unwrap().try_seek(target).is_err(),
-                    "try_seek({target:?})"
-                );
+                let mut opened = stream.open_at(target).unwrap();
+                assert_eq!(drain(&mut opened), left, "open_at({target:?})");
+                assert!(opened.error().is_none());
+                let mut seeked = stream.open().unwrap();
+                seeked.try_seek(target).unwrap();
+                assert_eq!(drain(&mut seeked), left, "try_seek({target:?})");
+                assert!(seeked.error().is_none());
             }
 
             // Seeking one stereo frame (2 samples) before the end of the final segment confirms
