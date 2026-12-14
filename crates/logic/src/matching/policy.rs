@@ -33,6 +33,8 @@ pub struct Policy {
     pub budget_with_soundcloud: u32,
     /// How many albums of an album search have their track lists read.
     pub album_hits: usize,
+    /// Whether the ladder searches videos when no song was found.
+    pub videos: bool,
     pub weights: Weights,
 }
 
@@ -78,6 +80,7 @@ impl Default for Policy {
             budget: 6,
             budget_with_soundcloud: 8,
             album_hits: 2,
+            videos: true,
             weights: Weights::default(),
         }
     }

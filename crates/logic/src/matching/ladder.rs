@@ -193,7 +193,7 @@ impl<'a> Import<'a> {
             Outcome::Ambiguous { best, .. } if best.upload == Upload::Song
         );
         match tier {
-            Tier::Videos => !song,
+            Tier::Videos => self.policy.videos && !song,
             Tier::SoundCloud => self.catalog.has_soundcloud() && !song,
             _ => true,
         }
@@ -247,6 +247,20 @@ impl<'a> Import<'a> {
         }
         added
     }
+}
+
+/// Every search the ladder could make for `source`, in tier order and without repeats, whatever
+/// the budget and however early a confident result would stop it. Album track lists are left
+/// out, since which albums to open depends on the album search's answer. A benchmark records
+/// the answers to all of these, so every policy is compared over the same inputs.
+pub fn every_search(source: &SourceRecording) -> Vec<Request> {
+    let form = Form::source(source);
+    let mut seen = HashSet::new();
+    Tier::ALL
+        .into_iter()
+        .flat_map(|tier| queries(tier, source, &form))
+        .filter(|request| seen.insert(request.key()))
+        .collect()
 }
 
 /// The requests of one tier for `source`, read as `form`.

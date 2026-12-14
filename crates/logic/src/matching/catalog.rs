@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use music::{Album, ItemId, Track, TrackId, text};
+use serde::{Deserialize, Serialize};
 
 /// What kind of upload a candidate is, as far as the catalog can tell. Only a [`Upload::Song`]
 /// can be a confident match by its metadata alone.
@@ -45,7 +46,8 @@ pub enum Lookup {
 }
 
 /// Which lookup a [`Request`] makes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Endpoint {
     Songs,
     Videos,
@@ -142,7 +144,7 @@ impl Request {
 
     /// The key two requests share when they would get the same answer: the endpoint and the
     /// folded query, so `Song (Live)` and `song live` are asked once.
-    pub(crate) fn key(&self) -> (Endpoint, String) {
+    pub fn key(&self) -> (Endpoint, String) {
         let query = match self {
             Self::AlbumTracks(_) | Self::Tracks(_) => self.query(),
             _ => text::key(&self.query()),

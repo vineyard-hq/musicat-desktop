@@ -14,6 +14,7 @@ mod ladder;
 mod memory;
 mod normalise;
 mod policy;
+pub mod recorded;
 mod script;
 
 pub use catalog::{Candidate, Catalog, Endpoint, Lookup, Request, Upload};
@@ -22,7 +23,7 @@ pub use evidence::{
     AlbumMatch, ArtistMatch, Evidence, ExplicitMatch, Featured, IsrcMatch, Length, TitleMatch,
     VersionMatch, YearMatch, observe,
 };
-pub use ladder::{Import, Matched, Verdict};
+pub use ladder::{Import, Matched, Verdict, every_search};
 pub use memory::Memory;
 pub use policy::{Policy, Weights};
 
@@ -31,3 +32,8 @@ pub use policy::{Policy, Weights};
 /// above all one that could turn a no-match into a match: a new tier, a new band or weight in
 /// [`Policy::default`], or a new way to read a title or an artist.
 pub const MATCHER: u32 = 1;
+
+#[cfg(test)]
+mod tests {
+    mod replay;
+}
