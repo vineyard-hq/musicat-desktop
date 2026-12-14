@@ -360,8 +360,8 @@ pub fn write_date(path: &Path, value: &str, keep_dates: bool) -> Result<()> {
 /// shifted. Given `times`, the copy takes them before it replaces the file, so its date added in
 /// the library stays where it was. A file that cannot be edited this way is left as it was and the
 /// error says why, rather than rewritten under a decoder. A file with several hard links is edited
-/// where it is instead, since a copy moved over one name would leave the others on the old tags;
-/// a decoder playing it may then stumble once.
+/// where it is instead, since a copy moved over one name would leave the others on the old tags,
+/// and so is a file whose folder takes no new files; a decoder playing it may then stumble once.
 fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> Result<()> {
     // a copy could be written where the file itself may not be, so the file has to allow it
     check_writable(path)?;
@@ -511,9 +511,9 @@ impl Draft {
     /// Copies `path` beside the file it names, following a symbolic link so the link survives the
     /// move. The copy takes a name no file there has yet, so a file left by another program or an
     /// earlier crash is never touched. Its extension is the one `path` was found by, falling back
-    /// to the target's, since a link may be the only name that says the format. On Unix it answers
-    /// `None`, leaving no copy, when the copy could not keep the file's owner and group, since the
-    /// file's mode would then open it to another group.
+    /// to the target's, since a link may be the only name that says the format. It answers `None`,
+    /// leaving no copy, when the folder refuses a new file, and on Unix when the copy could not
+    /// keep the file's owner and group, since the file's mode would then open it to another group.
     fn beside(path: &Path) -> Result<Option<Self>> {
         let target = std::fs::canonicalize(path)
             .with_context(|| format!("cannot find {}", path.display()))?;
@@ -554,6 +554,8 @@ impl Draft {
             let mut copy = match options.open(&draft) {
                 Ok(copy) => copy,
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                // a folder that takes no new files may still hold a file that can be written
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(None),
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("cannot make a copy of {}", path.display()));
@@ -588,9 +590,11 @@ impl Draft {
         anyhow::bail!("cannot find a free name for a copy of {}", path.display())
     }
 
-    /// Moves the edited copy over the file. A decoder holding the file open goes on reading the
-    /// replaced one until it closes it.
+    /// Moves the edited copy over the file once the copy has reached the disk, so a crash right
+    /// after the move cannot leave an empty file in its place. A decoder holding the file open
+    /// goes on reading the replaced one until it closes it.
     fn replace(self) -> std::io::Result<()> {
+        File::options().write(true).open(&self.path)?.sync_all()?;
         std::fs::rename(&self.path, &self.target)
     }
 }

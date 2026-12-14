@@ -1462,53 +1462,18 @@ impl TagEditing for LocalClient {
     ) -> Result<()> {
         let track_id = self.current_id(track_id);
         let path = wire::path_from_track_id(&track_id)
-            .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
-        let _saving = tags::saving();
-        let plan = tags::Plan::of(path, &updated, keep_dates)?;
+            .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?
+            .to_path_buf();
         // A link to this file reads the same tags, so it sits in the same album and is found
         // there whatever the edit changed.
         let album_tracks = self.album_track_paths(&track_id);
-        // The album's other files take the date before this one is saved, so a save that fails
-        // part way leaves this file's date as it was, and trying the same save again still sees
-        // the date change and carries it to every file.
-        // A sibling that is this file through a symbolic or a hard link would save it early, so
-        // it is left to the save of the file itself, and counts as written once that succeeds.
-        let file = |path: &Path| tags::identity(path).ok().map(|identity| identity.file);
-        let target = file(path);
-        let (aliases, siblings): (Vec<_>, Vec<_>) = album_tracks
-            .into_iter()
-            .filter(|sibling| sibling != path)
-            .partition(|sibling| target.is_some() && file(sibling) == target);
-        let siblings = match plan.date_changed {
-            true => siblings,
-            false => Vec::new(),
-        };
-        if !siblings.is_empty() {
-            tags::check_writable(path)?;
-        }
-        let mut written = Vec::new();
-        let mut saved = Ok(());
-        for sibling in siblings {
-            if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
-                saved = Err(error);
-                break;
-            }
-            written.push(sibling);
-        }
-        if saved.is_ok() {
-            saved = tags::write_planned(path, &updated, plan);
-            if saved.is_ok() {
-                written.push(path.to_path_buf());
-                // the file a link names may sit in the index under another album
-                written.extend(std::fs::canonicalize(path).ok().filter(|real| real != path));
-                written.extend(aliases);
-            }
-        }
-        // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
-        // would trust the old tags. Dropping the rows of every file written, even when a later
-        // one failed, is what makes it read them again.
-        self.index.forget(&written);
-        saved
+        let index = self.index.clone();
+        // Copying whole files and waiting on other saves blocks, so it holds a blocking thread
+        // rather than one of the few that serve the network.
+        tokio::task::spawn_blocking(move || {
+            save_tags(&path, album_tracks, &updated, keep_dates, &index)
+        })
+        .await?
     }
 }
 
@@ -1517,13 +1482,17 @@ impl FileDeletion for LocalClient {
     async fn delete_track_file(&self, track_id: &str) -> Result<()> {
         let track_id = self.current_id(track_id);
         let path = wire::path_from_track_id(&track_id)
-            .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
+            .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?
+            .to_path_buf();
 
         // a tag save under way would move its copy back over the deleted file, so the delete
-        // waits for it
-        let _saving = tags::saving();
-        // a file that cannot be found may sit on an unplugged drive, so its references stay
-        std::fs::remove_file(path).with_context(|| format!("cannot delete {}", path.display()))?;
+        // waits for it, on a blocking thread since a save can take a while
+        tokio::task::spawn_blocking(move || {
+            let _saving = tags::saving();
+            // a file that cannot be found may sit on an unplugged drive, so its references stay
+            std::fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))
+        })
+        .await??;
         self.store.forget_track(&self.aliases(&track_id, false))
     }
 }
@@ -1662,6 +1631,78 @@ fn resolve<'a>(known: &HashSet<&'a Path>) -> HashMap<PathBuf, &'a Path> {
         .iter()
         .filter_map(|&file| Some((std::fs::canonicalize(file).ok()?, file)))
         .collect()
+}
+
+/// Saves `updated` to the file at `path` and, when its date changed, the date to the other files
+/// of its album in `album_tracks`. It waits for any other save and blocks on the disk, so it runs
+/// on a blocking thread.
+fn save_tags(
+    path: &Path,
+    album_tracks: Vec<PathBuf>,
+    updated: &TrackTags,
+    keep_dates: bool,
+    index: &Index,
+) -> Result<()> {
+    let _saving = tags::saving();
+    let plan = tags::Plan::of(path, updated, keep_dates)?;
+    // The album's other files take the date before this one is saved, so a save that fails
+    // part way leaves this file's date as it was, and trying the same save again still sees
+    // the date change and carries it to every file.
+    // A sibling that is this file through a symbolic or a hard link would save it early, so
+    // it is left to the save of the file itself, and counts as written once that succeeds.
+    // Some network shares and file systems give unrelated files one identity, so a match only
+    // counts when both paths lead to one place or the file has other hard links.
+    let target = tags::identity(path).ok();
+    let real = std::fs::canonicalize(path).ok();
+    let is_alias = |sibling: &Path| {
+        let Some(target) = &target else {
+            return false;
+        };
+        tags::identity(sibling).is_ok_and(|other| other.file == target.file)
+            && (target.links > 1 || real.is_some() && std::fs::canonicalize(sibling).ok() == real)
+    };
+    let (aliases, siblings): (Vec<_>, Vec<_>) = album_tracks
+        .into_iter()
+        .filter(|sibling| sibling != path)
+        .partition(|sibling| is_alias(sibling));
+    let siblings = match plan.date_changed {
+        true => siblings,
+        false => Vec::new(),
+    };
+    if !siblings.is_empty() {
+        tags::check_writable(path)?;
+    }
+    let mut written = Vec::new();
+    let mut saved = Ok(());
+    for sibling in siblings {
+        if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
+            let done = written.len();
+            saved = match done {
+                0 => Err(error),
+                _ => Err(error.context(format!(
+                    "{done} other files of the album already took the new date and {} is \
+                     unchanged; saving again carries the date to the rest",
+                    path.display()
+                ))),
+            };
+            break;
+        }
+        written.push(sibling);
+    }
+    if saved.is_ok() {
+        saved = tags::write_planned(path, updated, plan);
+        if saved.is_ok() {
+            written.push(path.to_path_buf());
+            // the file a link names may sit in the index under another album
+            written.extend(real.filter(|real| real != path));
+            written.extend(aliases);
+        }
+    }
+    // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
+    // would trust the old tags. Dropping the rows of every file written, even when a later
+    // one failed, is what makes it read them again.
+    index.forget(&written);
+    saved
 }
 
 /// Whether `text` holds `query`, which is already lowercase, as `text.to_lowercase()` would.
