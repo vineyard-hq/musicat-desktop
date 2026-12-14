@@ -2805,9 +2805,13 @@ impl Playback {
             };
         }
         let tracks = tracks.into_iter();
-        self.call_off_retry();
+        let called_off = self.call_off_retry();
         self.queue
             .update(cx, |queue, cx| queue.insert(tracks, origin, placement, cx));
+        // a queue that ended while the start waited plays the song queued in its place
+        if called_off && self.intent == Intent::Play {
+            self.resume_after_lookup(cx);
+        }
         Placement::Queued(placement)
     }
 
@@ -3717,11 +3721,13 @@ impl Playback {
     }
 
     /// Calls off a radio start waiting to ask about its first page again, so what the listener
-    /// does meanwhile is not undone once it lands.
-    fn call_off_retry(&mut self) {
-        if self.start_retry.take() == Some(self.starts) {
+    /// does meanwhile is not undone once it lands, and says whether one was waiting.
+    fn call_off_retry(&mut self) -> bool {
+        let waiting = self.start_retry.take() == Some(self.starts);
+        if waiting {
             self.start_classification = None;
         }
+        waiting
     }
 
     /// Drops the station the queue was playing, continuation and fetch alike, once the queue
