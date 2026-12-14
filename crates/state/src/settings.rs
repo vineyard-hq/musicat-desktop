@@ -388,8 +388,17 @@ const DEFAULT_LYRICS_SCALE: f32 = 1.;
 const DEFAULT_STARTUP: &str = "home";
 /// "Whatever the platform uses".
 pub const SYSTEM_FONT: &str = "auto";
-/// The default lyrics sources, in priority order.
-const LYRICS_SOURCES: [&str; 5] = [LOCAL, "Musicat", "YouTube Music", "Apple Music", "LrcLib"];
+/// Every lyrics source Musicat knows by the name its provider reports, in the order a fresh
+/// install prefers them.
+const LYRICS_SOURCES: [&str; 7] = [
+    LOCAL,
+    "Musicat",
+    "YouTube Music",
+    "Apple Music",
+    "LrcLib",
+    "Kugou",
+    "NetEase",
+];
 
 /// Whose pin a sidebar entry belongs to: its provider slug, and the account id within that
 /// provider when pins are isolated per account.
@@ -481,6 +490,9 @@ fn read_picks<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Picked>
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Values {
+    /// Keeps the old override for older clients, while this client restores the last-used provider.
+    #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
+    legacy_startup_provider: Option<String>,
     /// Whether listening history and queue continuation sync across devices through Musicat.
     playback_sync: bool,
     /// Whether ordinary catalog searches include SoundCloud.
@@ -571,10 +583,17 @@ struct Values {
     local_lyrics_offered: bool,
     /// Whether lyrics show anywhere and are looked up at all.
     lyrics_enabled: bool,
+    /// Set once Musicat has been added to a list saved before it existed, so a user who turns it
+    /// off afterwards is not given it back.
+    musicat_lyrics_offered: bool,
     /// Set once a stream level saved before Musicat offered levels was put back to the default.
     /// Musicat always played the upload until then, so an older choice made for another service
     /// never moves it onto an Opus copy unasked.
     musicat_levels_offered: bool,
+    lyrics_providers: Vec<String>,
+    /// Every known lyrics source, the preferred one first. Lyrics of the same kind from two
+    /// sources go to the one listed higher.
+    lyrics_provider_priority: Vec<String>,
     /// Whether lyrics timed word by word are shown ahead of any others, whatever source they
     /// come from. The source order then only settles lyrics of the same kind. It took a new key
     /// when it came on by default, so settings saved while it was off pick up the new default.
@@ -901,6 +920,7 @@ enum SettingsSave {
 impl Default for Values {
     fn default() -> Self {
         Self {
+            legacy_startup_provider: None,
             playback_sync: true,
             include_soundcloud: true,
             normalisation: false,
@@ -944,7 +964,14 @@ impl Default for Values {
             stream_quality: Quality::default().id().to_owned(),
             local_lyrics_offered: false,
             lyrics_enabled: true,
+            musicat_lyrics_offered: false,
             musicat_levels_offered: false,
+            lyrics_provider_priority: lyrics_priority(&[]),
+            // Kugou and NetEase, the last two, start switched off.
+            lyrics_providers: LYRICS_SOURCES[..5]
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
             lyrics_prefer_word_synced: true,
             karaoke_lyrics: true,
             blur_lyrics: true,
@@ -1317,11 +1344,13 @@ impl AppSettings {
             }
         };
         let parsed = bytes.map(|bytes| (serde_json::from_slice::<Values>(json(&bytes)), bytes));
-        let parsed = parsed.map(|(values, bytes)| (values.map(keep_musicat_upload), bytes));
+        let parsed = parsed
+            .map(|(values, bytes)| (values.map(offer_new_lyrics).map(keep_musicat_upload), bytes));
         let (values, writable, disk, broken) = match parsed {
             Some((Ok(values), bytes)) => (values.settled(), writable, Some(bytes), None),
             Some((Err(_), bytes)) if empty_settings(&bytes) => {
                 let values = Values {
+                    musicat_lyrics_offered: true,
                     musicat_levels_offered: true,
                     ..Values::default()
                 };
@@ -1333,6 +1362,7 @@ impl AppSettings {
             }
             None => {
                 let values = Values {
+                    musicat_lyrics_offered: true,
                     musicat_levels_offered: true,
                     ..Values::default()
                 };
@@ -1570,9 +1600,21 @@ impl AppSettings {
         self.values.lyrics_enabled
     }
 
-    /// The built-in sources in priority order, independent of obsolete source preferences.
+    pub fn lyrics_providers(&self) -> &[String] {
+        &self.values.lyrics_providers
+    }
+
+    /// Every known lyrics source, the preferred one first, disabled ones included.
     pub fn lyrics_provider_priority(&self) -> Vec<String> {
-        LYRICS_SOURCES.map(str::to_owned).into()
+        lyrics_priority(&self.values.lyrics_provider_priority)
+    }
+
+    /// The enabled lyrics sources, the preferred one first.
+    pub fn enabled_lyrics_provider_priority(&self) -> Vec<String> {
+        self.lyrics_provider_priority()
+            .into_iter()
+            .filter(|name| self.lyrics_provider_enabled(name))
+            .collect()
     }
 
     /// Whether lyrics timed word by word are shown ahead of any others, whatever their source.
@@ -1580,9 +1622,11 @@ impl AppSettings {
         self.values.lyrics_prefer_word_synced
     }
 
-    /// Whether the app can use this built-in source.
     pub fn lyrics_provider_enabled(&self, provider: &str) -> bool {
-        LYRICS_SOURCES.contains(&provider)
+        self.values
+            .lyrics_providers
+            .iter()
+            .any(|name| name == provider)
     }
 
     pub fn karaoke_lyrics(&self) -> bool {
@@ -3180,10 +3224,14 @@ impl AppSettings {
         self.store.clone()
     }
 
-    /// Writes any runtime state not yet on disk before the app exits, waiting for a write
-    /// already under way.
-    pub fn save_state_on_quit(&mut self, cx: &mut Context<Self>) {
-        cx.on_app_quit(|this, _| {
+    /// Flushes pending preferences and runtime state before the app exits.
+    pub fn save_settings_on_quit(&mut self, cx: &mut Context<Self>) {
+        cx.on_app_quit(|this, cx| {
+            if this.save.take().is_some()
+                && let SettingsSave::Retry(error) = this.save_now(cx)
+            {
+                log::error!("settings: cannot save preferences on quit: {error}");
+            }
             this.save_state = None;
             this.save_position = None;
             if this.state_changed {
@@ -3462,7 +3510,7 @@ impl AppSettings {
             return SettingsReload::Unchanged;
         }
         let values = match serde_json::from_slice::<Values>(json(&bytes)) {
-            Ok(values) => keep_musicat_upload(values).settled(),
+            Ok(values) => keep_musicat_upload(offer_new_lyrics(values)).settled(),
             Err(error) => {
                 log::warn!("settings: cannot parse {}: {error}", self.path.display());
                 let newly_broken = self.broken != Some(error.line());
@@ -3549,6 +3597,17 @@ fn keep_musicat_upload(mut values: Values) -> Values {
     if !values.musicat_levels_offered {
         values.stream_quality = Quality::default().id().to_owned();
         values.musicat_levels_offered = true;
+    }
+    values
+}
+
+/// Offer Musicat lyrics once when upgrading a saved list, respecting later opt-outs.
+fn offer_new_lyrics(mut values: Values) -> Values {
+    if !values.musicat_lyrics_offered {
+        values.musicat_lyrics_offered = true;
+        if !values.lyrics_providers.iter().any(|name| name == "Musicat") {
+            values.lyrics_providers.push("Musicat".to_owned());
+        }
     }
     values
 }
@@ -4057,6 +4116,26 @@ fn locked_source(kind: &str) -> bool {
     matches!(kind, MUSICAT_SOURCE | YOUTUBE_SOURCE | music::SOUNDCLOUD)
 }
 
+fn lyrics_priority(saved: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for name in saved.iter().map(String::as_str) {
+        if LYRICS_SOURCES.contains(&name) && !order.iter().any(|held| held == name) {
+            order.push(name.to_owned());
+        }
+    }
+    for (index, name) in LYRICS_SOURCES.iter().enumerate() {
+        if order.iter().any(|held| held == name) {
+            continue;
+        }
+        let after = LYRICS_SOURCES[..index]
+            .iter()
+            .rev()
+            .find_map(|before| order.iter().position(|held| held == before));
+        order.insert(after.map_or(order.len(), |at| at + 1), (*name).to_owned());
+    }
+    order
+}
+
 /// Returns the installation's retained anonymous sync device UUID, generating a random UUID v4
 /// when missing or invalid and reporting whether a new id was created.
 fn ensure_sync_device_id(slot: &mut Option<String>) -> (String, bool) {
@@ -4157,6 +4236,8 @@ mod tests {
         let mut settings = AppSettings::load_from(path, store);
         settings.state.provider = "last-used".to_owned();
         assert_eq!(settings.provider(), "last-used");
+        let saved = serde_json::to_value(&settings.values).unwrap();
+        assert_eq!(saved["provider"], "old-startup-override");
     }
 
     #[test]
@@ -4204,16 +4285,69 @@ mod tests {
     }
 
     #[test]
-    fn obsolete_source_preferences_leave_lyrics_available_and_keep_the_local_setting() {
+    fn lyrics_priority_defaults_and_round_trips_independently_of_enablement() {
+        let mut values: Values = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            values.lyrics_provider_priority,
+            [
+                LOCAL,
+                "Musicat",
+                "YouTube Music",
+                "Apple Music",
+                "LrcLib",
+                "Kugou",
+                "NetEase"
+            ]
+            .map(str::to_owned)
+        );
+        assert_eq!(
+            lyrics_priority(&values.lyrics_provider_priority),
+            lyrics_priority(&[])
+        );
+        values.lyrics_provider_priority = vec!["LrcLib".into(), "Spotify".into()];
+        values.lyrics_providers = vec!["Spotify".into()];
+        let loaded: Values =
+            serde_json::from_str(&serde_json::to_string(&values).unwrap()).unwrap();
+        assert_eq!(
+            loaded.lyrics_provider_priority,
+            values.lyrics_provider_priority
+        );
+        assert_eq!(loaded.lyrics_providers, values.lyrics_providers);
+    }
+
+    #[test]
+    fn saving_settings_preserves_lyrics_source_opt_outs() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("settings.json");
-        fs::write(&path, r#"{"lyrics_providers":[],"lyrics_provider_priority":["LrcLib"],"lyrics_for_local_files":false}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"lyrics_providers":["YouTube Music","Kugou"],"lyrics_provider_priority":["Kugou","YouTube Music"],"musicat_lyrics_offered":true}"#,
+        )
+        .unwrap();
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let settings = AppSettings::load_from(path, store);
-        assert!(settings.lyrics_provider_enabled("Musicat"));
-        assert!(!settings.lyrics_provider_enabled("Kugou"));
-        assert_eq!(settings.lyrics_provider_priority()[0], LOCAL);
-        assert!(!settings.lyrics_for_local_files());
+        assert!(!settings.lyrics_provider_enabled("LrcLib"));
+        assert!(!settings.lyrics_provider_enabled("Musicat"));
+        assert_eq!(
+            settings.enabled_lyrics_provider_priority(),
+            ["Kugou", "YouTube Music"]
+        );
+        let saved: Values =
+            serde_json::from_slice(&serde_json::to_vec(&settings.values).unwrap()).unwrap();
+        assert_eq!(saved.lyrics_providers, settings.values.lyrics_providers);
+        assert_eq!(
+            saved.lyrics_provider_priority,
+            settings.values.lyrics_provider_priority
+        );
+    }
+
+    #[test]
+    fn lyrics_priority_ignores_unknown_and_duplicate_sources_and_appends_missing_ones() {
+        let order = lyrics_priority(&["LrcLib".into(), "unknown".into(), "LrcLib".into()]);
+        assert_eq!(order[0], "LrcLib");
+        assert_eq!(order.len(), LYRICS_SOURCES.len());
+        assert!(!order.iter().any(|name| name == "unknown"));
+        assert_eq!(order.iter().filter(|name| *name == "LrcLib").count(), 1);
     }
 
     fn resume(provider: &str, playing: &str, position: f32) -> Resume {

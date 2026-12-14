@@ -340,7 +340,8 @@ pub(crate) struct SearchView {
 
 impl SearchView {
     /// Starts the page at the top when navigation returns to it.
-    pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
+    pub(crate) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
+        self.cursor = None;
         self.reset_scroll(cx);
         self.browsing
             .update(cx, |bar, _| bar.place(gpui::Pixels::ZERO));

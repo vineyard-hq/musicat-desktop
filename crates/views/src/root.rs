@@ -1166,6 +1166,10 @@ impl Root {
             self.screens
                 .settings
                 .update(cx, |view, cx| view.select(page, cx));
+        } else if equalizer {
+            self.screens
+                .settings
+                .update(cx, |view, cx| view.reset_scroll(cx));
         }
     }
 

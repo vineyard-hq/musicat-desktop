@@ -530,6 +530,13 @@ impl SettingsView {
         }));
     }
 
+    /// Resets the shared settings content before the equalizer covers it.
+    pub(crate) fn reset_scroll(&mut self, cx: &mut Context<Self>) {
+        self.reveal = None;
+        self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
+        cx.notify();
+    }
+
     /// Shows the tab a page belongs to and ends any search. A new route starts at the top of
     /// its tab or at the section it names.
     pub(crate) fn select(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
