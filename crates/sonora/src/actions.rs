@@ -21,8 +21,9 @@ struct HidingToTray;
 
 impl Global for HidingToTray {}
 
-/// Whether the desktop hosts a tray that can bring a windowless process back.
-struct TrayHosted(bool);
+/// Whether the desktop hosts a tray that can bring a windowless process back. It is `None` until
+/// the last window first closes, since asking may wait on the session bus.
+struct TrayHosted(Option<bool>);
 
 impl Global for TrayHosted {}
 
@@ -83,9 +84,14 @@ pub fn hide_to_tray(cx: &mut App) {
         .ok();
 }
 
-pub fn register(lingers: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
+/// Registers the app's actions and what happens when windows close. `tray` says whether a tray
+/// icon was made, without which Musicat never lingers windowless.
+pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
     bind_keys(cx);
-    cx.set_global(TrayHosted(lingers));
+    cx.set_global(TrayHosted(match tray {
+        true => None,
+        false => Some(false),
+    }));
     ui::set_window_close_guard(should_close_window, cx);
     Sonora::on_quit_cancelled(show, cx);
 
@@ -103,7 +109,7 @@ pub fn register(lingers: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) 
             cx.remove_global::<HidingToTray>();
         }
         let close_to_tray = Sonora::global(cx).settings.read(cx).close_to_tray();
-        match last_window_action(lingers, hiding, close_to_tray) {
+        match last_window_action(lingers(cx), hiding, close_to_tray) {
             // Nothing draws a cover in the tray, so their pixels go until a window opens again.
             LastWindow::HideToTray => {
                 ui::clear_artwork_cache(cx);
@@ -328,9 +334,11 @@ fn change_font_size(
 /// Evaluates an OS close request on a live window, starting the quit drain without removing the
 /// final window when pending playlist removals must finish first.
 fn should_close_window(cx: &mut App) -> bool {
+    let last_window = cx.windows().len() <= 1;
     let check = CloseCheck {
-        last_window: cx.windows().len() <= 1,
-        lingers: cx.try_global::<TrayHosted>().is_some_and(|hosted| hosted.0),
+        last_window,
+        // only the last window asks, so closing another never waits on the tray
+        lingers: last_window && lingers(cx),
         hiding: cx.has_global::<HidingToTray>(),
         close_to_tray: Sonora::global(cx).settings.read(cx).close_to_tray(),
         pending_quit: Sonora::has_pending_quit(cx),
@@ -342,6 +350,20 @@ fn should_close_window(cx: &mut App) -> bool {
             false
         }
     }
+}
+
+/// Whether Musicat may keep running once its last window closes, which it only does when the
+/// desktop has a tray to bring it back from. The first call asks the tray and keeps the answer.
+fn lingers(cx: &mut App) -> bool {
+    let Some(TrayHosted(hosted)) = cx.try_global::<TrayHosted>() else {
+        return false;
+    };
+    if let Some(hosted) = *hosted {
+        return hosted;
+    }
+    let hosted = crate::tray::hosted();
+    cx.set_global(TrayHosted(Some(hosted)));
+    hosted
 }
 
 /// Decides what runs once the last window has closed.

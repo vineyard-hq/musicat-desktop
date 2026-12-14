@@ -87,8 +87,8 @@ struct Installed {
 
 impl Global for Installed {}
 
-/// Sets up the tray icon and its menu. Returns whether Musicat may keep running once its window
-/// closes, which it only does when the desktop has a tray to bring it back from.
+/// Sets up the tray icon and its menu. Returns whether there is an icon, after which [`hosted`]
+/// says whether the desktop draws it.
 pub fn install(
     show: impl Fn(&mut App) + 'static,
     toggle: impl Fn(&mut App) + 'static,
@@ -100,6 +100,12 @@ pub fn install(
     };
     let tray = cx.new(|cx| Tray::new(icon, receiver, show, toggle, cx));
     cx.set_global(Installed { _tray: tray });
+    true
+}
+
+/// Whether the desktop has a tray to bring Musicat back from. On Linux this may wait on the
+/// session bus, so it is asked only when a window closes, never before the first one opens.
+pub fn hosted() -> bool {
     Icon::hosted()
 }
 

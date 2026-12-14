@@ -232,10 +232,10 @@ fn main() -> ExitCode {
         ui::Theme::init(look, &overrides, cx);
         ui::set_artwork_variants(youtube::YouTubeProvider::thumbnail_at, cx);
 
-        let lingers = tray::install(show_window, toggle_window, cx);
+        let tray_icon = tray::install(show_window, toggle_window, cx);
         // The last-window handler drains pending playlist removals before quitting.
         cx.set_quit_mode(QuitMode::Explicit);
-        actions::register(lingers, show_window, cx);
+        actions::register(tray_icon, show_window, cx);
         #[cfg(target_os = "macos")]
         gestures::install(cx);
         memory::watch(cx);
