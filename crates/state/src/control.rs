@@ -28,7 +28,7 @@ use crate::{
     join, noted,
 };
 
-/// What `sonora current` calls the provider of a local file, the slug `sonora providers` gives it.
+/// What `musicat current` calls the provider of a local file, the slug `musicat providers` gives it.
 const LOCAL: &str = "local";
 
 /// How often a watch looks again on its own, for the position it reports and for a change made
@@ -47,14 +47,14 @@ pub struct Control {
     issued: u64,
     /// A provider switch waiting for the session to settle before it answers.
     switching: Option<Switching>,
-    /// Command lines following what plays, as `sonora watch`.
+    /// Command lines following what plays, as `musicat watch`.
     watchers: Vec<Watcher>,
     /// What keeps the watchers told, held only while there are any.
     watching: Option<([Subscription; 2], Task<()>)>,
     _session: Subscription,
 }
 
-/// A `sonora watch` and what it was last told.
+/// A `musicat watch` and what it was last told.
 struct Watcher {
     sink: mpsc::UnboundedSender<Reply>,
     /// Whether a new position alone is worth a line.
@@ -154,7 +154,7 @@ impl Control {
         }
     }
 
-    /// Follows what plays for a `sonora watch`: what plays now at once, then again on every
+    /// Follows what plays for a `musicat watch`: what plays now at once, then again on every
     /// change, until the command line hangs up and `sink` closes.
     pub fn watch(
         &mut self,
@@ -1012,7 +1012,7 @@ fn favorite_target(saved: bool, switch: Switch) -> bool {
 }
 
 /// Starts, joins or leaves a Sonora Session, or says which one Sonora is in. A start or join
-/// answers before the server does, so `sonora session` tells whether it went through.
+/// answers before the server does, so `musicat session` tells whether it went through.
 fn session(command: SessionCommand, cx: &mut App) -> Reply {
     let listening = Sonora::global(cx).listening.clone();
     match command {
@@ -1331,7 +1331,7 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
     })
 }
 
-/// A read-only snapshot of the queue as `sonora queue` prints it, in play order. It reads
+/// A read-only snapshot of the queue as `musicat queue` prints it, in play order. It reads
 /// only what the queue already holds: on a steered device that is the metadata already read
 /// in, whose sections stop at the first track not read in yet, so nothing is fetched from a
 /// provider to answer. With nothing queued it is empty in every section.

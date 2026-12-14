@@ -9,7 +9,7 @@ JSON object and nothing else, no prose around it and no code fence:
   "labels": ["bug", "playback"],
   "platforms": ["linux"],
   "assignees": ["someone"],
-  "missing": ["a log excerpt from sonora.log"],
+  "missing": ["a log excerpt from musicat.log"],
   "note": "one sentence for the maintainer"
 }
 

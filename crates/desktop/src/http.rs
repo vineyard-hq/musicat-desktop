@@ -21,7 +21,7 @@ use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 
-const USER_AGENT: &str = "sonora";
+const USER_AGENT: &str = "musicat";
 /// How long one image request may take from start to the last byte. A stalled download stays
 /// in the flights until it ends, so this is what lets a later request for the url try again.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

@@ -128,6 +128,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Spotify through Soloist plays on the output device picked in Settings → Sound instead of always on the system default, unless the device is set to play directly.
 - The What to install link on Linux sound and sign-in notices opens Musicat's Linux setup guide.
 - Settings → Appearance no longer links to Sonora's community themes page.
+- The executable and command line are now called `musicat`. The Nix package keeps `sonora` as an alias for now.
+- The log file is now `musicat.log`, and the macOS app is now `Musicat.app`.
 
 ### Fixed
 

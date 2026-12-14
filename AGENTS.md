@@ -1,6 +1,7 @@
 # Musicat Desktop
 
-A native music player based on Sonora. The binary and Cargo package are named `sonora`.
+A native music player based on Sonora. The binary is `musicat`, built by the `musicat-desktop`
+package in `crates/desktop`.
 
 Built with Rust and [GPUI](https://github.com/zed-industries/zed), Zed's UI framework.
 Cargo workspace, edition 2024, resolver 3.
@@ -9,7 +10,7 @@ Cargo workspace, edition 2024, resolver 3.
 
 ```
 crates/
-  sonora/     binary: main, window, actions, asset registry, HTTP client shim, tray, dock
+  desktop/    binary: main, window, actions, asset registry, HTTP client shim, tray, dock
   cli/        command-line arguments and commands for a running player
   views/      screens, shells (Workspace, FullscreenView) and app chrome
   state/      GPUI entities holding app state, and all async orchestration
@@ -43,27 +44,27 @@ crates/
 Dependency direction is strict. Do not create a back edge:
 
 ```
-sonora → views → state → logic → lyrics → music → sound
-         sonora → providers → engine → music, sound
-         sonora → musicat → identity, music
-         sonora → identity → instance
-         sonora → cli
-         sonora → lyric-sources → lyrics
-         providers, state, views → lyrics
-         state → artwork → music
-         state, views → scrobble → music
-         state, local → storage
-         state → webview
-         all ui-side crates → ui, router, input → ui → gpui
-         every ui-side crate → i18n, icons → gpui
-         every crate that names a folder, the pipe or the keychain → instance (no dependencies)
+desktop → views → state → logic → lyrics → music → sound
+          desktop → providers → engine → music, sound
+          desktop → musicat → identity, music
+          desktop → identity → instance
+          desktop → cli
+          desktop → lyric-sources → lyrics
+          providers, state, views → lyrics
+          state → artwork → music
+          state, views → scrobble → music
+          state, local → storage
+          state → webview
+          all ui-side crates → ui, router, input → ui → gpui
+          every ui-side crate → i18n, icons → gpui
+          every crate that names a folder, the pipe or the keychain → instance (no dependencies)
 ```
 
 - `state` and `views` see only the traits and models of `music`, never a provider crate, so a
-  change to a provider rebuilds that provider and `sonora` alone. Only `sonora/src/main.rs` names
+  change to a provider rebuilds that provider and `desktop` alone. Only `desktop/src/main.rs` names
   a concrete provider. Scrobbling, lyrics and cover lookup are not providers, so `state` and
   `views` reach them as the `scrobble`, `lyrics` and `artwork` crates.
-- A provider never depends on another provider. For example, `sonora` passes a guest
+- A provider never depends on another provider. For example, `desktop` passes a guest
   YouTube Music session to `musicat` through the shared `ProviderSession` type. Put shared
   code in `music`, in `lyrics` when it reads or ranks lyrics, or in `sound` for the sound path.
 - `music` never depends on `gpui`. `ui` never knows about `music`, `state` or playback. Widgets
@@ -174,8 +175,8 @@ sonora → views → state → logic → lyrics → music → sound
 
 ```sh
 nix develop                    # or direnv allow
-cargo run --locked --package sonora
-RUSTC_WRAPPER= dx serve --hot-patch --package sonora --features hot-reload   # hot reload
+cargo run --locked --package musicat-desktop
+RUSTC_WRAPPER= dx serve --hot-patch --package musicat-desktop --features hot-reload   # hot reload
 cargo fmt
 cargo check --workspace
 cargo test --workspace
@@ -237,7 +238,7 @@ is never committed.
 
 Conventional Commits: `type(scope): description`, imperative, lowercase, no trailing period, no
 body. Scopes in use: `views`, `ui`, `music`, `state`, `playback`, `player`, `settings`, `router`,
-`local`, `sonora`, `nix`.
+`local`, `desktop`, `nix`.
 
 ## Pull requests
 

@@ -22,7 +22,7 @@
 Run this command from the repository root.
 
 ```sh
-cargo run --locked --release --package sonora
+cargo run --locked --release --package musicat-desktop
 ```
 
 If your account disappears after an update, **check for offline downloads or an

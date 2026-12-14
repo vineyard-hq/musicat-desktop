@@ -1,6 +1,6 @@
 param(
     [string]$Version = "0.0.0",
-    [string]$Executable = "target/release/sonora.exe",
+    [string]$Executable = "target/release/musicat.exe",
     [string]$Output = "dist",
     [string]$Setup = "Musicat-Setup",
     [string]$Arch = "x64compatible",
@@ -32,7 +32,7 @@ $env:SONORA_DIST = (Resolve-Path $outputPath).Path
 if (-not $env:SONORA_SETUP) { $env:SONORA_SETUP = $Setup }
 if (-not $env:SONORA_ARCH) { $env:SONORA_ARCH = $Arch }
 
-# A local build names its commit in sonora-build.json, so Settings shows which build is
+# A local build names its commit in musicat-build.json, so Settings shows which build is
 # installed even though every build carries the same version. CI writes its own metadata.
 if (-not $env:SONORA_BUILD_METADATA) {
     if (-not $Commit) {
@@ -42,7 +42,7 @@ if (-not $env:SONORA_BUILD_METADATA) {
             Write-Warning "the checkout has uncommitted changes; the installer names $Commit anyway"
         }
     }
-    $metadata = Join-Path $env:SONORA_DIST "sonora-build.json"
+    $metadata = Join-Path $env:SONORA_DIST "musicat-build.json"
     [ordered]@{ version = $env:SONORA_VERSION; channel = "stable"; commit = $Commit } |
         ConvertTo-Json -Compress |
         Set-Content -Path $metadata -Encoding utf8NoBOM -NoNewline
