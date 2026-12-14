@@ -160,9 +160,9 @@ pub(crate) fn panel_item_content_kind(item: &Value, video_id: Option<&str>) -> C
 
 /// Whether a parsed row plays one of the listener's uploads. YouTube credits an upload to pages
 /// under a privately owned browse id and `ytmusic` files the upload itself as a video. On a list
-/// row `ytmusic` keeps such an id only through its plain artist fallback, since its album parse
-/// keeps `MPR` ids alone, so an upload credited only on the album column stays unknown. A row
-/// `ytmusic` already swapped for a catalogue song plays that song instead, so it no longer counts.
+/// row `ytmusic` keeps such an id on the album, and on an artist only through its plain artist
+/// fallback, so either column is enough. A row `ytmusic` already swapped for a catalogue song
+/// plays that song instead, so it no longer counts.
 pub(crate) fn uploaded(source: &ytmusic::Track) -> bool {
     source.is_video()
         && source
