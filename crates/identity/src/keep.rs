@@ -382,22 +382,10 @@ mod tests {
     /// replacing each other's.
     #[test]
     fn a_test_instance_keeps_one_sign_in_for_each_service() {
-        let own = entry_name(
-            "musicat-prototype",
-            true,
-            "https://a",
-            "client",
-            "https://api",
-        );
-        assert_eq!(own, "musicat-prototype://musicat-account");
+        let own = entry_name("own", true, "https://a", "client", "https://api");
+        assert_eq!(own, "own://musicat-account");
         assert_eq!(
-            entry_name(
-                "musicat-prototype",
-                true,
-                "https://b",
-                "other",
-                "https://api"
-            ),
+            entry_name("own", true, "https://b", "other", "https://api"),
             own
         );
 
