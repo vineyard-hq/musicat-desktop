@@ -1238,10 +1238,10 @@ impl TableSource for TrackSource {
         Some(id.into())
     }
 
+    /// The row's pin while drawing, without its move origin: that scans the whole playlist for
+    /// duplicates, so only [`Self::drag_pin`] attaches it once a drag starts.
     fn pin(&self, row: usize, cx: &App) -> Option<Pin> {
-        let tracks = self.tracks(cx);
-        let track = tracks.get(row)?;
-        Some(crate::shared::pins::track_pin(track)?.origin(self.origin_tag(track, tracks, cx)))
+        crate::shared::pins::track_pin(self.tracks(cx).get(row)?)
     }
 
     fn drag_pin(&self, row: usize, cx: &App) -> Option<Pin> {
