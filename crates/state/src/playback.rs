@@ -4094,7 +4094,7 @@ impl Playback {
                         if this.track.is_none() && this.queue.read(cx).has_next() {
                             this.follow_station(cx);
                         } else if this.topping.is_none() {
-                            this.stranded(cx);
+                            this.station_gave_up(cx);
                         }
                     }
                     RecommendationTarget::Segue => {
@@ -4562,7 +4562,7 @@ impl Playback {
                     }
                 }
                 if this.station.is_none() && this.classification.is_none() {
-                    this.stranded(cx);
+                    this.station_gave_up(cx);
                 }
             },
             cx,
@@ -4596,12 +4596,13 @@ impl Playback {
         }));
     }
 
-    /// Hands an ended queue on once the station's retries stop covering it. A pause asked for
-    /// while it waited, by the listener or a sleep timer, ends the queue rather than letting
-    /// autoplay start something new, as a sleep timer does when it ends.
+    /// Hands an ended queue on once the station stops covering it, whether its retries ran out,
+    /// a page failed or it ran dry. A pause asked for while it waited, by the listener or a sleep
+    /// timer, ends the queue rather than letting autoplay start something new, as a sleep timer
+    /// does when it ends, and ends it whatever repeat was set to meanwhile so Play can restart it.
     fn station_gave_up(&mut self, cx: &mut Context<Self>) {
         match self.intent {
-            Intent::Pause => self.finish_queue(cx),
+            Intent::Pause => self.finish_exhausted(cx),
             Intent::Play => self.stranded(cx),
         }
     }
