@@ -282,6 +282,14 @@ pub struct LibraryView {
 }
 
 impl LibraryView {
+    /// The scrollbar of the page `tab` shows, whose place Back and Forward keep.
+    pub(crate) fn page_bar(&self, tab: LibraryTab) -> Entity<Scrollbar> {
+        match self.mode_of(tab.into()) {
+            Mode::List => self.scrollbar.clone(),
+            Mode::Grid => self.card_scrollbar.clone(),
+        }
+    }
+
     /// Starts the page at the top when navigation returns to it.
     pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
         for table in self.tables() {
@@ -1478,9 +1486,14 @@ impl LibraryView {
     }
 
     fn mode(&self) -> Mode {
-        match self.section.listing() {
+        self.mode_of(self.section)
+    }
+
+    /// How `section` lays out its items, as a list or as cards.
+    fn mode_of(&self, section: Section) -> Mode {
+        match section.listing() {
             true => Mode::List,
-            false => self.views[self.section.slot()],
+            false => self.views[section.slot()],
         }
     }
 

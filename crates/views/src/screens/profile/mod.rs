@@ -157,6 +157,11 @@ impl ProfileView {
         }
     }
 
+    /// The scrollbar of the page, whose place Back and Forward keep.
+    pub(crate) fn page_bar(&self) -> Entity<Scrollbar> {
+        self.scrollbar.clone()
+    }
+
     /// Readies the page for a visit, asking for the history again so its plays are current. A
     /// visit from another page, `arrived`, also starts with no editor, chooser, menu or Customize
     /// left open from before and resets scroll. Refreshing the page in place preserves all of them.

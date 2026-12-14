@@ -339,6 +339,15 @@ pub(crate) struct SearchView {
 }
 
 impl SearchView {
+    /// The scrollbar of what the page shows, the results or the genre browser, whose place Back
+    /// and Forward keep.
+    pub(crate) fn page_bar(&self, cx: &App) -> Entity<Scrollbar> {
+        match self.query(cx).is_empty() {
+            true => self.browsing.clone(),
+            false => self.results.clone(),
+        }
+    }
+
     /// Starts the page at the top when navigation returns to it.
     pub(crate) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
         self.cursor = None;
