@@ -118,6 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Starting an album or playlist that cannot play now leaves the current song and queue alone.
 - Removing a song from the queue no longer drops a replayed song from the order shuffle returns to.
 - SoundCloud songs start sooner, sets with many removed songs still open, and seeking in a SoundCloud song no longer stops it with an error.
+- Pausing or seeking right after skipping a song on a YouTube Music cast screen now applies to the new song.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
