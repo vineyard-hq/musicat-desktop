@@ -1036,7 +1036,7 @@ impl Listening {
     }
 
     /// Makes the hand queue here the one `upcoming` holds, keeping the collection that plays
-    /// here, for a room that plays nothing and so has no collection to follow.
+    /// here when the room is idle or its current song cannot play here.
     fn keep_edits(&mut self, upcoming: Vec<(Track, bool)>, cx: &mut Context<Self>) {
         let context: Vec<(Track, bool)> = self
             .queue
@@ -1380,6 +1380,7 @@ impl Listening {
         let upcoming = ids(&next);
         let shown = upcoming_ids(queue.read(cx));
         let playing = state.playing;
+        let mut refused = false;
         self.playback.update(cx, |playback, cx| {
             playback.locally(cx, |playback, cx| {
                 if current.as_ref() != Some(&id) {
@@ -1402,6 +1403,8 @@ impl Listening {
                         |(_, cx)| share(cx),
                     ) {
                         log::info!("listening: playing {id} from {at:?} for the session");
+                    } else {
+                        refused = true;
                     }
                     return;
                 }
@@ -1424,6 +1427,11 @@ impl Listening {
                 }
             })
         });
+        // A refused switch leaves the old queue untouched. Apply just the rebased hand queue
+        // before recording the baseline, or the next publish could remove another member's edits.
+        if refused && self.rebased.is_some() {
+            self.keep_edits(state.upcoming, cx);
+        }
         // Record the resulting local playback, including unchanged playback after a refused
         // switch, so the next position tick does not send the old song back.
         self.deferred = None;
