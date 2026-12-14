@@ -462,8 +462,14 @@ impl Picked {
     /// Whether clearing the search history of `scope` drops this pick. An account's clear also
     /// takes the provider's unscoped picks from an older build, which no account is ever shown.
     fn cleared_by(&self, scope: &PinScope) -> bool {
-        self.belongs_to(scope)
-            || (self.slug == scope.slug && self.account.is_none() && scope.account.is_some())
+        self.belongs_to(scope) || self.hidden_by(scope)
+    }
+
+    /// Whether this is an unscoped pick from an older build of a provider that `scope` shows to
+    /// one account at a time. Such a provider is always scoped by account, so no scope can ever
+    /// show the pick again.
+    fn hidden_by(&self, scope: &PinScope) -> bool {
+        self.slug == scope.slug && self.account.is_none() && scope.account.is_some()
     }
 }
 
@@ -2878,6 +2884,15 @@ impl AppSettings {
         }
     }
 
+    /// Drops the unscoped picks an older build saved for the provider of the account `scope`,
+    /// which no scope can show any more. Saves quietly, and only when any went.
+    pub(crate) fn drop_hidden_picks(&mut self, scope: &PinScope, cx: &mut Context<Self>) {
+        if drop_hidden_picks(&mut self.state.picks, scope) {
+            log::info!("settings: search picks saved with no account were let go");
+            self.save_state_quietly(cx);
+        }
+    }
+
     /// Rewrites the pins of `scopes` into `order`, leaving another provider's or account's pins
     /// in their slots. Nothing happens unless `order` holds exactly the pins already there.
     pub(crate) fn rearrange(&mut self, order: &[Pin], scopes: &[PinScope], cx: &mut Context<Self>) {
@@ -4200,6 +4215,13 @@ fn clear_picks(picks: &mut Vec<Picked>, scopes: &[PinScope]) -> bool {
     picks.len() != kept
 }
 
+/// Drops the picks that `scope` hides for good, returning whether any were removed.
+fn drop_hidden_picks(picks: &mut Vec<Picked>, scope: &PinScope) -> bool {
+    let kept = picks.len();
+    picks.retain(|picked| !picked.hidden_by(scope));
+    picks.len() != kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5407,5 +5429,45 @@ mod tests {
             .map(|picked| (picked.slug.as_str(), picked.account.as_deref()))
             .collect();
         assert_eq!(left, [("musicat-account", Some("b")), ("youtube", None)]);
+    }
+
+    #[test]
+    fn an_account_signing_in_lets_go_only_the_unscoped_picks_no_scope_shows() {
+        let pick = |slug: &str, account: Option<&str>| Picked {
+            account: account.map(str::to_owned),
+            slug: slug.to_owned(),
+            hit: Hit::Artist(crate::ArtistHit {
+                name: String::from("Artist"),
+                id: Some(music::ItemId::provider("artist")),
+                cover: None,
+                saved: 0,
+            }),
+        };
+        let mut history = vec![
+            pick("musicat-account", None),
+            pick("musicat-account", Some("b")),
+            pick("youtube", None),
+            pick("local", None),
+        ];
+        assert!(!drop_hidden_picks(
+            &mut history,
+            &PinScope::provider("youtube")
+        ));
+        assert!(drop_hidden_picks(
+            &mut history,
+            &PinScope::account("musicat-account", "a")
+        ));
+        let left: Vec<_> = history
+            .iter()
+            .map(|picked| (picked.slug.as_str(), picked.account.as_deref()))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                ("musicat-account", Some("b")),
+                ("youtube", None),
+                ("local", None)
+            ]
+        );
     }
 }
