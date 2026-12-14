@@ -233,6 +233,14 @@ pub struct Session {
     /// one the user started, so its end is reported, and an automatic rescan that cancels it
     /// takes the depth and the report over.
     scan_depth: ScanDepth,
+    /// The watch over `watched_folders`, which rescans once other apps changed files in them.
+    folder_watch: Option<Task<()>>,
+    watched_folders: Vec<PathBuf>,
+    /// Whether the local folders changed during a scan, so one more follows it.
+    folders_changed: bool,
+    /// Whether the scan about to start is one a folder change asked for. It says nothing when it
+    /// ends, and posts its warning again only when what it found wrong changed.
+    watched_scan: bool,
     watch: Option<Task<()>>,
     reconnect: Option<Task<()>>,
     reconnecting: bool,
@@ -323,6 +331,10 @@ impl Session {
             local_warning: None,
             scanning: false,
             scan_depth: ScanDepth::Quick,
+            folder_watch: None,
+            watched_folders: Vec::new(),
+            folders_changed: false,
+            watched_scan: false,
             watch: None,
             reconnect: None,
             reconnecting: false,
@@ -2022,13 +2034,17 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         let ticket = music::progress::reserve();
-        if let Some(warning) = self.local_warning.take() {
+        let watched = std::mem::take(&mut self.watched_scan);
+        // this scan reads whatever changed before it starts
+        self.folders_changed = false;
+        if !watched && let Some(warning) = self.local_warning.take() {
             Toasts::close(warning, cx);
         }
         self.local_revision = self.local_revision.wrapping_add(1);
         let revision = self.local_revision;
         self.local_task = None;
         self.local_folders = folders.clone();
+        self.watch_local_folders(cx);
         self.settings.update(cx, |settings, cx| {
             settings.set_local_folders(folders.clone(), cx)
         });
@@ -2082,8 +2098,12 @@ impl Session {
                     Ok((session, tracks, report)) => {
                         let songs = tracks.len();
                         this.local_tracks = tracks;
+                        let told = watched && this.local_report.issues == report.issues;
                         this.local_report = report;
-                        if !this.local_report.issues.is_empty() {
+                        if !told && let Some(warning) = this.local_warning.take() {
+                            Toasts::close(warning, cx);
+                        }
+                        if !told && !this.local_report.issues.is_empty() {
                             for issue in &this.local_report.issues {
                                 log::warn!("session: local scan: {issue}");
                             }
@@ -2116,6 +2136,9 @@ impl Session {
                     }
                     Err(error) => {
                         log::warn!("session: cannot update local music folders: {error:#}");
+                        if let Some(warning) = this.local_warning.take() {
+                            Toasts::close(warning, cx);
+                        }
                         this.local_warning = Some(Toasts::post(
                             Toast::new(Outcome::Failed, "toast-scan-failed")
                                 .detail(format!("{error:#}")),
@@ -2124,9 +2147,61 @@ impl Session {
                         cx.notify();
                     }
                 }
+                if this.folders_changed {
+                    let session = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        session
+                            .update(cx, |this, cx| this.local_folders_changed(cx))
+                            .ok();
+                    });
+                }
             })
             .ok();
         }));
+    }
+
+    /// Watches the local folders for files other apps add, rename, retag or delete. The watch
+    /// starts again only when the folder list changed, and stops once there are no folders.
+    fn watch_local_folders(&mut self, cx: &mut Context<Self>) {
+        if self.watched_folders == self.local_folders {
+            return;
+        }
+        self.watched_folders = self.local_folders.clone();
+        self.folder_watch = None;
+        let Some(watcher) = self.local_provider.folder_watcher() else {
+            return;
+        };
+        if self.local_folders.is_empty() {
+            return;
+        }
+        let folders = self.local_folders.clone();
+        // setting a watch up may walk every folder
+        let start = self.io.spawn_blocking(move || watcher.watch(&folders));
+        self.folder_watch = Some(cx.spawn(async move |this, cx| {
+            let Ok(mut watch) = start.await else {
+                return;
+            };
+            while watch.changed.recv().await.is_some() {
+                if this
+                    .update(cx, |this, cx| this.local_folders_changed(cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Rescans after files changed in the local folders. A scan under way is left to finish and
+    /// one more follows it, so a busy folder never keeps a scan from ending.
+    fn local_folders_changed(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            self.folders_changed = true;
+            return;
+        }
+        log::info!("session: files changed in the local folders, rescanning");
+        self.watched_scan = true;
+        self.rescan_local(ScanDepth::Refresh, cx);
     }
 
     /// Whether a local scan is under way right now.

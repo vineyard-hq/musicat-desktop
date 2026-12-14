@@ -11,6 +11,7 @@ mod remote;
 mod scan;
 mod store;
 mod tags;
+mod watch;
 mod wire;
 
 use std::path::{Path, PathBuf};
@@ -145,6 +146,10 @@ impl MusicProvider for LocalProvider {
 
     fn playback_factory(&self) -> Option<Arc<dyn PlaybackFactory>> {
         Some(playback::factory())
+    }
+
+    fn folder_watcher(&self) -> Option<Arc<dyn music::watch::FolderWatcher>> {
+        Some(Arc::new(watch::Watcher))
     }
 
     fn track_from_path(&self, path: &Path) -> Option<Track> {
