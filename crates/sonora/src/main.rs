@@ -247,6 +247,7 @@ fn main() -> ExitCode {
         // A cold launch with files or links goes through the same batch a hot hand-off uses, now
         // that state exists to open them into. A link waits there for its provider to sign in.
         cx.subscribe(
+        assets::Assets.load_late_fonts(cx);
             &Sonora::global(cx).links.clone(),
             |_, opened: &Opened, cx| {
                 if let Some(destination) = destination(&opened.0) {
