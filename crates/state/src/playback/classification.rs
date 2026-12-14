@@ -18,6 +18,9 @@ const MAX_ATTEMPTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Overall time budget across initial classification and pending polls.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long before a page's whole deadline the online lookup stops, leaving time to reconcile
+/// with the cache and hand back the songs already confirmed.
+const RECONCILE_MARGIN: Duration = Duration::from_millis(750);
 /// Base delay before polling still-pending ids; scales linearly with the attempt number.
 const POLL_DELAY: Duration = Duration::from_millis(400);
 /// Maximum number of cached track classifications retained on disk.
@@ -56,6 +59,8 @@ struct Policy {
     poll_delay: Duration,
     cache_max_entries: usize,
     cache_max_bytes: usize,
+    /// When the online lookup stops at the latest, however much of `total_timeout` is left.
+    deadline: Option<Instant>,
 }
 
 impl Policy {
@@ -67,7 +72,26 @@ impl Policy {
         poll_delay: POLL_DELAY,
         cache_max_entries: CACHE_MAX_ENTRIES,
         cache_max_bytes: CACHE_MAX_BYTES,
+        deadline: None,
     };
+
+    /// The default bounds, with the online lookup stopped early enough that a page due back by
+    /// `due` still reconciles in time.
+    fn due(due: Option<Instant>) -> Self {
+        Self {
+            deadline: due.map(|due| due - RECONCILE_MARGIN),
+            ..Self::DEFAULT
+        }
+    }
+}
+
+/// What classifying a page found: its candidates confirmed as songs, and whether any candidate
+/// that could be asked about was left without a verdict. An empty page that is `unanswered` says
+/// nothing about videos; the lookup failed, timed out or could not be trusted.
+#[derive(Debug)]
+pub(super) struct Resolved {
+    pub(super) songs: Vec<Track>,
+    pub(super) unanswered: bool,
 }
 
 /// Monotonic microsecond clock that never moves backward when the system wall clock steps back.
@@ -216,13 +240,26 @@ impl Writer {
 static WRITER: std::sync::LazyLock<Writer> =
     std::sync::LazyLock::new(|| Writer::new(Cache::standard()));
 
-/// Reuse the same candidates locally if the listener revokes online consent mid-page.
+/// Reuse the same candidates locally if the listener revokes online consent mid-page. With a
+/// `wait`, the whole page, cache work included, gives up after it as unanswered.
 pub(super) async fn resolve(
     service: Option<Arc<dyn TrackClassification>>,
     candidates: Vec<Track>,
     stop_online: tokio::sync::watch::Receiver<()>,
-) -> Vec<Track> {
-    WRITER.resolve_page(service, candidates, stop_online).await
+    wait: Option<Duration>,
+) -> Resolved {
+    let due = wait.map(|wait| Instant::now() + wait);
+    let page = WRITER.resolve_page(service, candidates, stop_online, Policy::due(due));
+    let Some(due) = due else {
+        return page.await;
+    };
+    // Only a cache too slow to reconcile in the margin reaches this; nothing is known then.
+    tokio::time::timeout_at(due.into(), page)
+        .await
+        .unwrap_or(Resolved {
+            songs: Vec::new(),
+            unanswered: true,
+        })
 }
 
 /// Queue explicit observations in order without awaiting a SQLite write.
@@ -248,15 +285,24 @@ impl Writer {
         service: Option<Arc<dyn TrackClassification>>,
         candidates: Vec<Track>,
         mut stop_online: tokio::sync::watch::Receiver<()>,
-    ) -> Vec<Track> {
+        policy: Policy,
+    ) -> Resolved {
         let observations = self.observed.subscribe();
         let flushed = self.flush().await.unwrap_or_default();
-        let lookup = resolve_flushed(self.cache.clone(), service, candidates.clone(), flushed);
+        let lookup = resolve_flushed(
+            self.cache.clone(),
+            service,
+            candidates.clone(),
+            flushed,
+            policy,
+        );
         let result = tokio::select! {
             biased;
             _ = stop_online.changed() => None,
             songs = lookup => Some(songs),
         };
+        // A lookup that failed stays failed through the reread below, which asks no one.
+        let failed = result.as_ref().is_some_and(|songs| songs.unanswered);
         if let Some(songs) = result.and_then(|songs| stable_songs(&observations, songs)) {
             return songs;
         }
@@ -264,8 +310,14 @@ impl Writer {
         // Read the committed winners without issuing any more online requests.
         let observations = self.observed.subscribe();
         let flushed = self.flush().await.unwrap_or_default();
-        let songs = resolve_flushed(self.cache.clone(), None, candidates, flushed).await;
-        stable_songs(&observations, songs).unwrap_or_default()
+        let songs = resolve_flushed(self.cache.clone(), None, candidates, flushed, policy).await;
+        // Still moving after a retry: no verdict of this page can be trusted.
+        let mut resolved = stable_songs(&observations, songs).unwrap_or(Resolved {
+            songs: Vec::new(),
+            unanswered: true,
+        });
+        resolved.unanswered |= failed;
+        resolved
     }
 }
 
@@ -275,18 +327,22 @@ async fn resolve_flushed(
     service: Option<Arc<dyn TrackClassification>>,
     candidates: Vec<Track>,
     flushed: Flushed,
-) -> Vec<Track> {
+    policy: Policy,
+) -> Resolved {
     let candidates = with_unsaved(candidates, &flushed.unsaved);
     match flushed.stale {
-        false => resolve_in(cache, service, candidates, Policy::DEFAULT).await,
+        false => resolve_in(cache, service, candidates, policy).await,
         true => {
             resolve_with(
                 cache,
                 service,
                 candidates,
-                Policy::DEFAULT,
+                policy,
                 |floor| CLOCK.now_at_least(floor),
-                |_, _| async { Ok(HashMap::new()) },
+                // A disk the flush left stale cannot answer, which counts as a failed read.
+                |_, _| async {
+                    anyhow::bail!("the cache holds verdicts a reset should have removed")
+                },
             )
             .await
         }
@@ -317,8 +373,8 @@ fn with_unsaved(mut candidates: Vec<Track>, unsaved: &[(TrackId, Verdict)]) -> V
 /// retry the caller leaves the page unresolved instead of looping on writes.
 fn stable_songs(
     observations: &tokio::sync::watch::Receiver<()>,
-    songs: Vec<Track>,
-) -> Option<Vec<Track>> {
+    songs: Resolved,
+) -> Option<Resolved> {
     (!observations.has_changed().unwrap_or(true)).then_some(songs)
 }
 
@@ -327,7 +383,7 @@ async fn resolve_in(
     service: Option<Arc<dyn TrackClassification>>,
     candidates: Vec<Track>,
     policy: Policy,
-) -> Vec<Track> {
+) -> Resolved {
     resolve_with(
         cache,
         service,
@@ -346,7 +402,7 @@ async fn resolve_with<C, R, Fut>(
     policy: Policy,
     now: C,
     read: R,
-) -> Vec<Track>
+) -> Resolved
 where
     C: FnOnce(i64) -> i64,
     R: Fn(Cache, Vec<TrackId>) -> Fut,
@@ -363,7 +419,10 @@ where
         }
     }
     if unique.is_empty() {
-        return Vec::new();
+        return Resolved {
+            songs: Vec::new(),
+            unanswered: false,
+        };
     }
 
     let mut verdicts = HashMap::new();
@@ -391,10 +450,15 @@ where
         false => None,
     };
 
-    if !lookup_ids.is_empty()
-        && let Ok(cached) = read(cache.clone(), lookup_ids.clone()).await
-    {
-        verdicts.extend(cached);
+    // Only a lookup that was tried and failed leaves a page unanswered. With no service, a
+    // candidate the cache does not know simply has no verdict, as on a provider that never
+    // classifies.
+    let mut read_failed = false;
+    if !lookup_ids.is_empty() {
+        match read(cache.clone(), lookup_ids.clone()).await {
+            Ok(cached) => verdicts.extend(cached),
+            Err(_) => read_failed = true,
+        }
     }
 
     // Every candidate keeps its explicit or cached verdict. Only the closest ones are asked
@@ -406,12 +470,15 @@ where
         .cloned()
         .collect();
 
+    let mut asked = Vec::new();
     if !pending.is_empty()
         && let (Some(service), Some(started)) = (service, started)
     {
+        asked = pending.clone();
         let mut pending_set: HashSet<TrackId> = pending.iter().cloned().collect();
         let mut unsaved = Vec::new();
-        let deadline = Instant::now() + policy.total_timeout;
+        let limit = Instant::now() + policy.total_timeout;
+        let deadline = policy.deadline.map_or(limit, |due| due.min(limit));
 
         for attempt in 0..policy.max_attempts {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -458,8 +525,9 @@ where
         for id in &lookup_ids {
             verdicts.remove(id);
         }
-        if let Ok(refreshed) = read(cache, lookup_ids).await {
-            verdicts.extend(refreshed);
+        match read(cache, lookup_ids.clone()).await {
+            Ok(refreshed) => verdicts.extend(refreshed),
+            Err(_) => read_failed = true,
         }
         // A verdict the cache holds now was written after the lookup began and wins.
         // Otherwise an answer the cache refused still counts for this page.
@@ -468,7 +536,8 @@ where
         }
     }
 
-    unique
+    let unanswered = read_failed || asked.iter().any(|id| !verdicts.contains_key(id));
+    let songs = unique
         .into_iter()
         .filter_map(|(id, mut track)| {
             (verdicts.get(&id) == Some(&Verdict::Song)).then(|| {
@@ -476,7 +545,8 @@ where
                 track
             })
         })
-        .collect()
+        .collect();
+    Resolved { songs, unanswered }
 }
 
 #[cfg(test)]
@@ -732,7 +802,7 @@ mod tests {
             fast_policy(),
         )
         .await;
-        assert_eq!(track_ids(&songs), ["race"]);
+        assert_eq!(track_ids(&songs.songs), ["race"]);
         assert!(stable_songs(&observations, songs).is_none());
         drop(guard);
         assert_eq!(writer.flush().await, Some(Flushed::default()));
@@ -754,8 +824,14 @@ mod tests {
         let (_stop, changes) = tokio::sync::watch::channel(());
         assert!(
             writer
-                .resolve_page(None, vec![track("cached", ContentKind::Unknown)], changes)
+                .resolve_page(
+                    None,
+                    vec![track("cached", ContentKind::Unknown)],
+                    changes,
+                    Policy::DEFAULT,
+                )
                 .await
+                .songs
                 .is_empty()
         );
         db.execute_batch("DROP TRIGGER fail_write").unwrap();
@@ -797,8 +873,10 @@ mod tests {
                     track("online", ContentKind::Unknown),
                 ],
                 changes,
+                Policy::DEFAULT,
             )
-            .await;
+            .await
+            .songs;
         assert_eq!(track_ids(&songs), ["cached", "buffered", "online"]);
     }
 
@@ -825,8 +903,14 @@ mod tests {
         writer.enqueue(&newer);
         let (_stop, changes) = tokio::sync::watch::channel(());
         let songs = writer
-            .resolve_page(None, vec![track("evicted", ContentKind::Unknown)], changes)
-            .await;
+            .resolve_page(
+                None,
+                vec![track("evicted", ContentKind::Unknown)],
+                changes,
+                Policy::DEFAULT,
+            )
+            .await
+            .songs;
         assert!(songs.is_empty());
     }
 
@@ -877,8 +961,10 @@ mod tests {
                         track("pending", ContentKind::Unknown),
                     ],
                     changes,
+                    Policy::DEFAULT,
                 )
                 .await
+                .songs
         });
         tokio::time::timeout(Duration::from_secs(3), started.notified())
             .await
@@ -926,7 +1012,8 @@ mod tests {
             candidates.clone(),
             fast_policy(),
         )
-        .await;
+        .await
+        .songs;
 
         let calls = service.recorded_calls();
         assert_eq!(calls.len(), 1);
@@ -947,8 +1034,62 @@ mod tests {
         );
 
         // Cached verdicts satisfy a subsequent resolve with no network service.
-        let from_cache = resolve_in(cache, None, candidates, fast_policy()).await;
+        let from_cache = resolve_in(cache, None, candidates, fast_policy())
+            .await
+            .songs;
         assert_eq!(track_ids(&from_cache), expected);
+    }
+
+    #[tokio::test]
+    async fn only_a_lookup_that_failed_leaves_a_page_unanswered() {
+        let (_dir, cache) = temp_cache();
+        let page = || vec![track("a", ContentKind::Unknown)];
+        // A provider without classification has nothing to ask: no verdict, but no outage.
+        let unclassified = resolve_in(cache.clone(), None, page(), fast_policy()).await;
+        assert!(unclassified.songs.is_empty() && !unclassified.unanswered);
+        let failing = Arc::new(ScriptedClassifier::new(vec![Err(anyhow::anyhow!("503"))]));
+        let outage = resolve_in(cache.clone(), Some(failing), page(), fast_policy()).await;
+        assert!(outage.songs.is_empty() && outage.unanswered);
+        let videos = Arc::new(ScriptedClassifier::new(vec![Ok(vec![(
+            TrackId::Provider("a".to_owned()),
+            ContentKind::Video,
+        )])]));
+        let answered = resolve_in(cache, Some(videos), page(), fast_policy()).await;
+        assert!(answered.songs.is_empty() && !answered.unanswered);
+    }
+
+    #[tokio::test]
+    async fn a_page_due_soon_keeps_its_confirmed_songs_while_the_lookup_hangs() {
+        let (_dir, cache) = temp_cache();
+        remember_in(
+            cache.clone(),
+            &[track("known", ContentKind::Song)],
+            fast_policy(),
+        )
+        .await;
+        let hanging: Arc<dyn TrackClassification> = Arc::new(HangingClassifier {
+            started: Arc::new(Notify::new()),
+            dropped: Arc::new(AtomicBool::new(false)),
+        });
+        // The lookup's own budget is long; the page is due back first.
+        let policy = Policy {
+            request_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(10),
+            deadline: Some(Instant::now() + Duration::from_millis(200)),
+            ..fast_policy()
+        };
+        let page = vec![
+            track("known", ContentKind::Unknown),
+            track("slow", ContentKind::Unknown),
+        ];
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(3),
+            resolve_in(cache, Some(hanging), page, policy),
+        )
+        .await
+        .expect("the lookup stops at the page's deadline");
+        assert_eq!(track_ids(&resolved.songs), ["known"]);
+        assert!(resolved.unanswered);
     }
 
     #[tokio::test]
@@ -965,7 +1106,9 @@ mod tests {
             Ok(Vec::new()),
         ]));
 
-        let resolved = resolve_in(cache, Some(service.clone()), candidates, fast_policy()).await;
+        let resolved = resolve_in(cache, Some(service.clone()), candidates, fast_policy())
+            .await
+            .songs;
         assert_eq!(track_ids(&resolved), vec!["a", "b"]);
 
         let calls = service.recorded_calls();
@@ -1000,7 +1143,9 @@ mod tests {
             Err(anyhow::anyhow!("transient failure")),
         ]));
 
-        let resolved = resolve_in(cache.clone(), Some(service), candidates, fast_policy()).await;
+        let resolved = resolve_in(cache.clone(), Some(service), candidates, fast_policy())
+            .await
+            .songs;
         assert_eq!(track_ids(&resolved), vec!["a"]);
 
         // Dropping an in-flight resolve immediately drops the underlying classify future.
@@ -1061,7 +1206,7 @@ mod tests {
             track("d", ContentKind::Unknown),
             track("e", ContentKind::Unknown),
         ];
-        let resolved = resolve_in(cache, None, candidates, policy).await;
+        let resolved = resolve_in(cache, None, candidates, policy).await.songs;
         assert_eq!(track_ids(&resolved), vec!["a"]);
     }
 
@@ -1108,7 +1253,7 @@ mod tests {
         remember_in(cache.clone(), &[track("raced", ContentKind::Video)], policy).await;
         release.notify_one();
 
-        let resolved = handle.await.expect("resolve task");
+        let resolved = handle.await.expect("resolve task").songs;
         assert_eq!(track_ids(&resolved), vec!["explicit_song"]);
 
         // Persistent cache still reflects the newer explicit Video verdict.
@@ -1118,7 +1263,8 @@ mod tests {
             vec![track("raced", ContentKind::Unknown)],
             policy,
         )
-        .await;
+        .await
+        .songs;
         assert!(from_cache.is_empty());
     }
 
@@ -1160,7 +1306,9 @@ mod tests {
             ContentKind::Song,
         )])]));
 
-        let resolved = resolve_in(cache, Some(service.clone()), candidates, fast_policy()).await;
+        let resolved = resolve_in(cache, Some(service.clone()), candidates, fast_policy())
+            .await
+            .songs;
         assert_eq!(
             service.recorded_calls(),
             vec![vec![TrackId::Provider("unknown_provider".to_owned())]]
@@ -1237,7 +1385,7 @@ mod tests {
         .await;
         release.notify_one();
 
-        let resolved = handle.await.expect("resolve task");
+        let resolved = handle.await.expect("resolve task").songs;
         assert_eq!(track_ids(&resolved), vec!["explicit_song"]);
 
         let from_cache = resolve_in(
@@ -1249,7 +1397,8 @@ mod tests {
             ],
             policy,
         )
-        .await;
+        .await
+        .songs;
         assert!(from_cache.is_empty());
     }
 
@@ -1300,7 +1449,8 @@ mod tests {
             vec![track("future_song", ContentKind::Unknown)],
             policy,
         )
-        .await;
+        .await
+        .songs;
         assert!(after_override.is_empty());
 
         // Simulate a backward wall-clock jump while a resolve is in flight.
@@ -1337,7 +1487,7 @@ mod tests {
         .await;
         release.notify_one();
 
-        let resolved = handle.await.expect("resolve task");
+        let resolved = handle.await.expect("resolve task").songs;
         assert!(resolved.is_empty());
 
         let from_cache = resolve_in(
@@ -1346,7 +1496,8 @@ mod tests {
             vec![track("raced", ContentKind::Unknown)],
             policy,
         )
-        .await;
+        .await
+        .songs;
         assert!(from_cache.is_empty());
     }
 
@@ -1388,7 +1539,8 @@ mod tests {
             move |floor| song_clock.advance(1_000_000_i64.max(floor)),
             load_verdicts,
         )
-        .await;
+        .await
+        .songs;
         assert_eq!(track_ids(&resolved), vec!["z_fresh_song"]);
 
         let from_cache = resolve_in(
@@ -1397,7 +1549,8 @@ mod tests {
             vec![track("z_fresh_song", ContentKind::Unknown)],
             policy,
         )
-        .await;
+        .await
+        .songs;
         assert_eq!(track_ids(&from_cache), vec!["z_fresh_song"]);
 
         // A newer explicit Video racing against a Song resolve must also survive trimming and win.
@@ -1431,7 +1584,7 @@ mod tests {
         .await;
         release.notify_one();
 
-        let raced_resolved = handle.await.expect("resolve task");
+        let raced_resolved = handle.await.expect("resolve task").songs;
         assert!(raced_resolved.is_empty());
 
         let raced_id = TrackId::Provider("z_raced_video".to_owned());
