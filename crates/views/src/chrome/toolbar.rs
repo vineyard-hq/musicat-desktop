@@ -179,6 +179,12 @@ impl Toolbar {
         cx.notify();
     }
 
+    /// Empties the field, which hands the page an empty query, for a page that now shows
+    /// something else.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.set_text("", cx));
+    }
+
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.open {
             true => self.close(window, cx),

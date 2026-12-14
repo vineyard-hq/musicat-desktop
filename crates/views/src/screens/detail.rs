@@ -226,8 +226,12 @@ impl DetailView {
                     .scroll()
                     .set_offset(gpui::Point::default());
                 this.restore_sorting(cx);
-                // The rows belong to another detail now, so its filters must not leak across.
+                // The rows belong to another detail now, so its filters and the typed filter
+                // text must not leak across.
                 this.table.filter(FilterChange::Reset, cx);
+                this.table
+                    .update(cx, |table, cx| table.delegate_mut().set_query("", cx));
+                this.toolbar.update(cx, |toolbar, cx| toolbar.clear(cx));
                 this.restore_filters(cx);
             }
             this.retune(cx);
