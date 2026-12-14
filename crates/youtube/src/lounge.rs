@@ -11,15 +11,32 @@
 //! YouTube Music web app sends when signed in.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
+use futures::future::BoxFuture;
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::Value;
 use sha1::{Digest as _, Sha1};
+
+/// A queued command's hold on whether it may still act, which a command resent on a session
+/// bound again passes through, since binding can take long enough for playback to move.
+pub(super) trait Turn: Send + Sync {
+    /// The hold for the resend, answering what to keep while it is sent, or `None` when
+    /// playback moved meanwhile.
+    fn again(&self) -> BoxFuture<'static, Option<Held>>;
+}
+
+/// What [`Turn::again`] keeps while a command is resent, so playback cannot move under it.
+pub(super) type Held = Box<dyn Send + Sync>;
+
+tokio::task_local! {
+    /// The hold of the command sent on this task. A command sent without one is always resent.
+    pub(super) static TURN: Arc<dyn Turn>;
+}
 
 /// Where a guest remote and a signed-in one reach the lounge.
 const GUEST: &str = "https://www.youtube.com";
@@ -236,15 +253,15 @@ impl Lounge {
     }
 
     /// Sends `commands` in one request. A session the server forgot, as it does while the
-    /// computer sleeps, is bound again and the request sent once more.
+    /// computer sleeps, is bound again and the request sent once more, unless the task's
+    /// [`TURN`] says it may no longer act.
     async fn command(&self, commands: &[(&str, Vec<(&str, String)>)]) -> Result<()> {
         let status = self.request(commands).await?;
         if !FORGOTTEN.contains(&status) {
             return check(status);
         }
         log::info!("youtube: the screen session ran out, binding again");
-        self.rebind(&mut Screen::default()).await?;
-        check(self.request(commands).await?)
+        check(resend(self.rebind(&mut Screen::default()), self.request(commands)).await?)
     }
 
     async fn request(&self, commands: &[(&str, Vec<(&str, String)>)]) -> Result<StatusCode> {
@@ -489,6 +506,25 @@ impl Lounge {
         }
         gone
     }
+}
+
+/// Binds again with `rebind`, then sends once more with `send`. A task with a [`TURN`] drops
+/// the send if playback moved while it bound.
+pub(super) async fn resend<T>(
+    rebind: impl Future<Output = Result<()>>,
+    send: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let turn = TURN.try_with(Arc::clone).ok();
+    rebind.await?;
+    let _held = match &turn {
+        Some(turn) => Some(
+            turn.again()
+                .await
+                .context("playback moved while the youtube screen was bound again")?,
+        ),
+        None => None,
+    };
+    send.await
 }
 
 /// The `Cookie` header of the account's cookie store. Every cookie in it is YouTube's.

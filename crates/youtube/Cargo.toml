@@ -27,5 +27,8 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 ytmusic.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
