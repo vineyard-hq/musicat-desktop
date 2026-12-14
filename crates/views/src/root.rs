@@ -12,7 +12,9 @@ use input::{
 };
 use music::TrackId;
 use music::features::Playcounts;
-use router::{Destination, LibraryTab, NavigationEvent, SettingsPage, back, forward, navigate};
+use router::{
+    Destination, LibraryTab, NavigationEvent, SettingsPage, Visit, back, forward, navigate,
+};
 use state::{
     ArtistDetail, BrowsePage, Detail, FolderShuffle, GenreDetails, Genres, HistoryState, Home, Io,
     Library, LibraryPart, LibraryState, Network, Playback, Profile, Queue, Reconnected,
@@ -216,6 +218,10 @@ pub struct Root {
     /// Puts a page stepped back or forward to where the reader left it, once its content is
     /// tall enough.
     restoring: Option<Task<()>>,
+    /// Where `restoring` is taking the page, while it has not got there yet. A move away saves
+    /// this rather than an offset the page could not reach yet, so the restore picks up again
+    /// once the page comes back.
+    restore_target: Option<RestoreTarget>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
     /// How much of the fullscreen player its opening still hides, springing from 1 as it opens
@@ -293,7 +299,7 @@ impl Root {
             } = event;
             // the page left keeps where it stood, for a step back or forward to it
             if let Some(left) = *left {
-                let offset = this.page_offset(cx);
+                let offset = this.leaving_offset(left, cx);
                 navigation.update(cx, |navigation, _| navigation.leave(left, offset));
             }
             // the screen left takes its links with it, and no link hears the pointer leave
@@ -467,6 +473,7 @@ impl Root {
             before_settings: None,
             navigation_transition: None,
             restoring: None,
+            restore_target: None,
             shell_entrance: None,
             shell_zoom: None,
             shell_leave: None,
@@ -1000,8 +1007,9 @@ impl Root {
     /// over the page, and reduced motion skips them all.
     fn transition_to(&mut self, destination: Destination, scroll: Scroll, cx: &mut Context<Self>) {
         // a page still being put back belongs to the visit just left, fullscreen included,
-        // since the page stays beneath the player
+        // since the page stays beneath the player. Its target was saved with that visit.
         self.restoring = None;
+        self.restore_target = None;
         if self.screens.song_detail.read(cx).lyrics_loading() {
             self.screens
                 .song_detail
@@ -1256,20 +1264,12 @@ impl Root {
         }
     }
 
-    /// How far down the workspace page on show is scrolled.
-    fn page_offset(&self, cx: &App) -> Pixels {
-        self.screens
-            .beneath
-            .as_ref()
-            .and_then(|page| self.page_bar(page, cx))
-            .map_or(Pixels::ZERO, |(bar, _)| bar.read(cx).offset())
-    }
-
     /// Puts `page` back `at` this far down. Content that is still loading may not reach that
     /// far yet, so the page tries again each time it grows, until it gets there, the reader
     /// scrolls it, it is left or `RESTORE_FOR` runs out.
     fn restore_page_scroll(&mut self, page: &Destination, at: Pixels, cx: &mut Context<Self>) {
         self.restoring = None;
+        self.restore_target = None;
         if at <= Pixels::ZERO {
             return;
         }
@@ -1279,6 +1279,11 @@ impl Root {
         bar.update(cx, |bar, _| bar.place(-at));
         let nudges = bar.read(cx).nudges();
         let visit = router::trail(cx).read(cx).visit();
+        self.restore_target = Some(RestoreTarget {
+            visit,
+            bar: bar.entity_id(),
+            at,
+        });
         let page = page.clone();
         self.restoring = Some(cx.spawn(async move |this, cx| {
             let started = Instant::now();
@@ -1319,7 +1324,49 @@ impl Root {
                     break;
                 }
             }
+            this.update(cx, |this, _| {
+                if this
+                    .restore_target
+                    .is_some_and(|target| target.visit == visit)
+                {
+                    this.restore_target = None;
+                }
+            })
+            .ok();
         }));
+    }
+
+    /// Picks a restore back up on `page` when it comes back into view without a new visit, as
+    /// when Back closes the fullscreen player or settings over it, and it stands short of `at`.
+    fn resume_page_scroll(&mut self, page: &Destination, scroll: Scroll, cx: &mut Context<Self>) {
+        let Scroll::At(at) = scroll else {
+            return;
+        };
+        let short = self
+            .page_bar(page, cx)
+            .is_some_and(|(bar, _)| bar.read(cx).offset() < at - RESTORE_SLACK);
+        if short {
+            self.restore_page_scroll(page, at, cx);
+        }
+    }
+
+    /// How far down to save the page of `left` as. A page still being restored for that visit,
+    /// through the scrollbar it still shows, saves where it is going rather than where it got.
+    fn leaving_offset(&self, left: Visit, cx: &App) -> Pixels {
+        let shown = self
+            .screens
+            .beneath
+            .as_ref()
+            .and_then(|page| self.page_bar(page, cx));
+        match (self.restore_target, shown) {
+            (Some(target), Some((bar, _)))
+                if target.visit == left && target.bar == bar.entity_id() =>
+            {
+                target.at
+            }
+            (_, Some((bar, _))) => bar.read(cx).offset(),
+            (_, None) => Pixels::ZERO,
+        }
     }
 
     /// Returns the incoming workspace page to the top on a navigation move.
@@ -1459,6 +1506,7 @@ impl Root {
         // the page beneath keeps its listing claimed while settings stand over it, since the
         // workspace holds back the list keys while a dialog is up, so closing finds them working
         if kept {
+            self.resume_page_scroll(&page, scroll, cx);
             cx.notify();
             return shell;
         }
@@ -1581,13 +1629,22 @@ impl Root {
         });
         // a page the reader steps back or forward to is laid out first, so it opens where they
         // left it rather than at the top
-        if let (true, Scroll::At(at)) = (moved, scroll) {
-            let page = page_shown;
-            self.restore_page_scroll(&page, at, cx);
+        match (moved, scroll) {
+            (true, Scroll::At(at)) => self.restore_page_scroll(&page_shown, at, cx),
+            (true, _) => {}
+            (false, scroll) => self.resume_page_scroll(&page_shown, scroll, cx),
         }
         cx.notify();
         true
     }
+}
+
+/// Where a page being put back is going, for the visit and the scrollbar it is put back for.
+#[derive(Clone, Copy)]
+struct RestoreTarget {
+    visit: Visit,
+    bar: EntityId,
+    at: Pixels,
 }
 
 /// What a page shown again does with its scroll.
