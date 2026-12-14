@@ -133,6 +133,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Clear Cache and Remove All hide the selected account’s old audio while cleanup runs.
 - Removed downloads free their disk space even after an earlier removal was interrupted by a sign-in change.
 - Removing a downloaded playlist during startup now finishes releasing its songs after a restart.
+- Removing a large downloaded playlist no longer makes Musicat stutter while it frees the disk space.
 - Offline playlist changes retry after storage errors without leaving a partially updated list.
 - Musicat lets you know when to retry a download requested during Remove All.
 - Removing a downloaded playlist keeps songs you downloaded separately while the list was loading.

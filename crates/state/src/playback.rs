@@ -6126,20 +6126,13 @@ impl Playback {
         }
     }
 
-    /// Retry a delayed release only once the engine can inspect the unlocked shelf.
-    pub(crate) fn release_confirmed(&self, id: &str) -> bool {
-        let Some(engine) = self.engine.as_deref().filter(|_| self.vault.unlocked()) else {
-            return false;
-        };
-        let track = TrackId::Provider(id.to_owned());
-        match engine.download_present(&track) {
-            Ok(false) => true,
-            Ok(true) => {
-                engine.discard(&track);
-                false
-            }
-            Err(_) => false,
-        }
+    /// What checks and removes streaming downloads on a blocking thread, for the pass that
+    /// works through delayed releases. `None` until the engine can inspect the unlocked shelf.
+    pub(crate) fn releases(&self) -> Option<Arc<dyn music::Releases>> {
+        self.engine
+            .as_deref()
+            .filter(|_| self.vault.unlocked())
+            .and_then(|engine| engine.releases())
     }
 
     /// Removes the download of a streaming track.
