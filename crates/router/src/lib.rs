@@ -416,6 +416,8 @@ pub enum Destination {
     Folder(SharedString),
     Artist(SharedString),
     User(SharedString),
+    /// The signed-in listener's own profile.
+    Profile,
     Genre(SharedString),
     /// The provider's page of what its editors picked as new.
     Picks,

@@ -24,7 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Turn Sync playback and history on or off per device in Settings → Account.
 - Album and playlist pages show their blurred cover behind the header.
 - Songs, Liked Songs, History and Releases show the accent colour behind the header.
-- Open Profile from the account menu to edit your details and arrange listening cards. Changes last until you quit. Friends and requests are a demo.
+- Open your Profile page from the account menu to see what you listen to, edit your details, and customize which cards show and where. Changes last until you quit.
 - Remove songs you already played from the queue history.
 - Use Musicat in Traditional Chinese, picked automatically on matching systems.
 - Close a running Musicat from the command line with `quit`, which saves your queue and settings just like Quit in the app.
@@ -203,7 +203,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Notifications slide out from the player bar in every layout and keep clear of the fullscreen player's controls and the cover view's buttons.
 - The buttons on the Customize panels page sit centred in full rows instead of leaning to one side.
 - On Windows, the top of Settings no longer shows faint lines across it.
-- The window can be dragged by its top edge again while Settings, Profile or another dialog is open, and the window buttons keep working.
+- The window can be dragged by its top edge again while Settings or another dialog is open, and the window buttons keep working.
 - The message for a song that could not be played stays up while it offers Find another version, until you close it or another song fails.
 - Search says Searching… while results are on their way instead of No matches, and no longer shows an empty Browse heading when there are no genres to browse.
 - Spotify playlists keep their queue when Soloist moves to the next queued song a few seconds early.

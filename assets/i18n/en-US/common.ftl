@@ -67,21 +67,21 @@ nav-settings = Settings
 account-profile = Profile
 account-log-out = Log Out
 
-# the profile dialog the account button opens
-profile-close = Close profile
+# the profile page the account button opens
 profile-handle = @{ $handle }
-profile-presence-online = Online
-profile-presence-listening = Online · Listening now
-profile-share = Share
-profile-share-unavailable = Profiles have no public link yet, so there is nothing to share
+profile-listening = Listening now
+profile-plays-month = { $count ->
+    [one] { $count } play
+   *[other] { $count } plays
+} in the last 30 days
 profile-edit = Edit profile
-profile-friends = { $count ->
-    [one] { $count } friend
-   *[other] { $count } friends
-}
-profile-card-menu = Card options
-profile-card-menu-named = { $card } options
-profile-card-ranged = { $card } · { $range }
+profile-customize = Customize
+profile-customizing = Customizing your profile
+profile-customizing-detail = Drag a card to move it, or use its menu. Hide takes it off your profile.
+profile-customize-done = Done
+profile-card-menu = Move card
+profile-card-menu-named = Move { $card }
+profile-range-named = { $card } range
 profile-range-week = Last 7 days
 profile-range-month = Last 30 days
 profile-range-all = All time
@@ -90,7 +90,7 @@ profile-nothing-playing = Nothing is playing
 profile-top-tracks = Top tracks
 profile-top-artists = Top artists
 profile-top-none = No plays in this range yet
-profile-top-source = From plays on this computer
+profile-top-source = Counts come from plays on this computer
 profile-plays = { $count ->
     [one] { $count } play
    *[other] { $count } plays
@@ -100,12 +100,13 @@ profile-track-plays = { $artists } · { $count ->
    *[other] { $count } plays
 }
 profile-recent = Recently played
+profile-recent-all = Show all recently played
 profile-recent-none = Songs you play show up here
 profile-recent-failed = Your listening history could not be loaded
 profile-library-failed = Your library could not be loaded
 profile-pinned-playlists = Pinned playlists
 profile-playlists-none = You have no playlists yet
-profile-playlists-unpinned = No playlists pinned. Choose some from this card's menu
+profile-playlists-unpinned = No playlists pinned. Choose some from this card
 profile-choose-playlists = Pick up to { $max } playlists to pin
 profile-choose-done = Done
 profile-playlist-tracks = { $count ->
@@ -114,30 +115,22 @@ profile-playlist-tracks = { $count ->
 }
 profile-saved-albums = Saved albums
 profile-albums-none = You have no saved albums yet
-profile-albums-total = { $count ->
-    [one] { $count } album in your library
-   *[other] { $count } albums in your library
-}
-profile-menu-choose-playlists = Choose playlists
+profile-albums-all = Show all saved albums
+profile-menu-choose-playlists = Choose
 profile-menu-move-up = Move up
 profile-menu-move-down = Move down
 profile-menu-move-across = Move to the other column
 profile-menu-hide = Hide card
-profile-menu-show = Show
-profile-visibility-everyone = Visible to everyone
-profile-visibility-friends = Visible to friends only
-profile-visibility-friends-short = Friends
-profile-visibility-note = A preview kept on this computer: profiles are not shared with anyone yet
+profile-hide-named = Hide { $card }
+profile-menu-show = Show on your profile
+profile-show-named = Show { $card }
 profile-hidden = Hidden
 profile-card-slot = { $card }. Drag to move it, or use its menu
-profile-drop-end = { $section ->
-        [hidden] End of hidden column { $column }
-       *[shown] End of shown column { $column }
-    }. Drop a card here, or use a card's menu
-profile-hidden-caption = Only you see these
-profile-hidden-empty = Drag a card here to hide it from your profile
-profile-shown-empty-title = No cards shown yet
-profile-shown-empty = Drag a card here to show it on your profile
+profile-drop-end = End of column { $column }. Drop a card here, or use a card's menu
+profile-hidden-empty = Drag a card here to hide it
+profile-shown-empty-title = No cards shown
+profile-shown-empty = Customize brings cards back to your profile
+profile-shown-empty-customizing = Bring a card back from Hidden below
 profile-edit-title = Edit profile
 profile-edit-picture = Choose picture
 profile-edit-picture-remove = Remove picture
@@ -151,28 +144,9 @@ profile-edit-handle-invalid = Use 3 to 30 lowercase letters, numbers or undersco
 profile-edit-bio = Bio
 profile-edit-bio-placeholder = A line about what you listen to
 profile-edit-bio-long = Keep the bio to { $max } characters
-profile-edit-counts = Name { $name }/{ $name_max } · Bio { $bio }/{ $bio_max }
+profile-edit-count = { $count } / { $max }
 profile-edit-local-note = Musicat cannot save a profile to your account yet. Save keeps these changes on this computer until Musicat quits, and no one else sees them.
 profile-edit-save = Save
-profile-demo-badge = Demo
-profile-demo-bio = Late-night synth records, field recordings and anything with a brass section. Ask me about the tape I found in a Gothenburg flea market.
-profile-demo-open = Friends demo
-profile-demo-title = Demo profile with made-up data
-profile-demo-detail = Musicat has no friends, requests or shared profiles yet. This shows how they could look on someone else's profile. Nothing here is sent, saved or seen by anyone.
-profile-demo-back = Back to your profile
-profile-demo-state = Demo request state
-profile-demo-state-none = Not friends
-profile-demo-state-sent = You sent a request
-profile-demo-state-received = They sent you a request
-profile-demo-state-friends = Friends
-profile-demo-friends-only = Only { $name }'s friends see this
-profile-friend-add = Add friend
-profile-friend-sent = Request sent
-profile-friend-cancel = Cancel request
-profile-friend-accept = Accept
-profile-friend-decline = Decline request
-profile-friend-status = Friends
-profile-friend-remove = Remove friend
 account-label-numbered = { $label } ({ $number })
 nav-songs = Songs
 nav-albums = Albums

@@ -36,7 +36,6 @@ use crate::shared::menus::CardMenu;
 use crate::shared::overlay::Overlays;
 use crate::shared::playlist_editor::PlaylistEditor;
 use crate::shared::powerbar::{Powerbar, PowerbarEvent};
-use crate::shared::profile::ProfileDialog;
 use crate::shared::shell_swap::{Phase, ShellSwap};
 use crate::shared::shelved::routed;
 use crate::shared::smart_playlist::SmartPlaylistEditor;
@@ -46,8 +45,8 @@ use crate::shells::Shell;
 use crate::shells::workspace::Workspace;
 use crate::{
     Adaptive, ArtistView, DetailView, EqualizerView, FolderView, FullscreenView, GenreView,
-    HistoryView, HomeView, LibraryView, ReleasesView, SettingsView, SongView, UserView,
-    WelcomeView,
+    HistoryView, HomeView, LibraryView, ProfileView, ReleasesView, SettingsView, SongView,
+    UserView, WelcomeView,
 };
 
 /// How much smaller than its size the fullscreen player starts as it opens, zooming up to fill
@@ -73,6 +72,8 @@ struct Screens {
     song_detail: Entity<SongDetail>,
     user: Entity<UserView>,
     user_profile: Entity<Profile>,
+    /// The listener's own profile page.
+    profile: Entity<ProfileView>,
     playlist: Option<Entity<DetailView>>,
     playlist_detail: Option<Entity<Detail>>,
     folder: Option<Entity<FolderView>>,
@@ -101,7 +102,6 @@ struct Shells {
 /// shell is up, so one raised from the fullscreen player opens there.
 struct Dialogs {
     playlist_editor: Entity<PlaylistEditor>,
-    profile: Entity<ProfileDialog>,
     smart_playlist_editor: Entity<SmartPlaylistEditor>,
     tag_editor: Entity<TagEditor>,
     confirm: Entity<Confirm>,
@@ -113,7 +113,6 @@ impl Dialogs {
     fn new(cx: &mut App) -> Self {
         Self {
             playlist_editor: PlaylistEditor::entity(cx),
-            profile: ProfileDialog::entity(cx),
             smart_playlist_editor: SmartPlaylistEditor::entity(cx),
             tag_editor: TagEditor::entity(cx),
             confirm: Confirm::entity(cx),
@@ -126,7 +125,6 @@ impl Dialogs {
     fn mount(&self, overlays: &mut Overlays, window: &Window, cx: &App) -> Vec<AnyView> {
         [
             overlays.mount(&self.playlist_editor, window, cx),
-            overlays.mount(&self.profile, window, cx),
             overlays.mount(&self.smart_playlist_editor, window, cx),
             overlays.mount(&self.tag_editor, window, cx),
             overlays.mount(&self.confirm, window, cx),
@@ -326,6 +324,7 @@ impl Root {
 
         let user_profile = cx.new(|cx| Profile::new(session.clone(), io.clone(), cx));
         let user = cx.new(|cx| UserView::new(user_profile.clone(), playback.clone(), cx));
+        let profile = cx.new(ProfileView::new);
 
         let start = navigation.read(cx).current();
         let workspace = cx.new(|cx| {
@@ -457,6 +456,7 @@ impl Root {
                 song_detail,
                 user,
                 user_profile,
+                profile,
                 playlist: None,
                 playlist_detail: None,
                 search,
@@ -769,6 +769,11 @@ impl Root {
                 self.screens.song.update(cx, |view, cx| view.escape(cx));
             }
             Destination::Customize => customize::done(cx),
+            Destination::Profile => {
+                self.screens
+                    .profile
+                    .update(cx, |view, cx| view.escape(window, cx));
+            }
             _ => {}
         }
     }
@@ -818,7 +823,7 @@ impl Root {
                 let home = self.screens.home.clone();
                 Box::new(move |cx| home.read(cx).is_loading(cx))
             }
-            Destination::History => {
+            Destination::History | Destination::Profile => {
                 let history = Sonora::global(cx).history.clone();
                 Box::new(move |cx| matches!(history.read(cx).state(), HistoryState::Loading))
             }
@@ -925,6 +930,13 @@ impl Root {
                 .screens
                 .user_profile
                 .update(cx, |profile, cx| profile.refresh(cx)),
+            Destination::Profile => {
+                // the cards read the history and the library of the shelf the session leads with
+                let history = Sonora::global(cx).history.clone();
+                history.update(cx, |history, cx| history.reload(cx));
+                let shelf = Sonora::global(cx).session.read(cx).primary_shelf();
+                library.update(cx, |library, cx| library.refresh(shelf, cx));
+            }
             Destination::Folder(id) => library.update(cx, |library, cx| {
                 library.refresh(Shelf::of(&routed(&id)), cx)
             }),
@@ -1258,6 +1270,11 @@ impl Root {
                     .user_profile
                     .update(cx, |profile, cx| profile.open(&id, cx));
                 self.screens.user.clone().into()
+            }
+            Destination::Profile => {
+                let profile = self.screens.profile.clone();
+                profile.update(cx, |profile, cx| profile.open(cx));
+                profile.into()
             }
             Destination::Artist(id) => {
                 let (artist, detail) = self.artist(cx);
