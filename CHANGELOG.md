@@ -122,6 +122,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Pausing or seeking right after skipping a song on a YouTube Music cast screen now applies to the new song.
 - Clear search history also removes searches saved by an earlier version before you signed in to Musicat.
 - Long playlists scroll more smoothly.
+- Searching while a large streaming library syncs for the first time no longer slows Musicat down. Songs from that library show in search once the sync finishes.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
