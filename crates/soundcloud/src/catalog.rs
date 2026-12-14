@@ -35,9 +35,12 @@ const ARTIST_TRACK_LIMIT: &str = "50";
 const ARTIST_ALBUM_LIMIT: &str = "50";
 const RELATED_LIMIT: &str = "25";
 const FEED_PAGE_SIZE: &str = "200";
-/// Bound requests even if a broken cursor keeps returning only unavailable rows.
+/// Bound requests even if a broken cursor keeps returning only unavailable rows. Reaching it
+/// fails the whole list rather than returning the pages read so far.
 const MAX_FEED_PAGES: usize = 128;
-const MAX_IMPORT_TRACKS: usize = 5_000;
+/// The most stubs one list sends for hydration. Playlist capacity is not this crate's rule: the
+/// destination refuses an import it cannot hold whole before writing anything.
+const MAX_HYDRATION_IDS: usize = 5_000;
 const STUB_CHUNK_SIZE: usize = 50;
 /// Cap batch retries across a set so a degraded endpoint cannot double every chunk.
 const MAX_HYDRATION_RETRY_CHUNKS: usize = 4;
@@ -624,8 +627,9 @@ enum Feed {
     Likes,
 }
 
-/// A broken cursor, incomplete row, or request limit must never turn a partial import into
-/// success.
+/// Every page of a user's uploads or likes, however long. A broken cursor, incomplete row, or
+/// request limit fails the list rather than turning a partial one into success, so an import
+/// gets the whole list and its destination decides whether it fits.
 async fn user_tracks(
     transport: &(impl Transport + ?Sized),
     user_id: u64,
@@ -642,7 +646,6 @@ async fn user_tracks(
     )
     .await?;
     let mut entries = Vec::new();
-    let mut resolved_count = 0usize;
     let mut pending: HashMap<u64, (usize, Option<i64>)> = HashMap::new();
     let mut pending_order = Vec::new();
     let mut seen = HashSet::new();
@@ -671,21 +674,16 @@ async fn user_tracks(
                     .map(|(index, original_added_at)| (Some(index), original_added_at))
                     .or_else(|| seen.insert(id).then_some((None, added_at)));
                 if let Some((slot, slot_added_at)) = target {
-                    anyhow::ensure!(
-                        resolved_count < MAX_IMPORT_TRACKS,
-                        "soundcloud collection exceeds playlist capacity"
-                    );
                     remember_track(transport, &wire);
                     track.added_at = slot_added_at;
                     match slot {
                         Some(index) => entries[index] = Some(track),
                         None => entries.push(Some(track)),
                     }
-                    resolved_count += 1;
                 }
             } else if wire.needs_hydration() && seen.insert(id) {
                 anyhow::ensure!(
-                    pending.len() < MAX_IMPORT_TRACKS,
+                    pending.len() < MAX_HYDRATION_IDS,
                     "too many soundcloud tracks to hydrate"
                 );
                 pending.insert(id, (entries.len(), added_at));
@@ -722,10 +720,6 @@ async fn user_tracks(
         }
     }
     let mut tracks: Vec<_> = entries.into_iter().flatten().collect();
-    anyhow::ensure!(
-        tracks.len() <= MAX_IMPORT_TRACKS,
-        "soundcloud collection exceeds playlist capacity"
-    );
     share_text(&mut tracks);
     Ok(tracks)
 }
@@ -895,7 +889,7 @@ async fn hydrate_missing_stubs(
         if entry.needs_hydration() && !complete.contains_key(&id) && seen.insert(id) {
             stub_ids.push(id);
             anyhow::ensure!(
-                stub_ids.len() <= MAX_IMPORT_TRACKS,
+                stub_ids.len() <= MAX_HYDRATION_IDS,
                 "too many soundcloud tracks to hydrate"
             );
         }
@@ -1761,6 +1755,31 @@ mod tests {
         assert_eq!(uploads[50].name, "Last");
         let likes = user_tracks(&transport, 183, Feed::Likes).await.unwrap();
         assert_eq!(likes[0].name, "Older");
+    }
+
+    #[tokio::test]
+    async fn likes_past_a_playlist_capacity_open_in_full() {
+        const PAGES: u64 = 26;
+        let transport = StubTransport::new(|path, _| {
+            let page = path
+                .split_once("?offset=")
+                .map_or(0, |(_, n)| n.parse::<u64>().unwrap());
+            let first = page * 200 + 1;
+            let mut body = json!({
+                "collection": (first..first + 200)
+                    .map(|id| json!({"track": clear_track(id, "Song", 11, "Artist")}))
+                    .collect::<Vec<_>>(),
+            });
+            if page + 1 < PAGES {
+                body["next_href"] = json!(format!(
+                    "https://api-v2.soundcloud.com/users/183/track_likes?offset={}",
+                    page + 1
+                ));
+            }
+            Ok(body)
+        });
+        let likes = user_tracks(&transport, 183, Feed::Likes).await.unwrap();
+        assert_eq!(likes.len() as u64, PAGES * 200);
     }
 
     #[tokio::test]
