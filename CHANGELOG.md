@@ -67,6 +67,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Unknown tracks are always checked with Musicat to keep music videos out of automatic queues, so the setting is gone.
 - Improve small text readability on Windows and tighten the spacing between track titles and artists.
 - Pressing Enter opens full results immediately when quick search has finished.
 - Search stays responsive while matching songs in large libraries.
