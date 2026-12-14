@@ -3488,24 +3488,38 @@ fn find_in_sets(sets: &HashMap<(Collection, ItemId), Set>, id: &str) -> Option<T
 pub(crate) fn forget_retired(database: &Database) -> Result<usize> {
     const TABLES: [&str; 3] = ["downloads", "pending_download_releases", "downloaded_sets"];
     let mut connection = database.open().context("cannot open the downloads list")?;
-    let transaction = connection.transaction()?;
-    let mut gone = 0;
+    // Read outside a transaction, so a launch with nothing retired never asks for the write lock.
+    let mut retired = Vec::new();
     for table in TABLES {
-        let owners = transaction
+        let owners = connection
             .prepare(&format!("SELECT DISTINCT provider FROM {table}"))?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for owner in owners {
-            let slug = owner
-                .split_once('/')
-                .map_or(owner.as_str(), |(slug, _)| slug);
-            if music::retired::is_retired(slug) {
-                gone += transaction.execute(
-                    &format!("DELETE FROM {table} WHERE provider = ?"),
-                    params![owner],
-                )?;
-            }
-        }
+        retired.extend(
+            owners
+                .into_iter()
+                .filter(|owner| {
+                    let slug = owner
+                        .split_once('/')
+                        .map_or(owner.as_str(), |(slug, _)| slug);
+                    music::retired::is_retired(slug)
+                })
+                .map(|owner| (table, owner)),
+        );
+    }
+    if retired.is_empty() {
+        return Ok(0);
+    }
+    // An immediate transaction waits out the busy timeout for the write lock, where a deferred
+    // one that read first fails at once while another writer holds it.
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut gone = 0;
+    for (table, owner) in retired {
+        gone += transaction.execute(
+            &format!("DELETE FROM {table} WHERE provider = ?"),
+            params![owner],
+        )?;
     }
     transaction.commit()?;
     Ok(gone)
