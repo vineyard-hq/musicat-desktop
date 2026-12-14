@@ -7,7 +7,7 @@ use artwork::{ArtworkQuery, ArtworkSearch};
 use discord_rich_presence::{DiscordIpc, activity};
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 use music::features::PublicService;
-use music::{ItemId, MediaKind, MusicProvider, Track, TrackId};
+use music::{ContentKind, ItemId, MediaKind, MusicProvider, Track, TrackId};
 use tokio::sync::watch;
 
 use crate::{
@@ -453,7 +453,7 @@ impl Discord {
             ends_at: started_at
                 .filter(|_| duration > 0)
                 .map(|started_at| started_at.saturating_add(duration)),
-            buttons: buttons(settings, session, provider.zip(track.provider_id())),
+            buttons: buttons(settings, session, provider.zip(public_id(track))),
             links: links(settings, session, track),
         }))
     }
@@ -853,10 +853,7 @@ fn buttons(
 /// to anyone else, and a link Discord would refuse is left out rather than losing the whole
 /// status.
 fn links(settings: &AppSettings, session: &Session, track: &Track) -> Links {
-    let Some(id) = track
-        .provider_id()
-        .filter(|_| settings.discord_provider_button())
-    else {
+    let Some(id) = public_id(track).filter(|_| settings.discord_provider_button()) else {
         return Links::default();
     };
     let Some(client) = session
@@ -876,6 +873,14 @@ fn links(settings: &AppSettings, session: &Session, track: &Track) -> Links {
             .filter(|album| !album.is_empty())
             .and_then(|album| page(MediaKind::Album, album.as_str())),
     }
+}
+
+/// The id the track's own page is linked by, or `None` for a song the listener uploaded, since
+/// its watch link plays only for them.
+fn public_id(track: &Track) -> Option<&str> {
+    track
+        .provider_id()
+        .filter(|_| track.content_kind != ContentKind::Upload)
 }
 
 /// Whether Discord takes `url` as the link of a status line or picture.
@@ -973,6 +978,17 @@ mod tests {
             album_artist: album_artist.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_uploaded_song_has_no_public_link() {
+        let mut song = Track {
+            id: Some(TrackId::Provider("dQw4w9WgXcQ".to_owned())),
+            ..Default::default()
+        };
+        assert_eq!(public_id(&song), Some("dQw4w9WgXcQ"));
+        song.content_kind = ContentKind::Upload;
+        assert_eq!(public_id(&song), None);
     }
 
     #[test]
