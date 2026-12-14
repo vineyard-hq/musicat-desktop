@@ -1,4 +1,9 @@
-//! Keeps the listener's own uploads out of `ytmusic`'s swap of videos for catalogue songs.
+//! Keeps the listener's own uploads out of `ytmusic`'s swap of videos for catalogue songs and
+//! out of its folding of one song's rows into one.
+
+use std::collections::HashMap;
+
+use ytmusic::dedup;
 
 use crate::wire;
 
@@ -42,6 +47,39 @@ impl Uploads {
     }
 }
 
+/// `dedup::collapse` that leaves the listener's uploads in their places, since an upload is the
+/// listener's own file and not another copy of the public song with its title and artist. Only a
+/// repeat of the same upload folds into it. Each upload goes through the collapse as a stand-in
+/// whose title spells its video id, which no other row shares, and comes back after it.
+pub(crate) fn collapse(tracks: Vec<ytmusic::Track>) -> Vec<ytmusic::Track> {
+    let mut uploads = HashMap::new();
+    let tracks = tracks
+        .into_iter()
+        .map(|track| {
+            let Some(id) = track.video_id.clone().filter(|_| wire::uploaded(&track)) else {
+                return track;
+            };
+            let stand_in = ytmusic::Track {
+                video_id: Some(id.clone()),
+                // spelled in lowercase hex, since the collapse ignores case and ids do not
+                title: id.bytes().map(|byte| format!("{byte:02x}")).collect(),
+                ..ytmusic::Track::default()
+            };
+            uploads.entry(id).or_insert(track);
+            stand_in
+        })
+        .collect();
+    dedup::collapse(tracks)
+        .into_iter()
+        .map(
+            |track| match track.video_id.as_ref().and_then(|id| uploads.remove(id)) {
+                Some(upload) => upload,
+                None => track,
+            },
+        )
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +96,23 @@ mod tests {
             kind: ytmusic::TrackKind::Video,
             ..ytmusic::Track::default()
         }
+    }
+
+    #[test]
+    fn collapse_keeps_an_upload_beside_the_song_it_shares_a_name_with() {
+        let upload = row("up1", "FEmusic_library_privately_owned_artist_detailb_abc");
+        let song = ytmusic::Track {
+            kind: ytmusic::TrackKind::Song,
+            ..row("song1", "UC1")
+        };
+        let video = row("vid1", "UC1");
+        let tracks = vec![video, upload.clone(), song, upload];
+
+        let ids: Vec<_> = collapse(tracks)
+            .into_iter()
+            .map(|track| track.video_id)
+            .collect();
+        assert_eq!(ids, [Some("song1".to_owned()), Some("up1".to_owned())]);
     }
 
     #[test]

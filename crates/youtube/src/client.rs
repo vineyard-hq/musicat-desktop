@@ -21,7 +21,7 @@ use ytmusic::dedup;
 use ytmusic::library::LIKED_SONGS;
 
 use crate::sponsorblock::SponsorBlock;
-use crate::uploads::Uploads;
+use crate::uploads::{self, Uploads};
 use crate::{genres, radio, search, subscriptions, wire};
 
 const PORTRAIT_LIMIT: usize = 24;
@@ -105,8 +105,9 @@ impl YouTubeClient {
 
     /// The liked entries that the favorites list shows as `track_id`. A liked video is listed
     /// as the song it resolves to, and likes of one song fold into a single row, so unliking the
-    /// shown id alone would leave the song liked. Falls back to `track_id` when the likes cannot
-    /// be read.
+    /// shown id alone would leave the song liked. The listener's uploads are listed on their own,
+    /// so an upload is only ever its own entry and never part of a song's. Falls back to
+    /// `track_id` when the likes cannot be read.
     async fn liked_entries(&self, track_id: &str) -> Vec<String> {
         let liked = match self.api.playlist(LIKED_SONGS).await {
             Ok(detail) => detail.tracks,
@@ -128,9 +129,11 @@ impl YouTubeClient {
             .find(|track| track.video_id.as_deref() == Some(track_id))
             .cloned();
         let mut entries: Vec<String> = match shown {
+            Some(shown) if wire::uploaded(&shown) => Vec::new(),
             Some(shown) => liked
                 .into_iter()
                 .zip(resolved)
+                .filter(|(entry, _)| !wire::uploaded(entry))
                 .filter(|(_, song)| dedup::collapse(vec![shown.clone(), song.clone()]).len() == 1)
                 .filter_map(|(entry, _)| entry.video_id)
                 .collect(),
@@ -289,9 +292,11 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn saved_tracks(&self) -> Result<Vec<Track>> {
-        let liked = self.api.liked_songs().await?;
-        let resolved = self.resolve_videos(liked).await;
-        Ok(dedup::collapse(resolved)
+        // read raw, since `YtMusic::liked_songs` already folds an upload into a liked song
+        // with its title and artist
+        let liked = self.api.playlist(LIKED_SONGS).await?.tracks;
+        let resolved = self.resolve_videos(uploads::collapse(liked)).await;
+        Ok(uploads::collapse(resolved)
             .into_iter()
             .map(wire::track)
             .collect())
