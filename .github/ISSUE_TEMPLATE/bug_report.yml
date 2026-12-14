@@ -41,12 +41,8 @@ body:
       multiple: true
       options:
         - Musicat
-        - Apple Music
-        - Spotify
         - YouTube Music
-        - Deezer
-        - Tidal
-        - Subsonic or Navidrome
+        - SoundCloud
         - Local files
         - Not tied to a provider
     validations:

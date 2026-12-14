@@ -8,15 +8,9 @@ use anyhow::{Context as _, Result};
 pub const FILE: &str = "credentials.json";
 
 /// What each provider used to keep beside its sign-in in the cache folder, by slug. These files
-/// move into the accounts folder on the first launch that finds them there.
-const MOVED: &[(&str, &[&str])] = &[
-    ("apple", &[FILE, "bearer.json"]),
-    ("deezer", &[FILE]),
-    ("spotify", &[FILE, "device-id"]),
-    ("subsonic", &[FILE]),
-    ("tidal", &[FILE]),
-    ("youtube", &[FILE, "cookies.json"]),
-];
+/// move into the accounts folder on the first launch that finds them there. The retired
+/// providers are left out, so no launch moves back a sign-in [`crate::retired`] removes.
+const MOVED: &[(&str, &[&str])] = &[("youtube", &[FILE, "cookies.json"])];
 
 /// What joins a provider's slug to the suffix that names one of its further accounts, as in
 /// `subsonic-19a3f2b1c4d`. No provider's own slug contains it.
@@ -42,22 +36,6 @@ pub fn root() -> PathBuf {
 pub fn dir(slug: &str) -> PathBuf {
     MIGRATION.call_once(migrate);
     accounts().join(slug)
-}
-
-/// Existing private folders from the retired player. Reveal them only on request,
-/// without opening credentials or triggering the sign-in migration.
-pub fn retired_player_folders() -> Vec<PathBuf> {
-    player_folders(&accounts(), &root())
-}
-
-fn player_folders(accounts: &Path, cache: &Path) -> Vec<PathBuf> {
-    [
-        accounts.join("spotify").join("soloist"),
-        cache.join("soloist"),
-    ]
-    .into_iter()
-    .filter(|folder| folder.is_dir())
-    .collect()
 }
 
 /// The provider a slug belongs to. A provider's first account goes by the provider's own slug,
@@ -158,7 +136,7 @@ pub fn remove(path: &Path) {
 
 /// The folder that holds every provider's accounts folder. It falls back to the temp dir like
 /// the cache root, and [`write`] refuses to store anything under that fallback.
-fn accounts() -> PathBuf {
+pub(crate) fn accounts() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join(instance::Instance::current().folder())
@@ -249,23 +227,5 @@ mod tests {
         let message = format!("{error:#}");
         assert!(!message.contains("private-user"));
         assert!(!message.contains("account-secret"));
-    }
-
-    #[test]
-    fn cleanup_offers_only_existing_player_folders_in_this_instance() {
-        let dir = tempfile::tempdir().unwrap();
-        let accounts = dir.path().join("accounts");
-        let cache = dir.path().join("cache");
-        let pairing = accounts.join("spotify/soloist");
-        let media = cache.join("soloist");
-        std::fs::create_dir_all(accounts.join("spotify")).unwrap();
-        assert!(player_folders(&accounts, &cache).is_empty());
-        std::fs::create_dir_all(&media).unwrap();
-        assert_eq!(
-            player_folders(&accounts, &cache),
-            std::slice::from_ref(&media)
-        );
-        std::fs::create_dir_all(&pairing).unwrap();
-        assert_eq!(player_folders(&accounts, &cache), [pairing, media]);
     }
 }

@@ -531,7 +531,7 @@ impl SettingsView {
             router::trail(cx).read(cx).current(),
             Destination::Settings(_)
         ) {
-            let folders = music::credentials::retired_player_folders();
+            let folders = music::retired::folders();
             if self.retired_player != folders {
                 self.retired_player = folders;
                 self.remeasure(cx);
