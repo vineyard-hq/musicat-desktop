@@ -1008,9 +1008,10 @@ pub trait Player: Send + Sync {
         false
     }
 
-    /// Checks a pending release. Only a verified absence may retire its durable record.
-    fn download_present(&self, _track_id: &TrackId) -> Result<bool> {
-        anyhow::bail!("cannot inspect this player's downloads")
+    /// What checks and removes this player's downloads away from the thread that asked, for a
+    /// release pass that works through many tracks at once. `None` for a player that keeps none.
+    fn releases(&self) -> Option<Arc<dyn Releases>> {
+        None
     }
 
     /// Whether a track plays with no network, which a download can, and a whole cached copy for
@@ -1036,6 +1037,19 @@ pub trait Player: Send + Sync {
     fn unseal(&self, _track_ids: Vec<TrackId>) -> futures::future::BoxFuture<'static, ()> {
         Box::pin(async {})
     }
+}
+
+/// Checks and removes the downloads of one player on a blocking thread, as
+/// [`Player::releases`] hands it out. It answers for the settings the player had when it was
+/// handed out.
+pub trait Releases: Send + Sync {
+    /// Whether the download of a track is still on disk. It fails while that cannot be told,
+    /// such as while the vault is locked or the track is downloading, and only a verified
+    /// absence may retire a durable release.
+    fn present(&self, track_id: &TrackId) -> Result<bool>;
+
+    /// Removes the download of a track, as [`Player::discard`] does.
+    fn discard(&self, track_id: &TrackId);
 }
 
 #[async_trait]
