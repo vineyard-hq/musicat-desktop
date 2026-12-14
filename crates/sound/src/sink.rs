@@ -4,8 +4,8 @@
 //! waits on either.
 
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -343,19 +343,30 @@ pub struct Paced {
     output: Output,
     queue: Queue,
     changed: UnboundedSender<()>,
-    /// Set while a [`Hush`] holds the player paused and `pause` has not taken it over.
-    hushed: Arc<AtomicBool>,
+    transport: Arc<Mutex<Transport>>,
 }
 
-/// Pauses a [`Paced`] output from another thread, at once, for a pause that cannot wait until
-/// the thread writing to it is free, as when that thread is blocked on the network. Only the
-/// player stops, so what is queued stays queued and the count of what was heard stands still.
-/// The writing thread's own `pause` takes the hush over, and until it does, a hush can be
-/// lifted again.
+/// Pauses and plays a [`Paced`] output from another thread, at once, for a listener whose
+/// pause cannot wait until the thread writing to it is free, as when that thread is blocked on
+/// the network. Only the player stops, so what is queued stays queued and the count of what was
+/// heard stands still. Each pause or play is numbered, and the writing thread applies one only
+/// while it is still the latest, through [`Paced::pause_for`] and [`Paced::play_for`].
 #[derive(Clone)]
 pub struct Hush {
     player: Arc<rodio::Player>,
-    hushed: Arc<AtomicBool>,
+    transport: Arc<Mutex<Transport>>,
+}
+
+/// The listener's pauses and plays, as a [`Hush`] numbers them. Every change to the player that
+/// depends on them happens under its lock, so an older command never undoes a newer one.
+#[derive(Default)]
+struct Transport {
+    /// The number of the latest pause or play.
+    issued: u64,
+    /// Whether a pause holds the player that the writing thread has not taken over yet.
+    hushed: bool,
+    /// Whether the latest command was a pause.
+    paused: bool,
 }
 
 /// What one player is fed, all at the device's rate already, so a pause or a clear acts on it at
@@ -394,25 +405,93 @@ impl Paced {
             output,
             queue,
             changed,
-            hushed: Arc::default(),
+            transport: Arc::default(),
         })
     }
 
-    /// A handle that pauses this output from another thread.
+    /// A handle that pauses and plays this output from another thread.
     pub fn hush(&self) -> Hush {
         Hush {
             player: self.queue.player.clone(),
-            hushed: self.hushed.clone(),
+            transport: self.transport.clone(),
         }
     }
 
+    /// Whether the listener's latest command was a pause, so whatever would end the track can
+    /// wait for them to play again.
+    pub fn held(&self) -> bool {
+        lock(&self.transport).paused
+    }
+
+    /// Applies pause `seq` from a [`Hush`], unless a later pause or play has been asked for
+    /// since. `acknowledge` runs first, under the same lock, and declining leaves the output as
+    /// it is. `None` when the pause was superseded, otherwise whether it was applied. A `seq` of
+    /// `None` is a pause no [`Hush`] numbered, which is always current.
+    pub fn pause_for(
+        &mut self,
+        seq: Option<u64>,
+        acknowledge: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let transport = self.transport.clone();
+        let mut transport = lock(&transport);
+        if !transport.current(seq) {
+            return None;
+        }
+        if !acknowledge() {
+            return Some(false);
+        }
+        transport.hushed = false;
+        self.pause();
+        Some(true)
+    }
+
+    /// Applies play `seq` from a [`Hush`], unless a later pause or play has been asked for since,
+    /// and then runs `acknowledge` under the same lock. When it declines, the output pauses again
+    /// unless `playing` says it was playing already. `None` when the play was superseded,
+    /// otherwise whether it was acknowledged. A `seq` of `None` is a play no [`Hush`] numbered,
+    /// which still leaves a pending pause in place.
+    pub fn play_for(
+        &mut self,
+        seq: Option<u64>,
+        playing: bool,
+        acknowledge: impl FnOnce() -> bool,
+    ) -> Result<Option<bool>, Gone> {
+        let transport = self.transport.clone();
+        let mut transport = lock(&transport);
+        if !transport.current(seq) {
+            return Ok(None);
+        }
+        if seq.is_some() {
+            transport.hushed = false;
+        }
+        self.start(transport.hushed)?;
+        if acknowledge() {
+            return Ok(Some(true));
+        }
+        if !playing {
+            self.pause();
+        }
+        Ok(Some(false))
+    }
+
+    /// Plays the output, except while a pause from a [`Hush`] that is newer than this play holds
+    /// the player, which then stays paused for that pause to be taken over.
     pub fn play(&mut self) -> Result<(), Gone> {
-        self.hushed.store(false, Ordering::Relaxed);
+        let transport = self.transport.clone();
+        let transport = lock(&transport);
+        self.start(transport.hushed)
+    }
+
+    /// Starts the output, leaving the player paused when `hushed`.
+    fn start(&mut self, hushed: bool) -> Result<(), Gone> {
         if self.output.failed() {
             return Err(self.disconnected());
         }
         self.queue.draining = false;
         self.output.play();
+        if hushed {
+            self.queue.player.pause();
+        }
         // a stream that paused on a device the system no longer plays on retires as it wakes
         if self.output.failed() {
             return Err(self.disconnected());
@@ -425,7 +504,6 @@ impl Paced {
     /// filtering the silence of a paused player for as long as another engine plays. The first
     /// chunk queued after that pauses the player again.
     pub fn pause(&mut self) {
-        self.hushed.store(false, Ordering::Relaxed);
         match self.queue.cue.cleared() {
             true => {
                 self.output.rest();
@@ -503,19 +581,45 @@ impl Paced {
     }
 }
 
+impl Transport {
+    /// Whether the pause or play numbered `seq` is still the latest. One no [`Hush`] numbered
+    /// always is.
+    fn current(&self, seq: Option<u64>) -> bool {
+        seq.is_none_or(|seq| seq == self.issued)
+    }
+}
+
 impl Hush {
-    /// Pauses the player now.
-    pub fn hush(&self) {
-        self.hushed.store(true, Ordering::Relaxed);
+    /// Pauses the player now, and answers the number the writing thread applies it under.
+    pub fn hush(&self) -> u64 {
+        let mut transport = lock(&self.transport);
+        transport.issued += 1;
+        transport.hushed = true;
+        transport.paused = true;
         self.player.pause();
+        transport.issued
     }
 
-    /// Plays the player again, if the output's own `pause` or `play` has not taken over since
-    /// [`hush`](Self::hush). Once one has, the output is the writing thread's to resume.
-    pub fn lift(&self) {
-        if self.hushed.swap(false, Ordering::Relaxed) {
+    /// Plays the player again if a pause the writing thread has not taken over still holds it,
+    /// and answers the number the writing thread applies the play under. Once that thread has
+    /// taken a pause over, the output is that thread's to resume.
+    pub fn lift(&self) -> u64 {
+        let mut transport = lock(&self.transport);
+        transport.issued += 1;
+        transport.paused = false;
+        if std::mem::take(&mut transport.hushed) {
             self.player.play();
         }
+        transport.issued
+    }
+
+    /// Lets go of every pause and play so far, for a stop or a new track, which the writing
+    /// thread pauses or plays on its own. A pause or play still queued no longer applies.
+    pub fn forget(&self) {
+        let mut transport = lock(&self.transport);
+        transport.issued += 1;
+        transport.hushed = false;
+        transport.paused = false;
     }
 
     /// A hush over a player no output plays, for a test of what pauses it.
@@ -523,7 +627,7 @@ impl Hush {
     pub fn detached() -> Self {
         Self {
             player: Arc::new(rodio::Player::new().0),
-            hushed: Arc::default(),
+            transport: Arc::default(),
         }
     }
 
@@ -719,6 +823,11 @@ pub fn packet(samples: Vec<f32>, channels: u16, rate: u32) -> Option<Packet> {
     })
 }
 
+/// Locks a mutex whose guarded value is still sound after a panic elsewhere.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,22 +835,33 @@ mod tests {
     use crate::equalizer::{Curve, EqualizerWriter};
     use crate::spectrum::{Analyzer, Spectrum};
 
-    /// A hush pauses the player at once. Lifting it plays again only until the output's own
-    /// pause takes it over, so a lift never starts a player its writing thread paused itself.
+    /// A hush pauses the player at once and a lift plays it again, but only while the writing
+    /// thread has not taken the pause over. Each command supersedes the ones before it, so the
+    /// writing thread skips an older one rather than undo a newer one, and a stop or a new track
+    /// supersedes them all.
     #[test]
-    fn a_hush_lifts_only_until_the_output_takes_it_over() {
+    fn only_the_latest_pause_or_play_moves_the_player() {
         let hush = Hush::detached();
         hush.player.play();
-        hush.hush();
+        let paused = hush.hush();
         assert!(hush.paused());
-        hush.lift();
+        let played = hush.lift();
         assert!(!hush.paused());
+        let transport = || lock(&hush.transport);
+        assert!(!transport().current(Some(paused)));
+        assert!(transport().current(Some(played)));
+        assert!(transport().current(None));
 
-        hush.hush();
-        // what `Paced::pause` does as the audio thread takes the pause
-        hush.hushed.store(false, Ordering::Relaxed);
+        let paused = hush.hush();
+        assert!(transport().paused);
+        // the writing thread takes this pause over, so the output is its to resume
+        transport().hushed = false;
         hush.lift();
         assert!(hush.paused());
+
+        hush.forget();
+        assert!(!transport().current(Some(paused)));
+        assert!(!transport().paused);
     }
 
     /// A stereo track comes out the same whichever way the mono one before it stopped: on its
