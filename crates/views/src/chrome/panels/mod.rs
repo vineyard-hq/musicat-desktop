@@ -1037,12 +1037,15 @@ pub(crate) fn face(item: Item, slot: Slot, variant: Variant, id: SharedString, c
     let accent = theme.sidebar_accent;
     let key = label(item);
     let glyph = icon(item);
+    let keys = tool(item)
+        .shortcut()
+        .and_then(|id| crate::chrome::shortcut_keys(id, cx));
     let button = match (slot.stacks(), variant) {
         (true, Variant::Full) => {
             return nav_row(id, key, theme.muted_foreground, accent).icon(glyph);
         }
         (true, Variant::Compact) => {
-            return nav_icon(id, key, glyph, theme.muted_foreground, accent);
+            return nav_icon(id, key, glyph, theme.muted_foreground, accent).shortcut(keys);
         }
         (false, Variant::Full) => Button::new(id)
             .ghost()
@@ -1054,9 +1057,6 @@ pub(crate) fn face(item: Item, slot: Slot, variant: Variant, id: SharedString, c
             _ => Button::new(id).ghost().icon(glyph).size_8().px_0(),
         },
     };
-    let keys = tool(item)
-        .shortcut()
-        .and_then(|id| crate::chrome::shortcut_keys(id, cx));
     let button = match (slot, variant) {
         (_, Variant::Full) => button,
         (Slot::Player, Variant::Compact) => button.tooltip_above(key).shortcut(keys),
