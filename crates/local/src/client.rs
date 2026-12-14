@@ -1480,6 +1480,8 @@ impl TagEditing for LocalClient {
         let track_id = self.current_id(track_id);
         let path = wire::path_from_track_id(&track_id)
             .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
+        // an editor opened while a save of this album runs reads what that save wrote
+        let _saving = tags::saving().await;
         tags::read(path)
     }
 
