@@ -99,6 +99,8 @@ struct Carried {
     /// The queue's generation once the checkpoint was restored into it. Replacing or clearing
     /// the queue moves it on, so the rows die with the queue they were continued in.
     generation: u64,
+    /// The revision of the continued checkpoint.
+    revision: u64,
     unread: Vec<Unread>,
 }
 
@@ -112,7 +114,18 @@ impl Carried {
         Some(Self {
             queue: queue_ids(&snapshot.past, &snapshot.current, &snapshot.upcoming)?,
             generation,
+            revision: snapshot.revision,
             unread: snapshot.unread.clone(),
+        })
+    }
+
+    /// Whether the server's checkpoint still holds these rows: it is the continued one, or one
+    /// this device wrote since, since every such write carried them. Another device's newer
+    /// checkpoint may have meant to drop them.
+    fn holds(&self, remote: Option<&PlaybackSnapshot>, device_id: &str) -> bool {
+        remote.is_some_and(|remote| {
+            remote.revision == self.revision
+                || (remote.device_id == device_id && remote.revision > self.revision)
         })
     }
 
@@ -495,7 +508,11 @@ impl Playback {
             return;
         }
         self.sync.network_lost = lost;
+        // A reconnect keeps the queue and account, so the rows carried for it survive the reset
+        // and the next read decides whether the server still holds them.
+        let carried = self.sync.carried.take();
         self.clear_sync(cx);
+        self.sync.carried = carried;
         if !lost {
             self.on_sync_session_change(cx);
         }
@@ -794,9 +811,12 @@ impl Playback {
         let remote = match result {
             Ok(remote) => {
                 Network::reached(cx);
-                // Another device wrote since, so the rows carried from the checkpoint continued
-                // here may be ones it meant to drop.
-                if remote.as_ref().map(|snapshot| snapshot.revision) != self.sync.known_revision {
+                // Rows carried from the checkpoint continued here outlive a lost reply or a
+                // reconnect, but not another device's write.
+                let device_id = self.sync_device_id(cx);
+                if let Some(carried) = &self.sync.carried
+                    && !carried.holds(remote.as_ref(), &device_id)
+                {
                     self.sync.carried = None;
                 }
                 remote.and_then(|snapshot| sanitize_checkpoint(&*sync, snapshot))
@@ -1826,6 +1846,12 @@ mod tests {
         assert_eq!(gaps(carried.place(&write(&ids(&[b]), c, &[a]), 5)), None);
         assert_eq!(gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 6)), None);
         assert_eq!(Carried::of(&snapshot_from(OTHER_DEVICE, 3, 1), 5), None);
+        // read back after a lost reply or a reconnect: kept for this device, not for another
+        let read = |device: &str, revision| Some(snapshot_from(device, revision, 1));
+        assert!(carried.holds(read(OTHER_DEVICE, 3).as_ref(), THIS_DEVICE));
+        assert!(carried.holds(read(THIS_DEVICE, 4).as_ref(), THIS_DEVICE));
+        assert!(!carried.holds(read(OTHER_DEVICE, 4).as_ref(), THIS_DEVICE));
+        assert!(!carried.holds(None, THIS_DEVICE));
 
         // A full past drops its oldest song as playback moves on, and the rows shift with it.
         let full: Vec<String> = (0..PLAYBACK_PAST_LIMIT)

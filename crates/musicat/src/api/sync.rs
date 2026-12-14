@@ -302,11 +302,14 @@ impl WirePlayback {
                 }
                 match sync_read_track(song, None) {
                     Some(track) => tracks.push(track),
-                    None if is_foreign_song(song) => unread.push(Unread {
-                        gap: before + tracks.len(),
-                        row: serde_json::to_value(song).unwrap_or_default(),
-                    }),
-                    None => {}
+                    None => {
+                        if let Some(song) = sync_foreign_song(song.clone()) {
+                            unread.push(Unread {
+                                gap: before + tracks.len(),
+                                row: serde_json::to_value(song).unwrap_or_default(),
+                            });
+                        }
+                    }
                 }
             }
             tracks
@@ -368,11 +371,8 @@ fn put_back(unread: &[Unread], past: &mut Vec<Song>, upcoming: &mut Vec<Song>) {
     let mut rows: Vec<(usize, Song)> = unread
         .iter()
         .filter_map(|row| {
-            let mut song = Song::deserialize(&row.row).ok()?;
-            is_foreign_song(&song).then(|| {
-                fit_sync_song(&mut song);
-                (row.gap, song)
-            })
+            let song = Song::deserialize(&row.row).ok()?;
+            Some((row.gap, sync_foreign_song(song)?))
         })
         .collect();
     rows.sort_by_key(|(gap, _)| *gap);
@@ -393,13 +393,20 @@ fn put_back(unread: &[Unread], past: &mut Vec<Song>, upcoming: &mut Vec<Song>) {
     upcoming.truncate(PLAYBACK_UPCOMING_LIMIT);
 }
 
-/// Whether a wire song is an intact song from a source this build does not play, which another
-/// client may still play. A damaged song of this build's own source is not.
-fn is_foreign_song(song: &Song) -> bool {
-    song.source != YOUTUBE_MUSIC
+/// Keeps a wire song only when it is an intact song from a source this build does not play,
+/// which another client may still play, held to the same artwork and size rules as a song this
+/// device sends. A damaged song of this build's own source is not kept.
+fn sync_foreign_song(mut song: Song) -> Option<Song> {
+    let intact = song.source != YOUTUBE_MUSIC
         && !song.source.trim().is_empty()
         && !song.provider_id.trim().is_empty()
-        && !song.title.trim().is_empty()
+        && !song.title.trim().is_empty();
+    if !intact {
+        return None;
+    }
+    song.artwork_url = song.artwork_url.filter(|url| safe_artwork(url));
+    fit_sync_song(&mut song);
+    Some(song)
 }
 
 /// Turns a refusal on history routes into a caller-actionable error, marking 409 as
@@ -944,6 +951,16 @@ mod tests {
         put_back(&unread, &mut past, &mut upcoming);
         assert_eq!(ids(&past), ["a", "x", "b", "y"]);
         assert!(upcoming.is_empty());
+
+        // A carried row's artwork is held to the public-only rule like any song sent.
+        let private = Unread {
+            gap: 0,
+            row: json!({"source": "soundcloud", "provider_id": "z", "title": "z",
+                "artwork_url": "https://i.example.com/a.jpg?token=secret"}),
+        };
+        let (mut past, mut upcoming) = (Vec::new(), Vec::new());
+        put_back(&[private], &mut past, &mut upcoming);
+        assert_eq!(past[0].artwork_url, None);
 
         let (mut past, mut upcoming) = (Vec::new(), vec![song("c"); PLAYBACK_UPCOMING_LIMIT]);
         put_back(&[foreign(1, "x")], &mut past, &mut upcoming);
