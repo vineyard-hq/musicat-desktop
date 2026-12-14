@@ -156,8 +156,9 @@ struct Cast {
     /// Each pending user enqueue, skip or take-back holds a clone until it finishes.
     pending: Arc<()>,
     /// What follows the latest skip waiting in `queue`, so a play, pause or seek pressed meanwhile
-    /// runs right after it rather than land on the video it moves away from.
-    follow: Option<Follow>,
+    /// runs right after it rather than land on the video it moves away from. Kept with the moves
+    /// counted when the skip was asked, since one a move dropped no longer leads anywhere.
+    follow: Option<(u64, Follow)>,
     /// The video of a handoff of a paused song. The screen starts whatever it is handed, so it
     /// is paused again once it says it plays this one.
     paused: Option<String>,
@@ -282,7 +283,8 @@ async fn ordered(
         let mut casts = lock(&shared.casts);
         if let Some(cast) = casts.get_mut(device) {
             if wait == Wait::Controls
-                && let Some(follow) = &cast.follow
+                && let Some((asked, follow)) = &cast.follow
+                && *asked == moves
                 && let Some(waiting) = lock(follow).as_mut()
             {
                 waiting.push_back(Asked { action, moves });
@@ -302,7 +304,7 @@ async fn ordered(
                 queue
                     .send(item)
                     .map_err(|_| anyhow::anyhow!("the screen queue stopped"))?;
-                cast.follow = Some(follow);
+                cast.follow = Some((moves, follow));
                 return Ok(());
             }
         }
@@ -970,7 +972,9 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
     let Some(lounge) = lounge() else {
         return Ok(());
     };
+    // a play to a screen being left is dropped, so it does not call off the pause either
     if let Command::Play = command
+        && shared.term.read().await.leaving.as_deref() != Some(device)
         && let Some(cast) = lock(&shared.casts).get_mut(device)
     {
         // a song handed over paused that is played before the screen started it, or before the
@@ -1019,17 +1023,27 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
 }
 
 /// Moves playback off the screen of `device` to this app: ends the term, so nothing waiting in
-/// the screen's queue acts on it any more, and pauses it at once rather than behind them.
+/// the screen's queue acts on it any more, and pauses it at once rather than behind them. The
+/// pause runs on its own, so a screen slow to answer holds up no other command, and a handoff to
+/// the screen or a play pressed on it calls it off.
 async fn leave(shared: &Shared, device: &str) {
     shared.term.write().await.end();
-    let lounge = lock(&shared.casts)
-        .get(device)
-        .and_then(|cast| cast.lounge.clone());
-    if let Some(lounge) = lounge
-        && let Err(error) = lounge.send("pause", Vec::new()).await
-    {
-        log::info!("youtube: cannot pause {device}: {error:#}");
+    let mut casts = lock(&shared.casts);
+    let Some(cast) = casts.get_mut(device) else {
+        return;
+    };
+    let Some(lounge) = cast.lounge.clone() else {
+        return;
+    };
+    if let Some(pausing) = cast.pausing.take() {
+        pausing.abort();
     }
+    let device = device.to_owned();
+    cast.pausing = Some(tokio::spawn(async move {
+        if let Err(error) = lounge.send("pause", Vec::new()).await {
+            log::info!("youtube: cannot pause {device}: {error:#}");
+        }
+    }));
 }
 
 /// Submits videos to the screen's serialized queue worker in arrival order, preserving repeats
@@ -1468,6 +1482,24 @@ mod tests {
         collect_outcomes(outcomes).await;
         drain(&shared).await;
         assert_eq!(*lock(&sent), ["u1", "next", "pause", "u2", "u3"]);
+    }
+
+    #[tokio::test]
+    async fn a_pause_does_not_wait_behind_a_skip_a_move_dropped() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shared = test_shared(&["seed"], None);
+        let (lounge, release) = gated(&sent);
+        let outcomes = submit_enqueues(&shared, "tv-1", lounge, vec!["u1".to_owned()]);
+        command(&shared, &sent, Wait::Skip, "next").await;
+        // a transfer to another screen that fails leaves playback here, with the skip dropped
+        shared.term.write().await.end();
+        command(&shared, &sent, Wait::Controls, "pause").await;
+        assert_eq!(*lock(&sent), ["pause"]);
+
+        release.send(()).unwrap();
+        collect_outcomes(outcomes).await;
+        drain(&shared).await;
+        assert_eq!(*lock(&sent), ["pause", "u1"]);
     }
 
     #[tokio::test]
