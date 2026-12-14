@@ -41,7 +41,8 @@ const STUB_CHUNK_SIZE: usize = 50;
 /// Cap batch retries across a set so a degraded endpoint cannot double every chunk.
 const MAX_HYDRATION_RETRY_CHUNKS: usize = 4;
 const MAX_HYDRATION_RETRY_IDS: usize = MAX_HYDRATION_RETRY_CHUNKS * STUB_CHUNK_SIZE;
-/// Cap per-set individual lookups for stubs still missing after batch retry.
+/// Cap per-set individual lookups for stubs still missing after batch retry. Past it, the
+/// lookups are a sample that speaks for the rest.
 const MAX_MISSING_STUB_PROBES: usize = 25;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
 const SHARE_URL_LIMIT: usize = 4_096;
@@ -904,6 +905,8 @@ async fn hydrate_missing_stubs(
 
 /// Hydrates every unique track id in `ids`, retrying omitted ids in bounded batches and probing
 /// any remaining gaps individually so unresolved tracks fail instead of disappearing silently.
+/// When more remain than can be probed, a sample is: if every sampled track is gone, the rest
+/// are left out as gone too, and if any sampled track exists, the batches are not trusted.
 async fn hydrate_track_ids(
     transport: &(impl Transport + ?Sized),
     ids: &[u64],
@@ -936,17 +939,15 @@ async fn hydrate_track_ids(
             missing.extend(fetch_track_batch(transport, chunk, &mut hydrated).await?);
         }
     }
-    anyhow::ensure!(
-        missing.len() <= MAX_MISSING_STUB_PROBES,
-        "incomplete soundcloud track hydration"
-    );
-    for id in missing {
+    let sampled = missing.len() > MAX_MISSING_STUB_PROBES;
+    for id in missing.into_iter().take(MAX_MISSING_STUB_PROBES) {
         let path = format!("/tracks/{id}");
         let track: WireTrack = match fetch(transport, &path, &[]).await {
             Ok(track) => track,
             Err(error) if error.is::<crate::MissingResource>() => continue,
             Err(error) => return Err(error.context("cannot verify omitted SoundCloud track")),
         };
+        anyhow::ensure!(!sampled, "incomplete soundcloud track hydration");
         anyhow::ensure!(
             validated_track_id(&track)? == id && !track.needs_hydration(),
             "unexpected hydrated SoundCloud track"
@@ -2363,6 +2364,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn many_gone_tracks_leave_the_rest_of_a_set_usable() {
+        let stubs: Vec<_> = (1..=MAX_MISSING_STUB_PROBES as u64 + 10)
+            .map(|id| serde_json::from_value::<WireTrack>(json!({"id": id})).unwrap())
+            .collect();
+        let gone = |found: Option<&'static str>| {
+            StubTransport::new(move |path, query| match path {
+                "/tracks" => {
+                    let ids = query.iter().find(|(k, _)| *k == "ids").unwrap().1;
+                    Ok(match ids.split(',').any(|id| id == "1") {
+                        true => json!([clear_track(1, "Kept", 183, "Forss")]),
+                        false => json!([]),
+                    })
+                }
+                _ if Some(path) == found => Ok(clear_track(2, "Found", 183, "Forss")),
+                _ => Err(crate::MissingResource.into()),
+            })
+        };
+        let hydrated = hydrate_stubs(&gone(None), &stubs).await.unwrap();
+        assert_eq!(hydrated.keys().copied().collect::<Vec<_>>(), [1]);
+        // A sampled track the batches left out means they cannot be trusted for the rest.
+        assert!(
+            hydrate_stubs(&gone(Some("/tracks/2")), &stubs)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn incomplete_hydration_rejects_unverified_entries_and_bounds_recovery() {
         let stubs = |count| {
             (1..=count)
@@ -2377,8 +2406,8 @@ mod tests {
             });
             assert!(hydrate_stubs(&transport, &stubs(count)).await.is_err());
             let calls = transport.recorded();
-            if count == 1 {
-                assert_eq!(calls, ["/tracks", "/tracks/1"]);
+            if count <= MAX_MISSING_STUB_PROBES + 1 {
+                assert_eq!(calls.last().map(String::as_str), Some("/tracks/1"));
             } else {
                 assert!(calls.iter().all(|path| path == "/tracks"));
                 assert!(calls.len() <= MAX_HYDRATION_RETRY_CHUNKS + 1);
