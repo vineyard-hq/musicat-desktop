@@ -10,9 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
-
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
-
 - Use keyboard shortcuts to open Home, Recents and library pages.
 - Show a local song in its folder from the song page.
 - Drag selected songs together into a playlist or the queue.
@@ -81,7 +79,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The lyrics panel stays closed when Musicat relaunches.
 - General settings lets you include or exclude SoundCloud from search and lists your local music folders.
 - Settings simplifies the Startup, Lyrics, Debug and Account sections.
-- Unknown tracks are always checked with Musicat to keep music videos out of automatic queues, so the setting is gone.
+- When music videos are excluded, Musicat now checks unknown recommendations automatically if your account supports it.
 - Musicat deletes the sign-ins, downloads and cached songs that Spotify, Apple Music, Tidal, Deezer, Jellyfin, Plex and Subsonic left on this device, including downloaded audio files. Settings → Storage shows any folder it could not delete.
 - Pressing Enter opens full results immediately when quick search has finished.
 - Search stays responsive while matching songs in large libraries.
@@ -106,15 +104,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Settings group each section's options on a panel under its heading, with less empty space, and pages use more of the dialog's width.
 - Settings open over the current page. Press Escape to return. Account settings are separate from streaming services.
 - Open Profile, Settings or Log Out from the account menu.
-- The Sessions button in the player bar shows a group of people instead of a speaker, and still turns into the device playing while playback is on another one.
+- Find group listening under Listen together in the player bar instead of Sessions. The button shows a group of people instead of a speaker, and still turns into the device playing while playback is on another one.
 - Musicat no longer checks for Sonora updates or reports installations.
-- Sessions are unavailable in release builds. The Sessions settings have been removed.
+- Listen together is unavailable in release builds, and its settings have been removed.
 - Your Discord status no longer carries a Get Sonora button, is named after the service you listen on, and leaves out a link that only Musicat can open.
 - Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Sonora's cover server only if you turn that on.
 - The window, taskbar, tray and system media controls say Musicat, and so do the app's messages.
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
 - Musicat now requires browser sign-in. Invite codes, uploads and the old shared song library have been retired.
-- Musicat now uses Vineyard. You need an invitation and a new online sign-in before you can use offline playback. Accounts, playlists, history and downloads from earlier previews do not carry over.
+- Musicat has a new account system. You need an invitation and a new online sign-in before you can use offline playback. Accounts, playlists, history and downloads from earlier previews do not carry over.
 - Throttle inactive window moved out of Settings into settings.json, where `battery_saver` now takes a frame rate, such as `"battery_saver": 30`.
 - Clearing the search in a song list scrolls back to the song you picked.
 - Local artist pages and the More by row of local albums list releases newest first instead of by name.
