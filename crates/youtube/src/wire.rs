@@ -17,11 +17,16 @@ const MUSIC_VIDEO_TYPE: &[&str] = &[
     "musicVideoType",
 ];
 
-/// A song as YouTube Music lists it, without raw `watchEndpoint` evidence for its content kind.
+/// A song as YouTube Music lists it, without raw `watchEndpoint` evidence for its content kind,
+/// so it stays [`ContentKind::Unknown`] unless the row is one of the listener's uploads.
 /// Only an album listing knows the song's place, so the track and disc numbers stay unknown here
 /// and [`album_detail`] sets them.
 pub fn track(source: ytmusic::Track) -> Track {
-    track_with_kind(source, ContentKind::Unknown)
+    let content_kind = match uploaded(&source) {
+        true => ContentKind::Upload,
+        false => ContentKind::Unknown,
+    };
+    track_with_kind(source, content_kind)
 }
 
 /// Converts a `ytmusic::Track` while preserving an explicit [`ContentKind`] read from raw
@@ -151,6 +156,20 @@ pub(crate) fn panel_item_content_kind(item: &Value, video_id: Option<&str>) -> C
         .at(&["navigationEndpoint", "watchEndpoint"])
         .and_then(|endpoint| watch_endpoint_type(endpoint, video_id));
     content_kind(video_type)
+}
+
+/// Whether a parsed row plays one of the listener's uploads. YouTube credits an upload to artist
+/// and album pages under a privately owned browse id, which `ytmusic` keeps on the row, and files
+/// the upload itself as a video. A row `ytmusic` already swapped for a catalogue song plays that
+/// song instead, so it no longer counts.
+fn uploaded(source: &ytmusic::Track) -> bool {
+    source.is_video()
+        && source
+            .artists
+            .iter()
+            .filter_map(|artist| artist.id.as_deref())
+            .chain(source.album.as_ref().and_then(|album| album.id.as_deref()))
+            .any(crate::links::is_uploaded)
 }
 
 /// Moves an album that a search row listed among a song's artists back to the album, since its
@@ -579,6 +598,58 @@ mod tests {
 
         assert_eq!(track(song_guess).content_kind, ContentKind::Unknown);
         assert_eq!(track(video_guess).content_kind, ContentKind::Unknown);
+    }
+
+    #[test]
+    fn playlist_row_credited_to_privately_owned_pages_is_an_upload() {
+        let row = |video_id: &str, video_type: &str, artist: &str, album: &str| {
+            serde_json::json!({
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": video_id },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{
+                            "text": "Demo",
+                            "navigationEndpoint": { "watchEndpoint": {
+                                "videoId": video_id,
+                                "watchEndpointMusicSupportedConfigs": {
+                                    "watchEndpointMusicConfig": { "musicVideoType": video_type }
+                                }
+                            } }
+                        }] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{
+                            "text": "Me",
+                            "navigationEndpoint": { "browseEndpoint": { "browseId": artist } }
+                        }] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{
+                            "text": "Demos",
+                            "navigationEndpoint": { "browseEndpoint": { "browseId": album } }
+                        }] } } }
+                    ]
+                }
+            })
+        };
+        let parsed = |item: serde_json::Value| {
+            track(ytmusic::parse::list_item_track(&item).expect("row parses")).content_kind
+        };
+
+        assert_eq!(
+            parsed(row(
+                "up1",
+                "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK",
+                "FEmusic_library_privately_owned_artist_detailb_abc",
+                "FEmusic_library_privately_owned_release_detailb_def",
+            )),
+            ContentKind::Upload
+        );
+        assert_eq!(
+            parsed(row(
+                "omv1",
+                "MUSIC_VIDEO_TYPE_OMV",
+                "UCartist",
+                "MPREb_album"
+            )),
+            ContentKind::Unknown
+        );
     }
 
     #[test]
