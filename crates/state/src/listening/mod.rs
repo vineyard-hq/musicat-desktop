@@ -756,13 +756,15 @@ impl Listening {
                 if self.resyncing.is_some() {
                     return;
                 }
-                if self.mirror.update(state).is_err() {
+                let Ok(moved) = self.mirror.update(state) else {
                     log::info!("listening: missed part of the room, reading it again");
                     return self.resync(cx);
-                }
+                };
                 let ours = self.room.as_ref().is_some_and(|room| room.you == by);
                 match (ours, self.pending.is_empty()) {
-                    (true, _) => self.bind_own(),
+                    // A queue-only echo may carry a remote advance we still need to follow.
+                    (true, _) if moved => self.bind_own(),
+                    (true, _) => {}
                     (false, true) => self.follow_room(cx),
                     (false, false) => self.behind = true,
                 }
@@ -1938,7 +1940,24 @@ fn capped<T>(upcoming: impl Iterator<Item = (T, bool)>) -> impl Iterator<Item = 
 /// from `published`, each copy of a song included, stays, so nothing another member queued is
 /// taken out, and of the new songs the first ones put in order keep the places left.
 fn overflow(published: &[TrackId], here: &[TrackId]) -> Vec<usize> {
-    let matched = common(published, here);
+    let mut matched = common(published, here);
+    // Match in order first to distinguish duplicate insertions. A reorder can
+    // leave existing copies outside that sequence, so pair those up too.
+    let mut used = vec![false; published.len()];
+    for &index in matched.iter().flatten() {
+        used[index] = true;
+    }
+    for (slot, song) in matched.iter_mut().zip(here) {
+        if slot.is_none()
+            && let Some(index) = published
+                .iter()
+                .enumerate()
+                .position(|(i, id)| !used[i] && id == song)
+        {
+            used[index] = true;
+            *slot = Some(index);
+        }
+    }
     let mut left = UPCOMING.saturating_sub(matched.iter().flatten().count());
     matched
         .iter()
@@ -2381,6 +2400,11 @@ mod tests {
         // a song played next into a full room has no place either, wherever it was put
         let next: Vec<TrackId> = [song("new")].into_iter().chain(room.clone()).collect();
         assert_eq!(overflow(&room, &next), [0]);
+        // A move and Play Next can both wait behind a pending pause.
+        let mut reordered = next.clone();
+        let first = reordered.remove(1);
+        reordered.insert(UPCOMING - 1, first);
+        assert_eq!(overflow(&room, &reordered), [0]);
         // of an album queued into a room with space for some of it, the rest overflows
         let some = &room[..90];
         let album: Vec<TrackId> = (0..30).map(|n| song(&format!("s{n}"))).collect();
