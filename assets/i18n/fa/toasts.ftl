@@ -3,7 +3,7 @@ toast-playlist-renamed = نام لیست پخش تغییر کرد
 toast-playlist-updated = لیست پخش به‌روز شد
 toast-playlist-cover-changed = جلد لیست پخش تغییر کرد
 toast-playlist-cover-removed = جلد لیست پخش حذف شد
-toast-playlist-reorder-unsupported = این سرویس به Sonora اجازه نمی‌دهد ترتیب لیست پخش را تغییر دهد
+toast-playlist-reorder-unsupported = این سرویس به Musicat اجازه نمی‌دهد ترتیب لیست پخش را تغییر دهد
 toast-playlist-reorder-ruled = این لیست پخش بر اساس قوانینش مرتب شده. مرتب‌سازی را در «قوانین هوشمند» تغییر بده
 toast-playlist-ruled = این لیست پخش آهنگ‌هایش را از قوانین خودش انتخاب می‌کند
 toast-playlist-deleted = لیست پخش حذف شد
@@ -43,7 +43,7 @@ toast-next-artist = هنرمند بعدی پخش می‌شود
 toast-last-artist = هنرمند در آخر پخش می‌شود
 toast-queue-failed = این مورد به صف پخش اضافه نشد
 toast-transfer-failed = پخش روی آن دستگاه ممکن نشد
-toast-queue-local-elsewhere = فایل‌های محلی را نمی‌توان در دستگاه دیگری در صف پخش گذاشت
+toast-queue-local-elsewhere = هنگام پخش روی دستگاه دیگر، فقط آهنگ‌های YouTube Music را می‌توان به صف افزود
 toast-queued-tracks = { $count ->
     [one] { $count } آهنگ به صف پخش اضافه شد
    *[other] { $count } آهنگ به صف پخش اضافه شد
@@ -66,7 +66,7 @@ toast-sleep-ended = تایمر خواب به پایان رسید
 toast-radio-failed = رادیو برای { $name } شروع نشد
 toast-similar-failed = آهنگ مشابه { $name } پیدا نشد
 toast-open-failed = { $name } باز نشد
-toast-open-unsupported = { $name } فایل صوتی‌ای نیست که Sonora بتواند پخش کند
+toast-open-unsupported = { $name } فایل صوتی‌ای نیست که Musicat بتواند پخش کند
 toast-open-all-failed = { $count ->
     [one] { $count } فایل باز نشد
    *[other] { $count } فایل باز نشد
@@ -77,7 +77,7 @@ toast-why = چرا؟
 toast-sign-in-to-play = { $name } فقط برای کاربر واردشده پخش می‌شود
 toast-plan-refused = { $name } فقط با طرح پولی موسیقی پخش می‌کند
 toast-plan-upgrade = مشاهدهٔ طرح‌ها
-toast-restore-failed = { $name } نتوانست دوباره وارد شود، پس Sonora بدون آن ادامه داد
+toast-restore-failed = { $name } نتوانست دوباره وارد شود، پس Musicat بدون آن ادامه داد
 toast-session-invalidated = جلسه { $name } شما باطل شد
 toast-sign-in = ورود
 toast-track-unplayable = { $name } قابل پخش نیست
@@ -182,7 +182,7 @@ toast-share-failed = سرور نتوانست پیوند اشتراک بسازد
 toast-lyrics-copied = متن آهنگ کپی شد
 toast-link-sign-in = برای باز کردن این پیوند وارد { $name } شوید
 toast-keybind-taken = { $name } دیگر آن میانبر را ندارد
-toast-link-unreadable = این پیوند به جایی نمی‌رسد که Sonora بتواند باز کند
+toast-link-unreadable = این پیوند به جایی نمی‌رسد که Musicat بتواند باز کند
 toast-theme-link-unreadable = این پیوند پوسته خراب است یا چیزی غیر از پوسته دارد
 toast-theme-install-failed = نمی‌توان { $name } را نصب کرد
 toast-theme-delete-failed = نمی‌توان { $name } را حذف کرد

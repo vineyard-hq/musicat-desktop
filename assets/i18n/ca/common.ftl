@@ -110,7 +110,7 @@ downloads-cancel-all = Cancel·la totes les baixades
 app-sign-out = Tanca la sessió
 app-quit = Surt
 app-settings = Configuració…
-app-hide = Amaga Sonora
+app-hide = Amaga Musicat
 app-hide-others = Amaga les altres aplicacions
 app-show-all = Mostra-ho tot
 app-edit = Edita
@@ -123,7 +123,7 @@ window-maximize = Maximitza
 window-restore = Restaura
 
 # tray menu
-tray-show = Mostra Sonora
+tray-show = Mostra Musicat
 tray-play = Reprodueix
 tray-pause = Posa en pausa
 

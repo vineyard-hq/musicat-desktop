@@ -62,7 +62,7 @@ equalizer-skipped-more = e { $count ->
        *[other] altre { $count }
     }
 equalizer-skip-unknown-type = tipo di filtro sconosciuto { $name }
-equalizer-skip-unreadable = non è un filtro che Sonora può leggere
+equalizer-skip-unreadable = non è un filtro che Musicat può leggere
 equalizer-skip-no-frequency = nessuna frequenza
 equalizer-skip-no-gain = nessun guadagno
 equalizer-skip-no-width = nessun Q o larghezza di banda
@@ -102,14 +102,14 @@ equalizer-overload-slight = Clipping inferiore a 0,1 dB
 equalizer-lower-preamp = Abbassa il preamp
 equalizer-level = Livello
 equalizer-status-bit-perfect = Bit-perfect
-equalizer-status-bit-perfect-detail = Bit-perfect da Sonora
+equalizer-status-bit-perfect-detail = Bit-perfect da Musicat
 equalizer-status-server = Il server audio poi lo converte a { $khz } kHz
 equalizer-status-altered = Non bit-perfect a causa di:
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = Volume
 equalizer-status-normalized = Normalizzato
-equalizer-status-direct = Riprodotto da Soloist, oltre Sonora
+equalizer-status-direct = Riprodotto direttamente sul dispositivo di uscita
 equalizer-status-rate = { $from } → { $to } kHz
 equalizer-status-bits = { $from } → { $to } bit
 equalizer-status-float = Float → { $to } bit

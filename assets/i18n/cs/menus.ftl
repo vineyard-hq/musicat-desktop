@@ -119,7 +119,7 @@ playlist-create-shelf = Uložit do
 playlist-edit-title = Upravit playlist
 playlist-cover-choose = Vybrat obrázek
 playlist-cover-remove = Odebrat obal
-playlist-cover-unopenable = Sonora tento soubor nedokáže otevřít
+playlist-cover-unopenable = Musicat tento soubor nedokáže otevřít
 playlist-cover-too-large = Tento obrázek je větší než 40 MB
 playlist-cover-not-a-picture = Tento soubor není obrázek JPEG, PNG ani WebP
 

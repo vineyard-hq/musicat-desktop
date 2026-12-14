@@ -109,7 +109,7 @@ playlist-create-shelf = Ruaj te
 playlist-edit-title = Ndrysho listën e luajtjes
 playlist-cover-choose = Zgjidh figurë
 playlist-cover-remove = Hiq kopertinën
-playlist-cover-unopenable = Sonora nuk e hap dot këtë skedar
+playlist-cover-unopenable = Musicat nuk e hap dot këtë skedar
 playlist-cover-too-large = Kjo figurë është më e madhe se 40 MB
 playlist-cover-not-a-picture = Ky skedar nuk është figurë JPEG, PNG ose WebP
 

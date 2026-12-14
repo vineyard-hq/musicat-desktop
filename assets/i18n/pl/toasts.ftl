@@ -3,7 +3,7 @@ toast-playlist-renamed = Zmieniono nazwę playlisty
 toast-playlist-updated = Zaktualizowano playlistę
 toast-playlist-cover-changed = Zmieniono okładkę playlisty
 toast-playlist-cover-removed = Usunięto okładkę playlisty
-toast-playlist-reorder-unsupported = Ten serwis nie pozwala Sonorze zmieniać kolejności w playliście
+toast-playlist-reorder-unsupported = Ten serwis nie pozwala aplikacji Musicat zmieniać kolejności w playliście
 toast-playlist-reorder-ruled = Ta playlista jest sortowana według reguł. Zmień sortowanie w Inteligentnych regułach
 toast-playlist-ruled = Ta playlista sama dobiera utwory według swoich reguł
 toast-playlist-deleted = Usunięto playlistę
@@ -42,7 +42,7 @@ toast-next-artist = Wykonawca zabrzmi następny
 toast-last-artist = Wykonawca zabrzmi na końcu
 toast-queue-failed = Nie udało się dodać do kolejki
 toast-transfer-failed = Nie udało się odtworzyć na tym urządzeniu
-toast-queue-local-elsewhere = Lokalnych plików nie można dodać do kolejki na innym urządzeniu
+toast-queue-local-elsewhere = Podczas przesyłania do urządzenia do kolejki można dodać tylko utwory z YouTube Music
 toast-queued-tracks = { $count ->
     [one] Dodano { $count } utwór do kolejki
     [few] Dodano { $count } utwory do kolejki
@@ -69,7 +69,7 @@ toast-sleep-ended = Wyłącznik czasowy zadziałał
 toast-radio-failed = Nie udało się uruchomić radia dla { $name }
 toast-similar-failed = Nie znaleziono utworów podobnych do { $name }
 toast-open-failed = Nie udało się otworzyć { $name }
-toast-open-unsupported = { $name } to nie plik audio, który Sonora potrafi odtworzyć
+toast-open-unsupported = { $name } to nie plik audio, który Musicat potrafi odtworzyć
 toast-open-all-failed = { $count ->
     [one] Nie udało się otworzyć { $count } pliku
     [few] Nie udało się otworzyć { $count } plików
@@ -79,7 +79,7 @@ toast-open-some-failed = Nie udało się otworzyć części plików
 toast-keys-error = Błąd klucza
 toast-why = Dlaczego?
 toast-sign-in-to-play = { $name } udostępnia muzykę tylko po zalogowaniu
-toast-restore-failed = Nie udało się ponownie zalogować do { $name }, więc Sonora działa dalej bez tego serwisu
+toast-restore-failed = Nie udało się ponownie zalogować do { $name }, więc Musicat działa dalej bez tego serwisu
 toast-session-invalidated = Twoja sesja { $name } została unieważniona
 toast-sign-in = Zaloguj się
 toast-track-unplayable = Nie udało się odtworzyć { $name }
@@ -190,7 +190,7 @@ toast-link-copied = Skopiowano link
 toast-lyrics-copied = Skopiowano tekst
 toast-link-sign-in = Zaloguj się do { $name }, aby otworzyć ten link
 toast-keybind-taken = { $name } nie ma już tego skrótu
-toast-link-unreadable = Ten link nie prowadzi do niczego, co Sonora potrafi otworzyć
+toast-link-unreadable = Ten link nie prowadzi do niczego, co Musicat potrafi otworzyć
 toast-theme-link-unreadable = Ten link do motywu jest uszkodzony lub zawiera coś innego niż motyw
 toast-theme-install-failed = Nie można zainstalować { $name }
 toast-theme-delete-failed = Nie można usunąć { $name }
