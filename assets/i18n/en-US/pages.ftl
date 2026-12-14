@@ -1,5 +1,5 @@
 members-title = Members
-members-empty = Start or join a session to see who is listening with you
+members-empty = Start or join a Session to see who is listening with you
 members-picked = Queued the song playing now
 
 # welcome (Musicat)
