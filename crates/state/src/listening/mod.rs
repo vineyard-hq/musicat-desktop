@@ -2401,7 +2401,7 @@ mod tests {
         let next: Vec<TrackId> = [song("new")].into_iter().chain(room.clone()).collect();
         assert_eq!(overflow(&room, &next), [0]);
         // A move and Play Next can both wait behind a pending pause.
-        let mut reordered = next.clone();
+        let mut reordered = next;
         let first = reordered.remove(1);
         reordered.insert(UPCOMING - 1, first);
         assert_eq!(overflow(&room, &reordered), [0]);
