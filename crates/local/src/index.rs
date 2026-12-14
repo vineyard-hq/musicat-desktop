@@ -157,6 +157,14 @@ impl Index {
         self.invalidate(paths, true);
     }
 
+    /// Has the next scan look at these files again while keeping what was last read from them,
+    /// for a caller whose write to them failed and may or may not have changed them. A file that
+    /// no longer reads then stays in the library as unplayable rather than leaving it.
+    pub fn reread(&self, paths: &[PathBuf]) {
+        let _scan = self.scanning();
+        self.invalidate(paths, false);
+    }
+
     /// Retries failed files on the next walk without losing their last readable metadata.
     pub fn retry(&self, paths: &[PathBuf]) {
         self.invalidate(paths, false);
