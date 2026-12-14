@@ -1253,9 +1253,13 @@ async fn dispatch<F: Fetch>(
                             continue;
                         }
                         // A seek while the first decoder is opening still owes the app its
-                        // start announcement. Otherwise the UI would stay in Loading.
+                        // start announcement, paused or playing. Otherwise the UI would stay in
+                        // Loading.
                         announcing = Some(match announcing.take() {
-                            Some(start @ PlaybackEvent::Playing { .. }) => moved(start, position),
+                            Some(
+                                start @ (PlaybackEvent::Playing { .. }
+                                | PlaybackEvent::Paused { .. }),
+                            ) => moved(start, position),
                             _ => PlaybackEvent::Seeked {
                                 id: Some(active.id.clone()),
                                 request: active.request,
@@ -3955,6 +3959,87 @@ mod tests {
             PlaybackEvent::Paused {
                 id: Some(same),
                 request: second,
+                at: Duration::from_secs(12),
+            }
+        );
+    }
+
+    /// A seek while a paused restore's decoder is still opening must still settle the app on
+    /// Paused, at the new position, rather than leave it in Loading behind a bare Seeked.
+    #[tokio::test]
+    async fn a_seek_while_a_paused_load_opens_still_announces_the_pause() {
+        let fetch = GatedFetch::default();
+        let (commands, command_rx) = unbounded_channel();
+        let (events_tx, event_rx) = unbounded_channel();
+        let mut events: Box<dyn PlaybackEvents> = Box::new(Events(event_rx));
+        let (cue, written) = Cue::new();
+        let (jobs, job_rx) = channel();
+        let (_joins, joined) = unbounded_channel();
+        let (_changed, gone) = unbounded_channel();
+        let seek_gate = SeekGate::default();
+        let audio = AudioLink {
+            cue: cue.clone(),
+            written,
+            gone,
+            heard: Heard::default(),
+            seek_gate: seek_gate.clone(),
+            jobs,
+            joined,
+        };
+        tokio::spawn(dispatch(
+            Arc::new(fetch),
+            config().tuning,
+            command_rx,
+            events_tx,
+            audio,
+        ));
+        let id = TrackId::from("restored");
+        let request = PlayRequest::fresh();
+        commands
+            .send(Command::Load {
+                request,
+                id: id.clone(),
+                at: Some(Duration::from_secs(5)),
+                play: false,
+                seamless: false,
+            })
+            .unwrap();
+
+        // Wait until the fetch is in and the decoder is opening, then seek before it is ready.
+        let mut sent_seek = false;
+        let seq = tokio::time::timeout(PATIENCE, async {
+            loop {
+                match job_rx.try_recv() {
+                    Ok(Job::Play { .. }) if !sent_seek => {
+                        commands
+                            .send(Command::Seek(Duration::from_secs(12)))
+                            .unwrap();
+                        sent_seek = true;
+                    }
+                    Ok(Job::Seek { seq, .. }) => break seq,
+                    Err(TryRecvError::Disconnected) => panic!("engine stopped"),
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        seek_gate.arm(seq, &cue, false);
+
+        let settled = until(&mut events, |event| {
+            matches!(
+                event,
+                PlaybackEvent::Playing { .. }
+                    | PlaybackEvent::Paused { .. }
+                    | PlaybackEvent::Seeked { .. }
+            )
+        })
+        .await;
+        assert_eq!(
+            settled,
+            PlaybackEvent::Paused {
+                id: Some(id),
+                request,
                 at: Duration::from_secs(12),
             }
         );
