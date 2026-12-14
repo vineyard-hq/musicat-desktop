@@ -484,16 +484,19 @@ impl Paced {
         self.start(transport.hushed)
     }
 
-    /// Starts the output, leaving the player paused when `hushed`.
+    /// Starts the output, or leaves it untouched when `hushed`, since the newer pause holding the
+    /// player must not let a single queued sample out. Only a play no [`Hush`] numbered comes
+    /// here hushed: a seamless resume, whose output already plays, or the start of a track that
+    /// pause is about to rest again. The play that lifts the hush wakes the output in turn.
     fn start(&mut self, hushed: bool) -> Result<(), Gone> {
         if self.output.failed() {
             return Err(self.disconnected());
         }
+        if hushed {
+            return Ok(());
+        }
         self.queue.draining = false;
         self.output.play();
-        if hushed {
-            self.queue.player.pause();
-        }
         // a stream that paused on a device the system no longer plays on retires as it wakes
         if self.output.failed() {
             return Err(self.disconnected());
