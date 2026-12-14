@@ -236,6 +236,12 @@ is never committed.
 - Dependencies go in the root `[workspace.dependencies]`. `gpui` and `gpui_platform` are pinned to
   one git rev and move together.
 
+## Branches
+
+Start every new work branch with `feat/`, `fix/`, `perf/`, `docs/`, `chore/`, `refactor/` or `test/`.
+Choose the prefix for the main purpose of the change and follow it with a short, lowercase,
+hyphenated description, such as `fix/queue-order` or `perf/stream-search-results`.
+
 ## Commits
 
 Conventional Commits: `type(scope): description`, imperative, lowercase, no trailing period, no
