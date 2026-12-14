@@ -18,6 +18,7 @@ pub mod outside;
 pub mod potoken;
 pub mod progress;
 mod redact;
+pub mod retired;
 pub mod smart;
 pub mod sync;
 pub mod tls;

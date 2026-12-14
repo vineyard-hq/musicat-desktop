@@ -663,6 +663,7 @@ pub fn init(
     lyrics_providers: Vec<Arc<dyn LyricsProvider>>,
 ) {
     cx.set_global(io.clone());
+    forget_retired(&io, database.clone());
     let settings = cx.new(|cx| {
         let mut settings = AppSettings::load(database.clone());
         settings.watch_files(cx);
@@ -874,6 +875,23 @@ pub fn init(
         wake,
         autostart,
     });
+}
+
+/// Removes what the providers Musicat no longer has left behind on a blocking thread, so an
+/// upgrade drops their sign-ins and downloads without holding up the launch. It runs on every
+/// launch and finds nothing once the first run is done. What it cannot remove stays for the next
+/// launch, and Settings shows the folders among it.
+fn forget_retired(io: &Io, database: storage::Database) {
+    // dropping the handle leaves the sweep running, and nothing waits on its answer
+    drop(io.spawn_blocking(move || {
+        music::retired::sweep();
+        if let Err(error) = downloads::forget_retired(&database) {
+            log::warn!(
+                "downloads: cannot forget the retired providers' downloads: {}",
+                music::trouble::log_category(&error)
+            );
+        }
+    }));
 }
 
 #[cfg(test)]

@@ -74,7 +74,8 @@ impl SettingsView {
         Row::new(t!("settings-space-used"), control).into_any_element()
     }
 
-    /// Select the old player folders in the file manager so the owner can remove them.
+    /// Selects the folders of removed services that the clean-up at launch could not delete in
+    /// the file manager, so the owner can remove them.
     pub(super) fn retired_player_row(&self, cx: &App) -> AnyElement {
         let folders = self.retired_player.clone();
         let reveal = Button::new("show-retired-player")
