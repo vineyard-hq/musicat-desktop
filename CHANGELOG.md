@@ -154,6 +154,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Removing a play from history now removes the selected entry even when the same song played twice in one second.
 - Playback sync keeps a newly started song when an older progress update conflicts with another device.
 - Continuing playback from another device keeps the songs this computer cannot play in that device's queue, until you change the queue here.
+- Songs from another device that this computer cannot play also stay in its queue when repeat all starts over while offline, or when you press Previous with 200 or more songs coming up.
 - Editing a playlist while it downloads no longer leaves the offline copy behind.
 - Musicat retries recorded download clears before unlocking offline audio.
 - Musicat keeps your local queue and listening history when a sync response contains a broken entry.
