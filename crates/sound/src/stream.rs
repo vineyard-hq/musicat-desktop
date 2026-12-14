@@ -30,19 +30,16 @@ use tokio::sync::{oneshot, watch};
 
 use sealed::Sealed;
 
-use crate::ranged;
-
 /// How much has to be in before the decoder is let loose on the spool. At any ordinary bitrate
 /// this is several seconds of audio, and the download outruns playback many times over, so the
 /// lead only grows from here.
 pub const PREROLL: usize = 256 * 1024;
 
-/// How long a read waits for bytes that have not arrived. A wait on the audio thread is silence,
-/// so it is bounded, because a connection that never answers must not hold the output for the
-/// rest of the session. It outlasts the most a ranged download keeps asking for, so a connection
-/// that drops for a while comes back to the same track, and a download that gives up fails the
-/// read with its own error before this runs out. Stop, seek and load interrupt the wait at once.
-const PATIENCE: Duration = ranged::GIVE_UP.saturating_add(Duration::from_secs(15));
+/// How long a read waits for bytes that have not arrived, unless its [`Source`] says otherwise.
+/// A wait on the audio thread is silence, so it is bounded, because a connection that never
+/// answers must not hold the output for the rest of the session. Stop, seek and load interrupt
+/// the wait at once.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The most one track may spool unless its body allows more. A long album side is tens of
 /// megabytes, so this is only a ceiling on what a wrong `Content-Length` or an endless body can
@@ -146,6 +143,13 @@ impl Body for Plain {}
 pub trait Source: Send + 'static {
     /// The next part of the body, or `None` once it has all arrived.
     fn chunk(&mut self) -> impl Future<Output = Result<Option<Bytes>>> + Send;
+
+    /// How long a reader waits for the next byte before it gives up on the track. A source that
+    /// keeps asking again after a failure answers more than the longest it can go without a byte,
+    /// so it is the source that decides a track is lost.
+    fn patience(&self) -> Duration {
+        PATIENCE
+    }
 }
 
 /// A failed read drops the url from its error, since a media url is often signed and the error
@@ -411,6 +415,8 @@ struct Buffered<B> {
 struct Shared<B> {
     state: Mutex<Buffered<B>>,
     filled: Condvar,
+    /// How long a read waits for bytes that have not arrived, as the source asked.
+    patience: Duration,
     /// Dropping the last strong handle closes this channel so [`pump`] aborts any pending
     /// `Source::chunk` read or retry immediately.
     _stop: Option<oneshot::Sender<()>>,
@@ -560,6 +566,7 @@ impl<B: Body> Stream<B> {
                 body,
             }),
             filled: Condvar::new(),
+            patience: source.patience(),
             _stop: stop,
         });
         let (progress, arrived) = watch::channel(head.len());
@@ -669,7 +676,7 @@ impl<B: Body> Stream<B> {
         mut read: impl FnMut(&mut B, &mut Spool, bool) -> Option<T>,
     ) -> Option<T> {
         let mut state = self.shared.state.lock().ok()?;
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + self.shared.patience;
         loop {
             let Buffered {
                 spool,
@@ -737,6 +744,7 @@ impl<B: Body> Stream<B> {
                 body,
             }),
             filled: Condvar::new(),
+            patience: PATIENCE,
             _stop: None,
         });
         let (_, arrived) = watch::channel(0usize);
@@ -906,7 +914,9 @@ impl<B: Body> Reader<B> {
             {
                 return self.presented(state.spool.len());
             }
-            let Ok((held, timed_out)) = self.shared.filled.wait_timeout(state, PATIENCE) else {
+            let Ok((held, timed_out)) =
+                self.shared.filled.wait_timeout(state, self.shared.patience)
+            else {
                 return 0;
             };
             if timed_out.timed_out() {
@@ -982,7 +992,7 @@ impl<B: Body> Read for Reader<B> {
             let (held, timed_out) = self
                 .shared
                 .filled
-                .wait_timeout(state, PATIENCE)
+                .wait_timeout(state, self.shared.patience)
                 .map_err(|_| io::Error::other("the track buffer is poisoned"))?;
             if self.cancel.as_ref().is_some_and(|c| c.cancelled()) {
                 return Err(io::ErrorKind::ConnectionAborted.into());

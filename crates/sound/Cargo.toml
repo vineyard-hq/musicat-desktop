@@ -65,5 +65,8 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
 ] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
