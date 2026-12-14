@@ -263,9 +263,31 @@ would only judge by looking at it. When the change alters something that already
 before and after. The images go below the list with no heading. A small spacing nudge or a change
 nobody can see needs none.
 
+The one other heading allowed is `## Suggested AGENTS.md additions`, below the screenshots, when
+the work turned up a rule this file should gain (see below).
+
 ## Changelog
 
 `CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Add to
 `## [Unreleased]` as features land, under `Added`, `Changed` or `Fixed`. Each entry is one short
 line saying what someone using Musicat can now do. Leave out implementation details and any work
 no user can observe.
+
+## Keeping this file useful
+
+Every agent session reads this file, so each line has to earn its place.
+
+- **Propose, don't edit.** When a session finds a pattern future sessions would get wrong, it
+  puts the proposed text under `## Suggested AGENTS.md additions` in its pull request and leaves
+  this file alone. The owner decides what goes in, and a dedicated `docs(agents): …` commit adds
+  it. Fixing a rule that has gone stale, such as a renamed type or path, is welcome at any time.
+- **A new rule meets all three tests.** It is non-obvious, so someone who knows the codebase
+  would still get it wrong. It has come up more than once, in one session or across several. It
+  is concrete enough to act on, naming the type, path or call to use rather than a principle.
+- **A rule says why.** Commits carry no body, so the reason lives in the rule itself, in the
+  same sentence or the next.
+- **Traps, not maps.** Write what goes wrong and how to avoid it. Leave out module layouts, data
+  flow and lists of key types, which go stale and can be read from the code. The crate layout and
+  dependency direction above stay because they are rules: each crate gets one line and no more.
+- **One file.** A rule about one crate goes in the section it belongs to and names the crate,
+  rather than in a file of its own that some agents never load.
