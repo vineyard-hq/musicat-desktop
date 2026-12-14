@@ -3708,15 +3708,12 @@ impl Playback {
             BeginAction::HandOver => true,
             BeginAction::Local => false,
         };
-        if !hand_over && self.is_track_pending(&tracks[index]) {
+        // Gate the opener before touching shuffle or the queue. A start refused after the queue
+        // moved would stop what is playing and leave the new songs showing as current.
+        if !hand_over && !self.accepts_transfer(&tracks[index], cx) {
             return false;
         }
-        // Persist shuffle only after accepting the new opener. Otherwise a failed
-        // request would also scramble the queue that is still playing.
         if force_shuffle {
-            if !hand_over && !self.accepts_transfer(&tracks[index], cx) {
-                return false;
-            }
             self.queue
                 .update(cx, |queue, cx| queue.set_shuffle(true, cx));
         }
