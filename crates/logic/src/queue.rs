@@ -888,11 +888,16 @@ impl<O: Clone + PartialEq> Order<O> {
                     .entry((std::ptr::from_ref(track), entry.track.content_kind))
                     .or_insert_with(|| {
                         let mut updated = track.clone();
-                        if matches!(
-                            updated.content_kind,
-                            music::ContentKind::Unknown | music::ContentKind::Unspecified
-                        ) && !entry.track.content_kind.is_unspecified()
-                        {
+                        // An entry saved before tracks were classified stays unspecified, so
+                        // a restore keeps it as it was admitted rather than filtering it out.
+                        let keep = match updated.content_kind {
+                            music::ContentKind::Unknown => true,
+                            music::ContentKind::Unspecified => {
+                                !entry.track.content_kind.is_unspecified()
+                            }
+                            _ => false,
+                        };
+                        if keep {
                             updated.content_kind = entry.track.content_kind;
                         }
                         Arc::new(updated)
@@ -2047,6 +2052,19 @@ mod tests {
         );
         assert_eq!(restored.upcoming().filter(|t| t.name == "clip").count(), 1);
         assert_eq!(restored.upcoming().filter(|t| t.name == "audio").count(), 1);
+    }
+
+    #[test]
+    fn refresh_keeps_an_unclassified_saved_entry_playable_as_saved() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("saved")], 0, Some("radio"));
+        let mut fresh = track("saved");
+        fresh.name = "renamed".to_owned();
+        fresh.content_kind = music::ContentKind::Unknown;
+        assert!(order.refresh(|_| Some(&fresh)));
+        let current = order.current().unwrap();
+        assert_eq!(current.name, "renamed");
+        assert_eq!(current.content_kind, music::ContentKind::Unspecified);
     }
 
     fn entry(id: &str) -> Entry<()> {
