@@ -49,6 +49,17 @@ const LONGEST_WAIT: Duration = Duration::from_secs(8);
 const MEDIA_CONNECT: Duration = Duration::from_secs(5);
 const MEDIA_STALL: Duration = Duration::from_secs(8);
 
+/// The longest a download goes without a new byte before it gives up and fails the stream. The
+/// window opens at the last byte: the ask that is still allowed just before it closes may wait
+/// `LONGEST_WAIT`, connect for `MEDIA_CONNECT` and wait `MEDIA_STALL` for its headers, and a
+/// response that then stalls takes another `MEDIA_STALL` to notice. A reader waiting on the
+/// download is patient for longer than this, so it is the download that decides a track is lost.
+pub(crate) const GIVE_UP: Duration = RETRY_WINDOW
+    .saturating_add(LONGEST_WAIT)
+    .saturating_add(MEDIA_CONNECT)
+    .saturating_add(MEDIA_STALL)
+    .saturating_add(MEDIA_STALL);
+
 /// How many fresh urls one download asks for once the one it holds is refused. A refusal that
 /// outlasts them is not an expired url.
 const RENEWALS: u32 = 3;
@@ -246,7 +257,7 @@ impl Resuming {
     pub async fn open(address: Address) -> Result<Self> {
         let name = address.name;
         let mut file = Self::new(address, 0);
-        file.connect()
+        file.connect(&mut Backoff::new(name))
             .await
             .with_context(|| format!("cannot stream the {name} track"))?;
         Ok(file)
@@ -258,11 +269,10 @@ impl Resuming {
     }
 
     /// Opens a response from the first byte not yet received. A failed connection or server is
-    /// asked again with a growing wait, and a refused url is renewed first. The first response
-    /// says how long the download and the file are.
-    async fn connect(&mut self) -> Result<()> {
+    /// asked again with a growing wait under `backoff`, and a refused url is renewed first. The
+    /// first response says how long the download and the file are.
+    async fn connect(&mut self, backoff: &mut Backoff) -> Result<()> {
         let name = self.address.name;
-        let mut backoff = Backoff::new(name);
         loop {
             match self.request().await {
                 Ok((response, ranged, until)) => {
@@ -354,8 +364,10 @@ impl stream::Source for Resuming {
         let name = self.address.name;
         let mut backoff = Backoff::new(name);
         loop {
+            // A reconnect counts against the window that opened at the last byte, so a dead
+            // connection gives up within `GIVE_UP` of it rather than a window later.
             let Some(response) = &mut self.response else {
-                self.connect()
+                self.connect(&mut backoff)
                     .await
                     .with_context(|| format!("cannot resume the {name} track"))?;
                 continue;
