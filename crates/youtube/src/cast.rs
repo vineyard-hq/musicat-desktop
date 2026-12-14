@@ -402,7 +402,13 @@ impl Worker {
         };
         let shared = self.shared.clone();
         let screen = device.clone();
+        let asked = self.shared.transfers.load(Ordering::Relaxed);
         ordered(&self.shared, &device, Wait::Enqueues, async move {
+            // a later screen choice made while this waited owns the screen now
+            if shared.transfers.load(Ordering::Relaxed) != asked {
+                log::info!("youtube: a later transfer replaced the move back here");
+                return Ok(());
+            }
             take_back_screen(&shared, &screen, lounge).await
         })
         .await
