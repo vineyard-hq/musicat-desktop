@@ -498,9 +498,29 @@ pub trait EditableLibrary: Send + Sync {
 pub trait TagEditing: Send + Sync {
     async fn track_tags(&self, track_id: &str) -> Result<TrackTags>;
     /// Writes `tags` into the track's file. With `keep_dates` every file the edit rewrites keeps
-    /// the modification time it had, so a library sorted by date added holds its order.
+    /// the modification time it had, so a library sorted by date added holds its order. A new
+    /// date goes to the album's other files too, and a save that fails after some of them took
+    /// it carries [`PartialAlbumDate`] in its error, since those files did change.
     async fn set_track_tags(&self, track_id: &str, tags: TrackTags, keep_dates: bool)
     -> Result<()>;
+}
+
+/// How many other files of an album took a new date before the save of the edited file itself
+/// failed. Those files did change, so the library has to read them again, and saving again
+/// finishes the edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartialAlbumDate {
+    pub dated: usize,
+}
+
+impl std::fmt::Display for PartialAlbumDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} other files of the album already had their date changed",
+            self.dated
+        )
+    }
 }
 
 /// The provider's tracks are files the listener can delete from disk.
