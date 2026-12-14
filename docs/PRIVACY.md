@@ -90,6 +90,13 @@ local plays, private or credentialed cover URLs, or your computer’s hostname t
 sync. Playback controlled by another device is not reported, and none of this data is sent
 to YouTube Music.
 
+One exception keeps a shared queue whole. When you continue a queue that another of your
+devices saved, songs in it that this computer cannot play, such as songs from other
+services, are sent back as they were received the next time this computer saves that queue,
+so the other device does not lose them. They come from your own account’s checkpoint and
+never from what you play here, their cover addresses pass the same check as every other
+song’s, and they are dropped as soon as you edit or replace the queue on this computer.
+
 ## Browsing and search
 
 YouTube Music receives requests from your device, including its network address.
