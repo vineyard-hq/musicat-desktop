@@ -1658,8 +1658,11 @@ fn save_tags(
         let Some(target) = &target else {
             return false;
         };
-        tags::identity(sibling).is_ok_and(|other| other.file == target.file)
-            && (target.links > 1 || real.is_some() && std::fs::canonicalize(sibling).ok() == real)
+        tags::identity(sibling).is_ok_and(|other| {
+            other.file == target.file
+                && (target.links > 1 && other.links > 1
+                    || real.is_some() && std::fs::canonicalize(sibling).ok() == real)
+        })
     };
     let (aliases, siblings): (Vec<_>, Vec<_>) = album_tracks
         .into_iter()
@@ -1676,19 +1679,12 @@ fn save_tags(
     let mut saved = Ok(());
     for sibling in siblings {
         if let Err(error) = tags::write_date(&sibling, &updated.date, keep_dates) {
-            let done = written.len();
-            saved = match done {
-                0 => Err(error),
-                _ => Err(error.context(format!(
-                    "{done} other files of the album already took the new date and {} is \
-                     unchanged; saving again carries the date to the rest",
-                    path.display()
-                ))),
-            };
+            saved = Err(error);
             break;
         }
         written.push(sibling);
     }
+    let dated = written.len();
     if saved.is_ok() {
         saved = tags::write_planned(path, updated, plan);
         if saved.is_ok() {
@@ -1697,6 +1693,15 @@ fn save_tags(
             written.extend(real.filter(|real| real != path));
             written.extend(aliases);
         }
+    }
+    // the person's other files changed, so the error says so rather than look like nothing did
+    if dated > 0 {
+        saved = saved.with_context(|| {
+            format!(
+                "{dated} other files of the album already took the new date; saving again \
+                 carries it to the rest"
+            )
+        });
     }
     // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
     // would trust the old tags. Dropping the rows of every file written, even when a later
