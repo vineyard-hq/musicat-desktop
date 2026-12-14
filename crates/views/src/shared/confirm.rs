@@ -397,6 +397,7 @@ async fn reconcile_deleted(
         LocalRevision::current(&library, &playback, cx)
     });
     let executor = cx.background_executor().clone();
+    let mut released = false;
     let unresolved = run_reconcile(
         &ids,
         current,
@@ -414,11 +415,20 @@ async fn reconcile_deleted(
                     playback.update(cx, |playback, cx| {
                         playback.finish_deletion_check(&owner, &ids, missing, cx);
                     });
+                    released = true;
                 })
             })
         },
     )
     .await;
+    if !released {
+        // A superseded stalled pass applied nothing, but its shield still has to come off.
+        cx.update(|cx| {
+            playback.update(cx, |playback, cx| {
+                playback.finish_deletion_check(&owner, &ids, &[], cx);
+            });
+        });
+    }
     if !unresolved.is_empty() {
         log::warn!("local: could not verify some deleted track files");
         cx.update(|cx| show_reconcile_failed(unresolved, owner, library, playback, io, cx));
