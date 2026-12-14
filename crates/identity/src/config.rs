@@ -36,7 +36,8 @@ pub struct Config {
     pub api: String,
     /// How long the browser has to come back.
     pub wait: Duration,
-    /// Where the sign-in is kept between runs: this instance's keychain entry.
+    /// Where the sign-in is kept between runs: this instance's keychain entry for this
+    /// issuer, client and API.
     pub(crate) store: Store,
 }
 
@@ -49,15 +50,16 @@ impl Config {
         Self::with_overrides(
             std::env::var_os(CLIENT_VAR),
             std::env::var_os(API_VAR),
-            Store::keychain(),
+            Store::keychain,
         )
     }
 
-    /// The configuration with the given overrides in place of the official values.
+    /// The configuration with the given overrides in place of the official values, keeping its
+    /// sign-in where `store` puts one for its issuer, client and API.
     fn with_overrides(
         client: Option<OsString>,
         api: Option<OsString>,
-        store: Store,
+        store: impl FnOnce(&str, &str, &str) -> Store,
     ) -> Result<Self> {
         let client_id = match client {
             Some(value) => {
@@ -72,11 +74,11 @@ impl Config {
             None => API.to_owned(),
         };
         Ok(Self {
+            store: store(ISSUER, &client_id, &api),
             issuer: ISSUER.to_owned(),
             client_id,
             api,
             wait: WAIT,
-            store,
         })
     }
 }
@@ -139,7 +141,7 @@ mod tests {
         Config::with_overrides(
             client.map(OsString::from),
             api.map(OsString::from),
-            Store::memory(),
+            |_, _, _| Store::memory(),
         )
     }
 

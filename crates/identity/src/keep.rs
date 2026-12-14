@@ -1,12 +1,15 @@
 //! Where a Musicat sign-in is kept between runs: one entry of this instance's own in the OS
 //! keychain, holding the refresh token beside the issuer, client and API it was issued for and
-//! the account it signs in to.
+//! the account it signs in to. A test instance keeps one entry for each issuer, client and API
+//! it is run against, since builds of different branches may sign in to different services and
+//! would otherwise take turns replacing each other's sign-in.
 //!
 //! Every change to the entry goes through one lock that also counts sign-ins and sign-outs, its
 //! epoch. A refresh notes the epoch before it goes out and writes its rotated token back only if
 //! the epoch is still the same, so a refresh that lands after a sign-out never brings the
 //! sign-in back.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -18,6 +21,8 @@ use crate::Config;
 
 /// What the keychain entry is called after the instance's own name.
 const ENTRY: &str = "musicat-account";
+/// How many bytes of the service's digest name a test instance's entry for it.
+const SLOT_BYTES: usize = 6;
 
 /// A kept sign-in: the refresh token and everything it is bound to.
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,8 +84,8 @@ pub(crate) struct Shelf {
 }
 
 enum Backend {
-    /// This instance's entry in the OS keychain.
-    Keychain,
+    /// This instance's entry in the OS keychain, by the name it is kept under.
+    Keychain(String),
     /// An entry in memory, for tests that must not touch the person's keychain.
     #[cfg(test)]
     Memory,
@@ -99,7 +104,7 @@ struct Held {
 impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.0.backend {
-            Backend::Keychain => "Store::Keychain",
+            Backend::Keychain(_) => "Store::Keychain",
             #[cfg(test)]
             Backend::Memory => "Store::Memory",
         })
@@ -107,11 +112,18 @@ impl fmt::Debug for Store {
 }
 
 impl Store {
-    /// This instance's keychain entry. Every config of the run shares it, and its epoch.
-    pub(crate) fn keychain() -> Self {
-        static KEYCHAIN: OnceLock<Store> = OnceLock::new();
+    /// This instance's keychain entry for the issuer, client and API given. Every config of
+    /// the run that names the same entry shares it, and its epoch.
+    pub(crate) fn keychain(issuer: &str, client_id: &str, api: &str) -> Self {
+        static KEYCHAIN: OnceLock<Mutex<HashMap<String, Store>>> = OnceLock::new();
+        let current = instance::Instance::current();
+        let name = entry_name(current.folder(), current.is_own(), issuer, client_id, api);
         KEYCHAIN
-            .get_or_init(|| Self::new(Backend::Keychain))
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(name.clone())
+            .or_insert_with(|| Self::new(Backend::Keychain(name)))
             .clone()
     }
 
@@ -291,7 +303,7 @@ impl Store {
 
     fn load(&self, _held: &Held) -> Result<Option<Vec<u8>>> {
         match self.0.backend {
-            Backend::Keychain => match entry()?.get_secret() {
+            Backend::Keychain(ref name) => match entry(name)?.get_secret() {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(error) => Err(anyhow!(error)).context("cannot read the keychain"),
@@ -303,7 +315,7 @@ impl Store {
 
     fn save(&self, _held: &mut Held, bytes: &[u8]) -> Result<()> {
         match self.0.backend {
-            Backend::Keychain => entry()?
+            Backend::Keychain(ref name) => entry(name)?
                 .set_secret(bytes)
                 .map_err(|error| anyhow!(error))
                 .context("cannot write to the keychain"),
@@ -320,7 +332,7 @@ impl Store {
 
     fn remove(&self, _held: &mut Held) -> Result<()> {
         match self.0.backend {
-            Backend::Keychain => match entry()?.delete_credential() {
+            Backend::Keychain(ref name) => match entry(name)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(error) => Err(anyhow!(error)).context("cannot remove from the keychain"),
             },
@@ -333,17 +345,67 @@ impl Store {
     }
 }
 
-/// This instance's keychain entry, apart from the vault key and from every other instance.
-fn entry() -> Result<keyring::Entry> {
-    let name = instance::Instance::current().folder();
-    keyring::Entry::new(&format!("{name}://{ENTRY}"), name)
+/// This instance's keychain entry by the name `entry_name` gave it, apart from the vault key
+/// and from every other instance.
+fn entry(name: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(name, instance::Instance::current().folder())
         .map_err(|error| anyhow!(error))
         .context("cannot open the keychain entry")
 }
 
+/// The name of the entry a sign-in to the issuer, client and API given is kept under. The
+/// person's own Musicat keeps one entry under the name it always had, so an update never signs
+/// anyone out. A test instance keeps one for each service, named after a digest of it.
+fn entry_name(folder: &str, own: bool, issuer: &str, client_id: &str, api: &str) -> String {
+    if own {
+        return format!("{folder}://{ENTRY}");
+    }
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in [issuer, client_id, api] {
+        context.update(part.as_bytes());
+        // a separator no part can hold, so moving text between parts changes the digest
+        context.update(&[0]);
+    }
+    let slot: String = context.finish().as_ref()[..SLOT_BYTES]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{folder}://{ENTRY}/{slot}")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Record, Store};
+    use super::{Record, Store, entry_name};
+
+    /// The person's own Musicat keeps its sign-in where it always did, while a test instance
+    /// keeps one sign-in for each service, so builds that sign in to different services stop
+    /// replacing each other's.
+    #[test]
+    fn a_test_instance_keeps_one_sign_in_for_each_service() {
+        let own = entry_name("own", true, "https://a", "client", "https://api");
+        assert_eq!(own, "own://musicat-account");
+        assert_eq!(
+            entry_name("own", true, "https://b", "other", "https://api"),
+            own
+        );
+
+        let current = entry_name("dev", false, "https://a", "client", "https://api");
+        assert_eq!(
+            current,
+            entry_name("dev", false, "https://a", "client", "https://api")
+        );
+        assert!(current.starts_with("dev://musicat-account/"));
+        for other in [
+            entry_name("dev", false, "https://b", "client", "https://api"),
+            entry_name("dev", false, "https://a", "other", "https://api"),
+            entry_name("dev", false, "https://a", "client", "https://elsewhere"),
+            // text moved from one part to the next names another service
+            entry_name("dev", false, "https://a", "clienthttps://api", ""),
+            entry_name("review", false, "https://a", "client", "https://api"),
+        ] {
+            assert_ne!(other, current);
+        }
+    }
 
     fn record(token: &str) -> Record {
         Record {
