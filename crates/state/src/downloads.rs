@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1584,7 +1585,14 @@ impl Downloads {
             .as_mut()
             .is_some_and(|removed| removed.uncertain.remove(&id))
             | self.awaiting_release.remove(&id).is_some();
-        self.pending_releases.remove(&id);
+        if self.pending_releases.remove(&id)
+            && let Some(releasing) = self
+                .releasing
+                .as_ref()
+                .filter(|releasing| releasing.checking.contains(&id))
+        {
+            releasing.gate.withdraw(&id);
+        }
         match self.tracks.get_mut(&id) {
             Some(entry) => {
                 entry.single |= single;
@@ -2408,6 +2416,7 @@ impl Downloads {
                 break 'step ReleaseStep::Wait;
             }
             if let Some(releasing) = &mut self.releasing {
+                releasing.gate.renew();
                 releasing.checking = ids.iter().cloned().collect();
             }
             ReleaseStep::Pass(ids, releases)
@@ -2614,17 +2623,63 @@ impl Drop for Releasing {
 /// Lets a release pass on a blocking thread touch files only while it stays open. Closing it
 /// waits out the one track the pass is on.
 #[derive(Clone, Default)]
-struct Gate(Arc<Mutex<bool>>);
+struct Gate(Arc<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    closed: AtomicBool,
+    /// Held while the pass works on a track, so closing waits for it.
+    working: Mutex<()>,
+    /// Tracks asked for again since the pass started, whose download it leaves alone.
+    withdrawn: Mutex<HashSet<String>>,
+}
 
 impl Gate {
     fn close(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        // set before waiting, so the pass cannot take another track while this waits
+        self.0.closed.store(true, Ordering::SeqCst);
+        drop(
+            self.0
+                .working
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    /// Keeps the pass from removing the download of track `id`, which was asked for again.
+    fn withdraw(&self, id: &str) {
+        self.0
+            .withdrawn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned());
+    }
+
+    /// Starts a new pass with nothing withdrawn, since every track it checks is pending again.
+    fn renew(&self) {
+        self.0
+            .withdrawn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn withdrawn(&self, id: &str) -> bool {
+        self.0
+            .withdrawn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
     }
 
     /// Runs `work` unless the gate has closed, and keeps it from closing until `work` is done.
     fn through<R>(&self, work: impl FnOnce() -> R) -> Option<R> {
-        let closed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        (!*closed).then(work)
+        let _working = self
+            .0
+            .working
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (!self.0.closed.load(Ordering::SeqCst)).then(work)
     }
 
     fn is(&self, other: &Gate) -> bool {
@@ -3049,7 +3104,7 @@ fn run_pending(database: &Database, provider: Option<&str>) -> bool {
 
 /// Checks each of `ids` on a blocking thread and answers the ones whose download is gone. One
 /// still present is removed and checked again on the next pass, and one that cannot be told yet
-/// stays. It stops once `gate` closes or `current` says a purge has moved the stamp, and works
+/// or was asked for again since the pass started stays. It stops once `gate` closes or `current` says a purge has moved the stamp, and works
 /// under the download lock so a purge waits for the track it is on.
 fn release_pass(
     ids: Vec<String>,
@@ -3062,6 +3117,9 @@ fn release_pass(
         let _worker = download_io();
         let track = music::TrackId::Provider(id.clone());
         let Some(gone) = gate.through(|| {
+            if gate.withdrawn(&id) {
+                return Some(false);
+            }
             current().then(|| match releases.present(&track) {
                 Ok(false) => true,
                 Ok(true) => {
@@ -5088,9 +5146,12 @@ mod tests {
             ids(&["kept"])
         );
 
-        // a purge that moved the stamp stops the pass before it touches anything, as does
-        // dropping the loop that owns the gate
+        // a track asked for again keeps its download, and a purge that moved the stamp stops the
+        // pass before it touches anything, as does dropping the loop that owns the gate
         shelf.present.lock().unwrap().insert("kept".into());
+        let asked_again = Gate::default();
+        asked_again.withdraw("kept");
+        assert!(release_pass(ids(&["kept"]), &shelf, &asked_again, || true).is_empty());
         assert!(release_pass(ids(&["gone", "kept"]), &shelf, &gate, || false).is_empty());
         gate.close();
         assert!(release_pass(ids(&["gone", "kept"]), &shelf, &gate, || true).is_empty());
