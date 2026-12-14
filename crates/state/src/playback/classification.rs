@@ -234,17 +234,22 @@ impl Writer {
 static WRITER: std::sync::LazyLock<Writer> =
     std::sync::LazyLock::new(|| Writer::new(Cache::standard()));
 
-/// Reuse the same candidates locally if the listener revokes online consent mid-page. The online
-/// lookup gives up after `wait` when that is sooner than its own budget.
+/// Reuse the same candidates locally if the listener revokes online consent mid-page. With a
+/// `wait`, the whole page, cache work included, gives up after it as unanswered.
 pub(super) async fn resolve(
     service: Option<Arc<dyn TrackClassification>>,
     candidates: Vec<Track>,
     stop_online: tokio::sync::watch::Receiver<()>,
     wait: Option<Duration>,
 ) -> Resolved {
-    WRITER
-        .resolve_page(service, candidates, stop_online, Policy::within(wait))
-        .await
+    let page = WRITER.resolve_page(service, candidates, stop_online, Policy::within(wait));
+    let Some(wait) = wait else {
+        return page.await;
+    };
+    tokio::time::timeout(wait, page).await.unwrap_or(Resolved {
+        songs: Vec::new(),
+        unanswered: true,
+    })
 }
 
 /// Queue explicit observations in order without awaiting a SQLite write.
@@ -286,6 +291,8 @@ impl Writer {
             _ = stop_online.changed() => None,
             songs = lookup => Some(songs),
         };
+        // A lookup that failed stays failed through the reread below, which asks no one.
+        let failed = result.as_ref().is_some_and(|songs| songs.unanswered);
         if let Some(songs) = result.and_then(|songs| stable_songs(&observations, songs)) {
             return songs;
         }
@@ -295,10 +302,12 @@ impl Writer {
         let flushed = self.flush().await.unwrap_or_default();
         let songs = resolve_flushed(self.cache.clone(), None, candidates, flushed, policy).await;
         // Still moving after a retry: no verdict of this page can be trusted.
-        stable_songs(&observations, songs).unwrap_or(Resolved {
+        let mut resolved = stable_songs(&observations, songs).unwrap_or(Resolved {
             songs: Vec::new(),
             unanswered: true,
-        })
+        });
+        resolved.unanswered |= failed;
+        resolved
     }
 }
 

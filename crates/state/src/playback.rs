@@ -4092,7 +4092,7 @@ impl Playback {
                         }
                         this.continue_station(cx);
                         if this.track.is_none() && this.queue.read(cx).has_next() {
-                            this.follow_queue(Start::Segue, cx);
+                            this.follow_station(cx);
                         } else if this.topping.is_none() {
                             this.stranded(cx);
                         }
@@ -4553,7 +4553,7 @@ impl Playback {
                             queue.extend_context(tracks, station.origin.clone(), cx)
                         });
                         if idle && this.queue.read(cx).has_next() {
-                            this.follow_queue(Start::Segue, cx);
+                            this.follow_station(cx);
                         }
                     }
                     Err(error) => {
@@ -4567,6 +4567,16 @@ impl Playback {
             },
             cx,
         ));
+    }
+
+    /// Moves onto the station's stretch that just landed on an ended queue. A pause asked for in
+    /// the gap, by the listener or a sleep timer, holds, so the stretch opens paused.
+    fn follow_station(&mut self, cx: &mut Context<Self>) {
+        let intent = self.intent;
+        self.follow_queue(Start::Segue, cx);
+        if intent == Intent::Pause && self.track.is_some() {
+            self.intent = Intent::Pause;
+        }
     }
 
     /// Asks for the station's next stretch again once `delay` has passed, unless the queue has
