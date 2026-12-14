@@ -13,7 +13,7 @@ pub const ISSUER: &str = "https://account.vinn.network";
 /// The official Musicat application's public client id in ZITADEL. It is not a secret.
 pub const CLIENT_ID: &str = "403830027201871877";
 /// The hosted Musicat API every release asks who signed in.
-pub const API: &str = "https://musicat-api.vinn.network";
+pub const API: &str = "https://api.musicat.studio";
 
 /// The environment variables that point a run at another client or API, for development and
 /// tests. They are read only while the app runs, so no build can change the official values.

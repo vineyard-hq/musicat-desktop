@@ -731,7 +731,7 @@ mod tests {
 
     use super::*;
 
-    const PROD_API: &str = "https://musicat-api.vinn.network";
+    const PROD_API: &str = "https://api.musicat.studio";
     // One lossless pixel.
     const SAMPLE_WEBP: &[u8] =
         b"RIFF\x1a\0\0\0WEBPVP8L\r\0\0\0/\0\0\0\x10\x07\x10\x11\x11\x88\x88\xfe\x07\0";
