@@ -23,6 +23,9 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// A refusal soon after a discovery is about the resource, such as a region or subscriber
 /// lock, not about the application id, which SoundCloud rotates far less often than this.
 const REDISCOVERY_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+/// After a failed discovery the kept id may really be retired, so a refusal tries again much
+/// sooner, though still not on every request.
+const FAILED_DISCOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// A guest client, created without making a request or loading any account credentials.
 pub fn guest() -> Arc<dyn GuestCatalog> {
@@ -49,18 +52,21 @@ struct CachedApplication {
     id: Option<String>,
     generation: u64,
     last_failure: Option<String>,
-    /// When the last discovery finished, successful or not.
+    /// When the last discovery finished, successful or not. `last_failure` says which.
     discovered: Option<Instant>,
 }
 
 impl CachedApplication {
     /// The cached id, unless the caller was refused with it and it may be worth replacing. Within
-    /// the cooldown a refused id is kept, so a refusal fails alone instead of rediscovering.
+    /// the cooldown a refused id is kept, so a refusal fails alone instead of rediscovering. The
+    /// cooldown is shorter after a failed discovery.
     fn usable(&self, rejected: Option<&str>) -> Option<String> {
         let id = self.id.as_deref()?;
-        let settled = self
-            .discovered
-            .is_some_and(|at| at.elapsed() < REDISCOVERY_COOLDOWN);
+        let cooldown = match self.last_failure {
+            Some(_) => FAILED_DISCOVERY_COOLDOWN,
+            None => REDISCOVERY_COOLDOWN,
+        };
+        let settled = self.discovered.is_some_and(|at| at.elapsed() < cooldown);
         (Some(id) != rejected || settled).then(|| id.to_owned())
     }
 }
@@ -482,6 +488,44 @@ mod tests {
                 "current"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_rediscovery_retries_sooner_than_a_successful_one() {
+        let cache = ApplicationCache::default();
+        cache
+            .resolve(None, || async { Ok("kept".to_owned()) })
+            .await
+            .unwrap();
+        let backdate = |cache: &ApplicationCache| {
+            let since = FAILED_DISCOVERY_COOLDOWN + Duration::from_secs(1);
+            cache.cached.lock().unwrap().discovered = Instant::now().checked_sub(since);
+        };
+        let unexpected = || async { bail!("unexpected rediscovery") };
+        // Past the failure cooldown but within the success cooldown, a good id is kept.
+        backdate(&cache);
+        assert_eq!(
+            cache.resolve(Some("kept"), unexpected).await.unwrap(),
+            "kept"
+        );
+
+        expire(&cache);
+        let failed = cache.resolve(Some("kept"), || async { bail!("discovery failed") });
+        assert!(failed.await.is_err());
+        // Right after the failure the kept id still answers without another discovery.
+        assert_eq!(
+            cache.resolve(Some("kept"), unexpected).await.unwrap(),
+            "kept"
+        );
+        // Once the shorter failure cooldown has passed, a refusal rediscovers.
+        backdate(&cache);
+        assert_eq!(
+            cache
+                .resolve(Some("kept"), || async { Ok("fresh".to_owned()) })
+                .await
+                .unwrap(),
+            "fresh"
+        );
     }
 
     #[tokio::test]
