@@ -805,6 +805,15 @@ impl Device {
         listeners.push(changed);
     }
 
+    /// Stops telling `changed` that the stream has to reopen, for an output that retires the
+    /// stream itself and opens again on its own.
+    fn unlisten(&self, changed: &UnboundedSender<()>) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|listener| !listener.same_channel(changed));
+    }
+
     /// Marks the stream stale and tells every output on it to reopen.
     fn retire(&self) {
         if self.stale.swap(true, Ordering::AcqRel) {
@@ -1031,6 +1040,44 @@ impl Output {
     /// longer be heard as it should. Every output on the stream sees it.
     pub fn failed(&self) -> bool {
         !self.device.live()
+    }
+
+    /// Whether following a track made at `track` Hz would reopen the stream this output plays on
+    /// at another rate, which drops whatever is queued on it. Only a direct device that Musicat
+    /// does not hold reopens: a held one changes rate under the stream it already has.
+    pub fn reopens_for(&self, track: u32) -> bool {
+        self.device.live() && rate_to_follow(&self.device, track).is_some()
+    }
+
+    /// Has the device follow a track made at `track` Hz, as `follow_track_rate` does, without
+    /// `changed` hearing the stream retire for it, since this output opens again on its own.
+    /// Returns whether the stream it plays on can no longer be heard, so it has to open again.
+    /// When it still can, `changed` hears of the stream again from now on.
+    pub fn follow_rate_quietly(&self, track: u32, changed: &UnboundedSender<()>) -> bool {
+        self.device.unlisten(changed);
+        follow_track_rate(track);
+        if self.device.live() {
+            self.device.listen(changed.clone());
+        }
+        // read again, so a stream retired as `changed` went back on is reopened here too
+        !self.device.live()
+    }
+
+    /// The chain this output plays through, sharing its volume, equalizer and analysers, for
+    /// the output that replaces it.
+    pub fn chain(&self) -> Chain {
+        Chain {
+            volume: self.chain.volume.clone(),
+            analyzer: self.chain.analyzer.clone(),
+            equalizer: self.chain.equalizer.clone(),
+            spectrum: self.chain.spectrum.clone(),
+            meter: self.chain.meter.clone(),
+        }
+    }
+
+    /// How long the device takes to play out what it holds once nothing more is queued.
+    pub fn drain(&self) -> Duration {
+        self.device.drain()
     }
 }
 
@@ -1472,6 +1519,33 @@ pub(crate) fn follow_track_rate(track: u32) {
         selection.track_rate = Some(wanted);
     }
     reopen_at_wanted();
+}
+
+/// The rate the stream on `device` reopens at when it follows a track made at `track` Hz, or
+/// `None` when it stays as it is: following the track's rate is off, the device is not the one
+/// playing, it is not played on directly, Musicat holds it, or it already runs at that rate.
+/// This is the decision `follow_track_rate` and `reopen_at_wanted` take, read without acting.
+fn rate_to_follow(device: &Arc<Device>, track: u32) -> Option<u32> {
+    let active = ACTIVE_DEVICE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .upgrade()?;
+    if !Arc::ptr_eq(&active, device) || !DeviceSelection::lock().match_rate {
+        return None;
+    }
+    // a held device has its rate set under the stream, which is retired only once it has; the
+    // hold is let go before `info`, which reads it too
+    let held = Hold::lock().hog.is_some();
+    if held || !device.info().direct {
+        return None;
+    }
+    followed_rate(device.info.format.rate, &device.info.rates, track)
+}
+
+/// The rate a stream running at `current` on a device that offers `offered` reopens at to follow
+/// a track made at `track` Hz, or `None` when it stays at `current`.
+fn followed_rate(current: u32, offered: &[u32], track: u32) -> Option<u32> {
+    output_hog::pick_rate(track, offered).filter(|&wanted| wanted != current)
 }
 
 /// Opens devices at `rate` from now on where they offer it, or at the rate they run at when
@@ -2035,11 +2109,25 @@ fn is_busy(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == cpal::ErrorKind::DeviceBusy)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
+    use super::followed_rate;
+    #[cfg(target_os = "linux")]
     use super::{Route, route};
 
+    /// A reopen costs a gap, so a track the device would play at the rate it runs at already
+    /// must not cause one, even when that is only the nearest rate it offers.
     #[test]
+    fn a_stream_reopens_only_for_a_rate_it_does_not_run_at() {
+        let offered = [44_100, 48_000, 88_200, 96_000];
+        assert_eq!(followed_rate(48_000, &offered, 44_100), Some(44_100));
+        assert_eq!(followed_rate(44_100, &offered, 44_100), None);
+        assert_eq!(followed_rate(96_000, &offered, 192_000), None);
+        assert_eq!(followed_rate(48_000, &offered, 22_050), Some(44_100));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn only_a_sound_server_sink_routes_on_linux() {
         assert_eq!(
             route("pulseaudio:alsa_output.usb-headset.analog-stereo"),

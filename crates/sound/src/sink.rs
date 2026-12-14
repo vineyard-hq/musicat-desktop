@@ -466,6 +466,50 @@ impl Paced {
         output::follow_track_rate(rate);
     }
 
+    /// Whether following a track made at `rate` Hz would reopen the output at another rate,
+    /// which drops whatever is queued, so that track has to wait until everything before it is
+    /// heard and then go through `reopen_at`.
+    pub fn reopens_for(&self, rate: u32) -> bool {
+        self.output.reopens_for(rate)
+    }
+
+    /// Waits for the device to play out what it still holds once the queue has run dry, so a
+    /// reopen after it does not cut off the end of what was queued.
+    pub fn play_out(&self) {
+        std::thread::sleep(self.output.drain());
+    }
+
+    /// `follow_rate` for an output that holds nothing still to be heard, as everything queued has
+    /// played out or been cleared. When the stream has to reopen at the new rate, this output
+    /// opens again on the new stream, paused, with the same cue, volume, equalizer and analysers,
+    /// rather than reporting the output gone. Fails only when no device opens, which the engine
+    /// has been told of, as of any output that is gone.
+    pub fn reopen_at(self, rate: u32) -> Result<Self, Gone> {
+        if !self.output.follow_rate_quietly(rate, &self.changed) {
+            return Ok(self);
+        }
+        let Self {
+            output,
+            queue,
+            changed,
+        } = self;
+        let (chain, cue) = (output.chain(), queue.cue.clone());
+        // the stream this held has to close before a device taken exclusively opens again
+        drop(queue);
+        drop(output);
+        match Self::open(cue, chain, changed.clone()) {
+            Ok(reopened) => {
+                log::info!("sink: reopened the output at {} Hz", reopened.rate());
+                Ok(reopened)
+            }
+            Err(error) => {
+                log::error!("sink: cannot reopen the output at the track's rate: {error:#}");
+                changed.send(()).ok();
+                Err(Gone)
+            }
+        }
+    }
+
     /// The short wait between looks at the queue, for a writer that has to see the moment a
     /// given sample is heard, as at a gapless join.
     pub const fn poll() -> Duration {

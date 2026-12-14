@@ -1917,6 +1917,9 @@ struct Join<F: Fetch> {
     at: u64,
     /// Present when `ended` stopped with a terminal read error; carries whether it timed out.
     failure: Option<bool>,
+    /// Whether the output reopens at the rate of the track that follows once `ended` is heard
+    /// out. Nothing of that track is queued before then, since the reopen drops the queue.
+    reopen: bool,
 }
 
 impl<F: Fetch> Join<F> {
@@ -1978,6 +1981,7 @@ fn audio_loop<F: Fetch>(
         let idle = current.is_none()
             || !playing
             || paced.full()
+            || joining.as_ref().is_some_and(|join| join.reopen)
             || current
                 .as_ref()
                 .is_some_and(|held| held.source.is_interrupted());
@@ -2031,7 +2035,11 @@ fn audio_loop<F: Fetch>(
             paced.pause();
         } else if let Some((
             Join {
-                ended, next, at, ..
+                ended,
+                next,
+                at,
+                reopen,
+                ..
             },
             claimed,
         )) = take_clean_join(&mut joining, cue.played(), &cue, &seek_gate)
@@ -2045,8 +2053,22 @@ fn audio_loop<F: Fetch>(
                     claimed,
                 })
                 .ok();
+            // The track that follows waited for the end to be heard, so the output reopens at
+            // its rate with nothing queued, and the decoder carries on into the new stream.
+            let reopening = follows && reopen;
+            if reopening && let Some(following) = &current {
+                paced.play_out();
+                paced = match paced.reopen_at(following.rate) {
+                    Ok(reopened) => reopened,
+                    Err(_) => return,
+                };
+                if playing && paced.play().is_err() {
+                    return;
+                }
+            }
             heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
             match follows {
+                true if reopening => {}
                 true => {
                     if let Some(following) = &current {
                         paced.follow_rate(following.rate);
@@ -2111,8 +2133,13 @@ fn audio_loop<F: Fetch>(
                                 continue;
                             }
                             seek_gate.set(opened.source.interrupter());
+                            // nothing is queued yet, so the output can reopen at the track's
+                            // rate in place
+                            paced = match paced.reopen_at(opened.rate) {
+                                Ok(reopened) => reopened,
+                                Err(_) => return,
+                            };
                             heard.set(Some(opened.mark(paced.rate())));
-                            paced.follow_rate(opened.rate);
                             current = Some(opened);
                             playing = start;
                             match playing {
@@ -2181,8 +2208,11 @@ fn audio_loop<F: Fetch>(
                             },
                         );
                         seek_gate.set(current.as_ref().and_then(|held| held.source.interrupter()));
-                        if current.is_some() {
+                        if let Some(following) = &current {
                             join.next = Some((active, duration));
+                            // the end is already let out of the resampler, so the next track
+                            // only has to wait for it to be heard
+                            join.reopen = paced.reopens_for(following.rate);
                         }
                     }
                     _ => {
@@ -2490,13 +2520,21 @@ fn audio_loop<F: Fetch>(
                 // carries on across the join, as one signal at the same format or a new span at
                 // another, and says where it lands. With nothing to follow, what it holds is let out
                 // so the end is heard.
+                // A track at a rate the output reopens for cannot follow on the sample, since the
+                // reopen drops the queue: the end is let out, and the next track waits for it.
+                let reopen = current
+                    .as_ref()
+                    .is_some_and(|following| paced.reopens_for(following.rate));
                 let at = match &mut current {
-                    Some(following) => {
+                    Some(following) if !reopen => {
                         following.offset = written + paced.held_back() as u64;
                         following.offset
                     }
-                    None => {
+                    following => {
                         written += paced.flush() as u64;
+                        if let Some(following) = following {
+                            following.offset = written;
+                        }
                         written
                     }
                 };
@@ -2512,6 +2550,7 @@ fn audio_loop<F: Fetch>(
                     next,
                     at,
                     failure: error.as_deref().map(music::trouble::timed_out),
+                    reopen,
                 });
                 continue;
             }
@@ -3543,6 +3582,7 @@ mod tests {
             next,
             at,
             failure,
+            reopen: false,
         }
     }
 
