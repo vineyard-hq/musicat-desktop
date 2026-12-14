@@ -3,10 +3,10 @@ use gpui::{Context, Entity, Task};
 
 use crate::{AppSettings, Io, Outcome, Toasts};
 
-/// The name the prototype's entry goes by in the Windows Run key, apart from Sonora's own so an
+/// The name Musicat's entry goes by in the Windows Run key, apart from Sonora's own so an
 /// installed Sonora's launch at login is never changed or removed.
 #[cfg(target_os = "windows")]
-const RUN_VALUE: &str = "Musicat Prototype";
+const RUN_VALUE: &str = "Musicat";
 /// Where Windows looks for the programs to start at login.
 #[cfg(target_os = "windows")]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -16,7 +16,7 @@ const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 /// The line that marks a desktop entry as one Musicat wrote, so only that one is ever removed.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const MARKER: &str = "X-Musicat-Prototype-Autostart=true";
+const MARKER: &str = "X-Musicat-Autostart=true";
 
 /// Keeps the system's launch-at-login entry in step with `AppSettings::launch_at_login`. Each
 /// launch applies the setting once: on writes the entry again, so it follows Musicat to wherever an
@@ -152,8 +152,8 @@ async fn portal(on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Writes or removes `~/.config/autostart/musicat-prototype.desktop`, launching the AppImage the
-/// prototype came from when there is one. Only an entry carrying `MARKER` is removed, since GNOME
+/// Writes or removes `~/.config/autostart/musicat.desktop`, launching the AppImage
+/// Musicat came from when there is one. Only an entry carrying `MARKER` is removed, since GNOME
 /// Tweaks and other tools copy the menu entry to this same name.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn entry(on: bool) -> Result<()> {
@@ -172,7 +172,7 @@ fn entry(on: bool) -> Result<()> {
         .map_or_else(|| std::env::current_exe().map(launcher), Ok)
         .context("cannot find the running program")?;
     let file = format!(
-        "[Desktop Entry]\nType=Application\nName=Musicat Prototype\nIcon=musicat\nExec={}\n\
+        "[Desktop Entry]\nType=Application\nName=Musicat\nIcon=musicat\nExec={}\n\
          X-GNOME-Autostart-enabled=true\n{MARKER}\n",
         exec_quoted(&program)
     );
@@ -203,7 +203,7 @@ fn remove_ours(path: &std::path::Path) -> Result<()> {
 /// Writes or removes a LaunchAgent that opens Musicat at login.
 #[cfg(target_os = "macos")]
 fn entry(on: bool) -> Result<()> {
-    const LABEL: &str = "dev.musicat.prototype";
+    const LABEL: &str = "network.vinn.musicat";
 
     let path = dirs::home_dir()
         .context("no home folder")?
@@ -241,7 +241,7 @@ fn entry(on: bool) -> Result<()> {
     })
 }
 
-/// Sets or deletes the prototype's value under the current user's Run key.
+/// Sets or deletes Musicat's value under the current user's Run key.
 #[cfg(target_os = "windows")]
 fn entry(on: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -284,7 +284,7 @@ fn entry(on: bool) -> Result<()> {
     }
 }
 
-/// Clears a startup disable that Task Manager recorded for the prototype, since it outranks the
+/// Clears a startup disable that Task Manager recorded for Musicat, since it outranks the
 /// Run key.
 /// Only an enable the user asks for calls this, so a launch never undoes their choice there.
 #[cfg(target_os = "windows")]

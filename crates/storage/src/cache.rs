@@ -108,7 +108,7 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// `$XDG_CACHE_HOME/musicat-prototype/cache.sqlite` and equivalent on Windows. Every caller gets the same
+    /// `$XDG_CACHE_HOME/musicat/cache.sqlite` and equivalent on Windows. Every caller gets the same
     /// one, so the file is prepared once and its connections are shared.
     pub fn standard() -> Self {
         STANDARD.clone()

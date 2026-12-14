@@ -224,8 +224,8 @@ impl Vault {
         }
     }
 
-    /// A vault in Musicat's folders: the cache in `$XDG_CACHE_HOME/musicat-prototype/vault` and downloads in
-    /// `$XDG_DATA_HOME/musicat-prototype/downloads`.
+    /// A vault in Musicat's folders: the cache in `$XDG_CACHE_HOME/musicat/vault` and downloads in
+    /// `$XDG_DATA_HOME/musicat/downloads`.
     pub fn standard(limit: u64) -> Self {
         Self::new(standard_root(), pinned_root(), limit)
     }
@@ -2347,7 +2347,7 @@ fn evict(root: &Path, room: u64) -> u64 {
     total
 }
 
-/// Musicat's vault folder, `$XDG_CACHE_HOME/musicat-prototype/vault`.
+/// Musicat's vault folder, `$XDG_CACHE_HOME/musicat/vault`.
 pub(crate) fn standard_root() -> PathBuf {
     crate::credentials::root().join("vault")
 }
@@ -2368,7 +2368,7 @@ fn footprint(path: &Path) -> u64 {
         .sum()
 }
 
-/// Musicat's downloads folder, `$XDG_DATA_HOME/musicat-prototype/downloads`.
+/// Musicat's downloads folder, `$XDG_DATA_HOME/musicat/downloads`.
 pub(crate) fn pinned_root() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)

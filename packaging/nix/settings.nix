@@ -15,7 +15,7 @@ let
     ];
     text = ''
       generated=$1
-      dest="''${XDG_CONFIG_HOME:-$HOME/.config}/musicat-prototype/settings.json"
+      dest="''${XDG_CONFIG_HOME:-$HOME/.config}/musicat/settings.json"
       # A settings file linked from elsewhere is merged where it points, so the link survives.
       if [[ -L "$dest" ]]; then
         dest=$(readlink -m "$dest")

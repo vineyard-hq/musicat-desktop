@@ -7,12 +7,12 @@ body:
     attributes:
       value: |
         A log turns a bug report into a fix. Musicat writes one to
-        `~/.local/state/musicat-prototype/musicat.log` on Linux,
-        `~/Library/Caches/musicat-prototype/musicat.log` on macOS and
-        `%LOCALAPPDATA%\musicat-prototype\musicat.log` on Windows. Reproduce the problem first, then attach
+        `~/.local/state/musicat/musicat.log` on Linux,
+        `~/Library/Caches/musicat/musicat.log` on macOS and
+        `%LOCALAPPDATA%\musicat\musicat.log` on Windows. Reproduce the problem first, then attach
         the tail of that file. `MUSICAT_LOG=debug` on the command line makes it more detailed.
         Those paths are for a release build on its default profile; a debug build or a named
-        `MUSICAT_INSTANCE` writes under `musicat-prototype-dev` or `musicat-prototype-<name>` instead.
+        `MUSICAT_INSTANCE` writes under `musicat-dev` or `musicat-<name>` instead.
 
   - type: textarea
     id: summary

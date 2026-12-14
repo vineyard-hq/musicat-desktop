@@ -23,7 +23,7 @@ static MIGRATION: Once = Once::new();
 /// this is what keeps two empty slots from sharing a slug.
 static TAKEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Musicat's cache root, `$XDG_CACHE_HOME/musicat-prototype`, falling back to the temp dir. It holds only
+/// Musicat's cache root, `$XDG_CACHE_HOME/musicat`, falling back to the temp dir. It holds only
 /// what Musicat can fetch again, since cleaners and the system are free to empty it.
 pub fn root() -> PathBuf {
     dirs::cache_dir()
@@ -31,7 +31,7 @@ pub fn root() -> PathBuf {
         .join(instance::Instance::current().folder())
 }
 
-/// A provider's own accounts folder, named by its slug, under `$XDG_DATA_HOME/musicat-prototype/accounts`.
+/// A provider's own accounts folder, named by its slug, under `$XDG_DATA_HOME/musicat/accounts`.
 /// The first call in a process moves the sign-ins an older Musicat left in the cache folder.
 pub fn dir(slug: &str) -> PathBuf {
     MIGRATION.call_once(migrate);

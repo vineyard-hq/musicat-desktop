@@ -220,7 +220,6 @@ settings-discord-preview-hint = Değiştirmek için ada, rozete ya da bir düğm
 
 # the Discord status when the track is left out of it
 discord-listening = Müzik dinliyor
-get-sonora = Sonora'yı edin
 settings-fullscreen-controls-autohide-automatic = Otomatik
 settings-fullscreen-controls-autohide-always-hidden = Her zaman gizli
 settings-fullscreen-controls-autohide-always-shown = Her zaman görünür

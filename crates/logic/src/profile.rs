@@ -1,7 +1,7 @@
 //! What a listener's profile holds and how its cards are arranged: the cards in two columns and a
 //! hidden shelf, the time range of a top list, who a card is meant for, a draft of the identity,
 //! and the top tracks and artists counted from the plays a device kept. Nothing here knows where
-//! a profile is stored, so a desktop prototype and a future account-backed profile share it.
+//! a profile is stored, so the desktop app and a future account-backed profile share it.
 
 use std::collections::HashMap;
 use std::sync::Arc;

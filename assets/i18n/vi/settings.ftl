@@ -220,7 +220,6 @@ settings-discord-preview-hint = Nhấp vào tên, huy hiệu hoặc một nút �
 
 # the Discord status when the track is left out of it
 discord-listening = Đang nghe nhạc
-get-sonora = Tải Sonora
 settings-fullscreen-controls-autohide-automatic = Tự động
 settings-fullscreen-controls-autohide-always-hidden = Luôn ẩn
 settings-fullscreen-controls-autohide-always-shown = Luôn hiện

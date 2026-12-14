@@ -229,7 +229,6 @@ settings-discord-preview-hint = Kliknutím na název, odznak nebo tlačítko je 
 
 # the Discord status when the track is left out of it
 discord-listening = Poslouchá hudbu
-get-sonora = Získat Sonoru
 settings-fullscreen-controls-autohide-automatic = Automaticky
 settings-fullscreen-controls-autohide-always-hidden = Vždy skryté
 settings-fullscreen-controls-autohide-always-shown = Vždy zobrazené

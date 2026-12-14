@@ -227,7 +227,6 @@ settings-discord-preview-hint = برای تغییر آن، روی نام، نش�
 
 # the Discord status when the track is left out of it
 discord-listening = در حال گوش دادن به موسیقی
-get-sonora = دریافت Sonora
 settings-fullscreen-controls-autohide-automatic = خودکار
 settings-fullscreen-controls-autohide-always-hidden = همیشه پنهان
 settings-fullscreen-controls-autohide-always-shown = همیشه نمایان
