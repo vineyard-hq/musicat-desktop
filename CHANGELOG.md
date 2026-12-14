@@ -111,6 +111,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Pausing or seeking right after skipping a song on a YouTube Music cast screen now applies to the new song, and moving to another screen keeps songs you just queued.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
