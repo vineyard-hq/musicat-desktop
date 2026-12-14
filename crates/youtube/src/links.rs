@@ -4,6 +4,9 @@
 use music::link::{self, Linked};
 
 const HOSTS: [&str; 3] = ["music.youtube.com", "youtube.com", "youtu.be"];
+/// How YouTube Music begins the browse id of an artist or album the listener uploaded, a page
+/// only they can open.
+const UPLOADED: &str = "FEmusic_library_privately_owned";
 
 /// Reads videos as tracks and channels as artists. Handles need their page fetched to find the channel id.
 pub(super) fn read(text: &str) -> Option<Linked> {
@@ -43,4 +46,9 @@ fn browsed(id: &str) -> Option<Linked> {
 /// Whether a browse id names an album, which YouTube Music marks with its `MPREb_` prefix.
 pub(super) fn is_album(id: &str) -> bool {
     id.starts_with("MPREb_")
+}
+
+/// Whether a browse id names an artist or album the listener uploaded, which only they can open.
+pub(super) fn is_uploaded(id: &str) -> bool {
+    id.starts_with(UPLOADED)
 }

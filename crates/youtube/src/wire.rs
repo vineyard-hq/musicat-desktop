@@ -17,11 +17,16 @@ const MUSIC_VIDEO_TYPE: &[&str] = &[
     "musicVideoType",
 ];
 
-/// A song as YouTube Music lists it, without raw `watchEndpoint` evidence for its content kind.
+/// A song as YouTube Music lists it, without raw `watchEndpoint` evidence for its content kind,
+/// so it stays [`ContentKind::Unknown`] unless the row is one of the listener's uploads.
 /// Only an album listing knows the song's place, so the track and disc numbers stay unknown here
 /// and [`album_detail`] sets them.
 pub fn track(source: ytmusic::Track) -> Track {
-    track_with_kind(source, ContentKind::Unknown)
+    let content_kind = match uploaded(&source) {
+        true => ContentKind::Upload,
+        false => ContentKind::Unknown,
+    };
+    track_with_kind(source, content_kind)
 }
 
 /// Converts a `ytmusic::Track` while preserving an explicit [`ContentKind`] read from raw
@@ -151,6 +156,21 @@ pub(crate) fn panel_item_content_kind(item: &Value, video_id: Option<&str>) -> C
         .at(&["navigationEndpoint", "watchEndpoint"])
         .and_then(|endpoint| watch_endpoint_type(endpoint, video_id));
     content_kind(video_type)
+}
+
+/// Whether a parsed row plays one of the listener's uploads. YouTube credits an upload to pages
+/// under a privately owned browse id and `ytmusic` files the upload itself as a video. On a list
+/// row `ytmusic` keeps such an id only through its plain artist fallback, since its album parse
+/// keeps `MPR` ids alone, so an upload credited only on the album column stays unknown. A row
+/// `ytmusic` already swapped for a catalogue song plays that song instead, so it no longer counts.
+fn uploaded(source: &ytmusic::Track) -> bool {
+    source.is_video()
+        && source
+            .artists
+            .iter()
+            .filter_map(|artist| artist.id.as_deref())
+            .chain(source.album.as_ref().and_then(|album| album.id.as_deref()))
+            .any(crate::links::is_uploaded)
 }
 
 /// Moves an album that a search row listed among a song's artists back to the album, since its
@@ -579,6 +599,37 @@ mod tests {
 
         assert_eq!(track(song_guess).content_kind, ContentKind::Unknown);
         assert_eq!(track(video_guess).content_kind, ContentKind::Unknown);
+    }
+
+    #[test]
+    fn privately_owned_credit_marks_only_an_unswapped_video_as_upload() {
+        let upload = ytmusic::Track {
+            video_id: Some("up1".to_owned()),
+            artists: vec![ytmusic::ArtistRef {
+                name: "Me".to_owned(),
+                id: Some("FEmusic_library_privately_owned_artist_detailb_abc".to_owned()),
+                channel: false,
+            }],
+            kind: ytmusic::TrackKind::Video,
+            ..ytmusic::Track::default()
+        };
+        let album_only = ytmusic::Track {
+            artists: Vec::new(),
+            album: Some(ytmusic::AlbumRef {
+                name: "Demos".to_owned(),
+                id: Some("FEmusic_library_privately_owned_release_detailb_def".to_owned()),
+            }),
+            ..upload.clone()
+        };
+        let swapped = ytmusic::Track {
+            video_id: Some("song1".to_owned()),
+            kind: ytmusic::TrackKind::Song,
+            ..upload.clone()
+        };
+
+        assert_eq!(track(upload).content_kind, ContentKind::Upload);
+        assert_eq!(track(album_only).content_kind, ContentKind::Upload);
+        assert_eq!(track(swapped).content_kind, ContentKind::Unknown);
     }
 
     #[test]
