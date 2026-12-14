@@ -9,10 +9,17 @@ let
   generated = json.generate "musicat-settings.json" ({ version = 1; } // settings);
   apply = pkgs.writeShellApplication {
     name = "musicat-apply-settings";
-    runtimeInputs = [ pkgs.jq ];
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.jq
+    ];
     text = ''
       generated=$1
       dest="''${XDG_CONFIG_HOME:-$HOME/.config}/musicat-prototype/settings.json"
+      # A settings file linked from elsewhere is merged where it points, so the link survives.
+      if [[ -L "$dest" ]]; then
+        dest=$(readlink -f "$dest")
+      fi
       mkdir -p "$(dirname "$dest")"
       if [[ -f "$dest" ]]; then
         tmp=$(mktemp "$dest.XXXXXX")
