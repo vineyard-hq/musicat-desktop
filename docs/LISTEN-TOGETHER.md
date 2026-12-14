@@ -32,9 +32,14 @@ it. If the flag is missing or false, Desktop hides the control.
    and brings the listener's own queue back rather than joining afresh. Joining by code is only
    ever the listener's own decision.
 
-In a debug build, `MUSICAT_LISTEN_TOGETHER_URL` points the link at another server, such as one run
-locally. Use a trusted test endpoint configured with the same ticket secret as the test
-API. Desktop sends the endpoint a ticket from that API. Never put the secret in Desktop.
+For a local test, set `MUSICAT_API_URL` to the test API before starting a debug
+build, then sign in with a test account. By default, Desktop uses the WebSocket
+address returned with the ticket.
+
+To override that address, also set `MUSICAT_LISTEN_TOGETHER_URL` before launch.
+This changes only the destination. Desktop still gets the ticket from the configured
+API. Use a trusted test endpoint that shares the test API’s ticket secret. Never
+put the secret in Desktop or send a production ticket to a test endpoint.
 
 ## Keeping in step
 
