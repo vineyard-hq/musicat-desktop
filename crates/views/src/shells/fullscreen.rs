@@ -488,9 +488,15 @@ impl FullscreenView {
         }
         cx.show_cursor();
         self.stir(cx);
-        // The first frame draws the woken controls and the next one moves through them.
+        // The first frame draws the woken controls and the next one moves through them, unless
+        // fullscreen was left meanwhile and the keyboard is elsewhere.
+        let focus = self.focus.clone();
         window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| super::step_controls(forward, window, cx));
+            window.on_next_frame(move |window, cx| {
+                if focus.contains_focused(window, cx) {
+                    super::step_controls(forward, window, cx);
+                }
+            });
         });
     }
 
