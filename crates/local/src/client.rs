@@ -1696,12 +1696,8 @@ fn save_tags(
     }
     // the person's other files changed, so the error says so rather than look like nothing did
     if dated > 0 {
-        saved = saved.with_context(|| {
-            format!(
-                "{dated} other files of the album already took the new date; saving again \
-                 carries it to the rest"
-            )
-        });
+        saved = saved
+            .with_context(|| format!("{dated} other files of the album already took the new date"));
     }
     // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
     // would trust the old tags. Dropping the rows of every file written, even when a later
