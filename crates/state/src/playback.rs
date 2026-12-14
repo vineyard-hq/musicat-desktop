@@ -2808,9 +2808,20 @@ impl Playback {
         let called_off = self.call_off_retry();
         self.queue
             .update(cx, |queue, cx| queue.insert(tracks, origin, placement, cx));
-        // a queue that ended while the start waited plays the song queued in its place
+        // a queue that ended while the start waited plays the song queued in its place, which
+        // then counts as started so a caller does not skip past it
         if called_off && self.intent == Intent::Play {
+            let current = |this: &Self, cx: &App| {
+                this.queue
+                    .read(cx)
+                    .uid(QueuePosition::Current)
+                    .map(str::to_owned)
+            };
+            let before = current(self, cx);
             self.resume_after_lookup(cx);
+            if current(self, cx) != before {
+                return Placement::Started;
+            }
         }
         Placement::Queued(placement)
     }
