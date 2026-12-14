@@ -141,8 +141,16 @@ impl Pending {
 
 enum Write {
     Wake,
-    /// Answered with the observations SQLite would not take, which a lookup applies itself.
-    Flush(tokio::sync::oneshot::Sender<Vec<(TrackId, Verdict)>>),
+    Flush(tokio::sync::oneshot::Sender<Flushed>),
+}
+
+/// What a flush leaves for the lookup that waited on it: the observations SQLite would not take,
+/// which the lookup applies itself, and whether the verdicts on disk can be trusted at all.
+#[derive(Debug, Default, PartialEq)]
+struct Flushed {
+    unsaved: Vec<(TrackId, Verdict)>,
+    /// A reset the cache refused leaves verdicts on disk that evicted observations replaced.
+    stale: bool,
 }
 
 impl Writer {
@@ -180,7 +188,10 @@ impl Writer {
                     backlog.entries.clear();
                 }
                 if let Write::Flush(done) = work {
-                    let _ = done.send(backlog.entries.clone());
+                    let _ = done.send(Flushed {
+                        unsaved: backlog.entries.clone(),
+                        stale: backlog.reset,
+                    });
                 }
             }
         });
@@ -193,9 +204,9 @@ impl Writer {
         }
     }
 
-    /// Waits until every buffered observation is written, and answers the ones SQLite refused,
-    /// or `None` once the writer is gone.
-    async fn flush(&self) -> Option<Vec<(TrackId, Verdict)>> {
+    /// Waits until every buffered observation is written, and answers what SQLite refused, or
+    /// `None` once the writer is gone.
+    async fn flush(&self) -> Option<Flushed> {
         let (done, wait) = tokio::sync::oneshot::channel();
         self.sender.send(Write::Flush(done)).await.ok()?;
         wait.await.ok()
@@ -239,13 +250,8 @@ impl Writer {
         mut stop_online: tokio::sync::watch::Receiver<()>,
     ) -> Vec<Track> {
         let observations = self.observed.subscribe();
-        let unsaved = self.flush().await.unwrap_or_default();
-        let lookup = resolve_in(
-            self.cache.clone(),
-            service,
-            with_unsaved(candidates.clone(), &unsaved),
-            Policy::DEFAULT,
-        );
+        let flushed = self.flush().await.unwrap_or_default();
+        let lookup = resolve_flushed(self.cache.clone(), service, candidates.clone(), flushed);
         let result = tokio::select! {
             biased;
             _ = stop_online.changed() => None,
@@ -257,10 +263,33 @@ impl Writer {
         // Consent changed or a newer explicit page arrived during the lookup.
         // Read the committed winners without issuing any more online requests.
         let observations = self.observed.subscribe();
-        let unsaved = self.flush().await.unwrap_or_default();
-        let candidates = with_unsaved(candidates, &unsaved);
-        let songs = resolve_in(self.cache.clone(), None, candidates, Policy::DEFAULT).await;
+        let flushed = self.flush().await.unwrap_or_default();
+        let songs = resolve_flushed(self.cache.clone(), None, candidates, flushed).await;
         stable_songs(&observations, songs).unwrap_or_default()
+    }
+}
+
+/// Resolves `candidates` after a flush, reading no verdict from a disk the flush left stale.
+async fn resolve_flushed(
+    cache: Cache,
+    service: Option<Arc<dyn TrackClassification>>,
+    candidates: Vec<Track>,
+    flushed: Flushed,
+) -> Vec<Track> {
+    let candidates = with_unsaved(candidates, &flushed.unsaved);
+    match flushed.stale {
+        false => resolve_in(cache, service, candidates, Policy::DEFAULT).await,
+        true => {
+            resolve_with(
+                cache,
+                service,
+                candidates,
+                Policy::DEFAULT,
+                |floor| CLOCK.now_at_least(floor),
+                |_, _| async { Ok(HashMap::new()) },
+            )
+            .await
+        }
     }
 }
 
@@ -316,11 +345,11 @@ async fn resolve_with<C, R, Fut>(
     candidates: Vec<Track>,
     policy: Policy,
     now: C,
-    reconcile: R,
+    read: R,
 ) -> Vec<Track>
 where
     C: FnOnce(i64) -> i64,
-    R: FnOnce(Cache, Vec<TrackId>) -> Fut,
+    R: Fn(Cache, Vec<TrackId>) -> Fut,
     Fut: Future<Output = anyhow::Result<HashMap<TrackId, Verdict>>>,
 {
     let mut seen = HashSet::new();
@@ -363,7 +392,7 @@ where
     };
 
     if !lookup_ids.is_empty()
-        && let Ok(cached) = load_verdicts(cache.clone(), lookup_ids.clone()).await
+        && let Ok(cached) = read(cache.clone(), lookup_ids.clone()).await
     {
         verdicts.extend(cached);
     }
@@ -429,7 +458,7 @@ where
         for id in &lookup_ids {
             verdicts.remove(id);
         }
-        if let Ok(refreshed) = reconcile(cache, lookup_ids).await {
+        if let Ok(refreshed) = read(cache, lookup_ids).await {
             verdicts.extend(refreshed);
         }
         // A verdict the cache holds now was written after the lookup began and wins.
@@ -693,7 +722,7 @@ mod tests {
         let writer = Writer::new(cache.clone());
         writer.enqueue(&[track("race", ContentKind::Song)]);
         let observations = writer.observed.subscribe();
-        assert_eq!(writer.flush().await, Some(Vec::new()));
+        assert_eq!(writer.flush().await, Some(Flushed::default()));
         let guard = EXPLICIT_WRITES.lock().await;
         writer.enqueue(&[track("race", ContentKind::Video)]);
         let songs = resolve_in(
@@ -706,7 +735,7 @@ mod tests {
         assert_eq!(track_ids(&songs), ["race"]);
         assert!(stable_songs(&observations, songs).is_none());
         drop(guard);
-        assert_eq!(writer.flush().await, Some(Vec::new()));
+        assert_eq!(writer.flush().await, Some(Flushed::default()));
     }
 
     #[tokio::test]
@@ -730,7 +759,7 @@ mod tests {
                 .is_empty()
         );
         db.execute_batch("DROP TRIGGER fail_write").unwrap();
-        assert_eq!(writer.flush().await, Some(Vec::new()));
+        assert_eq!(writer.flush().await, Some(Flushed::default()));
         let id = TrackId::from("cached");
         assert_eq!(
             load_verdicts(cache, vec![id.clone()])
@@ -774,6 +803,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_reset_reads_no_verdict_the_evicted_observations_replaced() {
+        let (dir, cache) = temp_cache();
+        remember_in(
+            cache.clone(),
+            &[track("evicted", ContentKind::Song)],
+            fast_policy(),
+        )
+        .await;
+        let db = rusqlite::Connection::open(dir.path().join("cache.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_write BEFORE INSERT ON snapshots BEGIN SELECT RAISE(ABORT, 'full'); END;
+             CREATE TRIGGER fail_delete BEFORE DELETE ON snapshots BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+        let writer = Writer::new(cache);
+        writer.enqueue(&[track("evicted", ContentKind::Video)]);
+        let newer: Vec<_> = (0..CACHE_MAX_ENTRIES)
+            .map(|i| track(&format!("newer{i}"), ContentKind::Song))
+            .collect();
+        writer.enqueue(&newer);
+        let (_stop, changes) = tokio::sync::watch::channel(());
+        let songs = writer
+            .resolve_page(None, vec![track("evicted", ContentKind::Unknown)], changes)
+            .await;
+        assert!(songs.is_empty());
+    }
+
+    #[tokio::test]
     async fn writer_overflow_keeps_recent_updates_and_evicts_the_oldest_id() {
         let (_dir, cache) = temp_cache();
         let writer = Writer::new(cache.clone());
@@ -785,7 +842,7 @@ mod tests {
         }
         writer.enqueue(&[track("id0", ContentKind::Video)]);
         writer.enqueue(&[track("extra", ContentKind::Song)]);
-        assert_eq!(writer.flush().await, Some(Vec::new()));
+        assert_eq!(writer.flush().await, Some(Flushed::default()));
         let ids = ["id0", "id1", "extra"].map(TrackId::from);
         let values = load_verdicts(cache, ids.to_vec()).await.unwrap();
         assert_eq!(values.get(&ids[0]), Some(&Verdict::Video));
@@ -1153,7 +1210,19 @@ mod tests {
             candidates,
             policy,
             |floor| CLOCK.now_at_least(floor),
-            |_, _| async { Err(anyhow::anyhow!("transient cache read failure")) },
+            // The first read sees the cache, the reconciling one fails.
+            {
+                let read = AtomicBool::new(false);
+                move |cache, ids| {
+                    let first = !read.swap(true, Ordering::SeqCst);
+                    async move {
+                        match first {
+                            true => load_verdicts(cache, ids).await,
+                            false => Err(anyhow::anyhow!("transient cache read failure")),
+                        }
+                    }
+                }
+            },
         ));
 
         started.notified().await;
