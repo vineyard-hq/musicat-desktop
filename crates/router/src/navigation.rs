@@ -190,8 +190,11 @@ mod tests {
 
     use super::*;
 
+    /// The scroll every move handed its listeners, in order.
+    type Moves = Rc<RefCell<Vec<Option<Pixels>>>>;
+
     /// Opens a trail on Home that records the scroll every move hands its listeners.
-    fn trail(cx: &mut TestAppContext) -> (Entity<Navigation>, Rc<RefCell<Vec<Option<Pixels>>>>) {
+    fn trail(cx: &mut TestAppContext) -> (Entity<Navigation>, Moves) {
         let navigation = cx.new(|_| Navigation::new(Destination::Home));
         let moves = Rc::new(RefCell::new(Vec::new()));
         let heard = moves.clone();
