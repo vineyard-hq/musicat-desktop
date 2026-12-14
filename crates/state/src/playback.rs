@@ -1320,10 +1320,10 @@ pub struct Playback {
     awaiting_reconnect: bool,
     /// The position last written to settings for resuming.
     stored: Duration,
-    /// The account being asked about the songs of the saved queue before it is restored.
+    /// The account being asked about the songs of the restored queue.
     vetting: Option<Task<()>>,
-    /// Set while the queue on show was restored offline, before the account could say which of
-    /// its songs it may still play, so it is checked once the account signs in.
+    /// Set while the queue on show was restored before the account said which of its songs it
+    /// may still play, so it is checked once the account is signed in and reachable.
     unvetted: bool,
     sleep: Option<Sleep>,
     sleep_task: Option<Task<()>>,
@@ -5470,6 +5470,11 @@ impl Playback {
         else {
             return;
         };
+        // an account song of a restored queue waits for the account to vouch for it, so a song
+        // it lost is never fetched before the check drops it
+        if (self.unvetted || self.vetting.is_some()) && id.provider().is_some() {
+            return;
+        }
         // holding it paused asks its service for it, which the listener may have turned off or
         // which cannot be reached while offline
         if !may_request(id, self.outside_allowed) || self.reason(id, cx).is_some() {
@@ -5511,79 +5516,23 @@ impl Playback {
         let account = session.saved_account();
         let reopened = session.reopened();
         let signed_in = matches!(session.state(), SessionState::SignedIn(_));
-        let client = session.client();
         let Some(mut resume) = self.settings.update(cx, |settings, cx| {
             settings.resume_for(slug, account.as_deref(), reopened, signed_in, cx)
         }) else {
             return;
         };
         resume.keep(|id| !id.is_station());
-        // only the account's own songs are its to answer for; an outside song never reaches it
-        let asked: Vec<String> = resume
-            .ids()
-            .filter_map(TrackId::provider)
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let Some(client) = client.filter(|_| !asked.is_empty()) else {
-            // offline, the queue shows unchecked and is checked once the account signs in
-            self.unvetted = !asked.is_empty();
-            return self.take_up(resume, HashMap::new(), cx);
-        };
-        // The account answers only for the songs it may still play, so a song it lost goes
-        // before any of the queue shows, and the rest show as the account has them now.
-        self.vetting = Some(Io::global(cx).load(
-            async move { client.tracks_by_id(&asked).await },
-            move |this: &mut Self, read, cx| {
-                this.vetting = None;
-                let session = this.session.read(cx);
-                let same =
-                    session.playback_slug() == Some(slug) && session.saved_account() == account;
-                // a listen together session started meanwhile plays through the queue
-                if !same || this.together || this.track.is_some() || !this.queue.read(cx).is_empty()
-                {
-                    return;
-                }
-                // A deletion check may have pruned or emptied this resume while metadata loaded.
-                let Some(resume) = this
-                    .settings
-                    .read(cx)
-                    .resume()
-                    .filter(|latest| {
-                        latest.provider == resume.provider && latest.account == resume.account
-                    })
-                    .cloned()
-                else {
-                    return;
-                };
-                let whole = session.answers_whole();
-                match read {
-                    Ok(read) if whole || !read.is_empty() => {
-                        let mut resume = resume;
-                        resume.keep(|id| {
-                            !id.is_station()
-                                && id.provider().is_none_or(|song| read.contains_key(song))
-                        });
-                        this.take_up(resume, read, cx);
-                    }
-                    // unchecked, the queue is kept for a run that can ask, but not shown
-                    answered => {
-                        if let Err(error) = answered {
-                            log::warn!("playback: cannot check the saved queue: {error:#}");
-                        }
-                        this.settings
-                            .update(cx, |settings, cx| settings.set_resume(Some(resume), cx));
-                    }
-                }
-            },
-            cx,
-        ));
+        // The queue shows straight away, unchecked, and `vet` asks the account about its songs
+        // once it can, dropping any it may no longer play. Only the account's own songs are its
+        // to answer for; an outside song never reaches it.
+        self.unvetted = resume.ids().any(|id| id.provider().is_some());
+        self.take_up(resume, HashMap::new(), cx);
     }
 
-    /// Asks the account that signed in about a queue restored offline, showing its songs as the
-    /// account has them now, and drops the ones it may no longer play when the provider's
-    /// answers are whole. An unanswered check is asked again at the next sign-in.
+    /// Asks the account about a restored queue it has not vouched for yet, showing its songs as
+    /// the account has them now, and drops the ones it may no longer play when the provider's
+    /// answers are whole. An unanswered check is asked again at the next sign-in or reconnect.
+    /// The restored song is held ready to play only once the answer is in.
     fn vet(&mut self, cx: &mut Context<Self>) {
         // the queue on show during a listen together session is the session's
         if self.together || !self.unvetted || self.vetting.is_some() {
@@ -5660,6 +5609,9 @@ impl Playback {
                         }
                         if !gone.is_empty() {
                             this.remove_from_queue(&gone, cx);
+                        }
+                        if !this.resume_ready && this.resume_at.is_some() {
+                            this.prepare_resume(cx);
                         }
                     }
                     answered => {
