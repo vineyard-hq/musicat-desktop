@@ -2301,48 +2301,55 @@ impl Downloads {
                 delay = (delay * 2).min(MAX_RETRY);
                 if !this
                     .update(cx, |this, cx| {
-                        if this.provider.as_ref() != Some(&provider)
-                            || stamp_of(&store.database, &provider) != stamp
-                        {
-                            return false;
-                        }
-                        // Authorizing a replacement temporarily hides the current owner.
-                        // A cancellation restores it without triggering another adoption.
-                        let session = this.session.read(cx);
-                        let Some(owner) = session.downloads_list() else {
-                            return matches!(session.state(), SessionState::Authorizing(_));
-                        };
-                        if owner != provider {
-                            return false;
-                        }
-                        let held = this.held_by_sets();
-                        let playback = this.playback.read(cx);
-                        let mut finished = Vec::new();
-                        this.pending_releases.retain(|id| {
-                            if this.tracks.contains_key(id) || held.contains(id) {
-                                return false;
+                        // Every exit that ends the loop clears its handle, so a later release
+                        // starts a new one rather than waiting on a finished task.
+                        let more = 'pass: {
+                            if this.provider.as_ref() != Some(&provider)
+                                || stamp_of(&store.database, &provider) != stamp
+                            {
+                                break 'pass false;
                             }
-                            // A cancelled fetch may still commit after an absence check.
-                            if this.abandoned.values().any(|(writing, _)| writing == id) {
-                                return true;
+                            // Authorizing a replacement temporarily hides the current owner.
+                            // A cancellation restores it without triggering another adoption.
+                            let session = this.session.read(cx);
+                            let Some(owner) = session.downloads_list() else {
+                                break 'pass matches!(
+                                    session.state(),
+                                    SessionState::Authorizing(_)
+                                );
+                            };
+                            if owner != provider {
+                                break 'pass false;
                             }
-                            if playback.release_confirmed(id) {
-                                finished.push(id.clone());
-                                return false;
-                            }
-                            true
-                        });
-                        if !finished.is_empty() {
-                            let target = provider.clone();
-                            this.write_for(provider.clone(), move |store| {
-                                store.acknowledge_releases(&target, &finished)
+                            let held = this.held_by_sets();
+                            let playback = this.playback.read(cx);
+                            let mut finished = Vec::new();
+                            this.pending_releases.retain(|id| {
+                                if this.tracks.contains_key(id) || held.contains(id) {
+                                    return false;
+                                }
+                                // A cancelled fetch may still commit after an absence check.
+                                if this.abandoned.values().any(|(writing, _)| writing == id) {
+                                    return true;
+                                }
+                                if playback.release_confirmed(id) {
+                                    finished.push(id.clone());
+                                    return false;
+                                }
+                                true
                             });
-                        }
-                        if this.pending_releases.is_empty() {
+                            if !finished.is_empty() {
+                                let target = provider.clone();
+                                this.write_for(provider.clone(), move |store| {
+                                    store.acknowledge_releases(&target, &finished)
+                                });
+                            }
+                            !this.pending_releases.is_empty()
+                        };
+                        if !more {
                             this.releasing = None;
-                            return false;
                         }
-                        true
+                        more
                     })
                     .unwrap_or(false)
                 {
