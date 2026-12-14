@@ -164,14 +164,15 @@ impl HistorySync for SyncApi {
             )
             .await?;
         let generation = u64::from(check_i32(response.generation, 1, "history generation")?);
+        // A row another client wrote that this build cannot read is skipped rather than failing
+        // the read, or one such play would stop every push and pull until it scrolls away.
         let items = response
             .items
             .into_iter()
             .filter(|item| item.track.source == super::YOUTUBE_MUSIC)
+            .filter_map(WireHistoryItem::entry)
             .take(HISTORY_LIMIT)
-            .map(WireHistoryItem::entry)
-            .collect::<Option<Vec<_>>>()
-            .context("the musicat api sent an invalid history entry")?;
+            .collect();
         Ok(HistorySnapshot { generation, items })
     }
 
@@ -289,21 +290,22 @@ impl WirePlayback {
             .context("the musicat api sent an unreadable playback timestamp")?;
         let current = sync_read_track(&self.current, None)
             .context("the musicat api sent an unplayable current track")?;
-        let read_list = |songs: &[Song], limit: usize| -> Result<Vec<Track>> {
+        // The checkpoint's identity and current song stay strict, but a queued song this build
+        // cannot play, such as one from another source, is left out like any ineligible song.
+        let read_list = |songs: &[Song], limit: usize| -> Vec<Track> {
             songs
                 .iter()
+                .filter_map(|song| sync_read_track(song, None))
                 .take(limit)
-                .map(|song| sync_read_track(song, None))
-                .collect::<Option<Vec<_>>>()
-                .context("the musicat api sent an invalid queue entry")
+                .collect()
         };
         Ok(PlaybackSnapshot {
             device_id,
             revision,
             updated_at_ms,
             current,
-            past: read_list(&self.past, PLAYBACK_PAST_LIMIT)?,
-            upcoming: read_list(&self.upcoming, PLAYBACK_UPCOMING_LIMIT)?,
+            past: read_list(&self.past, PLAYBACK_PAST_LIMIT),
+            upcoming: read_list(&self.upcoming, PLAYBACK_UPCOMING_LIMIT),
             position: Duration::from_millis(self.position_ms),
         })
     }
@@ -819,10 +821,10 @@ mod tests {
         );
     }
 
-    /// Playback read, write and patch round-trip over HTTP and surface 409 as typed
-    /// [`StalePlayback`].
+    /// One unreadable history or queue row from another client is skipped, while a checkpoint
+    /// whose current song cannot be read is still refused.
     #[tokio::test]
-    async fn invalid_snapshots_cannot_replace_local_history_or_queue() {
+    async fn unreadable_rows_are_skipped_but_a_damaged_checkpoint_is_refused() {
         let server = FakeServer::start(vec![
             ("200 OK", json!({"generation": 2, "items": [
                 {"id": ENTRY_ID, "played_at": PLAYED_AT_ISO, "track": wire_song("aaaaaaaaaaa", "Valid")},
@@ -832,15 +834,29 @@ mod tests {
             ("200 OK", json!({"playback": {
                 "device_id": DEVICE_ID, "revision": 1, "updated_at": PLAYED_AT_ISO,
                 "position_ms": 0, "current": wire_song("aaaaaaaaaaa", "Current"),
-                "past": [], "upcoming": [wire_song("bbbbbbbbbbb", " "), wire_song("ccccccccccc", "Next")]
+                "past": [{"source": "soundcloud", "provider_id": "123", "title": "Elsewhere"}],
+                "upcoming": [wire_song("bbbbbbbbbbb", " "), wire_song("ccccccccccc", "Next")]
+            }})),
+            ("200 OK", json!({"playback": {
+                "device_id": DEVICE_ID, "revision": 1, "updated_at": PLAYED_AT_ISO,
+                "position_ms": 0, "current": wire_song("aaaaaaaaaaa", " "),
+                "past": [], "upcoming": []
             }})),
         ]).await;
         let api = server.sync();
-        assert!(api.history().await.is_err());
+        let history = api.history().await.unwrap();
+        assert_eq!(history.items.len(), 1);
+        assert_eq!(history.items[0].id, ENTRY_ID);
         assert!(api.playback().await.is_err());
+        let playback = api.playback().await.unwrap().unwrap();
+        assert!(playback.past.is_empty());
+        assert_eq!(playback.upcoming.len(), 1);
+        assert_eq!(playback.upcoming[0].provider_id(), Some("ccccccccccc"));
         assert!(api.playback().await.is_err());
     }
 
+    /// Playback read, write and patch round-trip over HTTP and surface 409 as typed
+    /// [`StalePlayback`].
     #[tokio::test]
     async fn playback_routes_round_trip_and_surface_typed_stale_conflict() {
         let server = FakeServer::start(vec![
