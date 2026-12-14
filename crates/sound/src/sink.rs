@@ -417,10 +417,12 @@ impl Paced {
         }
     }
 
-    /// Whether the listener's latest command was a pause, so whatever would end the track can
-    /// wait for them to play again.
-    pub fn held(&self) -> bool {
-        lock(&self.transport).paused
+    /// Runs `end`, which would end the track, unless the listener's latest command was a pause,
+    /// when it waits for them to play again. It runs under the transport's lock, so a pause
+    /// asked for meanwhile comes either before the check or after `end` is done.
+    pub fn unless_held<R>(&self, end: impl FnOnce() -> R) -> Option<R> {
+        let transport = lock(&self.transport);
+        (!transport.paused).then(end)
     }
 
     /// Applies pause `seq` from a [`Hush`], unless a later pause or play has been asked for

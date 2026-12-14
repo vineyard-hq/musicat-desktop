@@ -2055,15 +2055,19 @@ fn audio_loop<F: Fetch>(
             other => other,
         });
 
-        if settle_failed_join(
-            &mut joining,
-            cue.played(),
-            paced.held(),
-            &cue,
-            &seek_gate,
-            &heard,
-            &joins,
-        ) {
+        // held under the transport's lock, so a pause cannot slip in before the failure is out
+        let failed = paced.unless_held(|| {
+            settle_failed_join(
+                &mut joining,
+                cue.played(),
+                false,
+                &cue,
+                &seek_gate,
+                &heard,
+                &joins,
+            )
+        });
+        if failed == Some(true) {
             pending_control = None;
             queued = None;
             written = 0;
