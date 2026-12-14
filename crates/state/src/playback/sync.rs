@@ -738,7 +738,13 @@ impl Playback {
                 self.sync.pending_write = None;
                 self.sync.known_revision = None;
                 self.sync.owned_by_self = false;
-                self.sync.pending_claim = false;
+                // Like a failed write, an outage while listening here keeps a retried claim
+                // pending so progress resumes. The retry reads first and yields to another owner.
+                self.sync.pending_claim =
+                    self.state == PlaybackState::Playing && self.sync.active_listening;
+                if self.sync.pending_claim && self.sync.progress_task.is_none() {
+                    self.arm_sync_progress(cx);
+                }
                 log::warn!("playback sync: cannot read remote playback state: {error:#}");
                 crate::noted(&error, cx);
                 return;
