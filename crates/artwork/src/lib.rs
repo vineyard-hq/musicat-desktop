@@ -31,6 +31,11 @@ const FILE_URL: &str = "file://";
 /// How long the fetch of a provider's cover, or its upload, may take before it counts as failed
 /// and the search answers instead.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long one catalogue request may take before that catalogue counts as failed and the next
+/// one is asked.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long opening a connection to a catalogue or the cover server may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// What an uploaded cover is shrunk to before it leaves the machine.
 const UPLOAD_LIMITS: CoverLimits = CoverLimits {
     side: 512,
@@ -48,7 +53,7 @@ const AGENT: &str = concat!(
 /// catalogue that lacks the album, or refuses or cannot be reached, hands over to the next. It is
 /// for a track whose own art cannot be handed to someone else, so a miss is `None` rather than an
 /// error.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ArtworkSearch {
     http: reqwest::Client,
 }
@@ -182,6 +187,16 @@ impl ArtworkQuery {
     }
 }
 
+impl Default for ArtworkSearch {
+    fn default() -> Self {
+        let http = music::tls::preconfigure(reqwest::Client::builder())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| music::tls::client());
+        Self { http }
+    }
+}
+
 impl ArtworkSearch {
     pub fn new() -> Self {
         Self::default()
@@ -248,6 +263,7 @@ impl ArtworkSearch {
         let page: ItunesPage = self
             .http
             .get(ITUNES)
+            .timeout(SEARCH_TIMEOUT)
             .query(&[
                 ("term", terms.as_str()),
                 ("entity", entity),
@@ -289,6 +305,7 @@ impl ArtworkSearch {
         let found: ReleaseGroups = self
             .http
             .get(MUSICBRAINZ)
+            .timeout(SEARCH_TIMEOUT)
             .header(reqwest::header::USER_AGENT, AGENT)
             .query(&[
                 ("query", terms.as_str()),
@@ -328,6 +345,7 @@ impl ArtworkSearch {
         let response = self
             .http
             .head(&cover)
+            .timeout(SEARCH_TIMEOUT)
             .header(reqwest::header::USER_AGENT, AGENT)
             .send()
             .await
@@ -429,6 +447,7 @@ impl ArtworkSearch {
         let response = self
             .http
             .get(endpoint)
+            .timeout(SEARCH_TIMEOUT)
             .query(&[("q", terms.as_str()), ("limit", RESULTS)])
             .send()
             .await
