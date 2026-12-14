@@ -108,7 +108,7 @@ downloads-cancel-all = 取消所有下载
 app-sign-out = 退出登录
 app-quit = 退出
 app-settings = 设置…
-app-hide = 隐藏 Sonora
+app-hide = 隐藏 Musicat
 app-hide-others = 隐藏其他
 app-show-all = 显示全部
 app-edit = 编辑
@@ -121,7 +121,7 @@ window-maximize = 最大化
 window-restore = 还原
 
 # tray menu
-tray-show = 显示 Sonora
+tray-show = 显示 Musicat
 tray-play = 播放
 tray-pause = 暂停
 
