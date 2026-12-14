@@ -451,7 +451,7 @@ impl SearchView {
     /// Moves focus onto the results container after playback starts so Space pauses playback
     /// instead of typing into an external input such as the title bar.
     fn take_focus(&self, window: &mut Window, cx: &mut App) {
-        if !self.focus.contains_focused(window, cx) {
+        if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
     }

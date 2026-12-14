@@ -316,8 +316,16 @@ impl Powerbar {
     }
 
     fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            if self.recalling(cx) {
+                self.ask(cx);
+            } else {
+                cx.propagate();
+                return;
+            }
+        }
         let total = self.hits.len();
-        if !self.open || total == 0 {
+        if total == 0 {
             return;
         }
         let idx = match self.cursor {
@@ -333,7 +341,11 @@ impl Powerbar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(current) = self.cursor.filter(|_| self.open) else {
+        if !self.open {
+            cx.propagate();
+            return;
+        }
+        let Some(current) = self.cursor else {
             return;
         };
         // Up from the first result lets go of the list, the keyboard staying in the field.

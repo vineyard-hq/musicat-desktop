@@ -123,6 +123,9 @@ impl HitCard for Hit {
         cards::marked_local(card, local)
             .meta(meta)
             .when_some(self.pin(), Pinnable::pin)
+            .when_some(song_description(self, compact), |card, description| {
+                card.aria_description(description)
+            })
             .when(compact, Card::tucked)
             .when(
                 (compact && !matches!(self, Hit::Song(_))) || guest,
@@ -238,6 +241,17 @@ impl KindName for Kind {
     fn tag(self) -> SharedString {
         let noun = self.noun();
         t!("search-tag", kind = &noun)
+    }
+}
+
+/// The song's artist credits and, in mixed lists, its kind for screen readers.
+fn song_description(hit: &Hit, compact: bool) -> Option<SharedString> {
+    let Hit::Song(track) = hit else { return None };
+    match (compact, track.artists.is_empty()) {
+        (true, true) => Some(Kind::Song.noun()),
+        (true, false) => Some(format!("{} · {}", Kind::Song.noun(), track.artists).into()),
+        (false, true) => None,
+        (false, false) => Some(track.artists.clone().into()),
     }
 }
 
