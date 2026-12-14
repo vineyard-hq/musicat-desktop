@@ -612,8 +612,7 @@ impl Input {
         self.selected_range = clamp_range(&self.content, &snapshot.selected_range);
         self.selection_reversed = snapshot.selection_reversed;
         self.composing = None;
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        self.publish_selection(cx);
+        // a selection an undo brings back is not offered as the primary selection again
         cx.notify();
     }
 
