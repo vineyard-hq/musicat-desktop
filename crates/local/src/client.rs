@@ -9,8 +9,8 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use music::cover::{self, CoverLimits};
 use music::features::{
-    DurablePlaylistTracks, FileDeletion, PlaylistCovers, PlaylistFiles, PlaylistMigrations,
-    PlaylistOrder, TagEditing,
+    DurablePlaylistTracks, FileDeletion, PartialAlbumDate, PlaylistCovers, PlaylistFiles,
+    PlaylistMigrations, PlaylistOrder, TagEditing,
 };
 use music::order;
 use music::{
@@ -1490,6 +1490,8 @@ impl TagEditing for LocalClient {
         let track_id = self.current_id(track_id);
         let path = wire::path_from_track_id(&track_id)
             .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?;
+        // an editor opened while a save of this album runs reads what that save wrote
+        let _saving = tags::saving().await;
         tags::read(path)
     }
 
@@ -1507,9 +1509,12 @@ impl TagEditing for LocalClient {
         // there whatever the edit changed.
         let album_tracks = self.album_track_paths(&track_id);
         let index = self.index.clone();
-        // Copying whole files and waiting on other saves blocks, so it holds a blocking thread
-        // rather than one of the few that serve the network.
+        // A save waits for the one before it here, holding no thread, and only then takes a
+        // blocking thread to copy whole files, so a queue of saves and deletes leaves the
+        // shared pool to disk and network work.
+        let saving = tags::saving().await;
         tokio::task::spawn_blocking(move || {
+            let _saving = saving;
             save_tags(&path, album_tracks, &updated, keep_dates, &index)
         })
         .await?
@@ -1527,10 +1532,11 @@ impl FileDeletion for LocalClient {
         let aliases = self.aliases(&track_id, false);
         let store = self.store.clone();
         // a tag save under way would move its copy back over the deleted file, so the delete
-        // waits for it, on a blocking thread since a save can take a while. The references go in
-        // the same job, so they leave with the file even if the caller stops waiting.
+        // waits for it first, holding no thread while it does. The references go in the same
+        // job, so they leave with the file even if the caller stops waiting once it started.
+        let saving = tags::saving().await;
         tokio::task::spawn_blocking(move || {
-            let _saving = tags::saving();
+            let _saving = saving;
             // a file that cannot be found may sit on an unplugged drive, so its references stay
             std::fs::remove_file(&path)
                 .with_context(|| format!("cannot delete {}", path.display()))?;
@@ -1677,8 +1683,8 @@ fn resolve<'a>(known: &HashSet<&'a Path>) -> HashMap<PathBuf, &'a Path> {
 }
 
 /// Saves `updated` to the file at `path` and, when its date changed, the date to the other files
-/// of its album in `album_tracks`. It waits for any other save and blocks on the disk, so it runs
-/// on a blocking thread.
+/// of its album in `album_tracks`. It blocks on the disk, so it runs on a blocking thread, and
+/// the caller holds [`tags::saving`] across it.
 fn save_tags(
     path: &Path,
     album_tracks: Vec<PathBuf>,
@@ -1686,7 +1692,6 @@ fn save_tags(
     keep_dates: bool,
     index: &Index,
 ) -> Result<()> {
-    let _saving = tags::saving();
     let plan = tags::Plan::of(path, updated, keep_dates)?;
     // The album's other files take the date before this one is saved, so a save that fails
     // part way leaves this file's date as it was, and trying the same save again still sees
@@ -1711,7 +1716,8 @@ fn save_tags(
         .into_iter()
         .filter(|sibling| sibling != path)
         .partition(|sibling| is_alias(sibling));
-    let siblings = match plan.date_changed {
+    // a value that is no date leaves every file's date as it was, so no sibling is rewritten
+    let siblings = match plan.date_changed && tags::takes_date(&updated.date) {
         true => siblings,
         false => Vec::new(),
     };
@@ -1739,8 +1745,7 @@ fn save_tags(
     }
     // the person's other files changed, so the error says so rather than look like nothing did
     if dated > 0 {
-        saved = saved
-            .with_context(|| format!("{dated} other files of the album already took the new date"));
+        saved = saved.context(PartialAlbumDate { dated });
     }
     // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
     // would trust the old tags. Dropping the rows of every file written, even when a later
@@ -2912,5 +2917,51 @@ mod tests {
         assert!(second.insert_track(&mix, &b).await.unwrap());
         assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a", "local:b"]);
         assert!(!third.insert_track(&mix, &b).await.unwrap());
+    }
+
+    #[test]
+    fn a_date_save_that_fails_part_way_names_the_files_already_dated() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let edited = dir.join("a.flac");
+        let sibling = dir.join("b.flac");
+        tags::tests::flac(&edited, &["TITLE=A", "DATE=2000"]);
+        tags::tests::flac(&sibling, &["TITLE=B", "DATE=2000"]);
+        let index = Index::new(storage::Cache::at(dir.join("cache.sqlite")));
+        let mut updated = tags::read(&edited).unwrap();
+        updated.title = "Renamed".to_owned();
+        updated.date = "2001".to_owned();
+
+        // the album's last file went missing after the scan, so the save stops there
+        let album = vec![edited.clone(), sibling.clone(), dir.join("gone.flac")];
+        let error = save_tags(&edited, album, &updated, false, &index).unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<PartialAlbumDate>(),
+            Some(&PartialAlbumDate { dated: 1 })
+        );
+        assert_eq!(tags::read(&sibling).unwrap().date, "2001");
+        let kept = tags::read(&edited).unwrap();
+        assert_eq!((kept.title.as_str(), kept.date.as_str()), ("A", "2000"));
+    }
+
+    #[test]
+    fn a_value_that_is_no_date_is_not_carried_to_the_album() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let edited = dir.join("a.flac");
+        let sibling = dir.join("b.flac");
+        tags::tests::flac(&edited, &["TITLE=A", "DATE=2000"]);
+        tags::tests::flac(&sibling, &["TITLE=B", "DATE=2000"]);
+        let index = Index::new(storage::Cache::at(dir.join("cache.sqlite")));
+        let mut updated = tags::read(&edited).unwrap();
+        updated.date = "2001-13-01".to_owned();
+
+        // no sibling is written, so the missing file is never reached and nothing is counted
+        let album = vec![sibling.clone(), dir.join("gone.flac")];
+        save_tags(&edited, album, &updated, false, &index).unwrap();
+
+        assert_eq!(tags::read(&sibling).unwrap().date, "2000");
+        assert_eq!(tags::read(&edited).unwrap().date, "2000");
     }
 }
