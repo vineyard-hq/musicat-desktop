@@ -512,9 +512,16 @@ async fn artist(transport: &(impl Transport + ?Sized), id: &str) -> Result<Artis
         channel: false,
     };
 
+    // A failed request must not read as an artist with nothing in that section. Either track
+    // listing alone still fills the songs.
+    let pages = match (top_res, tracks_res) {
+        (Err(error), Err(_)) => return Err(error.context("cannot load SoundCloud artist tracks")),
+        (top, tracks) => [top.ok(), tracks.ok()],
+    };
+    let albums = albums_res.context("cannot load SoundCloud artist albums")?;
     let mut seen = HashSet::new();
     let mut top_tracks = Vec::new();
-    for page in [top_res, tracks_res].into_iter().flatten() {
+    for page in pages.into_iter().flatten() {
         for item in page.collection {
             let Ok(wire_track) = serde_json::from_value::<WireTrack>(item) else {
                 continue;
@@ -533,21 +540,18 @@ async fn artist(transport: &(impl Transport + ?Sized), id: &str) -> Result<Artis
     }
     share_text(&mut top_tracks);
 
-    let albums = albums_res
-        .map(|page| {
-            page.collection
-                .into_iter()
-                .filter_map(|item| serde_json::from_value::<WireSet>(item).ok())
-                .filter(|set| set.is_public() && set.has_potentially_playable_tracks())
-                .filter_map(|set| {
-                    let album = set.to_album(None, None)?;
-                    remember_set(transport, &set, None, true);
-                    Some(album)
-                })
-                .map(|album| album.credit(&artist_ref))
-                .collect()
+    let albums = albums
+        .collection
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<WireSet>(item).ok())
+        .filter(|set| set.is_public() && set.has_potentially_playable_tracks())
+        .filter_map(|set| {
+            let album = set.to_album(None, None)?;
+            remember_set(transport, &set, None, true);
+            Some(album)
         })
-        .unwrap_or_default();
+        .map(|album| album.credit(&artist_ref))
+        .collect();
     remember_user(transport, &user);
 
     Ok(Artist {
@@ -1505,6 +1509,30 @@ mod tests {
         assert_eq!(
             detail.albums[0].artist_refs[0].id,
             Some(ItemId::soundcloud("183"))
+        );
+    }
+
+    #[tokio::test]
+    async fn artist_fails_rather_than_showing_a_failed_section_as_empty() {
+        let respond = |failing: &'static [&'static str]| {
+            StubTransport::new(move |path, _| match path {
+                _ if failing.contains(&path) => Err(anyhow!("soundcloud returned 503")),
+                "/users/183" => Ok(json!({ "id": 183, "username": "Forss" })),
+                "/users/183/toptracks" | "/users/183/tracks" => Ok(json!({
+                    "collection": [clear_track(291, "Soulhack", 183, "Forss")]
+                })),
+                "/users/183/albums" => Ok(json!({ "collection": [] })),
+                other => Err(anyhow!("unexpected path: {other}")),
+            })
+        };
+        let one = artist(&respond(&["/users/183/toptracks"]), "183").await;
+        assert_eq!(one.unwrap().top_tracks.len(), 1);
+        let both = respond(&["/users/183/toptracks", "/users/183/tracks"]);
+        assert!(artist(&both, "183").await.is_err());
+        assert!(
+            artist(&respond(&["/users/183/albums"]), "183")
+                .await
+                .is_err()
         );
     }
 
