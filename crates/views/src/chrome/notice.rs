@@ -416,12 +416,8 @@ fn card_element(card: Card, window: &mut Window, cx: &mut App) -> AnyElement {
             .color(theme.status_info)
             .into_any_element(),
     };
-    let percent = progress.map(|done| {
-        t!(
-            "unit-percent",
-            value = (done.unwrap_or(0.) * 100.).floor() as usize
-        )
-    });
+    let percent =
+        progress.map(|done| t!("unit-percent", value = percent(done).unwrap_or(0) as usize));
     // The percentage drawn beside the progress bar is read after the detail.
     let about = match (detail.clone(), percent.clone()) {
         (Some(detail), Some(percent)) => Some(SharedString::from(format!("{detail}, {percent}"))),
@@ -582,7 +578,8 @@ fn link(id: SharedString, label: SharedString, url: String) -> Button {
         .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
-/// A download's progress to the whole percent, which is as finely as its bar and ring move.
+/// A download's progress in whole percent, as the card prints it. Polling compares the same
+/// value, so the card redraws exactly when the printed number moves.
 fn percent(progress: Option<f32>) -> Option<u8> {
-    progress.map(|done| (done.clamp(0., 1.) * 100.).round() as u8)
+    progress.map(|done| (done.clamp(0., 1.) * 100.).floor() as u8)
 }
