@@ -192,6 +192,8 @@ default package compiles the working tree. CI caches the `stable` branch, the `n
 main on sonora.cachix.org.
 A debug build runs as the `dev` instance, with folders, an instance pipe and a vault keychain entry
 apart from the installed Musicat, so it starts signed out and never touches the person's own data.
+It keeps one Musicat sign-in for each issuer, client and API it is built against, so switching
+between branches that sign in to different services never replaces the other's sign-in.
 `MUSICAT_INSTANCE=<name>` picks another instance for any build, and `MUSICAT_INSTANCE=default` the
 person's own. Every folder, the pipe and the keychain entry come from `instance::Instance`; never
 spell the folder name anywhere else.
