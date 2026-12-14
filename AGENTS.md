@@ -207,17 +207,17 @@ module-local `type` alias rather than a `type_complexity` warning. The one `#[al
 
 ## Patching gpui
 
-`gpui` comes from the `vincentt-cmd/gpui-musicat` fork, pinned by `rev`. To change it, clone the
-fork into the ignored `vendor/gpui` (never a submodule), branch off `master`, and point Cargo at it
-while you work:
+`gpui` comes from `vineyard-hq/gpui`, pinned by `rev`. To change it, clone that repository into
+the ignored `vendor/gpui` (never a submodule), branch off `master`, and point Cargo at it while you
+work:
 
 ```toml
-[patch."https://github.com/vincentt-cmd/gpui-musicat"]
+[patch."https://github.com/vineyard-hq/gpui"]
 gpui = { path = "vendor/gpui/crates/gpui" }
 gpui_platform = { path = "vendor/gpui/crates/gpui_platform" }
 ```
 
-Run `cargo fmt` and `cargo clippy` inside `vendor/gpui` too. Once the fork's change is merged,
+Run `cargo fmt` and `cargo clippy` inside `vendor/gpui` too. Once the change is merged there,
 drop the `[patch]`, move both `rev`s to the merge commit and let `Cargo.lock` follow. A `[patch]`
 is never committed.
 
