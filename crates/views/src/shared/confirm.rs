@@ -266,6 +266,9 @@ enum PathState {
     Keep,
     /// Existence could not be checked, so leave it alone and offer to retry.
     Unresolved,
+    /// The check did not answer in time and may still hold a blocking thread, so the rest of
+    /// the pass is left unchecked and offered for retry.
+    Stalled,
 }
 
 /// Tracks both the local shelf epoch and its scan publication revision so a root change or a
@@ -318,6 +321,11 @@ fn with_local_revision(
 
 /// Apply the whole batch at one scan revision. Even hiding a single row can close
 /// playlist Undo, so no side effects may escape a superseded pass.
+///
+/// Checks run one at a time, in order. A stalled check ends the pass: the ids it did not reach
+/// come back unresolved without being checked, so a dead drive costs one blocking thread and
+/// one timeout per pass rather than one of each per file. A stalled pass that a rescan
+/// superseded does not restart; every id comes back unresolved for the listener to retry.
 async fn run_reconcile<Check, CheckFut, Apply>(
     ids: &[TrackId],
     mut current: LocalRevision,
@@ -332,16 +340,25 @@ where
     loop {
         let mut missing = Vec::new();
         let mut unresolved = Vec::new();
-        for id in ids {
+        let mut stalled = false;
+        for (index, id) in ids.iter().enumerate() {
             match check(id.clone()).await {
                 PathState::Missing => missing.push(id.clone()),
                 PathState::Unresolved => unresolved.push(id.clone()),
                 PathState::Keep => {}
+                PathState::Stalled => {
+                    unresolved.extend_from_slice(&ids[index..]);
+                    stalled = true;
+                    break;
+                }
             }
         }
         let Some(next) = apply(current, &missing) else {
             return unresolved;
         };
+        if stalled {
+            return ids.to_vec();
+        }
         current = next;
     }
 }
@@ -357,7 +374,7 @@ async fn bounded_check(
         if let std::task::Poll::Ready(state) = check.as_mut().poll(cx) {
             return std::task::Poll::Ready(state);
         }
-        timeout.as_mut().poll(cx).map(|_| PathState::Unresolved)
+        timeout.as_mut().poll(cx).map(|_| PathState::Stalled)
     })
     .await
 }
@@ -380,6 +397,7 @@ async fn reconcile_deleted(
         LocalRevision::current(&library, &playback, cx)
     });
     let executor = cx.background_executor().clone();
+    let mut released = false;
     let unresolved = run_reconcile(
         &ids,
         current,
@@ -397,11 +415,20 @@ async fn reconcile_deleted(
                     playback.update(cx, |playback, cx| {
                         playback.finish_deletion_check(&owner, &ids, missing, cx);
                     });
+                    released = true;
                 })
             })
         },
     )
     .await;
+    if !released {
+        // A superseded stalled pass applied nothing, but its shield still has to come off.
+        cx.update(|cx| {
+            playback.update(cx, |playback, cx| {
+                playback.finish_deletion_check(&owner, &ids, &[], cx);
+            });
+        });
+    }
     if !unresolved.is_empty() {
         log::warn!("local: could not verify some deleted track files");
         cx.update(|cx| show_reconcile_failed(unresolved, owner, library, playback, io, cx));
@@ -471,11 +498,61 @@ mod tests {
     }
 
     #[test]
-    fn stalled_path_check_returns_unresolved_for_retry() {
+    fn stalled_path_check_returns_stalled() {
         assert_eq!(
             block_on(bounded_check(std::future::pending(), ready(()))),
-            PathState::Unresolved
+            PathState::Stalled
         );
+    }
+
+    #[test]
+    fn reconcile_stops_checking_after_a_stall() {
+        let first = TrackId::Local("/music/first.flac".into());
+        let stuck = TrackId::Local("/music/stuck.flac".into());
+        let after = TrackId::Local("/music/after.flac".into());
+        let ids = [first.clone(), stuck.clone(), after.clone()];
+        let initial = LocalRevision {
+            epoch: 1,
+            publication: 1,
+            opened_files: 0,
+        };
+        for superseded in [false, true] {
+            let live = Cell::new(initial);
+            let mut checked = Vec::new();
+            let mut committed = Vec::new();
+            let unresolved = block_on(run_reconcile(
+                &ids,
+                initial,
+                |id| {
+                    checked.push(id.clone());
+                    ready(if id == stuck {
+                        if superseded {
+                            live.set(LocalRevision {
+                                publication: 2,
+                                ..initial
+                            });
+                        }
+                        PathState::Stalled
+                    } else {
+                        PathState::Missing
+                    })
+                },
+                |expected, missing| {
+                    apply_if_current(expected, live.get(), || committed.push(missing.to_vec()))
+                },
+            ));
+            assert_eq!(checked, [first.clone(), stuck.clone()]);
+            match superseded {
+                false => {
+                    assert_eq!(committed, [vec![first.clone()]]);
+                    assert_eq!(unresolved, [stuck.clone(), after.clone()]);
+                }
+                true => {
+                    assert!(committed.is_empty());
+                    assert_eq!(unresolved, ids);
+                }
+            }
+        }
     }
 
     #[test]
