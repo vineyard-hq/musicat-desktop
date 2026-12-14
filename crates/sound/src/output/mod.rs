@@ -805,29 +805,47 @@ impl Device {
         listeners.push(changed);
     }
 
-    /// Stops telling `changed` that the stream has to reopen, for an output that retires the
-    /// stream itself and opens again on its own.
-    fn unlisten(&self, changed: &UnboundedSender<()>) {
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|listener| !listener.same_channel(changed));
-    }
-
     /// Marks the stream stale and tells every output on it to reopen.
     fn retire(&self) {
+        self.retire_but(None);
+    }
+
+    /// `retire`, leaving `skip` untold, for the one output that retires the stream itself and
+    /// opens again on its own. Returns whether this call retired it: a stream already stale was
+    /// retired by something else, which told every output, `skip` included.
+    fn retire_but(&self, skip: Option<&UnboundedSender<()>>) -> bool {
         if self.stale.swap(true, Ordering::AcqRel) {
-            return;
+            return false;
         }
         let listeners = self
             .listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for listener in listeners.iter() {
+        let told = listeners
+            .iter()
+            .filter(|listener| skip.is_none_or(|skip| !listener.same_channel(skip)));
+        for listener in told {
             listener.send(()).ok();
         }
         drop(listeners);
         announce_device_changes();
+        true
+    }
+
+    /// The exclusive stream on the device with cpal id `id` again, after the one on it retired
+    /// for a track's rate, while that device is still the one to play on exclusively. It fails
+    /// rather than open another device or a shared stream, so whatever else changed meanwhile
+    /// goes through the engine's rebuild, which picks the fallback as it always does.
+    fn reopen_exclusive(id: &str) -> Result<Arc<Self>> {
+        let _opening = DEVICE_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let device = resolve_device()?;
+        if cpal_ident(&device).as_deref() != Some(id) {
+            bail!("another device is to play on now");
+        }
+        if !wants_exclusive(id) {
+            bail!("the device is no longer to be played on exclusively");
+        }
+        Self::join_as(device, id.to_owned(), Access::OnlyExclusive)
     }
 
     /// Puts one engine's chain into the mixer.
@@ -981,19 +999,23 @@ impl Output {
     /// through the equalizer and then the volume ramp before it reaches the mixer. `changed`
     /// hears when the stream has to reopen, playing or not.
     pub fn open(chain: Chain, changed: UnboundedSender<()>) -> Result<Self> {
-        let device = Device::acquire()?;
+        Ok(Self::on(Device::acquire()?, chain, changed))
+    }
+
+    /// An output on the stream `device` holds, as `open` describes.
+    fn on(device: Arc<Device>, chain: Chain, changed: UnboundedSender<()>) -> Self {
         device.listen(changed);
         let (sink, source) = rodio::Player::new();
         let format = audio::PublishedFormat::default();
         let integer = matches!(device.info.format.sample, Sample::Integer(_));
         device.add(chain.apply(source, format.clone(), device.info.format.rate, integer));
-        Ok(Self {
+        Self {
             chain,
             sink: Arc::new(sink),
             format,
             device,
             playing: AtomicBool::new(false),
-        })
+        }
     }
 
     pub fn sink(&self) -> &Arc<rodio::Player> {
@@ -1042,30 +1064,40 @@ impl Output {
         !self.device.live()
     }
 
-    /// Whether following a track made at `track` Hz would reopen the stream this output plays on
-    /// at another rate, which drops whatever is queued on it. Only a direct device that Musicat
-    /// does not hold reopens: a held one changes rate under the stream it already has.
+    /// Whether following a track made at `track` Hz would retire the exclusive stream this
+    /// output plays on for another rate, which `reopen` can then open again in place. Every
+    /// other stream follows a track's rate through `follow_track_rate`, as it always has.
     pub fn reopens_for(&self, track: u32) -> bool {
         self.device.live() && rate_to_follow(&self.device, track).is_some()
     }
 
-    /// Has the device follow a track made at `track` Hz, as `follow_track_rate` does, without
-    /// `changed` hearing the stream retire for it, since this output opens again on its own.
-    /// Returns whether the stream it plays on can no longer be heard, so it has to open again.
-    /// When it still can, `changed` hears of the stream again from now on.
-    pub fn follow_rate_quietly(&self, track: u32, changed: &UnboundedSender<()>) -> bool {
-        self.device.unlisten(changed);
-        follow_track_rate(track);
-        if self.device.live() {
-            self.device.listen(changed.clone());
-        }
-        // read again, so a stream retired as `changed` went back on is reopened here too
-        !self.device.live()
+    /// Retires the exclusive stream this output plays on for the rate a track made at `track` Hz
+    /// plays best at, telling every other output on it but not `changed`, which is this output's
+    /// own. Returns whether it did. It does nothing when `reopens_for` would say no, and it
+    /// returns `false` for a stream something else retired first, which told `changed` too.
+    pub fn retire_for_rate(&self, track: u32, changed: &UnboundedSender<()>) -> bool {
+        let Some(wanted) = rate_to_follow(&self.device, track) else {
+            return false;
+        };
+        DeviceSelection::lock().track_rate = Some(wanted);
+        log::info!("output: reopening {} at {wanted} Hz", self.device.info.id);
+        self.device.retire_but(Some(changed))
+    }
+
+    /// This output on the exclusive stream of the same device again, once `retire_for_rate` has
+    /// retired the one it played on, with the same chain and `changed` hearing of the new stream.
+    /// It fails rather than fall back to another device or to a shared stream.
+    pub fn reopen(self, changed: UnboundedSender<()>) -> Result<Self> {
+        let chain = self.chain();
+        let id = self.device.info.id.clone();
+        // the old stream has to close before the device can be taken exclusively again
+        drop(self);
+        Ok(Self::on(Device::reopen_exclusive(&id)?, chain, changed))
     }
 
     /// The chain this output plays through, sharing its volume, equalizer and analysers, for
     /// the output that replaces it.
-    pub fn chain(&self) -> Chain {
+    fn chain(&self) -> Chain {
         Chain {
             volume: self.chain.volume.clone(),
             analyzer: self.chain.analyzer.clone(),
@@ -1521,22 +1553,20 @@ pub(crate) fn follow_track_rate(track: u32) {
     reopen_at_wanted();
 }
 
-/// The rate the stream on `device` reopens at when it follows a track made at `track` Hz, or
-/// `None` when it stays as it is: following the track's rate is off, the device is not the one
-/// playing, it is not played on directly, Musicat holds it, or it already runs at that rate.
-/// This is the decision `follow_track_rate` and `reopen_at_wanted` take, read without acting.
+/// The rate the exclusive stream on `device` reopens at when it follows a track made at `track`
+/// Hz, or `None` when it stays as it is: following the track's rate is off, the stream is not
+/// exclusive or not the one playing, or it already runs at that rate. This is the decision
+/// `follow_track_rate` and `reopen_at_wanted` take for such a stream, read without acting. A
+/// held macOS device and a direct ALSA one are left to them.
 fn rate_to_follow(device: &Arc<Device>, track: u32) -> Option<u32> {
+    if !device.exclusive || !DeviceSelection::lock().match_rate {
+        return None;
+    }
     let active = ACTIVE_DEVICE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .upgrade()?;
-    if !Arc::ptr_eq(&active, device) || !DeviceSelection::lock().match_rate {
-        return None;
-    }
-    // a held device has its rate set under the stream, which is retired only once it has; the
-    // hold is let go before `info`, which reads it too
-    let held = Hold::lock().hog.is_some();
-    if held || !device.info().direct {
+    if !Arc::ptr_eq(&active, device) {
         return None;
     }
     followed_rate(device.info.format.rate, &device.info.rates, track)

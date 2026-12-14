@@ -1918,8 +1918,12 @@ struct Join<F: Fetch> {
     /// Present when `ended` stopped with a terminal read error; carries whether it timed out.
     failure: Option<bool>,
     /// Whether the output reopens at the rate of the track that follows once `ended` is heard
-    /// out. Nothing of that track is queued before then, since the reopen drops the queue.
+    /// out. Nothing of that track is queued before then, since the reopen drops the queue, and
+    /// the join is not claimed until the output has reopened.
     reopen: bool,
+    /// When the device will have played out the end of `ended`, for a join that reopens, from
+    /// the moment the queue was heard to its end while playing.
+    drained: Option<Instant>,
 }
 
 impl<F: Fetch> Join<F> {
@@ -2027,6 +2031,31 @@ fn audio_loop<F: Fetch>(
             other => other,
         });
 
+        // A join that reopens the output waits for the end to be heard and played out of the
+        // device, answering commands meanwhile, and reopens before it is claimed, so the app
+        // moves on to the next track only once that track can be heard, and only while playing.
+        if let Some(join) = joining.as_mut().filter(|join| join.reopen) {
+            let heard_out = playing && !cue.cleared() && cue.played() >= join.at;
+            match (heard_out, join.drained) {
+                (false, _) => join.drained = None,
+                (true, None) => join.drained = Some(Instant::now() + paced.drain()),
+                (true, Some(until)) if Instant::now() >= until => {
+                    join.reopen = false;
+                    join.drained = None;
+                    if let Some(following) = &current {
+                        paced = match paced.reopen_at(following.rate) {
+                            Ok(reopened) => reopened,
+                            Err(_) => return,
+                        };
+                        if paced.play().is_err() {
+                            return;
+                        }
+                    }
+                }
+                (true, Some(_)) => {}
+            }
+        }
+
         if settle_failed_join(&mut joining, cue.played(), &cue, &seek_gate, &heard, &joins) {
             pending_control = None;
             queued = None;
@@ -2035,11 +2064,7 @@ fn audio_loop<F: Fetch>(
             paced.pause();
         } else if let Some((
             Join {
-                ended,
-                next,
-                at,
-                reopen,
-                ..
+                ended, next, at, ..
             },
             claimed,
         )) = take_clean_join(&mut joining, cue.played(), &cue, &seek_gate)
@@ -2053,22 +2078,8 @@ fn audio_loop<F: Fetch>(
                     claimed,
                 })
                 .ok();
-            // The track that follows waited for the end to be heard, so the output reopens at
-            // its rate with nothing queued, and the decoder carries on into the new stream.
-            let reopening = follows && reopen;
-            if reopening && let Some(following) = &current {
-                paced.play_out();
-                paced = match paced.reopen_at(following.rate) {
-                    Ok(reopened) => reopened,
-                    Err(_) => return,
-                };
-                if playing && paced.play().is_err() {
-                    return;
-                }
-            }
             heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
             match follows {
-                true if reopening => {}
                 true => {
                     if let Some(following) = &current {
                         paced.follow_rate(following.rate);
@@ -2551,6 +2562,7 @@ fn audio_loop<F: Fetch>(
                     at,
                     failure: error.as_deref().map(music::trouble::timed_out),
                     reopen,
+                    drained: None,
                 });
                 continue;
             }
@@ -2576,7 +2588,8 @@ fn take_clean_join<F: Fetch>(
     gate: &SeekGate,
 ) -> Option<(Join<F>, u64)> {
     let join = joining.as_ref()?;
-    if join.failure.is_some() || played < join.at {
+    // a join that reopens the output is claimed only once it has
+    if join.failure.is_some() || join.reopen || played < join.at {
         return None;
     }
     let mut finished = None;
@@ -3583,6 +3596,7 @@ mod tests {
             at,
             failure,
             reopen: false,
+            drained: None,
         }
     }
 
@@ -3699,6 +3713,24 @@ mod tests {
         cue.arm();
         assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_some());
         assert!(joining.is_none());
+    }
+
+    /// A join that reopens the output at the next track's rate is not handed to the app when
+    /// the end is heard, only once the output has reopened, or a failed reopen would leave the
+    /// app on a track that never started.
+    #[test]
+    fn a_join_that_reopens_the_output_waits_for_the_reopen() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let mut join = test_join(active(1, "one", PlayRequest::fresh()), None, 4096, None);
+        join.reopen = true;
+        let mut joining = Some(join);
+        assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_none());
+        if let Some(join) = joining.as_mut() {
+            join.reopen = false;
+        }
+        assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_some());
     }
 
     /// A newer seek or stop that clears `cue` while a failed track is draining keeps `joining`
