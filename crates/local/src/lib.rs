@@ -104,6 +104,7 @@ impl LocalProvider {
                 .with::<dyn music::features::PlaylistInsert>(client.clone())
                 .with::<dyn PlaylistMigrations>(client.clone())
                 .with::<dyn PlaylistOrder>(client.clone())
+                .with::<dyn music::features::SongIdentity>(client.clone())
                 .with::<dyn TagEditing>(client.clone())
                 .with::<dyn FileDeletion>(client.clone())
                 .with::<dyn PlaylistFiles>(client.clone())
