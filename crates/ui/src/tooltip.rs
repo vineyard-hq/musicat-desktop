@@ -2,16 +2,17 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::panic::Location;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, DispatchPhase, Display, ElementId, ElementTooltip,
     EntityId, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId,
-    LayoutId, MouseMoveEvent, Pixels, Position, SharedString, Style, StyledText, TooltipId, Window,
-    anchored, canvas, div, point, px,
+    LayoutId, MouseMoveEvent, Pixels, Point, Position, SharedString, Style, StyledText, Task,
+    TooltipId, Window, anchored, canvas, div, point, px,
 };
 
+use crate::kbd::Kbd;
 use crate::metrics::Text;
 use crate::theme::ActiveTheme as _;
 
@@ -20,6 +21,11 @@ const OFFSET: Pixels = px(6.);
 /// How long the pointer rests on an element before a perched tooltip shows. Long enough that
 /// a pointer pausing on its way to a click raises none.
 const DELAY: Duration = Duration::from_millis(800);
+/// How soon after a tooltip closes the next one shows at once, so the pointer can run along a row
+/// of buttons reading each without waiting out `DELAY` again.
+const WARM: Duration = Duration::from_millis(400);
+/// How a tooltip shown for a focused element is drawn against others deferred to the top.
+const FOCUS_PRIORITY: usize = 8;
 /// How wide a tooltip grows before its words wrap onto another line, so a long description
 /// reads as a short paragraph rather than a strip across the window.
 const MAX_WIDTH: Pixels = px(280.);
@@ -39,10 +45,24 @@ pub enum Perch {
     Follow,
 }
 
+thread_local! {
+    /// How many tooltips show now, and when the last one closed.
+    static SHOWING: Cell<(usize, Option<Instant>)> = const { Cell::new((0, None)) };
+}
+
 /// The bubble a hovered element shows. It is placed against the element's bounds as they were
 /// when the pointer arrived, so it lands in the same spot wherever the pointer entered.
+///
+/// GPUI puts it up as soon as the pointer arrives and it draws nothing until `DELAY` has passed,
+/// unless another tooltip shows or closed within `WARM`, when it shows at once.
 pub struct Tooltip {
     text: SharedString,
+    /// The keys bound to what the element does, drawn after the text.
+    keys: Option<SharedString>,
+    /// Whether the bubble draws yet.
+    shown: bool,
+    /// Shows the bubble once `DELAY` has passed.
+    _reveal: Option<Task<()>>,
     /// The text its element asks for this frame, read in place of `text` so a tooltip already up
     /// or about to show follows an element whose label changed under a resting pointer.
     live: Option<Live>,
@@ -57,6 +77,13 @@ pub struct Tooltip {
 pub trait Tipped: Sized {
     /// Shows the Fluent string `key` on hover.
     fn tip(self, key: impl Into<SharedString>, perch: Perch) -> Self;
+    /// Shows the Fluent string `key` on hover, with `keys` drawn after it as key caps.
+    fn tip_keys(
+        self,
+        key: impl Into<SharedString>,
+        keys: Option<SharedString>,
+        perch: Perch,
+    ) -> Self;
     /// Shows `text` on hover as it is, without a Fluent lookup.
     fn tip_label(self, text: impl Into<SharedString>, perch: Perch) -> Self;
 }
@@ -94,13 +121,181 @@ struct Beside {
     child: AnyElement,
 }
 
+/// The tooltip of an element the keyboard has reached, shown at once beside it for as long as it
+/// is drawn. It covers its parent, which it takes as the element to stand against.
+pub struct FocusTip {
+    key: SharedString,
+    keys: Option<SharedString>,
+    perch: Perch,
+}
+
 impl<E: StatefulInteractiveElement + ParentElement> Tipped for E {
     fn tip(self, key: impl Into<SharedString>, perch: Perch) -> Self {
-        attach(self, key.into(), false, perch)
+        attach(self, key.into(), None, false, perch)
+    }
+
+    fn tip_keys(
+        self,
+        key: impl Into<SharedString>,
+        keys: Option<SharedString>,
+        perch: Perch,
+    ) -> Self {
+        attach(self, key.into(), keys, false, perch)
     }
 
     fn tip_label(self, text: impl Into<SharedString>, perch: Perch) -> Self {
-        attach(self, text.into(), true, perch)
+        attach(self, text.into(), None, true, perch)
+    }
+}
+
+impl Tooltip {
+    fn new(text: SharedString, raw: bool, perch: Perch, host: Bounds<Pixels>) -> Self {
+        Self {
+            text,
+            keys: None,
+            shown: false,
+            _reveal: None,
+            live: None,
+            raw,
+            perch,
+            host,
+        }
+    }
+
+    fn keys(mut self, keys: Option<SharedString>) -> Self {
+        self.keys = keys;
+        self
+    }
+
+    fn live(mut self, live: Option<Live>) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Shows the bubble at once when `now` or while tooltips are warm, and after `DELAY`
+    /// otherwise.
+    fn armed(mut self, now: bool, cx: &mut Context<Self>) -> Self {
+        if now || warm() {
+            self.show();
+            return self;
+        }
+        self._reveal = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DELAY).await;
+            this.update(cx, |this, cx| {
+                this.show();
+                cx.notify();
+            })
+            .ok();
+        }));
+        self
+    }
+
+    fn show(&mut self) {
+        if self.shown {
+            return;
+        }
+        self.shown = true;
+        SHOWING.with(|showing| {
+            let (count, closed) = showing.get();
+            showing.set((count + 1, closed));
+        });
+    }
+}
+
+impl Drop for Tooltip {
+    fn drop(&mut self) {
+        if !self.shown {
+            return;
+        }
+        SHOWING.with(|showing| {
+            let (count, _) = showing.get();
+            showing.set((count.saturating_sub(1), Some(Instant::now())));
+        });
+    }
+}
+
+impl FocusTip {
+    pub(crate) fn new(key: impl Into<SharedString>, perch: Perch) -> Self {
+        Self {
+            key: key.into(),
+            keys: None,
+            perch: match perch {
+                Perch::Follow => Perch::Below,
+                perch => perch,
+            },
+        }
+    }
+
+    /// Draws `keys` after the text as key caps.
+    pub(crate) fn keys(mut self, keys: Option<SharedString>) -> Self {
+        self.keys = keys;
+        self
+    }
+}
+
+impl Element for FocusTip {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style {
+            position: Position::Absolute,
+            ..Style::default()
+        };
+        style.inset.top = Pixels::ZERO.into();
+        style.inset.right = Pixels::ZERO.into();
+        style.inset.bottom = Pixels::ZERO.into();
+        style.inset.left = Pixels::ZERO.into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let text = i18n::lookup(&self.key, None);
+        let beside = Beside {
+            host: bounds,
+            perch: self.perch,
+            child: bubble(text, self.keys.clone(), cx).into_any_element(),
+        };
+        window.defer_draw(
+            beside.into_any_element(),
+            Point::default(),
+            FOCUS_PRIORITY,
+            None,
+        );
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
     }
 }
 
@@ -230,17 +425,11 @@ impl Element for ClippedText {
         tip.tooltip.paint(
             tip.tooltip_id,
             &tip.hitbox,
-            Some(DELAY),
+            Some(Duration::ZERO),
             move |host, _, cx| {
                 let text = text.clone();
-                cx.new(|_| Tooltip {
-                    text,
-                    live: None,
-                    raw: true,
-                    perch,
-                    host,
-                })
-                .into()
+                cx.new(|cx| Tooltip::new(text, true, perch, host).armed(false, cx))
+                    .into()
             },
             window,
             cx,
@@ -250,26 +439,19 @@ impl Element for ClippedText {
 
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.theme();
+        if !self.shown {
+            return div().into_any_element();
+        }
         let follow = self.perch == Perch::Follow;
         let text = self
             .live
             .as_ref()
             .map_or_else(|| self.text.clone(), |live| live.borrow().clone());
-        let bubble = div()
-            .max_w(MAX_WIDTH)
-            .px_2()
-            .py_1()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .text_size(theme.text(Text::Small))
-            .text_color(theme.popover_foreground)
-            .child(match self.raw {
-                true => text,
-                false => i18n::lookup(&text, None),
-            })
+        let text = match self.raw {
+            true => text,
+            false => i18n::lookup(&text, None),
+        };
+        let bubble = bubble(text, self.keys.clone(), cx)
             .when(follow, |this| this.child(tracker(cx.entity_id())));
 
         match follow {
@@ -382,8 +564,15 @@ impl Element for Beside {
 }
 
 /// Wires a tooltip into `element`. A perched tooltip also lays a recorder over the element so
-/// the tooltip knows where the element stood, and a following one drops the hover delay.
-fn attach<E>(element: E, text: SharedString, raw: bool, perch: Perch) -> E
+/// the tooltip knows where the element stood. GPUI puts the tooltip up the moment the pointer
+/// arrives, and the tooltip itself waits out the delay unless it follows the pointer.
+fn attach<E>(
+    element: E,
+    text: SharedString,
+    keys: Option<SharedString>,
+    raw: bool,
+    perch: Perch,
+) -> E
 where
     E: StatefulInteractiveElement + ParentElement,
 {
@@ -391,13 +580,11 @@ where
         Perch::Follow => element
             .tooltip_show_delay(Duration::ZERO)
             .tooltip(move |_, cx| {
-                let text = text.clone();
-                cx.new(|_| Tooltip {
-                    text,
-                    live: None,
-                    raw,
-                    perch,
-                    host: Bounds::default(),
+                let (text, keys) = (text.clone(), keys.clone());
+                cx.new(|cx| {
+                    Tooltip::new(text, raw, perch, Bounds::default())
+                        .keys(keys)
+                        .armed(true, cx)
                 })
                 .into()
             }),
@@ -406,24 +593,51 @@ where
             let live = Rc::new(RefCell::new(None));
             element
                 .child(recorder(host.clone(), live.clone(), text.clone()))
-                .tooltip_show_delay(DELAY)
+                .tooltip_show_delay(Duration::ZERO)
                 .tooltip(move |window, cx| {
-                    let text = text.clone();
+                    let (text, keys) = (text.clone(), keys.clone());
                     let live = live.borrow().clone();
                     let host = host.get().unwrap_or_else(|| {
                         Bounds::new(window.mouse_position(), Default::default())
                     });
-                    cx.new(|_| Tooltip {
-                        text,
-                        live,
-                        raw,
-                        perch,
-                        host,
+                    cx.new(|cx| {
+                        Tooltip::new(text, raw, perch, host)
+                            .keys(keys)
+                            .live(live)
+                            .armed(false, cx)
                     })
                     .into()
                 })
         }
     }
+}
+
+/// The bubble a tooltip draws: `text`, and `keys` as key caps after it.
+fn bubble(text: SharedString, keys: Option<SharedString>, cx: &App) -> gpui::Div {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .max_w(MAX_WIDTH)
+        .px_2()
+        .py_1()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_size(theme.text(Text::Small))
+        .text_color(theme.popover_foreground)
+        .child(div().min_w_0().child(text))
+        .when_some(keys, |this, keys| this.child(Kbd::new(keys).flex_none()))
+}
+
+/// Whether a tooltip shows now or closed within `WARM`, so the next one shows at once.
+fn warm() -> bool {
+    SHOWING.with(|showing| match showing.get() {
+        (0, closed) => closed.is_some_and(|closed| closed.elapsed() < WARM),
+        _ => true,
+    })
 }
 
 /// Covers its parent without painting anything and stores the parent's bounds each frame. It

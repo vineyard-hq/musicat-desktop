@@ -1462,6 +1462,7 @@ impl FullscreenView {
             .small()
             .icon("icons/minimize.svg")
             .tooltip_above("player-fullscreen-leave")
+            .shortcut(crate::chrome::shortcut_keys("toggle-fullscreen", cx))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleFullscreen), cx));
         let leave = ShellSwap::global(cx).handoff(leave, Phase::Opening);
         div()
@@ -1904,6 +1905,7 @@ impl Render for FullscreenView {
             .aria_label(t!("player-fullscreen"))
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
+            .map(super::tab_through)
             .relative()
             .flex()
             .flex_col()

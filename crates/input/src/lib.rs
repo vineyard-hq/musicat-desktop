@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
-    Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
-    DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left, MENU_CONTEXT,
-    MoveRowDown, MoveRowUp, NextField, PageDown, PageUp, Paste, PreviousField, RedoEdit, Remove,
-    Right, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft,
-    SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette,
-    Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
+    Activate, Backspace, BackspaceToStart, BackspaceWord, CONTROL_CONTEXT, Copy, Cut, Delete,
+    DeleteToEnd, DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left,
+    MENU_CONTEXT, MoveRowDown, MoveRowUp, NextControl, NextField, PageDown, PageUp, Paste,
+    PreviousControl, PreviousField, RedoEdit, Remove, Right, SLIDER_CONTEXT, SelectAll,
+    SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft, SelectNext,
+    SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette, Space,
+    Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
 };
 
 mod shortcuts;
@@ -125,6 +126,9 @@ fn shared() -> Vec<KeyBinding> {
     let browsing = browsing();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
+    let reaching = format!("{WORKSPACE_CONTEXT} && !{POWERBAR_CONTEXT}");
+    let control = Some(CONTROL_CONTEXT);
+    let slider = Some(SLIDER_CONTEXT);
 
     vec![
         KeyBinding::new("down", SelectNext, table),
@@ -186,6 +190,23 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("tab", SelectNext, menu),
         KeyBinding::new("shift-tab", SelectPrevious, menu),
         KeyBinding::new("enter", Submit, menu),
+        KeyBinding::new("space", Submit, menu),
+        KeyBinding::new("home", SelectFirst, menu),
+        KeyBinding::new("end", SelectLast, menu),
+        KeyBinding::new("escape", Dismiss, menu),
+        KeyBinding::new("tab", NextControl, Some(&reaching)),
+        KeyBinding::new("shift-tab", PreviousControl, Some(&reaching)),
+        // a control the keyboard reached takes Enter and Space as a press of itself
+        KeyBinding::new("space", NoAction, control),
+        KeyBinding::new("enter", NoAction, control),
+        KeyBinding::new("left", Left, slider),
+        KeyBinding::new("right", Right, slider),
+        KeyBinding::new("up", SelectPrevious, slider),
+        KeyBinding::new("down", SelectNext, slider),
+        KeyBinding::new("pageup", PageUp, slider),
+        KeyBinding::new("pagedown", PageDown, slider),
+        KeyBinding::new("home", Home, slider),
+        KeyBinding::new("end", End, slider),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("down", SelectNext, Some(POWERBAR_CONTEXT)),

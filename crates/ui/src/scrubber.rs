@@ -1,5 +1,8 @@
 use crate::metrics::Text;
+use crate::reach::{Reachable as _, SLIDER_CONTEXTS, focus_of};
+use crate::table::{PageDown, PageUp, SelectNext, SelectPrevious};
 use crate::theme::ActiveTheme as _;
+use crate::{End, Home, Left, Right};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -16,11 +19,15 @@ const HIT: f32 = 3.;
 const BUBBLE: f32 = 7.;
 /// How far the bubble stands off the track unless `lift` says otherwise.
 const LIFT: Pixels = px(12.);
-/// How far one screen reader step moves the slider, as a share of its length.
+/// How far one screen reader or arrow key step moves the slider, as a share of its length.
 const STEP: f32 = 0.05;
+/// How far Page Up and Page Down move the slider, as a share of its length.
+const PAGE: f32 = 0.2;
 
 type Slide = Box<dyn Fn(&f32, &mut Window, &mut App) + 'static>;
 type Release = Box<dyn Fn(&MouseUpEvent, &mut Window, &mut App) + 'static>;
+/// Moves the slider to a fraction and lets go, as a short drag would.
+type Set = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
 fn track(pad: Pixels) -> Pixels {
     px((pad / px(1.) * TRACK).round())
@@ -250,7 +257,7 @@ impl Styled for Scrubber {
 }
 
 impl RenderOnce for Scrubber {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pad = cx.theme().metrics.pad;
         let pin = thumb(pad);
         let reach = hit(pad);
@@ -281,6 +288,10 @@ impl RenderOnce for Scrubber {
             on_move,
             on_release,
         } = self;
+        // Tab reaches a slider that moves, and the arrow keys step it.
+        let focus = (enabled && on_move.is_some())
+            .then(|| focus_of(&ElementId::Name(id.clone()), true, window, cx));
+        let ring = cx.theme().primary;
         let line = track(pad) * thickness;
         let dot = pin * thumb_scale;
         let knob = move |node: Div| node.size(dot).rounded_full().bg(thumb);
@@ -321,21 +332,25 @@ impl RenderOnce for Scrubber {
             }
         };
 
-        // A screen reader steps the slider the way a short drag would, moving it and letting go,
-        // so an owner that only commits on release still hears the step.
+        // A screen reader or a key steps the slider the way a short drag would, moving it and
+        // letting go, so an owner that only commits on release still hears the step.
         let steps = on_move.is_some();
-        let stepped = {
+        let set: Set = {
             let on_move = on_move.clone();
             let on_release = on_release.clone();
-            move |by: f32, window: &mut Window, cx: &mut App| {
+            Rc::new(move |to: f32, window: &mut Window, cx: &mut App| {
                 let Some(handler) = on_move.as_ref() else {
                     return;
                 };
-                handler(&(fraction + by).clamp(0., 1.), window, cx);
+                handler(&to.clamp(0., 1.), window, cx);
                 if let Some(release) = on_release.as_ref() {
                     release(&MouseUpEvent::default(), window, cx);
                 }
-            }
+            })
+        };
+        let stepped = {
+            let set = set.clone();
+            move |by: f32, window: &mut Window, cx: &mut App| set(fraction + by, window, cx)
         };
 
         let released = move |event: &MouseUpEvent, window: &mut Window, cx: &mut App| {
@@ -558,6 +573,29 @@ impl RenderOnce for Scrubber {
                     .on_mouse_up_out(MouseButton::Left, released)
             })
             .child(bar);
+        if let Some(focus) = focus.as_ref() {
+            let to = move |to: f32| {
+                let set = set.clone();
+                move |window: &mut Window, cx: &mut App| set(to, window, cx)
+            };
+            let (back, ahead) = (to(fraction - STEP), to(fraction + STEP));
+            let (page_back, page_ahead) = (to(fraction - PAGE), to(fraction + PAGE));
+            let (start, end) = (to(0.), to(1.));
+            // Up and Right raise the value and Down and Left lower it, whichever way the
+            // slider lies.
+            let (down, up) = (back.clone(), ahead.clone());
+            scrubber = scrubber
+                .reachable(focus, reach / 2., ring)
+                .key_context(SLIDER_CONTEXTS)
+                .on_action(move |_: &Left, window, cx| back(window, cx))
+                .on_action(move |_: &Right, window, cx| ahead(window, cx))
+                .on_action(move |_: &SelectNext, window, cx| down(window, cx))
+                .on_action(move |_: &SelectPrevious, window, cx| up(window, cx))
+                .on_action(move |_: &PageDown, window, cx| page_back(window, cx))
+                .on_action(move |_: &PageUp, window, cx| page_ahead(window, cx))
+                .on_action(move |_: &Home, window, cx| start(window, cx))
+                .on_action(move |_: &End, window, cx| end(window, cx));
+        }
         scrubber.style().refine(&overrides);
         scrubber
     }

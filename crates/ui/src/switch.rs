@@ -5,6 +5,7 @@ use gpui::{
 };
 
 use crate::motion::{Glowing as _, Motion, Motioned as _, Movement, glow_fill};
+use crate::reach::{Reachable as _, focus_of};
 use crate::theme::ActiveTheme as _;
 
 const SCALE: f32 = 0.85;
@@ -82,6 +83,10 @@ impl RenderOnce for Switch {
             name,
             on_click,
         } = self;
+        // Tab reaches a switch that flips something, and Space or Enter flips it.
+        let focus = on_click
+            .is_some()
+            .then(|| focus_of(&id, !disabled, window, cx));
         let theme = *cx.theme();
         let height = px((theme.metrics.control_small / px(1.) * SCALE).round());
         let width = px((height / px(1.) * WIDTH).round());
@@ -155,6 +160,9 @@ impl RenderOnce for Switch {
                 false => knob.ml(travel * to).bg(knob_is).into_any_element(),
             });
 
+        if let Some(focus) = focus.as_ref() {
+            switch = switch.reachable(focus, height / 2., theme.primary);
+        }
         switch.style().refine(&overrides);
         if !disabled && let Some(handler) = on_click {
             switch = switch.on_click(handler);

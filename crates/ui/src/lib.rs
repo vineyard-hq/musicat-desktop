@@ -42,6 +42,7 @@ mod popup;
 mod qr;
 mod radio;
 mod rail;
+mod reach;
 mod response_graph;
 mod response_sketch;
 mod scrollbar;
@@ -134,6 +135,7 @@ pub use popup::Popup;
 pub use qr::Qr;
 pub use radio::Radio;
 pub use rail::{Rail, RailScroll};
+pub use reach::{CONTROL_CONTEXT, NextControl, PreviousControl, SLIDER_CONTEXT};
 pub use response_graph::{
     GraphEdit, ResponseAxes, ResponseGraph, ResponseGraphState, ResponseNode, ResponsePoint,
 };

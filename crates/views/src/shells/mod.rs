@@ -1,7 +1,8 @@
 pub(crate) mod fullscreen;
 pub(crate) mod workspace;
 
-use gpui::{AnyView, App, KeyContext, Window};
+use gpui::{AnyView, App, InteractiveElement, KeyContext, Window};
+use ui::{NextControl, PreviousControl};
 
 use crate::chrome::{Footing, TitleBarOptions};
 
@@ -20,4 +21,11 @@ pub(crate) fn shell_context(name: &'static str) -> KeyContext {
     let mut context = KeyContext::default();
     context.add(name);
     context
+}
+
+/// Lets Tab and Shift-Tab walk the buttons, switches and sliders of a shell's `root`, in the
+/// order they are drawn.
+pub(crate) fn tab_through<E: InteractiveElement>(root: E) -> E {
+    root.on_action(|_: &NextControl, window, cx| window.focus_next(cx))
+        .on_action(|_: &PreviousControl, window, cx| window.focus_prev(cx))
 }

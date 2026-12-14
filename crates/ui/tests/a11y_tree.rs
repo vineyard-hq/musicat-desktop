@@ -482,6 +482,42 @@ async fn checkbox_with_a_focus_handle_is_reached_by_the_keyboard(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn button_that_acts_is_reached_by_the_keyboard(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Button::new("next")
+            .icon("icons/skip-forward.svg")
+            .tooltip("player-next")
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("reachable-button", &element)
+    });
+    let lines = rendered(&lines, "reachable-button");
+    assert!(
+        lines.iter().any(|line| line.contains("focus=true")),
+        "a button with a press cannot take focus, keyboard users cannot reach it: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn scrubber_that_moves_is_reached_by_the_keyboard(cx: &mut TestAppContext) {
+    let state = ScrubberState::new("seek");
+    let lines = open_probe(cx, move |window, cx| {
+        let element = Scrubber::new(&state, 0.25)
+            .name("Seek")
+            .on_move(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("reachable-scrubber", &element)
+    });
+    let lines = rendered(&lines, "reachable-scrubber");
+    assert!(
+        lines.iter().any(|line| line.contains("focus=true")),
+        "a slider that moves cannot take focus, keyboard users cannot step it: {lines:?}"
+    );
+}
+
+#[gpui::test]
 async fn radio_names_the_option_it_marks(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = Radio::new("quality-high", true)

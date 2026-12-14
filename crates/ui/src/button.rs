@@ -15,8 +15,9 @@ use crate::glass::{GLASS_BLUR, Glass as _, blurring};
 use crate::metrics::{Text, text_width};
 use crate::motion::{Glow, PRESS_SCALE, Pressing as _, Springs, Sprung, glow_fill, solid_fill};
 use crate::panel::Side;
+use crate::reach::{Reachable as _, focus_of};
 use crate::theme::ActiveTheme as _;
-use crate::tooltip::{ClippedText, Perch, Tipped as _};
+use crate::tooltip::{ClippedText, FocusTip, Perch, Tipped as _};
 
 const FADED: f32 = 0.55;
 /// How much of a white tint a frosted ghost or outline button shows when hovered
@@ -145,6 +146,8 @@ pub struct Button {
     pressed: Option<StyleRefinement>,
     tint: Option<Hsla>,
     tooltip: Option<(SharedString, Perch)>,
+    /// The keys bound to what the button does, drawn in its tooltip.
+    shortcut: Option<SharedString>,
     on_click: Option<Click>,
     /// The caller's hover listener, which the button calls from its own.
     on_hover: Option<Hover>,
@@ -194,6 +197,7 @@ impl Button {
             pressed: None,
             tint: None,
             tooltip: None,
+            shortcut: None,
             on_click: None,
             on_hover: None,
             unannounced: false,
@@ -472,6 +476,14 @@ impl Button {
         self
     }
 
+    /// Draws `keys`, a keystroke spelled the way bindings are, as key caps after the tooltip's
+    /// text, for a button whose action has a shortcut. The caller reads the keys the user has
+    /// bound at render, so a changed binding shows at once. `None` draws no keys.
+    pub fn shortcut(mut self, keys: Option<SharedString>) -> Self {
+        self.shortcut = keys;
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -555,6 +567,7 @@ impl RenderOnce for Button {
             pressed,
             tint,
             tooltip,
+            shortcut,
             on_click,
             on_hover,
             unannounced,
@@ -591,6 +604,16 @@ impl RenderOnce for Button {
             && detail.is_none()
             && aside.is_none()
             && sized_by_content(base.style());
+
+        // Only a button that does something takes the keyboard. One that turns disabled under it
+        // keeps the keyboard, but Tab passes it by.
+        let focus = on_click
+            .is_some()
+            .then(|| focus_of(&id, !disabled, window, cx));
+        let keyboard = window.last_input_was_keyboard();
+        let focused = focus
+            .as_ref()
+            .is_some_and(|focus| keyboard && focus.is_focused(window));
 
         let theme = cx.theme();
         // A plain ghost floats over flat paint, so it hovers with the themed
@@ -912,8 +935,16 @@ impl RenderOnce for Button {
             .when(interactive, |this| this.cursor_pointer())
             .when_some(
                 tooltip.filter(|_| interactive && expanded != Some(true)),
-                |this, (key, perch)| this.tip(key, perch),
+                |this, (key, perch)| {
+                    // A button the keyboard reached shows its tooltip at once, with no pointer.
+                    let shown = focused.then(|| FocusTip::new(key.clone(), perch));
+                    this.tip_keys(key, shortcut.clone(), perch)
+                        .children(shown.map(|tip| tip.keys(shortcut)))
+                },
             )
+            .when_some(focus, |this, focus| {
+                this.reachable(&focus, radius, theme.primary)
+            })
             .when_some(hovered, |this, style| this.hover(move |_| style))
             .when_some(pressed, |this, style| this.active(move |_| style))
             .when(tracked || on_hover.is_some(), |this| {
