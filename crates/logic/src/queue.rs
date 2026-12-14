@@ -118,7 +118,7 @@ pub struct Stub {
 }
 
 /// A track of a saved queue kept by its id alone, with where it came from, so a long queue stays
-/// small. It is looked up again once the queue is restored.
+/// small. It is looked up again once the queue is restored, unless it carries its `details`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Mark {
@@ -135,6 +135,10 @@ pub struct Mark {
     /// Shared with the saved rows that are the same occurrence, as [`Stub::occurrence`] is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<usize>,
+    /// What the track shows, kept for one the account cannot be asked about, such as a file
+    /// outside the music folder or another service's song, so it never comes back unnamed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<Stub>>,
 }
 
 impl<O> Resume<O> {
@@ -456,7 +460,17 @@ fn record<'a, O: Clone + PartialEq + 'a>(
             manual: entry.manual || entry.kind == QueueKind::Queued,
             recommended: entry.recommended,
             occurrence,
+            details: None,
         })
+    };
+    // a track no lookup can name keeps what it shows, unless it was never named itself
+    let marked = |entry: &'a Entry<O>, mark: Mark| Mark {
+        details: entry
+            .id()
+            .filter(|id| id.provider().is_none() && !entry.bare)
+            .and_then(|_| stub(&entry.track))
+            .map(Box::new),
+        ..mark
     };
     let mut save = |entry: &'a Entry<O>| {
         let mut stub = stub(&entry.track)?;
@@ -481,7 +495,10 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         .filter_map(&mut save)
         .collect();
     drop(save);
-    let later = upcoming.take(KEPT_LATER).filter_map(&mut mark).collect();
+    let later = upcoming
+        .take(KEPT_LATER)
+        .filter_map(|entry| Some(marked(entry, mark(entry)?)))
+        .collect();
     // the stretch of the collection around the song playing, which is what unshuffling resumes
     let at = current
         .and_then(|playing| {
@@ -496,7 +513,7 @@ fn record<'a, O: Clone + PartialEq + 'a>(
     let source = source[start..]
         .iter()
         .take(KEPT_LATER)
-        .filter_map(mark)
+        .filter_map(|entry| Some(marked(entry, mark(entry)?)))
         .collect();
     Resume {
         provider: provider.to_owned(),
@@ -895,12 +912,15 @@ impl<O: Clone + PartialEq> Order<O> {
         let bare = |mark: Mark| Entry {
             manual: mark.manual || mark.kind == QueueKind::Queued,
             recommended: mark.recommended,
-            bare: true,
+            bare: mark.details.is_none(),
             ..Entry::new(
-                Track {
-                    id: Some(mark.id),
-                    playable: true,
-                    ..Track::default()
+                match mark.details {
+                    Some(details) => hydrate(*details),
+                    None => Track {
+                        id: Some(mark.id),
+                        playable: true,
+                        ..Track::default()
+                    },
                 },
                 mark.from.and_then(|index| origins.get(index).cloned()),
                 mark.kind,
@@ -2968,6 +2988,27 @@ mod tests {
         order.remove_upcoming(&[TrackId::from("auto-video")]);
         order.set_shuffle(true);
         assert!(order.upcoming().any(|t| t.name == "auto-video"));
+    }
+
+    #[test]
+    fn files_past_the_tracks_kept_whole_come_back_named() {
+        let files: Vec<Track> = (0..300)
+            .map(|index| Track {
+                id: Some(TrackId::Local(format!("/music/{index}.flac").into())),
+                ..track(&index.to_string())
+            })
+            .collect();
+        let mut order = super::Order::new(false);
+        order.start(files, 0, Some("folder"));
+
+        let mut revived = super::Order::new(false);
+        revived.revive(order.record("test").unwrap());
+
+        assert!(revived.bare(1, |_| true).is_empty());
+        assert_eq!(
+            revived.upcoming().last().map(|t| t.name.as_str()),
+            Some("299")
+        );
     }
 
     #[test]
