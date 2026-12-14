@@ -50,7 +50,7 @@ pub enum Doubt {
     UnknownLength,
     /// The source is explicit and only a clean version was found.
     CleanOnly,
-    /// The source is clean, and an explicit version ranked above a clean one.
+    /// The source is clean and the proposal explicit, whether or not a clean version was found.
     NotClean,
     /// The source names no artist.
     NoArtist,
@@ -133,12 +133,7 @@ pub(crate) fn judge(
         };
     };
     let mut doubts = doubts(source, &best.evidence);
-    if source.explicit == Explicit::No
-        && best.form.explicit == Explicit::Yes
-        && survivors
-            .iter()
-            .any(|other| other.form.explicit == Explicit::No && same_recording(best, other, policy))
-    {
+    if source.explicit == Explicit::No && best.form.explicit == Explicit::Yes {
         doubts.push(Doubt::NotClean);
     }
     let close = survivors[1..]
@@ -474,17 +469,24 @@ mod tests {
         let outcome = decided(&unknown, &[clean.clone(), explicit.clone()]);
         assert_eq!(picked(&outcome), Some("explicit"));
 
-        // a clean source takes an explicit version only when there is no clean one
+        // a clean source takes the clean version, and never an explicit one on its own
         let mut clean_source = source("Song", "Artist", 200);
         clean_source.explicit = Explicit::No;
         assert_eq!(
-            picked(&decided(&clean_source, &[explicit.clone(), clean])),
+            picked(&decided(&clean_source, &[explicit, clean])),
             Some("clean")
         );
-        assert_eq!(
-            picked(&decided(&clean_source, &[explicit])),
-            Some("explicit")
-        );
+    }
+
+    #[test]
+    fn a_clean_source_with_only_an_explicit_version_is_ambiguous() {
+        // a clean "Without Me" whose catalog has only the explicit album copy
+        let mut clean = source("Without Me", "Eminem", 290);
+        clean.explicit = Explicit::No;
+        let mut explicit = song("explicit", "Without Me", "Eminem", "The Eminem Show", 291);
+        explicit.track.explicit = true;
+        let outcome = decided(&clean, &[explicit]);
+        assert_eq!(doubts_of(&outcome), [Doubt::NotClean]);
     }
 
     #[test]
