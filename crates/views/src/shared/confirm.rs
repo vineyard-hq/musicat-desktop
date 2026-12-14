@@ -1,10 +1,8 @@
 use std::future::Future;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use futures::{StreamExt as _, stream};
 use gpui::prelude::*;
 use gpui::{App, AsyncApp, Context, Entity, Global, Render, SharedString, Window, div};
 use i18n::t;
@@ -17,34 +15,6 @@ use state::{
 use ui::{Button, Modal, ModalFocus};
 
 use crate::shared::overlay::Overlay;
-
-/// How many deleted files are checked for at once after a deletion. It is also the most checks
-/// that may hold a thread of the shared blocking pool at a time, stalled ones included, so a
-/// dead drive leaves the rest of the pool to the library, covers and output devices.
-const PARALLEL_CHECKS: usize = 4;
-/// The existence checks running on the blocking pool now, counting those whose wait timed out.
-static PROBING: AtomicUsize = AtomicUsize::new(0);
-
-/// One existence check's place on the blocking pool, given back when the check returns.
-struct Probe;
-
-impl Probe {
-    /// A place for one more check, or `None` while earlier ones still hold them all.
-    fn begin() -> Option<Self> {
-        PROBING
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |running| {
-                (running < PARALLEL_CHECKS).then_some(running + 1)
-            })
-            .ok()
-            .map(|_| Self)
-    }
-}
-
-impl Drop for Probe {
-    fn drop(&mut self) {
-        PROBING.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 /// An action that asks first, either because it cannot be taken back or because it leaves the
 /// app for the browser. A removal that its toast can undo runs straight away and never comes
@@ -362,15 +332,8 @@ where
     loop {
         let mut missing = Vec::new();
         let mut unresolved = Vec::new();
-        // A few checks at a time, so a slow drive holds the shield for a few timeouts rather
-        // than one per file. Each check starts its own timeout only once it is polled.
-        let states: Vec<PathState> = stream::iter(ids)
-            .map(|id| check(id.clone()))
-            .buffered(PARALLEL_CHECKS)
-            .collect()
-            .await;
-        for (id, state) in ids.iter().zip(states) {
-            match state {
+        for id in ids {
+            match check(id.clone()).await {
                 PathState::Missing => missing.push(id.clone()),
                 PathState::Unresolved => unresolved.push(id.clone()),
                 PathState::Keep => {}
@@ -421,21 +384,9 @@ async fn reconcile_deleted(
         &ids,
         current,
         |candidate| {
-            // a check whose wait timed out keeps its thread until the drive answers, so a new
-            // one starts only while a place is free and is left unresolved otherwise
-            let check = Probe::begin().map(|probe| {
-                io.spawn_blocking(move || {
-                    let _probe = probe;
-                    check_deleted_path(&candidate, Path::try_exists)
-                })
-            });
+            let check = io.spawn_blocking(move || check_deleted_path(&candidate, Path::try_exists));
             bounded_check(
-                async move {
-                    match check {
-                        Some(check) => check.await.unwrap_or(PathState::Unresolved),
-                        None => PathState::Unresolved,
-                    }
-                },
+                async move { check.await.unwrap_or(PathState::Unresolved) },
                 executor.timer(Duration::from_secs(5)),
             )
         },
@@ -540,37 +491,6 @@ mod tests {
             check_deleted_path(&TrackId::Provider("song".into()), |_| Ok(false)),
             PathState::Keep
         );
-    }
-
-    #[test]
-    fn reconcile_checks_files_side_by_side() {
-        let ids = [
-            TrackId::Local("/music/first.flac".into()),
-            TrackId::Local("/music/second.flac".into()),
-        ];
-        let current = LocalRevision {
-            epoch: 1,
-            publication: 1,
-            opened_files: 0,
-        };
-        let started = &Cell::new(0);
-        // A check only settles once the other one has started, as a stalled drive would need.
-        let unresolved = block_on(run_reconcile(
-            &ids,
-            current,
-            move |_| {
-                started.set(started.get() + 1);
-                std::future::poll_fn(move |_| match started.get() {
-                    2 => Poll::Ready(PathState::Missing),
-                    _ => Poll::Pending,
-                })
-            },
-            |_, missing| {
-                assert_eq!(missing, ids);
-                None
-            },
-        ));
-        assert!(unresolved.is_empty());
     }
 
     #[test]
