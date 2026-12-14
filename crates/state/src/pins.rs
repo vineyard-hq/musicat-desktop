@@ -139,6 +139,7 @@ impl Pins {
             .detach();
         cx.observe(&session, |this, session, cx| {
             this.sync_account(session.read(cx));
+            this.drop_hidden_picks(cx);
             this.changed(cx);
         })
         .detach();
@@ -353,6 +354,22 @@ impl Pins {
     /// Refreshes the cached Musicat account when the session changes.
     fn sync_account(&mut self, session: &Session) {
         self.account = read_musicat_account(session);
+    }
+
+    /// Lets go the search picks an older build saved with no account for the provider of the
+    /// account in use, since a provider scoped by account never shows them to anyone. A guest
+    /// session has no account and so drops nothing.
+    fn drop_hidden_picks(&self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(scope) = streaming_scope(
+            session.streaming_slug(),
+            session.on_musicat(),
+            self.account.as_deref(),
+        ) else {
+            return;
+        };
+        self.settings
+            .update(cx, |settings, cx| settings.drop_hidden_picks(&scope, cx));
     }
 
     /// The slug `pin` is kept under, or `None` when no account in use holds it.
