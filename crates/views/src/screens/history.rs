@@ -13,7 +13,9 @@ use crate::shared::blend::Joined;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page::Page;
 use crate::shared::stage::Stage;
-use crate::shared::tracks::{HISTORY_COLUMNS, TrackSource, TrackTable as _, Tracks};
+use crate::shared::tracks::{
+    HISTORY_COLUMNS, PlaybackStatus, TrackSource, TrackTable as _, Tracks, playback_status,
+};
 use crate::shared::trouble;
 
 struct HistoryTracks(Entity<History>);
@@ -29,6 +31,9 @@ impl Tracks for HistoryTracks {
 }
 
 pub(crate) struct HistoryView {
+    /// What playback showed when this page last redrew for it, so a notify that changes none
+    /// of it, such as a volume step, leaves the page alone.
+    playback_status: PlaybackStatus,
     history: Entity<History>,
     scrollbar: Entity<Scrollbar>,
     table: Entity<TableState<TrackSource>>,
@@ -82,7 +87,11 @@ impl HistoryView {
             cx.notify();
         })
         .detach();
-        cx.observe(&playback, |this, _, cx| {
+        let current_playback = playback_status(&playback, cx);
+        cx.observe(&playback, |this, playback, cx| {
+            if !this.playback_status.changed(&playback, cx) {
+                return;
+            }
             this.table.refresh(cx);
             cx.notify();
         })
@@ -103,6 +112,7 @@ impl HistoryView {
 
         let toolbar = Toolbar::searchable(&cx.entity(), cx);
         Self {
+            playback_status: current_playback,
             history,
             scrollbar,
             table,

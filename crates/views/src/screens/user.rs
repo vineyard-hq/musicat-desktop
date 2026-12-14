@@ -11,12 +11,16 @@ use crate::shared::cards;
 use crate::shared::format;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page::Page;
+use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 
 const FALLBACK: &str = "icons/user.svg";
 const PENDING: usize = 6;
 
 pub(crate) struct UserView {
+    /// What playback showed when this page last redrew for it, so a notify that changes none
+    /// of it, such as a volume step, leaves the page alone.
+    playback_status: PlaybackStatus,
     profile: Entity<Profile>,
     playback: Entity<Playback>,
     scrollbar: Entity<Scrollbar>,
@@ -51,12 +55,19 @@ impl UserView {
             cx.notify();
         })
         .detach();
-        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        let current_playback = playback_status(&playback, cx);
+        cx.observe(&playback, |this, playback, cx| {
+            if this.playback_status.changed(&playback, cx) {
+                cx.notify();
+            }
+        })
+        .detach();
 
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
 
         Self {
+            playback_status: current_playback,
             profile,
             playback,
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id)),

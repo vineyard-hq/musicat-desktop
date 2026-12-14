@@ -12,6 +12,7 @@ use crate::chrome::{Chrome, Tool, Toolbar, Tooled, tools};
 use crate::shared::cards;
 use crate::shared::page::Page;
 use crate::shared::shelves::{self, CardRail, Shelves};
+use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 use music::{Featured, Genre, GenreItem, GenreSection};
 
@@ -23,6 +24,9 @@ const TITLE_SKELETON: Pixels = px(240.);
 const SECTION: &str = "genre";
 
 pub(crate) struct GenreView {
+    /// What playback showed when this page last redrew for it, so a notify that changes none
+    /// of it, such as a volume step, leaves the page alone.
+    playback_status: PlaybackStatus,
     detail: Entity<GenreDetails>,
     settings: Entity<AppSettings>,
     shelves: Entity<Shelves>,
@@ -63,7 +67,13 @@ impl GenreView {
             cx.notify();
         })
         .detach();
-        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        let current_playback = playback_status(&playback, cx);
+        cx.observe(&playback, |this, playback, cx| {
+            if this.playback_status.changed(&playback, cx) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&shelves, |_, _, cx| cx.notify()).detach();
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
@@ -72,6 +82,7 @@ impl GenreView {
         let toolbar = Toolbar::tooled(&me, cx);
 
         Self {
+            playback_status: current_playback,
             detail,
             settings,
             shelves,

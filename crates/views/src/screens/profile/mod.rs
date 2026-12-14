@@ -32,6 +32,7 @@ use ui::{
 use crate::chrome::Chrome;
 use crate::shared::hero::{ACTION_GAP, HeroMetaStrip, PageHero};
 use crate::shared::page::Page;
+use crate::shared::tracks::{PlaybackStatus, playback_status};
 
 /// The glyph a profile without a picture shows in its place.
 const FALLBACK: &str = "icons/user.svg";
@@ -44,6 +45,9 @@ const TRAY_ROOM: f32 = 1.5;
 /// The listener's own profile page. What each account arranged stays while Musicat runs, and
 /// every opening starts with nothing open in it.
 pub(crate) struct ProfileView {
+    /// What playback showed when this page last redrew for it, so a notify that changes none
+    /// of it, such as a volume step, leaves the page alone.
+    playback_status: PlaybackStatus,
     session: Entity<Session>,
     /// The menus of the cards.
     popovers: Popovers,
@@ -127,7 +131,13 @@ impl ProfileView {
         .detach();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         cx.observe(&history, |_, _, cx| cx.notify()).detach();
-        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        let current_playback = playback_status(&playback, cx);
+        cx.observe(&playback, |this, playback, cx| {
+            if this.playback_status.changed(&playback, cx) {
+                cx.notify();
+            }
+        })
+        .detach();
         // the cards take one column or two by the room the sidebars leave
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
@@ -139,6 +149,7 @@ impl ProfileView {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
         Self {
+            playback_status: current_playback,
             session,
             popovers: Popovers::default(),
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(me)),
