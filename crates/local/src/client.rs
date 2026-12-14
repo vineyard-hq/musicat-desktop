@@ -635,15 +635,7 @@ fn playlist_from(stored: Stored, tracks: &[impl Borrow<Track>]) -> Playlist {
 impl MusicApi for LocalClient {
     fn scan_report(&self) -> ScanReport {
         let mut report = self.scanned.report.clone();
-        match self.missing.load(Ordering::Relaxed) {
-            0 => {}
-            1 => report
-                .issues
-                .push("1 playlist or favorite song points to a missing file".to_owned()),
-            missing => report.issues.push(format!(
-                "{missing} playlist or favorite songs point to missing files"
-            )),
-        }
+        report.missing = self.missing.load(Ordering::Relaxed);
         report
     }
 

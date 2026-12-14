@@ -2098,10 +2098,19 @@ impl Session {
                     Ok((session, tracks, report)) => {
                         let songs = tracks.len();
                         this.local_tracks = tracks;
-                        let told = watched && this.local_report.issues == report.issues;
+                        let told = watched
+                            && this.local_report.issues == report.issues
+                            && this.local_report.missing == report.missing;
                         this.local_report = report;
                         if !told && let Some(warning) = this.local_warning.take() {
                             Toasts::close(warning, cx);
+                        }
+                        let missing = this.local_report.missing;
+                        if !told && missing > 0 {
+                            log::warn!(
+                                "session: local scan: {missing} playlist or favorite songs \
+                                 point to missing files"
+                            );
                         }
                         if !told && !this.local_report.issues.is_empty() {
                             for issue in &this.local_report.issues {
@@ -2111,6 +2120,14 @@ impl Session {
                                 Toast::new(Outcome::Warning, "toast-scan-issues")
                                     .count(this.local_report.issues.len())
                                     .detail(this.local_report.issues.join("\n"))
+                                    .open("settings-local-music-folders", Target::MusicFolders),
+                                cx,
+                            ));
+                        } else if !told && missing > 0 {
+                            // what could not be read says more, so this shows only without it
+                            this.local_warning = Some(Toasts::post(
+                                Toast::new(Outcome::Warning, "toast-scan-missing")
+                                    .count(missing)
                                     .open("settings-local-music-folders", Target::MusicFolders),
                                 cx,
                             ));

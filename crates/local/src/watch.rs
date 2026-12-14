@@ -122,6 +122,10 @@ fn hidden(path: &Path) -> bool {
 /// Whether a scan reads `path`, going by its name: music, a picture that may be its art, or a name
 /// with no extension, which may be a folder. Hidden files are not.
 fn read_by_scan(path: &Path) -> bool {
+    // a scan reads music whatever its name, a hidden file included
+    if crate::scan::is_audio_file(path) {
+        return true;
+    }
     if hidden(path) {
         return false;
     }

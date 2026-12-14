@@ -289,8 +289,16 @@ impl Client {
         Ok(String::from_utf8(data.to_vec())?)
     }
 
+    /// Reads `url` once. A media segment is not asked for again while SoundCloud is busy, since
+    /// the stream above has its own deadline and renews the playlist instead.
     async fn bytes(&self, url: Url, limit: usize) -> Result<Bytes> {
-        let response = self.read(url).await?;
+        let response = self
+            .http
+            .get(url)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         body(response, limit).await
     }
 
