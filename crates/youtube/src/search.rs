@@ -5,8 +5,9 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use music::{ContentKind, Track};
+use music::{ContentKind, SearchPart, Track};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::Sender;
 use ytmusic::nav::Nav as _;
 use ytmusic::{Client, YtMusic, parse};
 
@@ -17,14 +18,44 @@ const VIDEO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Songs first, then music videos, since YouTube Music indexes both and a video may be the only
 /// upload of a track. A failed or slow video search leaves the songs standing.
-pub async fn tracks(api: &YtMusic, query: &str) -> Result<Vec<Track>> {
+pub async fn tracks(
+    api: &YtMusic,
+    query: &str,
+    updates: Option<&Sender<SearchPart>>,
+) -> Result<Vec<Track>> {
+    with_videos(songs(api, query), videos(api, query), updates).await
+}
+
+/// Show songs without waiting for videos, but keep the same merged answer for all callers.
+async fn with_videos(
+    songs: impl Future<Output = Result<Vec<Track>>>,
+    videos: impl Future<Output = Result<Vec<Track>>>,
+    updates: Option<&Sender<SearchPart>>,
+) -> Result<Vec<Track>> {
     let (song_hits, video_hits) = tokio::join!(
-        songs(api, query),
-        tokio::time::timeout(VIDEO_TIMEOUT, videos(api, query)),
+        preview(songs, updates, SearchPart::Tracks),
+        tokio::time::timeout(VIDEO_TIMEOUT, videos),
     );
     let tracks = song_hits?;
     let videos = video_hits.ok().and_then(Result::ok).unwrap_or_default();
     Ok(merge(tracks, videos))
+}
+
+/// Offer a nonempty category immediately. A busy or closed preview channel must never
+/// hold up the complete answer, which still includes every category and its errors.
+pub(crate) async fn preview<T: Clone>(
+    request: impl Future<Output = Result<Vec<T>>>,
+    updates: Option<&Sender<SearchPart>>,
+    part: fn(Vec<T>) -> SearchPart,
+) -> Result<Vec<T>> {
+    let rows = request.await?;
+    if !rows.is_empty()
+        && let Some(tx) = updates
+        && let Ok(slot) = tx.try_reserve()
+    {
+        slot.send(part(rows.clone()));
+    }
+    Ok(rows)
 }
 
 /// Song-filtered search results, preserving each item's explicit raw `musicVideoType`.
@@ -83,9 +114,44 @@ fn merge(mut songs: Vec<Track>, videos: Vec<Track>) -> Vec<Track> {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
     use music::TrackId;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn song_preview_precedes_videos_and_never_blocks_the_final_answer() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let songs = async {
+            Ok(vec![Track {
+                name: "Song".into(),
+                ..Track::default()
+            }])
+        };
+        let videos = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(vec![Track {
+                id: Some(TrackId::Provider("video".into())),
+                ..Track::default()
+            }])
+        };
+        let mut search = std::pin::pin!(with_videos(songs, videos, Some(&tx)));
+        assert!(futures::poll!(&mut search).is_pending());
+        let SearchPart::Tracks(rows) = rx.try_recv().unwrap() else {
+            panic!("expected a song preview");
+        };
+        assert_eq!(rows[0].name, "Song");
+        assert_eq!(search.await.unwrap().len(), 2);
+
+        // A consumer that falls behind must not stall the next category.
+        tx.try_send(SearchPart::Tracks(rows)).unwrap();
+        let full = with_videos(
+            async { Ok(vec![Track::default()]) },
+            async { Ok(Vec::new()) },
+            Some(&tx),
+        );
+        assert_eq!(full.now_or_never().unwrap().unwrap().len(), 1);
+    }
 
     fn search_row(
         video_id: &str,

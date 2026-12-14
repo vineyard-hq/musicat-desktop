@@ -24,8 +24,10 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
 1. **Sign in.** The app opens the system browser. A temporary listener on this computer
    receives the result. The client gets the account from `GET /me` and keeps a refresh token
    in the operating system’s keychain for the next launch.
-2. **Browse.** Home comes from YouTube Music. Search combines its results with a
-   SoundCloud guest catalogue. Public SoundCloud links resolve directly, including
+2. **Browse.** Home comes from YouTube Music. Quick search and the results page show
+   YouTube Music categories as they arrive. They include SoundCloud if it answers by
+   the time YouTube Music finishes, and wait for it only if YouTube Music has no matches.
+   The command line still waits for both catalogues. Public SoundCloud links resolve directly, including
    `soundcloud.com/<user>/likes`. Open an artist, set or likes list and choose **Create playlist**
    to copy playable tracks into Musicat. Artist imports follow public uploads beyond
    the preview. Uploads and likes support up to 5,000 distinct playable songs across

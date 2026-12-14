@@ -606,7 +606,6 @@ pub struct Search {
     library_keys: HashSet<String>,
     preview_hits: Option<Ranked>,
     preview_generation: u64,
-    preview_columns: bool,
     loading: bool,
     error: Option<String>,
     session: Entity<Session>,
@@ -737,7 +736,6 @@ impl Search {
             library_keys: HashSet::new(),
             preview_hits: None,
             preview_generation: 0,
-            preview_columns: false,
             loading: false,
             error: None,
             session,
@@ -768,12 +766,6 @@ impl Search {
         &self.sections
     }
 
-    /// Delivers early provider results to the full search page's columns.
-    pub fn with_column_previews(mut self) -> Self {
-        self.preview_columns = true;
-        self
-    }
-
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -796,17 +788,26 @@ impl Search {
             true => "",
             false => self.matching.trim(),
         };
-        shortlist(&self.hits, limit, asked, &self.catalog.albums, |hit| {
-            in_library(hit, library)
-        })
+        shortlist(
+            self.visible_hits(),
+            limit,
+            asked,
+            &self.catalog.albums,
+            |hit| in_library(hit, library),
+        )
+    }
+
+    /// Both the dropdown and the results page can show a partial ranking. Only a completed
+    /// answer can be adopted by another search on submission.
+    fn visible_hits(&self) -> &[Hit] {
+        self.preview_hits
+            .as_ref()
+            .map_or(self.hits.as_slice(), |preview| preview.hits.as_slice())
     }
 
     /// Gives wide-layout columns their early results, excluding a leading hit already shown above.
     pub fn column_hits(&self) -> &[Hit] {
-        let hits = self
-            .preview_hits
-            .as_ref()
-            .map_or(self.hits.as_slice(), |preview| preview.hits.as_slice());
+        let hits = self.visible_hits();
         if let Some((first, rest)) = hits.split_first()
             && self.best().is_some_and(|best| same_hit(first, best))
         {
@@ -1029,7 +1030,6 @@ impl Search {
         cx.notify();
 
         let io = self.io.clone();
-        let preview_columns = self.preview_columns;
         let preview_refresh = Arc::new(Notify::new());
         self.preview_refresh = Arc::clone(&preview_refresh);
         // A queued quick search is older than an immediate submission during its debounce.
@@ -1104,14 +1104,8 @@ impl Search {
             }
 
             let (preview, mut updates) = tokio::sync::mpsc::channel(4);
-            let mut request = io.spawn(async move {
-                if preview_columns {
-                    client.search_with_preview(&asked, preview).await
-                } else {
-                    drop(preview);
-                    client.search_all(&asked).await
-                }
-            });
+            let mut request =
+                io.spawn(async move { client.search_with_preview(&asked, preview).await });
             let _abort =
                 DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
             let found = {
@@ -1668,7 +1662,7 @@ impl Search {
         Some(RankJob {
             tracks,
             favorite_tracks,
-            visible_songs: if self.loading && self.preview_columns {
+            visible_songs: if self.loading {
                 self.preview_hits
                     .iter()
                     .flat_map(|preview| &preview.hits)

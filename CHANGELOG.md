@@ -68,6 +68,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
+- See songs, artists, albums and playlists as they arrive in quick search and on the results page.
+- Search shows YouTube Music matches without waiting for slower SoundCloud results.
 - Unknown tracks are always checked with Musicat to keep music videos out of automatic queues, so the setting is gone.
 - Musicat deletes the sign-ins, downloads and cached songs that Spotify, Apple Music, Tidal, Deezer, Jellyfin, Plex and Subsonic left on this device, including downloaded audio files. Settings → Storage shows any folder it could not delete.
 - Pressing Enter opens full results immediately when quick search has finished.

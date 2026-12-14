@@ -584,6 +584,7 @@ impl AccountApi {
     /// Keep the primary provider's incremental results while both queries are in flight.
     /// A link must never be sent as a text search to a different service.
     async fn combined(&self, query: &str, preview: Option<Sender<SearchPart>>) -> Found {
+        let interactive = preview.is_some();
         let primary = async {
             match preview {
                 Some(tx) => self.0.catalog.search_with_preview(query, tx).await,
@@ -601,6 +602,9 @@ impl AccountApi {
         };
         if web_link(query) {
             return primary.await;
+        }
+        if interactive {
+            return blend::interactive(query, primary, guest.search(query)).await;
         }
         let (primary, extra) = tokio::join!(primary, guest.search(query));
         blend::merge(query, primary, extra)
