@@ -5,7 +5,7 @@ members-picked = 현재 재생 중인 곡을 대기열에 추가함
 # login
 login-restoring = 저장된 세션 확인 중…
 login-authorizing = 브라우저에서 인증을 기다리는 중…
-login-browser-confirmed = 로그인이 완료되었습니다. Musicat으로 돌아가도 됩니다.
+login-browser-confirmed = 로그인을 마치려면 Musicat으로 돌아가세요.
 login-signed-in = { $name }(으)로 로그인됨
 login-failed-title = 로그인 실패
 login-window-title = { $provider }에 로그인
@@ -41,7 +41,7 @@ login-account-detail = 이 세션에 두 개 이상의 Google 계정이 로그�
 login-profile-title = 프로필 선택
 login-profile-detail = 이 계정에 두 개 이상의 프로필이 있습니다. Musicat에서 사용할 프로필을 선택하세요.
 login-server-pick-title = 서버 선택
-login-server-pick-detail = 이 Plex 계정은 두 개 이상의 서버를 사용할 수 있습니다. Musicat에서 재생할 서버를 선택하세요.
+login-server-pick-detail = 이 계정에서 사용할 서버를 선택하세요.
 login-library-title = 음악 라이브러리 선택
 login-library-detail = 이 서버에 두 개 이상의 음악 라이브러리가 있습니다. Musicat에 표시할 라이브러리를 선택하세요.
 login-choose-title = { $provider }에 로그인

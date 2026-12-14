@@ -5,7 +5,7 @@ members-picked = Mengantrekan lagu yang sedang diputar
 # login
 login-restoring = Memeriksa sesi yang tersimpan…
 login-authorizing = Menunggu otorisasi di peramban…
-login-browser-confirmed = Berhasil masuk. Anda dapat kembali ke Musicat.
+login-browser-confirmed = Kembali ke Musicat untuk menyelesaikan proses masuk.
 login-signed-in = Masuk sebagai { $name }
 login-failed-title = Gagal masuk
 login-window-title = Masuk ke { $provider }
@@ -41,7 +41,7 @@ login-account-detail = Sesi ini terhubung ke lebih dari satu akun Google. Pilih 
 login-profile-title = Pilih profil
 login-profile-detail = Akun ini memiliki lebih dari satu profil. Pilih profil yang akan digunakan Musicat.
 login-server-pick-title = Pilih server
-login-server-pick-detail = Akun Plex ini dapat memakai lebih dari satu server. Pilih server yang akan diputar Musicat.
+login-server-pick-detail = Pilih server untuk akun ini.
 login-library-title = Pilih pustaka musik
 login-library-detail = Server ini memiliki lebih dari satu pustaka musik. Pilih pustaka yang akan ditampilkan Musicat.
 login-choose-title = Masuk ke { $provider }
