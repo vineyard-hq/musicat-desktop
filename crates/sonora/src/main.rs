@@ -71,12 +71,18 @@ fn main() -> ExitCode {
     let args = match command {
         Ok(CommandType::Launch(items)) => items,
         Ok(CommandType::Local(local)) => return cli::local(local),
-        Ok(CommandType::Remote(request, format)) => {
-            return match single::connect(request.streams()) {
-                Ok(mut stream) => cli::run(&mut stream, &request, format),
-                Err(_) => cli::not_running(),
-            };
-        }
+        Ok(CommandType::Remote(request, format)) => match single::connect(request.streams()) {
+            Ok(mut stream) => return cli::run(&mut stream, &request, format),
+            // `sonora play <file>` with no Musicat running starts one with the file, as
+            // `sonora <file>` does, and lets the terminal go.
+            Err(_) => match request.launches() {
+                Some(items) => {
+                    console::detach();
+                    items
+                }
+                None => return cli::not_running(),
+            },
+        },
         Err(refusal) => return refusal.exit(),
     };
     logging::init();
@@ -241,13 +247,13 @@ fn main() -> ExitCode {
         memory::watch(cx);
 
         open_window(cx);
+        assets::Assets.load_late_fonts(cx);
         let session = Sonora::global(cx).session.clone();
         session.update(cx, |session, cx| session.restore(cx));
 
         // A cold launch with files or links goes through the same batch a hot hand-off uses, now
         // that state exists to open them into. A link waits there for its provider to sign in.
         cx.subscribe(
-        assets::Assets.load_late_fonts(cx);
             &Sonora::global(cx).links.clone(),
             |_, opened: &Opened, cx| {
                 if let Some(destination) = destination(&opened.0) {

@@ -853,6 +853,23 @@ mod tests {
         }
     }
 
+    /// With no Musicat running, `play` and `add` start one with their files and links, while a
+    /// search or any other command still needs the running player.
+    #[test]
+    fn only_files_and_links_start_musicat() {
+        let link = "https://music.youtube.com/watch?v=abc";
+        let launches = |args: &[&str]| match parsed(args) {
+            CommandType::Remote(request, _) => request.launches(),
+            _ => panic!("a command should ask the running Musicat"),
+        };
+        assert_eq!(launches(&["play", link]), Some(vec![link.to_owned()]));
+        assert_eq!(launches(&["add", link]), Some(vec![link.to_owned()]));
+        assert_eq!(launches(&["play", "-s", "queen"]), None);
+        assert_eq!(launches(&["play"]), None);
+        assert_eq!(launches(&["add", "--at", "1", link]), None);
+        assert_eq!(launches(&["next"]), None);
+    }
+
     #[test]
     fn local_needs_a_search() {
         let args = ["sonora", "play", "--local"].map(OsString::from);

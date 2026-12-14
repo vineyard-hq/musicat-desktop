@@ -64,6 +64,25 @@ impl Request {
     pub fn streams(&self) -> bool {
         matches!(self, Self::Watch(_))
     }
+
+    /// The files and links a fresh Musicat can open in place of this request when none runs,
+    /// the way `sonora <items>` does. Only `play` and `add` with files or links qualify, since a
+    /// search needs a running provider and every other request a running player.
+    pub fn launches(&self) -> Option<Vec<String>> {
+        let (Self::Queue(QueueCommand::Play(items)) | Self::Queue(QueueCommand::Add(items))) = self
+        else {
+            return None;
+        };
+        let opened = items
+            .iter()
+            .map(|item| match item {
+                Item::Link(link) => Some(link.clone()),
+                Item::Path(path) => Some(path.to_string_lossy().into_owned()),
+                Item::Search { .. } | Item::Local { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (!opened.is_empty()).then_some(opened)
+    }
 }
 
 /// Commands serving playlist management
