@@ -1,6 +1,5 @@
-; Musicat's own identity: name, executable, AppId, install folder, uninstall entry and registry
-; keys all differ from Sonora's, so installing or uninstalling Musicat never touches an installed
-; Sonora. The AppId is permanent: changing it would make the next installer a separate app.
+; Musicat's identity: name, executable, AppId, install folder, uninstall entry and registry keys.
+; The AppId is permanent: changing it would make the next installer a separate app.
 #define AppName "Musicat"
 #define AppPublisher "Musicat"
 #define AppExeName "musicat.exe"
@@ -254,8 +253,7 @@ Root: HKA; Subkey: "Software\Classes\Musicat.m3u8\DefaultIcon"; ValueType: strin
 Root: HKA; Subkey: "Software\Classes\Musicat.m3u8\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".m3u8"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Musicat\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u8"; ValueData: "Musicat.m3u8"; Flags: uninsdeletevalue
-; musicat: links open in Musicat. Sonora's sonora: scheme is left alone, so uninstalling Musicat
-; never removes an installed Sonora's handler.
+; musicat: links open in Musicat.
 Root: HKA; Subkey: "Software\Classes\musicat"; ValueType: string; ValueName: ""; ValueData: "URL:Musicat link"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\musicat"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKA; Subkey: "Software\Classes\musicat\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"

@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 #[cfg(target_os = "windows")]
 const UNINSTALLER: &str = "unins000.exe";
 /// The uninstall entry Inno Setup writes for Musicat's `AppId` (packaging/windows/musicat.iss), under
-/// the user or the machine. Never Sonora's, so an installed Sonora is never taken for this install.
+/// the user or the machine.
 #[cfg(target_os = "windows")]
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{09F98ABF-8F26-4FE0-8FF1-5CA4AEA65702}_is1";
 #[cfg(target_os = "windows")]

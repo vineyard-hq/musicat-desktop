@@ -60,10 +60,9 @@ const TAG: usize = 16;
 const SALT: usize = 32;
 /// The bytes of the master key.
 pub const MASTER: usize = 32;
-/// Mixed into every key the vault derives, so a change of layout cannot read an older one.
-// Salts the key every vault entry is sealed with, so it keeps the name it was first written
-// under: another one would leave every saved sign-in and download unreadable.
-const VERSION: &[u8] = b"sonora vault 1";
+/// Mixed into every key the vault derives, so a change of layout cannot read an older one. Never
+/// change it for a rename: every saved sign-in and download sealed under it would turn unreadable.
+const VERSION: &[u8] = b"musicat vault 1";
 /// What one track may take of the whole vault at most, as a fraction of the limit.
 const SHARE: u64 = 4;
 /// How many tenths of the limit the cache keeps after a sweep makes room.

@@ -3,8 +3,7 @@ use gpui::{Context, Entity, Task};
 
 use crate::{AppSettings, Io, Outcome, Toasts};
 
-/// The name Musicat's entry goes by in the Windows Run key, apart from Sonora's own so an
-/// installed Sonora's launch at login is never changed or removed.
+/// The name Musicat's entry goes by in the Windows Run key.
 #[cfg(target_os = "windows")]
 const RUN_VALUE: &str = "Musicat";
 /// Where Windows looks for the programs to start at login.
