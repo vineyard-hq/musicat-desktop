@@ -109,6 +109,10 @@ pub struct Account {
     /// at sign-in or restore. It is `false` for an API that does not report it, and is not kept in
     /// the keychain.
     pub track_classification: bool,
+    /// Whether the Musicat API signs listen together tickets for this account, as `GET /me` said
+    /// at sign-in or restore. It is `false` for an API that does not report it, and is not kept in
+    /// the keychain.
+    pub listen_together: bool,
     /// The account's subject at the issuer.
     pub subject: String,
     pub name: Option<String>,

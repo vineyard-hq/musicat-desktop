@@ -770,9 +770,10 @@ impl Playback {
     }
 
     /// Returns the signed-in provider's [`PlaybackSync`] feature when sync is enabled, online,
-    /// and supported by the active streaming account.
+    /// supported by the active streaming account, and not set aside for listen together.
     fn sync_feature(&self, cx: &App) -> Option<Arc<dyn PlaybackSync>> {
-        if !self.sync.enabled || Network::lost(cx) {
+        // a listen together session's songs are not this account's own listening
+        if !self.sync.enabled || self.together || Network::lost(cx) {
             return None;
         }
         let session = self.session.read(cx);

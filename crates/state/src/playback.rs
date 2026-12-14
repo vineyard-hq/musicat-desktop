@@ -127,6 +127,9 @@ use crate::{
 
 mod classification;
 mod sync;
+mod together;
+
+pub(crate) use together::Hold;
 
 /// Where songs confirmed after the initial radio page may still be used.
 enum RecommendationTarget {
@@ -1353,6 +1356,11 @@ pub struct Playback {
     lead_in: Option<(String, Duration)>,
     /// Cross-device playback state sync over [`music::features::PlaybackSync`].
     sync: sync::SyncState,
+    /// Whether a listen together session drives playback, which keeps cross-device sync out.
+    together: bool,
+    /// Local files confirmed deleted while a session played, with the owner they were deleted
+    /// for, so the queue put aside comes back without them.
+    together_deleted: Vec<(together::Owner, Vec<TrackId>)>,
     /// Bumped on every sign-out so ambiguous deletion owners never carry across sessions.
     deletion_generation: u64,
     /// Owner carried across a sign-out whose queue retained local rows, cleared once the queue
@@ -1706,6 +1714,8 @@ impl Playback {
             ends: 0,
             lead_in: None,
             sync: sync::SyncState::new(playback_sync),
+            together: false,
+            together_deleted: Vec::new(),
             deletion_generation: 0,
             retained_owner: None,
             current_owner,
@@ -4334,6 +4344,7 @@ impl Playback {
             self.settings.update(cx, |settings, cx| {
                 settings.remove_deleted_from_resume(provider, account, missing, cx);
             });
+            self.deleted_together((Some(provider), Some(account.to_owned())), missing);
         }
         if *owner != self.current_owner {
             return;
@@ -5488,7 +5499,9 @@ impl Playback {
     /// Restores the last session's track and queue from settings, paused where it stopped.
     /// Only when nothing is playing or queued, and only for the provider that saved it.
     fn adopt(&mut self, cx: &mut Context<Self>) {
-        if self.track.is_some() || !self.queue.read(cx).is_empty() {
+        // a listen together session plays through the queue, and the account's own comes back
+        // once it is over
+        if self.together || self.track.is_some() || !self.queue.read(cx).is_empty() {
             return;
         }
         let session = self.session.read(cx);
@@ -5527,7 +5540,9 @@ impl Playback {
                 let session = this.session.read(cx);
                 let same =
                     session.playback_slug() == Some(slug) && session.saved_account() == account;
-                if !same || this.track.is_some() || !this.queue.read(cx).is_empty() {
+                // a listen together session started meanwhile plays through the queue
+                if !same || this.together || this.track.is_some() || !this.queue.read(cx).is_empty()
+                {
                     return;
                 }
                 // A deletion check may have pruned or emptied this resume while metadata loaded.
@@ -5570,7 +5585,8 @@ impl Playback {
     /// account has them now, and drops the ones it may no longer play when the provider's
     /// answers are whole. An unanswered check is asked again at the next sign-in.
     fn vet(&mut self, cx: &mut Context<Self>) {
-        if !self.unvetted || self.vetting.is_some() {
+        // the queue on show during a listen together session is the session's
+        if self.together || !self.unvetted || self.vetting.is_some() {
             return;
         }
         let session = self.session.read(cx);
@@ -5597,6 +5613,12 @@ impl Playback {
                 this.vetting = None;
                 let session = this.session.read(cx);
                 if session.saved_account() != account {
+                    return;
+                }
+                // the queue on show belongs to a listen together session started meanwhile, and
+                // the listener's own is checked once it comes back
+                if this.together {
+                    this.unvetted = true;
                     return;
                 }
                 // Only a provider whose answers are whole says a song is gone by leaving it
@@ -5679,6 +5701,10 @@ impl Playback {
 
     /// Writes the position to settings for resuming, every few seconds or when `force`d.
     fn remember(&mut self, force: bool, cx: &mut Context<Self>) {
+        // the listener's own place was put aside with its queue, and comes back with it
+        if self.together {
+            return;
+        }
         // a station has no place to come back to, so the next launch tunes in afresh
         let position = match self.listen_mode().holds_place() {
             true => self.position,
@@ -7108,6 +7134,31 @@ impl Playback {
     /// Drops the streaming engine and everything derived from its session on sign-out. A local
     /// track keeps playing.
     fn teardown(&mut self, cx: &mut Context<Self>) {
+        self.forget_queue_work();
+        self.forget_sync(cx);
+        self.task = None;
+        // the queue an outside song plays in is the account's, and it goes with the account
+        self.outside_task = None;
+        retire(self.outside_engine.take().map(|engine| engine.player));
+        self.engine = None;
+        self.signals.retain(|(id, _)| id.is_local());
+        if self.usage.take().is_some() || self.measuring.take().is_some() {
+            self.measure(cx);
+        }
+
+        if self.lane() != Some(Lane::Local) {
+            self.forget_track();
+            self.stored = Duration::ZERO;
+            self.sleep = None;
+            self.sleep_task = None;
+        }
+        cx.notify();
+    }
+
+    /// Calls off the work under way for the queue: a file check, a radio start or its retry,
+    /// classification, a station's wait, a pin or collection lookup and a check of the saved
+    /// queue. Nothing of it lands once the queue it was for is gone.
+    fn forget_queue_work(&mut self) {
         self.deferred_open = None;
         self.deferred_advance = None;
         self.deferred_load = None;
@@ -7117,11 +7168,6 @@ impl Playback {
         // A station waiting to ask again belongs to the account going, even under a local file.
         self.station_wait = None;
         self.unanswered = 0;
-        self.forget_sync(cx);
-        self.task = None;
-        // the queue an outside song plays in is the account's, and it goes with the account
-        self.outside_task = None;
-        retire(self.outside_engine.take().map(|engine| engine.player));
         // A pending pin or collection lookup belongs to the departing queue even
         // when a local file keeps the audio device open across sign-out.
         self.enqueue = None;
@@ -7129,42 +7175,35 @@ impl Playback {
         // a check of the saved queue still out belongs to the account going
         self.vetting = None;
         self.unvetted = false;
-        self.engine = None;
-        self.signals.retain(|(id, _)| id.is_local());
-        if self.usage.take().is_some() || self.measuring.take().is_some() {
-            self.measure(cx);
-        }
+    }
 
-        if self.lane() != Some(Lane::Local) {
-            self.play_request = None;
-            self.load = None;
-            self.fetch = None;
-            self.sought = None;
-            self.suggest = None;
-            self.seeded = None;
-            self.leave_station();
-            self.preloaded = None;
-            self.skipped = None;
-            self.blocked_until = None;
-            self.failures = 0;
-            self.throttles = 0;
-            self.paused_at = None;
-            self.refused = None;
-            self.track = None;
-            self.state = PlaybackState::Idle;
-            self.position = Duration::ZERO;
-            self.clock.reset(Duration::ZERO, false);
-            self.resume_at = None;
-            self.seek_in_flight = None;
-            self.seek_next = None;
-            self.seek_target = None;
-            self.resume_ready = false;
-            self.awaiting_reconnect = false;
-            self.stored = Duration::ZERO;
-            self.sleep = None;
-            self.sleep_task = None;
-        }
-        cx.notify();
+    /// Lets go of the current track and everything asked of it: its load, fetch, suggestions,
+    /// station, failures, seeks and the place it was to resume from.
+    fn forget_track(&mut self) {
+        self.play_request = None;
+        self.load = None;
+        self.fetch = None;
+        self.sought = None;
+        self.suggest = None;
+        self.seeded = None;
+        self.leave_station();
+        self.preloaded = None;
+        self.skipped = None;
+        self.blocked_until = None;
+        self.failures = 0;
+        self.throttles = 0;
+        self.paused_at = None;
+        self.refused = None;
+        self.track = None;
+        self.state = PlaybackState::Idle;
+        self.position = Duration::ZERO;
+        self.clock.reset(Duration::ZERO, false);
+        self.resume_at = None;
+        self.seek_in_flight = None;
+        self.seek_next = None;
+        self.seek_target = None;
+        self.resume_ready = false;
+        self.awaiting_reconnect = false;
     }
 
     /// Moves past `track` without asking its service for it, saying why under the song's name

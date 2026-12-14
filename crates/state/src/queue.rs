@@ -54,6 +54,12 @@ pub struct Queue {
     removed: Option<Reported<Vec<Taken>>>,
     session: Entity<Session>,
     settings: Entity<AppSettings>,
+    /// Whether a listen together session plays through the queue, so what it holds is not saved
+    /// for the next launch over the listener's own queue.
+    held: bool,
+    /// Counts the times a listen together session took the queue over or gave it back, so an
+    /// Undo posted for one queue never puts its songs into the other.
+    era: u64,
 }
 
 impl Deref for Queue {
@@ -94,7 +100,34 @@ impl Queue {
             removed: None,
             session,
             settings,
+            held: false,
+            era: 0,
         }
+    }
+
+    /// Stops saving the queue for the next launch while a listen together session plays through
+    /// it, and saves it again from the next edit once the session is over. Either way the queue
+    /// now belongs to someone else, so the Undo of every toast posted before goes dead.
+    pub(crate) fn hold_saving(&mut self, held: bool) {
+        self.held = held;
+        self.era += 1;
+        self.removed = None;
+    }
+
+    /// A copy of the whole order, history and suggestions included, to give back later with
+    /// [`Self::take_back`].
+    pub(crate) fn hold(&self) -> Order<Origin> {
+        self.order.clone()
+    }
+
+    /// Puts back an order [`Self::hold`] copied, whole.
+    pub(crate) fn take_back(&mut self, held: Order<Origin>, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.take_back(held));
+    }
+
+    /// Empties the queue: history, the current song and everything after it.
+    pub(crate) fn empty(&mut self, cx: &mut Context<Self>) {
+        self.edit(cx, Order::empty);
     }
 
     /// Runs `edit` on the order. When it changed anything, the queue is saved and redrawn.
@@ -121,6 +154,9 @@ impl Queue {
     }
 
     fn remember(&mut self, cx: &mut Context<Self>) {
+        if self.held {
+            return;
+        }
         let session = self.session.read(cx);
         let account = session.saved_account();
         let resume = session
@@ -212,7 +248,7 @@ impl Queue {
             return;
         }
         let snapshot = Rc::new(RefCell::new(Some(removed)));
-        let toast = Self::undo_toast(
+        let toast = self.undo_toast(
             Toast::new(Outcome::Plain, "toast-queue-cleared"),
             snapshot,
             cx,
@@ -318,13 +354,13 @@ impl Queue {
                 if let Some(removed) = snapshot.borrow_mut().as_mut() {
                     removed.push(taken);
                 }
-                let toast = Self::removal_toast(snapshot, cx);
+                let toast = self.removal_toast(snapshot, cx);
                 Toasts::settle(id, toast, cx);
             }
             None => {
                 let snapshot = Rc::new(RefCell::new(Some(vec![taken])));
                 let undo = Rc::downgrade(&snapshot);
-                let toast = Self::removal_toast(snapshot, cx);
+                let toast = self.removal_toast(snapshot, cx);
                 let toast = Toasts::post(toast, cx);
                 self.removed = Some(Reported { toast, undo });
             }
@@ -333,7 +369,7 @@ impl Queue {
 
     /// The toast for tracks removed one by one, naming one and counting several. Its Undo hands
     /// `snapshot` back to the queue once.
-    fn removal_toast(snapshot: Snapshot<Vec<Taken>>, cx: &mut Context<Self>) -> Toast {
+    fn removal_toast(&self, snapshot: Snapshot<Vec<Taken>>, cx: &mut Context<Self>) -> Toast {
         let toast = match snapshot.borrow().as_deref() {
             Some([only]) => {
                 Toast::new(Outcome::Plain, "toast-queue-removed-track").name(only.name().to_owned())
@@ -341,18 +377,29 @@ impl Queue {
             removed => Toast::new(Outcome::Plain, "toast-queue-removed-tracks")
                 .count(removed.map_or(0, <[Taken]>::len)),
         };
-        Self::undo_toast(toast, snapshot, cx)
+        self.undo_toast(toast, snapshot, cx)
     }
 
-    /// Builds the same one-shot Undo for clearing a queue and removing individual songs.
-    fn undo_toast(toast: Toast, snapshot: Snapshot<Vec<Taken>>, cx: &mut Context<Self>) -> Toast {
+    /// Builds the same one-shot Undo for clearing a queue and removing individual songs. It does
+    /// nothing once a listen together session took the queue over or gave it back.
+    fn undo_toast(
+        &self,
+        toast: Toast,
+        snapshot: Snapshot<Vec<Taken>>,
+        cx: &mut Context<Self>,
+    ) -> Toast {
         let queue = cx.entity().downgrade();
+        let era = self.era;
         toast.undo(move |cx| {
             let Some(removed) = snapshot.borrow_mut().take() else {
                 return;
             };
             queue
-                .update(cx, |queue, cx| queue.put_back(removed, cx))
+                .update(cx, |queue, cx| {
+                    if queue.era == era {
+                        queue.put_back(removed, cx);
+                    }
+                })
                 .ok();
         })
     }
@@ -393,7 +440,7 @@ impl Queue {
 
 /// Filters automatic radio videos out of `order` while keeping history, current playback,
 /// explicit radio seeds, manual entries and tracks from unclassified providers.
-fn filter_radio_order(order: &mut Order<Origin>) {
+pub(crate) fn filter_radio_order(order: &mut Order<Origin>) {
     order.filter_matching(is_filtered_radio_entry);
 }
 

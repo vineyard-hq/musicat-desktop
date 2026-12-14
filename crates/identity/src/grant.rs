@@ -348,6 +348,7 @@ impl Account {
             playlist_management: me.playlist_management,
             playlist_covers: me.playlist_covers,
             track_classification: me.track_classification,
+            listen_together: me.listen_together,
             subject: claims.sub,
             name: claims.name,
             username: claims.preferred_username,

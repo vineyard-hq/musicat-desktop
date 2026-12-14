@@ -188,6 +188,9 @@ toast-session-lost = Lost the connection to the session
 toast-session-ended = Session ended
 toast-session-left = You left the session
 toast-session-kicked = The host removed you from the session
+toast-session-end-failed = Only the host can end the session
+toast-session-end-unanswered = The session did not confirm it ended, so you left it
+toast-session-queue-full = The session's queue is full
 toast-cover-server-saved = Cover server saved
 toast-cover-server-empty = Type the address of your cover server first
 

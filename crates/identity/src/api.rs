@@ -33,6 +33,10 @@ pub(crate) struct Me {
     /// classification does not send the field, which reads as `false`.
     #[serde(default)]
     pub(crate) track_classification: bool,
+    /// Whether the API signs listen together tickets for this account. An API that predates
+    /// listen together, or has it turned off, does not send the field, which reads as `false`.
+    #[serde(default)]
+    pub(crate) listen_together: bool,
 }
 
 /// Asks the API at `api` which account `access_token` signs in to.

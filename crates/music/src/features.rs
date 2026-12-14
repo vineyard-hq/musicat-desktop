@@ -345,6 +345,101 @@ pub trait PlaybackSync: Send + Sync {
     async fn patch_playback(&self, update: &PlaybackPosition) -> Result<u64>;
 }
 
+/// The account can listen together with other Musicat accounts through a listen together
+/// server. The server trusts only the account a ticket names, so every connection starts with a
+/// fresh one; a ticket is good for one connection and about a minute.
+#[async_trait]
+pub trait ListenTogether: Send + Sync {
+    /// Asks for a ticket that shows the others `name` and the public https `picture`.
+    async fn ticket(&self, name: Option<&str>, picture: Option<&str>) -> Result<ListenTicket>;
+}
+
+/// A signed ticket for the listen together server and the address to hand it to.
+#[derive(Clone)]
+pub struct ListenTicket {
+    /// The server's WebSocket address, `wss://` outside a development setup.
+    pub url: String,
+    pub ticket: String,
+}
+
+/// The longest name a listener is shown by in a listen together session, in characters.
+pub const LISTENER_NAME: usize = 64;
+/// The longest picture or cover address passed on in a listen together session, in bytes.
+pub const SHARED_PICTURE: usize = 1024;
+
+/// The name the others in a listen together session are shown for `name`: without control
+/// characters or surrounding whitespace and cut to `LISTENER_NAME` characters, or `None` when
+/// nothing is left. The Musicat API and the listen together server clean names the same way.
+pub fn listener_name(name: &str) -> Option<String> {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name: String = name.trim().chars().take(LISTENER_NAME).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Whether `url` is a picture or cover a listen together session may pass on: an https address
+/// of at most `SHARED_PICTURE` bytes with a host, no credentials, and nothing but printable ASCII
+/// other than quotes and backslashes. The Musicat API and the listen together server hold
+/// pictures and covers to the same rule.
+pub fn shared_picture(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    url.len() <= SHARED_PICTURE
+        && !host.is_empty()
+        && !host.contains('@')
+        && url
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\'))
+}
+
+impl ListenTicket {
+    /// Whether a ticket may be handed to `url`: a `wss://` address, or `ws://` only to this
+    /// computer, as for a server run while developing. An address with credentials, whitespace or
+    /// no host never is, so a ticket never crosses the network in the clear.
+    pub fn safe_url(url: &str) -> bool {
+        let (rest, encrypted) = match (url.strip_prefix("wss://"), url.strip_prefix("ws://")) {
+            (Some(rest), _) => (rest, true),
+            (None, Some(rest)) => (rest, false),
+            (None, None) => return false,
+        };
+        if !url.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return false;
+        }
+        let host = match authority.strip_prefix('[') {
+            Some(bracketed) => match bracketed.split_once(']') {
+                Some((host, port)) if port.is_empty() || port.starts_with(':') => host,
+                _ => return false,
+            },
+            None => authority
+                .rsplit_once(':')
+                .map_or(authority, |(host, _)| host),
+        };
+        if host.is_empty() {
+            return false;
+        }
+        encrypted
+            || host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+/// Prints the address alone, so a ticket never reaches a log.
+impl std::fmt::Debug for ListenTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListenTicket")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A playlist can be made public or private.
 #[async_trait]
 pub trait PlaylistVisibility: Send + Sync {
@@ -847,6 +942,7 @@ impl Feature for dyn OutsideInPlaylists {}
 impl Feature for dyn SongFavorites {}
 impl Feature for dyn HistorySync {}
 impl Feature for dyn PlaybackSync {}
+impl Feature for dyn ListenTogether {}
 impl Feature for dyn PlaylistVisibility {}
 impl Feature for dyn PlaylistManagement {}
 impl Feature for dyn ManagedPlaylistCovers {}
@@ -878,3 +974,65 @@ impl Feature for PlaylistArrival {}
 impl Feature for PublicService {}
 impl Feature for ReadsAhead {}
 impl Feature for ArtistBios {}
+
+#[cfg(test)]
+mod tests {
+    use super::{LISTENER_NAME, ListenTicket, listener_name, shared_picture};
+
+    /// Names lose control characters and surrounding whitespace of any kind, and a picture is
+    /// passed on only as a plain public https address, as the API and the server hold them.
+    #[test]
+    fn names_and_pictures_follow_the_shared_rule() {
+        assert_eq!(
+            listener_name("\u{2003}Al\u{7}ice\u{85}\n").as_deref(),
+            Some("Alice")
+        );
+        assert_eq!(listener_name(" \u{7} "), None);
+        assert_eq!(
+            listener_name(&"n".repeat(200)).unwrap().chars().count(),
+            LISTENER_NAME
+        );
+        assert!(shared_picture("https://example.com/a.png?s=1#x"));
+        for url in [
+            "http://example.com/a.png",
+            "https://user:pass@example.com/a.png",
+            "https:///a.png",
+            "https://example.com/a\u{a0}b.png",
+            "https://example.com/a\u{2028}b.png",
+            "https://example.com/a\u{7}.png",
+            "https://example.com/a\"b.png",
+            "https://example.com\\@evil.example/a.png",
+        ] {
+            assert!(!shared_picture(url), "{url:?} must not pass");
+        }
+        assert!(!shared_picture(&format!("https://{}", "a".repeat(1024))));
+    }
+
+    /// A ticket goes only to an encrypted address, or in the clear to this computer alone.
+    #[test]
+    fn tickets_never_cross_the_network_in_the_clear() {
+        for url in [
+            "wss://together.example.com/ws",
+            "wss://together.example.com:8443/ws",
+            "ws://127.0.0.1:8080/ws",
+            "ws://127.1.2.3/ws",
+            "ws://localhost:8080",
+            "ws://[::1]:8080/ws",
+        ] {
+            assert!(ListenTicket::safe_url(url), "{url} should pass");
+        }
+        for url in [
+            "ws://together.example.com/ws",
+            "ws://10.0.0.2:8080/ws",
+            "ws://[::2]/ws",
+            "ws://127.0.0.1@evil.example/ws",
+            "wss://user:pass@together.example.com/ws",
+            "wss:///ws",
+            "wss://together.example.com/a b",
+            "https://together.example.com/ws",
+            "ws://localhost.evil.example/ws",
+        ] {
+            assert!(!ListenTicket::safe_url(url), "{url} should not pass");
+        }
+    }
+}
