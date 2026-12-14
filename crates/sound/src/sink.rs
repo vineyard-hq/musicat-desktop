@@ -492,12 +492,13 @@ impl Paced {
 
     /// `follow_rate` for an output that holds nothing still to be heard, as everything queued has
     /// played out or been cleared. An exclusive stream that has to reopen at the new rate is
-    /// opened again in place on the same device, paused, with the same cue, volume, equalizer and
-    /// analysers, and every other stream follows as `follow_rate` has it. When the same device
-    /// will not open exclusively again this fails without telling the engine, so the caller can
-    /// settle what was heard first and then report the output gone, whose rebuild picks whatever
-    /// plays instead.
-    pub fn reopen_at(self, rate: u32) -> Result<Self, Gone> {
+    /// opened again in place on the same device with the same cue, volume, equalizer and
+    /// analysers, playing when `play` is set and paused otherwise, and every other stream follows
+    /// as `follow_rate` has it. When the same device will not open exclusively again, or the new
+    /// stream fails as it starts, this fails without telling the engine, so the caller can settle
+    /// what was heard first and then report the output gone, whose rebuild picks whatever plays
+    /// instead. The engine hears the new stream only once it has started.
+    pub fn reopen_at(self, rate: u32, play: bool) -> Result<Self, Gone> {
         if !self.output.retire_for_rate(rate, &self.changed) {
             self.follow_rate(rate);
             return Ok(self);
@@ -510,16 +511,21 @@ impl Paced {
         let cue = queue.cue.clone();
         // the queue holds the old player, which has to go with the stream it plays on
         drop(queue);
-        match output.reopen(changed.clone()) {
-            Ok(output) => {
-                log::info!("sink: reopened the output at {} Hz", output.rate());
-                Ok(Self::on(output, cue, changed))
-            }
-            Err(error) => {
-                log::warn!("sink: cannot reopen the output at the track's rate: {error:#}");
-                Err(Gone)
-            }
+        let output = output.reopen().map_err(|error| {
+            log::warn!("sink: cannot reopen the output at the track's rate: {error:#}");
+            Gone
+        })?;
+        log::info!("sink: reopened the output at {} Hz", output.rate());
+        let mut reopened = Self::on(output, cue, changed);
+        if play {
+            reopened.play_quietly()?;
         }
+        // a stream lost before this is the caller's to report, after what was heard is settled
+        reopened.output.listen(reopened.changed.clone());
+        if reopened.output.failed() {
+            return Err(Gone);
+        }
+        Ok(reopened)
     }
 
     /// The short wait between looks at the queue, for a writer that has to see the moment a

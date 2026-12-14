@@ -1931,6 +1931,14 @@ struct Join<F: Fetch> {
 }
 
 impl<F: Fetch> Join<F> {
+    /// Forgets the follower, which broke before any of it was heard, so the track that ended
+    /// ends plainly: nothing reopens for the follower, and the claim waits only for the end to
+    /// be heard.
+    fn lose_follower(&mut self) {
+        self.next = None;
+        self.reopen = false;
+    }
+
     /// Whether a late `Job::Queue` can open and follow this draining track on the sample.
     fn accepts_late_queue(&self, current_empty: bool, written: u64) -> bool {
         current_empty && self.next.is_none() && self.failure.is_none() && written == self.at
@@ -2062,17 +2070,13 @@ fn audio_loop<F: Fetch>(
             }
         }
         if let Some(rate) = reopen_at {
-            paced = match paced.reopen_at(rate) {
+            paced = match paced.reopen_at(rate, true) {
                 Ok(reopened) => reopened,
                 Err(_) => {
                     end_before_lost_output(&mut joining, &cue, &seek_gate, &joins, &changed);
                     return;
                 }
             };
-            if paced.play_quietly().is_err() {
-                end_before_lost_output(&mut joining, &cue, &seek_gate, &joins, &changed);
-                return;
-            }
             if let Some(join) = joining.as_mut() {
                 join.reopened = true;
             }
@@ -2168,7 +2172,7 @@ fn audio_loop<F: Fetch>(
                             seek_gate.set(opened.source.interrupter());
                             // nothing is queued yet, so the output can reopen at the track's
                             // rate in place
-                            paced = match paced.reopen_at(opened.rate) {
+                            paced = match paced.reopen_at(opened.rate, false) {
                                 Ok(reopened) => reopened,
                                 Err(_) => {
                                     changed.send(()).ok();
@@ -2356,10 +2360,11 @@ fn audio_loop<F: Fetch>(
                         Ok(opened) => {
                             seek_gate.set(opened.source.interrupter());
                             // the output already reopened for the next track goes back to this
-                            // one's rate, which the seek has cleared everything queued at
+                            // one's rate, which the seek has cleared everything queued at, and
+                            // plays on if playback did
                             if join.reopened {
                                 let rate = opened.rate;
-                                paced = match paced.reopen_at(rate) {
+                                paced = match paced.reopen_at(rate, playing) {
                                     Ok(reopened) => reopened,
                                     Err(_) => {
                                         heard.set(Some(opened.mark(rate)));
@@ -2512,7 +2517,7 @@ fn audio_loop<F: Fetch>(
                     if let Some(join) = &mut joining {
                         // This was the preloaded follower. Keep the heard track's
                         // original boundary and let the next load retry the follower.
-                        join.next = None;
+                        join.lose_follower();
                         if written < join.at {
                             written += paced.flush() as u64;
                             join.at = join.at.min(written);
@@ -3781,6 +3786,27 @@ mod tests {
         cue.arm();
         assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_some());
         assert!(joining.is_none());
+    }
+
+    /// A follower that breaks after the output reopened for it, before any of it is queued,
+    /// leaves a plain end, which is claimed once heard rather than waiting for the follower.
+    #[test]
+    fn a_reopened_join_whose_follower_breaks_ends_plainly() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let request = PlayRequest::fresh();
+        let next = Some((active(2, "two", request), None));
+        let mut join = test_join(active(1, "one", request), next, 4096, None);
+        join.reopen = true;
+        join.reopened = true;
+        let mut joining = Some(join);
+        assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_none());
+        if let Some(join) = joining.as_mut() {
+            join.lose_follower();
+        }
+        let (join, _) = take_clean_join(&mut joining, 4096, &cue, &gate).expect("a plain end");
+        assert!(join.next.is_none());
     }
 
     /// When the output will not reopen at the next track's rate, the end that was heard still

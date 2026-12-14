@@ -999,12 +999,19 @@ impl Output {
     /// through the equalizer and then the volume ramp before it reaches the mixer. `changed`
     /// hears when the stream has to reopen, playing or not.
     pub fn open(chain: Chain, changed: UnboundedSender<()>) -> Result<Self> {
-        Ok(Self::on(Device::acquire()?, chain, changed))
+        let output = Self::on(Device::acquire()?, chain);
+        output.listen(changed);
+        Ok(output)
     }
 
-    /// An output on the stream `device` holds, as `open` describes.
-    fn on(device: Arc<Device>, chain: Chain, changed: UnboundedSender<()>) -> Self {
-        device.listen(changed);
+    /// Has `changed` hear from now on when the stream this output plays on has to reopen.
+    pub fn listen(&self, changed: UnboundedSender<()>) {
+        self.device.listen(changed);
+    }
+
+    /// An output on the stream `device` holds, as `open` describes, that nothing hears the
+    /// stream through until `listen`.
+    fn on(device: Arc<Device>, chain: Chain) -> Self {
         let (sink, source) = rodio::Player::new();
         let format = audio::PublishedFormat::default();
         let integer = matches!(device.info.format.sample, Sample::Integer(_));
@@ -1097,14 +1104,14 @@ impl Output {
     }
 
     /// This output on the exclusive stream of the same device again, once `retire_for_rate` has
-    /// retired the one it played on, with the same chain and `changed` hearing of the new stream.
-    /// It fails rather than fall back to another device or to a shared stream.
-    pub fn reopen(self, changed: UnboundedSender<()>) -> Result<Self> {
+    /// retired the one it played on, with the same chain. Nothing hears the new stream through it
+    /// until `listen`. It fails rather than fall back to another device or to a shared stream.
+    pub fn reopen(self) -> Result<Self> {
         let chain = self.chain();
         let id = self.device.info.id.clone();
         // the old stream has to close before the device can be taken exclusively again
         drop(self);
-        Ok(Self::on(Device::reopen_exclusive(&id)?, chain, changed))
+        Ok(Self::on(Device::reopen_exclusive(&id)?, chain))
     }
 
     /// The chain this output plays through, sharing its volume, equalizer and analysers, for
