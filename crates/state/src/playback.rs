@@ -5665,7 +5665,8 @@ impl Playback {
     }
 
     /// Replaces the active sleep request, dropping its timer task when cancelled or superseded.
-    /// A timer that runs out while music plays pauses it and says so on a toast.
+    /// A timer that runs out while music plays pauses it and says so on a toast, and calls off
+    /// a start still on its way.
     pub fn set_sleep(&mut self, sleep: Option<Sleep>, cx: &mut Context<Self>) {
         if sleep == Some(Sleep::EndOfTrack) {
             self.unline();
@@ -5679,6 +5680,8 @@ impl Playback {
                     if this.wants_playing() {
                         Toasts::show(Outcome::Info, "toast-sleep-ended", cx);
                     }
+                    // a start still on its way would play once it lands
+                    this.cancel_collection_start(cx);
                     this.pause(cx);
                     cx.notify();
                 })
