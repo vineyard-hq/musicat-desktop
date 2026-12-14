@@ -2,15 +2,15 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
-    Global, MouseButton, Pixels, Render, ScrollHandle, SharedString, Window, div, px,
+    Global, MouseButton, MouseDownEvent, Pixels, Render, ScrollHandle, SharedString, Window,
+    deferred, div, px,
 };
 use i18n::t;
 use input::{POWERBAR_CONTEXT, PowerbarDetails, PowerbarQueue};
-use router::Destination;
-use state::{Hit, Playback, Search, Sonora};
+use state::{Hit, Playback, Search, SessionEvent, Sonora};
 use ui::{
-    ActiveTheme as _, Button, Card, Cascade, Dismiss, Dropdown, Input, Kbd, Label, Perch, Room,
-    Scrollbar, Scroller, SelectNext, SelectPrevious, Spinner, Submit, Text, Tipped as _, snapped,
+    ActiveTheme as _, Button, Card, Cascade, Dismiss, Dropdown, Input, Kbd, Label, Scrollbar,
+    Scroller, SelectNext, SelectPrevious, Spinner, Submit, Text, snapped,
 };
 
 use crate::chrome::Chrome;
@@ -20,23 +20,30 @@ use crate::shared::trouble;
 
 /// How many suggestions or recent picks the powerbar lists.
 const MAX_HITS: usize = 7;
-/// Maximum width of the title bar field and its dropdown, in covers.
+/// Maximum width of the quick-search overlay, in covers.
 const WIDTH: f32 = 3.2;
 /// How tall the results may grow, as a share of the room under the title bar, before they scroll.
 const REACH: f32 = 0.56;
 /// How tall the band grows along the top of the results where rows fade out as they scroll away.
 const FADE: Pixels = px(24.);
 
-/// A title bar search. Editing a draft leaves the full results and the page behind it alone.
+/// Quick search floats above the current page or supplies suggestions for the Search page field.
+enum Placement {
+    Overlay,
+    Page { query: String },
+}
+
+/// Editing a draft leaves the full results and the page behind it alone.
 pub(crate) struct Powerbar {
+    placement: Placement,
     open: bool,
     input: Entity<Input>,
+    draft: String,
     search: Entity<Search>,
     playback: Entity<Playback>,
     playback_status: PlaybackStatus,
     hits: Vec<Hit>,
     cursor: Option<usize>,
-    submitted: Entity<Search>,
     restore: Option<FocusHandle>,
     scroll: ScrollHandle,
     /// The results' scrollbar, which drives `scroll`.
@@ -63,59 +70,90 @@ impl Global for Installed {}
 impl EventEmitter<PowerbarEvent> for Powerbar {}
 
 impl Powerbar {
-    /// The widest field the title bar should leave room for.
-    pub(crate) fn max_width(cx: &App) -> Pixels {
-        cx.theme().metrics.cover * WIDTH
-    }
-
     pub fn entity(
         search: Entity<Search>,
-        submitted: Entity<Search>,
         window: &mut Window,
         playback: Entity<Playback>,
         cx: &mut App,
     ) -> Entity<Self> {
-        // The field's blur subscription and submitted search belong to this window. Reopening
-        // from the tray installs a fresh pair.
-        let bar = cx.new(|cx| {
-            let current_status = playback_status(&playback, cx);
+        let bar = Self::build(Placement::Overlay, search, window, playback, cx);
+        cx.set_global(Installed(bar.clone()));
+        bar
+    }
 
+    /// Builds the Search tab field and follows submitted queries, including from quick search.
+    pub(crate) fn page(
+        search: Entity<Search>,
+        submitted: &Entity<Search>,
+        window: &mut Window,
+        playback: Entity<Playback>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let query = submitted.read(cx).query().to_owned();
+        let bar = Self::build(Placement::Page { query }, search, window, playback, cx);
+        bar.update(cx, |_, cx| {
+            cx.observe(submitted, |this, submitted, cx| {
+                let Placement::Page { query } = &this.placement else {
+                    return;
+                };
+                let submitted = submitted.read(cx).query();
+                if query != submitted {
+                    this.set_query(submitted.to_owned(), cx);
+                }
+            })
+            .detach();
+        });
+        bar
+    }
+
+    fn build(
+        placement: Placement,
+        search: Entity<Search>,
+        window: &mut Window,
+        playback: Entity<Playback>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| {
+            let current_status = playback_status(&playback, cx);
+            let (hint, name, draft) = match &placement {
+                Placement::Overlay => ("powerbar-label", "powerbar-title", String::new()),
+                Placement::Page { query } => ("search-placeholder", "search-submit", query.clone()),
+            };
             let input = cx.new(|cx| {
-                Input::new("powerbar-label", cx)
-                    .name("powerbar-title")
+                let mut input = Input::new(hint, cx)
+                    .name(name)
                     .icon("icons/search.svg")
-                    .control()
-                    .clearable()
+                    .clearable();
+                input.set_text(draft.clone(), cx);
+                input
             });
             cx.observe(&input, |this: &mut Powerbar, input, cx| {
-                if !this.open {
+                if !this.open && matches!(this.placement, Placement::Overlay) {
                     return;
                 }
-                let query = input.read(cx).text().trim().to_owned();
-                // A new query starts the keyboard cursor over, while a caret move or a
-                // selection in the field leaves it where it was.
-                let query = match Sonora::global(cx).links.read(cx).recognizes(&query, cx) {
-                    true => "",
-                    false => &query,
-                };
-                if this.search.read(cx).query() == query {
-                    // History and pasted links both leave the provider query empty.
-                    if query.is_empty() {
-                        this.rebuild_items(cx);
-                    }
+                let draft = input.read(cx).text().to_owned();
+                if draft == this.draft {
                     return;
                 }
-                this.cursor = None;
-                this.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
-                this.search.update(cx, |search, cx| search.ask(query, cx));
-                // An emptied field goes back to the search history, which no answer brings.
-                this.rebuild_items(cx);
+                this.draft = draft;
+                this.ask(cx);
                 cx.notify();
             })
             .detach();
 
             cx.observe(&search, |this: &mut Powerbar, _, cx| {
                 this.rebuild_items(cx);
+            })
+            .detach();
+
+            // The view survives sign-out even when nothing was submitted to the Search tab.
+            let session = Sonora::global(cx).session.clone();
+            cx.subscribe(&session, |this: &mut Powerbar, _, event, cx| {
+                if matches!(event, SessionEvent::SignedOut) {
+                    this.hits.clear();
+                    this.restore = None;
+                    this.set_query(String::new(), cx);
+                }
             })
             .detach();
 
@@ -145,12 +183,6 @@ impl Powerbar {
                 }
             })
             .detach();
-            cx.observe(&submitted, |this: &mut Powerbar, _, cx| {
-                if !this.open && this.on_search_page(cx) {
-                    cx.notify();
-                }
-            })
-            .detach();
             cx.observe(&Sonora::global(cx).settings.clone(), |_, _, cx| cx.notify())
                 .detach();
             let chrome = Chrome::entity(cx);
@@ -160,10 +192,11 @@ impl Powerbar {
             let scrollbar = cx.new(|_| Scrollbar::new(scroll.clone()).watching(me));
 
             Self {
+                placement,
                 open: false,
                 input,
+                draft,
                 search,
-                submitted,
                 playback,
                 playback_status: current_status,
                 hits: Vec::new(),
@@ -173,9 +206,7 @@ impl Powerbar {
                 scrollbar,
                 cascade: Cascade::default(),
             }
-        });
-        cx.set_global(Installed(bar.clone()));
-        bar
+        })
     }
 
     /// Opens the search page with the full results for `query`, as Enter in the panel does. A
@@ -200,37 +231,51 @@ impl Powerbar {
         });
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
     /// The fullscreen player keeps its pointer visible while the field is in use.
     pub fn active(cx: &App) -> bool {
         cx.try_global::<Installed>()
-            .is_some_and(|i| i.0.read(cx).is_open())
+            .is_some_and(|i| i.0.read(cx).open)
     }
 
-    fn on_search_page(&self, cx: &App) -> bool {
-        matches!(router::trail(cx).read(cx).current(), Destination::Search)
+    /// Focuses the Search tab field. Suggestions open on typing or a click.
+    pub(crate) fn focus_field(&self, window: &mut Window, cx: &mut App) {
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
     }
 
-    /// The shortcut starts fresh. Clicking the displayed query edits it in place.
-    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit("", window, cx);
-    }
-
-    fn edit(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.open {
-            self.restore = window.focused(cx);
+    /// Replaces the field's text and closes the suggestions, also syncing the page's query.
+    pub(crate) fn set_query(&mut self, submitted: String, cx: &mut Context<Self>) {
+        if let Placement::Page { query } = &mut self.placement {
+            query.clone_from(&submitted);
         }
+        self.draft.clone_from(&submitted);
+        self.open = false;
+        self.cursor = None;
+        self.input
+            .update(cx, |input, cx| input.set_text(submitted, cx));
+        cx.notify();
+    }
+
+    /// Opens quick search with an empty field and restores the old focus on close.
+    fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore = window.focused(cx);
+        self.draft.clear();
+        self.input.update(cx, |input, cx| input.set_text("", cx));
+        self.focus_field(window, cx);
+        self.cascade.clear();
+        self.ask(cx);
+    }
+
+    /// Starts suggestions for the current draft, except recognized links which open on submit.
+    fn ask(&mut self, cx: &mut Context<Self>) {
         self.open = true;
         self.cursor = None;
-        self.cascade.clear();
         self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
-        self.input.update(cx, |input, cx| {
-            input.set_text(query.to_owned(), cx);
-            input.focus(window, cx);
-        });
+        let query = self.draft.trim();
+        let query = match Sonora::global(cx).links.read(cx).recognizes(query, cx) {
+            true => "",
+            false => query,
+        };
         self.search.update(cx, |search, cx| search.ask(query, cx));
         self.rebuild_items(cx);
     }
@@ -242,7 +287,10 @@ impl Powerbar {
         self.open = false;
         match self.restore.take() {
             Some(focus) => window.focus(&focus, cx),
-            None => ui::FocusFallback::release(window, cx),
+            None if matches!(self.placement, Placement::Overlay) => {
+                ui::FocusFallback::release(window, cx);
+            }
+            None => {}
         }
         cx.notify();
     }
@@ -278,6 +326,14 @@ impl Powerbar {
     }
 
     fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            if self.recalling(cx) {
+                self.ask(cx);
+            } else {
+                cx.propagate();
+                return;
+            }
+        }
         let total = self.hits.len();
         if total == 0 {
             return;
@@ -295,6 +351,10 @@ impl Powerbar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.open {
+            cx.propagate();
+            return;
+        }
         let Some(current) = self.cursor else {
             return;
         };
@@ -378,7 +438,10 @@ impl Powerbar {
 
     /// The result the keys act on, the one under the keyboard cursor.
     fn target(&self) -> Option<Hit> {
-        self.cursor.and_then(|idx| self.hits.get(idx)).cloned()
+        self.cursor
+            .filter(|_| self.open)
+            .and_then(|idx| self.hits.get(idx))
+            .cloned()
     }
 
     /// Whether `hit` is what plays right now, which turns its play button into pause.
@@ -656,57 +719,31 @@ impl Powerbar {
 impl Render for Powerbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
-        let wide = Chrome::room(window, cx).fits(Room::Roomy);
+        let overlay = matches!(self.placement, Placement::Overlay);
+        if overlay && !self.open {
+            return div().into_any_element();
+        }
+
+        let input = div()
+            .flex_1()
+            .min_w_0()
+            .when(!overlay, |this| {
+                this.capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.button == MouseButton::Left && !this.open {
+                        this.ask(cx);
+                    }
+                }))
+            })
+            .child(self.input.clone());
+        let open = self.open && !(self.hits.is_empty() && self.recalling(cx));
+        let panel = open.then(|| self.panel(window, cx));
         let field = div()
             .id("powerbar-field")
-            .min_w_0()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        if !self.open {
-            let query = match self.on_search_page(cx) {
-                true => self.submitted.read(cx).query().to_owned(),
-                false => String::new(),
-            };
-            let key = input::shown(
-                "toggle-powerbar",
-                Sonora::global(cx).settings.read(cx).keybinds(),
-            );
-            let tip = match key {
-                Some(key) => t!("powerbar-shortcut", shortcut = Kbd::spelling(&key)),
-                None => t!("powerbar-label"),
-            };
-            let button = Button::new("powerbar-show")
-                .name(t!("powerbar-title"))
-                .icon("icons/search.svg")
-                .when(wide, |button| {
-                    let label = match query.is_empty() {
-                        true => t!("powerbar-label"),
-                        false => SharedString::from(query.clone()),
-                    };
-                    button
-                        .secondary()
-                        .w_full()
-                        .justify_start()
-                        .px_3()
-                        .gap_2()
-                        .label(label)
-                        .when(query.is_empty(), |button| {
-                            button.tint(theme.muted_foreground)
-                        })
-                })
-                .when(!wide, |button| button.small().ghost())
-                .on_click(cx.listener(move |this, _, window, cx| this.edit(&query, window, cx)));
-            return field
-                .when(wide, |this| this.w_full())
-                .tip_label(tip, Perch::Below)
-                .child(button)
-                .into_any_element();
-        }
-        let empty = self.hits.is_empty() && self.recalling(cx);
-        let panel = self.panel(window, cx);
-        field
+            .flex()
+            .items_center()
+            .gap_2()
             .w_full()
+            .min_w_0()
             .key_context(POWERBAR_CONTEXT)
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
@@ -714,18 +751,75 @@ impl Render for Powerbar {
             .on_action(cx.listener(Self::queue))
             .on_action(cx.listener(Self::details))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                cx.stop_propagation();
-                this.close(window, cx);
+                if this.open {
+                    cx.stop_propagation();
+                    this.close(window, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .child(
-                Dropdown::new("powerbar-dropdown", self.input.clone())
-                    .w_full()
-                    // Keep the recent-search heading and its action readable in a tight title bar.
-                    .panel_min_width(theme.metrics.cover * 2.)
-                    .open(!empty)
-                    .child(panel),
+                Dropdown::new("powerbar-dropdown", input)
+                    .flex_1()
+                    .min_w_0()
+                    .open(open)
+                    .children(panel),
             )
-            .into_any_element()
+            .when(!overlay, |this| {
+                this.child(
+                    Button::new("search-submit")
+                        .secondary()
+                        .icon("icons/search.svg")
+                        .label(t!("search-submit"))
+                        .h(theme.metrics.field)
+                        .disabled(self.draft.trim().is_empty())
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                )
+            });
+
+        if !overlay {
+            return field.into_any_element();
+        }
+
+        let width = (Chrome::window_width(window) - theme.metrics.inset * 2.)
+            .max(Pixels::ZERO)
+            .min(theme.metrics.cover * WIDTH);
+        deferred(
+            div()
+                .id("powerbar-overlay")
+                .absolute()
+                .inset_0()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(theme.metrics.title_bar + theme.metrics.inset * 2.)
+                .child(
+                    div()
+                        .id("powerbar-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(theme.background.opacity(0.5))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close(window, cx);
+                            }),
+                        ),
+                )
+                .child(
+                    field
+                        .id("powerbar-dialog")
+                        .role(Role::Dialog)
+                        .aria_label(t!("powerbar-title"))
+                        .relative()
+                        .w(width)
+                        .occlude()
+                        .shadow_lg(),
+                ),
+        )
+        .into_any_element()
     }
 }
 

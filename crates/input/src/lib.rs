@@ -124,7 +124,6 @@ fn shared() -> Vec<KeyBinding> {
     let filter = Some(FILTER_CONTEXT);
     let browsing = browsing();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
-    let typing = format!("{SEARCH_CONTEXT} > {INPUT_CONTEXT}");
     let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
 
     vec![
@@ -180,8 +179,6 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("enter", Activate, Some(&results)),
         KeyBinding::new("shift-enter", SearchQueue, Some(&results)),
         KeyBinding::new("escape", Deselect, Some(&results)),
-        KeyBinding::new("enter", Submit, Some(&typing)),
-        KeyBinding::new("shift-enter", SearchQueue, Some(&typing)),
         KeyBinding::new("ctrl-tab", NextSettingsTab, Some(&settings)),
         KeyBinding::new("ctrl-shift-tab", PreviousSettingsTab, Some(&settings)),
         KeyBinding::new("down", SelectNext, menu),

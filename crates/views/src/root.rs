@@ -187,7 +187,7 @@ pub struct Root {
     ambient: Entity<Ambient>,
     /// The question before a linked theme is installed, drawn over whichever shell is up.
     theme_invite: Entity<ThemeInvite>,
-    /// Both shells share the title bar search field.
+    /// Quick search floats over either shell.
     powerbar: Entity<Powerbar>,
     dialogs: Dialogs,
     /// Which of the dialogs, prompts and menus over the shells are mounted.
@@ -304,14 +304,18 @@ impl Root {
         let queries = cx.new(|cx| searcher(cx).with_outside_sources());
         // The quick search asks on its own, so typing in it leaves the search screen as it was.
         let quick = cx.new(searcher);
-        let powerbar = Powerbar::entity(quick, queries.clone(), window, playback.clone(), cx);
-        cx.subscribe(&powerbar, |this, _, event, cx| match event {
-            PowerbarEvent::Search(query) => this.search_for(query, None, cx),
-            PowerbarEvent::Submit { query, quick } => this.search_for(query, Some(quick), cx),
-        })
-        .detach();
+        let powerbar = Powerbar::entity(quick, window, playback.clone(), cx);
+        let field = Powerbar::page(cx.new(searcher), &queries, window, playback.clone(), cx);
+        for entry in [&powerbar, &field] {
+            cx.subscribe(entry, |this, _, event, cx| match event {
+                PowerbarEvent::Search(query) => this.search_for(query, None, cx),
+                PowerbarEvent::Submit { query, quick } => this.search_for(query, Some(quick), cx),
+            })
+            .detach();
+        }
         let genres = cx.new(|cx| Genres::new(session.clone(), io.clone(), cx));
-        let search = cx.new(|cx| SearchView::new(queries, genres.clone(), playback.clone(), cx));
+        let search =
+            cx.new(|cx| SearchView::new(queries, field, genres.clone(), playback.clone(), cx));
 
         let settings = cx.new(|cx| SettingsView::new(session.clone(), playback.clone(), cx));
         let equalizer = Sonora::global(cx).equalizer.clone();
@@ -338,7 +342,7 @@ impl Root {
         let fullscreen = cx.new(|cx| FullscreenView::new(playback.clone(), queue.clone(), cx));
         let ambient = cx.new(Ambient::new);
 
-        let title_bar = cx.new(|cx| TitleBar::new(powerbar.clone(), cx));
+        let title_bar = cx.new(TitleBar::new);
         cx.subscribe(&title_bar, |this, _, event, cx| match event {
             TitleBarEvent::ToggleSidebar => this
                 .shells
@@ -1491,7 +1495,10 @@ impl Render for Root {
 
         match self.pending.take() {
             Some(Focus::Search | Focus::Results) if show_sign_in => {}
-            Some(Focus::Search) => self.powerbar.update(cx, |bar, cx| bar.show(window, cx)),
+            Some(Focus::Search) => self
+                .screens
+                .search
+                .update(cx, |search, cx| search.focus_field(window, cx)),
             Some(Focus::Results) => self
                 .screens
                 .search
@@ -1820,7 +1827,8 @@ impl Render for Root {
             // Mounted over both shells, so a menu left open while they swap draws once.
             .children(self.overlays.mount(&CardMenu::entity(cx), window, cx))
             .children(self.dialogs.mount(&mut self.overlays, window, cx))
-            .children(self.overlays.mount(&self.theme_invite, window, cx));
+            .children(self.overlays.mount(&self.theme_invite, window, cx))
+            .child(self.powerbar.clone());
 
         let root = div()
             .relative()

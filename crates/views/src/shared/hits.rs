@@ -4,7 +4,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Entity, SharedString, div};
 use i18n::t;
-use music::{Track, TrackId, Version};
+use music::TrackId;
 use router::{Destination, navigate};
 use state::{Hit, Kind, Origin, Playback, Sonora};
 use ui::{ActiveTheme as _, Card, InlineLinks, Pinnable, Text, Theme, clock, tabular};
@@ -19,7 +19,7 @@ const BULLET: SharedString = SharedString::new_static("·");
 
 /// How a search hit is drawn.
 pub(crate) trait HitCard {
-    /// The card for the hit. `compact` is the mixed list, where the subtitle leads with the kind.
+    /// The card for the hit. `compact` tucks the row and labels non-song hits by kind.
     /// A local hit carries the library's local file badge unless every hit is local. The caller
     /// decides what a press and the play button do.
     fn card(&self, place: usize, compact: bool, current: bool, cx: &App) -> Card;
@@ -67,9 +67,7 @@ impl HitCard for Hit {
         let local = self.marks_local(cx);
         let meta = subtitle(self, place, compact, theme);
         let guest = match self {
-            Hit::Song(track) => {
-                track.id.as_ref().and_then(TrackId::service) == Some(music::SOUNDCLOUD)
-            }
+            Hit::Song(_) => false,
             Hit::Artist(artist) => artist
                 .id
                 .as_ref()
@@ -90,20 +88,23 @@ impl HitCard for Hit {
             false => meta,
         };
         let card = match self {
-            Hit::Song(track) => Card::new(SharedString::from(self.key()), track.name.clone())
-                .cover(track.cover.as_deref().map(str::to_owned))
-                .fallback("icons/music.svg")
-                .when(current, |card| card.tint(theme.primary))
-                .when(track.explicit, |card| card.explicit())
-                .trailing(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(theme.text(Text::Small))
-                        .text_color(theme.muted_foreground)
-                        .font_features(tabular())
-                        .child(clock(track.duration)),
-                ),
+            Hit::Song(track) => cards::marked_soundcloud(
+                Card::new(SharedString::from(self.key()), track.name.clone()),
+                track,
+            )
+            .cover(track.cover.as_deref().map(str::to_owned))
+            .fallback("icons/music.svg")
+            .when(current, |card| card.tint(theme.primary))
+            .when(track.explicit, |card| card.explicit())
+            .trailing(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(theme.text(Text::Small))
+                    .text_color(theme.muted_foreground)
+                    .font_features(tabular())
+                    .child(clock(track.duration)),
+            ),
             Hit::Artist(artist) => Card::new(SharedString::from(self.key()), artist.name.clone())
                 .cover(artist.cover.clone())
                 .fallback(ui::PinKind::Artist.icon())
@@ -122,16 +123,21 @@ impl HitCard for Hit {
         cards::marked_local(card, local)
             .meta(meta)
             .when_some(self.pin(), Pinnable::pin)
-            .when(compact, Card::tucked)
-            // The mixed list tags each row with its kind, which the card's name leaves out.
-            .when(compact || guest, |card| {
-                let kind = self.kind().noun();
-                let description = match guest {
-                    true => format!("{kind} · {}", t!("settings-source-soundcloud")).into(),
-                    false => kind,
-                };
+            .when_some(song_description(self, compact), |card, description| {
                 card.aria_description(description)
             })
+            .when(compact, Card::tucked)
+            .when(
+                (compact && !matches!(self, Hit::Song(_))) || guest,
+                |card| {
+                    let kind = self.kind().noun();
+                    let description = match guest {
+                        true => format!("{kind} · {}", t!("settings-source-soundcloud")).into(),
+                        false => kind,
+                    };
+                    card.aria_description(description)
+                },
+            )
             .when_some(self.peek(), |card, peek| card.reads_ahead(peek))
     }
 
@@ -238,8 +244,18 @@ impl KindName for Kind {
     }
 }
 
-/// The line under a hit's name, where every artist links to its page. A song leads with the
-/// versions its title names.
+/// The song's artist credits and, in mixed lists, its kind for screen readers.
+fn song_description(hit: &Hit, compact: bool) -> Option<SharedString> {
+    let Hit::Song(track) = hit else { return None };
+    match (compact, track.artists.is_empty()) {
+        (true, true) => Some(Kind::Song.noun()),
+        (true, false) => Some(format!("{} · {}", Kind::Song.noun(), track.artists).into()),
+        (false, true) => None,
+        (false, false) => Some(track.artists.clone().into()),
+    }
+}
+
+/// The line under a hit's name, where every artist links to its page.
 fn subtitle(hit: &Hit, place: usize, compact: bool, theme: &Theme) -> AnyElement {
     if let (Hit::Album(album), false) = (hit, compact) {
         return cards::released(
@@ -278,11 +294,7 @@ fn subtitle(hit: &Hit, place: usize, compact: bool, theme: &Theme) -> AnyElement
     };
 
     let links = InlineLinks::artists(id, artists, fallback, theme.muted_foreground).truncate();
-    let versions = match hit {
-        Hit::Song(track) => version_names(track),
-        Hit::Album(_) | Hit::Artist(_) | Hit::Playlist(_) => None,
-    };
-    if !compact && versions.is_none() {
+    if !compact || kind == Kind::Song {
         return links.into_any_element();
     }
 
@@ -290,38 +302,7 @@ fn subtitle(hit: &Hit, place: usize, compact: bool, theme: &Theme) -> AnyElement
         .flex()
         .min_w_0()
         .gap_1()
-        .when(compact, |this| {
-            this.child(div().flex_none().child(kind.tag()))
-        })
-        .when_some(versions, |this, versions| {
-            this.child(div().flex_none().child(versions))
-                .child(div().flex_none().child(BULLET))
-        })
+        .child(div().flex_none().child(kind.tag()))
         .child(links)
         .into_any_element()
-}
-
-/// The versions a song's title and album name, such as "Live · Acoustic", or `None` for a
-/// plain studio take.
-pub(crate) fn version_names(track: &Track) -> Option<SharedString> {
-    let names: Vec<SharedString> = track
-        .versions()
-        .into_iter()
-        .map(|version| match version {
-            Version::Live => t!("version-live"),
-            Version::Session => t!("version-session"),
-            Version::Acoustic => t!("version-acoustic"),
-            Version::Edit => t!("version-edit"),
-            Version::Alternate => t!("version-alternate"),
-            Version::Clean => t!("version-clean"),
-            Version::Remaster => t!("version-remaster"),
-            Version::Remix => t!("version-remix"),
-            Version::Demo => t!("version-demo"),
-            Version::Instrumental => t!("version-instrumental"),
-            Version::Video => t!("version-video"),
-            Version::Album => t!("version-album"),
-            Version::Rerecorded => t!("version-rerecorded"),
-        })
-        .collect();
-    (!names.is_empty()).then(|| names.join(" · ").into())
 }

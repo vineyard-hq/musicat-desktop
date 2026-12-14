@@ -17,7 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Show a local song in its folder from the song page.
 - Drag selected songs together into a playlist or the queue.
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
-- Search from the title bar and press Enter to browse results by song, artist, album or playlist.
+- Press Enter in Search to browse results by song, artist, album or playlist.
 - Clear all recent searches with one click.
 - Sign in to Musicat in your browser and stay signed in between launches.
 - Sync recent listening history and resume playback across Musicat devices.
@@ -74,6 +74,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Search shows YouTube Music matches without waiting for slower SoundCloud results.
 - Search lists only songs from SoundCloud, so its artists, albums and playlists no longer crowd YouTube Music's. Pasted SoundCloud links to artists, sets and likes still open.
 - Search answers sooner while typing, shows a recent search again at once, and pressing Enter no longer asks for the same results twice.
+- Search from the Search tab and return to the genre browser directly from results.
+- SoundCloud songs show a logo beside the title, and song subtitles show the artist credits.
 - Unknown tracks are always checked with Musicat to keep music videos out of automatic queues, so the setting is gone.
 - Musicat deletes the sign-ins, downloads and cached songs that Spotify, Apple Music, Tidal, Deezer, Jellyfin, Plex and Subsonic left on this device, including downloaded audio files. Settings → Storage shows any folder it could not delete.
 - Pressing Enter opens full results immediately when quick search has finished.
@@ -81,7 +83,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep YouTube Music, SoundCloud and local files as music sources and remove internet radio stations.
 - Single-word searches return results faster in large music libraries.
 - Quick search shows fewer repeat recordings and a wider mix of albums when you search for an artist.
-- The taller search bar stays centered in the window as you switch tabs, with its icon and text on the left.
 - Settings previews show the current song or the last song you played.
 - Open pages from compact sidebar covers and start playback from their menus.
 - The playlist editor gives the name and description more room beside the cover.
