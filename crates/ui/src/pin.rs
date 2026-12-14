@@ -274,8 +274,13 @@ impl Render for DraggedPin {
         let badge = match (self.discards(), more) {
             (true, _) => Some("icons/trash-2.svg"),
             (false, Some(_)) => Some("icons/copy.svg"),
+            // The origin arrives with the pins carried at drag start, not with the row's pin.
             (false, None) => self
-                .pin
+                .group
+                .borrow()
+                .as_ref()
+                .and_then(|pins| pins.first())
+                .unwrap_or(&self.pin)
                 .origin
                 .as_ref()
                 .map(|_| match window.modifiers().shift {
