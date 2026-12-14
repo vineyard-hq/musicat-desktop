@@ -27,7 +27,6 @@ common-server-address = Адрес сервера
 common-api-key = API-ключ
 common-not-now = Не сейчас
 common-not-connected = Не подключено
-common-sonora = Sonora
 common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = Варианты: { $name }

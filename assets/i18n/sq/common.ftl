@@ -27,7 +27,6 @@ common-server-address = Adresa e serverit
 common-api-key = Çelësi API
 common-not-now = Jo tani
 common-not-connected = E palidhur
-common-sonora = Sonora
 common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = Variantet e { $name }

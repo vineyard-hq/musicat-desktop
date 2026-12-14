@@ -4,9 +4,9 @@
   # CI builds the `stable` and `nightly` branches and every push to main for Linux and Apple
   # silicon macOS and pushes the result here, so the package downloads instead of compiling.
   nixConfig = {
-    extra-substituters = [ "https://sonora.cachix.org" ];
+    extra-substituters = [ "https://musicat.cachix.org" ];
     extra-trusted-public-keys = [
-      "sonora.cachix.org-1:qbPeDsvZPbwUWHpQS5Oe0bjz5oHAVscHem+MCzwrc9Q="
+      "musicat.cachix.org-1:w55clEayKcILuKYz12RnV6yiL/9q7SJn9Kti6WH6qW4="
     ];
   };
 

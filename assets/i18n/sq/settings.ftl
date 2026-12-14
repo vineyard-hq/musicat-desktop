@@ -201,7 +201,6 @@ settings-discord = Shfaq në Discord
 settings-discord-detail = Vendos këngën që po luan në profilin tënd Discord
 settings-discord-name = Emri i statusit
 settings-discord-name-detail = Si quhet statusi pas “Duke dëgjuar” që shohin miqtë
-settings-discord-name-provider = Ofruesi
 settings-discord-name-music = Muzikë
 settings-discord-name-title = Titulli
 settings-discord-name-artist = Artisti

@@ -31,7 +31,6 @@ login-cookie-step-note = Vlož celou hodnotu včetně SAPISID a __Secure-3PAPISI
 login-cookie-header-title = Vlož své cookies { $provider } a dokonči přihlášení
 login-guest-title = Režim hosta
 login-guest-use = Použít režim hosta
-login-usage-consent = Pomoz nám odhadnout, kolik lidí používá Musicat.
 login-device-code = Zadej tento kód na { $url }
 login-quick-connect = Přihlásit se přes Quick Connect
 login-username-hint = Uživatelské jméno

@@ -31,7 +31,6 @@ login-cookie-step-note = Вставте значення повністю: па�
 login-cookie-header-title = Вставте cookie { $provider }, щоб завершити вхід
 login-guest-title = Гостьовий режим
 login-guest-use = Відкрити гостьовий режим
-login-usage-consent = Допоможіть нам оцінити, скільки людей користується Musicat.
 login-device-code = Введіть цей код на { $url }
 login-quick-connect = Увійти через Quick Connect
 login-username-hint = Ім'я користувача

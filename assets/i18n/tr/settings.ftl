@@ -200,7 +200,6 @@ settings-discord = Discord'da göster
 settings-discord-detail = Dinlediğin parçayı Discord profilinde göster
 settings-discord-name = Durum adı
 settings-discord-name-detail = Arkadaşlarının gördüğü "Dinliyor" ifadesinden sonra durumun adı
-settings-discord-name-provider = Servis
 settings-discord-name-music = Müzik
 settings-discord-name-title = Başlık
 settings-discord-name-artist = Sanatçı

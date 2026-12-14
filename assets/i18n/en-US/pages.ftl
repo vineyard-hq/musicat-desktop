@@ -45,7 +45,6 @@ login-cookie-step-note = Make sure to paste the whole value, including SAPISID a
 login-cookie-header-title = Paste your { $provider } cookies to finish signing in
 login-guest-title = Guest mode
 login-guest-use = Use Guest mode
-login-usage-consent = Help us estimate how many people use Musicat.
 login-device-code = Enter this code at { $url }
 login-quick-connect = Sign in with Quick Connect
 login-username-hint = Username

@@ -31,7 +31,6 @@ login-cookie-step-note = 请确保粘贴完整值，包括 SAPISID 和 __Secure-
 login-cookie-header-title = 粘贴你的 { $provider } Cookies 以完成登录
 login-guest-title = 访客模式
 login-guest-use = 使用访客模式
-login-usage-consent = 帮助我们估算有多少人使用 Musicat。
 login-device-code = 在 { $url } 输入此代码
 login-quick-connect = 使用快速连接登录
 login-username-hint = 用户名

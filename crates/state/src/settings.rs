@@ -45,26 +45,24 @@ use crate::queue::{QueueKind, Resume, Stub, gap_target};
 use crate::updates::{Channel, updates_itself};
 use crate::{Hit, Outcome, Repeat, Sonora, Toasts, Whence};
 
-/// The small picture on the Discord status's cover. `Provider` is the service the track came
-/// from, `Artist` the track's first artist's picture and `Sonora` the app's icon. Settings saved
-/// before the choice existed read `true` as `Provider` and `false` as `Off`.
+/// The small picture on the Discord status's cover. `Artist` is the track's first artist's
+/// picture and `Sonora` Musicat's icon. Settings saved before the choice existed, and ones that
+/// chose the provider badge since removed, read as `Off`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscordBadge {
     #[default]
     Off,
-    Provider,
     Artist,
     Sonora,
 }
 
 impl DiscordBadge {
-    pub const ALL: [Self; 4] = [Self::Provider, Self::Artist, Self::Sonora, Self::Off];
+    pub const ALL: [Self; 3] = [Self::Artist, Self::Sonora, Self::Off];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Provider => "provider",
             Self::Artist => "artist",
             Self::Sonora => "sonora",
         }
@@ -73,9 +71,8 @@ impl DiscordBadge {
     pub fn key(self) -> &'static str {
         match self {
             Self::Off => "settings-discord-badge-off",
-            Self::Provider => "settings-discord-badge-provider",
             Self::Artist => "settings-discord-badge-artist",
-            Self::Sonora => "common-sonora",
+            Self::Sonora => "common-musicat",
         }
     }
 
@@ -86,29 +83,21 @@ impl DiscordBadge {
 
 impl<'de> Deserialize<'de> for DiscordBadge {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Saved {
-            Toggle(bool),
-            Choice(String),
-        }
-        Ok(match Saved::deserialize(deserializer)? {
-            Saved::Toggle(true) => Self::Provider,
-            Saved::Toggle(false) => Self::Off,
-            Saved::Choice(id) => Self::from_id(&id).unwrap_or_default(),
-        })
+        // an older boolean or a removed choice reads as the default rather than failing the load
+        let saved = serde_json::Value::deserialize(deserializer)?;
+        Ok(saved.as_str().and_then(Self::from_id).unwrap_or_default())
     }
 }
 
-/// What the Discord status calls itself. `Provider` asks the provider the track came from, so
-/// local files say Local Music rather than the provider's own name. `AlbumArtist` is who the
-/// album is credited to, and `ArtistTitle` shows as "Artist - Title".
+/// What the Discord status calls itself. `Sonora` leaves Discord's own name, Musicat, and also
+/// reads the provider name since removed. `AlbumArtist` is who the album is credited to, and
+/// `ArtistTitle` shows as "Artist - Title".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscordName {
     #[default]
+    #[serde(alias = "provider")]
     Sonora,
-    Provider,
     Music,
     Title,
     Artist,
@@ -117,9 +106,8 @@ pub enum DiscordName {
 }
 
 impl DiscordName {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Sonora,
-        Self::Provider,
         Self::Music,
         Self::Title,
         Self::Artist,
@@ -130,7 +118,6 @@ impl DiscordName {
     pub fn id(self) -> &'static str {
         match self {
             Self::Sonora => "sonora",
-            Self::Provider => "provider",
             Self::Music => "music",
             Self::Title => "title",
             Self::Artist => "artist",
@@ -139,10 +126,25 @@ impl DiscordName {
         }
     }
 
+    /// Whether this name is read off the track, so hidden details must not send it.
+    pub fn names_track(self) -> bool {
+        match self {
+            Self::Sonora | Self::Music => false,
+            Self::Title | Self::Artist | Self::AlbumArtist | Self::ArtistTitle => true,
+        }
+    }
+
+    /// The name hidden details leave: a name read off the track says Music instead.
+    pub fn shown(self, hidden: bool) -> Self {
+        match hidden && self.names_track() {
+            true => Self::Music,
+            false => self,
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
-            Self::Sonora => "common-sonora",
-            Self::Provider => "settings-discord-name-provider",
+            Self::Sonora => "common-musicat",
             Self::Music => "settings-discord-name-music",
             Self::Title => "settings-discord-name-title",
             Self::Artist => "settings-discord-name-artist",
@@ -544,7 +546,6 @@ struct Values {
     discord_without_details: bool,
     /// Whether the Discord status names the album on the line under the artist.
     discord_show_album: bool,
-    discord_sonora_button: bool,
     discord_provider_button: bool,
     artwork_for_local_files: bool,
     discord_upload_covers: bool,
@@ -937,12 +938,11 @@ impl Default for Values {
             equalizer_treble: 0.,
             youtube_cast: true,
             discord_presence: false,
-            discord_name: DiscordName::Provider,
+            discord_name: DiscordName::Sonora,
             discord_show_paused: false,
             discord_badge: DiscordBadge::Off,
             discord_without_details: false,
             discord_show_album: true,
-            discord_sonora_button: false,
             discord_provider_button: true,
             // finding a cover by name sends the track's title and artist to Deezer, iTunes and
             // MusicBrainz, and an upload sends the cover to a server, so both wait for the
@@ -1513,11 +1513,6 @@ impl AppSettings {
     /// Whether the Discord status names the album on the line under the artist.
     pub fn discord_show_album(&self) -> bool {
         self.values.discord_show_album
-    }
-
-    /// Whether the Discord status carries a button that opens the Sonora project page.
-    pub fn discord_sonora_button(&self) -> bool {
-        self.values.discord_sonora_button
     }
 
     /// Whether the Discord status carries a button that opens the track on its provider.
@@ -2270,11 +2265,6 @@ impl AppSettings {
 
     pub fn set_discord_show_album(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.values.discord_show_album = enabled;
-        self.schedule_save(cx);
-    }
-
-    pub fn set_discord_sonora_button(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.values.discord_sonora_button = enabled;
         self.schedule_save(cx);
     }
 

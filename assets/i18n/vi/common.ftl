@@ -27,7 +27,6 @@ common-server-address = Địa chỉ máy chủ
 common-api-key = Khóa API
 common-not-now = Để sau
 common-not-connected = Chưa kết nối
-common-sonora = Sonora
 common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = Các biến thể của { $name }

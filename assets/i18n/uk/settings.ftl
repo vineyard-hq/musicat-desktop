@@ -202,7 +202,6 @@ settings-discord = Показувати в Discord
 settings-discord-detail = Показує трек, який ви слухаєте, у вашому профілі Discord
 settings-discord-name = Назва статусу
 settings-discord-name-detail = Як зветься статус після «Слухає», який бачать друзі
-settings-discord-name-provider = Сервіс
 settings-discord-name-music = Музика
 settings-discord-name-title = Назва
 settings-discord-name-artist = Виконавець

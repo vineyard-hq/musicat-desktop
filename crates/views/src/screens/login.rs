@@ -14,12 +14,10 @@ use music::{AccountChoices, SignIn, SignInPrompt};
 
 use crate::shared::row_button::RowButton as _;
 use crate::shared::sign_in::SignInChoice as _;
-use state::{ProviderInfo, Session, SessionState, Sonora, Usage};
+use state::{ProviderInfo, Session, SessionState};
 use ui::ActiveTheme as _;
 use ui::Label;
-use ui::{
-    Button, Checkbox, Input, LEADING, Lattice, Modal, Scrollbar, Scroller, Separator, Text, mix,
-};
+use ui::{Button, Input, LEADING, Lattice, Modal, Scrollbar, Scroller, Separator, Text, mix};
 
 /// How wide the sign-in card stands.
 const CARD: Pixels = px(400.);
@@ -58,7 +56,6 @@ const POOLS: [(f32, f32, f32, f32); 3] = [
 
 pub struct LoginView {
     session: Entity<Session>,
-    usage: Entity<Usage>,
     secret: Entity<Input>,
     manual_secret: Option<(&'static str, &'static str)>,
     /// The provider whose sign-in methods are up in a dialog, with its name.
@@ -80,11 +77,8 @@ pub struct LoginView {
 impl LoginView {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
-        let usage = Sonora::global(cx).usage.clone();
-        cx.observe(&usage, |_, _, cx| cx.notify()).detach();
         Self {
             session,
-            usage,
             secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
             manual_secret: None,
             choosing: None,
@@ -99,24 +93,7 @@ impl LoginView {
         }
     }
 
-    fn acted(&self, cx: &mut Context<Self>) {
-        self.usage.update(cx, |usage, cx| usage.report(cx));
-    }
-
-    fn consent(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let checked = self.usage.read(cx).consented();
-        Checkbox::new("usage-consent", checked)
-            .label(t!("login-usage-consent"))
-            .max_w(CARD)
-            .text_color(cx.theme().muted_foreground)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.usage
-                    .update(cx, |usage, cx| usage.consent(!checked, cx));
-            }))
-    }
-
     fn abandon(&mut self, cx: &mut Context<Self>) {
-        self.acted(cx);
         self.clear_secret(cx);
         self.session
             .update(cx, |session, cx| session.cancel_sign_in(cx));
@@ -128,14 +105,12 @@ impl LoginView {
     }
 
     fn start(&mut self, slug: &'static str, method: SignIn, cx: &mut Context<Self>) {
-        self.acted(cx);
         self.manual_secret = None;
         self.session
             .update(cx, |session, cx| session.sign_in(slug, method, cx));
     }
 
     fn start_manual(&mut self, slug: &'static str, provider: &'static str, cx: &mut Context<Self>) {
-        self.acted(cx);
         self.manual_secret = Some((slug, provider));
         let hint = CookiePrompt::hint(slug);
         self.secret.update(cx, |input, cx| input.set_hint(hint, cx));
@@ -148,7 +123,6 @@ impl LoginView {
         if text.trim().is_empty() {
             return;
         }
-        self.acted(cx);
         self.clear_secret(cx);
         self.session
             .update(cx, |session, cx| session.submit_input(text, cx));
@@ -176,7 +150,6 @@ impl LoginView {
             [method] if buttons == 1 => self.start(slug, method.clone(), cx),
             [] => {}
             _ => {
-                self.acted(cx);
                 self.choosing = Some((slug, info.name));
                 cx.notify();
             }
@@ -346,7 +319,6 @@ impl LoginView {
             .w_full()
             .disabled(pending)
             .on_click(cx.listener(|this, _, _, cx| {
-                this.acted(cx);
                 match this.session.read(cx).local_paths().is_empty() {
                     true => crate::shared::local::choose_offline_folder(|_| {}, cx),
                     false => this.session.update(cx, |session, cx| session.use_local(cx)),
@@ -497,7 +469,6 @@ impl LoginView {
     fn account_modal(&self, accounts: AccountChoices, cx: &mut Context<Self>) -> impl IntoElement {
         AccountPicker::new(accounts)
             .on_pick(cx.listener(|this, id: &SharedString, _, cx| {
-                this.acted(cx);
                 let id = id.to_string();
                 this.session
                     .update(cx, |session, cx| session.submit_input(id, cx));
@@ -583,7 +554,6 @@ impl Render for LoginView {
         let failure = providers.iter().find_map(|info| info.error.clone());
 
         let theme = *cx.theme();
-        let asking = self.usage.read(cx).asking();
         let lamp = match self.hovered {
             Some(slug) => ProviderMark::of(slug).brand(cx),
             None => self.lamp,
@@ -602,7 +572,8 @@ impl Render for LoginView {
         };
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let radius = crate::chrome::window_radius(Sonora::global(cx).settings.read(cx), cx, window);
+        let radius =
+            crate::chrome::window_radius(state::Sonora::global(cx).settings.read(cx), cx, window);
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let radius: Option<Pixels> = None;
 
@@ -670,10 +641,7 @@ impl Render for LoginView {
                     .size_full()
                     .p(theme.metrics.pad)
                     .pt(theme.metrics.title_bar)
-                    .child(card)
-                    .when(asking, |this| {
-                        this.child(div().flex_none().child(self.consent(cx)))
-                    }),
+                    .child(card),
             )
             .when_some(manual_secret, |this, (slug, provider)| {
                 this.child(self.secret_prompt(slug, provider, cx).into_any_element())

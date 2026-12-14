@@ -31,7 +31,6 @@ login-cookie-step-note = Hãy dán toàn bộ giá trị, bao gồm cả SAPISID
 login-cookie-header-title = Dán cookie { $provider } để hoàn tất đăng nhập
 login-guest-title = Chế độ khách
 login-guest-use = Dùng chế độ khách
-login-usage-consent = Giúp chúng tôi ước tính số người dùng Musicat.
 login-device-code = Nhập mã này tại { $url }
 login-quick-connect = Đăng nhập bằng Quick Connect
 login-username-hint = Tên người dùng

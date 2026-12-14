@@ -200,7 +200,6 @@ settings-discord = Discord に表示
 settings-discord-detail = 再生中の曲を Discord のプロフィールに表示する
 settings-discord-name = ステータス名
 settings-discord-name-detail = フレンドに見える「再生中」の後に続くステータスの名前
-settings-discord-name-provider = サービス
 settings-discord-name-music = 音楽
 settings-discord-name-title = タイトル
 settings-discord-name-artist = アーティスト

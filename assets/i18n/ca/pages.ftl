@@ -31,7 +31,6 @@ login-cookie-step-note = Assegura't d'enganxar el valor sencer, inclosos SAPISID
 login-cookie-header-title = Enganxa les galetes de { $provider } per acabar d'iniciar la sessió
 login-guest-title = Mode de convidat
 login-guest-use = Fes servir el mode de convidat
-login-usage-consent = Ajuda'ns a estimar quantes persones fan servir Musicat.
 login-device-code = Introdueix aquest codi a { $url }
 login-quick-connect = Inicia la sessió amb Quick Connect
 login-username-hint = Nom d'usuari
