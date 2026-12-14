@@ -77,6 +77,8 @@ impl Client {
                 .user_agent(USER_AGENT)
                 .timeout(REQUEST_TIMEOUT)
                 .connect_timeout(CONNECT_TIMEOUT)
+                // a picture is compressed already, and an inflated reply could outgrow memory
+                .no_gzip()
                 .build()
                 .unwrap_or_default(),
             handle: handle.clone(),
