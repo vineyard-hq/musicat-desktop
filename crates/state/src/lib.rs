@@ -110,9 +110,9 @@ pub use search::{AlbumHit, Answer, ArtistHit, Hit, Kind, PlaylistHit, Search, Se
 pub use session::{Failure, Outside, ProviderInfo, Session, SessionEvent, SessionState, Source};
 pub use settings::{
     AppSettings, DiscordBadge, DiscordName, FilterValue, FullscreenControlsAutohide,
-    LYRICS_SOURCES, MUSICAT_SOURCE, PageWidth, PlayerBarIsland, PlayerBarLayout, Reloaded,
-    RomanizationScripts, SYSTEM_FONT, SideTab, ThemeFamily, ThemeOffer, ThemeVariant,
-    VisualizerScreens, YOUTUBE_SOURCE, equalizer_profile_label, remember_window, window_placement,
+    MUSICAT_SOURCE, PageWidth, PlayerBarIsland, PlayerBarLayout, Reloaded, RomanizationScripts,
+    SYSTEM_FONT, SideTab, ThemeFamily, ThemeOffer, ThemeVariant, VisualizerScreens, YOUTUBE_SOURCE,
+    equalizer_profile_label, remember_window, window_placement,
 };
 pub use signal::{Change, Equalizing, FLOAT_BITS, Following, Signal, SignalPath};
 pub use song::{SongDetail, SongPageChanged};
@@ -665,7 +665,7 @@ pub fn init(
         let mut settings = AppSettings::load(database.clone());
         settings.watch_files(cx);
         settings.report_broken(cx);
-        settings.save_state_on_quit(cx);
+        settings.save_settings_on_quit(cx);
         settings
     });
     let session = cx.new(|cx| {

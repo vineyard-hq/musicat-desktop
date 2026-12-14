@@ -6,7 +6,7 @@
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, Render, SharedString, Window, div};
+use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
 use i18n::t;
 use router::{Destination, navigate};
 use state::{AppSettings, Item, Sonora};
@@ -26,6 +26,7 @@ const GAP: f32 = 1.5;
 
 pub(crate) struct CustomizeView {
     settings: Entity<AppSettings>,
+    scroll: ScrollHandle,
 }
 
 impl CustomizeView {
@@ -35,7 +36,16 @@ impl CustomizeView {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
-        Self { settings }
+        Self {
+            settings,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// Starts the layout editor at its first row when reopened.
+    pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
+        self.scroll.set_offset(gpui::Point::default());
+        cx.notify();
     }
 
     /// One item waiting on the page, captioned with its name, which a drag takes into the slot
@@ -114,6 +124,7 @@ impl Render for CustomizeView {
             .aria_label(t!("panels-title"))
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
             .items_center()

@@ -24,6 +24,13 @@ pub(crate) struct UserView {
 }
 
 impl UserView {
+    /// Starts the page at the top when navigation returns to it.
+    pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
+        self.scrollbar
+            .update(cx, |bar, _| bar.place(gpui::Pixels::ZERO));
+        cx.notify();
+    }
+
     pub(crate) fn new(
         profile: Entity<Profile>,
         playback: Entity<Playback>,

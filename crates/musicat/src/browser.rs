@@ -29,6 +29,7 @@ pub struct BrowserProvider {
     pages: fn() -> Pages,
     /// A fresh public catalog session for each account that restores or signs in.
     catalog: Catalog,
+    soundcloud_search: Arc<AtomicBool>,
     /// A fresh account-scoped guest playback engine for online or offline playback.
     playback: Playback,
     /// The newest sign-in, shared with [`MusicProvider::abandon`] so a cancel and the keeping
@@ -137,12 +138,19 @@ impl BrowserProvider {
             config,
             pages,
             catalog,
+            soundcloud_search: Arc::new(AtomicBool::new(true)),
             playback,
             pending: Mutex::default(),
             active: Mutex::default(),
             library_sync: AtomicBool::new(false),
             covers: CoverSlot::default(),
         }
+    }
+
+    /// Shares the desktop's search preference with existing and future Musicat sessions.
+    pub fn with_soundcloud_search(mut self, include: Arc<AtomicBool>) -> Self {
+        self.soundcloud_search = include;
+        self
     }
 
     fn pending(&self) -> MutexGuard<'_, Pending> {
@@ -175,6 +183,7 @@ impl BrowserProvider {
             (self.catalog)(),
             playback,
             covers,
+            self.soundcloud_search.clone(),
         )
     }
 

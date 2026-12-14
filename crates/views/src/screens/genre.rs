@@ -36,6 +36,13 @@ pub(crate) struct GenreView {
 }
 
 impl GenreView {
+    /// Starts the page at the top when navigation returns to it.
+    pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
+        self.scrollbar
+            .update(cx, |bar, _| bar.place(gpui::Pixels::ZERO));
+        cx.notify();
+    }
+
     pub(crate) fn new(
         detail: Entity<GenreDetails>,
         playback: Entity<Playback>,

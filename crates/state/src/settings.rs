@@ -390,7 +390,7 @@ const DEFAULT_STARTUP: &str = "home";
 pub const SYSTEM_FONT: &str = "auto";
 /// Every lyrics source Musicat knows by the name its provider reports, in the order a fresh
 /// install prefers them.
-pub const LYRICS_SOURCES: [&str; 7] = [
+const LYRICS_SOURCES: [&str; 7] = [
     LOCAL,
     "Musicat",
     "YouTube Music",
@@ -490,11 +490,13 @@ fn read_picks<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Picked>
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Values {
-    /// The provider to select on startup. Omit to restore the last-used provider.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
+    /// Keeps the old override for older clients, while this client restores the last-used provider.
+    #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
+    legacy_startup_provider: Option<String>,
     /// Whether listening history and queue continuation sync across devices through Musicat.
     playback_sync: bool,
+    /// Whether ordinary catalog searches include SoundCloud.
+    include_soundcloud: bool,
     normalisation: bool,
     gapless: bool,
     sponsorblock: bool,
@@ -918,8 +920,9 @@ enum SettingsSave {
 impl Default for Values {
     fn default() -> Self {
         Self {
-            provider: None,
+            legacy_startup_provider: None,
             playback_sync: true,
+            include_soundcloud: true,
             normalisation: false,
             gapless: true,
             sponsorblock: false,
@@ -1079,7 +1082,7 @@ impl Default for StateValues {
             sidebar_right_width: DEFAULT_SIDEBAR_RIGHT_WIDTH,
             sidebar_right_open: false,
             sidebar_right_tab: SideTab::Queue,
-            fullscreen_tab: Some(SideTab::Lyrics),
+            fullscreen_tab: None,
             shuffle: false,
             repeat: Repeat::Off,
             radio: true,
@@ -1367,7 +1370,7 @@ impl AppSettings {
             }
         };
 
-        let state = match store.load() {
+        let mut state = match store.load() {
             Ok(Some(saved)) => saved,
             Ok(None) => StateValues::default(),
             Err(error) => {
@@ -1375,6 +1378,13 @@ impl AppSettings {
                 StateValues::default()
             }
         };
+        // Lyrics may stay open across moves in the current run, but never reopen on launch.
+        if state.sidebar_right_tab == SideTab::Lyrics {
+            state.sidebar_right_open = false;
+        }
+        if state.fullscreen_tab == Some(SideTab::Lyrics) {
+            state.fullscreen_tab = None;
+        }
         let themes = themes::load(&themes_path(&path), &[]).themes;
         let families = themes::catalog(&themes);
 
@@ -1430,6 +1440,12 @@ impl AppSettings {
 
     pub fn skip_ai_music(&self) -> bool {
         self.values.skip_ai_music
+    }
+
+    /// Whether ordinary catalog searches include SoundCloud. An unreadable or broken settings
+    /// file may contain an opt-out, so the catalog stays off until the file can be read again.
+    pub fn include_soundcloud(&self) -> bool {
+        self.writable && self.values.include_soundcloud
     }
 
     /// Whether music videos are allowed in autoplay, radio and other automatic queues.
@@ -1600,17 +1616,6 @@ impl AppSettings {
             .into_iter()
             .filter(|name| self.lyrics_provider_enabled(name))
             .collect()
-    }
-
-    /// Moves an enabled source into `gap`, counted between the enabled sources from 0 before the
-    /// first to their count after the last. Disabled sources keep their place.
-    pub fn place_lyrics_provider(&mut self, provider: &str, gap: usize, cx: &mut Context<Self>) {
-        let mut order = self.lyrics_provider_priority();
-        if !place_lyrics_provider(&mut order, &self.values.lyrics_providers, provider, gap) {
-            return;
-        }
-        self.values.lyrics_provider_priority = order;
-        self.schedule_save(cx);
     }
 
     /// Whether lyrics timed word by word are shown ahead of any others, whatever their source.
@@ -1787,15 +1792,7 @@ impl AppSettings {
     }
 
     pub fn provider(&self) -> &str {
-        self.values
-            .provider
-            .as_deref()
-            .unwrap_or(&self.state.provider)
-    }
-
-    /// The provider explicitly selected for startup, or `None` to restore the last-used provider.
-    pub fn startup_provider(&self) -> Option<&str> {
-        self.values.provider.as_deref()
+        &self.state.provider
     }
 
     pub fn local_folders(&self) -> &[PathBuf] {
@@ -2173,6 +2170,23 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    /// Applies the catalog choice and attempts to persist it before returning to the settings UI.
+    pub fn set_include_soundcloud(&mut self, include: bool, cx: &mut Context<Self>) {
+        if !self.writable {
+            Toasts::show(Outcome::Failed, "toast-settings-save-failed", cx);
+            return;
+        }
+        if self.values.include_soundcloud == include {
+            return;
+        }
+        self.values.include_soundcloud = include;
+        if let SettingsSave::Retry(error) = self.save_now(cx) {
+            self.give_up(error, cx);
+            self.save_quietly(cx);
+        }
+        cx.notify();
+    }
+
     /// Sets whether music videos are allowed in automatic queues and persists the preference.
     pub fn set_include_music_videos(&mut self, include: bool, cx: &mut Context<Self>) {
         if self.values.include_music_videos == include {
@@ -2334,15 +2348,6 @@ impl AppSettings {
 
     pub fn set_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
         self.values.stream_quality = quality.id().to_owned();
-        self.schedule_save(cx);
-    }
-
-    pub fn set_lyrics_provider(&mut self, provider: &str, enabled: bool, cx: &mut Context<Self>) {
-        self.values.lyrics_providers.retain(|name| name != provider);
-        if enabled {
-            self.values.lyrics_providers.push(provider.to_owned());
-        }
-        self.values.lyrics_providers.sort();
         self.schedule_save(cx);
     }
 
@@ -2936,16 +2941,6 @@ impl AppSettings {
         self.schedule_state_save(cx);
     }
 
-    /// Selects a provider for startup, or clears the preference to restore the last-used provider.
-    pub fn set_startup_provider(&mut self, provider: Option<&str>, cx: &mut Context<Self>) {
-        let provider = provider.map(str::to_owned);
-        if self.values.provider == provider {
-            return;
-        }
-        self.values.provider = provider;
-        self.schedule_save(cx);
-    }
-
     /// Selects a built-in theme by its `ThemeKind` id or a theme file by its variant id, and
     /// remembers a variant as the one its family opens on next time.
     pub fn set_theme(&mut self, theme: impl Into<String>, cx: &mut Context<Self>) {
@@ -3241,10 +3236,14 @@ impl AppSettings {
         self.store.clone()
     }
 
-    /// Writes any runtime state not yet on disk before the app exits, waiting for a write
-    /// already under way.
-    pub fn save_state_on_quit(&mut self, cx: &mut Context<Self>) {
-        cx.on_app_quit(|this, _| {
+    /// Flushes pending preferences and runtime state before the app exits.
+    pub fn save_settings_on_quit(&mut self, cx: &mut Context<Self>) {
+        cx.on_app_quit(|this, cx| {
+            if this.save.take().is_some()
+                && let SettingsSave::Retry(error) = this.save_now(cx)
+            {
+                log::error!("settings: cannot save preferences on quit: {error}");
+            }
             this.save_state = None;
             this.save_position = None;
             if this.state_changed {
@@ -4149,41 +4148,6 @@ fn lyrics_priority(saved: &[String]) -> Vec<String> {
     order
 }
 
-/// The positions in `order` that hold an enabled source.
-fn enabled_slots(order: &[String], enabled: &[String]) -> Vec<usize> {
-    (0..order.len())
-        .filter(|index| enabled.contains(&order[*index]))
-        .collect()
-}
-
-/// Moves `provider` into a gap between the enabled sources and writes them back into the slots
-/// they held, so disabled sources stay where they were. Returns whether anything moved.
-fn place_lyrics_provider(
-    order: &mut [String],
-    enabled: &[String],
-    provider: &str,
-    gap: usize,
-) -> bool {
-    let slots = enabled_slots(order, enabled);
-    let mut visible: Vec<String> = slots.iter().map(|index| order[*index].clone()).collect();
-    let Some(from) = visible.iter().position(|name| name == provider) else {
-        return false;
-    };
-    let to = match gap > from {
-        true => gap - 1,
-        false => gap,
-    };
-    if to == from || to >= visible.len() {
-        return false;
-    }
-    let moved = visible.remove(from);
-    visible.insert(to, moved);
-    for (index, name) in slots.into_iter().zip(visible) {
-        order[index] = name;
-    }
-    true
-}
-
 /// Returns the installation's retained anonymous sync device UUID, generating a random UUID v4
 /// when missing or invalid and reporting whether a new id was created.
 fn ensure_sync_device_id(slot: &mut Option<String>) -> (String, bool) {
@@ -4263,6 +4227,45 @@ mod tests {
     }
 
     #[test]
+    fn soundcloud_search_defaults_on_for_older_settings_and_keeps_an_explicit_off() {
+        let original: Values = serde_json::from_str("{}").unwrap();
+        assert!(original.include_soundcloud);
+        let updated = Values {
+            include_soundcloud: false,
+            ..original
+        };
+        let saved = serde_json::to_vec(&updated).unwrap();
+        let reloaded: Values = serde_json::from_slice(&saved).unwrap();
+        assert!(!reloaded.include_soundcloud);
+    }
+
+    #[test]
+    fn unreadable_settings_do_not_enable_soundcloud_search() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let store = || StateStore::new(Database::at(root.path().join("state.sqlite")));
+        assert!(AppSettings::load_from(path.clone(), store()).include_soundcloud());
+        fs::write(&path, b"{malformed").unwrap();
+        assert!(!AppSettings::load_from(path.clone(), store()).include_soundcloud());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!AppSettings::load_from(path, store()).include_soundcloud());
+    }
+
+    #[test]
+    fn an_old_startup_override_does_not_replace_the_last_used_provider() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        fs::write(&path, r#"{"provider":"old-startup-override"}"#).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut settings = AppSettings::load_from(path, store);
+        settings.state.provider = "last-used".to_owned();
+        assert_eq!(settings.provider(), "last-used");
+        let saved = serde_json::to_value(&settings.values).unwrap();
+        assert_eq!(saved["provider"], "old-startup-override");
+    }
+
+    #[test]
     fn page_width_defaults_to_centered_when_no_setting_is_stored() {
         let values: Values = serde_json::from_str("{}").unwrap();
         assert_eq!(
@@ -4338,58 +4341,38 @@ mod tests {
     }
 
     #[test]
+    fn saving_settings_preserves_lyrics_source_opt_outs() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"lyrics_providers":["YouTube Music","Kugou"],"lyrics_provider_priority":["Kugou","YouTube Music"],"musicat_lyrics_offered":true}"#,
+        )
+        .unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(path, store);
+        assert!(!settings.lyrics_provider_enabled("LrcLib"));
+        assert!(!settings.lyrics_provider_enabled("Musicat"));
+        assert_eq!(
+            settings.enabled_lyrics_provider_priority(),
+            ["Kugou", "YouTube Music"]
+        );
+        let saved: Values =
+            serde_json::from_slice(&serde_json::to_vec(&settings.values).unwrap()).unwrap();
+        assert_eq!(saved.lyrics_providers, settings.values.lyrics_providers);
+        assert_eq!(
+            saved.lyrics_provider_priority,
+            settings.values.lyrics_provider_priority
+        );
+    }
+
+    #[test]
     fn lyrics_priority_ignores_unknown_and_duplicate_sources_and_appends_missing_ones() {
         let order = lyrics_priority(&["LrcLib".into(), "unknown".into(), "LrcLib".into()]);
         assert_eq!(order[0], "LrcLib");
         assert_eq!(order.len(), LYRICS_SOURCES.len());
         assert!(!order.iter().any(|name| name == "unknown"));
         assert_eq!(order.iter().filter(|name| *name == "LrcLib").count(), 1);
-    }
-
-    #[test]
-    fn dropping_lyrics_sources_lands_in_the_gap_and_preserves_disabled_slots() {
-        let mut order = vec![
-            "Spotify".into(),
-            "YouTube Music".into(),
-            "LrcLib".into(),
-            "Apple Music".into(),
-        ];
-        let enabled = vec!["Spotify".into(), "LrcLib".into(), "Apple Music".into()];
-        assert!(place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "Apple Music",
-            0
-        ));
-        assert_eq!(
-            order,
-            vec!["Apple Music", "YouTube Music", "Spotify", "LrcLib"]
-        );
-        assert!(place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "Apple Music",
-            3
-        ));
-        assert_eq!(
-            order,
-            vec!["Spotify", "YouTube Music", "LrcLib", "Apple Music"]
-        );
-        assert!(place_lyrics_provider(&mut order, &enabled, "Spotify", 2));
-        assert_eq!(
-            order,
-            vec!["LrcLib", "YouTube Music", "Spotify", "Apple Music"]
-        );
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 1));
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 2));
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 9));
-        assert!(!place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "YouTube Music",
-            0
-        ));
-        assert!(!place_lyrics_provider(&mut order, &[], "Spotify", 0));
     }
 
     fn resume(provider: &str, playing: &str, position: f32) -> Resume {
@@ -4893,6 +4876,30 @@ mod tests {
         assert_eq!(loaded.provider, "youtube");
         assert!(loaded.sidebar_right_open);
         assert_eq!(loaded.pinned.len(), 1);
+    }
+
+    #[test]
+    fn launch_closes_saved_lyrics_but_restores_other_panels() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let database = Database::at(root.path().join("state.sqlite"));
+        for tab in [SideTab::Lyrics, SideTab::Queue] {
+            let store = StateStore::new(database.clone());
+            store
+                .save(&StateValues {
+                    sidebar_right_open: true,
+                    sidebar_right_tab: tab,
+                    fullscreen_tab: Some(tab),
+                    ..StateValues::default()
+                })
+                .unwrap();
+            let settings = AppSettings::load_from(path.clone(), store);
+            assert_eq!(settings.sidebar_right_open(), tab == SideTab::Queue);
+            assert_eq!(
+                settings.fullscreen_tab(),
+                (tab == SideTab::Queue).then_some(tab)
+            );
+        }
     }
 
     fn ids(pinned: &[Held]) -> Vec<&str> {

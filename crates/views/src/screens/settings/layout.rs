@@ -18,15 +18,17 @@ const COLUMN: Pixels = px(760.);
 /// a revealed setting stops.
 const FADE_TAIL: Pixels = px(16.);
 /// How wide the dialog grows at most, in covers.
-const DIALOG_WIDTH: f32 = 7.5;
+const DIALOG_WIDTH: f32 = 8.6;
 /// How tall the dialog grows at most, in covers.
-const DIALOG_HEIGHT: f32 = 5.4;
+const DIALOG_HEIGHT: f32 = 6.2;
 /// How wide the dialog's own border is, which its inside stands within.
 const FRAME_EDGE: Pixels = px(1.);
 /// How wide the line is that parts the categories from the pages, the pane's one-pixel border.
 const EDGE: Pixels = px(1.);
 /// How wide the sidebar of categories stands beside the pages, in list rows.
-const NAV_COLUMN: f32 = 3.75;
+const NAV_COLUMN: f32 = 4.6;
+/// The narrowest named sidebar before switching to the icon rail, in list rows.
+const NAV_MINIMUM: f32 = 3.75;
 
 /// How the dialog shows its categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +59,11 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    /// Keeps the larger settings dialog clear of the window edges.
+    pub(crate) fn window_inset(metrics: &Metrics) -> Pixels {
+        metrics.pad * 2.
+    }
+
     /// The places for the dialog over the window as it is now.
     pub(crate) fn of(window: &Window, cx: &App) -> Self {
         let viewport = size(Chrome::window_width(window), window.viewport_size().height);
@@ -69,7 +76,7 @@ impl Layout {
     /// the pages beside it keep a roomy column, and a rail of icons otherwise. The content
     /// column is as wide as the pane leaves after its margins, up to `COLUMN`.
     pub(crate) fn fit(viewport: Size<Pixels>, metrics: &Metrics) -> Self {
-        let room = metrics.inset * 2.;
+        let room = Self::window_inset(metrics) * 2.;
         let width = (viewport.width - room)
             .min(metrics.cover * DIALOG_WIDTH)
             .max(Pixels::ZERO);
@@ -77,16 +84,21 @@ impl Layout {
             .min(metrics.cover * DIALOG_HEIGHT)
             .max(Pixels::ZERO);
         let dialog = size(width, height);
-        let column = Self::with(dialog, Nav::Column, metrics.list_row * NAV_COLUMN, metrics);
-        match column.room().fits(Room::Roomy) {
-            true => column,
-            false => Self::with(
+        let available = width - FRAME_EDGE * 2. - EDGE - metrics.inset * 2. - Room::Roomy.least();
+        if available >= metrics.list_row * NAV_MINIMUM {
+            return Self::with(
                 dialog,
-                Nav::Rail,
-                metrics.control + metrics.pad * 2.,
+                Nav::Column,
+                available.min(metrics.list_row * NAV_COLUMN),
                 metrics,
-            ),
+            );
         }
+        Self::with(
+            dialog,
+            Nav::Rail,
+            metrics.control + metrics.pad * 2.,
+            metrics,
+        )
     }
 
     /// The places once the categories take `side` of the dialog's inside.
@@ -299,8 +311,11 @@ mod tests {
 
     #[test]
     fn the_first_window_keeps_named_categories_beside_a_roomy_column() {
-        let layout = Layout::fit(FIRST, &Metrics::default());
+        let metrics = Metrics::default();
+        let layout = Layout::fit(FIRST, &metrics);
         assert_eq!(layout.nav, Nav::Column);
+        assert!(layout.side > metrics.list_row * 4.);
+        assert!(layout.dialog.height > FIRST.height - metrics.title_bar - metrics.inset * 2.);
         assert!(layout.room().fits(Room::Roomy), "{layout:?}");
         assert!(fits(&layout), "{layout:?}");
     }

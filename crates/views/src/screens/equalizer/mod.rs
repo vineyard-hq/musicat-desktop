@@ -276,6 +276,8 @@ impl EqualizerView {
         if visible != self.watch.is_some() {
             self.watch = visible.then(|| self.signal.update(cx, |signal, cx| signal.watch(cx)));
             if visible {
+                self.scrollbar
+                    .update(cx, |bar, _| bar.place(gpui::Pixels::ZERO));
                 self.outputs.update(cx, |outputs, cx| outputs.refresh(cx));
             }
         }

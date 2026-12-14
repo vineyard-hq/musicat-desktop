@@ -24,6 +24,7 @@ mod x11_icon;
 use std::path::PathBuf;
 use std::process::{ExitCode, exit};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cli::commands::CommandType;
@@ -135,25 +136,29 @@ fn main() -> ExitCode {
         let youtube = Arc::new(youtube::YouTubeProvider::new());
         let catalog = youtube.clone();
         let playback = youtube.clone();
-        let musicat: Arc<dyn music::MusicProvider> = Arc::new(musicat::BrowserProvider::new(
-            browser,
-            browser_pages,
-            Arc::new(move || {
-                let mut session = catalog.public_session();
-                session.features = session
-                    .features
-                    .with::<dyn music::features::GuestCatalog>(soundcloud::guest());
-                session
-            }),
-            Arc::new(move |account, left, online| {
-                playback.scoped_guest_playback(
-                    music::MUSICAT_ACCOUNT,
-                    account.to_owned(),
-                    left,
-                    online,
-                )
-            }),
-        ));
+        let soundcloud_search = Arc::new(AtomicBool::new(true));
+        let musicat: Arc<dyn music::MusicProvider> = Arc::new(
+            musicat::BrowserProvider::new(
+                browser,
+                browser_pages,
+                Arc::new(move || {
+                    let mut session = catalog.public_session();
+                    session.features = session
+                        .features
+                        .with::<dyn music::features::GuestCatalog>(soundcloud::guest());
+                    session
+                }),
+                Arc::new(move |account, left, online| {
+                    playback.scoped_guest_playback(
+                        music::MUSICAT_ACCOUNT,
+                        account.to_owned(),
+                        left,
+                        online,
+                    )
+                }),
+            )
+            .with_soundcloud_search(soundcloud_search.clone()),
+        );
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![youtube, musicat];
         let local_provider: Arc<dyn music::MusicProvider> = Arc::new(local::LocalProvider::new(
             dirs::cache_dir()
@@ -173,6 +178,12 @@ fn main() -> ExitCode {
             Arc::new(lyric_sources::netease::NetEase::new(lyrics_http)),
         ];
         state::init(cx, io, database, providers, local_provider, lyrics);
+        let settings = Sonora::global(cx).settings.clone();
+        soundcloud_search.store(settings.read(cx).include_soundcloud(), Ordering::Relaxed);
+        cx.observe(&settings, move |settings, cx| {
+            soundcloud_search.store(settings.read(cx).include_soundcloud(), Ordering::Relaxed);
+        })
+        .detach();
         #[cfg(target_os = "windows")]
         state::install_rounded_window_hook(set_corner_preference, cx);
         #[cfg(target_os = "macos")]

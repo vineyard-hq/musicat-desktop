@@ -174,7 +174,7 @@ impl Screen {
 pub enum SettingsPage {
     /// The Musicat account itself: who is signed in, its email, password and log out.
     Account,
-    Providers,
+    Library,
     General,
     Appearance,
     PlayerBar,
@@ -187,9 +187,7 @@ pub enum SettingsPage {
     Scrobbling,
     About,
     Keybinds,
-    LyricsSources,
     MusicFolders,
-    Accounts,
     /// The owner's tools for the library itself, in Studio.
     ManageLibrary,
     /// The owner's uploads into the library, opened from Manage library.
@@ -198,9 +196,9 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     /// Every page, the sections first and the drill-ins after them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 17] = [
         Self::Account,
-        Self::Providers,
+        Self::Library,
         Self::General,
         Self::Appearance,
         Self::PlayerBar,
@@ -214,16 +212,14 @@ impl SettingsPage {
         Self::About,
         Self::Keybinds,
         Self::ManageLibrary,
-        Self::LyricsSources,
         Self::MusicFolders,
-        Self::Accounts,
         Self::Uploads,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Account => "account",
-            Self::Providers => "providers",
+            Self::Library => "library",
             Self::General => "general",
             Self::Appearance => "appearance",
             Self::PlayerBar => "player-bar",
@@ -236,9 +232,7 @@ impl SettingsPage {
             Self::Scrobbling => "scrobbling",
             Self::About => "about",
             Self::Keybinds => "keybinds",
-            Self::LyricsSources => "lyrics-sources",
             Self::MusicFolders => "music-folders",
-            Self::Accounts => "accounts",
             Self::ManageLibrary => "manage-library",
             Self::Uploads => "uploads",
         }
@@ -248,7 +242,7 @@ impl SettingsPage {
     pub fn key(self) -> &'static str {
         match self {
             Self::Account => "settings-page-account",
-            Self::Providers => "settings-page-providers",
+            Self::Library => "settings-group-library",
             Self::General => "settings-page-general",
             Self::Appearance => "settings-page-appearance",
             Self::PlayerBar => "settings-page-player-bar",
@@ -261,9 +255,7 @@ impl SettingsPage {
             Self::Scrobbling => "settings-page-scrobbling",
             Self::About => "settings-page-about",
             Self::Keybinds => "settings-page-keybinds",
-            Self::LyricsSources => "settings-lyrics-sources",
-            Self::MusicFolders => "settings-music-folders",
-            Self::Accounts => "settings-accounts",
+            Self::MusicFolders => "settings-local-music-folders",
             Self::ManageLibrary => "settings-page-manage-library",
             Self::Uploads => "settings-uploads",
         }
@@ -272,26 +264,29 @@ impl SettingsPage {
     /// The page a drill-in returns to, or `None` for a section of a tab.
     pub fn parent(self) -> Option<Self> {
         match self {
-            Self::LyricsSources => Some(Self::Lyrics),
-            Self::MusicFolders | Self::Accounts => Some(Self::Providers),
+            Self::MusicFolders => Some(Self::Library),
             Self::Uploads => Some(Self::ManageLibrary),
             _ => None,
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|page| page.id() == id)
+        match id {
+            "providers" | "accounts" => Some(Self::Library),
+            "lyrics-sources" => Some(Self::Lyrics),
+            _ => Self::ALL.into_iter().find(|page| page.id() == id),
+        }
     }
 
     /// The tab the page shows in. A drill-in belongs to its parent's tab.
     pub fn tab(self) -> SettingsTab {
         match self {
             Self::Account => SettingsTab::Account,
-            Self::Providers | Self::MusicFolders | Self::Accounts | Self::General | Self::About => {
+            Self::Library | Self::MusicFolders | Self::General | Self::About => {
                 SettingsTab::General
             }
             Self::Appearance | Self::PlayerBar | Self::NowPlaying => SettingsTab::Appearance,
-            Self::Lyrics | Self::LyricsSources => SettingsTab::Lyrics,
+            Self::Lyrics => SettingsTab::Lyrics,
             Self::Playback | Self::Sound | Self::Storage => SettingsTab::Playback,
             Self::Discord | Self::Scrobbling => SettingsTab::Integrations,
             Self::Keybinds => SettingsTab::Keybinds,
@@ -304,7 +299,7 @@ impl SettingsPage {
 /// page under its own title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
-    /// The Musicat account, kept apart from the streaming services under General.
+    /// The signed-in Musicat account and its preferences.
     Account,
     General,
     Appearance,
@@ -375,8 +370,8 @@ impl SettingsTab {
         match self {
             Self::Account => &[SettingsPage::Account],
             Self::General => &[
-                SettingsPage::Providers,
                 SettingsPage::General,
+                SettingsPage::Library,
                 SettingsPage::About,
             ],
             Self::Appearance => &[

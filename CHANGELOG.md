@@ -76,6 +76,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Search answers sooner while typing, shows a recent search again at once, and pressing Enter no longer asks for the same results twice.
 - Search from the Search tab and return to the genre browser directly from results.
 - SoundCloud songs show a logo beside the title, and song subtitles show the artist credits.
+- Settings opens in a larger dialog with a wider sidebar and a darker backdrop.
+- Settings opens on Account, and revisited pages start at the top.
+- The lyrics panel stays closed when Musicat relaunches.
+- General settings lets you include or exclude SoundCloud from search and lists your local music folders.
+- Settings simplifies the Startup, Lyrics, Debug and Account sections.
 - Unknown tracks are always checked with Musicat to keep music videos out of automatic queues, so the setting is gone.
 - Musicat deletes the sign-ins, downloads and cached songs that Spotify, Apple Music, Tidal, Deezer, Jellyfin, Plex and Subsonic left on this device, including downloaded audio files. Settings → Storage shows any folder it could not delete.
 - Pressing Enter opens full results immediately when quick search has finished.

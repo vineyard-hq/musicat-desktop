@@ -732,6 +732,7 @@ pub struct Search {
     outside_tasks: HashMap<&'static str, Task<()>>,
     /// Whether settings permitted asking outside catalogs when they were last read.
     outside_allowed: bool,
+    include_soundcloud: bool,
 }
 
 impl Search {
@@ -806,6 +807,26 @@ impl Search {
         // turning the outside catalogs off or enabling Offline Mode takes their sections down at
         // once, and turning them back on asks them for what is typed
         let settings = Sonora::global(cx).settings.clone();
+        let include_soundcloud = settings.read(cx).include_soundcloud();
+        cx.observe(&settings, move |this, settings, cx| {
+            let include = settings.read(cx).include_soundcloud();
+            if std::mem::replace(&mut this.include_soundcloud, include) == include {
+                return;
+            }
+            this.recent.clear();
+            let session = this.session.read(cx);
+            if session.on_musicat()
+                && !session.local_only()
+                && !this.query.is_empty()
+                && session.read_link(&this.query).is_none()
+            {
+                // Changing which catalogs receive searches invalidates old answers. Wait for
+                // new input so enabling SoundCloud never sends a previous query to it.
+                this.forget_results();
+                cx.notify();
+            }
+        })
+        .detach();
         let outside_allowed = {
             let settings = settings.read(cx);
             outside_permitted(settings.outside_search(), settings.offline_mode())
@@ -860,6 +881,7 @@ impl Search {
             sections: Vec::new(),
             outside_tasks: HashMap::new(),
             outside_allowed,
+            include_soundcloud,
         }
     }
 

@@ -25,8 +25,9 @@ See [Crate layout](../AGENTS.md#crate-layout) for the full dependency map.
    receives the result. The client gets the account from `GET /me` and keeps a refresh token
    in the operating system’s keychain for the next launch.
 2. **Browse.** Home comes from YouTube Music. Quick search and the results page show
-   YouTube Music categories as they arrive. A typed search asks SoundCloud for songs
-   only, so artists, albums and playlists come from YouTube Music and the library, and a
+   YouTube Music categories as they arrive. When **Include SoundCloud songs** is on under
+   General → Library, a typed search asks SoundCloud for songs only. Artists, albums and
+   playlists come from YouTube Music and the library, and a
    SoundCloud song never adds its uploader or a single as a card of its own. Its credits
    still open the uploader. Both views include SoundCloud songs if they answer by
    the time YouTube Music finishes, and wait for them only if YouTube Music has no songs.

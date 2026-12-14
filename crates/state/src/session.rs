@@ -1138,7 +1138,6 @@ impl Session {
                 );
                 let toast = Toast::new(Outcome::Failed, "toast-session-invalidated")
                     .name(provider.name())
-                    .open("toast-sign-in", Target::ProviderSettings)
                     .lasting();
                 Toasts::post(toast, cx);
             }
@@ -2092,7 +2091,7 @@ impl Session {
                                 Toast::new(Outcome::Warning, "toast-scan-issues")
                                     .count(this.local_report.issues.len())
                                     .detail(this.local_report.issues.join("\n"))
-                                    .open("settings-music-folders", Target::MusicFolders),
+                                    .open("settings-local-music-folders", Target::MusicFolders),
                                 cx,
                             ));
                         }

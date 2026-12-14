@@ -7,15 +7,14 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, Focusable, MouseButton,
     MouseDownEvent, Pixels, Render, ScrollHandle, SharedString, Subscription, Task, Window, canvas,
-    div, point, px,
+    div, px,
 };
 use i18n::{Language, t};
 use input::SEARCH_CONTEXT;
-use music::SignInPrompt;
 use router::{Destination, SettingsPage, SettingsTab, navigate};
 use state::{
-    AppSettings, Contributors, DownloadsChanged, Equalizer, Io, Outputs, Playback, Scan,
-    Scrobbling, Session, SessionState, Sleep, Sonora, Updates,
+    AppSettings, DownloadsChanged, Equalizer, Io, Outputs, Playback, Scan, Scrobbling, Session,
+    Sleep, Sonora, Updates,
 };
 use ui::FocusAfterFrame as _;
 use ui::{
@@ -87,8 +86,7 @@ const STORAGE_POLL: Duration = Duration::from_secs(2);
 /// a search scores slots by their title and detail, and only visible groups build their rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
-    Accounts,
-    AccountsLink,
+    IncludeSoundCloud,
     LocalFolder,
     /// Opens the Musicat account's own settings in the browser.
     ManageAccount,
@@ -130,8 +128,6 @@ enum Slot {
     Romanized,
     PanelLyricsSize,
     FullscreenLyricsSize,
-    LyricsSources,
-    LyricsPriority,
     WordSyncedFirst,
     LyricsForLocal,
     Normalisation,
@@ -173,7 +169,6 @@ enum Slot {
     KeybindsReset,
     Startup,
     LaunchAtLogin,
-    Provider,
     Panels,
     RowSize,
     Language,
@@ -196,8 +191,6 @@ enum Slot {
     AutoUpdate,
     Channel,
     Log,
-    License,
-    Source,
 }
 
 /// What a tab scrolls to once it is laid out.
@@ -291,13 +284,7 @@ pub struct SettingsView {
     /// Whether the next route keeps the search, for the list Enter asks for on the equalizer,
     /// which shares the header but not the page that lists it.
     keep_search: bool,
-    /// Where a lyrics source dragged over the priority list would land, as a gap between the
-    /// enabled sources. `None` while the drop would leave the order as it is.
-    lyrics_drop_gap: Option<usize>,
     scrollbar: Entity<Scrollbar>,
-    /// The page that opened a drill-in and where its tab was scrolled, so the way back to that
-    /// page or to the drill-in's parent lands there again.
-    drilled_from: Option<(SettingsPage, Pixels)>,
     /// Invalidates off-screen heights when data changes, without rebuilding them for each
     /// playback tick, animation frame or scroll update.
     layout_revision: u64,
@@ -314,8 +301,6 @@ pub struct SettingsView {
     theme_variants: Option<String>,
     /// The user's theme family waiting for the user to confirm its deletion.
     deleting_theme: Option<String>,
-    secret: Entity<Input>,
-    manual_secret: Option<(&'static str, &'static str)>,
     scrobbling: Entity<Scrobbling>,
     scrobble_first: Entity<Input>,
     scrobble_second: Entity<Input>,
@@ -323,21 +308,11 @@ pub struct SettingsView {
     cover_server: Entity<Input>,
     /// The service whose link dialog is open, by slug.
     scrobble_prompt: Option<&'static str>,
-    /// The provider whose sign-in choice is up, by slug and name.
-    sign_in_for: Option<(&'static str, &'static str)>,
     /// Holds the key focus while a dialog is up, so escape reaches the page and closes it,
     /// and is where the language and typeface pickers put it back when they close.
     focus: FocusHandle,
     /// Whether the focus has already been taken for the dialog that is up.
     grabbed: bool,
-    /// Whether the choice the dialog offered has been taken. The dialog stays up until the
-    /// sign-in it started is over, so the veil never blinks away between it and the prompt
-    /// that follows.
-    sign_in_running: bool,
-    /// The card the user just switched to, by slug or `offline`. Its radio fills while the
-    /// session tears the old provider down and brings the new one up, which reports nothing
-    /// active in between.
-    chosen: Option<&'static str>,
     languages: SearchPopup,
     typefaces: SearchPopup,
     typeface_faced: RefCell<HashSet<SharedString>>,
@@ -354,7 +329,6 @@ pub struct SettingsView {
     /// Catches every key pressed while a shortcut records, before it does anything else.
     recorder: Option<Subscription>,
     updates: Entity<Updates>,
-    contributors: Entity<Contributors>,
     /// Turns the icon of the button that checks for updates while the check runs.
     update_spin: RefCell<Spin>,
     /// The upload queue's albums as last worked out, for its page.
@@ -373,9 +347,6 @@ impl SettingsView {
         let outputs = Sonora::global(cx).outputs.clone();
         let updates = Sonora::global(cx).updates.clone();
         cx.observe(&updates, |this, _, cx| this.remeasure(cx))
-            .detach();
-        let contributors = cx.new(|_| Contributors::default());
-        cx.observe(&contributors, |this, _, cx| this.remeasure(cx))
             .detach();
         cx.observe(&equalizer, |this, _, cx| this.remeasure(cx))
             .detach();
@@ -463,7 +434,6 @@ impl SettingsView {
         let mut this = Self {
             session,
             updates,
-            contributors,
             update_spin: RefCell::default(),
             upload_albums: RefCell::default(),
             storage: None,
@@ -485,9 +455,7 @@ impl SettingsView {
             reveal: None,
             marked: None,
             keep_search: false,
-            lyrics_drop_gap: None,
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(me)),
-            drilled_from: None,
             layout_revision: 0,
             geometry: None,
             opacity: ScrubberState::new("opacity"),
@@ -498,13 +466,8 @@ impl SettingsView {
             popovers,
             theme_variants: None,
             deleting_theme: None,
-            secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
-            manual_secret: None,
-            sign_in_for: None,
             focus,
             grabbed: false,
-            sign_in_running: false,
-            chosen: None,
             scrobbling,
             scrobble_first: cx.new(|cx| Input::new("common-api-key", cx)),
             scrobble_second: cx.new(|cx| Input::new("settings-scrobble-secret", cx)),
@@ -567,36 +530,18 @@ impl SettingsView {
         }));
     }
 
-    /// Shows the tab a page belongs to and ends any search, so a route always lands on a plain
-    /// tab, unless the route is the one that carries a list asked for on the equalizer. A new route starts at the top of its tab, or at its section when that lies further
-    /// down, and a route to the page already on show keeps the tab where it was scrolled. A
-    /// drill-in going back to its tab returns to where the tab was scrolled when it opened.
+    /// Resets the shared settings content before the equalizer covers it.
+    pub(crate) fn reset_scroll(&mut self, cx: &mut Context<Self>) {
+        self.reveal = None;
+        self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
+        cx.notify();
+    }
+
+    /// Shows the tab a page belongs to and ends any search. A new route starts at the top of
+    /// its tab or at the section it names.
     pub(crate) fn select(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         if self.page != page {
-            let back = self
-                .drilled_from
-                .take()
-                .filter(|(from, _)| {
-                    self.page.parent().is_some()
-                        && (page == *from || self.page.parent() == Some(page))
-                })
-                .map(|(_, at)| at);
-            let drilling = page.parent().is_some()
-                && self.page.parent().is_none()
-                && self.page.tab() == page.tab()
-                && !self.searching();
-            if drilling {
-                let at = self.scrollbar.read(cx).scroll().offset().y;
-                self.drilled_from = Some((self.page, at));
-            }
-            self.scrollbar.update(cx, |bar, _| {
-                bar.place(Pixels::ZERO);
-                // the drill-in on show is shorter than the tab, so the offset is handed to the
-                // handle as is and clamped against the tab once it lays out
-                if let Some(at) = back {
-                    bar.scroll().set_offset(point(Pixels::ZERO, at));
-                }
-            });
+            self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
             // a search result names a setting on the page it opens, and any other route to a
             // later page of a tab reveals that page's title
             self.reveal = match self.reveal {
@@ -608,7 +553,7 @@ impl SettingsView {
                 {
                     Some(Reveal::Slot(slot))
                 }
-                _ => (back.is_none() && page.parent().is_none() && page != page.tab().lead())
+                _ => (page.parent().is_none() && page != page.tab().lead())
                     .then_some(Reveal::Section(page)),
             };
         }
@@ -643,7 +588,6 @@ impl SettingsView {
                 // onto the page already on show, which `select` leaves as it is
                 self.reveal = (self.page.parent().is_none() && self.page != self.page.tab().lead())
                     .then_some(Reveal::Section(self.page));
-                self.drilled_from = None;
                 self.close_dialog(cx);
                 self.popovers.close();
                 self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
@@ -852,7 +796,7 @@ impl SettingsView {
     fn groups(&self, page: SettingsPage, cx: &App) -> Vec<Group> {
         match page {
             SettingsPage::Account => self.account_groups(cx),
-            SettingsPage::Providers => self.accounts_groups(),
+            SettingsPage::Library => self.library_groups(),
             SettingsPage::Appearance => self.appearance_groups(),
             SettingsPage::PlayerBar => self.player_bar_groups(),
             SettingsPage::NowPlaying => self.now_playing_groups(cx),
@@ -865,9 +809,7 @@ impl SettingsView {
             SettingsPage::General => self.general_groups(),
             SettingsPage::About => self.about_groups(),
             SettingsPage::Keybinds => self.keybinds_groups(),
-            SettingsPage::LyricsSources => self.lyrics_sources_groups(),
             SettingsPage::MusicFolders => self.music_folders_groups(),
-            SettingsPage::Accounts => self.accounts_page_groups(),
             SettingsPage::ManageLibrary => self.manage_library_groups(cx),
             SettingsPage::Uploads => self.uploads_groups(cx),
         }
@@ -927,15 +869,17 @@ impl SettingsView {
     }
 
     /// What a page shows under its groups, each part set apart by a line as a group is.
-    fn footer(&self, page: SettingsPage, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn footer(&self, page: SettingsPage) -> Vec<AnyElement> {
         match page {
-            SettingsPage::About => vec![
-                self.lazy((page.id(), 2_usize), cx, |this, _, cx| {
-                    this.team(cx).into_any_element()
-                })
-                .into_any_element(),
-                Beside::new(self.notice(cx)).into_any_element(),
-            ],
+            SettingsPage::About => {
+                vec![
+                    Beside::new(
+                        Label::new(t!("settings-built-with-heart"))
+                            .spoken("settings-built-with-heart"),
+                    )
+                    .into_any_element(),
+                ]
+            }
             _ => Vec::new(),
         }
     }
@@ -1011,14 +955,13 @@ impl SettingsView {
     /// of searches.
     fn slot_meta(&self, slot: Slot, cx: &App) -> Option<(SharedString, SharedString)> {
         let meta = match slot {
-            Slot::Folders | Slot::AccountsLink | Slot::Uploads => return None,
+            Slot::Folders | Slot::Uploads => return None,
             Slot::UploadsLink => (t!("settings-uploads"), t!("settings-uploads-detail")),
             Slot::Startup => (t!("settings-startup"), t!("settings-startup-detail")),
             Slot::LaunchAtLogin => (
                 t!("settings-launch-at-login"),
                 t!("settings-launch-at-login-detail"),
             ),
-            Slot::Provider => (t!("settings-provider"), t!("settings-provider-detail")),
             Slot::Panels => (t!("panels-customize"), t!("settings-panels-detail")),
             Slot::RowSize => (t!("settings-row-size"), t!("settings-row-size-detail")),
             Slot::Language => (t!("settings-language"), t!("settings-language-detail")),
@@ -1035,13 +978,12 @@ impl SettingsView {
                 t!("settings-taskbar-progress"),
                 t!("settings-taskbar-progress-detail"),
             ),
-            Slot::Accounts => {
-                let detail = t!("settings-accounts-detail");
-                let names = self.account_words(cx);
-                (t!("settings-accounts"), format!("{detail} {names}").into())
-            }
+            Slot::IncludeSoundCloud => (
+                t!("settings-include-soundcloud"),
+                t!("settings-include-soundcloud-detail"),
+            ),
             Slot::LocalFolder => (
-                t!("settings-music-folders"),
+                t!("settings-local-music-folders"),
                 match self.session.read(cx).local_paths().is_empty() {
                     true => t!("settings-local-folder-empty"),
                     false => SharedString::default(),
@@ -1269,14 +1211,6 @@ impl SettingsView {
                 )
                 .into(),
             ),
-            Slot::LyricsSources => (
-                t!("settings-lyrics-sources"),
-                t!("settings-lyrics-providers-detail"),
-            ),
-            Slot::LyricsPriority => (
-                t!("settings-lyrics-priority"),
-                t!("settings-lyrics-priority-detail"),
-            ),
             Slot::WordSyncedFirst => (
                 t!("settings-lyrics-word-synced-first"),
                 t!("settings-lyrics-word-synced-first-detail"),
@@ -1354,8 +1288,6 @@ impl SettingsView {
                 t!("settings-update-channel-detail"),
             ),
             Slot::Log => (t!("settings-log"), t!("settings-log-detail")),
-            Slot::License => (t!("settings-license"), t!("settings-license-detail")),
-            Slot::Source => (t!("settings-source"), t!("settings-source-detail")),
         };
         Some(meta)
     }
@@ -1365,7 +1297,6 @@ impl SettingsView {
         match slot {
             Slot::Startup => self.startup_row(cx),
             Slot::LaunchAtLogin => self.launch_at_login_row(cx),
-            Slot::Provider => self.provider_row(cx),
             Slot::Panels => self.panels_row(cx),
             Slot::RowSize => self.row_size_row(cx),
             Slot::Language => self.language_row(cx),
@@ -1373,8 +1304,7 @@ impl SettingsView {
             Slot::TrayIcon => self.tray_icon_row(cx),
             Slot::NowPlayingOnFileOpen => self.now_playing_on_file_open_row(cx),
             Slot::TaskbarProgress => self.taskbar_progress_row(cx),
-            Slot::Accounts => div().into_any_element(),
-            Slot::AccountsLink => self.accounts_link_row(window, cx),
+            Slot::IncludeSoundCloud => self.include_soundcloud_row(cx),
             Slot::LocalFolder => self.local_folder_row(cx),
             Slot::ManageAccount => self.manage_account_row(),
             Slot::PlaybackSync => self.playback_sync_row(cx),
@@ -1436,8 +1366,6 @@ impl SettingsView {
             Slot::Buffer => self.buffer_row(cx),
             Slot::MatchRate => self.match_rate_row(cx),
             Slot::Equalizer => self.equalizer_row(cx),
-            Slot::LyricsSources => self.lyrics_sources_row(cx),
-            Slot::LyricsPriority => self.lyrics_priority(cx),
             Slot::WordSyncedFirst => self.word_synced_first_row(cx),
             Slot::Lyrics => self.lyrics_row(cx),
             Slot::Karaoke => self.karaoke_lyrics_row(cx),
@@ -1457,8 +1385,6 @@ impl SettingsView {
             Slot::AutoUpdate => self.auto_update_row(cx),
             Slot::Channel => self.channel_row(cx),
             Slot::Log => self.log_row(cx),
-            Slot::License => self.license_row(cx),
-            Slot::Source => self.source_row(cx),
         }
     }
 
@@ -1466,7 +1392,6 @@ impl SettingsView {
     /// draws its row instead.
     fn cards(&self, slot: Slot, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match slot {
-            Slot::Accounts => self.accounts_cards(window, cx),
             Slot::Scrobbles => self.scrobble_cards(window, cx),
             Slot::Theme => self.theme_cards(cx),
             Slot::Icons => self.icon_cards(window, cx),
@@ -1730,7 +1655,7 @@ impl SettingsView {
                 }
             })
             .collect::<Vec<_>>();
-        blocks.extend(self.footer(page, cx));
+        blocks.extend(self.footer(page));
         let blocks = blocks
             .into_iter()
             .enumerate()
@@ -1924,9 +1849,6 @@ impl Render for SettingsView {
                 part.update(cx, |part, _| part.unsettle());
             }
         }
-        if !cx.has_active_drag() {
-            self.lyrics_drop_gap = None;
-        }
         self.load_fonts(cx);
 
         let picking_languages = self.popovers.shows(LANGUAGES);
@@ -1953,40 +1875,9 @@ impl Render for SettingsView {
             self.typefaces.sync(false, None, window, cx);
         }
 
-        let accounts = match self.session.read(cx).state() {
-            SessionState::Authorizing(Some(SignInPrompt::Accounts(accounts))) => {
-                Some(accounts.clone())
-            }
-            _ => None,
-        };
-        let code = match self.session.read(cx).state() {
-            SessionState::Authorizing(Some(SignInPrompt::Code { code, url })) => {
-                Some((code.clone(), url.clone()))
-            }
-            _ => None,
-        };
-        if self.sign_in_running && !self.session.read(cx).is_pending() {
-            self.sign_in_running = false;
-            self.sign_in_for = None;
-        }
-        let manual_secret = self.manual_secret.filter(|_| {
-            matches!(
-                self.session.read(cx).state(),
-                SessionState::Authorizing(Some(SignInPrompt::Secret))
-            )
-        });
-
-        // only one of these is ever up: a prompt the sign-in raised hides the choice behind
-        // it, and the choice holds the veil until that prompt arrives
-        let taken = accounts.is_some() || code.is_some() || manual_secret.is_some();
-        let sign_in_for = self.sign_in_for.filter(|_| !taken);
-
         // a dialog takes the key focus, since escape only reaches the page from inside it
         let theme_delete = self.theme_delete_modal(cx);
-        let dialog = taken
-            || sign_in_for.is_some()
-            || self.scrobble_prompt.is_some()
-            || theme_delete.is_some();
+        let dialog = self.scrobble_prompt.is_some() || theme_delete.is_some();
         match (dialog, self.grabbed) {
             (true, false) => {
                 self.focus.focus_after_frame(window, cx);
@@ -2023,20 +1914,8 @@ impl Render for SettingsView {
                     cx.propagate();
                 }
             }))
-            .when_some(accounts, |this, accounts| {
-                this.child(self.account_modal(accounts, cx).into_any_element())
-            })
-            .when_some(code, |this, (code, url)| {
-                this.child(self.code_prompt(code, url, cx).into_any_element())
-            })
-            .when_some(manual_secret, |this, (slug, provider)| {
-                this.child(self.secret_prompt(slug, provider, cx).into_any_element())
-            })
             .when_some(self.scrobble_prompt, |this, service| {
                 this.child(self.scrobble_modal(service, cx).into_any_element())
-            })
-            .when_some(sign_in_for, |this, (slug, provider)| {
-                this.child(self.sign_in_prompt(slug, provider, cx).into_any_element())
             })
             .when_some(theme_delete, |this, modal| this.child(modal))
     }
@@ -2048,12 +1927,12 @@ fn result_key(page: SettingsPage, slot: Slot) -> String {
     format!("settings-result-{}-{slot:?}", page.id())
 }
 
-/// A section needs a heading when the tab doesn't already name it. The library group
-/// introduces General's providers, and a drill-in has the frame's own title.
+/// A section needs a heading when neither its tab nor its drill-in frame already names it.
 fn titled(page: SettingsPage) -> bool {
     matches!(
         page,
         SettingsPage::About
+            | SettingsPage::Library
             | SettingsPage::PlayerBar
             | SettingsPage::NowPlaying
             | SettingsPage::Sound

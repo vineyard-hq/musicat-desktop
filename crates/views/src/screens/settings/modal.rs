@@ -1,7 +1,8 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, FocusHandle, Render, ScrollHandle, Window, div,
+    AnyElement, AnyView, App, Context, Entity, FocusHandle, Pixels, Render, ScrollHandle, Window,
+    div,
 };
 use i18n::t;
 use input::{NextSettingsTab, PreviousSettingsTab, SETTINGS_CONTEXT};
@@ -12,6 +13,9 @@ use super::layout::Nav;
 use super::{Layout, SettingsView};
 use crate::screens::equalizer::EqualizerView;
 use crate::shared::nav::{nav_icon, nav_row};
+
+/// How much stronger the settings scrim is than the standard dialog scrim.
+const SCRIM_STRENGTH: f32 = 1.25;
 
 /// The dialog settings open in, centred over the page they were opened on: the search and the
 /// categories in a sidebar flush beside the page of the category on show, the way the app's
@@ -59,6 +63,12 @@ impl SettingsModal {
             Destination::Equalizer => self.focus.clone(),
             _ => self.view.read(cx).dialog_focus(),
         }
+    }
+
+    /// Returns the category list to its first row each time Settings opens.
+    pub(crate) fn reset_scroll(&self, cx: &mut Context<Self>) {
+        self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
+        cx.notify();
     }
 
     /// Keyboard navigation follows the same categories the listener can see.
@@ -273,6 +283,11 @@ impl Render for SettingsModal {
         let equalizer = self.equalizer.clone();
         Modal::new("settings-dialog", t!("nav-settings"))
             .bg(theme.sidebar)
+            .window_inset(Layout::window_inset(&metrics))
+            .scrim(gpui::Hsla {
+                a: (theme.overlay.a * SCRIM_STRENGTH).min(1.),
+                ..theme.overlay
+            })
             .pane(
                 div()
                     .size_full()

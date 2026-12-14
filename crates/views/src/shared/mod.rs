@@ -57,16 +57,6 @@ pub(crate) use ui::effects;
 /// The theme's grey is about that share of white over the page colour.
 const QUIET: f32 = 0.56;
 
-/// What tells an account apart from its provider's other accounts in a list, numbered when
-/// another account of the provider goes by the same label. Never the server's address.
-pub(crate) fn account_label(info: &state::ProviderInfo) -> Option<gpui::SharedString> {
-    let label = info.label.as_ref()?;
-    Some(match info.number {
-        Some(number) => i18n::t!("account-label-numbered", label = label, number = number),
-        None => gpui::SharedString::from(label.clone()),
-    })
-}
-
 /// The foreground at `QUIET`, in place of the theme's grey for text over the ambient field:
 /// unsung lyrics, quieter lanes and the artist line. A flat grey stands apart from the colours
 /// behind it, while translucent light takes them on.
