@@ -176,6 +176,11 @@ struct Drawn {
     own: FocusHandle,
     /// The caller's focus handle, which stands for the dialog when it has one.
     given: RefCell<Option<FocusHandle>>,
+    /// Where focus was before Tab moved it into a dialog that has no focus of its own, handed
+    /// back when the dialog closes. A caller's focus handle restores focus itself.
+    opener: RefCell<Option<FocusHandle>>,
+    /// Whether focus was inside the dialog when it last drew.
+    held: Cell<bool>,
 }
 
 impl Drawn {
@@ -335,17 +340,27 @@ impl Modal {
 
     /// Moves the keyboard to the next control of the topmost dialog in `window`, or with
     /// `forward` false the one before, wrapping inside the dialog. Focus outside it moves in.
+    /// With no control to reach, focus rests on the dialog itself.
     pub fn step(forward: bool, window: &mut Window, cx: &mut App) {
         let id = window.window_handle().window_id();
-        let scope = cx.try_global::<OpenModals>().and_then(|open| {
+        let Some(drawn) = cx.try_global::<OpenModals>().and_then(|open| {
             open.0
                 .iter()
                 .rev()
                 .filter(|(at, _)| *at == id)
                 .find_map(|(_, drawn)| drawn.upgrade())
-        });
-        if let Some(scope) = scope.map(|drawn| drawn.read(cx).scope()) {
-            step_within(&scope, forward, window, cx);
+        }) else {
+            return;
+        };
+        let scope = drawn.read(cx).scope();
+        let owned = drawn.read(cx).given.borrow().is_none();
+        let from = window.focused(cx);
+        let outside = !scope.contains_focused(window, cx);
+        if !step_within(&scope, forward, window, cx) {
+            window.focus(&scope, cx);
+        }
+        if owned && outside {
+            drawn.read(cx).opener.replace(from);
         }
     }
 
@@ -395,13 +410,25 @@ impl RenderOnce for Modal {
         let drawn = window.use_keyed_state(
             ElementId::NamedChild(Arc::new(id.clone()), "open".into()),
             cx,
-            |_, cx| Drawn {
-                own: cx.focus_handle(),
-                given: RefCell::default(),
+            |window, cx: &mut Context<Drawn>| {
+                cx.on_release_in(window, |drawn, window, cx| {
+                    if let Some(opener) = drawn.opener.take().filter(|_| drawn.held.get()) {
+                        opener.focus_after_frame(window, cx);
+                    }
+                })
+                .detach();
+                Drawn {
+                    own: cx.focus_handle(),
+                    given: RefCell::default(),
+                    opener: RefCell::default(),
+                    held: Cell::new(false),
+                }
             },
         );
         drawn.read(cx).given.replace(focus.clone());
         let own = drawn.read(cx).own.clone();
+        let held = own.contains_focused(window, cx);
+        drawn.read(cx).held.set(held);
         track_open(window_id, drawn.downgrade(), cx);
         let mark = LATEST.with(|latest| {
             latest.set(latest.get() + 1);
@@ -632,15 +659,13 @@ impl RenderOnce for Modal {
                 .position(point(Pixels::ZERO, Pixels::ZERO))
                 .child(frame),
         );
-        // Tab walks the dialog's own controls and wraps inside it, never reaching the page behind.
+        // Tab walks the topmost dialog's own controls and wraps inside it, never reaching the
+        // page behind, even when focus sits in a dialog beneath it.
         let mut context = KeyContext::default();
         context.add(DIALOG_CONTEXT);
-        let walked = |this: Div, scope: FocusHandle| {
-            let back = scope.clone();
-            this.on_action(move |_: &NextControl, window, cx| step_within(&scope, true, window, cx))
-                .on_action(move |_: &PreviousControl, window, cx| {
-                    step_within(&back, false, window, cx)
-                })
+        let walked = |this: Div| {
+            this.on_action(|_: &NextControl, window, cx| Modal::step(true, window, cx))
+                .on_action(|_: &PreviousControl, window, cx| Modal::step(false, window, cx))
         };
         match focus {
             Some(focus) => div()
@@ -651,7 +676,7 @@ impl RenderOnce for Modal {
                     context
                 })
                 .track_focus(&focus)
-                .map(|this| walked(this, focus.clone()))
+                .map(walked)
                 .when_some(dismiss, |this, dismiss| {
                     this.on_action(move |_: &crate::Dismiss, window, cx| {
                         cx.stop_propagation();
@@ -671,7 +696,7 @@ impl RenderOnce for Modal {
             None => div()
                 .key_context(context)
                 .track_focus(&own)
-                .map(|this| walked(this, own.clone()))
+                .map(walked)
                 .child(popup)
                 .into_any_element(),
         }
@@ -721,9 +746,10 @@ fn title_band(
 }
 
 /// Moves the keyboard through the window's Tab order to the next control inside `scope`, or
-/// with `forward` false the one before. The window's order wraps, so the walk wraps inside the
-/// dialog, and it stops where it began when the dialog has no control to reach.
-fn step_within(scope: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
+/// with `forward` false the one before, returning whether it found one. The window's order
+/// wraps, so the walk wraps inside the dialog. Stops outside `scope` are passed over, and when
+/// none is inside it the walk gives up after one round, leaving focus for the caller to place.
+fn step_within(scope: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) -> bool {
     let mut first = None;
     loop {
         match forward {
@@ -731,13 +757,13 @@ fn step_within(scope: &FocusHandle, forward: bool, window: &mut Window, cx: &mut
             false => window.focus_prev(cx),
         }
         let Some(focused) = window.focused(cx) else {
-            return;
+            return false;
         };
         if focused != *scope && scope.contains_focused(window, cx) {
-            return;
+            return true;
         }
         match &first {
-            Some(first) if *first == focused => return,
+            Some(first) if *first == focused => return false,
             Some(_) => {}
             None => first = Some(focused),
         }
@@ -835,14 +861,202 @@ mod tests {
         assert!(!cx.update(|window, cx| Modal::any_open(window, cx)));
     }
 
-    /// A page with one button behind an open dialog that holds two.
-    struct Behind {
-        focus: FocusHandle,
+    /// Binds Tab the way the app does: a form steps its fields and a dialog takes the key from
+    /// there, and `Page` stands for the shell that hands Tab to the dialog over it.
+    fn bind_tab(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", NextControl, Some("Page")),
+                gpui::KeyBinding::new("shift-tab", PreviousControl, Some("Page")),
+                gpui::KeyBinding::new("tab", NextControl, Some(DIALOG_CONTEXT)),
+                gpui::KeyBinding::new("shift-tab", PreviousControl, Some(DIALOG_CONTEXT)),
+                gpui::KeyBinding::new("tab", crate::NextField, Some(FORM_CONTEXT)),
+                gpui::KeyBinding::new("shift-tab", crate::PreviousField, Some(FORM_CONTEXT)),
+            ]);
+        });
+    }
+
+    /// Presses `keys` and returns the focus they leave, asserting it is inside a dialog.
+    fn walk(cx: &mut VisualTestContext, keys: &str) -> Option<FocusHandle> {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let inside = window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains(DIALOG_CONTEXT));
+            assert!(inside, "{keys} left the dialog");
+            window.focused(cx)
+        })
+    }
+
+    /// Focuses `focus` and lets the frame settle.
+    fn focus_on(cx: &mut VisualTestContext, focus: &FocusHandle) {
+        cx.update(|window, cx| focus.focus(window, cx));
+        cx.run_until_parked();
     }
 
     /// A button that acts, so the keyboard can reach it.
     fn button(name: &'static str) -> Button {
         Button::new(name).label(name).on_click(|_, _, _| {})
+    }
+
+    /// A page with a focus of its own and one button, under a focusless dialog while `open`,
+    /// which holds a button when `controls`.
+    struct Page {
+        focus: FocusHandle,
+        open: bool,
+        controls: bool,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .key_context("Page")
+                .track_focus(&self.focus)
+                .on_action(|_: &NextControl, window, cx| Modal::step(true, window, cx))
+                .on_action(|_: &PreviousControl, window, cx| Modal::step(false, window, cx))
+                .child(button("behind"))
+                .when(self.open, |this| {
+                    this.child(
+                        Modal::new("clear", "Clear")
+                            .when(self.controls, |modal| modal.action(button("cancel"))),
+                    )
+                })
+        }
+    }
+
+    fn page(cx: &mut TestAppContext, controls: bool) -> (Entity<Page>, &mut VisualTestContext) {
+        bind_tab(cx);
+        let (page, cx) = cx.add_window_view(|_, cx| Page {
+            focus: cx.focus_handle(),
+            open: true,
+            controls,
+        });
+        cx.run_until_parked();
+        let focus = page.read_with(cx, |page, _| page.focus.clone());
+        focus_on(cx, &focus);
+        (page, cx)
+    }
+
+    #[gpui::test]
+    async fn tab_rests_on_a_dialog_with_nothing_to_reach(cx: &mut TestAppContext) {
+        let (page, cx) = page(cx, false);
+        let page_focus = page.read_with(cx, |page, _| page.focus.clone());
+        let rest = walk(cx, "tab");
+        assert_ne!(rest.as_ref(), Some(&page_focus));
+        assert_eq!(walk(cx, "tab"), rest);
+        assert_eq!(walk(cx, "shift-tab"), rest);
+    }
+
+    #[gpui::test]
+    async fn a_focusless_dialog_hands_focus_back_when_it_closes(cx: &mut TestAppContext) {
+        let (page, cx) = page(cx, true);
+        let page_focus = page.read_with(cx, |page, _| page.focus.clone());
+        walk(cx, "tab");
+        page.update(cx, |page, cx| {
+            page.open = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| page_focus.is_focused(window)));
+    }
+
+    /// A settings dialog with one control and a focusless confirmation over it.
+    struct Stacked {
+        settings: FocusHandle,
+    }
+
+    impl Render for Stacked {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    Modal::new("settings", "Settings")
+                        .focus(&self.settings)
+                        .action(button("setting")),
+                )
+                .child(
+                    Modal::new("confirm", "Confirm")
+                        .action(button("yes"))
+                        .action(button("no")),
+                )
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_in_a_dialog_beneath_walks_the_one_on_top(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, cx| Stacked {
+            settings: cx.focus_handle(),
+        });
+        cx.run_until_parked();
+        let settings = host.read_with(cx, |host, _| host.settings.clone());
+        for keys in ["tab", "shift-tab"] {
+            focus_on(cx, &settings);
+            walk(cx, keys);
+            assert!(
+                !cx.update(|window, cx| settings.contains_focused(window, cx)),
+                "{keys} stayed in the dialog beneath"
+            );
+        }
+    }
+
+    /// A field the keyboard can reach, standing in for a text input.
+    struct Spot(FocusHandle);
+
+    impl gpui::Focusable for Spot {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.0.clone()
+        }
+    }
+
+    impl Render for Spot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.0).size_4()
+        }
+    }
+
+    /// A naming dialog: a form with one field, and Cancel and Save.
+    struct Naming {
+        dialog: FocusHandle,
+        name: Entity<Spot>,
+    }
+
+    impl Render for Naming {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            Modal::new("naming", "Name")
+                .focus(&self.dialog)
+                .child(crate::Form::new("name-form").field(crate::Field::new(&self.name, cx)))
+                .action(button("cancel"))
+                .action(button("save"))
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_leaves_a_single_field_form_for_the_dialog_buttons(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, cx| Naming {
+            dialog: cx.focus_handle(),
+            name: cx.new(|cx| Spot(cx.focus_handle().tab_stop(true))),
+        });
+        cx.run_until_parked();
+        let name = host.read_with(cx, |host, cx| host.name.read(cx).0.clone());
+        focus_on(cx, &name);
+
+        let cancel = walk(cx, "tab");
+        assert_ne!(cancel.as_ref(), Some(&name));
+        assert_eq!(walk(cx, "shift-tab").as_ref(), Some(&name));
+        let save = walk(cx, "shift-tab");
+        assert_ne!(save.as_ref(), Some(&name));
+        assert_ne!(save, cancel);
+    }
+
+    /// A page with one button behind an open dialog that holds two.
+    struct Behind {
+        focus: FocusHandle,
     }
 
     impl Render for Behind {
@@ -858,41 +1072,19 @@ mod tests {
 
     #[gpui::test]
     async fn tab_walks_a_dialog_and_wraps_inside_it(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            cx.set_global(Theme::dark());
-            cx.bind_keys([
-                gpui::KeyBinding::new("tab", NextControl, Some(DIALOG_CONTEXT)),
-                gpui::KeyBinding::new("shift-tab", PreviousControl, Some(DIALOG_CONTEXT)),
-            ]);
-        });
+        bind_tab(cx);
         let (host, cx) = cx.add_window_view(|_, cx| Behind {
             focus: cx.focus_handle(),
         });
-        let cx: &mut VisualTestContext = cx;
         cx.run_until_parked();
-        cx.update(|window, cx| {
-            let focus = host.read(cx).focus.clone();
-            focus.focus(window, cx);
-        });
-        cx.run_until_parked();
+        let focus = host.read_with(cx, |host, _| host.focus.clone());
+        focus_on(cx, &focus);
 
         // each Tab lands inside the dialog, and the third wraps back to its first control
-        let mut walk = |keys: &str| {
-            cx.simulate_keystrokes(keys);
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                let inside = window
-                    .context_stack()
-                    .iter()
-                    .any(|context| context.contains(DIALOG_CONTEXT));
-                assert!(inside, "{keys} left the dialog");
-                window.focused(cx)
-            })
-        };
-        let first = walk("tab");
-        let second = walk("tab");
+        let first = walk(cx, "tab");
+        let second = walk(cx, "tab");
         assert_ne!(first, second);
-        assert_eq!(walk("tab"), first);
-        assert_eq!(walk("shift-tab"), second);
+        assert_eq!(walk(cx, "tab"), first);
+        assert_eq!(walk(cx, "shift-tab"), second);
     }
 }

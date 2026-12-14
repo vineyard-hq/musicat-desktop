@@ -348,24 +348,21 @@ impl RenderOnce for Field {
     }
 }
 
-/// Moves the focus `by` fields along `order` from the one that holds it, wrapping round at either
-/// end. With none of them focused it goes to the first, or the last going backwards.
-/// Moves the focus `by` places along `order`, wrapping round at either end, for a form that
-/// answers Tab itself. With nothing in `order` focused it starts at the first or the last field,
-/// and an empty `order` lets the key go on.
+/// Moves the focus `by` places along `order`, for a form that answers Tab itself. With nothing
+/// in `order` focused it starts at the first or the last field. Past either end, and with an
+/// empty `order`, the key goes on, so the dialog around the form reaches its buttons.
 pub fn step_focus(order: &[FocusHandle], by: isize, window: &mut Window, cx: &mut App) {
     let count = order.len() as isize;
-    if count == 0 {
-        cx.propagate();
-        return;
-    }
     let next = match order
         .iter()
         .position(|focus| focus.contains_focused(window, cx))
     {
-        Some(at) => (at as isize + by).rem_euclid(count),
+        Some(at) => at as isize + by,
         None if by < 0 => count - 1,
         None => 0,
     };
-    window.focus(&order[next as usize], cx);
+    match usize::try_from(next).ok().and_then(|next| order.get(next)) {
+        Some(focus) => window.focus(focus, cx),
+        None => cx.propagate(),
+    }
 }
