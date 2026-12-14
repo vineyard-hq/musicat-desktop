@@ -3123,7 +3123,10 @@ fn release_pass(
             current().then(|| match releases.present(&track) {
                 Ok(false) => true,
                 Ok(true) => {
-                    releases.discard(&track);
+                    // asked for again while the check ran
+                    if !gate.withdrawn(&id) {
+                        releases.discard(&track);
+                    }
                     false
                 }
                 Err(_) => false,
@@ -5112,12 +5115,18 @@ mod tests {
         present: Mutex<HashSet<String>>,
         unknown: HashSet<String>,
         discarded: Mutex<Vec<String>>,
+        /// Withdraws each track from this gate while its presence is checked, as a request
+        /// arriving mid-check would.
+        asked_during_check: Option<Gate>,
     }
 
     impl music::Releases for FakeShelf {
         fn present(&self, track_id: &TrackId) -> Result<bool> {
             let id = track_id.to_string();
             anyhow::ensure!(!self.unknown.contains(&id), "cannot tell");
+            if let Some(gate) = &self.asked_during_check {
+                gate.withdraw(&id);
+            }
             Ok(self.present.lock().unwrap().contains(&id))
         }
 
@@ -5152,6 +5161,14 @@ mod tests {
         let asked_again = Gate::default();
         asked_again.withdraw("kept");
         assert!(release_pass(ids(&["kept"]), &shelf, &asked_again, || true).is_empty());
+        let mid_check = Gate::default();
+        let racing = FakeShelf {
+            present: Mutex::new(ids(&["kept"]).into_iter().collect()),
+            asked_during_check: Some(mid_check.clone()),
+            ..FakeShelf::default()
+        };
+        assert!(release_pass(ids(&["kept"]), &racing, &mid_check, || true).is_empty());
+        assert!(racing.discarded.lock().unwrap().is_empty());
         assert!(release_pass(ids(&["gone", "kept"]), &shelf, &gate, || false).is_empty());
         gate.close();
         assert!(release_pass(ids(&["gone", "kept"]), &shelf, &gate, || true).is_empty());
