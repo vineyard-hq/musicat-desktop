@@ -1319,6 +1319,16 @@ impl LocalClient {
     }
 }
 
+/// A file a rescan moved is still the song its old id names, while no file sits at that path.
+impl music::features::SongIdentity for LocalClient {
+    fn recording(&self, song: &TrackId) -> TrackId {
+        match song.is_local() {
+            true => TrackId::from(self.current_id(&song.to_string())),
+            false => song.clone(),
+        }
+    }
+}
+
 #[async_trait]
 impl music::features::PlaylistInsert for LocalClient {
     async fn insert_track(&self, playlist_id: &str, track: &TrackId) -> Result<bool> {

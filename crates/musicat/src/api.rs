@@ -138,6 +138,7 @@ pub(crate) fn session(
                 .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
                 .with::<dyn OutsideInPlaylists>(api.clone())
                 .with::<dyn PlaylistOrder>(api.clone())
+                .with::<dyn music::features::SongIdentity>(api.clone())
                 .with::<dyn SongFavorites>(api.clone())
                 .with_if::<dyn PlaylistManagement>(playlist_management, || api.clone())
                 .with_if::<dyn ManagedPlaylistCovers>(managed_playlist_covers, || api.clone())
@@ -847,6 +848,14 @@ impl music::features::PlaylistInsert for AccountApi {
                 .map(|ids| !ids.is_empty())
         })
         .await
+    }
+}
+
+/// A playlist holds one row for a YouTube video, whether it went in as the catalogue's song or
+/// as an outside YouTube one.
+impl music::features::SongIdentity for AccountApi {
+    fn recording(&self, song: &TrackId) -> TrackId {
+        native(song.clone())
     }
 }
 
