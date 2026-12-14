@@ -5540,7 +5540,9 @@ impl Playback {
                 let session = this.session.read(cx);
                 let same =
                     session.playback_slug() == Some(slug) && session.saved_account() == account;
-                if !same || this.track.is_some() || !this.queue.read(cx).is_empty() {
+                // a listen together session started meanwhile plays through the queue
+                if !same || this.together || this.track.is_some() || !this.queue.read(cx).is_empty()
+                {
                     return;
                 }
                 // A deletion check may have pruned or emptied this resume while metadata loaded.
@@ -5583,7 +5585,8 @@ impl Playback {
     /// account has them now, and drops the ones it may no longer play when the provider's
     /// answers are whole. An unanswered check is asked again at the next sign-in.
     fn vet(&mut self, cx: &mut Context<Self>) {
-        if !self.unvetted || self.vetting.is_some() {
+        // the queue on show during a listen together session is the session's
+        if self.together || !self.unvetted || self.vetting.is_some() {
             return;
         }
         let session = self.session.read(cx);
@@ -5610,6 +5613,12 @@ impl Playback {
                 this.vetting = None;
                 let session = this.session.read(cx);
                 if session.saved_account() != account {
+                    return;
+                }
+                // the queue on show belongs to a listen together session started meanwhile, and
+                // the listener's own is checked once it comes back
+                if this.together {
+                    this.unvetted = true;
                     return;
                 }
                 // Only a provider whose answers are whole says a song is gone by leaving it

@@ -11,6 +11,7 @@ use music::TrackId;
 
 use super::{Intent, Lane, Playback, PlaybackState};
 use crate::Origin;
+use crate::queue::filter_radio_order;
 
 /// The listener's own queue and place in it, as they were when a session started.
 pub(crate) struct Hold {
@@ -42,11 +43,17 @@ impl Playback {
         let order = self.queue.read(cx).hold();
         self.together = true;
         self.together_deleted.clear();
+        // a check of the saved queue still out would put the listener's own queue up during the
+        // session, so it is called off; one checking a queue restored offline is asked again
+        // once that queue comes back
+        let vetting = self.vetting.take().is_some();
+        let unvetted = self.unvetted || (vetting && !self.queue.read(cx).is_empty());
         self.queue.update(cx, |queue, _| queue.hold_saving(true));
         self.clear_sync(cx);
         if clear {
             self.idle(cx);
         }
+        self.unvetted = unvetted;
         Hold {
             order,
             position,
@@ -78,6 +85,7 @@ impl Playback {
             None if owner.1.is_some() => self.adopt(cx),
             None => {}
         }
+        self.vet(cx);
         cx.notify();
         self.on_sync_session_change(cx);
     }
@@ -94,8 +102,14 @@ impl Playback {
     /// the song that played went with its file, the next one waits paused at its beginning.
     fn take_back(&mut self, hold: Hold, deleted: &[(Owner, Vec<TrackId>)], cx: &mut Context<Self>) {
         let mut order = hold.order;
-        let at = take_out_deleted(&mut order, hold.position, deleted, &hold.owner);
         let include_videos = self.include_music_videos;
+        let at = restore_order(
+            &mut order,
+            hold.position,
+            deleted,
+            &hold.owner,
+            include_videos,
+        );
         let revived = self.queue.update(cx, |queue, cx| {
             queue.take_back(order, cx);
             if !include_videos {
@@ -145,6 +159,22 @@ impl Playback {
     }
 }
 
+/// Readies the held `order` to come back: without the automatic videos turned off meanwhile,
+/// unless `include_videos`, and without the files its owner deleted. The videos go first, so
+/// none of them becomes the song that waits paused when the one that played went with its file.
+fn restore_order(
+    order: &mut Order<Origin>,
+    position: Duration,
+    deleted: &[(Owner, Vec<TrackId>)],
+    owner: &Owner,
+    include_videos: bool,
+) -> Duration {
+    if !include_videos {
+        filter_radio_order(order);
+    }
+    take_out_deleted(order, position, deleted, owner)
+}
+
 /// Takes out of `order` the files its owner `owner` deleted, and answers where playback picks up:
 /// at `position` while the current song is still there, or at the beginning of the next one,
 /// which becomes current, when it went.
@@ -182,7 +212,10 @@ mod tests {
     use logic::queue::Order;
     use music::{Track, TrackId};
 
-    use super::{hold_returns, take_out_deleted};
+    use music::{ContentKind, ItemId, RadioSeed};
+
+    use super::{hold_returns, restore_order, take_out_deleted};
+    use crate::Origin;
 
     fn file(name: &str) -> Track {
         Track {
@@ -211,6 +244,37 @@ mod tests {
         order.start(vec![b.clone(), a], 0, None);
         let at = take_out_deleted(&mut order, Duration::from_secs(42), &deleted, &owner);
         assert_eq!(at, Duration::from_secs(42));
+        assert_eq!(order.current().and_then(|track| track.id.clone()), b.id);
+    }
+
+    /// With videos turned off during the session, the song after a deleted held file is the next
+    /// one still allowed, never an automatic video that was waiting behind it.
+    #[test]
+    fn a_deleted_current_file_skips_videos_turned_off_meanwhile() {
+        let owner = (Some("youtube"), Some("alice".to_owned()));
+        let a = file("a");
+        let kind = |name: &str, content_kind| Track {
+            id: Some(TrackId::Provider(name.to_owned())),
+            name: name.to_owned(),
+            playable: true,
+            content_kind,
+            ..Default::default()
+        };
+        let (b, c) = (kind("b", ContentKind::Video), kind("c", ContentKind::Song));
+        let deleted = vec![(owner.clone(), vec![a.id.clone().unwrap()])];
+        let held = || {
+            let mut order = Order::new(false);
+            let radio = Origin::collection_radio(RadioSeed::Playlist, ItemId::provider("pl"));
+            order.start(vec![a.clone(), b.clone(), c.clone()], 0, Some(radio));
+            order
+        };
+        let mut order = held();
+        let at = restore_order(&mut order, Duration::from_secs(42), &deleted, &owner, false);
+        assert_eq!(at, Duration::ZERO);
+        assert_eq!(order.current().and_then(|track| track.id.clone()), c.id);
+
+        let mut order = held();
+        restore_order(&mut order, Duration::from_secs(42), &deleted, &owner, true);
         assert_eq!(order.current().and_then(|track| track.id.clone()), b.id);
     }
 

@@ -257,12 +257,11 @@ impl PublishBaseline {
     }
 }
 
-/// Hand-queue edits made here while commands waited for their answer, not yet sent: the queue as
-/// last published, the queue here, and the room's entries then. They are made again on the room
-/// as it stands whenever playback here is brought in step with it, until they go out.
+/// Hand-queue edits made here and not sent yet: the queue as last published and the room's
+/// entries then. The queue here is read again each time they are made on the room as it stands,
+/// so an edit made while they wait goes out with them, until playback here is brought in step.
 struct Edits {
     published: Vec<TrackId>,
-    here: Vec<TrackId>,
     known: HashSet<String>,
 }
 
@@ -293,8 +292,9 @@ pub struct Listening {
     retries: u32,
     /// The room as the server last described it.
     mirror: Mirror,
-    /// Whether an update went missing and the whole room was asked for again.
-    resyncing: bool,
+    /// Since when the whole room was asked for again after an update went missing. A room that
+    /// does not come back within `ANSWER` reconnects.
+    resyncing: Option<Instant>,
     /// A state to bring playback in step with once the session's provider is signed in here.
     waiting: Option<Shared>,
     baseline: PublishBaseline,
@@ -375,7 +375,7 @@ impl Listening {
             retry: None,
             retries: 0,
             mirror: Mirror::default(),
-            resyncing: false,
+            resyncing: None,
             waiting: None,
             baseline: PublishBaseline::default(),
             loading: false,
@@ -668,7 +668,10 @@ impl Listening {
         }
         let (link, heard) = Link::open(&self.io, url, ticket.ticket, first);
         // an end asked for while the connection was down goes out right after the seat
-        if self.ending.is_some() && link.send(Request::End) {
+        if self.ending.is_some()
+            && !end_spent(self.ending, self.end_tries)
+            && link.send(Request::End)
+        {
             self.ending = Some(Instant::now());
             self.end_tries += 1;
         }
@@ -731,7 +734,7 @@ impl Listening {
                 }
             }
             Reply::Update { by, state } => {
-                if self.resyncing {
+                if self.resyncing.is_some() {
                     return;
                 }
                 if self.mirror.update(state).is_err() {
@@ -750,7 +753,7 @@ impl Listening {
                     log::warn!("listening: the room came back incomplete, reconnecting");
                     return self.lost(cx);
                 }
-                self.resyncing = false;
+                self.resyncing = None;
                 match self.pending.is_empty() {
                     true => self.follow_room(cx),
                     false => self.behind = true,
@@ -801,7 +804,7 @@ impl Listening {
         self.retry = None;
         self.room = Some(room);
         self.mirror.replace(state).ok();
-        self.resyncing = false;
+        self.resyncing = None;
         self.behind = false;
         if first {
             let hold = self
@@ -819,7 +822,11 @@ impl Listening {
                 self.baseline.clear();
                 self.publish(cx);
             }
-            (true, false) => self.settle_baseline(cx),
+            // a seat taken back keeps the edits that never went out, and sends them
+            (true, false) => {
+                self.follow_room(cx);
+                self.publish(cx);
+            }
         }
         self.checking = Some(self.check_every(cx));
     }
@@ -872,16 +879,27 @@ impl Listening {
     /// Tries a dropped connection again with a fresh ticket, a little later each time, or gives
     /// up on it. The seat waits on the server for a minute, host role and all.
     fn lost(&mut self, cx: &mut Context<Self>) {
+        // what the listener edited after the commands still out was never sent, and goes out
+        // on the room as it stands once the seat is back; the commands themselves never do
+        if !self.pending.is_empty() {
+            self.stage_unsent(cx);
+        }
         self.link = None;
         self.hearing = None;
         self.pending.clear();
         self.pending_since = None;
+        // the seat taken back reads the whole room
+        self.resyncing = None;
         if self.room.is_none() {
             if self.asking {
                 self.reset(cx);
                 Toasts::show(Outcome::Failed, "toast-session-unreachable", cx);
             }
             return;
+        }
+        // an end lost with its link as often as it may go is given up, not sent once more
+        if end_spent(self.ending, self.end_tries) {
+            return self.end_unanswered(cx);
         }
         if self.retries >= RETRIES {
             self.reset(cx);
@@ -917,7 +935,7 @@ impl Listening {
         self.retry = None;
         self.retries = 0;
         self.mirror = Mirror::default();
-        self.resyncing = false;
+        self.resyncing = None;
         self.waiting = None;
         self.baseline.clear();
         self.checking = None;
@@ -974,7 +992,7 @@ impl Listening {
             .as_ref()
             .is_some_and(|link| link.send(Request::Resync))
         {
-            true => self.resyncing = true,
+            true => self.resyncing = Some(Instant::now()),
             false => self.lost(cx),
         }
     }
@@ -998,18 +1016,28 @@ impl Listening {
         if std::mem::take(&mut self.behind) || diverged {
             // the queue the listener edited while the answers were on their way keeps those
             // edits, made again on the room as it is now, whatever plays there
-            let published = self.baseline.mark.as_ref().map(Mark::queued);
-            let here = self.mark(cx).queued();
-            if let Some(published) = published.filter(|published| *published != here) {
-                self.rebased = Some(Edits {
-                    published,
-                    here,
-                    known: self.baseline.entries.clone(),
-                });
-            }
+            self.stage_unsent(cx);
             self.follow_room(cx);
         }
         self.publish(cx);
+    }
+
+    /// Keeps the hand-queue edits made here since the last publish, which nothing sent, to be
+    /// made again on the room before playback here is brought in step with it. Edits kept
+    /// already stay as they were, with the room's entries as they stood then.
+    fn stage_unsent(&mut self, cx: &App) {
+        if self.rebased.is_some() {
+            return;
+        }
+        let Some(published) = self.baseline.mark.as_ref().map(Mark::queued) else {
+            return;
+        };
+        if published != self.mark(cx).queued() {
+            self.rebased = Some(Edits {
+                published,
+                known: self.baseline.entries.clone(),
+            });
+        }
     }
 
     /// `upcoming`, the room's, with its hand queue edited as the listener edited it meanwhile,
@@ -1028,7 +1056,9 @@ impl Listening {
                 .into_iter()
                 .filter_map(|(track, _)| Some((track.id.clone()?, track))),
         );
-        rebase(&edits.published, &edits.here, &room)
+        // the queue here as it is now, so an edit made while these waited is kept too
+        let here = self.mark(cx).queued();
+        rebase(&edits.published, &here, &room)
             .iter()
             .filter_map(|id| Some((songs.get(id)?.clone(), true)))
             .chain(context)
@@ -1072,7 +1102,6 @@ impl Listening {
     /// Brings playback here in step with the room as the mirror holds it.
     fn follow_room(&mut self, cx: &mut Context<Self>) {
         let mut shared = self.mirror.shared();
-        shared.upcoming = self.rebased_upcoming(shared.upcoming, cx);
         if shared.current.is_none() {
             // the room stopped: what was shared before plays on here only until it is changed,
             // and nothing still waiting to come up from an earlier state starts after all. Edits
@@ -1080,12 +1109,16 @@ impl Listening {
             self.waiting = None;
             self.waited = None;
             self.deferred = None;
+            self.stage_unsent(cx);
             if self.rebased.is_some() {
+                shared.upcoming = self.rebased_upcoming(shared.upcoming, cx);
                 self.keep_edits(shared.upcoming, cx);
             }
             self.settle_baseline(cx);
             return;
         }
+        // the hand queue is made from the room's when it is applied, which may be a while yet
+        // for a song waiting for its cover or for the one here to play out
         self.waiting = Some(shared);
         self.catch_up(cx);
     }
@@ -1362,7 +1395,7 @@ impl Listening {
 
     /// Plays what `state` says, from where the session is now. Only what differs is touched, so
     /// a pause from another member does not reload the track here.
-    fn apply(&mut self, state: Shared, cx: &mut Context<Self>) {
+    fn apply(&mut self, mut state: Shared, cx: &mut Context<Self>) {
         let Some(track) = state.track().cloned() else {
             return;
         };
@@ -1373,6 +1406,10 @@ impl Listening {
             self.waiting = Some(state);
             return;
         }
+        // edits made here that never went out, while this state waited included, are made on
+        // the room's hand queue now, so taking it over keeps them
+        self.stage_unsent(cx);
+        state.upcoming = self.rebased_upcoming(state.upcoming, cx);
         let at = self.expected(&state);
         let queue = self.queue.clone();
         let current = queue.read(cx).current().and_then(|track| track.id.clone());
@@ -1465,7 +1502,7 @@ impl Listening {
     fn publish(&mut self, cx: &mut Context<Self>) {
         if self.room.is_none()
             || self.asking
-            || self.resyncing
+            || self.resyncing.is_some()
             || self.waiting.is_some()
             || !self.pending.is_empty()
             || !self.ready(cx)
@@ -1551,24 +1588,30 @@ impl Listening {
 
     /// Compares playback here with the session's every `CHECK`. A state held back for the track
     /// here to play out is tried again first, so a track that stalled and stopped notifying
-    /// cannot hold it past `LATE`. A command unanswered for `ANSWER` drops the link, which
-    /// reconnects to the room as it stands.
+    /// cannot hold it past `LATE`. A command, end or read of the whole room unanswered for
+    /// `ANSWER` drops the link, which reconnects to the room as it stands, however many pongs
+    /// still come.
     fn check_every(&self, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CHECK).await;
                 let alive = this.update(cx, |this, cx| {
-                    let late =
-                        |since: Option<Instant>| since.is_some_and(|at| at.elapsed() > ANSWER);
-                    // an end goes out again on the next connection until the server answers it,
-                    // or has gone unanswered too often, when this app leaves instead
-                    let unanswered = late(this.ending) && this.link.is_some();
-                    if unanswered && this.end_tries >= END_TRIES {
-                        return this.end_unanswered(cx);
-                    }
-                    if late(this.pending_since) || unanswered {
-                        log::warn!("listening: the room stopped answering");
-                        return this.lost(cx);
+                    if this.link.is_some() {
+                        match overdue(
+                            Waits {
+                                pending: this.pending_since,
+                                ending: this.ending,
+                                resyncing: this.resyncing,
+                            },
+                            this.end_tries,
+                        ) {
+                            Overdue::No => {}
+                            Overdue::End => return this.end_unanswered(cx),
+                            Overdue::Room => {
+                                log::warn!("listening: the room stopped answering");
+                                return this.lost(cx);
+                            }
+                        }
                     }
                     match this.waiting.is_some() {
                         true => this.catch_up(cx),
@@ -1820,6 +1863,41 @@ fn apply_track_switch<C>(
     true
 }
 
+/// Since when each kind of answer has been waited for on an open link.
+#[derive(Clone, Copy, Default)]
+struct Waits {
+    pending: Option<Instant>,
+    ending: Option<Instant>,
+    resyncing: Option<Instant>,
+}
+
+/// What a wait for an answer that ran past `ANSWER` calls for.
+#[derive(Debug, PartialEq, Eq)]
+enum Overdue {
+    No,
+    /// The end went out as often as it may, so this app leaves instead.
+    End,
+    /// The room stopped answering, so the link is made again.
+    Room,
+}
+
+fn overdue(waits: Waits, end_tries: u32) -> Overdue {
+    let late = |since: Option<Instant>| since.is_some_and(|at| at.elapsed() > ANSWER);
+    match (
+        late(waits.ending),
+        late(waits.pending) || late(waits.resyncing),
+    ) {
+        (true, _) if end_spent(waits.ending, end_tries) => Overdue::End,
+        (true, _) | (_, true) => Overdue::Room,
+        _ => Overdue::No,
+    }
+}
+
+/// Whether an end under way went out unanswered `END_TRIES` times, so it is never sent again.
+fn end_spent(ending: Option<Instant>, end_tries: u32) -> bool {
+    ending.is_some() && end_tries >= END_TRIES
+}
+
 fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
 }
@@ -1830,9 +1908,11 @@ mod tests {
 
     use music::TrackId;
 
+    use std::time::{Duration, Instant};
+
     use super::{
-        Changed, Intent, Mark, PublishBaseline, Request, Room, Seat, SessionEvent, Signed,
-        apply_track_switch, seat_request, signed,
+        ANSWER, Changed, END_TRIES, Intent, Mark, Overdue, PublishBaseline, Request, Room, Seat,
+        SessionEvent, Signed, Waits, apply_track_switch, end_spent, overdue, seat_request, signed,
     };
 
     fn mark(track: &str, playing: bool, upcoming: &[(&str, bool)]) -> Mark {
@@ -2025,5 +2105,42 @@ mod tests {
         );
         let changed = host.changes(&next, 0, 1, false, true).unwrap();
         assert!(changed.track);
+    }
+
+    /// A read of the whole room that never comes back reconnects, however alive the link looks,
+    /// and an end sent `END_TRIES` times is given up rather than sent again, whether its answer
+    /// timed out or its link closed first.
+    #[test]
+    fn unanswered_waits_never_stall_the_session() {
+        let late = Instant::now().checked_sub(ANSWER + Duration::from_secs(1));
+        let fresh = Some(Instant::now());
+        assert_eq!(overdue(Waits::default(), 0), Overdue::No);
+        let resyncing = Waits {
+            resyncing: late,
+            ..Waits::default()
+        };
+        assert_eq!(overdue(resyncing, 0), Overdue::Room);
+        let waiting = Waits {
+            resyncing: fresh,
+            ..Waits::default()
+        };
+        assert_eq!(overdue(waiting, 0), Overdue::No);
+
+        let ending = Waits {
+            ending: late,
+            ..Waits::default()
+        };
+        assert_eq!(overdue(ending, END_TRIES - 1), Overdue::Room);
+        assert_eq!(overdue(ending, END_TRIES), Overdue::End);
+        // a link lost before the answer was due counts against the same budget, and the last
+        // try still waits for its answer while its link is open
+        assert!(!end_spent(fresh, END_TRIES - 1));
+        assert!(end_spent(fresh, END_TRIES));
+        assert!(!end_spent(None, END_TRIES));
+        let last = Waits {
+            ending: fresh,
+            ..Waits::default()
+        };
+        assert_eq!(overdue(last, END_TRIES), Overdue::No);
     }
 }

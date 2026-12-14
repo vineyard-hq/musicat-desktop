@@ -440,7 +440,7 @@ impl Queue {
 
 /// Filters automatic radio videos out of `order` while keeping history, current playback,
 /// explicit radio seeds, manual entries and tracks from unclassified providers.
-fn filter_radio_order(order: &mut Order<Origin>) {
+pub(crate) fn filter_radio_order(order: &mut Order<Origin>) {
     order.filter_matching(is_filtered_radio_entry);
 }
 

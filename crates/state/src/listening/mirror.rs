@@ -1091,6 +1091,25 @@ mod tests {
         assert_eq!(rebased, ids(&["b", "x", "c"]));
     }
 
+    /// Edits kept for a link that dropped while commands were out are made against what was
+    /// published, so a command whose answer never came is not sent again: a song it queued that
+    /// the room never took stays out, while songs queued here after it, however late, go in.
+    #[test]
+    fn unsent_edits_never_resend_a_command_still_out() {
+        let ids = |songs: &[&str]| songs.iter().map(|song| id(song)).collect::<Vec<_>>();
+        let room = [(id("a"), true)];
+        // `b` went out unanswered; `c` was queued after it, and `d` while the room loaded
+        let published = ids(&["a", "b"]);
+        assert_eq!(
+            rebase(&published, &ids(&["a", "b", "c"]), &room),
+            ids(&["a", "c"])
+        );
+        assert_eq!(
+            rebase(&published, &ids(&["a", "b", "c", "d"]), &room),
+            ids(&["a", "c", "d"])
+        );
+    }
+
     /// A song taken out here while someone else replaced its entry with another copy of it
     /// leaves that copy alone: the edit named an entry that is already gone.
     #[test]
