@@ -137,7 +137,9 @@ enum RecommendationTarget {
     },
     Segue,
     Context,
-    Refill,
+    /// A stretch with nothing but unknown tracks, and the station it was fetched from, which is
+    /// asked again if no verdict comes back.
+    Refill(Station),
     Similar(usize),
 }
 
@@ -1224,6 +1226,10 @@ pub struct Playback {
     topping: Option<Task<()>>,
     /// Continuations in a row that brought no track the queue had not already heard.
     dry: u8,
+    /// Times in a row the station's stretch came back with no verdict for any of its tracks.
+    unanswered: u8,
+    /// The pause before such a stretch is asked for again; the station waits while it is set.
+    station_wait: Option<Task<()>>,
     /// The streaming engine's event pump; dropping it stops listening.
     task: Option<Task<()>>,
     local_task: Option<Task<()>>,
@@ -1628,6 +1634,8 @@ impl Playback {
             station: None,
             topping: None,
             dry: 0,
+            unanswered: 0,
+            station_wait: None,
             task: None,
             local_task: None,
             outside_task: None,
@@ -3631,6 +3639,8 @@ impl Playback {
         self.station = None;
         self.topping = None;
         self.dry = 0;
+        self.unanswered = 0;
+        self.station_wait = None;
     }
 
     /// Reports why a start target was rejected before handing over or mutating the queue.
@@ -3947,7 +3957,7 @@ impl Playback {
         let station_page = matches!(
             target,
             RecommendationTarget::Context
-                | RecommendationTarget::Refill
+                | RecommendationTarget::Refill(_)
                 | RecommendationTarget::Start { .. }
         );
         let batch_generation = move |queue: &Queue| {
@@ -3966,10 +3976,12 @@ impl Playback {
             RecommendationTarget::Segue => &mut self.autoplay_classification,
             _ => &mut self.classification,
         };
+        // Autoplay plays nothing until it knows, so it waits less than a page behind the queue.
+        let wait = matches!(target, RecommendationTarget::Segue).then_some(station::AUTOPLAY_WAIT);
         *slot = Some(cx.spawn(async move |this, cx| {
             let mut tasks = tokio::task::JoinSet::new();
             tasks.spawn_on(
-                classification::resolve(service, pending.clone(), stop_online),
+                classification::resolve(service, pending.clone(), stop_online, wait),
                 &io.handle(),
             );
             // Keep the original page until the UI applies the result. A preference
@@ -3977,7 +3989,9 @@ impl Playback {
             let resolved = tokio::select! {
                 biased;
                 _ = allow_pending.changed() => None,
-                result = tasks.join_next() => Some(result.and_then(Result::ok).unwrap_or_default()),
+                result = tasks.join_next() => Some(result.and_then(Result::ok).unwrap_or(
+                    classification::Resolved { songs: Vec::new(), unanswered: true },
+                )),
             };
             drop(tasks);
             this.update(cx, |this, cx| {
@@ -3985,7 +3999,7 @@ impl Playback {
                     RecommendationTarget::Start { .. } => this.start_classification = None,
                     RecommendationTarget::Segue => this.autoplay_classification = None,
                     RecommendationTarget::Similar(_) => this.similar_classification = None,
-                    RecommendationTarget::Context | RecommendationTarget::Refill => {
+                    RecommendationTarget::Context | RecommendationTarget::Refill(_) => {
                         this.classification = None
                     }
                 }
@@ -4015,9 +4029,9 @@ impl Playback {
                     }
                     return;
                 }
-                let mut songs = match (this.include_music_videos, resolved) {
-                    (true, _) => pending,
-                    (false, Some(songs)) => songs,
+                let (mut songs, unanswered) = match (this.include_music_videos, resolved) {
+                    (true, _) => (pending, false),
+                    (false, Some(resolved)) => (resolved.songs, resolved.unanswered),
                     // A second toggle restored filtering before this callback ran.
                     (false, None) => return this.resolve_pending(pending, &origin, target, cx),
                 };
@@ -4042,8 +4056,31 @@ impl Playback {
                         this.queue
                             .update(cx, |queue, cx| queue.extend_similar(songs, origin, cx));
                     }
-                    RecommendationTarget::Context | RecommendationTarget::Refill => {
-                        if matches!(target, RecommendationTarget::Refill) {
+                    RecommendationTarget::Refill(asked) if songs.is_empty() && unanswered => {
+                        // Not knowing is not running dry: wait and ask for the same stretch again.
+                        match station::unanswered_retry(this.unanswered) {
+                            Some(delay) => {
+                                this.unanswered += 1;
+                                log::info!(
+                                    "playback: no verdict for the station's stretch, asking again in {}s",
+                                    delay.as_secs()
+                                );
+                                this.station = Some(asked);
+                                this.wait_for_station(delay, cx);
+                            }
+                            None => {
+                                log::warn!("playback: the station's stretch stayed unanswered, dropping it");
+                                this.unanswered = 0;
+                                this.station = None;
+                            }
+                        }
+                        if this.station.is_none() && this.topping.is_none() {
+                            this.stranded(cx);
+                        }
+                    }
+                    RecommendationTarget::Context | RecommendationTarget::Refill(_) => {
+                        if matches!(target, RecommendationTarget::Refill(_)) {
+                            this.unanswered = 0;
                             this.dry = station::dry_after(this.dry, songs.len());
                             if station::ran_dry(this.dry) {
                                 this.station = None;
@@ -4454,6 +4491,7 @@ impl Playback {
     fn continue_station(&mut self, cx: &mut Context<Self>) {
         if self.topping.is_some()
             || self.classification.is_some()
+            || self.station_wait.is_some()
             || !station::runs_low(self.queue.read(cx).ahead())
         {
             return;
@@ -4500,8 +4538,9 @@ impl Playback {
                         let pending =
                             station::recommendations(&mut tracks, this.include_music_videos);
                         let target = if tracks.is_empty() && !pending.is_empty() {
-                            RecommendationTarget::Refill
+                            RecommendationTarget::Refill(station.clone())
                         } else {
+                            this.unanswered = 0;
                             this.dry = station::dry_after(this.dry, tracks.len());
                             RecommendationTarget::Context
                         };
@@ -4528,6 +4567,23 @@ impl Playback {
             },
             cx,
         ));
+    }
+
+    /// Asks for the station's next stretch again once `delay` has passed, unless the queue has
+    /// left the station by then. Until it does, `continue_station` holds off and the queue plays
+    /// what it has; a queue that ends meanwhile waits for the station, as it does for a fetch.
+    fn wait_for_station(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.station_wait = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                this.station_wait = None;
+                this.continue_station(cx);
+                if this.topping.is_none() {
+                    this.stranded(cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Picks playback back up when the station that was covering the end of the queue stops
@@ -4773,6 +4829,7 @@ impl Playback {
             // The station's next stretch is on its way; playing resumes when it lands.
             _ if (self.topping.is_some()
                 || self.classification.is_some()
+                || self.station_wait.is_some()
                 || self.start_classification.is_some()
                 || (self.sought.is_some() && self.fetch.is_some()))
                 && !self.queue.read(cx).has_next() => {}

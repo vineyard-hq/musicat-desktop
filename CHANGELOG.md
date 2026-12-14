@@ -113,6 +113,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.
 - Undoing a move, moving a song, quitting or signing out no longer loses or brings back playlist songs, and liked songs and new or deleted playlists stay put while the library refreshes.
 - Saving the tags of a local file no longer risks emptying it if the computer loses power right after, except for a file with several hard links or one another account owns.
 - Seeking a paused song before it finishes loading no longer leaves the player stuck loading.

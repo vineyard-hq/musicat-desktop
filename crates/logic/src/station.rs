@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use music::features::{CollectionRadio, Radio};
@@ -15,6 +16,19 @@ pub const LOOKAHEAD: usize = 10;
 /// is dropped. An empty stretch lands with the queue still short, which asks for the next one
 /// straight away, so a provider serving the same tracks over would otherwise never be let go of.
 pub const DRY_LIMIT: u8 = 3;
+
+/// How many times a stretch is asked for again while none of its tracks can be told song or
+/// video, because the classification failed rather than found videos, before the station is
+/// dropped as if it had run dry.
+pub const UNANSWERED_LIMIT: u8 = 4;
+
+/// How long a station waits before asking again for its first unanswered stretch. Each retry
+/// after it waits twice as long, so an outage of the classification is never hammered.
+pub const UNANSWERED_WAIT: Duration = Duration::from_secs(5);
+
+/// How long autoplay may stay silent, once the queue has ended, while it finds out whether the
+/// radio it fetched holds songs. Past it the queue ends as it would with nothing found.
+pub const AUTOPLAY_WAIT: Duration = Duration::from_secs(5);
 
 /// How many of a collection's songs seed one stretch of its blended radio.
 const BLEND_WIDTH: usize = 3;
@@ -54,6 +68,14 @@ pub fn dry_after(dry: u8, fresh: usize) -> u8 {
 /// Whether a station that came back empty `dry` times in a row is dropped.
 pub fn ran_dry(dry: u8) -> bool {
     dry >= DRY_LIMIT
+}
+
+/// How long to wait before asking again for a stretch that came back with nothing but tracks no
+/// verdict could be found for, `before` being how many times in a row that already happened.
+/// Such a stretch is neither fresh nor dry: the station keeps its place and the queue plays on.
+/// `None` once [`UNANSWERED_LIMIT`] retries are spent, when the station is dropped.
+pub fn unanswered_retry(before: u8) -> Option<Duration> {
+    (before < UNANSWERED_LIMIT).then(|| UNANSWERED_WAIT * 2u32.pow(before.into()))
 }
 
 /// Whether a queue with `ahead` tracks left to play is short enough to ask for more.
@@ -330,6 +352,19 @@ mod tests {
         ]);
         assert_eq!(seeds.len(), 1);
         assert_eq!(seeds[0].id.as_ref(), Some(&seed));
+    }
+
+    #[test]
+    fn unanswered_stretches_back_off_then_drop_the_station() {
+        let waits: Vec<_> = (0..=UNANSWERED_LIMIT).map(unanswered_retry).collect();
+        assert_eq!(
+            waits,
+            [5, 10, 20, 40]
+                .map(|secs| Some(Duration::from_secs(secs)))
+                .into_iter()
+                .chain([None])
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
