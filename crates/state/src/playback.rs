@@ -2403,6 +2403,8 @@ impl Playback {
         }
         // a track a restored queue kept by id alone is looked up before an engine gets it
         if self.awaits_details(track, cx) {
+            // what played before stops, so the one picked is the one paused or played
+            self.halt();
             self.track = Some(track.clone());
             self.load = None;
             // the load was asked to play, so the answer plays it whatever played before
@@ -5586,9 +5588,10 @@ impl Playback {
             .collect();
         self.unvetted = false;
         if asked.is_empty() {
-            return;
+            return self.look_up_bare(cx);
         }
         let checked: HashSet<String> = asked.iter().cloned().collect();
+        let replacements = self.queue.read(cx).replacements();
         self.vetting = Some(Io::global(cx).load(
             async move { client.tracks_by_id(&asked).await },
             move |this: &mut Self, read, cx| {
@@ -5596,6 +5599,10 @@ impl Playback {
                 let session = this.session.read(cx);
                 if session.saved_account() != account {
                     return;
+                }
+                // an answer about a queue the listener has since replaced is not this one's
+                if this.queue.read(cx).replacements() != replacements {
+                    return this.vet(cx);
                 }
                 // the queue on show belongs to a listen together session started meanwhile, and
                 // the listener's own is checked once it comes back
@@ -5655,6 +5662,8 @@ impl Playback {
                             );
                         }
                         this.unvetted = true;
+                        // the tracks kept by id alone are looked up all the same
+                        this.look_up_bare(cx);
                     }
                 }
             },
@@ -5668,7 +5677,8 @@ impl Playback {
     /// answers are whole; one a partial answer left out stays bare and is asked about again at
     /// the next sign-in or reconnect, as is a batch that failed.
     fn look_up_bare(&mut self, cx: &mut Context<Self>) {
-        if !self.may_look_up(cx) || self.looking_up.is_some() {
+        // a lookup asked for while the restored queue is checked waits for the check to answer
+        if !self.may_look_up(cx) || self.looking_up.is_some() || self.vetting.is_some() {
             return;
         }
         let missed = &self.missed;
@@ -5688,6 +5698,7 @@ impl Playback {
             .filter_map(TrackId::provider)
             .map(str::to_owned)
             .collect();
+        let replacements = self.queue.read(cx).replacements();
         self.looking_up = Some(Io::global(cx).load(
             async move { client.tracks_by_id(&asked).await },
             move |this: &mut Self, read, cx| {
@@ -5697,6 +5708,10 @@ impl Playback {
                 // the listener's own is looked up once it comes back
                 if session.saved_account() != account || this.together {
                     return;
+                }
+                // an answer about a queue the listener has since replaced is not this one's
+                if this.queue.read(cx).replacements() != replacements {
+                    return this.look_up_bare(cx);
                 }
                 let whole = session.answers_whole();
                 let read = match read {
@@ -5733,13 +5748,10 @@ impl Playback {
         ));
     }
 
-    /// Whether tracks kept by id alone can be looked up now: signed in, the restored queue
-    /// checked, and no listen together session showing its own queue.
+    /// Whether tracks kept by id alone can be looked up, now or once the check of the restored
+    /// queue answers: signed in, and no listen together session showing its own queue.
     fn may_look_up(&self, cx: &App) -> bool {
-        !self.together
-            && !self.unvetted
-            && self.vetting.is_none()
-            && self.session.read(cx).client().is_some()
+        !self.together && self.session.read(cx).client().is_some()
     }
 
     /// Whether `track` is the current one and still to be looked up, with a lookup able to
@@ -5760,11 +5772,15 @@ impl Playback {
     /// for plays as it was saved, as it would offline.
     pub(super) fn play_bare_current(&mut self, cx: &mut Context<Self>) {
         let current = self.queue.read(cx).current().cloned();
-        let same = |track: &Track| current.as_ref().is_some_and(|now| now.id == track.id);
-        if let Some(fresh) = current.clone()
-            && self.track.as_ref().is_some_and(same)
-        {
-            self.track = Some(fresh);
+        // the playing copy takes the details it gained, keeping a length the engine reported
+        if let Some(fresh) = current.clone() {
+            match self.track.as_ref() {
+                Some(track) if track.id == fresh.id && track.duration.is_zero() => {
+                    self.track = Some(fresh);
+                }
+                Some(track) if track.id == fresh.id => self.refresh_track(&fresh, cx),
+                _ => {}
+            }
         }
         if !self.resume_ready && self.resume_at.is_some() && self.deferred_load.is_none() {
             self.prepare_resume(cx);
