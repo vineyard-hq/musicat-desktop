@@ -11,9 +11,10 @@ use music::Album;
 use music::ItemId;
 use state::{
     Collection, Library, LibraryPart, LibraryState, Network, Origin, Playback, Shelf, Sonora,
+    Whence,
 };
 use ui::rank::{HANDY, NICE, SPARE, USEFUL};
-use ui::{Cell, ColumnSpec, Menu, Pin, Sort, TableSource, Width};
+use ui::{Cell, ColumnSpec, Menu, Pin, Playing, Sort, TableSource, Width};
 
 use crate::shared::blend::{self, Joined, Reach};
 use crate::shared::cells::{
@@ -393,6 +394,15 @@ impl TableSource for AlbumSource {
             let origin = Origin::album(album.id.clone());
             self.playback.read(cx).playing_from(&origin, cx).is_some()
         })
+    }
+
+    fn playing_rows(&self, cx: &App) -> Playing {
+        super::playing_row(
+            &self.playback,
+            Whence::Album,
+            self.albums(cx).iter().map(|album| &album.id),
+            cx,
+        )
     }
 
     fn is_loading(&self, cx: &App) -> bool {

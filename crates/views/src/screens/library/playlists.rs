@@ -9,10 +9,10 @@ use music::Playlist;
 use router::Destination;
 use state::{
     Collection, Folder, Library, LibraryPart, LibraryState, Network, Origin, Playback, Shelf,
-    Sonora,
+    Sonora, Whence,
 };
 use ui::rank::{ESSENTIAL, HANDY, NICE, SPARE};
-use ui::{Cell, ColumnSpec, Menu, Pin, PinKind, Sort, TableSource, Width};
+use ui::{Cell, ColumnSpec, Menu, Pin, PinKind, Playing, Sort, TableSource, Width};
 
 use crate::shared::blend::{self, Joined, Reach};
 use crate::shared::cards::{folder_pin, holding};
@@ -399,6 +399,15 @@ impl TableSource for PlaylistSource {
             let origin = Origin::playlist(playlist.id.clone());
             self.playback.read(cx).playing_from(&origin, cx).is_some()
         })
+    }
+
+    fn playing_rows(&self, cx: &App) -> Playing {
+        super::playing_row(
+            &self.playback,
+            Whence::Playlist,
+            self.playlists(cx).iter().map(|playlist| &playlist.id),
+            cx,
+        )
     }
 
     fn is_loading(&self, cx: &App) -> bool {

@@ -9,9 +9,9 @@ use gpui::{AnyElement, App, Entity, SharedString};
 use i18n::t;
 use music::ItemId;
 use music::SavedArtist;
-use state::{Library, LibraryPart, LibraryState, Network, Origin, Playback, Shelf, Sonora};
+use state::{Library, LibraryPart, LibraryState, Network, Origin, Playback, Shelf, Sonora, Whence};
 use ui::rank::{ESSENTIAL, HANDY};
-use ui::{Cell, ColumnSpec, Menu, Pin, Sort, TableSource, Width};
+use ui::{Cell, ColumnSpec, Menu, Pin, Playing, Sort, TableSource, Width};
 
 use crate::shared::blend::{self, Joined, Reach};
 use crate::shared::cells::{ArtworkCell, DATE, IndexCell, NUMBER, TextCell};
@@ -236,6 +236,15 @@ impl TableSource for ArtistSource {
             let origin = Origin::artist(artist.id.clone());
             self.playback.read(cx).playing_from(&origin, cx).is_some()
         })
+    }
+
+    fn playing_rows(&self, cx: &App) -> Playing {
+        super::playing_row(
+            &self.playback,
+            Whence::Artist,
+            self.artists(cx).iter().map(|artist| &artist.id),
+            cx,
+        )
     }
 
     fn is_loading(&self, cx: &App) -> bool {
