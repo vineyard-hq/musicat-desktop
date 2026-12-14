@@ -102,7 +102,8 @@ impl EqualizerView {
             rule.device.id().unwrap_or("other")
         ));
         let device = rule.device.clone();
-        let remove = Button::new(("equalizer-rule-remove", index))
+        // keyed under the rule's own row, so the keyboard leaves with the rule it removed
+        let remove = Button::new("equalizer-rule-remove")
             .small()
             .ghost()
             .icon("icons/x.svg")

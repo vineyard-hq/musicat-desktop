@@ -193,7 +193,8 @@ impl Render for Members {
                 })
                 .when(hosting && !member.host && !you, |this| {
                     this.child(
-                        Button::new(("member-remove", index))
+                        // keyed under the member's own row, so the keyboard leaves with them
+                        Button::new("member-remove")
                             .small()
                             .name(t!("devices-jam-remove-member", name = name(member)))
                             .label(t!("devices-jam-remove"))

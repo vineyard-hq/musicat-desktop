@@ -1,8 +1,8 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, Focusable as _, Pixels,
-    SharedString, Stateful, Window, div,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable as _,
+    Pixels, SharedString, Stateful, Window, div,
 };
 use i18n::t;
 use music::equalizer::{
@@ -275,9 +275,14 @@ impl EqualizerView {
             .ghost()
             .icon("icons/x.svg")
             .tooltip("equalizer-remove-filter")
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.graph
-                    .update(cx, |graph, cx| graph.remove_filter(index, cx))
+                    .update(cx, |graph, cx| graph.remove_filter(index, cx));
+                // Filters are kept by place, so the button at this place now removes the next
+                // filter. A key press lets go of it rather than leave a second press there.
+                if event.is_keyboard() {
+                    ui::FocusFallback::release(window, cx);
+                }
             }));
         let frequency = field_box(
             ("equalizer-frequency-field", index),
