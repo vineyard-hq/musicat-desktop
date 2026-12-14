@@ -375,6 +375,25 @@ impl LocalClient {
             .unwrap_or_else(|| id.to_owned())
     }
 
+    /// The id a playlist row for `id` is stored under. Once a later scan has migrated the store
+    /// away from this client's path, or given that path to another file, a row written there
+    /// would name another recording, so the write is refused unless the migration says where
+    /// the song went in this playlist. The caller holds `state` across the write.
+    fn stored_id(&self, playlist_id: &str, id: &str, state: &MigrationState) -> Result<String> {
+        let id = self.current_id(id);
+        if let Some(target) = state
+            .playlists
+            .get(playlist_id)
+            .and_then(|playlist| playlist.get(&id))
+        {
+            return Ok(target.clone());
+        }
+        if state.moved_away.contains(&id) || state.reused.contains(&id) {
+            return Err(anyhow!("cannot add a song a newer scan has moved"));
+        }
+        Ok(id)
+    }
+
     /// Keeps old album links usable after an entire folder-based album moves.
     fn current_album_id(&self, id: &str) -> String {
         self.local_album(id)
@@ -821,7 +840,9 @@ impl MusicApi for LocalClient {
     }
 
     async fn add_track_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
-        self.store.add(playlist_id, &self.current_id(track_id))
+        let state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
+        self.store
+            .add(playlist_id, &self.stored_id(playlist_id, track_id, &state)?)
     }
 
     fn playlist_repeats(&self) -> bool {
@@ -829,7 +850,12 @@ impl MusicApi for LocalClient {
     }
 
     async fn add_tracks_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
-        let ids: Vec<String> = track_ids.iter().map(|id| self.current_id(id)).collect();
+        // Held across the write, so a rescan's migration lands either before or after it.
+        let state = self.migrations.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = track_ids
+            .iter()
+            .map(|id| self.stored_id(playlist_id, id, &state))
+            .collect::<Result<Vec<_>>>()?;
         self.store.extend(playlist_id, &ids).map(|_| ())
     }
 
@@ -1308,6 +1334,9 @@ impl music::features::PlaylistInsert for LocalClient {
                 aliases.push(id);
             }
             return self.store.insert_if_absent(playlist_id, target, &aliases);
+        }
+        if state.moved_away.contains(&id) || state.reused.contains(&id) {
+            return Err(anyhow!("cannot add a song a newer scan has moved"));
         }
         self.store.insert_if_absent(playlist_id, &id, &aliases)
     }
@@ -2629,16 +2658,12 @@ mod tests {
         assert_eq!(first.reconciled_scan_id(), second.scan_id());
         assert_eq!(second.reconciled_scan_id(), second.scan_id());
 
-        // Simulate a row still stored under its old path (e.g. written by `first` after reconcile)
-        // while `second` displays it as `local:b`.
+        // Simulate a row still stored under its old path while `second` displays it as `local:b`.
         second
             .remove_tracks_from_playlist(&mix, &["local:b".into()])
             .await
             .unwrap();
-        first
-            .add_tracks_to_playlist(&mix, &["local:a".into()])
-            .await
-            .unwrap();
+        first.store.add(&mix, "local:a").unwrap();
         assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a"]);
         assert_eq!(playlist_track_ids(&second, &mix).await, ["local:b"]);
 
@@ -2713,14 +2738,8 @@ mod tests {
             .remove_tracks_from_playlist(&collided, &["local:b".into()])
             .await
             .unwrap();
-        first
-            .add_tracks_to_playlist(&mix, &["local:a".into()])
-            .await
-            .unwrap();
-        first
-            .add_tracks_to_playlist(&collided, &["local:a".into()])
-            .await
-            .unwrap();
+        first.store.add(&mix, "local:a").unwrap();
+        first.store.add(&collided, "local:a").unwrap();
         assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a"]);
         assert_eq!(
             second.store.tracks(&collided).unwrap(),
@@ -2810,11 +2829,22 @@ mod tests {
         );
         second.reconcile(std::slice::from_ref(&first)).unwrap();
 
-        // Late write stores `local:a` while `second` already shows it as `local:b`.
-        first
-            .add_tracks_to_playlist(&mix, &["local:a".into()])
-            .await
-            .unwrap();
+        // A late write from `first` would store `local:a` while `second` already shows it as
+        // `local:b`, a path a later scan may give to another file, so it is refused.
+        assert!(
+            first
+                .add_tracks_to_playlist(&mix, &["local:a".into()])
+                .await
+                .is_err()
+        );
+        assert!(
+            first
+                .insert_track(&mix, &TrackId::from("local:a"))
+                .await
+                .is_err()
+        );
+        // A row the migration missed still stands for `local:b` until the path is reused.
+        first.store.add(&mix, "local:a").unwrap();
         let b = TrackId::from("local:b");
         assert!(!second.insert_track(&mix, &b).await.unwrap());
         assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a"]);

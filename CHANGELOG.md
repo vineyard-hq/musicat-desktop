@@ -112,6 +112,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Undoing a move, moving a song, quitting or signing out no longer loses or brings back playlist songs, and liked songs and new or deleted playlists stay put while the library refreshes.
 - History stops loading when a refresh fails during an outage.
 - Musicat explains when it cannot verify the saved account or record cleanup before signing out.
 - Restarting Musicat after sign-out cleanup begins no longer restores the signed-out account.
