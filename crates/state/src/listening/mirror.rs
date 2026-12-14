@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use music::{Track, TrackId};
 
-use super::wire::{Op, State, WireTrack};
+use super::wire::{MAX_TRACKS, Op, State, WireTrack};
 
 /// The room as the server last described it.
 #[derive(Default)]
@@ -61,10 +61,39 @@ impl Shared {
 /// split into what was queued by hand and the stretch of the collection after it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Local {
-    pub current: Option<TrackId>,
+    pub current: Now,
     pub playing: bool,
     pub queued: Vec<TrackId>,
     pub context: Vec<TrackId>,
+}
+
+/// What plays here, as far as the room may hear of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Now {
+    /// A song the room can be told of.
+    Song(TrackId),
+    /// A file on this disk or a station, which the room never hears of and never follows.
+    Unshared,
+    /// Nothing at all.
+    Nothing,
+}
+
+impl Now {
+    /// What plays here, going by the id of the current track.
+    pub fn of(id: Option<&TrackId>) -> Self {
+        match id {
+            None => Self::Nothing,
+            Some(id) if id.is_local() || id.is_station() => Self::Unshared,
+            Some(id) => Self::Song(id.clone()),
+        }
+    }
+
+    fn song(&self) -> Option<&TrackId> {
+        match self {
+            Self::Song(id) => Some(id),
+            Self::Unshared | Self::Nothing => None,
+        }
+    }
 }
 
 /// What changed here since playback was last shared or brought in step.
@@ -78,6 +107,8 @@ pub(crate) struct Changed {
     pub queue: bool,
     /// The collection's stretch after the queue.
     pub context: bool,
+    /// The song before played out to its end, rather than the listener moving on.
+    pub ended: bool,
 }
 
 impl Mirror {
@@ -186,10 +217,26 @@ impl Mirror {
         let mut current = self.current.clone();
         let current_song = current.as_deref().and_then(|id| self.song(id));
 
-        if changed.track && local.current.as_ref() != current_song {
-            let Some(id) = &local.current else {
-                // a file on this disk or nothing at all: the room keeps what it plays
-                return ops;
+        let here = local.current.song();
+        if changed.track && here != current_song {
+            let id = match &local.current {
+                Now::Song(id) => id,
+                // the room's song played out here with nothing after it: the room moves on to
+                // whatever it holds next, or stops
+                Now::Nothing if changed.ended => {
+                    if let Some(from) = &current {
+                        ops.push(Op::Advance {
+                            from: Some(from.clone()),
+                            to: None,
+                            position: 0,
+                            playing: local.playing,
+                        });
+                    }
+                    return ops;
+                }
+                // a file on this disk, a station or a stop here by hand: the room keeps what it
+                // plays
+                Now::Unshared | Now::Nothing => return ops,
             };
             let picked = queue
                 .iter()
@@ -226,7 +273,11 @@ impl Mirror {
             }
         } else if (changed.playback || changed.track)
             && let Some(from) = &current
+            && here.is_some()
+            && here == current_song
         {
+            // only the room's own song is played, paused or sought for it, never one it does
+            // not play
             ops.push(Op::Set {
                 from: from.clone(),
                 playing: local.playing,
@@ -259,7 +310,8 @@ impl Mirror {
 }
 
 /// The commands that turn the room's hand-queued `room` into `local`: what went is removed by
-/// entry, what came is queued, and the rest is put in order.
+/// entry, the rest is put in order, and each run of new songs is queued right after the entry
+/// it follows here, so it lands in the same place for everyone.
 fn queue_ops(
     room: &[(String, TrackId)],
     local: &[TrackId],
@@ -288,32 +340,45 @@ fn queue_ops(
     if !removed.is_empty() {
         ops.push(Op::Remove { entries: removed });
     }
-    let added: Vec<WireTrack> = local
-        .iter()
-        .zip(&matched)
-        .filter(|(_, at)| at.is_none())
-        .filter_map(|(id, _)| track(id))
-        .collect();
-    if !added.is_empty() {
-        // songs put ahead of everything already queued go first, the rest after it
-        let first_kept = matched.iter().position(Option::is_some);
-        let last_added = matched.iter().rposition(Option::is_none);
-        let next = match (first_kept, last_added) {
-            (Some(kept), Some(added)) => added < kept,
-            _ => false,
-        };
-        ops.push(Op::Enqueue {
-            tracks: added,
-            next,
-        });
-    }
     let kept: Vec<usize> = matched.iter().flatten().copied().collect();
     if kept.windows(2).any(|pair| pair[0] > pair[1]) {
         ops.push(Op::Reorder {
             entries: kept.iter().map(|&at| room[at].0.clone()).collect(),
         });
     }
+    let any_kept = !kept.is_empty();
+    let mut after: Option<String> = None;
+    let mut run = Vec::new();
+    for (id, at) in local.iter().zip(&matched) {
+        match at {
+            Some(at) => {
+                ops.extend(enqueue(std::mem::take(&mut run), after.take(), any_kept));
+                after = Some(room[*at].0.clone());
+            }
+            None => run.extend(track(id)),
+        }
+    }
+    ops.extend(enqueue(run, after, any_kept));
     ops
+}
+
+/// The commands that queue `run` right after the entry `after`, or with none, in front of what
+/// is kept or, when nothing is, at the end. A run longer than one command takes goes in several,
+/// the last part first where each lands right after the same place, so they read in order.
+fn enqueue(run: Vec<WireTrack>, after: Option<String>, any_kept: bool) -> Vec<Op> {
+    let next = after.is_none() && any_kept;
+    let mut parts: Vec<Vec<WireTrack>> = run.chunks(MAX_TRACKS).map(<[_]>::to_vec).collect();
+    if after.is_some() || next {
+        parts.reverse();
+    }
+    parts
+        .into_iter()
+        .map(|tracks| Op::Enqueue {
+            tracks,
+            next,
+            after: after.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -370,7 +435,7 @@ mod tests {
 
     fn local(current: &str, queued: &[&str], context: &[&str]) -> Local {
         Local {
-            current: Some(id(current)),
+            current: Now::Song(id(current)),
             playing: true,
             queued: queued.iter().map(|song| id(song)).collect(),
             context: context.iter().map(|song| id(song)).collect(),
@@ -421,6 +486,7 @@ mod tests {
             [Op::Enqueue {
                 tracks: vec![wire("y")],
                 next: false,
+                after: Some("e2".into()),
             }]
         );
     }
@@ -448,6 +514,7 @@ mod tests {
                 Op::Enqueue {
                     tracks: vec![wire("y")],
                     next: true,
+                    after: None,
                 },
             ]
         );
@@ -531,7 +598,7 @@ mod tests {
     fn a_local_file_is_not_shared() {
         let mirror = room(&[], &[]);
         let here = Local {
-            current: Some(TrackId::Local("C:/Music/a.flac".into())),
+            current: Now::of(Some(&TrackId::Local("C:/Music/a.flac".into()))),
             playing: true,
             queued: vec![],
             context: vec![],
@@ -546,6 +613,139 @@ mod tests {
             found,
         );
         assert!(ops.is_empty());
+    }
+
+    /// Pausing or seeking a file or station here never pauses or seeks the room's song, which
+    /// it is not.
+    #[test]
+    fn playback_of_something_unshared_leaves_the_room_alone() {
+        let mirror = room(&[], &[]);
+        for id in [
+            TrackId::Local("C:/Music/a.flac".into()),
+            TrackId::Station("https://radio.example/stream".into()),
+        ] {
+            let mut here = Local {
+                current: Now::of(Some(&id)),
+                playing: false,
+                queued: vec![],
+                context: vec![],
+            };
+            for changed in [
+                Changed {
+                    playback: true,
+                    ..Changed::default()
+                },
+                Changed {
+                    track: true,
+                    playback: true,
+                    ..Changed::default()
+                },
+            ] {
+                assert!(mirror.plan(&here, changed, 7_000, found).is_empty());
+                here.playing = true;
+            }
+        }
+    }
+
+    /// The room's last song playing out here moves the room on, once; nothing playing here for
+    /// any other reason leaves the room as it is.
+    #[test]
+    fn a_song_that_played_out_moves_the_room_on() {
+        let mirror = room(&[], &[]);
+        let nothing = Local {
+            current: Now::Nothing,
+            playing: false,
+            queued: vec![],
+            context: vec![],
+        };
+        let ended = Changed {
+            track: true,
+            ended: true,
+            ..Changed::default()
+        };
+        assert_eq!(
+            mirror.plan(&nothing, ended, 0, found),
+            [Op::Advance {
+                from: Some("e1".into()),
+                to: None,
+                position: 0,
+                playing: false,
+            }]
+        );
+        let stopped = Changed {
+            track: true,
+            ..Changed::default()
+        };
+        assert!(mirror.plan(&nothing, stopped, 0, found).is_empty());
+    }
+
+    /// A song put between two queued ones lands right after the first of them for everyone,
+    /// rather than at the end of the queue.
+    #[test]
+    fn a_song_queued_in_the_middle_lands_there() {
+        let mirror = room(&[("e2", "x"), ("e3", "y")], &[]);
+        let ops = mirror.plan(
+            &local("a", &["x", "s", "y"], &[]),
+            Changed {
+                queue: true,
+                ..Changed::default()
+            },
+            0,
+            found,
+        );
+        assert_eq!(
+            ops,
+            [Op::Enqueue {
+                tracks: vec![wire("s")],
+                next: false,
+                after: Some("e2".into()),
+            }]
+        );
+    }
+
+    /// More songs than one command carries go in parts that land in order: the last part first,
+    /// each right after the same entry.
+    #[test]
+    fn many_songs_go_in_parts_that_keep_their_order() {
+        let mirror = room(&[("e2", "x"), ("e3", "y")], &[]);
+        let many: Vec<String> = (0..MAX_TRACKS + 6).map(|n| format!("s{n}")).collect();
+        let queued: Vec<&str> = std::iter::once("x")
+            .chain(many.iter().map(String::as_str))
+            .chain(std::iter::once("y"))
+            .collect();
+        let ops = mirror.plan(
+            &local("a", &queued, &[]),
+            Changed {
+                queue: true,
+                ..Changed::default()
+            },
+            0,
+            found,
+        );
+        let parts: Vec<(Vec<String>, Option<String>)> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Enqueue { tracks, after, .. } => (
+                    tracks.iter().map(|track| track.id.clone()).collect(),
+                    after.clone(),
+                ),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0, many[MAX_TRACKS..]);
+        assert_eq!(parts[1].0, many[..MAX_TRACKS]);
+        assert!(
+            parts
+                .iter()
+                .all(|(_, after)| after.as_deref() == Some("e2"))
+        );
+        // played back the way the server places them, they read as queued here
+        let mut placed = vec!["x".to_owned(), "y".to_owned()];
+        for (tracks, _) in parts {
+            placed.splice(1..1, tracks);
+        }
+        assert_eq!(placed, queued);
     }
 
     /// An update that skips a revision is refused, so the app reads the whole room instead of
@@ -605,7 +805,7 @@ mod tests {
         // a pause here does not ask the room to drop the song this app could not show
         let ops = mirror.plan(
             &Local {
-                current: Some(id("a")),
+                current: Now::Song(id("a")),
                 playing: false,
                 queued: vec![id("c")],
                 context: vec![],

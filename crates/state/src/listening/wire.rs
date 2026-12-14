@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use music::features::{listener_name, shared_picture};
 use music::{Track, TrackId};
 use serde::{Deserialize, Serialize};
 
@@ -14,8 +15,8 @@ pub(crate) const VERSION: u32 = 2;
 const MAX_ID: usize = 128;
 /// The longest title, credit or album name kept, in characters.
 const MAX_TEXT: usize = 300;
-/// The longest cover address kept, in bytes.
-const MAX_COVER: usize = 1024;
+/// How many songs one command may carry. More go out in several commands.
+pub(crate) const MAX_TRACKS: usize = 24;
 /// The longest a song may claim to be.
 const MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -73,9 +74,13 @@ pub(crate) enum Op {
         playing: bool,
         position: u64,
     },
+    /// Queues `tracks` right after the queued entry `after`, or with none named, at the end or
+    /// with `next` at the front.
     Enqueue {
         tracks: Vec<WireTrack>,
         next: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     Remove {
         entries: Vec<String>,
@@ -165,8 +170,9 @@ pub(crate) enum Reason {
 }
 
 /// A person in a session, as the server lists them. The name and picture come from the
-/// Musicat account that person signed in with.
+/// Musicat account that person signed in with, and are checked again here as they are read.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(from = "WireMember")]
 pub struct Member {
     pub id: String,
     pub name: String,
@@ -176,6 +182,31 @@ pub struct Member {
     /// Whether their connection dropped and their seat waits for them to come back.
     #[serde(default)]
     pub away: bool,
+}
+
+/// A member as the server writes it, before its name and picture are checked.
+#[derive(Deserialize)]
+struct WireMember {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    image: Option<String>,
+    host: bool,
+    #[serde(default)]
+    away: bool,
+}
+
+impl From<WireMember> for Member {
+    fn from(member: WireMember) -> Self {
+        Self {
+            id: member.id,
+            name: listener_name(&member.name).unwrap_or_default(),
+            image: member.image.filter(|image| shared_picture(image)),
+            host: member.host,
+            away: member.away,
+        }
+    }
 }
 
 /// The room at one revision. In an update, `queue` and `context` are absent when unchanged and
@@ -248,11 +279,11 @@ impl WireTrack {
             artists: text(&track.artists),
             album: text(&track.album),
             duration: track.duration.min(MAX_DURATION).as_millis() as u64,
-            isrc: track.meta.isrc.clone().filter(|isrc| isrc.len() <= 16),
+            isrc: track.meta.isrc.clone().filter(|isrc| valid_isrc(isrc)),
             cover: track
                 .cover
                 .as_deref()
-                .filter(|cover| public && public_https(cover))
+                .filter(|cover| public && shared_picture(cover))
                 .map(str::to_owned),
             explicit: track.explicit,
         })
@@ -279,15 +310,13 @@ impl WireTrack {
             cover: self
                 .cover
                 .as_deref()
-                .filter(|cover| public_https(cover))
+                .filter(|cover| shared_picture(cover))
                 .map(Arc::from),
             duration: Duration::from_millis(self.duration).min(MAX_DURATION),
             explicit: self.explicit,
             ..Track::default()
         };
-        if let Some(isrc) = self.isrc.as_ref().filter(|isrc| {
-            isrc.len() <= 16 && isrc.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        }) {
+        if let Some(isrc) = self.isrc.as_ref().filter(|isrc| valid_isrc(isrc)) {
             track.meta = music::TrackMeta {
                 isrc: Some(isrc.clone()),
                 ..music::TrackMeta::default()
@@ -316,18 +345,8 @@ fn valid_slug(slug: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-/// Whether `cover` is a short https address with a host and no credentials in it.
-fn public_https(cover: &str) -> bool {
-    let Some(rest) = cover.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    cover.len() <= MAX_COVER
-        && !host.is_empty()
-        && !host.contains('@')
-        && !cover
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte == b' ')
+fn valid_isrc(isrc: &str) -> bool {
+    isrc.len() == 12 && isrc.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// `text` trimmed, without control characters and cut to `MAX_TEXT` characters.
@@ -344,6 +363,8 @@ mod tests {
     use std::path::PathBuf;
 
     use serde_json::Value;
+
+    use music::features::SHARED_PICTURE;
 
     use super::*;
 
@@ -420,9 +441,33 @@ mod tests {
                         ..WireTrack::default()
                     }],
                     next: true,
+                    after: None,
                 },
             }),
             find("command", Some("enqueue"))
+        );
+        let after = requests
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|request| request["op"]["after"].is_string())
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            written(&Request::Command {
+                id: 8,
+                op: Op::Enqueue {
+                    tracks: vec![WireTrack {
+                        id: "abcdefghijk".into(),
+                        name: "Between".into(),
+                        duration: 1000,
+                        ..WireTrack::default()
+                    }],
+                    next: false,
+                    after: Some("e3".into()),
+                },
+            }),
+            after
         );
         for kind in ["resync", "leave", "end"] {
             let request = match kind {
@@ -432,6 +477,76 @@ mod tests {
             };
             assert_eq!(written(&request), find(kind, None));
         }
+    }
+
+    fn limit(name: &str) -> usize {
+        contract()["limits"][name].as_u64().unwrap() as usize
+    }
+
+    /// The largest command this app writes, of the longest songs it shares, fits in the frame
+    /// the server reads, and the limits it builds on are the ones the server holds.
+    #[test]
+    fn the_largest_command_fits_what_the_server_reads() {
+        assert_eq!(MAX_TRACKS, limit("tracks_per_command"));
+        assert_eq!(super::super::link::MAX_FRAME, limit("reply"));
+        assert_eq!(super::super::UPCOMING, limit("queue"));
+        assert!(super::super::WINDOW <= limit("context"));
+        let long = "\u{1d11e}".repeat(5_000);
+        let track = Track {
+            id: Some(TrackId::outside("s".repeat(32), "i".repeat(MAX_ID))),
+            name: long.clone(),
+            artists: Arc::from(long.as_str()),
+            album: Arc::from(long.as_str()),
+            cover: Some(Arc::from(format!(
+                "https://{}",
+                "c".repeat(SHARED_PICTURE - 8)
+            ))),
+            duration: Duration::MAX,
+            explicit: true,
+            meta: music::TrackMeta {
+                isrc: Some("GBARL9300135".into()),
+                ..music::TrackMeta::default()
+            }
+            .into(),
+            ..Track::default()
+        };
+        let longest = WireTrack::of(&track, true).unwrap();
+        assert!(longest.cover.is_some() && longest.isrc.is_some());
+        let command = Request::Command {
+            id: u64::MAX,
+            op: Op::Enqueue {
+                tracks: vec![longest.clone(); MAX_TRACKS],
+                next: true,
+                after: Some(format!("e{}", u64::MAX)),
+            },
+        };
+        let start = Request::Command {
+            id: u64::MAX,
+            op: Op::Start {
+                track: longest.clone(),
+                context: vec![longest; super::super::WINDOW],
+                position: u64::MAX,
+                playing: true,
+            },
+        };
+        for request in [command, start] {
+            let text = serde_json::to_string(&request).unwrap();
+            assert!(text.len() <= limit("request"), "{} bytes", text.len());
+        }
+    }
+
+    /// A member's name and picture are checked as they are read, whatever the server sent.
+    #[test]
+    fn members_are_checked_as_they_are_read() {
+        let member: Member = serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "name": "\u{2003}Al\u{7}ice\u{85}\n",
+            "image": "https://example.com/a\u{a0}b.png",
+            "host": true,
+        }))
+        .unwrap();
+        assert_eq!(member.name, "Alice");
+        assert_eq!(member.image, None);
     }
 
     /// A local file and a radio address never leave this app, and a private cover stays home.

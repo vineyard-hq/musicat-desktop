@@ -15,10 +15,14 @@ it. An API without a listen together server, or an older one, never shows the co
 ## Connecting
 
 1. `ListenTogether::ticket` asks the API for a ticket (`POST /listen-together/tickets`) with the
-   signed-in profile's name and, when the provider's artwork is public, its picture.
+   signed-in profile's name and, when the provider's artwork is public, its picture. Both are
+   cleaned first by `music::features::listener_name` and `shared_picture`, the rules the API and
+   the server hold them to, so a profile never stops a ticket.
 2. The link opens the WebSocket the API named and sends `hello` with the ticket, then `create` or
    `join`. The server knows the app only as the Musicat account the ticket names.
-3. Every reconnect takes a fresh ticket; the server accepts each one once.
+3. Every reconnect takes a fresh ticket; the server accepts each one once. A ticket goes only to a
+   `wss://` address, or `ws://` on this computer (`ListenTicket::safe_url`), and one that comes
+   back after another account signed in is dropped.
 
 In a debug build, `MUSICAT_LISTEN_TOGETHER_URL` points the link at another server, such as one run
 locally. The ticket still comes from the API, so that server needs the API's secret.
@@ -30,7 +34,11 @@ into commands named by the room's entry ids (`start`, `advance`, `set`, `enqueue
 `reorder`, `context`), so a pause is one small command and two listeners queueing at once both
 keep their songs. Nothing more goes out until every command is answered. A `rejected` command, or
 a change someone else made meanwhile, puts playback here back to the room once the answers are
-in. A skipped revision asks for the whole room again, and a command unanswered for ten seconds
+in, and so does a room the commands left otherwise than this app meant. A song queued between
+two others names the entry it follows, and more songs than one command carries go in parts that
+land in order. A file or station playing here never pauses or seeks the room's song, while the
+room's last song playing out here moves the room on. A skipped revision asks for the whole room
+again, and a command unanswered for ten seconds
 drops the link, which reconnects to the room as it stands.
 
 Only the host says that a song played out, or while the host is away, the first member still
@@ -43,17 +51,32 @@ connected. The server refuses a second announcement of the same end as stale.
   song.
 - While in a session the listener's own queue and place are put aside, the queue is not saved for
   the next launch, and cross-device playback sync neither reads nor writes.
-- Leaving, being removed, or the session ending stops the session's songs and brings the listener's
-  own queue back, paused where it was. Cross-device sync then starts over from the server.
+- Leaving, being removed, or the session ending stops the session's songs, calls off whatever was
+  under way for them, and brings the listener's own queue back, paused where it was, to the
+  account and provider it was taken from. After a switch to the session's provider, that
+  provider's own saved queue comes back instead. Cross-device sync then starts over from the
+  server.
+- Signing out leaves the session, and drops a start or join on its way, without bringing the
+  queue back: it waits for its own account. The sign-out that a switch to the session's provider
+  begins with is not a reason to leave.
 - Listening history and scrobbling carry on as the listener set them.
 
 ## Bounds
 
 Both sides check what crosses the wire. Local files and radio addresses are never sent; song ids
 that read as paths are refused on arrival; text is cut to 300 characters; covers go only when the
-provider's artwork is public and arrive only as plain `https` addresses without credentials. The
-link's channels are bounded, frames are capped at 512 KiB, and a server silent for 20 seconds or a
-write taking 10 counts as a lost connection, retried eight times with growing waits.
+provider's artwork is public and arrive only as `https` addresses of printable ASCII without
+credentials. Members' names and pictures are checked the same way as they are read. A command
+carries at most 24 songs and fits in the server's 128 KiB frame; the link reads frames up to
+1 MiB, which a whole room of the longest songs with a full session fits in. The contract names
+these limits for both sides. The link's channels are bounded, and a server silent for 20 seconds
+or a write taking 10 counts as a lost connection, retried eight times with growing waits. A leave
+or end the app sends while letting go of the link still goes out, within two seconds.
+
+Where the provider's artwork is private, the app reads its own copy of each song for the cover,
+the current one first and the rest 25 at a time. The current song waits at most two seconds for
+it and then plays without a cover until it comes. A read that failed is tried again after a wait
+that grows with each failure, and copies are kept only for songs the room still holds.
 
 ## Checking against the server
 

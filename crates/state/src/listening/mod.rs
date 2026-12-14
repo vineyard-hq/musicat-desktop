@@ -28,7 +28,7 @@ pub use wire::Member;
 use crate::playback::Hold;
 use crate::{Io, Outcome, Playback, Queue, Session, SessionEvent, SessionState, Shelf, Toasts};
 use link::{Heard, Link};
-use mirror::{Changed, Local, Mirror, Shared};
+use mirror::{Changed, Local, Mirror, Now, Shared};
 use wire::{Reason, Reply, Request, WireTrack};
 
 /// How many digits a session code has.
@@ -62,6 +62,15 @@ const SAMPLES: usize = 8;
 const RETRIES: u32 = 8;
 /// How long a command may wait for its answer before the link counts as lost.
 const ANSWER: Duration = Duration::from_secs(10);
+/// How long the session's song may wait for this app's own copy of it, cover and all, before it
+/// plays without a cover.
+const OWN_WAIT: Duration = Duration::from_secs(2);
+/// How many of the session's songs one read of this app's own copies asks for.
+const OWN_BATCH: usize = 25;
+/// How long a read of own copies that failed waits before it is tried again, doubled with every
+/// failure in a row up to `OWN_RETRIES` times.
+const OWN_RETRY: Duration = Duration::from_secs(10);
+const OWN_RETRIES: u32 = 5;
 
 /// The session the listener is in, as the server last described it.
 #[derive(Clone, Debug)]
@@ -116,6 +125,7 @@ enum Intent {
 /// here can be told apart from one the session made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Mark {
+    /// The current track, a file or station included, which the room never hears of.
     track: Option<TrackId>,
     playing: bool,
     /// The shared upcoming tracks, and whether each was queued by hand.
@@ -210,6 +220,7 @@ impl PublishBaseline {
                 playback: true,
                 queue: true,
                 context: true,
+                ended,
             });
         };
         Some(Changed {
@@ -217,6 +228,7 @@ impl PublishBaseline {
             playback: started || before.playing != mark.playing || seeks != self.seeks,
             queue: before.queued() != mark.queued(),
             context: before.context() != mark.context(),
+            ended,
         })
     }
 }
@@ -235,6 +247,12 @@ pub struct Listening {
     hearing: Option<Task<()>>,
     /// The ticket being asked of the Musicat API.
     ticketing: Option<Task<()>>,
+    /// The streaming sign-in a ticket was asked for, so one that comes back after another
+    /// sign-in took its place is never used.
+    epoch: Option<u64>,
+    /// Whether this app is switching to the session's provider, which starts with a sign-out of
+    /// the one before that must not end the session.
+    switching: bool,
     /// Whether a start or join is waiting for the server's answer.
     asking: bool,
     /// The wait before a dropped connection is tried again.
@@ -269,8 +287,14 @@ pub struct Listening {
     /// This app's own copies of session tracks from a provider whose artwork is private, read by
     /// id so their covers load with this account. `None` marks a track that could not be read.
     own: HashMap<TrackId, Option<Track>>,
-    /// The read of those copies under way.
+    /// The read of those copies under way, and the songs it asked for.
     reading: Option<Task<()>>,
+    asked: Vec<TrackId>,
+    /// When a read that failed may be tried again, and how many failed in a row.
+    read_after: Option<Instant>,
+    read_failures: u32,
+    /// Since when the session's song waits for this app's own copy of it.
+    waited: Option<Instant>,
     /// The listener's own queue, put aside until the session is over.
     hold: Option<Hold>,
 }
@@ -302,6 +326,8 @@ impl Listening {
             link: None,
             hearing: None,
             ticketing: None,
+            epoch: None,
+            switching: false,
             asking: false,
             retry: None,
             retries: 0,
@@ -321,6 +347,10 @@ impl Listening {
             join_shown: false,
             own: HashMap::new(),
             reading: None,
+            asked: Vec::new(),
+            read_after: None,
+            read_failures: 0,
+            waited: None,
             hold: None,
         }
     }
@@ -496,11 +526,17 @@ impl Listening {
             return Toasts::show(Outcome::Info, "toast-session-needs-server", cx);
         };
         let (name, picture) = self.me(cx);
+        let epoch = self.session.read(cx).streaming_epoch();
+        self.epoch = epoch;
         self.asking = true;
         self.ticketing = Some(self.io.load(
             async move { feature.ticket(name.as_deref(), picture.as_deref()).await },
-            |this: &mut Self, ticket, cx| {
+            move |this: &mut Self, ticket, cx| {
                 this.ticketing = None;
+                // a ticket asked for by the account before another signed in is never used
+                if this.session.read(cx).streaming_epoch() != epoch {
+                    return this.abandon(cx);
+                }
                 match ticket {
                     Ok(ticket) => this.open(ticket, cx),
                     Err(error) => {
@@ -522,10 +558,17 @@ impl Listening {
         #[cfg(debug_assertions)]
         let url = std::env::var(SERVER)
             .ok()
-            .filter(|forced| !forced.trim().is_empty())
+            .map(|forced| forced.trim().to_owned())
+            .filter(|forced| !forced.is_empty())
             .unwrap_or(ticket.url);
         #[cfg(not(debug_assertions))]
         let url = ticket.url;
+        // a ticket never crosses the network in the clear, whatever named the address
+        if !ListenTicket::safe_url(&url) {
+            log::warn!("listening: the server's address is not a secure websocket");
+            self.reset(cx);
+            return Toasts::show(Outcome::Failed, "toast-session-failed", cx);
+        }
         let (link, heard) = Link::open(&self.io, url, ticket.ticket, first);
         self.link = Some(link);
         self.pending.clear();
@@ -745,6 +788,8 @@ impl Listening {
         self.link = None;
         self.hearing = None;
         self.ticketing = None;
+        self.epoch = None;
+        self.switching = false;
         self.asking = false;
         self.retry = None;
         self.retries = 0;
@@ -754,16 +799,43 @@ impl Listening {
         self.baseline.clear();
         self.checking = None;
         self.deferred = None;
+        self.loading = false;
+        self.clock.clear();
         self.pending.clear();
         self.pending_since = None;
         self.behind = false;
         self.code_shown = false;
-        self.own.clear();
-        self.reading = None;
+        self.forget_own();
         let hold = self.hold.take();
         self.playback
             .update(cx, |playback, cx| playback.end_together(hold, cx));
         cx.notify();
+    }
+
+    /// Drops the session, or the start or join on its way, because the account signed out. The
+    /// seat is given up, and the queue put aside is not brought back, since it belongs to the
+    /// account that went.
+    fn abandon(&mut self, cx: &mut Context<Self>) {
+        let seated = self.room.is_some();
+        if let (true, Some(link)) = (seated, &self.link) {
+            link.send(Request::Leave);
+        }
+        self.hold = None;
+        self.reset(cx);
+        if seated {
+            Toasts::show(Outcome::Info, "toast-session-left", cx);
+        }
+    }
+
+    /// Forgets the copies of the session's songs read with this account, and any read of them
+    /// under way.
+    fn forget_own(&mut self) {
+        self.own.clear();
+        self.reading = None;
+        self.asked.clear();
+        self.read_after = None;
+        self.read_failures = 0;
+        self.waited = None;
     }
 
     /// Asks for the whole room after an update went missing.
@@ -783,10 +855,32 @@ impl Listening {
             return;
         }
         self.pending_since = None;
-        if std::mem::take(&mut self.behind) {
+        // the room as the commands left it can differ from what was meant, as when a song was
+        // queued after an entry someone else just took out, and then the room's order wins
+        let diverged = self
+            .baseline
+            .mark
+            .as_ref()
+            .is_some_and(|mark| mark.upcoming != self.room_upcoming());
+        if std::mem::take(&mut self.behind) || diverged {
             self.follow_room(cx);
         }
         self.publish(cx);
+    }
+
+    /// The room's upcoming songs as playback here would show them, each with whether it was
+    /// queued by hand.
+    fn room_upcoming(&self) -> Vec<(TrackId, bool)> {
+        let shared = self.mirror.shared();
+        let (queued, context): (Vec<_>, Vec<_>) =
+            shared.upcoming.iter().partition(|(_, queued)| *queued);
+        queued
+            .into_iter()
+            .chain(context.into_iter().take(WINDOW))
+            .take(UPCOMING)
+            .filter_map(|(track, queued)| Some((track.id.clone()?, *queued)))
+            .filter(|(id, _)| !id.is_local())
+            .collect()
     }
 
     /// Brings playback here in step with the room as the mirror holds it.
@@ -827,27 +921,38 @@ impl Listening {
     }
 
     /// Leaves the session when the listener signs out or moves to another provider than the
-    /// session's, and brings playback in step once the session's provider is signed in.
+    /// session's, and brings playback in step once the session's provider is signed in. A
+    /// sign-out drops a start or join still on its way too, so nothing asked for one account is
+    /// used for the next.
     fn on_session(&mut self, event: &SessionEvent, cx: &mut Context<Self>) {
-        let Some(provider) = self.room.as_ref().map(|room| room.provider.clone()) else {
-            return;
-        };
         let session = self.session.read(cx);
-        let ours = session.provider_slug() == Some(provider.as_str());
-        let gone = !session.is_pending() && (!ours || session.client().is_none());
-        match event {
-            SessionEvent::SignedOut => self.leave(cx),
-            SessionEvent::SignedIn if ours => {
+        let room = self.room.as_ref().map(|room| room.provider.as_str());
+        let ours = room.is_some() && session.provider_slug() == room;
+        let signed = signed(
+            event,
+            Seat {
+                seated: room.is_some(),
+                starting: self.asking || self.ticketing.is_some() || self.retry.is_some(),
+                switching: self.switching,
+                ours,
+                gone: !session.is_pending() && (!ours || session.client().is_none()),
+            },
+        );
+        if matches!(event, SessionEvent::SignedOut) {
+            self.switching = false;
+        }
+        match signed {
+            Signed::Stay => {}
+            Signed::Abandon => self.abandon(cx),
+            Signed::Leave => self.leave(cx),
+            Signed::Reread => {
                 // copies read by the account signed in before must not show under this one
-                self.own.clear();
-                self.reading = None;
+                self.forget_own();
                 let shared = self.mirror.shared();
                 self.read_own(&shared, cx);
                 self.catch_up(cx);
             }
-            SessionEvent::Reconnected if ours => self.catch_up(cx),
-            _ if gone => self.leave(cx),
-            _ => {}
+            Signed::CatchUp => self.catch_up(cx),
         }
     }
 
@@ -863,6 +968,8 @@ impl Listening {
         log::info!("listening: switching to {provider} for the session");
         self.session
             .update(cx, |session, cx| session.switch(&provider, cx));
+        // the switch signs the provider before out, which is no reason to leave
+        self.switching = self.session.read(cx).provider_slug() == Some(provider.as_str());
     }
 
     /// Whether the session's provider is the one signed in here, so its tracks can play.
@@ -875,7 +982,9 @@ impl Listening {
             && matches!(session.state(), SessionState::SignedIn(_))
     }
 
-    /// Brings playback in step with the state waiting for it, once that can play here.
+    /// Brings playback in step with the state waiting for it, once that can play here. Where
+    /// the provider's artwork is private, the song waits up to `OWN_WAIT` for this app's own copy
+    /// of it, cover and all, and then plays without one until the copy comes.
     fn catch_up(&mut self, cx: &mut Context<Self>) {
         if !self.ready(cx) {
             return;
@@ -891,10 +1000,15 @@ impl Listening {
             .read(cx)
             .current()
             .and_then(|track| track.id.clone());
-        if current.is_some_and(|id| here.as_ref() != Some(id) && self.unread(id, cx)) {
-            self.waiting = Some(state);
-            return;
+        let failed = self.read_after.is_some();
+        if current.is_some_and(|id| here.as_ref() != Some(id) && self.unread(id, cx)) && !failed {
+            let since = *self.waited.get_or_insert_with(Instant::now);
+            if since.elapsed() < OWN_WAIT {
+                self.waiting = Some(state);
+                return;
+            }
         }
+        self.waited = None;
         let private = !self.session.read(cx).public_art();
         let state = self.with_own(state, private);
         self.apply(state, cx);
@@ -906,41 +1020,72 @@ impl Listening {
         id.provider().is_some() && !self.own.contains_key(id) && !self.session.read(cx).public_art()
     }
 
-    /// Reads the tracks of `state` this app has no copy of with its own account, unless a read
-    /// is under way. Once read, they replace the session's copies in the queue and playback is
-    /// brought in step. A track that cannot be read is remembered as such, so it is not asked
-    /// for again.
+    /// Reads with this app's own account the songs of `state` it has no copy of, `OWN_BATCH` at
+    /// a time, the one playing first: a read of songs further on gives way to it. Once read,
+    /// they replace the session's copies in the queue. A song the account does not know is
+    /// remembered as such; a read that failed is tried again later rather than at once, so a
+    /// provider that is down is not asked again and again.
     fn read_own(&mut self, state: &Shared, cx: &mut Context<Self>) {
-        if self.reading.is_some() {
+        let current = state.track_id().filter(|id| self.unread(id, cx)).cloned();
+        if let Some(id) = &current
+            && self.reading.is_some()
+            && !self.asked.contains(id)
+        {
+            self.reading = None;
+            self.asked.clear();
+        }
+        if self.reading.is_some() || self.read_after.is_some_and(|after| Instant::now() < after) {
             return;
         }
-        let mut seen = HashSet::new();
-        let asked: Vec<TrackId> = state
-            .track()
-            .into_iter()
-            .chain(state.upcoming.iter().map(|(track, _)| track))
-            .filter_map(|track| track.id.clone())
-            .filter(|id| self.unread(id, cx) && seen.insert(id.clone()))
-            .collect();
+        let asked: Vec<TrackId> = match current {
+            Some(id) => vec![id],
+            None => {
+                let mut seen = HashSet::new();
+                state
+                    .upcoming
+                    .iter()
+                    .filter_map(|(track, _)| track.id.clone())
+                    .filter(|id| self.unread(id, cx) && seen.insert(id.clone()))
+                    .take(OWN_BATCH)
+                    .collect()
+            }
+        };
         if asked.is_empty() {
             return;
         }
-        let Some(client) = self.session.read(cx).client() else {
+        let session = self.session.read(cx);
+        let Some(client) = session.client() else {
             return;
         };
+        let epoch = session.streaming_epoch();
         let ids: Vec<String> = asked.iter().map(TrackId::to_string).collect();
+        self.asked = asked.clone();
         self.reading = Some(self.io.load(
             async move { client.tracks_by_id(&ids).await },
             move |this: &mut Self, read, cx| {
                 this.reading = None;
-                let mut read = read.unwrap_or_else(|error| {
-                    log::warn!("listening: cannot read the session's tracks: {error:#}");
-                    HashMap::new()
-                });
-                for id in asked {
-                    let track = read.remove(&id.to_string());
-                    this.own.insert(id, track);
+                this.asked.clear();
+                // copies read by an account that has since gone are not this one's to show
+                if this.session.read(cx).streaming_epoch() != epoch {
+                    return;
                 }
+                match read {
+                    Ok(mut read) => {
+                        this.read_after = None;
+                        this.read_failures = 0;
+                        for id in asked {
+                            let track = read.remove(&id.to_string());
+                            this.own.insert(id, track);
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("listening: cannot read the session's tracks: {error:#}");
+                        let wait = OWN_RETRY * (1 << this.read_failures.min(OWN_RETRIES));
+                        this.read_failures += 1;
+                        this.read_after = Some(Instant::now() + wait);
+                    }
+                }
+                this.keep_own(cx);
                 let own = &this.own;
                 this.queue.update(cx, |queue, cx| {
                     queue.refresh(|id| own.get(id).and_then(Option::as_ref), cx)
@@ -961,6 +1106,25 @@ impl Listening {
             },
             cx,
         ));
+    }
+
+    /// Lets go of the copies of songs the room no longer holds and that no longer play here, so
+    /// they stay as many as the room has.
+    fn keep_own(&mut self, cx: &App) {
+        let shared = self.mirror.shared();
+        let playing = self
+            .playback
+            .read(cx)
+            .track()
+            .and_then(|track| track.id.clone());
+        let kept: HashSet<&TrackId> = shared
+            .track()
+            .into_iter()
+            .chain(shared.upcoming.iter().map(|(track, _)| track))
+            .filter_map(|track| track.id.as_ref())
+            .chain(playing.as_ref())
+            .collect();
+        self.own.retain(|id, _| kept.contains(id));
     }
 
     /// `state` with this app's own copy of each track it read. When the provider's artwork is
@@ -1117,7 +1281,7 @@ impl Listening {
             false => 0,
         };
         let local = Local {
-            current: mark.track.clone(),
+            current: Now::of(mark.track.as_ref()),
             playing,
             queued: mark.queued(),
             context: mark.context(),
@@ -1152,10 +1316,7 @@ impl Listening {
     fn mark(&self, cx: &App) -> Mark {
         let queue = self.queue.read(cx);
         Mark {
-            track: queue
-                .current()
-                .and_then(|track| track.id.clone())
-                .filter(|id| !id.is_local()),
+            track: queue.current().and_then(|track| track.id.clone()),
             playing: self.playback.read(cx).wants_playing(),
             upcoming: upcoming_ids(queue),
         }
@@ -1180,6 +1341,11 @@ impl Listening {
                     match this.waiting.is_some() {
                         true => this.catch_up(cx),
                         false => this.realign(DRIFT, cx),
+                    }
+                    // copies whose read failed are asked for again once their wait is over
+                    if this.room.is_some() && this.ready(cx) {
+                        let shared = this.mirror.shared();
+                        this.read_own(&shared, cx);
                     }
                 });
                 if alive.is_err() {
@@ -1278,6 +1444,50 @@ impl Listening {
     }
 }
 
+/// What a change of sign-in means for the session.
+#[derive(Debug, PartialEq, Eq)]
+enum Signed {
+    /// Nothing changes.
+    Stay,
+    /// The account signed out: the session, or the start or join on its way, goes, and the
+    /// queue put aside is not brought back.
+    Abandon,
+    /// Another provider than the session's is current, so the listener leaves.
+    Leave,
+    /// The session's provider signed in, so its songs are read with this account and playback
+    /// brought in step.
+    Reread,
+    /// The session's provider reconnected.
+    CatchUp,
+}
+
+/// Where the listener stands when the sign-in changes.
+#[derive(Clone, Copy)]
+struct Seat {
+    /// In a session.
+    seated: bool,
+    /// Starting, joining or reconnecting to one.
+    starting: bool,
+    /// Switching to the session's provider, which signs the one before out.
+    switching: bool,
+    /// The session's provider is the current one.
+    ours: bool,
+    /// The current provider settled on not being the session's, or has no account.
+    gone: bool,
+}
+
+fn signed(event: &SessionEvent, seat: Seat) -> Signed {
+    match event {
+        SessionEvent::SignedOut if seat.switching && seat.seated && seat.ours => Signed::Stay,
+        SessionEvent::SignedOut if seat.seated || seat.starting => Signed::Abandon,
+        _ if !seat.seated => Signed::Stay,
+        SessionEvent::SignedIn if seat.ours => Signed::Reread,
+        SessionEvent::Reconnected if seat.ours => Signed::CatchUp,
+        _ if seat.gone => Signed::Leave,
+        _ => Signed::Stay,
+    }
+}
+
 /// The songs of `queue` a command may name, by id: the current one and what the room sees of
 /// what follows.
 fn local_songs(queue: &Queue) -> HashMap<TrackId, Track> {
@@ -1346,7 +1556,9 @@ fn apart(a: Duration, b: Duration) -> Duration {
 mod tests {
     use music::TrackId;
 
-    use super::{Changed, Mark, PublishBaseline, apply_track_switch};
+    use super::{
+        Changed, Mark, PublishBaseline, Seat, SessionEvent, Signed, apply_track_switch, signed,
+    };
 
     fn mark(track: &str, playing: bool, upcoming: &[(&str, bool)]) -> Mark {
         Mark {
@@ -1420,6 +1632,62 @@ mod tests {
                 queue: true,
                 ..Changed::default()
             })
+        );
+    }
+
+    /// Signing out ends the session, and a start or join still on its way, so neither the ticket
+    /// nor the queue put aside of one account ever reaches the next. Only the sign-out a switch
+    /// to the session's own provider starts with is no reason to leave.
+    #[test]
+    fn signing_out_abandons_the_session_and_what_is_on_its_way() {
+        let seat = Seat {
+            seated: false,
+            starting: false,
+            switching: false,
+            ours: false,
+            gone: true,
+        };
+        let out = &SessionEvent::SignedOut;
+        let seated = Seat {
+            seated: true,
+            ours: true,
+            ..seat
+        };
+        let starting = Seat {
+            starting: true,
+            ..seat
+        };
+        assert_eq!(signed(out, seated), Signed::Abandon);
+        assert_eq!(signed(out, starting), Signed::Abandon);
+        assert_eq!(signed(out, seat), Signed::Stay);
+        let switching = Seat {
+            switching: true,
+            ..seated
+        };
+        assert_eq!(signed(out, switching), Signed::Stay);
+        // a switch to another provider than the session's is no excuse
+        assert_eq!(
+            signed(
+                out,
+                Seat {
+                    ours: false,
+                    ..switching
+                }
+            ),
+            Signed::Abandon
+        );
+        // the next account signing in finds nothing of the last one's session
+        assert_eq!(signed(&SessionEvent::SignedIn, starting), Signed::Stay);
+        assert_eq!(signed(&SessionEvent::SignedIn, seated), Signed::Reread);
+        assert_eq!(
+            signed(
+                &SessionEvent::SignedIn,
+                Seat {
+                    ours: false,
+                    ..seated
+                }
+            ),
+            Signed::Leave
         );
     }
 

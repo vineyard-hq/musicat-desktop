@@ -7,6 +7,7 @@
     "account": "0b5f4c1e-7d1a-4c55-9f4e-2a6f1c3d9e10",
     "name": "Alice"
   },
+  "limits": { "request": 131072, "reply": 1048576, "tracks_per_command": 24, "queue": 100, "context": 24, "members": 16 },
   "requests": [
     { "type": "hello", "version": 2, "ticket": "t" },
     { "type": "create", "provider": "youtube", "features": [] },
@@ -15,6 +16,7 @@
     { "type": "command", "id": 2, "op": { "op": "advance", "from": "e1", "to": null, "position": 0, "playing": true } },
     { "type": "command", "id": 3, "op": { "op": "set", "from": "e3", "playing": false, "position": 42000 } },
     { "type": "command", "id": 4, "op": { "op": "enqueue", "tracks": [{ "id": "zzzzzzzzzzz", "service": "soundcloud", "name": "Outside", "duration": 0 }], "next": true } },
+    { "type": "command", "id": 8, "op": { "op": "enqueue", "tracks": [{ "id": "abcdefghijk", "name": "Between", "duration": 1000 }], "next": false, "after": "e3" } },
     { "type": "command", "id": 5, "op": { "op": "remove", "entries": ["e4"] } },
     { "type": "command", "id": 6, "op": { "op": "reorder", "entries": ["e6", "e5"] } },
     { "type": "command", "id": 7, "op": { "op": "context", "tracks": [] } },
