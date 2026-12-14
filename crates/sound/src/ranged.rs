@@ -12,10 +12,11 @@
 //! [`Reach::enter`], which guesses a byte from the time and lets the decoder read forward to the
 //! target.
 //!
-//! [`File`] puts those together for a plain audio file. It tells FLAC and Ogg apart by their
-//! first bytes and enters each the way its frames allow; formats without frame timestamps, such
-//! as MP3, fall back to sample counting from the top. [`ogg`] holds Ogg header parsing and
-//! [`mp3`] holds MPEG Layer III frame header and sync helpers.
+//! [`File`] puts those together for a plain audio file. It tells FLAC, Ogg and constant-bitrate
+//! MP3 apart by their first bytes and enters each the way its frames allow. An MP3 frame carries
+//! no time, so only a file whose Info tag and frames show a constant bitrate is entered, at the
+//! exact frame arithmetic places, and any other MP3 counts samples from the top. [`ogg`] holds
+//! Ogg header parsing and [`mp3`] MPEG Layer III headers, sync and the constant-bitrate layout.
 
 pub mod mp3;
 pub mod ogg;
@@ -155,6 +156,8 @@ struct Ahead<B> {
 pub enum Kind {
     Flac,
     Ogg,
+    /// A constant-bitrate MP3, entered at the frame its layout places.
+    Mp3(mp3::Layout),
 }
 
 /// A plain audio file a seek can enter part way: its format, and the reach that fetches it from
@@ -510,6 +513,46 @@ impl<B: Body> Reach<B> {
         reached.is_some()
     }
 
+    /// Opens a decoder with `open` over the file's first `head` bytes followed by the frame that
+    /// `sync` finds in the `window` bytes from byte `from`, for a format a decoder cannot be
+    /// relied on to find its way into. It waits for the window as a read would, and gives up
+    /// when `sync` finds nothing there, the window never arrives, or `open` fails, leaving no
+    /// download it started behind.
+    pub(crate) fn synced<D>(
+        &self,
+        main: &Stream<B>,
+        head: usize,
+        from: u64,
+        window: usize,
+        sync: impl Fn(&[u8]) -> Option<usize>,
+        open: impl FnOnce(Reader<B>) -> Option<D>,
+    ) -> Option<D> {
+        let (stream, at, started) = self.locate(main, head, from)?;
+        let wanted = at.checked_add(window)?;
+        let found = stream.awaiting(|body, spool, complete| {
+            let end = body.limit(spool, complete).min(wanted);
+            if end < wanted && !complete {
+                return None;
+            }
+            if end <= at || body.ready(spool, at..end).is_err() {
+                return Some(None);
+            }
+            Some(spool.view(at..end).ok().and_then(|bytes| sync(&bytes)))
+        });
+        let Some(found) = found.flatten() else {
+            log::debug!(
+                "playback: no frame where expected at byte {from} of the {} track",
+                self.name
+            );
+            return None;
+        };
+        let decoder = open(stream.spliced(head, at + found))?;
+        if let Some(ahead) = started {
+            *lock(&self.ahead) = Some(ahead);
+        }
+        Some(decoder)
+    }
+
     /// Opens a decoder with `open` a little before `at` in a file that is still arriving and
     /// moves it to `at`, for a format whose frames say where they are in the track. Where to
     /// enter is guessed from the time, so a try that lands past `at` or fails to open is made
@@ -564,15 +607,16 @@ impl<B> Clone for Ahead<B> {
 }
 
 impl Kind {
-    /// The format a file is in, from its first four bytes in `spool`. `None` for a file in none
-    /// of these formats, or one with fewer than four bytes in.
+    /// The format a file is in, from its first bytes in `spool`. `None` for a file in none of
+    /// these formats, one with fewer than four bytes in, or an MP3 whose start does not show a
+    /// constant bitrate (see [`mp3::Layout::read`]).
     pub fn detect(spool: &Spool) -> Option<Self> {
         let mut magic = [0u8; 4];
         spool.read_at(0, &mut magic).ok()?;
         match &magic {
             b"fLaC" => Some(Self::Flac),
             b"OggS" => Some(Self::Ogg),
-            _ => None,
+            _ => mp3::Layout::read(spool).map(Self::Mp3),
         }
     }
 }
@@ -586,12 +630,15 @@ impl<B: Body> File<B> {
         Some(Arc::new(Self { kind, reach }))
     }
 
-    /// Opens a decoder with `open` at `at` in a track of `length` that `main` is still
-    /// downloading, and says where it starts. FLAC and Ogg frames carry their time, so the
-    /// decoder lands on `at` exactly.
+    /// Opens a decoder with `open` at `at` in a track of `length` that `main` is downloading,
+    /// and says where it starts. FLAC and Ogg frames carry their time, so the decoder lands on
+    /// `at` exactly. A constant-bitrate MP3 is entered a few frames before `at` at a frame whose
+    /// index, and so whose time, its layout gives exactly, and the caller decodes forward from
+    /// the start it is told.
     ///
     /// `None` leaves the caller to open the file the way it would without a reach, as it does
-    /// for a seek to the top or into a track already whole.
+    /// for a seek to the top, for FLAC and Ogg in a track already whole, and for an MP3 whose
+    /// frame is not where its layout says.
     pub fn enter<D: rodio::Source>(
         &self,
         main: &Stream<B>,
@@ -599,13 +646,24 @@ impl<B: Body> File<B> {
         at: Duration,
         open: impl FnMut(Reader<B>) -> Option<D>,
     ) -> Option<(D, Duration)> {
-        if !ahead(main, at) {
-            return None;
-        }
         let finder = match self.kind {
             Kind::Flac => flac_head,
             Kind::Ogg => ogg::head,
+            // A decoder from the top of a whole MP3 still decodes every frame up to `at`, so
+            // a seek into a track already downloaded is entered as well.
+            Kind::Mp3(layout) => {
+                let frame = layout.entry(at)?;
+                let from = layout.byte(frame) - 1;
+                let sync = |bytes: &[u8]| layout.sync(bytes);
+                let decoder =
+                    self.reach
+                        .synced(main, layout.head, from, layout.window(), sync, open)?;
+                return Some((decoder, layout.time(frame)));
+            }
         };
+        if !ahead(main, at) {
+            return None;
+        }
         let span = Span::measure(main, length, finder)?;
         let decoder = self.reach.enter(main, span, at, open)?;
         Some((decoder, at))
@@ -798,6 +856,7 @@ fn spool(bytes: &[u8]) -> Spool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     /// A FLAC header with one 34-byte STREAMINFO block and a last 4-byte padding block.
     fn flac() -> Vec<u8> {
@@ -1383,6 +1442,205 @@ mod tests {
             "healthy active ranged reader must not inherit main failure: {:?}",
             decoder.error()
         );
+    }
+
+    /// Drains `decoder` and says how many samples it gave.
+    fn drain(mut decoder: crate::decode::Decoded) -> usize {
+        let mut drained = 0;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                assert!(!decoder.is_interrupted());
+                assert!(decoder.error().is_none());
+                return drained;
+            }
+            drained += batch.len();
+        }
+    }
+
+    /// How many samples a decoder counting from the top of the whole `file` gives after `at`.
+    fn counted(file: &[u8], duration: Duration, at: Duration) -> usize {
+        use crate::decode::{Interrupter, Progressive};
+
+        let whole = Stream::manual(Plain, Some(file.len() as u64));
+        whole.push(file);
+        whole.finish_test(None);
+        let progressive = Arc::new(Progressive::new("test", duration, whole, None));
+        drain(
+            Interrupter::Progressive(progressive)
+                .prepare_seek()
+                .open(at)
+                .unwrap(),
+        )
+    }
+
+    /// A reach whose downloads would go nowhere, counting how many it starts.
+    fn counting_reach(runtime: &tokio::runtime::Runtime) -> (Reach<Plain>, Arc<AtomicUsize>) {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let _entered = runtime.enter();
+        let counter = starts.clone();
+        let reach = Reach::new("test", move |_| {
+            counter.fetch_add(1, AtomicOrdering::SeqCst);
+            (
+                Address::new(
+                    "test",
+                    reqwest::Client::new(),
+                    "http://127.0.0.1:1/unused".to_owned(),
+                ),
+                Plain,
+            )
+        })
+        .nearby(1024);
+        (reach, starts)
+    }
+
+    #[test]
+    fn a_constant_mp3_is_entered_past_its_download_at_the_exact_frame() {
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let count = 2000;
+        let (file, starts) = mp3::tests::cbr(count, 300, 0);
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
+        let Some(Kind::Mp3(layout)) = Kind::detect(&spool(&file)) else {
+            panic!("a constant file is entered");
+        };
+        let at = layout.time(1500) + Duration::from_millis(10);
+        let entry = layout.entry(at).unwrap();
+        let from = layout.byte(entry) - 1;
+
+        // The main download has 60 frames; the one the seek needs is already running.
+        let main = Stream::manual(Plain, Some(file.len() as u64));
+        main.push(&file[..starts[60]]);
+        let ahead = Stream::manual(Plain, None);
+        ahead.push(&file[..layout.head]);
+        ahead.push(&file[from as usize..]);
+        ahead.finish_test(None);
+        let (reach, range_starts) = counting_reach(&runtime);
+        *lock(&reach.ahead) = Some(Ahead {
+            stream: ahead,
+            head: layout.head,
+            from,
+        });
+        let file_reach = File::detect(&main, reach).unwrap();
+        let (_, start) = file_reach
+            .enter(&main, duration, at, |reader| forward("test", reader))
+            .unwrap();
+        assert_eq!(start, layout.time(entry));
+
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            duration,
+            main.clone(),
+            Some(file_reach),
+        ));
+        let entered = drain(
+            Interrupter::Progressive(progressive)
+                .prepare_seek()
+                .open(at)
+                .unwrap(),
+        );
+        assert_eq!(range_starts.load(AtomicOrdering::SeqCst), 0);
+        assert!(!main.done(), "the main download was not waited for");
+        let expected = counted(&file, duration, at);
+        assert!(
+            entered.abs_diff(expected) <= 2,
+            "entered {entered}, counted {expected}"
+        );
+    }
+
+    #[test]
+    fn a_constant_mp3_already_downloaded_is_entered_rather_than_decoded_from_the_top() {
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let count = 800;
+        let (mut file, _) = mp3::tests::cbr(count, 0, 0);
+        // A decoder from the top drops the encoder's delay, and one entered part way drops the
+        // same from where it enters, so both count the same time.
+        mp3::tests::lame(&mut file, 0, 576);
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
+        let main = Stream::manual(Plain, Some(file.len() as u64));
+        main.push(&file);
+        main.finish_test(None);
+        let (reach, range_starts) = counting_reach(&runtime);
+        let file_reach = File::detect(&main, reach).unwrap();
+        let Kind::Mp3(layout) = file_reach.kind else {
+            panic!("a constant file is entered");
+        };
+
+        for at in [
+            Duration::from_millis(123),
+            Duration::from_secs(7),
+            duration - Duration::from_millis(200),
+        ] {
+            let (_, start) = file_reach
+                .enter(&main, duration, at, |reader| forward("test", reader))
+                .unwrap();
+            assert_eq!(start, layout.time(layout.entry(at).unwrap()));
+        }
+        assert!(
+            file_reach
+                .enter(&main, duration, Duration::from_millis(20), |reader| {
+                    forward("test", reader)
+                })
+                .is_none(),
+            "a seek to the first frames decodes from the top"
+        );
+
+        let at = Duration::from_secs_f64(11.37);
+        let progressive = Arc::new(Progressive::new("test", duration, main, Some(file_reach)));
+        let entered = drain(
+            Interrupter::Progressive(progressive)
+                .prepare_seek()
+                .open(at)
+                .unwrap(),
+        );
+        assert_eq!(range_starts.load(AtomicOrdering::SeqCst), 0);
+        let expected = counted(&file, duration, at);
+        assert!(
+            entered.abs_diff(expected) <= 2,
+            "entered {entered}, counted {expected}"
+        );
+    }
+
+    #[test]
+    fn a_constant_mp3_whose_frame_is_missing_falls_back_to_counting() {
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let count = 1200;
+        let (file, starts) = mp3::tests::cbr(count, 0, 0);
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
+        let at = Duration::from_secs(25);
+        // Every frame from 700 on, past what the layout walks, is at 192 kbit/s, which the Info
+        // tag did not own up to.
+        let mut file = file[..starts[700]].to_vec();
+        file.extend(mp3_frames([0xff, 0xfb, 0xb0, 0x00], 626, count - 700));
+        let main = Stream::manual(Plain, Some(file.len() as u64));
+        main.push(&file);
+        main.finish_test(None);
+        let (reach, _) = counting_reach(&runtime);
+        let file_reach = File::detect(&main, reach).unwrap();
+        assert!(
+            file_reach
+                .enter(&main, duration, at, |reader| forward("test", reader))
+                .is_none()
+        );
+        let progressive = Arc::new(Progressive::new("test", duration, main, Some(file_reach)));
+        let entered = drain(
+            Interrupter::Progressive(progressive)
+                .prepare_seek()
+                .open(at)
+                .unwrap(),
+        );
+        assert_eq!(entered, counted(&file, duration, at));
     }
 
     /// An Info header frame without a seek table carrying `frames` and `bytes`.
