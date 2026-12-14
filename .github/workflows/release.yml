@@ -226,10 +226,17 @@ jobs:
           EVENT: ${{ github.event_name }}
           SIGN: ${{ inputs.sign }}
           RELEASE_POLICY: ${{ vars.SIGNPATH_RELEASE_POLICY }}
-          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION != '' }}
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION }}
         run: |
           policy=""
           if [ -z "$NIGHTLY" ] && [ "$HAS_TOKEN" = true ]; then
+            # A token means signing is wanted, so a missing organization stops the build rather
+            # than letting an unsigned release out.
+            if [ -z "$ORGANIZATION" ]; then
+              echo "::error::SIGNPATH_API_TOKEN is set but SIGNPATH_ORGANIZATION is not" >&2
+              exit 1
+            fi
             case "$GITHUB_REF" in
               refs/tags/*) policy="$RELEASE_POLICY" ;;
               *) if [ "$EVENT" = workflow_dispatch ] && [ "$SIGN" = true ]; then policy=test-signing; fi ;;

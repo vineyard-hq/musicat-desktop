@@ -425,7 +425,7 @@ def main():
         for pixels in TRAY_SIZES:
             blob = rasterize(template_svg(master), pixels, workdir, f"t{pixels}")
             (tray / f"template-{pixels}.png").write_bytes(blob)
-        for obsolete in ["template-32.png", "template-64.png", "musicat.png"]:
+        for obsolete in ["template-32.png", "template-64.png", "sonora.png"]:
             (tray / obsolete).unlink(missing_ok=True)
 
         # Last, so an actool failure leaves every other icon already written.
@@ -434,7 +434,12 @@ def main():
         compiled = False
         if sys.platform != "darwin":
             print("icons: actool needs macOS, musicat.icon and Assets.car left as they were")
-        elif write_icon_bundle(master, bundle) or not car.exists():
+        # A catalog compiled under another bundle name lacks the one Info.plist asks for.
+        elif (
+            write_icon_bundle(master, bundle)
+            or not car.exists()
+            or bundle.stem.encode() not in car.read_bytes()
+        ):
             car.unlink(missing_ok=True)
             compile_icon_bundle(bundle, workdir, car)
             compiled = True
