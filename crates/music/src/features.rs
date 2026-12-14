@@ -242,6 +242,14 @@ pub trait PlaylistInsert: Send + Sync {
     async fn insert_track(&self, playlist_id: &str, track: &TrackId) -> Result<bool>;
 }
 
+/// The provider's playlists know one recording under more than one id, such as an old id a
+/// rescan replaced, so a song added back under another of its ids is still the song held there.
+pub trait SongIdentity: Send + Sync {
+    /// The id the provider's playlists name `song` by. Two ids answer the same only when a
+    /// playlist of this provider treats them as one row. Matching only: writes keep `song`.
+    fn recording(&self, song: &TrackId) -> TrackId;
+}
+
 /// The listener can move tracks within an owned playlist, and the provider keeps the order.
 #[async_trait]
 pub trait PlaylistOrder: Send + Sync {
@@ -808,6 +816,7 @@ impl Feature for dyn PlaylistCovers {}
 impl Feature for dyn PlaylistMigrations {}
 impl Feature for dyn PlaylistInsert {}
 impl Feature for dyn PlaylistOrder {}
+impl Feature for dyn SongIdentity {}
 impl Feature for dyn OutsideInPlaylists {}
 impl Feature for dyn SongFavorites {}
 impl Feature for dyn HistorySync {}
