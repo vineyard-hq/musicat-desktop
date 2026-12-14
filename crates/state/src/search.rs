@@ -813,31 +813,18 @@ impl Search {
             if std::mem::replace(&mut this.include_soundcloud, include) == include {
                 return;
             }
-            let query = this.query.clone();
+            this.recent.clear();
             let session = this.session.read(cx);
-            if !session.on_musicat()
-                || session.local_only()
-                || query.is_empty()
-                || session.read_link(&query).is_some()
+            if session.on_musicat()
+                && !session.local_only()
+                && !this.query.is_empty()
+                && session.read_link(&this.query).is_none()
             {
-                return;
+                // Changing which catalogs receive searches invalidates old answers. Wait for
+                // new input so enabling SoundCloud never sends a previous query to it.
+                this.forget_results();
+                cx.notify();
             }
-            // The binary's settings observer updates the provider before the next request.
-            let search = cx.entity().downgrade();
-            cx.defer(move |cx| {
-                search
-                    .update(cx, |this, cx| {
-                        if this.query == query && this.include_soundcloud == include {
-                            this.forget_results();
-                            if this.preview_columns {
-                                this.submit(&query, None, cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }
-                    })
-                    .ok();
-            });
         })
         .detach();
         let outside_allowed = {
