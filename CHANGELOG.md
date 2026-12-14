@@ -154,6 +154,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Deleting the current song from a saved queue leaves the next song ready to play.
 - If Musicat cannot verify a deleted file after a rescan, you can retry updating the library and queue.
 - Switching accounts during file cleanup leaves the new account’s queue untouched.
+- Deleting songs from a drive that stops responding no longer keeps them from playing for minutes; after a few seconds you can retry the cleanup.
 - Musicat keeps a window available if pending playlist changes prevent it from quitting.
 - Repeat All keeps songs moved by hand from the shuffled queue to Play Next.
 - Cover edges no longer pick up colours from nearby artwork while scrolling.
