@@ -45,7 +45,8 @@ keep their songs. Nothing more goes out until every command is answered. A `reje
 a change someone else made meanwhile, puts playback here back to the room once the answers are
 in, and so does a room the commands left otherwise than this app meant. Songs the listener queued
 or took out while the answers were on their way are queued or taken out again on the room as it
-is then, and go out next. Skipping to the next copy of the song playing moves the room to that
+is then, and go out next, even when the room stops meanwhile or changes again before they do. A
+song taken out here takes out only the entry it was, never a copy someone else queued since. Skipping to the next copy of the song playing moves the room to that
 entry, and a `context` names the entry it was built for, so one racing another member's start is
 refused as stale. With more than 100 songs queued here, the room's entries past what it takes are
 never taken out, and a song the full room refuses says so. A song queued between
@@ -73,7 +74,9 @@ connected. The server refuses a second announcement of the same end as stale.
 - Leaving, being removed, or the session ending stops the session's songs, calls off whatever was
   under way for them, and brings the listener's own queue back whole, history and suggestions
   included, paused where it was, to the account and provider it was taken from. Local files that
-  account deleted meanwhile stay out of it. An Undo on a queue toast from before joining or
+  account deleted meanwhile stay out of it, and when the song that played went with its file, the
+  next one waits paused at its beginning. A queue that never showed before joining, as when its
+  songs could not be checked, stays saved for the account rather than saved over as empty. An Undo on a queue toast from before joining or
   leaving does nothing afterwards. After a switch to the session's provider, that
   provider's own saved queue comes back instead. Cross-device sync then starts over from the
   server.
@@ -96,10 +99,14 @@ end, kick and resync go on a lane of their own, ahead of commands backed up behi
 
 Leaving is best effort. A leave the app sends while letting go of the link, as on leaving, signing
 out, quitting or joining another session, goes out once any write under way finishes and within
-two seconds after; if it never arrives, the server frees the seat after its minute of grace.
+two seconds after; if it never arrives, the server frees the seat after its minute of grace. A
+host who joins another session leaves this one, which passes the host role on, as quitting does.
 Ending is confirmed: the host's session stays until the server answers `ended`, an end asked for
 while the link is down goes out once it is back, and one unanswered for ten seconds reconnects and
-is sent again, until the session ends, the server refuses it, or the connection is given up.
+is sent again, until the session ends, the server refuses it, or the connection is given up. An
+end that goes out three times unanswered, however often the seat is taken back meanwhile, is
+given up: the app leaves, says the end was not confirmed, and the listener's own queue comes
+back.
 
 The app reads its own copy of each song, the current one first and the rest 25 at a time, for the
 album and artists to link to and, where the provider's artwork is private, the cover. Only there

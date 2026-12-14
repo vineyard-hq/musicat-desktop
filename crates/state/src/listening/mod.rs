@@ -62,6 +62,8 @@ const SAMPLES: usize = 8;
 const RETRIES: u32 = 8;
 /// How long a command may wait for its answer before the link counts as lost.
 const ANSWER: Duration = Duration::from_secs(10);
+/// How many times an end goes out unanswered before this app gives up on it and leaves.
+const END_TRIES: u32 = 3;
 /// How long the session's song may wait for this app's own copy of it, cover and all, before it
 /// plays without a cover.
 const OWN_WAIT: Duration = Duration::from_secs(2);
@@ -167,6 +169,9 @@ struct PublishBaseline {
     /// Whether a track this app moved the session to is loading. The session hears it as paused
     /// until it plays here, and then where it is heard from.
     starting: bool,
+    /// The room's hand-queued entries then, so an entry someone else queued since is told apart
+    /// from the ones `mark` stands for.
+    entries: HashSet<String>,
 }
 
 impl PublishBaseline {
@@ -174,23 +179,33 @@ impl PublishBaseline {
     fn clear(&mut self) {
         self.mark = None;
         self.starting = false;
+        self.entries.clear();
     }
 
     /// Records `mark` and counters after applying or rejecting a session state so the next tick
     /// treats unchanged local playback as already accounted for.
-    fn record(&mut self, mark: Mark, seeks: u64, ends: u64) {
+    fn record(&mut self, mark: Mark, seeks: u64, ends: u64, entries: HashSet<String>) {
         self.mark = Some(mark);
         self.seeks = seeks;
         self.ends = ends;
         self.starting = false;
+        self.entries = entries;
     }
 
     /// Records what this app just published, keeping `starting` set while a picked track loads.
-    fn published(&mut self, mark: Mark, seeks: u64, ends: u64, starting: bool) {
+    fn published(
+        &mut self,
+        mark: Mark,
+        seeks: u64,
+        ends: u64,
+        starting: bool,
+        entries: HashSet<String>,
+    ) {
         self.mark = Some(mark);
         self.seeks = seeks;
         self.ends = ends;
         self.starting = starting;
+        self.entries = entries;
     }
 
     /// Says what of the current local playback should be published, or `None` when nothing
@@ -240,6 +255,15 @@ impl PublishBaseline {
             ended,
         })
     }
+}
+
+/// Hand-queue edits made here while commands waited for their answer, not yet sent: the queue as
+/// last published, the queue here, and the room's entries then. They are made again on the room
+/// as it stands whenever playback here is brought in step with it, until they go out.
+struct Edits {
+    published: Vec<TrackId>,
+    here: Vec<TrackId>,
+    known: HashSet<String>,
 }
 
 /// The listener's listen together session: the link to the server, the room it reports, and the
@@ -310,9 +334,11 @@ pub struct Listening {
     /// session stays until `ended` arrives, and an end asked for while the connection is down
     /// goes out once it is back.
     ending: Option<Instant>,
-    /// Whether edits made here while commands waited for their answer were made again on the
-    /// room, so the next baseline holds the room's queue and those edits still go out.
-    rebased: bool,
+    /// How many times the end went out without an answer, which a reconnect does not reset.
+    end_tries: u32,
+    /// Edits made here while commands waited for their answer, made again on the room until the
+    /// next baseline holds the room's queue, so those edits still go out.
+    rebased: Option<Edits>,
 }
 
 impl Listening {
@@ -370,7 +396,8 @@ impl Listening {
             waited: None,
             hold: None,
             ending: None,
-            rebased: false,
+            end_tries: 0,
+            rebased: None,
         }
     }
 
@@ -423,15 +450,12 @@ impl Listening {
         if self.room.as_ref().is_some_and(|room| room.code == code) {
             return;
         }
-        // moving to another session lets go of this one at once, so its end or leave is best
-        // effort, as when the app quits
-        if let Some(room) = &self.room {
-            let request = match room.hosting() {
-                true => Request::End,
-                false => Request::Leave,
-            };
+        // moving to another session leaves this one at once, best effort, as when the app
+        // quits. A host leaving hands the session on rather than ending it for everyone, which
+        // only the host's own end does.
+        if self.room.is_some() {
             if let Some(link) = &self.link {
-                link.send(request);
+                link.send(Request::Leave);
             }
             self.reset(cx);
         }
@@ -470,7 +494,7 @@ impl Listening {
 
     /// Ends the session for everyone. It is over here only once the server says `ended`: an end
     /// that cannot go out now goes out once the connection is back, and one that goes
-    /// unanswered reconnects and is sent again.
+    /// unanswered reconnects and is sent again, up to `END_TRIES` times.
     fn end(&mut self, cx: &mut Context<Self>) {
         self.ending.get_or_insert_with(Instant::now);
         let Some(link) = &self.link else {
@@ -480,7 +504,19 @@ impl Listening {
         if !link.send(Request::End) {
             return self.lost(cx);
         }
+        self.end_tries += 1;
         cx.notify();
+    }
+
+    /// Gives up on an end the server never answered: this app leaves the session, best effort,
+    /// and the listener's own queue comes back.
+    fn end_unanswered(&mut self, cx: &mut Context<Self>) {
+        log::warn!("listening: the session's end went unanswered, leaving it");
+        if let Some(link) = &self.link {
+            link.send(Request::Leave);
+        }
+        self.reset(cx);
+        Toasts::show(Outcome::Failed, "toast-session-end-unanswered", cx);
     }
 
     /// Removes the member `id` from the session this app hosts. The server refuses it from
@@ -634,6 +670,7 @@ impl Listening {
         // an end asked for while the connection was down goes out right after the seat
         if self.ending.is_some() && link.send(Request::End) {
             self.ending = Some(Instant::now());
+            self.end_tries += 1;
         }
         self.link = Some(link);
         self.pending.clear();
@@ -794,6 +831,7 @@ impl Listening {
             log::warn!("listening: the server refused a request: {reason:?}");
             // an end from a seat that no longer hosts is refused, and the session carries on
             if reason == Reason::Forbidden && self.ending.take().is_some() {
+                self.end_tries = 0;
                 Toasts::show(Outcome::Failed, "toast-session-end-failed", cx);
             }
             return;
@@ -891,7 +929,8 @@ impl Listening {
         self.behind = false;
         self.code_shown = false;
         self.ending = None;
-        self.rebased = false;
+        self.end_tries = 0;
+        self.rebased = None;
         self.forget_own();
         let hold = self.hold.take();
         self.playback
@@ -958,43 +997,61 @@ impl Listening {
             .is_some_and(|mark| mark.upcoming != self.room_upcoming());
         if std::mem::take(&mut self.behind) || diverged {
             // the queue the listener edited while the answers were on their way keeps those
-            // edits, made again on the room as it is now
+            // edits, made again on the room as it is now, whatever plays there
             let published = self.baseline.mark.as_ref().map(Mark::queued);
             let here = self.mark(cx).queued();
-            match published.filter(|published| *published != here && !self.mirror.idle()) {
-                Some(published) => self.follow_rebased(&published, &here, cx),
-                None => self.follow_room(cx),
+            if let Some(published) = published.filter(|published| *published != here) {
+                self.rebased = Some(Edits {
+                    published,
+                    here,
+                    known: self.baseline.entries.clone(),
+                });
             }
+            self.follow_room(cx);
         }
         self.publish(cx);
     }
 
-    /// Brings playback here in step with the room, with the hand queue the room holds edited as
-    /// the listener edited `published` into `here` meanwhile. Those edits then go out as
-    /// commands of their own.
-    fn follow_rebased(&mut self, published: &[TrackId], here: &[TrackId], cx: &mut Context<Self>) {
-        let mut shared = self.mirror.shared();
+    /// `upcoming`, the room's, with its hand queue edited as the listener edited it meanwhile,
+    /// when edits wait to go out. Those edits then go out as commands of their own.
+    fn rebased_upcoming(&self, upcoming: Vec<(Track, bool)>, cx: &App) -> Vec<(Track, bool)> {
+        let Some(edits) = &self.rebased else {
+            return upcoming;
+        };
+        let you = self.room.as_ref().map_or("", |room| room.you.as_str());
         let (queued, context): (Vec<_>, Vec<_>) =
-            shared.upcoming.into_iter().partition(|(_, queued)| *queued);
-        let room: Vec<TrackId> = queued
-            .iter()
-            .filter_map(|(track, _)| track.id.clone())
-            .collect();
+            upcoming.into_iter().partition(|(_, queued)| *queued);
+        let room = self.mirror.standing(&edits.known, you);
         let mut songs: HashMap<TrackId, Track> = local_songs(self.queue.read(cx));
         songs.extend(
             queued
                 .into_iter()
                 .filter_map(|(track, _)| Some((track.id.clone()?, track))),
         );
-        let target = rebase(published, here, &room);
-        shared.upcoming = target
+        rebase(&edits.published, &edits.here, &room)
             .iter()
             .filter_map(|id| Some((songs.get(id)?.clone(), true)))
             .chain(context)
+            .collect()
+    }
+
+    /// Makes the hand queue here the one `upcoming` holds, keeping the collection that plays
+    /// here, for a room that plays nothing and so has no collection to follow.
+    fn keep_edits(&mut self, upcoming: Vec<(Track, bool)>, cx: &mut Context<Self>) {
+        let context: Vec<(Track, bool)> = self
+            .queue
+            .read(cx)
+            .shared_upcoming(WINDOW)
+            .filter(|(_, queued)| !queued)
+            .map(|(track, _)| (track.clone(), false))
             .collect();
-        self.rebased = true;
-        self.waiting = Some(shared);
-        self.catch_up(cx);
+        let tracks = upcoming
+            .into_iter()
+            .filter(|(_, queued)| *queued)
+            .chain(context)
+            .collect();
+        self.queue
+            .update(cx, |queue, cx| queue.share_upcoming(tracks, cx));
     }
 
     /// The room's upcoming songs as playback here would show them, each with whether it was
@@ -1014,13 +1071,18 @@ impl Listening {
 
     /// Brings playback here in step with the room as the mirror holds it.
     fn follow_room(&mut self, cx: &mut Context<Self>) {
-        let shared = self.mirror.shared();
+        let mut shared = self.mirror.shared();
+        shared.upcoming = self.rebased_upcoming(shared.upcoming, cx);
         if shared.current.is_none() {
             // the room stopped: what was shared before plays on here only until it is changed,
-            // and nothing still waiting to come up from an earlier state starts after all
+            // and nothing still waiting to come up from an earlier state starts after all. Edits
+            // to the hand queue still waiting to go out are kept, to go out on the next look.
             self.waiting = None;
             self.waited = None;
             self.deferred = None;
+            if self.rebased.is_some() {
+                self.keep_edits(shared.upcoming, cx);
+            }
             self.settle_baseline(cx);
             return;
         }
@@ -1033,14 +1095,22 @@ impl Listening {
     fn settle_baseline(&mut self, cx: &mut Context<Self>) {
         let mut mark = self.mark(cx);
         // edits made again on the room have not reached it yet, and go out on the next look
-        if std::mem::take(&mut self.rebased) {
-            mark.upcoming = self.room_upcoming();
+        if self.rebased.take().is_some() {
+            let context = mark.context().into_iter().map(|id| (id, false));
+            mark.upcoming = self
+                .room_upcoming()
+                .into_iter()
+                .filter(|(_, queued)| *queued)
+                .chain(context)
+                .take(UPCOMING)
+                .collect();
         }
         let (seeks, ends) = {
             let playback = self.playback.read(cx);
             (playback.seeks(), playback.ends())
         };
-        self.baseline.record(mark, seeks, ends);
+        self.baseline
+            .record(mark, seeks, ends, self.mirror.queued_entries());
     }
 
     /// Follows playback here: a state waiting for its track to come up, a change to share, and a
@@ -1453,7 +1523,9 @@ impl Listening {
         if !self.pending.is_empty() {
             self.pending_since = Some(Instant::now());
         }
-        self.baseline.published(mark, seeks, ends, starting);
+        let entries = self.mirror.queued_entries();
+        self.baseline
+            .published(mark, seeks, ends, starting, entries);
         if !sent {
             self.lost(cx);
         }
@@ -1480,8 +1552,13 @@ impl Listening {
                 let alive = this.update(cx, |this, cx| {
                     let late =
                         |since: Option<Instant>| since.is_some_and(|at| at.elapsed() > ANSWER);
-                    // an end goes out again on the next connection until the server answers it
-                    if late(this.pending_since) || (late(this.ending) && this.link.is_some()) {
+                    // an end goes out again on the next connection until the server answers it,
+                    // or has gone unanswered too often, when this app leaves instead
+                    let unanswered = late(this.ending) && this.link.is_some();
+                    if unanswered && this.end_tries >= END_TRIES {
+                        return this.end_unanswered(cx);
+                    }
+                    if late(this.pending_since) || unanswered {
                         log::warn!("listening: the room stopped answering");
                         return this.lost(cx);
                     }
@@ -1741,6 +1818,8 @@ fn apart(a: Duration, b: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use music::TrackId;
 
     use super::{
@@ -1797,13 +1876,13 @@ mod tests {
     fn recorded_playback_is_not_sent_back() {
         let old = mark("old", true, &[("next", false)]);
         let mut baseline = PublishBaseline::default();
-        baseline.record(old.clone(), 3, 1);
+        baseline.record(old.clone(), 3, 1, HashSet::new());
         assert_eq!(baseline.changes(&old, 3, 1, false, false), None);
         assert_eq!(baseline.changes(&old, 3, 1, false, true), None);
 
         // a load this app started that the room then refused does not overwrite it once loaded
-        baseline.published(old.clone(), 3, 1, true);
-        baseline.record(old.clone(), 3, 1);
+        baseline.published(old.clone(), 3, 1, true, HashSet::new());
+        baseline.record(old.clone(), 3, 1, HashSet::new());
         assert_eq!(baseline.changes(&old, 3, 1, false, true), None);
 
         let paused = mark("old", false, &[("next", false)]);
@@ -1925,12 +2004,12 @@ mod tests {
         let first = mark("a", true, &[("b", false)]);
         let next = mark("b", true, &[]);
         let mut member = PublishBaseline::default();
-        member.record(first.clone(), 0, 0);
+        member.record(first.clone(), 0, 0, HashSet::new());
         assert_eq!(member.changes(&next, 0, 1, false, false), None);
         assert_eq!(member.changes(&next, 0, 1, false, false), None);
 
         let mut host = PublishBaseline::default();
-        host.record(first, 0, 0);
+        host.record(first, 0, 0, HashSet::new());
         assert_eq!(
             host.changes(&next, 0, 1, true, true),
             None,

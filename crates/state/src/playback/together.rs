@@ -70,6 +70,9 @@ impl Playback {
         let owner = self.owner(cx);
         let deleted = std::mem::take(&mut self.together_deleted);
         match hold.filter(|hold| hold_returns(&hold.owner, &owner)) {
+            // a queue that never showed, as when its songs could not be checked, stays saved
+            // for the account to pick up again rather than be saved over as empty
+            Some(hold) if hold.order.is_empty() && hold.order.past().len() == 0 => self.adopt(cx),
             Some(hold) => self.take_back(hold, &deleted, cx),
             // after a switch, the provider signed in now picks up its own saved queue
             None if owner.1.is_some() => self.adopt(cx),
@@ -87,18 +90,11 @@ impl Playback {
         }
     }
 
-    /// Puts `hold` back paused where it was, without the files its owner deleted meanwhile.
+    /// Puts `hold` back paused where it was, without the files its owner deleted meanwhile. When
+    /// the song that played went with its file, the next one waits paused at its beginning.
     fn take_back(&mut self, hold: Hold, deleted: &[(Owner, Vec<TrackId>)], cx: &mut Context<Self>) {
         let mut order = hold.order;
-        let current = order.current_uid().map(str::to_owned);
-        for (_, ids) in deleted.iter().filter(|(owner, _)| *owner == hold.owner) {
-            order.remove_tracks(ids);
-        }
-        // a song that went with its file leaves the next one to start from its beginning
-        let at = match order.current_uid() == current.as_deref() {
-            true => hold.position,
-            false => Duration::ZERO,
-        };
+        let at = take_out_deleted(&mut order, hold.position, deleted, &hold.owner);
         let include_videos = self.include_music_videos;
         let revived = self.queue.update(cx, |queue, cx| {
             queue.take_back(order, cx);
@@ -149,6 +145,30 @@ impl Playback {
     }
 }
 
+/// Takes out of `order` the files its owner `owner` deleted, and answers where playback picks up:
+/// at `position` while the current song is still there, or at the beginning of the next one,
+/// which becomes current, when it went.
+fn take_out_deleted<O: Clone + PartialEq>(
+    order: &mut Order<O>,
+    position: Duration,
+    deleted: &[(Owner, Vec<TrackId>)],
+    owner: &Owner,
+) -> Duration {
+    let mut current_removed = false;
+    for (_, ids) in deleted.iter().filter(|(by, _)| by == owner) {
+        current_removed |= order.remove_tracks(ids);
+    }
+    match current_removed {
+        true => {
+            if order.current().is_none() {
+                order.advance();
+            }
+            Duration::ZERO
+        }
+        false => position,
+    }
+}
+
 /// Whether the queue put aside for `held` comes back to playback that belongs to `now`: the same
 /// provider and the same account, which a sign-out or another account never is.
 fn hold_returns(held: &Owner, now: &Owner) -> bool {
@@ -157,7 +177,42 @@ fn hold_returns(held: &Owner, now: &Owner) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::hold_returns;
+    use std::time::Duration;
+
+    use logic::queue::Order;
+    use music::{Track, TrackId};
+
+    use super::{hold_returns, take_out_deleted};
+
+    fn file(name: &str) -> Track {
+        Track {
+            id: Some(TrackId::Local(format!("C:/music/{name}.flac").into())),
+            name: name.to_owned(),
+            playable: true,
+            duration: Duration::from_secs(180),
+            ..Default::default()
+        }
+    }
+
+    /// A held song whose file was deleted during a session gives way to the next one, which
+    /// waits paused at its beginning; a song that survives keeps its place.
+    #[test]
+    fn a_deleted_current_file_hands_over_to_the_next() {
+        let owner = (Some("youtube"), Some("alice".to_owned()));
+        let (a, b) = (file("a"), file("b"));
+        let deleted = vec![(owner.clone(), vec![a.id.clone().unwrap()])];
+        let mut order: Order<()> = Order::new(false);
+        order.start(vec![a.clone(), b.clone()], 0, None);
+        let at = take_out_deleted(&mut order, Duration::from_secs(42), &deleted, &owner);
+        assert_eq!(at, Duration::ZERO);
+        assert_eq!(order.current().and_then(|track| track.id.clone()), b.id);
+
+        let mut order: Order<()> = Order::new(false);
+        order.start(vec![b.clone(), a], 0, None);
+        let at = take_out_deleted(&mut order, Duration::from_secs(42), &deleted, &owner);
+        assert_eq!(at, Duration::from_secs(42));
+        assert_eq!(order.current().and_then(|track| track.id.clone()), b.id);
+    }
 
     /// The queue put aside comes back to the account it was taken from and to no other, so a
     /// sign-out or a switch during a session never hands one account's queue to another.

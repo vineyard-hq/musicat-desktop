@@ -2,7 +2,7 @@
 //! commands that carry a change made here into it. Neither touches gpui, so the rules about how
 //! a listener's edit becomes a command are tested on their own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use music::{Track, TrackId};
 
@@ -26,7 +26,6 @@ pub(crate) struct Mirror {
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub track: Track,
-    #[allow(dead_code)]
     pub by: Option<String>,
 }
 
@@ -319,6 +318,27 @@ impl Mirror {
         ops
     }
 
+    /// The entries queued by hand now, which a later [`Self::standing`] takes as the ones this
+    /// app already knew of.
+    pub fn queued_entries(&self) -> HashSet<String> {
+        self.queue.iter().cloned().collect()
+    }
+
+    /// The room's hand queue as [`rebase`] takes it: each song, with whether its entry may be one
+    /// this app published, because it was queued when `known` was taken or member `you` queued
+    /// it since. An entry someone else queued meanwhile is never mistaken for one edited here,
+    /// even when it holds the same song.
+    pub fn standing(&self, known: &HashSet<String>, you: &str) -> Vec<(TrackId, bool)> {
+        self.queue
+            .iter()
+            .filter_map(|entry| {
+                let held = self.entries.get(entry)?;
+                let ours = known.contains(entry) || held.by.as_deref() == Some(you);
+                Some((held.track.id.clone()?, ours))
+            })
+            .collect()
+    }
+
     /// The entries `list` names that this app holds a song for, with the song's id.
     fn listed(&self, list: &[String]) -> Vec<(String, TrackId)> {
         list.iter()
@@ -330,15 +350,23 @@ impl Mirror {
 /// The hand queue `room` holds with the listener's edits from `published` to `local` made on
 /// it, as when the room changed while the edits waited to be sent: a song taken out here is
 /// taken out there, and a song added here goes after the song it follows here, or in front. A
-/// song moved here is taken out and added again where it went.
-pub(crate) fn rebase(published: &[TrackId], local: &[TrackId], room: &[TrackId]) -> Vec<TrackId> {
+/// song moved here is taken out and added again where it went. `room` says of each song whether
+/// its entry may be one `published` names; one that may not is left as it is, so a song taken out
+/// here never takes out another member's copy of it.
+pub(crate) fn rebase(
+    published: &[TrackId],
+    local: &[TrackId],
+    room: &[(TrackId, bool)],
+) -> Vec<TrackId> {
     let matched = common(published, local);
     let mut taken = vec![false; published.len()];
     for at in matched.iter().flatten() {
         taken[*at] = true;
     }
-    // the room's songs, and whether each was added here
-    let mut target: Vec<(TrackId, bool)> = room.iter().map(|id| (id.clone(), false)).collect();
+    // the room's songs, and whether each stands apart from what was published: added here, or
+    // queued by someone else meanwhile
+    let mut target: Vec<(TrackId, bool)> =
+        room.iter().map(|(id, ours)| (id.clone(), !ours)).collect();
     // the room's copy of the published song at `at`, counting the copies before it that are
     // still there: every one while songs are taken out back to front, then only those kept
     let nth = |target: &[(TrackId, bool)], at: usize, kept_only: bool| {
@@ -1034,21 +1062,62 @@ mod tests {
     #[test]
     fn edits_made_meanwhile_are_made_on_the_room_as_it_is() {
         let ids = |songs: &[&str]| songs.iter().map(|song| id(song)).collect::<Vec<_>>();
+        let known = |songs: &[&str]| {
+            songs
+                .iter()
+                .map(|song| (id(song), true))
+                .collect::<Vec<_>>()
+        };
         let rebased = rebase(
             &ids(&["x", "y", "z"]),
             &ids(&["x", "b", "z"]),
-            &ids(&["c", "x", "y", "z"]),
+            &[
+                (id("c"), false),
+                (id("x"), true),
+                (id("y"), true),
+                (id("z"), true),
+            ],
         );
         assert_eq!(rebased, ids(&["c", "x", "b", "z"]));
         // of two copies, the one taken out here is the one taken out there
         let rebased = rebase(
             &ids(&["x", "y", "x"]),
             &ids(&["y", "x"]),
-            &ids(&["x", "y", "x"]),
+            &known(&["x", "y", "x"]),
         );
         assert_eq!(rebased, ids(&["y", "x"]));
         // a song added in front of everything stays in front
-        let rebased = rebase(&ids(&["x"]), &ids(&["b", "x"]), &ids(&["x", "c"]));
+        let rebased = rebase(&ids(&["x"]), &ids(&["b", "x"]), &known(&["x", "c"]));
         assert_eq!(rebased, ids(&["b", "x", "c"]));
+    }
+
+    /// A song taken out here while someone else replaced its entry with another copy of it
+    /// leaves that copy alone: the edit named an entry that is already gone.
+    #[test]
+    fn a_removal_never_takes_out_a_replacement_entry() {
+        let mut mirror = room(&[("e2", "x")], &[]);
+        let known = mirror.queued_entries();
+        let replaced = mirror.update(State {
+            revision: 6,
+            current: Some("e1".into()),
+            playing: true,
+            position: 0,
+            at: 0,
+            queue: Some(vec!["e3".into()]),
+            context: None,
+            tracks: vec![WireEntry {
+                entry: "e3".into(),
+                by: Some("m2".into()),
+                track: wire("x"),
+            }],
+        });
+        assert!(replaced.is_ok());
+        let standing = mirror.standing(&known, "m1");
+        assert_eq!(standing, vec![(id("x"), false)]);
+        assert_eq!(rebase(&[id("x")], &[], &standing), vec![id("x")]);
+        // the entry published is still there, so it goes
+        let mirror = room(&[("e2", "x")], &[]);
+        let standing = mirror.standing(&known, "m1");
+        assert_eq!(rebase(&[id("x")], &[], &standing), Vec::<TrackId>::new());
     }
 }
