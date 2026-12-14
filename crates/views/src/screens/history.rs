@@ -2,7 +2,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
 use i18n::t;
 use music::Track;
-use state::{History, HistoryState, Playback, Sonora};
+use state::{History, HistoryState, Musicat, Playback};
 use ui::{
     ActiveTheme as _, Button, Label, Listing as _, Modal, Scrollbar, TableDelegate, TableEvent,
     TableState, runtime,
@@ -64,7 +64,7 @@ impl HistoryView {
                 cx,
             )
             .with_history(history.clone())
-            .with_liked(Sonora::global(cx).library.clone())
+            .with_liked(Musicat::global(cx).library.clone())
             .table(cx.weak_entity());
             TableState::new(TableDelegate::new(source, width, cx), cx).follow(&scrollbar, cx)
         });
@@ -81,7 +81,7 @@ impl HistoryView {
             cx.notify();
         })
         .detach();
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |this, _, cx| {
             this.table.refresh(cx);
             cx.notify();

@@ -63,7 +63,7 @@ reviews:
         formatting, naming preferences, or refactors that change no behaviour. Do not suggest
         adding tests in general; do point out a correctness or security fix that has no test
         covering the case it fixes.
-        Musicat is a fork of Sonora. Code outside `crates/musicat` is mostly upstream Sonora:
+        Musicat is based on Sonora. Code outside `crates/musicat` is mostly upstream Sonora:
         review what the pull request changes, not upstream code it merely touches.
         A pull request that merges upstream Sonora (its title says so, e.g. "merge sonora main at
         <sha>") brings in a large amount of upstream code that Sonora has already reviewed. On such a

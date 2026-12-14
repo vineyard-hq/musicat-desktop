@@ -53,7 +53,7 @@ pub(crate) const AGENT: &str = concat!(
     " (https://github.com/vineyard-hq/musicat-desktop)"
 );
 
-/// The builds Sonora updates to. Stable follows tagged releases, and Nightly follows the build
+/// The builds Musicat updates to. Stable follows tagged releases, and Nightly follows the build
 /// of main the nightly workflow publishes every night.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -854,7 +854,7 @@ fn discard_later(io: &Io, path: PathBuf) {
 }
 
 fn library(cx: &gpui::App) -> Option<Entity<crate::Library>> {
-    cx.try_global::<crate::Sonora>()
+    cx.try_global::<crate::Musicat>()
         .map(|musicat| musicat.library.clone())
 }
 

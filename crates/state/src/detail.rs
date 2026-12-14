@@ -16,8 +16,8 @@ use tokio::task::AbortHandle;
 use crate::catalog::album_release_ended;
 use crate::kept_pages::Kept;
 use crate::{
-    Io, Library, LibraryEvent, LibraryPart, Network, Outcome, Session, SessionEvent, SessionState,
-    Shelf, Sonora, Toasts, join, mosaic,
+    Io, Library, LibraryEvent, LibraryPart, Musicat, Network, Outcome, Session, SessionEvent,
+    SessionState, Shelf, Toasts, join, mosaic,
 };
 
 /// How long a released album waits before asking again while its provider still holds tracks
@@ -1881,7 +1881,7 @@ fn has_membership_key(keys: &HashSet<Cow<'_, TrackId>>, row: &Track) -> bool {
 /// The downloaded copy of an album or playlist, which stands in for its page while the provider
 /// is out of reach.
 fn kept(kind: Collection, id: &ItemId, cx: &App) -> Option<Loaded> {
-    let downloads = cx.try_global::<Sonora>()?.downloads.read(cx);
+    let downloads = cx.try_global::<Musicat>()?.downloads.read(cx);
     match kind {
         Collection::Album => downloads
             .album_detail(id)

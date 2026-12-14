@@ -23,9 +23,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::search::{self, Catalog};
 use crate::{
-    Addition, Hit, Io, Library, LibraryPart, LyricsState, Origin, Playback, PlaybackState,
-    QueueKind, QueuePlacement, QueuePosition, Repeat, Session, SessionState, Shelf, Sonora, Whence,
-    join, noted,
+    Addition, Hit, Io, Library, LibraryPart, LyricsState, Musicat, Origin, Playback, PlaybackState,
+    QueueKind, QueuePlacement, QueuePosition, Repeat, Session, SessionState, Shelf, Whence, join,
+    noted,
 };
 
 /// What `musicat current` calls the provider of a local file, the slug `musicat providers` gives it.
@@ -1011,10 +1011,10 @@ fn favorite_target(saved: bool, switch: Switch) -> bool {
     }
 }
 
-/// Starts, joins or leaves a Sonora Session, or says which one Sonora is in. A start or join
+/// Starts, joins or leaves a listen-together session, or says which one Musicat is in. A start or join
 /// answers before the server does, so `musicat session` tells whether it went through.
 fn session(command: SessionCommand, cx: &mut App) -> Reply {
-    let listening = Sonora::global(cx).listening.clone();
+    let listening = Musicat::global(cx).listening.clone();
     match command {
         SessionCommand::Status => {
             let listening = listening.read(cx);
@@ -1312,11 +1312,11 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
             (state, playback.live_position())
         }
     };
-    let sonora = Sonora::global(cx);
+    let musicat = Musicat::global(cx);
     let id = track.id.as_ref();
     let provider = match id.is_some_and(TrackId::is_local) {
         true => Some(LOCAL.to_owned()),
-        false => sonora.session.read(cx).provider_slug().map(str::to_owned),
+        false => musicat.session.read(cx).provider_slug().map(str::to_owned),
     };
     Some(Current {
         state,
@@ -1326,7 +1326,7 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
         shuffle: playback.shown_shuffle(cx),
         repeat: wire_repeat(playback.shown_repeat(cx)),
         provider,
-        liked: id.is_some_and(|id| sonora.library.read(cx).saved(id)),
+        liked: id.is_some_and(|id| musicat.library.read(cx).saved(id)),
         origin: playback.origin(cx).map(wire_origin),
     })
 }
@@ -1360,14 +1360,14 @@ fn queue_snapshot(playback: &Playback, cx: &App) -> QueueSnapshot {
 /// Sends the held lyrics at the current playback position, including on a steered device.
 /// The snapshot is built in the background because the CLI romanizes every supported script.
 fn lyrics(playback: &Playback, reply: oneshot::Sender<Reply>, cx: &App) {
-    let sonora = Sonora::global(cx);
-    let held = sonora.lyrics.read(cx);
+    let musicat = Musicat::global(cx);
+    let held = musicat.lyrics.read(cx);
     let at = match playback.steered(cx) {
         Some(steered) => steered.state.live_position(),
         None => playback.live_position(),
     };
     let state = held.state().clone();
-    let enabled = sonora.settings.read(cx).lyrics_enabled();
+    let enabled = musicat.settings.read(cx).lyrics_enabled();
     let hit = held.current().cloned();
     cx.background_executor()
         .spawn(async move {

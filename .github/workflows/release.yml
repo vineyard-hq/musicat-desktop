@@ -123,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$NIGHTLY" ]; then
-            export SONORA_VERSION="$NIGHTLY" SONORA_CHANNEL=nightly SONORA_COMMIT="$GITHUB_SHA"
+            export MUSICAT_VERSION="$NIGHTLY" MUSICAT_CHANNEL=nightly MUSICAT_COMMIT="$GITHUB_SHA"
           fi
           cargo build --release --locked --package musicat-desktop --target "$TARGET"
 
@@ -216,7 +216,8 @@ jobs:
       # A tag signs with the policy named by the SIGNPATH_RELEASE_POLICY variable, which stays unset
       # until SignPath imports the production certificate. A manual run signs with the test
       # certificate only when its sign input is ticked, since SignPath mails every request.
-      # Nightlies stay unsigned, since each signature would need an approval every night.
+      # Signing needs Musicat's own SignPath organization in SIGNPATH_ORGANIZATION and its API
+      # token. Nightlies stay unsigned, since each signature would need an approval every night.
       - name: pick the signing policy
         id: signing
         shell: bash
@@ -225,7 +226,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           SIGN: ${{ inputs.sign }}
           RELEASE_POLICY: ${{ vars.SIGNPATH_RELEASE_POLICY }}
-          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION != '' }}
         run: |
           policy=""
           if [ -z "$NIGHTLY" ] && [ "$HAS_TOKEN" = true ]; then
@@ -250,6 +251,8 @@ jobs:
           artifact: unsigned-exe-${{ matrix.target }}
           policy: ${{ steps.signing.outputs.policy }}
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization: ${{ vars.SIGNPATH_ORGANIZATION }}
+          project: ${{ vars.SIGNPATH_PROJECT || 'musicat' }}
 
       - name: install Inno Setup
         shell: pwsh
@@ -261,20 +264,20 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           NIGHTLY: ${{ inputs.nightly }}
           TARGET: ${{ matrix.target }}
-          SONORA_ARCH: ${{ matrix.arch }}
-          SONORA_SETUP: ${{ matrix.setup }}
+          MUSICAT_ARCH: ${{ matrix.arch }}
+          MUSICAT_SETUP: ${{ matrix.setup }}
         run: |
           $number = if ($env:NIGHTLY) { $env:NIGHTLY } else { $env:VERSION.TrimStart("v") }
           if ($number -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
             $number = "0.0.0"
           }
-          $env:SONORA_VERSION = $number
+          $env:MUSICAT_VERSION = $number
           $channel = if ($env:NIGHTLY) { "nightly" } else { "stable" }
           @{ version = $number; channel = $channel; commit = $env:GITHUB_SHA } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM build.json
-          $env:SONORA_BUILD_METADATA = (Resolve-Path build.json).Path
-          $env:SONORA_EXE = (Resolve-Path "dist/musicat-$env:VERSION-$env:TARGET.exe").Path
-          $env:SONORA_DIST = (Resolve-Path "dist").Path
-          & "packaging/windows/check-executable.ps1" -Executable $env:SONORA_EXE
+          $env:MUSICAT_BUILD_METADATA = (Resolve-Path build.json).Path
+          $env:MUSICAT_EXE = (Resolve-Path "dist/musicat-$env:VERSION-$env:TARGET.exe").Path
+          $env:MUSICAT_DIST = (Resolve-Path "dist").Path
+          & "packaging/windows/check-executable.ps1" -Executable $env:MUSICAT_EXE
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/musicat.iss"
 
       - name: sign the installer
@@ -285,6 +288,8 @@ jobs:
           artifact: unsigned-setup-${{ matrix.target }}
           policy: ${{ steps.signing.outputs.policy }}
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization: ${{ vars.SIGNPATH_ORGANIZATION }}
+          project: ${{ vars.SIGNPATH_PROJECT || 'musicat' }}
 
       - uses: actions/upload-artifact@v7
         with:

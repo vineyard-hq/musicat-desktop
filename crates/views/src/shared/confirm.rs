@@ -9,7 +9,7 @@ use i18n::t;
 use music::TrackId;
 use music::features::FileDeletion;
 use state::{
-    DeletionOwner, Io, Library, Outcome, Playback, Shelf, Sonora, Toast, Toasts,
+    DeletionOwner, Io, Library, Musicat, Outcome, Playback, Shelf, Toast, Toasts,
     equalizer_profile_label,
 };
 use ui::{Button, Modal, ModalFocus};
@@ -109,7 +109,7 @@ impl Confirm {
     /// Signs out of the active session, asking first on a Musicat account because signing out
     /// deletes that account's downloads, cached audio and saved pages from this computer.
     pub fn sign_out(cx: &mut App) {
-        let session = Sonora::global(cx).session.clone();
+        let session = Musicat::global(cx).session.clone();
         if !session.read(cx).on_musicat() {
             session.update(cx, |session, cx| session.sign_out(cx));
             return;
@@ -128,8 +128,8 @@ impl Confirm {
         Self::ask(
             Kind::DeleteTrackFiles(ids.len()),
             move |cx| {
-                let sonora = Sonora::global(cx);
-                let Some(files) = sonora
+                let musicat = Musicat::global(cx);
+                let Some(files) = musicat
                     .session
                     .read(cx)
                     .features_of(Shelf::Local)
@@ -137,8 +137,8 @@ impl Confirm {
                 else {
                     return;
                 };
-                let library = sonora.library.clone();
-                let playback = sonora.playback.clone();
+                let library = musicat.library.clone();
+                let playback = musicat.playback.clone();
                 let owner = playback.read(cx).deletion_owner(cx);
                 let io = Io::global(cx);
                 cx.spawn(async move |cx| {

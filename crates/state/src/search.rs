@@ -18,7 +18,7 @@ use tokio::task::AbortHandle;
 use unicode_normalization::char::decompose_canonical;
 
 use crate::{
-    Io, Library, LibraryPart, Network, Outside, Peek, Session, SessionEvent, Shelf, Sonora,
+    Io, Library, LibraryPart, Musicat, Network, Outside, Peek, Session, SessionEvent, Shelf,
     YOUTUBE_SOURCE, join,
 };
 
@@ -159,8 +159,8 @@ impl Hit {
     /// Files the hit at the top of the search history of the provider it belongs to. A hit
     /// without an id is not kept.
     pub fn remember(&self, cx: &mut App) {
-        let sonora = Sonora::global(cx);
-        let session = sonora.session.read(cx);
+        let musicat = Musicat::global(cx);
+        let session = musicat.session.read(cx);
         let slug = match self {
             Hit::Song(track) => track.id.as_ref().and_then(|id| {
                 if id.is_outside() && session.catalog_shelf(id).is_some() {
@@ -172,7 +172,7 @@ impl Hit {
             Hit::Album(album) => session.slug_for(&album.id),
             Hit::Playlist(list) => session.slug_for(&list.id),
         };
-        let Some(scope) = sonora
+        let Some(scope) = musicat
             .pins
             .read(cx)
             .scopes(cx)
@@ -182,7 +182,7 @@ impl Hit {
             return;
         };
         let hit = self.clone();
-        sonora
+        musicat
             .settings
             .clone()
             .update(cx, |settings, cx| settings.remember_pick(scope, hit, cx));
@@ -191,8 +191,8 @@ impl Hit {
     /// Drops the hit from the search history.
     pub fn forget(&self, cx: &mut App) {
         let key = self.key();
-        let scopes = Sonora::global(cx).pins.read(cx).scopes(cx);
-        Sonora::global(cx)
+        let scopes = Musicat::global(cx).pins.read(cx).scopes(cx);
+        Musicat::global(cx)
             .settings
             .clone()
             .update(cx, |settings, cx| settings.forget_pick(&scopes, &key, cx));
@@ -200,16 +200,16 @@ impl Hit {
 
     /// What the listener chose out of searches on the providers signed in now, newest first.
     pub fn recent(cx: &App) -> Vec<Hit> {
-        let sonora = Sonora::global(cx);
-        let scopes = sonora.pins.read(cx).scopes(cx);
-        sonora.settings.read(cx).picks(&scopes)
+        let musicat = Musicat::global(cx);
+        let scopes = musicat.pins.read(cx).scopes(cx);
+        musicat.settings.read(cx).picks(&scopes)
     }
 
     /// Drops every recent search of the providers signed in now from the search history.
     pub fn clear_recent(cx: &mut App) {
-        let sonora = Sonora::global(cx);
-        let scopes = sonora.pins.read(cx).scopes(cx);
-        sonora
+        let musicat = Musicat::global(cx);
+        let scopes = musicat.pins.read(cx).scopes(cx);
+        musicat
             .settings
             .clone()
             .update(cx, |settings, cx| settings.clear_picks(&scopes, cx));
@@ -806,7 +806,7 @@ impl Search {
         .detach();
         // turning the outside catalogs off or enabling Offline Mode takes their sections down at
         // once, and turning them back on asks them for what is typed
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         let include_soundcloud = settings.read(cx).include_soundcloud();
         cx.observe(&settings, move |this, settings, cx| {
             let include = settings.read(cx).include_soundcloud();
@@ -1489,7 +1489,7 @@ impl Search {
     /// Whether outside catalogs may be queried for `query` in the current session and settings.
     fn can_ask_outside(&self, query: &str, cx: &App) -> bool {
         // the outside catalogs receive the query, so the listener can keep search to their own
-        let settings = Sonora::global(cx).settings.read(cx);
+        let settings = Musicat::global(cx).settings.read(cx);
         let session = self.session.read(cx);
         self.asks_outside
             && !query.trim().is_empty()

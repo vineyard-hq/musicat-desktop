@@ -22,7 +22,7 @@ with the dependency revisions pinned in `Cargo.lock`.
 The binary embeds:
 
 - Inter — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
-- Sonora Hangul, cut from Pretendard — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
+- Musicat Hangul, cut from Pretendard — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
 - Vazirmatn — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
 - Lucide icons — ISC License, `assets/icons/lucide/LICENSE`
 - Iconoir — MIT License, `assets/icons/iconoir/LICENSE`

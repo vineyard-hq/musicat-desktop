@@ -251,11 +251,11 @@
 
               env =
                 lib.optionalAttrs (nightly ? version) {
-                  SONORA_VERSION = nightly.version;
-                  SONORA_CHANNEL = "nightly";
+                  MUSICAT_VERSION = nightly.version;
+                  MUSICAT_CHANNEL = "nightly";
                 }
                 // lib.optionalAttrs (nightly ? commit) {
-                  SONORA_COMMIT = nightly.commit;
+                  MUSICAT_COMMIT = nightly.commit;
                 };
 
               installPhase = ''

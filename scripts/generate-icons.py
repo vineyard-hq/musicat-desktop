@@ -429,11 +429,11 @@ def main():
             (tray / obsolete).unlink(missing_ok=True)
 
         # Last, so an actool failure leaves every other icon already written.
-        bundle = assets / "macos" / "sonora.icon"
+        bundle = assets / "macos" / "musicat.icon"
         car = assets / "macos" / "Assets.car"
         compiled = False
         if sys.platform != "darwin":
-            print("icons: actool needs macOS, sonora.icon and Assets.car left as they were")
+            print("icons: actool needs macOS, musicat.icon and Assets.car left as they were")
         elif write_icon_bundle(master, bundle) or not car.exists():
             car.unlink(missing_ok=True)
             compile_icon_bundle(bundle, workdir, car)

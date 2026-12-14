@@ -4,14 +4,14 @@
 #define AppName "Musicat"
 #define AppPublisher "Musicat"
 #define AppExeName "musicat.exe"
-#define AppVersion GetEnv("SONORA_VERSION")
-#define SourceExe GetEnv("SONORA_EXE")
-#define OutputDir GetEnv("SONORA_DIST")
-#define BuildMetadata GetEnv("SONORA_BUILD_METADATA")
+#define AppVersion GetEnv("MUSICAT_VERSION")
+#define SourceExe GetEnv("MUSICAT_EXE")
+#define OutputDir GetEnv("MUSICAT_DIST")
+#define BuildMetadata GetEnv("MUSICAT_BUILD_METADATA")
 ; x64compatible for the x64 build, arm64 for the ARM one
-#define Arch GetEnv("SONORA_ARCH")
+#define Arch GetEnv("MUSICAT_ARCH")
 ; Musicat-Setup for the x64 build, Musicat-Setup-arm64 for the ARM one
-#define SetupName GetEnv("SONORA_SETUP")
+#define SetupName GetEnv("MUSICAT_SETUP")
 
 [Setup]
 AppId={{09F98ABF-8F26-4FE0-8FF1-5CA4AEA65702}
@@ -254,7 +254,12 @@ Root: HKA; Subkey: "Software\Classes\Musicat.m3u8\DefaultIcon"; ValueType: strin
 Root: HKA; Subkey: "Software\Classes\Musicat.m3u8\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".m3u8"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Musicat\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u8"; ValueData: "Musicat.m3u8"; Flags: uninsdeletevalue
-; No sonora: link scheme: it is Sonora's, and uninstalling Musicat would remove Sonora's handler.
+; musicat: links open in Musicat. Sonora's sonora: scheme is left alone, so uninstalling Musicat
+; never removes an installed Sonora's handler.
+Root: HKA; Subkey: "Software\Classes\musicat"; ValueType: string; ValueName: ""; ValueData: "URL:Musicat link"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\musicat"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\musicat\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"
+Root: HKA; Subkey: "Software\Classes\musicat\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
 
 ; Setup runs elevated, and a [Run] entry inherits that unless it says otherwise: postinstall
 ; entries default to runasoriginaluser, the relaunch after a silent update does not, and an

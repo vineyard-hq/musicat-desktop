@@ -14,12 +14,12 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(target_os = "windows")]
 const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-/// The line that marks a desktop entry as one Sonora wrote, so only that one is ever removed.
+/// The line that marks a desktop entry as one Musicat wrote, so only that one is ever removed.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const MARKER: &str = "X-Musicat-Prototype-Autostart=true";
 
 /// Keeps the system's launch-at-login entry in step with `AppSettings::launch_at_login`. Each
-/// launch applies the setting once: on writes the entry again, so it follows Sonora to wherever an
+/// launch applies the setting once: on writes the entry again, so it follows Musicat to wherever an
 /// update moved it, and off quietly removes one Musicat left behind. Writes land in the order they
 /// were asked for. A write that fails flips the setting back and says so.
 pub struct Autostart {

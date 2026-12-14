@@ -133,8 +133,8 @@ desktop → views → state → logic → lyrics → music → sound
   artist, playlist or genre an `ItemId`, and anything else gets an enum or a struct of its own
   (`state::Subject`, `station::Next`, `ui::DragOrigin`, `PinTarget { kind, id }`). Code asks
   the type: `id.is_local()`, `Shelf::of(&id)`, `match`. Text exists only at a boundary (storage,
-  Sonora Sessions, router destinations, the command line, JSON) and is read back once there by
-  the type's own reader: `TrackId::from`, `ItemId::read`, `state::pinned_item`,
+  listen-together sessions, router destinations, the command line, JSON) and is read back once
+  there by the type's own reader: `TrackId::from`, `ItemId::read`, `state::pinned_item`,
   `state::pinned_track`. A value made inside the app is built with its constructor
   (`ItemId::provider`, `ItemId::local`, `Shelf::id`), never from text. A provider crate reads its
   service's own formats (YouTube browse ids, video ids and playlist ids) and keeps

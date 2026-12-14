@@ -61,6 +61,8 @@ const SALT: usize = 32;
 /// The bytes of the master key.
 pub const MASTER: usize = 32;
 /// Mixed into every key the vault derives, so a change of layout cannot read an older one.
+// Salts the key every vault entry is sealed with, so it keeps the name it was first written
+// under: another one would leave every saved sign-in and download unreadable.
 const VERSION: &[u8] = b"sonora vault 1";
 /// What one track may take of the whole vault at most, as a fraction of the limit.
 const SHARE: u64 = 4;
@@ -222,8 +224,8 @@ impl Vault {
         }
     }
 
-    /// A vault in Musicat's folders: the cache in `$XDG_CACHE_HOME/sonora/vault` and downloads in
-    /// `$XDG_DATA_HOME/sonora/downloads`.
+    /// A vault in Musicat's folders: the cache in `$XDG_CACHE_HOME/musicat-prototype/vault` and downloads in
+    /// `$XDG_DATA_HOME/musicat-prototype/downloads`.
     pub fn standard(limit: u64) -> Self {
         Self::new(standard_root(), pinned_root(), limit)
     }
@@ -2345,7 +2347,7 @@ fn evict(root: &Path, room: u64) -> u64 {
     total
 }
 
-/// Musicat's vault folder, `$XDG_CACHE_HOME/sonora/vault`.
+/// Musicat's vault folder, `$XDG_CACHE_HOME/musicat-prototype/vault`.
 pub(crate) fn standard_root() -> PathBuf {
     crate::credentials::root().join("vault")
 }
@@ -2366,7 +2368,7 @@ fn footprint(path: &Path) -> u64 {
         .sum()
 }
 
-/// Musicat's downloads folder, `$XDG_DATA_HOME/sonora/downloads`.
+/// Musicat's downloads folder, `$XDG_DATA_HOME/musicat-prototype/downloads`.
 pub(crate) fn pinned_root() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)

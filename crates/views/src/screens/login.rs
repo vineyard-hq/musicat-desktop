@@ -573,7 +573,7 @@ impl Render for LoginView {
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let radius =
-            crate::chrome::window_radius(state::Sonora::global(cx).settings.read(cx), cx, window);
+            crate::chrome::window_radius(state::Musicat::global(cx).settings.read(cx), cx, window);
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let radius: Option<Pixels> = None;
 

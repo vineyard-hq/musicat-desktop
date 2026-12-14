@@ -1,8 +1,8 @@
 name: ci
 
 # Pull requests run tests and lint checks. Pushes to main and manual runs also build the configured targets.
-#   MUSICAT_MACOS_LINT     "true" lints the macOS code as Sonora does, on GitHub's macOS runners
-#   MUSICAT_BUILD_TARGETS  a JSON list of {target, os, arch, setup} to build, Sonora's list below
+#   MUSICAT_MACOS_LINT     "true" lints the macOS code on GitHub's macOS runners
+#   MUSICAT_BUILD_TARGETS  a JSON list of {target, os, arch, setup} to build, the full list below
 #   MUSICAT_INSTALLER      "true" packages the Windows installer (Musicat-Setup, with Musicat's own AppId)
 
 # The packaged notices are a build input even though they are Markdown.
@@ -345,7 +345,7 @@ jobs:
       SOURCE_DATE_EPOCH: "315532800"
     strategy:
       fail-fast: false
-      # Windows x64 alone until MUSICAT_BUILD_TARGETS names more. Sonora builds these:
+      # Windows x64 alone until MUSICAT_BUILD_TARGETS names more. The full list:
       #   {"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"}
       #   {"target":"aarch64-unknown-linux-gnu","os":"ubuntu-22.04-arm"}
       #   {"target":"aarch64-apple-darwin","os":"macos-15"}
@@ -456,13 +456,13 @@ jobs:
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
-          SONORA_ARCH: ${{ matrix.arch }}
-          SONORA_SETUP: ${{ matrix.setup }}
+          MUSICAT_ARCH: ${{ matrix.arch }}
+          MUSICAT_SETUP: ${{ matrix.setup }}
         run: |
-          $env:SONORA_VERSION = "0.0.0"
-          $env:SONORA_EXE = (Resolve-Path "target/$env:TARGET/release/musicat.exe").Path
-          $env:SONORA_DIST = (Resolve-Path "dist").Path
-          & "packaging/windows/check-executable.ps1" -Executable $env:SONORA_EXE
+          $env:MUSICAT_VERSION = "0.0.0"
+          $env:MUSICAT_EXE = (Resolve-Path "target/$env:TARGET/release/musicat.exe").Path
+          $env:MUSICAT_DIST = (Resolve-Path "dist").Path
+          & "packaging/windows/check-executable.ps1" -Executable $env:MUSICAT_EXE
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/musicat.iss"
 
       # A convenience binary, not a release artefact: GitHub's artifact service times out often

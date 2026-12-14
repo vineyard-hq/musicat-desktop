@@ -178,7 +178,7 @@ enum Sub {
         /// A provider as `musicat providers` lists it, such as `musicat-account`.
         slug: Option<String>,
     },
-    /// Print the Sonora Session Sonora is in, or start, join or leave one.
+    /// Print the listen-together session Musicat is in, or start, join or leave one.
     Session {
         #[command(subcommand)]
         action: Option<SessionSub>,
@@ -226,7 +226,7 @@ enum PlaylistArg {
     Delete { id: String },
 }
 
-/// What `musicat session` does with a Sonora Session.
+/// What `musicat session` does with a listen-together session.
 #[derive(Subcommand)]
 enum SessionSub {
     /// Start a session on the current provider and print its code.

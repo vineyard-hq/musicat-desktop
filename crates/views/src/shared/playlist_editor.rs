@@ -9,7 +9,7 @@ use music::features::{
 };
 use music::{CoverOrigin, Filed, ItemId, Playlist, Track, TrackId};
 use state::{
-    Addition, CoverEdit, Leaving, Outcome, QueuePlan, Shelf, Sonora, Toasts, cover_problem,
+    Addition, CoverEdit, Leaving, Musicat, Outcome, QueuePlan, Shelf, Toasts, cover_problem,
 };
 use ui::{
     ActiveTheme as _, Artwork, Button, Field, Form, Input, Label, Modal, ModalFocus, PinKind,
@@ -225,7 +225,7 @@ impl PlaylistEditor {
         let Edit::Details(playlist) = self.edit.as_ref()? else {
             return None;
         };
-        let management = Sonora::global(cx)
+        let management = Musicat::global(cx)
             .session
             .read(cx)
             .playlist_management(playlist)?;
@@ -331,7 +331,7 @@ impl PlaylistEditor {
         self.focus.release(window, cx);
         let name = self.name.read(cx).text().trim().to_owned();
         let raw_description = self.description.read(cx).text().to_owned();
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
 
         match edit {
             Edit::Create { addition, shelf } if !name.is_empty() => {
@@ -344,7 +344,7 @@ impl PlaylistEditor {
             }
             Edit::Details(playlist) => {
                 let (managed, managed_covers) = {
-                    let session = Sonora::global(cx).session.read(cx);
+                    let session = Musicat::global(cx).session.read(cx);
                     let managed = session.playlist_management(&playlist).is_some();
                     let features = session.features_of(Shelf::of(&playlist.id));
                     let covers = offers_cover_controls(
@@ -426,7 +426,7 @@ impl PlaylistEditor {
 /// works it out, so the dialog warns about exactly what the save leaves out. `None` while
 /// signed out.
 fn queue_plan(songs: &[Track], cx: &App) -> Option<QueuePlan> {
-    let session = Sonora::global(cx).session.read(cx);
+    let session = Musicat::global(cx).session.read(cx);
     let client = session.client()?;
     let outside = session
         .features_of(Shelf::Streaming)
@@ -452,7 +452,7 @@ impl PlaylistEditor {
         let Edit::Create { addition, shelf } = edit else {
             return None;
         };
-        let session = Sonora::global(cx).session.read(cx);
+        let session = Musicat::global(cx).session.read(cx);
         let provider = session
             .provider_name()
             .filter(|_| session.authenticated())?;
@@ -489,7 +489,7 @@ impl PlaylistEditor {
             return None;
         }
         let shelf = *shelf;
-        let session = Sonora::global(cx).session.read(cx);
+        let session = Musicat::global(cx).session.read(cx);
         let importable = !session.local_paths().is_empty() && (!choosing || shelf.local());
         let filing = session.features_of(shelf).has::<dyn FolderEdits>();
         let button = |id, icon, label| Button::new(id).outline().small().icon(icon).label(label);
@@ -542,7 +542,7 @@ impl PlaylistEditor {
     ) -> impl IntoElement {
         let theme = *cx.theme();
         let covers = {
-            let session = Sonora::global(cx).session.read(cx);
+            let session = Musicat::global(cx).session.read(cx);
             let features = session.features_of(Shelf::of(&playlist.id));
             offers_cover_controls(
                 playlist.owned,
@@ -551,7 +551,7 @@ impl PlaylistEditor {
                 features.has::<dyn PlaylistCovers>(),
             )
         };
-        let library = Sonora::global(cx).library.read(cx);
+        let library = Musicat::global(cx).library.read(cx);
         let current = library.playlist(&playlist.id).unwrap_or(playlist);
         let preview = self.preview(current);
         let origin = current.cover_origin.clone();
