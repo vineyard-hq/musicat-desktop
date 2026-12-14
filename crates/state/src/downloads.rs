@@ -438,7 +438,7 @@ pub struct Downloads {
     _notices: Task<()>,
     awaiting_release: HashMap<String, Arc<()>>,
     pending_releases: HashSet<String>,
-    releasing: Option<Task<()>>,
+    releasing: Option<Releasing>,
     removed_during_restore: Option<RemovedDuringRestore>,
     clearing: Option<Task<()>>,
     measure_after_clear: Option<Task<()>>,
@@ -1685,9 +1685,10 @@ impl Downloads {
             true => AT_ONCE,
             false => 1,
         };
+        let mut held_back = Vec::new();
         while self.running.len() < at_once && (gap.is_zero() || self.abandoned.is_empty()) {
             let Some(id) = self.queue.pop_front() else {
-                return;
+                break;
             };
             if self
                 .removed_during_restore
@@ -1698,10 +1699,20 @@ impl Downloads {
             {
                 continue;
             }
+            // The release pass may be removing the old download of a track asked for again, so
+            // its new download waits for the pass to come back.
+            if self
+                .releasing
+                .as_ref()
+                .is_some_and(|releasing| releasing.checking.contains(&id))
+            {
+                held_back.push(id);
+                continue;
+            }
             let progress = Fraction::default();
             let Some(download) = self.playback.read(cx).download(&id, progress.clone()) else {
                 self.queue.push_front(id);
-                return;
+                break;
             };
             let request = self.io.spawn(download);
             let serial = self.serial;
@@ -1727,6 +1738,9 @@ impl Downloads {
             }
             self.tick(cx);
             cx.notify();
+        }
+        for id in held_back.into_iter().rev() {
+            self.queue.push_front(id);
         }
     }
 
@@ -2282,7 +2296,8 @@ impl Downloads {
         }));
     }
 
-    /// A durable release outlives delayed engine startup and asynchronous demotion.
+    /// A durable release outlives delayed engine startup and asynchronous demotion. Its file
+    /// work runs in passes on a blocking thread, and only the answers come back here.
     fn release_committed(&mut self, provider: Arc<str>, gone: Vec<String>, cx: &mut Context<Self>) {
         if gone.is_empty() {
             return;
@@ -2293,70 +2308,170 @@ impl Downloads {
             return;
         }
         let stamp = self.stamp;
-        let store = self.store.clone();
-        self.releasing = Some(cx.spawn(async move |this, cx| {
-            let mut delay = FIRST_RETRY;
-            loop {
-                cx.background_executor().timer(delay).await;
-                delay = (delay * 2).min(MAX_RETRY);
-                if !this
-                    .update(cx, |this, cx| {
-                        // Every exit that ends the loop clears its handle, so a later release
-                        // starts a new one rather than waiting on a finished task.
-                        let more = 'pass: {
-                            if this.provider.as_ref() != Some(&provider)
-                                || stamp_of(&store.database, &provider) != stamp
-                            {
-                                break 'pass false;
-                            }
-                            // Authorizing a replacement temporarily hides the current owner.
-                            // A cancellation restores it without triggering another adoption.
-                            let session = this.session.read(cx);
-                            let Some(owner) = session.downloads_list() else {
-                                break 'pass matches!(
-                                    session.state(),
-                                    SessionState::Authorizing(_)
-                                );
-                            };
-                            if owner != provider {
-                                break 'pass false;
-                            }
-                            let held = this.held_by_sets();
-                            let playback = this.playback.read(cx);
-                            let mut finished = Vec::new();
-                            this.pending_releases.retain(|id| {
-                                if this.tracks.contains_key(id) || held.contains(id) {
-                                    return false;
-                                }
-                                // A cancelled fetch may still commit after an absence check.
-                                if this.abandoned.values().any(|(writing, _)| writing == id) {
-                                    return true;
-                                }
-                                if playback.release_confirmed(id) {
-                                    finished.push(id.clone());
-                                    return false;
-                                }
-                                true
-                            });
-                            if !finished.is_empty() {
-                                let target = provider.clone();
-                                this.write_for(provider.clone(), move |store| {
-                                    store.acknowledge_releases(&target, &finished)
-                                });
-                            }
-                            !this.pending_releases.is_empty()
-                        };
-                        if !more {
-                            this.releasing = None;
-                        }
-                        more
-                    })
-                    .unwrap_or(false)
-                {
-                    break;
+        let database = self.store.database.clone();
+        let io = self.io.clone();
+        let gate = Gate::default();
+        let task = cx.spawn({
+            let gate = gate.clone();
+            async move |this, cx| {
+                let mut delay = FIRST_RETRY;
+                loop {
+                    cx.background_executor().timer(delay).await;
+                    delay = (delay * 2).min(MAX_RETRY);
+                    // Every exit that ends the loop clears its handle, so a later release starts
+                    // a new one rather than waiting on a finished task.
+                    let step = this
+                        .update(cx, |this, cx| this.start_release_pass(&provider, stamp, cx))
+                        .unwrap_or(ReleaseStep::End);
+                    let (ids, releases) = match step {
+                        ReleaseStep::End => break,
+                        ReleaseStep::Wait => continue,
+                        ReleaseStep::Pass(ids, releases) => (ids, releases),
+                    };
+                    let pass = {
+                        let gate = gate.clone();
+                        let database = database.clone();
+                        let provider = provider.clone();
+                        io.spawn_blocking(move || {
+                            release_pass(ids, &*releases, &gate, || {
+                                stamp_of(&database, &provider) == stamp
+                            })
+                        })
+                    };
+                    let released = pass.await.unwrap_or_default();
+                    let more = this
+                        .update(cx, |this, cx| {
+                            this.settle_release_pass(&provider, stamp, &gate, released, cx)
+                        })
+                        .unwrap_or(false);
+                    if !more {
+                        break;
+                    }
                 }
             }
-        }));
+        });
+        self.releasing = Some(Releasing {
+            checking: HashSet::new(),
+            gate,
+            _task: task,
+        });
+    }
+
+    /// Whether the release loop of `provider` at `stamp` may still act for the account that is
+    /// up: `Some(true)` when it may, `Some(false)` while an authorization hides that account, and
+    /// `None` once the loop has nothing more to do for it.
+    fn release_owner(&self, provider: &Arc<str>, stamp: Stamp, cx: &App) -> Option<bool> {
+        if self.provider.as_ref() != Some(provider)
+            || stamp_of(&self.store.database, provider) != stamp
+        {
+            return None;
+        }
+        // Authorizing a replacement temporarily hides the current owner.
+        // A cancellation restores it without triggering another adoption.
+        let session = self.session.read(cx);
+        let Some(owner) = session.downloads_list() else {
+            return matches!(session.state(), SessionState::Authorizing(_)).then_some(false);
+        };
+        (owner == *provider).then_some(true)
+    }
+
+    /// Picks the tracks the next release pass checks, all of them so none waits behind the
+    /// rest, and marks them as being checked so none starts downloading while the pass runs.
+    fn start_release_pass(&mut self, provider: &Arc<str>, stamp: Stamp, cx: &App) -> ReleaseStep {
+        let step = 'step: {
+            match self.release_owner(provider, stamp, cx) {
+                None => break 'step ReleaseStep::End,
+                Some(false) => break 'step ReleaseStep::Wait,
+                Some(true) => {}
+            }
+            let held = self.held_by_sets();
+            let tracks = &self.tracks;
+            self.pending_releases
+                .retain(|id| !tracks.contains_key(id) && !held.contains(id));
+            if self.pending_releases.is_empty() {
+                break 'step ReleaseStep::End;
+            }
+            let Some(releases) = self.playback.read(cx).releases() else {
+                break 'step ReleaseStep::Wait;
+            };
+            // A cancelled fetch may still commit after an absence check.
+            let ids: Vec<String> = self
+                .pending_releases
+                .iter()
+                .filter(|id| {
+                    !self.running.contains_key(*id)
+                        && !self.abandoned.values().any(|(writing, _)| writing == *id)
+                })
+                .cloned()
+                .collect();
+            if ids.is_empty() {
+                break 'step ReleaseStep::Wait;
+            }
+            if let Some(releasing) = &mut self.releasing {
+                releasing.checking = ids.iter().cloned().collect();
+            }
+            ReleaseStep::Pass(ids, releases)
+        };
+        if matches!(step, ReleaseStep::End) {
+            self.releasing = None;
+        }
+        step
+    }
+
+    /// Takes the answers of a release pass. A track is acknowledged only while its release is
+    /// still pending and nothing asked for it since, so a durable release never retires over a
+    /// download made after its absence was checked. Answers whether the loop goes on.
+    fn settle_release_pass(
+        &mut self,
+        provider: &Arc<str>,
+        stamp: Stamp,
+        gate: &Gate,
+        released: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(releasing) = self
+            .releasing
+            .as_mut()
+            .filter(|releasing| releasing.gate.is(gate))
+        else {
+            return false;
+        };
+        let checked = std::mem::take(&mut releasing.checking);
+        let held_back = self.queue.iter().any(|id| checked.contains(id));
+        let more = match self.release_owner(provider, stamp, cx) {
+            None => false,
+            Some(false) => true,
+            Some(true) => {
+                let held = self.held_by_sets();
+                let finished: Vec<String> = released
+                    .into_iter()
+                    .filter(|id| {
+                        self.pending_releases.contains(id)
+                            && !self.tracks.contains_key(id)
+                            && !held.contains(id)
+                            && !self.running.contains_key(id)
+                            && !self.abandoned.values().any(|(writing, _)| writing == id)
+                    })
+                    .collect();
+                for id in &finished {
+                    self.pending_releases.remove(id);
+                }
+                if !finished.is_empty() {
+                    let target = provider.clone();
+                    self.write_for(provider.clone(), move |store| {
+                        store.acknowledge_releases(&target, &finished)
+                    });
+                }
+                !self.pending_releases.is_empty()
+            }
+        };
+        if !more {
+            self.releasing = None;
+        }
+        if held_back {
+            self.pump(cx);
+        }
+        more
     }
 
     /// Clears the in-memory lists and background work of the current provider while keeping
@@ -2477,6 +2592,54 @@ enum Removal {
     Unpinned,
     /// The provider no longer serves it: the file and its cached copies go.
     Revoked,
+}
+
+/// The loop that retries delayed releases until each removed track's audio is confirmed gone.
+/// Dropping it closes its gate, so a pass still running on a blocking thread touches no file
+/// once the drop returns.
+struct Releasing {
+    /// The tracks the pass out on a blocking thread may still remove. None of them starts
+    /// downloading until the pass comes back.
+    checking: HashSet<String>,
+    gate: Gate,
+    _task: Task<()>,
+}
+
+impl Drop for Releasing {
+    fn drop(&mut self) {
+        self.gate.close();
+    }
+}
+
+/// Lets a release pass on a blocking thread touch files only while it stays open. Closing it
+/// waits out the one track the pass is on.
+#[derive(Clone, Default)]
+struct Gate(Arc<Mutex<bool>>);
+
+impl Gate {
+    fn close(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    /// Runs `work` unless the gate has closed, and keeps it from closing until `work` is done.
+    fn through<R>(&self, work: impl FnOnce() -> R) -> Option<R> {
+        let closed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (!*closed).then(work)
+    }
+
+    fn is(&self, other: &Gate) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What the release loop does on its next tick.
+enum ReleaseStep {
+    /// Nothing is left to release for this provider and stamp.
+    End,
+    /// Try again later, as while the vault is locked or a cancelled fetch still runs.
+    Wait,
+    /// Check these tracks on a blocking thread.
+    Pass(Vec<String>, Arc<dyn music::Releases>),
 }
 
 /// The provider and verified saved owner. A live playback owner alone cannot
@@ -2882,6 +3045,41 @@ fn run_pending(database: &Database, provider: Option<&str>) -> bool {
         fences().get_mut(&dir).unwrap().pending.remove(&path);
     }
     ready
+}
+
+/// Checks each of `ids` on a blocking thread and answers the ones whose download is gone. One
+/// still present is removed and checked again on the next pass, and one that cannot be told yet
+/// stays. It stops once `gate` closes or `current` says a purge has moved the stamp, and works
+/// under the download lock so a purge waits for the track it is on.
+fn release_pass(
+    ids: Vec<String>,
+    releases: &dyn music::Releases,
+    gate: &Gate,
+    current: impl Fn() -> bool,
+) -> Vec<String> {
+    let mut released = Vec::new();
+    for id in ids {
+        let _worker = download_io();
+        let track = music::TrackId::Provider(id.clone());
+        let Some(gone) = gate.through(|| {
+            current().then(|| match releases.present(&track) {
+                Ok(false) => true,
+                Ok(true) => {
+                    releases.discard(&track);
+                    false
+                }
+                Err(_) => false,
+            })
+        }) else {
+            break;
+        };
+        match gone {
+            None => break,
+            Some(true) => released.push(id),
+            Some(false) => {}
+        }
+    }
+    released
 }
 
 fn stamp_of(database: &Database, provider: &str) -> Stamp {
@@ -4847,5 +5045,55 @@ mod tests {
                 "{table}"
             );
         }
+    }
+
+    /// A shelf whose downloads `present` and `unknown` are on disk or cannot be told, and which
+    /// records every removal.
+    #[derive(Default)]
+    struct FakeShelf {
+        present: Mutex<HashSet<String>>,
+        unknown: HashSet<String>,
+        discarded: Mutex<Vec<String>>,
+    }
+
+    impl music::Releases for FakeShelf {
+        fn present(&self, track_id: &TrackId) -> Result<bool> {
+            let id = track_id.to_string();
+            anyhow::ensure!(!self.unknown.contains(&id), "cannot tell");
+            Ok(self.present.lock().unwrap().contains(&id))
+        }
+
+        fn discard(&self, track_id: &TrackId) {
+            let id = track_id.to_string();
+            self.present.lock().unwrap().remove(&id);
+            self.discarded.lock().unwrap().push(id);
+        }
+    }
+
+    #[test]
+    fn release_pass_answers_only_a_verified_absence_and_stops_once_closed() {
+        let ids = |names: &[&str]| names.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let shelf = FakeShelf {
+            present: Mutex::new(ids(&["kept"]).into_iter().collect()),
+            unknown: ids(&["locked"]).into_iter().collect(),
+            ..FakeShelf::default()
+        };
+        let gate = Gate::default();
+        let released = release_pass(ids(&["gone", "kept", "locked"]), &shelf, &gate, || true);
+        // a present download is removed but answered only once a later pass finds it gone
+        assert_eq!(released, ids(&["gone"]));
+        assert_eq!(*shelf.discarded.lock().unwrap(), ids(&["kept"]));
+        assert_eq!(
+            release_pass(ids(&["kept"]), &shelf, &gate, || true),
+            ids(&["kept"])
+        );
+
+        // a purge that moved the stamp stops the pass before it touches anything, as does
+        // dropping the loop that owns the gate
+        shelf.present.lock().unwrap().insert("kept".into());
+        assert!(release_pass(ids(&["gone", "kept"]), &shelf, &gate, || false).is_empty());
+        gate.close();
+        assert!(release_pass(ids(&["gone", "kept"]), &shelf, &gate, || true).is_empty());
+        assert_eq!(*shelf.discarded.lock().unwrap(), ids(&["kept"]));
     }
 }

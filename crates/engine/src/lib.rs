@@ -25,7 +25,7 @@ use futures::future::BoxFuture;
 use music::vault::Shelf;
 use music::{
     Ask, Encoding, Fraction, Normalisation, PlayRequest, PlaybackConfig, PlaybackEvent,
-    PlaybackEvents, PlaybackFactory, Player, TrackId, TrackSignal, Tuning,
+    PlaybackEvents, PlaybackFactory, Player, Releases, TrackId, TrackSignal, Tuning,
 };
 use sound::audio::{Chain, Volume};
 use sound::decode::{Decoded, Interrupter, PreparedSeek};
@@ -475,11 +475,9 @@ impl Player for Handle {
             .is_some_and(|shelf| shelf.holds(&track_id.to_string()))
     }
 
-    fn download_present(&self, track_id: &TrackId) -> Result<bool> {
-        self.shelf
-            .as_ref()
-            .context("no download shelf")?
-            .download_present(&track_id.to_string())
+    fn releases(&self) -> Option<Arc<dyn Releases>> {
+        let releaser = self.releaser()?;
+        Some(Arc::new(releaser))
     }
 
     fn unseal(&self, track_ids: Vec<TrackId>) -> BoxFuture<'static, ()> {
@@ -519,25 +517,8 @@ impl Player for Handle {
     /// Removes the download of a track. For a provider whose cached copies play offline, the
     /// bytes move to the cache instead, off this thread, since that rewrites the whole track.
     fn discard(&self, track_id: &TrackId) {
-        let Some(shelf) = self.shelf.clone() else {
-            return;
-        };
-        let id = track_id.to_string();
-        let ask = *self.ask.lock().unwrap_or_else(PoisonError::into_inner);
-        if (self.variant)(ask).is_none() {
-            return shelf.discard(&id);
-        }
-        let kept_variant = self.kept_variant.clone();
-        // asked for here, so a download asked for next keeps the file and a sign-out since
-        // takes the move's copy away
-        let Some(demotion) = shelf.demotion(&id) else {
-            return;
-        };
-        let moving = std::thread::Builder::new()
-            .name("vault-demote".into())
-            .spawn(move || shelf.demote(demotion, |facts| kept_variant(facts)));
-        if let Err(error) = moving {
-            log::warn!("playback: cannot move a download to the cache: {error}");
+        if let Some(releaser) = self.releaser() {
+            releaser.discard(track_id);
         }
     }
 
@@ -548,6 +529,56 @@ impl Player for Handle {
             return;
         };
         shelf.revoke(&track_id.to_string(), &self.variants);
+    }
+}
+
+impl Handle {
+    /// What removes this engine's downloads at the fetch settings it has now, `None` when the
+    /// provider keeps nothing.
+    fn releaser(&self) -> Option<Releaser> {
+        let shelf = self.shelf.clone()?;
+        let ask = *self.ask.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(Releaser {
+            shelf,
+            demotes: (self.variant)(ask).is_some(),
+            kept_variant: self.kept_variant.clone(),
+        })
+    }
+}
+
+/// Checks and removes downloads off the engine's handle, so a release pass can run on a
+/// blocking thread.
+struct Releaser {
+    shelf: Shelf,
+    /// Whether a removed download moves to the cache, for a provider whose cached copies play
+    /// offline at the settings the releaser was made with.
+    demotes: bool,
+    kept_variant: KeptVariant,
+}
+
+impl Releases for Releaser {
+    fn present(&self, track_id: &TrackId) -> Result<bool> {
+        self.shelf.download_present(&track_id.to_string())
+    }
+
+    fn discard(&self, track_id: &TrackId) {
+        let id = track_id.to_string();
+        if !self.demotes {
+            return self.shelf.discard(&id);
+        }
+        // asked for here, so a download asked for next keeps the file and a sign-out since
+        // takes the move's copy away
+        let Some(demotion) = self.shelf.demotion(&id) else {
+            return;
+        };
+        let shelf = self.shelf.clone();
+        let kept_variant = self.kept_variant.clone();
+        let moving = std::thread::Builder::new()
+            .name("vault-demote".into())
+            .spawn(move || shelf.demote(demotion, |facts| kept_variant(facts)));
+        if let Err(error) = moving {
+            log::warn!("playback: cannot move a download to the cache: {error}");
+        }
     }
 }
 
