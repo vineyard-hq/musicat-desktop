@@ -3636,8 +3636,8 @@ impl Playback {
     }
 
     /// Asks about a radio's first page again once `delay` has passed, as part of the same start,
-    /// which a later start or a cancel calls off. With music videos let in meanwhile, the page
-    /// plays as it is.
+    /// which a later start or a cancel calls off. Letting music videos in ends the wait, and the
+    /// page plays as it is.
     fn retry_start(
         &mut self,
         pending: Vec<Track>,
@@ -3648,8 +3648,15 @@ impl Playback {
     ) {
         let start = self.starts;
         let generation = self.queue.read(cx).station_generation();
+        let mut allow_pending = self.allow_pending.subscribe();
         self.start_classification = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
+            let wait = cx.background_executor().timer(delay);
+            // letting music videos in plays the page at once
+            tokio::select! {
+                biased;
+                _ = allow_pending.changed() => {}
+                _ = wait => {}
+            }
             this.update(cx, |this, cx| {
                 this.start_classification = None;
                 if this.starts != start {
