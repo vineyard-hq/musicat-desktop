@@ -4,6 +4,7 @@
 mod catalog;
 mod playback;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,10 @@ const REDISCOVERY_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// After a failed discovery the kept id may really be retired, so a refusal tries again much
 /// sooner, though still not on every request.
 const FAILED_DISCOVERY_COOLDOWN: Duration = Duration::from_secs(30);
+/// Distinct resources refused with the cached id, with no request served by it in between, that
+/// mark the id itself as refused even within the cooldown. A lock refuses one resource while
+/// others still answer; a retired id refuses everything.
+const REFUSED_RESOURCES: usize = 3;
 
 /// A guest client, created without making a request or loading any account credentials.
 pub fn guest() -> Arc<dyn GuestCatalog> {
@@ -54,24 +59,63 @@ struct CachedApplication {
     last_failure: Option<String>,
     /// When the last discovery finished, successful or not. `last_failure` says which.
     discovered: Option<Instant>,
+    /// Requests refused with `id` since it last served one or was discovered, up to
+    /// `REFUSED_RESOURCES`.
+    refused: HashSet<String>,
+    /// The last discovery ran inside the cooldown because of `refused`, so another may not until
+    /// the cooldown ends. This bounds the cost of locks that happen to cluster.
+    early: bool,
 }
 
 impl CachedApplication {
     /// The cached id, unless the caller was refused with it and it may be worth replacing. Within
-    /// the cooldown a refused id is kept, so a refusal fails alone instead of rediscovering. The
-    /// cooldown is shorter after a failed discovery.
+    /// the cooldown a refused id is kept, so a refusal fails alone instead of rediscovering,
+    /// unless several different resources were refused with it and none served. The cooldown is
+    /// shorter after a failed discovery.
     fn usable(&self, rejected: Option<&str>) -> Option<String> {
         let id = self.id.as_deref()?;
+        let settled = self.within_cooldown() && (self.early || !self.refused_everywhere());
+        (Some(id) != rejected || settled).then(|| id.to_owned())
+    }
+
+    fn within_cooldown(&self) -> bool {
         let cooldown = match self.last_failure {
             Some(_) => FAILED_DISCOVERY_COOLDOWN,
             None => REDISCOVERY_COOLDOWN,
         };
-        let settled = self.discovered.is_some_and(|at| at.elapsed() < cooldown);
-        (Some(id) != rejected || settled).then(|| id.to_owned())
+        self.discovered.is_some_and(|at| at.elapsed() < cooldown)
+    }
+
+    fn refused_everywhere(&self) -> bool {
+        self.refused.len() >= REFUSED_RESOURCES
     }
 }
 
 impl ApplicationCache {
+    /// Notes that `id` was refused `resource`, a request URL without the id. Only the cached id
+    /// counts, so a request still in flight with a replaced id changes nothing.
+    fn refused(&self, id: &str, resource: &str) {
+        let mut state = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.id.as_deref() == Some(id) && !state.refused_everywhere() {
+            state.refused.insert(resource.to_owned());
+        }
+    }
+
+    /// Notes that `id` was served a request, which shows the refusals before it were about
+    /// their resources.
+    fn served(&self, id: &str) {
+        let mut state = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.id.as_deref() == Some(id) {
+            state.refused.clear();
+        }
+    }
+
     /// Returns a usable cached application id without waiting on the refresh mutex, or
     /// coordinates a single-flight discovery when no usable id is cached. A failed or
     /// interrupted rediscovery keeps the refused id, which may only have been refused one resource.
@@ -92,7 +136,7 @@ impl ApplicationCache {
         };
 
         let _refresh = self.refresh.lock().await;
-        {
+        let early = {
             let state = self
                 .cached
                 .lock()
@@ -108,7 +152,8 @@ impl ApplicationCache {
                     return Ok(id.to_owned());
                 }
             }
-        }
+            state.within_cooldown() && state.refused_everywhere()
+        };
 
         let found = tokio::time::timeout(DISCOVERY_TIMEOUT, discover())
             .await
@@ -120,6 +165,8 @@ impl ApplicationCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.generation = state.generation.wrapping_add(1);
         state.discovered = Some(Instant::now());
+        state.refused.clear();
+        state.early = early;
         match found {
             Ok(id) => {
                 state.id = Some(id.clone());
@@ -255,19 +302,22 @@ impl Client {
                 .send()
                 .await
                 .map_err(reqwest::Error::without_url)?;
-            if attempt == 0
-                && matches!(
-                    response.status(),
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-                )
+            let status = response.status();
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                self.application.refused(&id, url.as_str());
+            } else if status.is_success()
+                || matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
             {
+                self.application.served(&id);
+            }
+            if attempt == 0 && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 let fresh = self.application(Some(&id)).await?;
                 if fresh != id {
                     id = fresh;
                     continue;
                 }
             }
-            if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+            if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
                 return Err(MissingResource.into());
             }
             let data = body(response, DOCUMENT_LIMIT).await?;
@@ -488,6 +538,49 @@ mod tests {
                 "current"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn refusals_of_several_resources_rediscover_once_within_the_cooldown() {
+        let cache = ApplicationCache::default();
+        cache
+            .resolve(None, || async { Ok("retired".to_owned()) })
+            .await
+            .unwrap();
+        let unexpected = || async { bail!("unexpected rediscovery") };
+        // One locked resource refused again and again is about that resource.
+        for _ in 0..REFUSED_RESOURCES + 1 {
+            cache.refused("retired", "/tracks/1");
+        }
+        // A request served in between shows the earlier refusals were locks.
+        for resource in ["/tracks/2", "/tracks/3"] {
+            cache.refused("retired", resource);
+        }
+        cache.served("retired");
+        cache.refused("retired", "/tracks/4");
+        assert_eq!(
+            cache.resolve(Some("retired"), unexpected).await.unwrap(),
+            "retired"
+        );
+        // Several resources refused with nothing served is the id itself.
+        for resource in ["/tracks/5", "/tracks/6"] {
+            cache.refused("retired", resource);
+        }
+        let fresh = || async { Ok("fresh".to_owned()) };
+        assert_eq!(
+            cache.resolve(Some("retired"), fresh).await.unwrap(),
+            "fresh"
+        );
+        // A late refusal of the replaced id changes nothing, and a second cluster of refusals
+        // waits for the cooldown rather than rediscovering again.
+        cache.refused("retired", "/tracks/7");
+        for resource in ["/tracks/8", "/tracks/9", "/tracks/10"] {
+            cache.refused("fresh", resource);
+        }
+        assert_eq!(
+            cache.resolve(Some("fresh"), unexpected).await.unwrap(),
+            "fresh"
+        );
     }
 
     #[tokio::test]
