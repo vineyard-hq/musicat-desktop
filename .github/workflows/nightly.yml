@@ -37,8 +37,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT: ${{ github.event_name }}
-          HAS_AUR_KEY: ${{ secrets.AUR_SSH_KEY != '' }}
-          HAS_TAP_KEY: ${{ secrets.TAP_DEPLOY_KEY != '' }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
@@ -72,8 +70,10 @@ jobs:
           {
             echo "number=$version-nightly.$(date -u +%Y%m%d)"
             echo "reuse=$reuse"
-            echo "aur=$HAS_AUR_KEY"
-            echo "tap=$HAS_TAP_KEY"
+            # The AUR package and the Homebrew tap still download Sonora's builds, so neither is
+            # published from here until both are rewritten for Musicat, whatever keys are set.
+            echo "aur=false"
+            echo "tap=false"
           } >> "$GITHUB_OUTPUT"
 
   build:
