@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use futures::{StreamExt as _, TryStreamExt as _};
 use music::features::GuestCatalog;
 use music::{
     Album, AlbumDetail, Artist, ArtistRef, Found, ItemId, MediaKind, PlaybackFactory, Playlist,
@@ -41,9 +42,9 @@ const STUB_CHUNK_SIZE: usize = 50;
 /// Cap batch retries across a set so a degraded endpoint cannot double every chunk.
 const MAX_HYDRATION_RETRY_CHUNKS: usize = 4;
 const MAX_HYDRATION_RETRY_IDS: usize = MAX_HYDRATION_RETRY_CHUNKS * STUB_CHUNK_SIZE;
-/// Cap per-set individual lookups for stubs still missing after batch retry. Past it, the
-/// lookups are a sample that speaks for the rest.
-const MAX_MISSING_STUB_PROBES: usize = 25;
+/// Individual lookups in flight at once for stubs still missing after batch retry. Their
+/// number is bounded by `MAX_HYDRATION_RETRY_IDS`.
+const MISSING_STUB_PROBES: usize = 4;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
 const SHARE_URL_LIMIT: usize = 4_096;
 
@@ -905,8 +906,7 @@ async fn hydrate_missing_stubs(
 
 /// Hydrates every unique track id in `ids`, retrying omitted ids in bounded batches and probing
 /// any remaining gaps individually so unresolved tracks fail instead of disappearing silently.
-/// When more remain than can be probed, a sample is: if every sampled track is gone, the rest
-/// are left out as gone too, and if any sampled track exists, the batches are not trusted.
+/// Only a track its own lookup confirms gone is left out.
 async fn hydrate_track_ids(
     transport: &(impl Transport + ?Sized),
     ids: &[u64],
@@ -939,21 +939,23 @@ async fn hydrate_track_ids(
             missing.extend(fetch_track_batch(transport, chunk, &mut hydrated).await?);
         }
     }
-    let sampled = missing.len() > MAX_MISSING_STUB_PROBES;
-    for id in missing.into_iter().take(MAX_MISSING_STUB_PROBES) {
-        let path = format!("/tracks/{id}");
-        let track: WireTrack = match fetch(transport, &path, &[]).await {
-            Ok(track) => track,
-            Err(error) if error.is::<crate::MissingResource>() => continue,
-            Err(error) => return Err(error.context("cannot verify omitted SoundCloud track")),
-        };
-        anyhow::ensure!(!sampled, "incomplete soundcloud track hydration");
-        anyhow::ensure!(
-            validated_track_id(&track)? == id && !track.needs_hydration(),
-            "unexpected hydrated SoundCloud track"
-        );
-        hydrated.insert(id, track);
-    }
+    let probes = futures::stream::iter(missing)
+        .map(|id| async move {
+            let path = format!("/tracks/{id}");
+            let track: WireTrack = match fetch(transport, &path, &[]).await {
+                Ok(track) => track,
+                Err(error) if error.is::<crate::MissingResource>() => return Ok(None),
+                Err(error) => return Err(error.context("cannot verify omitted SoundCloud track")),
+            };
+            anyhow::ensure!(
+                validated_track_id(&track)? == id && !track.needs_hydration(),
+                "unexpected hydrated SoundCloud track"
+            );
+            Ok(Some((id, track)))
+        })
+        .buffer_unordered(MISSING_STUB_PROBES);
+    let found: Vec<_> = probes.try_collect().await?;
+    hydrated.extend(found.into_iter().flatten());
 
     Ok(hydrated)
 }
@@ -2365,10 +2367,10 @@ mod tests {
 
     #[tokio::test]
     async fn many_gone_tracks_leave_the_rest_of_a_set_usable() {
-        let stubs: Vec<_> = (1..=MAX_MISSING_STUB_PROBES as u64 + 10)
+        let stubs: Vec<_> = (1..=35u64)
             .map(|id| serde_json::from_value::<WireTrack>(json!({"id": id})).unwrap())
             .collect();
-        let gone = |found: Option<&'static str>| {
+        let gone = |found: Option<&'static str>, failing: Option<&'static str>| {
             StubTransport::new(move |path, query| match path {
                 "/tracks" => {
                     let ids = query.iter().find(|(k, _)| *k == "ids").unwrap().1;
@@ -2377,18 +2379,23 @@ mod tests {
                         false => json!([]),
                     })
                 }
-                _ if Some(path) == found => Ok(clear_track(2, "Found", 183, "Forss")),
+                _ if Some(path) == found => Ok(clear_track(30, "Found", 183, "Forss")),
+                _ if Some(path) == failing => Err(anyhow!("temporary failure")),
                 _ => Err(crate::MissingResource.into()),
             })
         };
-        let hydrated = hydrate_stubs(&gone(None), &stubs).await.unwrap();
+        let hydrated = hydrate_stubs(&gone(None, None), &stubs).await.unwrap();
         assert_eq!(hydrated.keys().copied().collect::<Vec<_>>(), [1]);
-        // A sampled track the batches left out means they cannot be trusted for the rest.
-        assert!(
-            hydrate_stubs(&gone(Some("/tracks/2")), &stubs)
-                .await
-                .is_err()
-        );
+        // Every omitted track is looked up: one the batches left out is kept, not dropped.
+        let hydrated = hydrate_stubs(&gone(Some("/tracks/30"), None), &stubs)
+            .await
+            .unwrap();
+        let mut kept: Vec<_> = hydrated.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [1, 30]);
+        // A track that cannot be confirmed gone fails the set rather than vanishing.
+        let unconfirmed = gone(None, Some("/tracks/30"));
+        assert!(hydrate_stubs(&unconfirmed, &stubs).await.is_err());
     }
 
     #[tokio::test]
@@ -2398,16 +2405,16 @@ mod tests {
                 .map(|id| serde_json::from_value::<WireTrack>(json!({"id": id})).unwrap())
                 .collect::<Vec<_>>()
         };
-        for count in [1, MAX_MISSING_STUB_PROBES + 1, MAX_HYDRATION_RETRY_IDS + 1] {
+        for count in [1, 26, MAX_HYDRATION_RETRY_IDS + 1] {
             let transport = StubTransport::new(|path, _| match path {
                 "/tracks" => Ok(json!([])),
                 "/tracks/1" => Err(anyhow!("temporary failure")),
-                _ => unreachable!(),
+                _ => Err(crate::MissingResource.into()),
             });
             assert!(hydrate_stubs(&transport, &stubs(count)).await.is_err());
             let calls = transport.recorded();
-            if count <= MAX_MISSING_STUB_PROBES + 1 {
-                assert_eq!(calls.last().map(String::as_str), Some("/tracks/1"));
+            if count <= MAX_HYDRATION_RETRY_IDS {
+                assert!(calls.iter().any(|path| path == "/tracks/1"));
             } else {
                 assert!(calls.iter().all(|path| path == "/tracks"));
                 assert!(calls.len() <= MAX_HYDRATION_RETRY_CHUNKS + 1);
