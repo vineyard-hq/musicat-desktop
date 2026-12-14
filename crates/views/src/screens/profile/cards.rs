@@ -82,9 +82,13 @@ impl ProfileView {
 
     /// What a card's title row ends in while the profile is read: the range of a top list, the
     /// way to choose the pinned playlists, or the way to the whole of what the card lists. A
-    /// card with none of them keeps the room, so every title row stands as tall.
+    /// card with none of them, or with nothing to choose or show, keeps the room, so every title
+    /// row stands as tall.
     fn card_action(&self, kind: CardKind, range: Range, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
+        if !self.lists_anything(kind, cx) {
+            return div().h(theme.metrics.control_small).into_any_element();
+        }
         match kind {
             CardKind::TopTracks | CardKind::TopArtists => {
                 let me = cx.entity().downgrade();
@@ -147,6 +151,22 @@ impl ProfileView {
                 .on_click(|_, _, cx| navigate(Destination::Library(LibraryTab::Albums), cx))
                 .into_any_element(),
             _ => div().h(theme.metrics.control_small).into_any_element(),
+        }
+    }
+
+    /// Whether the library or the history holds anything for the card's action to choose from
+    /// or show in full. A top list keeps its range picker even when the range is empty, since
+    /// another range may not be.
+    fn lists_anything(&self, kind: CardKind, cx: &App) -> bool {
+        let sonora = Sonora::global(cx);
+        let shelf = self.session.read(cx).primary_shelf();
+        match kind {
+            CardKind::PinnedPlaylists => {
+                !sonora.library.read(cx).state(shelf).playlists().is_empty()
+            }
+            CardKind::SavedAlbums => !sonora.library.read(cx).state(shelf).albums().is_empty(),
+            CardKind::Recent => !sonora.history.read(cx).tracks().is_empty(),
+            _ => true,
         }
     }
 
