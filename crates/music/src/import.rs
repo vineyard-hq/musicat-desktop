@@ -133,6 +133,9 @@ pub struct SourceRecording {
     pub availability: Availability,
     /// The playable song, set only when the source is one Musicat plays itself.
     pub native: Option<TrackId>,
+    /// The recording's web address, when the source gave one. A SoundCloud address has to be
+    /// resolved before it names a playable song, so it stays here rather than in `native`.
+    pub link: Option<String>,
     /// Every field the source gave, by its own name, in its own order.
     pub raw: Vec<(String, String)>,
 }
@@ -277,6 +280,7 @@ impl SourceRecording {
             artwork: None,
             availability: Availability::Unknown,
             native: None,
+            link: None,
             raw: Vec::new(),
         }
     }
