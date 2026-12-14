@@ -350,8 +350,8 @@ async fn leave_ordered(
 /// Runs a command that waited in the queue of `screen`, unless playback moved since it was
 /// asked. One that `leaves` the screen ends the term first, so nothing queued after it acts on the
 /// screen. Any other holds the term while it is sent, for at most [`HOLD`], so a move waits for
-/// it to arrive rather than overtake it. A resend on a session bound again lets go of the term
-/// while it binds and checks it once more.
+/// it to arrive rather than overtake it. A resend on a session bound again keeps the term, or
+/// past that checks it once more and holds it while the resend is on its way.
 async fn act(shared: &Shared, screen: &str, asked: Asked, leaves: bool) {
     let Asked { action, moves } = asked;
     let result = match leaves {
@@ -393,8 +393,8 @@ async fn act(shared: &Shared, screen: &str, asked: Asked, leaves: bool) {
     }
 }
 
-/// A queued command's hold on the term while it is sent, which it lets go of while the screen
-/// binds again and takes back before the resend.
+/// A queued command's hold on the term while it is sent, which a resend takes over, or takes
+/// back once [`HOLD`] let it go.
 struct Hold {
     term: Arc<RwLock<Term>>,
     screen: String,
@@ -402,12 +402,20 @@ struct Hold {
     held: Mutex<Option<OwnedRwLockReadGuard<Term>>>,
 }
 
-impl Turn for Hold {
+impl Hold {
+    /// Lets a move through, as one waits for a command no longer than [`HOLD`].
     fn release(&self) {
         lock(&self.held).take();
     }
+}
 
+impl Turn for Hold {
     fn again(&self) -> BoxFuture<'static, Option<Held>> {
+        // still held, so playback has not moved, and taking it again could wait behind a move
+        // that waits for it
+        if let Some(held) = lock(&self.held).take() {
+            return Box::pin(std::future::ready(Some(Box::new(held) as Held)));
+        }
         let (term, screen, moves) = (self.term.clone(), self.screen.clone(), self.moves);
         Box::pin(async move {
             let term = term.read_owned().await;
@@ -1611,7 +1619,7 @@ mod tests {
         tokio::spawn(async move { act(&shared, "tv-1", asked, false).await })
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_command_resent_after_playback_moved_is_dropped() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let shared = test_shared(&["seed"], None);
@@ -1634,8 +1642,10 @@ mod tests {
         })
         .await;
         bind.await.unwrap();
-        // a transfer to another screen, which pauses this one, does not wait for the binding
+        // a transfer to another screen, which pauses this one, waits out the hold first
+        let asked = tokio::time::Instant::now();
         shared.term.write().await.end();
+        assert!(asked.elapsed() >= HOLD);
         rebound.send(()).unwrap();
         acting.await.unwrap();
         assert!(lock(&sent).is_empty());

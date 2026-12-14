@@ -25,10 +25,8 @@ use sha1::{Digest as _, Sha1};
 /// A queued command's hold on whether it may still act, which a command resent on a session
 /// bound again passes through, since binding can take long enough for playback to move.
 pub(super) trait Turn: Send + Sync {
-    /// Lets playback move while the session is bound again.
-    fn release(&self);
-    /// Takes the hold again before the resend, answering what to keep while it is sent, or
-    /// `None` when playback moved meanwhile.
+    /// The hold for the resend, answering what to keep while it is sent, or `None` when
+    /// playback moved meanwhile.
     fn again(&self) -> BoxFuture<'static, Option<Held>>;
 }
 
@@ -510,16 +508,13 @@ impl Lounge {
     }
 }
 
-/// Binds again with `rebind`, then sends once more with `send`. A task with a [`TURN`] lets
-/// playback move while it binds, and drops the send if it did.
+/// Binds again with `rebind`, then sends once more with `send`. A task with a [`TURN`] drops
+/// the send if playback moved while it bound.
 pub(super) async fn resend<T>(
     rebind: impl Future<Output = Result<()>>,
     send: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let turn = TURN.try_with(Arc::clone).ok();
-    if let Some(turn) = &turn {
-        turn.release();
-    }
     rebind.await?;
     let _held = match &turn {
         Some(turn) => Some(
