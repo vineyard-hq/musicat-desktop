@@ -111,6 +111,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Seeking a paused song before it finishes loading no longer leaves the player stuck loading.
 - Starting an album or playlist that cannot play now leaves the current song and queue alone.
 - Removing a song from the queue no longer drops a replayed song from the order shuffle returns to.
 - History stops loading when a refresh fails during an outage.
