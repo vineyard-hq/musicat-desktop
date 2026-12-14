@@ -5,9 +5,10 @@ use std::time::Duration;
 /// The tunable bands and limits of the matcher. The rules that never move, such as which
 /// evidence vetoes a candidate, live in the decision itself.
 ///
-/// [`Policy::default`] is untuned: its values were chosen to be conservative, so a doubtful
-/// match ends up ambiguous rather than confident, and no value comes from another project. The
-/// benchmark sets them, and any change to them bumps [`super::MATCHER`].
+/// [`Policy::default`] started conservative, so a doubtful match ends up ambiguous rather than
+/// confident, and no value comes from another project. The gap and the video tier were then set
+/// by the matching benchmark in `tests/replay.rs`, as the strategy with no incorrect automatic
+/// match and the fewest reviews. Any change to them bumps [`super::MATCHER`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
     /// The largest edit distance between two core title keys that still reads as near, as a
@@ -33,7 +34,8 @@ pub struct Policy {
     pub budget_with_soundcloud: u32,
     /// How many albums of an album search have their track lists read.
     pub album_hits: usize,
-    /// Whether the ladder searches videos when no song was found.
+    /// Whether the ladder searches videos when no song was found. Off by default: a video is
+    /// never confident, and on the benchmark its proposals were seldom right.
     pub videos: bool,
     pub weights: Weights,
 }
@@ -76,11 +78,11 @@ impl Default for Policy {
             close: Duration::from_secs(5),
             loose: Duration::from_secs(10),
             isrc_length: Duration::from_secs(3),
-            gap: 3.0,
+            gap: 1.5,
             budget: 6,
             budget_with_soundcloud: 8,
             album_hits: 2,
-            videos: true,
+            videos: false,
             weights: Weights::default(),
         }
     }

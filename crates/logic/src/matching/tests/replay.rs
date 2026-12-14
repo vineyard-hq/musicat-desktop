@@ -275,23 +275,23 @@ impl Part {
 }
 
 /// The ceilings on incorrect automatic matches over the whole dataset with the default policy,
-/// per category and overall, as measured with `MATCHER` 1. A change that raises any of them
+/// per category and overall, as measured with `MATCHER` 2. A change that raises any of them
 /// makes matching less safe.
 const CEILINGS: &[(&str, usize)] = &[
     ("bad_metadata", 0),
     ("cover_trap", 0),
     ("diacritics", 0),
     ("duplicate", 0),
-    ("explicit", 1),
+    ("explicit", 0),
     ("featured", 0),
     ("live", 0),
-    ("non_latin", 1),
+    ("non_latin", 0),
     ("obscure", 0),
     ("popular", 0),
     ("remix_remaster", 0),
     ("same_title", 0),
     ("unavailable", 0),
-    ("overall", 2),
+    ("overall", 0),
 ];
 
 #[test]
