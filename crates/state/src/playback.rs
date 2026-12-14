@@ -3949,6 +3949,7 @@ impl Playback {
         self.fetch = None;
         self.sought = None;
         self.start_classification = None;
+        self.start_retry = None;
         if loading_collection {
             self.state = PlaybackState::Idle;
             cx.notify();
@@ -7111,6 +7112,7 @@ impl Playback {
         self.deferred_advance = None;
         self.deferred_load = None;
         self.start_classification = None;
+        self.start_retry = None;
         self.cancel_classification();
         // A station waiting to ask again belongs to the account going, even under a local file.
         self.station_wait = None;
