@@ -104,6 +104,21 @@ pub struct PlaybackSnapshot {
     pub upcoming: Vec<Track>,
     /// Playback position within `current`.
     pub position: Duration,
+    /// Queue rows another client wrote that this build cannot play, kept so a write that
+    /// continues this checkpoint can put them back where they were.
+    #[serde(default)]
+    pub unread: Vec<Unread>,
+}
+
+/// A queue row of a checkpoint that this build cannot play, such as a song from a source it does
+/// not sync. The provider reads and writes `row` and nothing else looks inside it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unread {
+    /// How many playable rows of `past`, `current` and `upcoming`, taken in that order, come
+    /// before this row. A gap up to the length of `past` places it among the past songs.
+    pub gap: usize,
+    /// The row as the provider read it.
+    pub row: serde_json::Value,
 }
 
 /// Full playback state sent to [`crate::features::PlaybackSync::put_playback`].
@@ -121,6 +136,9 @@ pub struct PlaybackWrite {
     pub upcoming: Vec<Track>,
     /// Playback position within `current`.
     pub position: Duration,
+    /// Rows of the continued checkpoint this build could not play, with gaps counted over this
+    /// write's own `past`, `current` and `upcoming`. Empty unless the write still continues it.
+    pub unread: Vec<Unread>,
 }
 
 /// Position-only playback update sent to [`crate::features::PlaybackSync::patch_playback`].

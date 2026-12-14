@@ -14,7 +14,7 @@ use logic::live::ListenMode;
 use music::features::PlaybackSync;
 use music::sync::{
     PLAYBACK_PAST_LIMIT, PLAYBACK_UPCOMING_LIMIT, PlaybackPosition, PlaybackSnapshot,
-    PlaybackWrite, StalePlayback,
+    PlaybackWrite, StalePlayback, Unread,
 };
 use music::{ArtistRef, Track, TrackId};
 use tokio::task::AbortHandle;
@@ -87,6 +87,51 @@ impl QueueFingerprint {
                 .filter_map(|track| track.provider_id().map(str::to_owned))
                 .collect(),
         })
+    }
+}
+
+/// Rows of a continued checkpoint this build could not play, with the playable queue they were
+/// read among, so a write that still plays through that queue puts them back for other clients.
+#[derive(Clone, Debug, PartialEq)]
+struct Carried {
+    /// Provider ids of the checkpoint's past, current and upcoming songs, in that order.
+    queue: Vec<String>,
+    unread: Vec<Unread>,
+}
+
+impl Carried {
+    /// What a continued checkpoint leaves to carry, or `None` when it skipped nothing.
+    fn of(snapshot: &PlaybackSnapshot) -> Option<Self> {
+        if snapshot.unread.is_empty() {
+            return None;
+        }
+        Some(Self {
+            queue: queue_ids(&snapshot.past, &snapshot.current, &snapshot.upcoming)?,
+            unread: snapshot.unread.clone(),
+        })
+    }
+
+    /// The rows to send with `write`, with gaps counted over the write's own queue. `None` once
+    /// the listener's queue no longer plays through the checkpoint's: an edit, a shuffle or a
+    /// new queue leaves no place to put them back, so the rows are let go. The write may only
+    /// have moved on within it and dropped its oldest past songs.
+    fn place(&self, write: &PlaybackWrite) -> Option<Vec<Unread>> {
+        let sent = queue_ids(&write.past, &write.current, &write.upcoming)?;
+        if !self.queue.ends_with(&sent) {
+            return None;
+        }
+        let dropped = self.queue.len() - sent.len();
+        Some(
+            self.unread
+                .iter()
+                .filter_map(|row| {
+                    Some(Unread {
+                        gap: row.gap.checked_sub(dropped)?,
+                        row: row.row.clone(),
+                    })
+                })
+                .collect(),
+        )
     }
 }
 
@@ -255,6 +300,9 @@ pub(super) struct SyncState {
     pending_offer: Option<PendingOffer>,
     offer_toast: Option<usize>,
     seen_checkpoint: Option<CheckpointKey>,
+    /// Rows of the checkpoint the listener continued here that this build could not play. They
+    /// last while the server holds that checkpoint or this device's writes after it.
+    carried: Option<Carried>,
     pending_write: Option<PendingWrite>,
     fetch_task: Option<Task<()>>,
     write_task: Option<Task<()>>,
@@ -281,6 +329,7 @@ impl SyncState {
             pending_offer: None,
             offer_toast: None,
             seen_checkpoint: None,
+            carried: None,
             pending_write: None,
             fetch_task: None,
             write_task: None,
@@ -317,6 +366,7 @@ impl SyncState {
         self.last_sent_position = None;
         self.pending_offer = None;
         self.seen_checkpoint = None;
+        self.carried = None;
         self.pending_write = None;
         self.offer_toast.take()
     }
@@ -732,6 +782,11 @@ impl Playback {
         let remote = match result {
             Ok(remote) => {
                 Network::reached(cx);
+                // Another device wrote since, so the rows carried from the checkpoint continued
+                // here may be ones it meant to drop.
+                if remote.as_ref().map(|snapshot| snapshot.revision) != self.sync.known_revision {
+                    self.sync.carried = None;
+                }
                 remote.and_then(|snapshot| sanitize_checkpoint(&*sync, snapshot))
             }
             Err(error) => {
@@ -906,6 +961,7 @@ impl Playback {
         if let Some(id) = toast_id {
             Toasts::close(id, cx);
         }
+        let carried = Carried::of(&snapshot);
         let Some(clean) = sanitize_checkpoint(&*sync, *snapshot) else {
             return;
         };
@@ -936,6 +992,7 @@ impl Playback {
         self.sync.owned_by_self = false;
         self.sync.pending_claim = false;
         self.sync.known_revision = Some(revision);
+        self.sync.carried = carried;
         self.sync.last_synced_queue = None;
         self.sync.last_sent_position = None;
         self.sync.pending_write = None;
@@ -1046,7 +1103,7 @@ impl Playback {
                     let upcoming: Vec<Track> = queue.chosen_upcoming().cloned().collect();
                     (past, upcoming)
                 };
-                let Some(write) = build_playback_write(
+                let Some(mut write) = build_playback_write(
                     &*sync,
                     &device_id,
                     base_revision,
@@ -1061,6 +1118,12 @@ impl Playback {
                 let Some(fingerprint) = QueueFingerprint::of_write(&write) else {
                     return;
                 };
+                if let Some(carried) = &self.sync.carried {
+                    match carried.place(&write) {
+                        Some(unread) => write.unread = unread,
+                        None => self.sync.carried = None,
+                    }
+                }
                 let handle = io.spawn(async move { sync.put_playback(&write).await });
                 (
                     SentWrite::Full {
@@ -1325,7 +1388,17 @@ fn build_playback_write(
         past: synced_past,
         upcoming: synced_upcoming,
         position: clamped_position,
+        unread: Vec::new(),
     })
+}
+
+/// Provider ids of `past`, `current` and `upcoming` in play order, or `None` when one has none.
+fn queue_ids(past: &[Track], current: &Track, upcoming: &[Track]) -> Option<Vec<String>> {
+    past.iter()
+        .chain([current])
+        .chain(upcoming)
+        .map(|track| track.provider_id().map(str::to_owned))
+        .collect()
 }
 
 /// Validates and bounds a remote [`PlaybackSnapshot`] before offering or restoring it.
@@ -1346,7 +1419,7 @@ fn sanitize_checkpoint(
     if past.len() > PLAYBACK_PAST_LIMIT {
         past.drain(..past.len() - PLAYBACK_PAST_LIMIT);
     }
-    let upcoming = snapshot
+    let upcoming: Vec<Track> = snapshot
         .upcoming
         .iter()
         .filter(|track| is_eligible_track(sync, track))
@@ -1357,6 +1430,12 @@ fn sanitize_checkpoint(
         true => snapshot.position,
         false => snapshot.position.min(current.duration),
     };
+    // The unread rows' gaps count the songs as read, so they hold only while none was dropped.
+    let unread =
+        match past.len() == snapshot.past.len() && upcoming.len() == snapshot.upcoming.len() {
+            true => snapshot.unread,
+            false => Vec::new(),
+        };
     Some(PlaybackSnapshot {
         device_id: snapshot.device_id,
         revision: snapshot.revision,
@@ -1365,6 +1444,7 @@ fn sanitize_checkpoint(
         past,
         upcoming,
         position,
+        unread,
     })
 }
 
@@ -1609,13 +1689,13 @@ mod tests {
     use music::features::PlaybackSync;
     use music::sync::{
         PLAYBACK_PAST_LIMIT, PLAYBACK_UPCOMING_LIMIT, PlaybackPosition, PlaybackSnapshot,
-        PlaybackWrite,
+        PlaybackWrite, Unread,
     };
     use music::{ArtistRef, Contributor, ItemId, Track, TrackId};
 
     use super::super::PlaybackState;
     use super::{
-        BootstrapOutcome, CHECKPOINT_MAX_AGE_MS, CheckpointKey, Claim, ConflictOutcome,
+        BootstrapOutcome, CHECKPOINT_MAX_AGE_MS, Carried, CheckpointKey, Claim, ConflictOutcome,
         PendingWrite, ProgressAction, SyncState, WriteKind, WriteReason, build_playback_write,
         can_dispatch_sync_write, conflict_intent, decide_bootstrap_refresh,
         decide_conflict_refresh, decide_progress_tick, is_eligible_track, sanitize_checkpoint,
@@ -1680,7 +1760,51 @@ mod tests {
             past: vec![yt_track("bbbbbbbbbbb", "Past")],
             upcoming: vec![yt_track("ccccccccccc", "Upcoming")],
             position: Duration::from_secs(45),
+            unread: Vec::new(),
         }
+    }
+
+    /// Rows the continued checkpoint skipped travel with every write that still plays through
+    /// its queue, shifted past the oldest songs the write leaves out, and are let go for good
+    /// once the listener edits the queue.
+    #[test]
+    fn carried_rows_follow_the_continued_queue_until_it_is_edited() {
+        let row = |gap: usize| Unread {
+            gap,
+            row: serde_json::json!({"source": "soundcloud", "provider_id": "1", "title": "x"}),
+        };
+        let snapshot = PlaybackSnapshot {
+            // read as: x, b (past), x, a (current), x, c (upcoming)
+            unread: vec![row(0), row(1), row(2)],
+            ..snapshot_from(OTHER_DEVICE, 3, 1)
+        };
+        let carried = Carried::of(&snapshot).unwrap();
+        let write = |past: &[&str], current: &str, upcoming: &[&str]| {
+            let track = |id: &&str| yt_track(id, id);
+            build_playback_write(
+                &YoutubeOnlySync,
+                THIS_DEVICE,
+                3,
+                &track(&current),
+                &past.iter().map(track).collect::<Vec<_>>(),
+                &upcoming.iter().map(track).collect::<Vec<_>>(),
+                Duration::ZERO,
+            )
+            .unwrap()
+        };
+        let (b, a, c) = ("bbbbbbbbbbb", "aaaaaaaaaaa", "ccccccccccc");
+        let gaps = |unread: Option<Vec<Unread>>| {
+            unread.map(|rows| rows.iter().map(|row| row.gap).collect::<Vec<_>>())
+        };
+
+        assert_eq!(
+            gaps(carried.place(&write(&[b, a], c, &[]))),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(gaps(carried.place(&write(&[a], c, &[]))), Some(vec![0, 1]));
+        assert_eq!(gaps(carried.place(&write(&[b], c, &[a]))), None);
+        assert_eq!(gaps(carried.place(&write(&[b], a, &[]))), None);
+        assert_eq!(Carried::of(&snapshot_from(OTHER_DEVICE, 3, 1)), None);
     }
 
     /// Only provider-eligible YouTube catalog tracks pass eligibility; local files, stations,
