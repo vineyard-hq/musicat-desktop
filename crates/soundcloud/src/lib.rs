@@ -59,8 +59,8 @@ struct CachedApplication {
     last_failure: Option<String>,
     /// When the last discovery finished, successful or not. `last_failure` says which.
     discovered: Option<Instant>,
-    /// Requests refused with `id` since it last served one or was discovered, up to
-    /// `REFUSED_RESOURCES`.
+    /// Paths refused with `id` since it last served one or was discovered, up to
+    /// `REFUSED_RESOURCES`. Never logged.
     refused: HashSet<String>,
     /// The last discovery ran inside the cooldown because of `refused`, so another may not until
     /// the cooldown ends. This bounds the cost of locks that happen to cluster.
@@ -93,8 +93,9 @@ impl CachedApplication {
 }
 
 impl ApplicationCache {
-    /// Notes that `id` was refused `resource`, a request URL without the id. Only the cached id
-    /// counts, so a request still in flight with a replaced id changes nothing.
+    /// Notes that `id` was refused `resource`, the request's path alone. A query can carry a
+    /// playback grant, so it is never kept. Only the cached id counts, so a request still in
+    /// flight with a replaced id changes nothing.
     fn refused(&self, id: &str, resource: &str) {
         let mut state = self
             .cached
@@ -305,7 +306,7 @@ impl Client {
                 .map_err(reqwest::Error::without_url)?;
             let status = response.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                self.application.refused(&id, url.as_str());
+                self.application.refused(&id, url.path());
             } else if status.is_success()
                 || matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
             {
