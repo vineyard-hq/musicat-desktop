@@ -1,6 +1,15 @@
 {
   description = "A native, familiar music streaming client";
 
+  # CI builds the `stable` and `nightly` branches and every push to main for Linux and Apple
+  # silicon macOS and pushes the result here, so the package downloads instead of compiling.
+  nixConfig = {
+    extra-substituters = [ "https://musicat.cachix.org" ];
+    extra-trusted-public-keys = [
+      "musicat.cachix.org-1:w55clEayKcILuKYz12RnV6yiL/9q7SJn9Kti6WH6qW4="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     rust-overlay = {
