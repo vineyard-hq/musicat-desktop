@@ -82,7 +82,7 @@ const SKELETON_TEXT: f32 = 16.;
 pub const ROW_GROUP: &str = "table-row";
 /// The line height, in ems, of a title and of the folded line under it, tighter than body text
 /// so the two read as one entry.
-pub const STACKED_LEADING: f32 = 1.2;
+pub const STACKED_LEADING: f32 = 1.1;
 /// The rule under a row, which its own height includes.
 const ROW_RULE: Pixels = px(1.);
 /// The end of a rule a row draws itself, which goes in apart from the rest of the rule. gpui
@@ -2920,7 +2920,7 @@ fn stacked_skeleton(reach: Pixels, cx: &App) -> AnyElement {
         .flex()
         .flex_col()
         .justify_center()
-        .gap_0p5()
+        .gap_1p5()
         .child(line(
             rems(STACKED_LEADING).into(),
             rems(STACKED_LEADING * SKELETON_LINE).into(),

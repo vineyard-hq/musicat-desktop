@@ -381,6 +381,7 @@ const MIN_FRAME_RATE: u32 = 15;
 const PICKS: usize = 40;
 const DEFAULT_SIDEBAR_WIDTH: f32 = 195.;
 const DEFAULT_SIDEBAR_RIGHT_WIDTH: f32 = 254.;
+const DEFAULT_FONT_SIZE: f32 = 14.;
 const DEFAULT_LYRICS_SCALE: f32 = 1.;
 const DEFAULT_STARTUP: &str = "home";
 /// "Whatever the platform uses".
@@ -1256,7 +1257,7 @@ impl Default for Appearance {
             page_width: PageWidth::default().id().to_owned(),
             blur: true,
             blur_window: true,
-            font_size: ui::DEFAULT_FONT_SIZE,
+            font_size: DEFAULT_FONT_SIZE,
             transparent: false,
             transparency: ui::BACKDROP_TRANSPARENCY,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3157,7 +3158,7 @@ impl AppSettings {
     }
 
     pub fn reset_font_size(&mut self, cx: &mut Context<Self>) {
-        self.set_font_size(ui::DEFAULT_FONT_SIZE, cx);
+        self.set_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
     pub fn set_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {

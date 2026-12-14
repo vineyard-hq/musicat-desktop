@@ -769,8 +769,7 @@ impl ArtistView {
                     Label::new(t!("artist-releases"))
                         .heading("artist-releases-heading", 2)
                         .text_size(theme.text(Text::Title))
-                        .line_height(gpui::relative(ui::TITLE_LEADING))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                 })
                 .when(!filters.is_empty(), |this| {
                     let chosen = self.release_filter;
@@ -1403,8 +1402,7 @@ impl Render for ArtistView {
                                 .heading("artist-popular-heading", 2)
                                 .pb_3()
                                 .text_size(theme.text(Text::Title))
-                                .line_height(gpui::relative(ui::TITLE_LEADING))
-                                .font_weight(FontWeight::SEMIBOLD),
+                                .font_weight(FontWeight::BOLD),
                         )
                     }),
             )

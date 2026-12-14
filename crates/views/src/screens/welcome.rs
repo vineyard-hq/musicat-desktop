@@ -148,7 +148,7 @@ impl WelcomeView {
                 .aria_label(title.clone())
                 .text_size(theme.text(Text::Title))
                 .font_weight(FontWeight::SEMIBOLD)
-                .line_height(relative(ui::TITLE_LEADING))
+                .line_height(relative(1.15))
                 .child(title),
         )
     }

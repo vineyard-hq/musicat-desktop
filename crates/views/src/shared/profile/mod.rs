@@ -524,7 +524,6 @@ impl ProfileDialog {
                                 Label::new(identity.name.clone())
                                     .spoken("profile-name")
                                     .text_size(theme.text(Text::Title))
-                                    .line_height(gpui::relative(ui::TITLE_LEADING))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .truncate(),
                             )
@@ -963,7 +962,6 @@ impl ProfileDialog {
                         Label::new(t!("profile-edit-title"))
                             .heading("profile-edit-title", 2)
                             .text_size(theme.text(Text::Heading))
-                            .line_height(gpui::relative(ui::STACKED_LEADING))
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .when(!frame.beside, |row| {
