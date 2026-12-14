@@ -316,9 +316,10 @@ impl SourceRecording {
 }
 
 impl Completeness {
-    /// Whether the import may be reported as done without saying that part is missing.
-    pub fn is_whole(self) -> bool {
-        matches!(self, Self::Whole | Self::Unknown)
+    /// Whether part of the list is known to be missing, so the import may not be reported as
+    /// done without saying so.
+    pub fn is_short(self) -> bool {
+        matches!(self, Self::Partial { .. })
     }
 }
 
