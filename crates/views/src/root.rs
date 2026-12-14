@@ -289,10 +289,13 @@ impl Root {
             let NavigationEvent::Moved {
                 destination,
                 scroll,
+                left,
             } = event;
             // the page left keeps where it stood, for a step back or forward to it
-            let left = this.page_offset(cx);
-            navigation.update(cx, |navigation, _| navigation.leave(left));
+            if let Some(left) = *left {
+                let offset = this.page_offset(cx);
+                navigation.update(cx, |navigation, _| navigation.leave(left, offset));
+            }
             // the screen left takes its links with it, and no link hears the pointer leave
             state::Ahead::global(cx).update(cx, |ahead, _| ahead.release());
             let scroll = match scroll {
@@ -996,6 +999,9 @@ impl Root {
     /// workspace plays the entrance over the whole window, a move within the workspace plays it
     /// over the page, and reduced motion skips them all.
     fn transition_to(&mut self, destination: Destination, scroll: Scroll, cx: &mut Context<Self>) {
+        // a page still being put back belongs to the visit just left, fullscreen included,
+        // since the page stays beneath the player
+        self.restoring = None;
         if self.screens.song_detail.read(cx).lyrics_loading() {
             self.screens
                 .song_detail
@@ -1272,6 +1278,7 @@ impl Root {
         };
         bar.update(cx, |bar, _| bar.place(-at));
         let nudges = bar.read(cx).nudges();
+        let visit = router::trail(cx).read(cx).visit();
         let page = page.clone();
         self.restoring = Some(cx.spawn(async move |this, cx| {
             let started = Instant::now();
@@ -1279,7 +1286,13 @@ impl Root {
             while started.elapsed() < RESTORE_FOR {
                 cx.background_executor().timer(RESTORE_TICK).await;
                 let more = this.update(cx, |this, cx| {
-                    if this.screens.beneath.as_ref() != Some(&page) {
+                    // only while the same visit shows the page through the same scrollbar, which
+                    // a switch between Library's list and grid changes
+                    let shown = this.page_bar(&page, cx).map(|(shown, _)| shown.entity_id());
+                    if router::trail(cx).read(cx).visit() != visit
+                        || this.screens.beneath.as_ref() != Some(&page)
+                        || shown != Some(bar.entity_id())
+                    {
                         return false;
                     }
                     let (more, placed) = bar.update(cx, |bar, _| {
@@ -1398,6 +1411,7 @@ impl Root {
         let closing = self.screens.settings_open && !settings;
         self.follow_settings(&destination, cx);
         if let Destination::Fullscreen = destination {
+            self.restoring = None;
             clear_listing(cx);
             self.screens
                 .home
