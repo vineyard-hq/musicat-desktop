@@ -320,7 +320,10 @@ async fn resolve_flushed(
                 candidates,
                 policy,
                 |floor| CLOCK.now_at_least(floor),
-                |_, _| async { Ok(HashMap::new()) },
+                // A disk the flush left stale cannot answer, which counts as a failed read.
+                |_, _| async {
+                    anyhow::bail!("the cache holds verdicts a reset should have removed")
+                },
             )
             .await
         }
@@ -428,10 +431,15 @@ where
         false => None,
     };
 
-    if !lookup_ids.is_empty()
-        && let Ok(cached) = read(cache.clone(), lookup_ids.clone()).await
-    {
-        verdicts.extend(cached);
+    // Only a lookup that was tried and failed leaves a page unanswered. With no service, a
+    // candidate the cache does not know simply has no verdict, as on a provider that never
+    // classifies.
+    let mut read_failed = false;
+    if !lookup_ids.is_empty() {
+        match read(cache.clone(), lookup_ids.clone()).await {
+            Ok(cached) => verdicts.extend(cached),
+            Err(_) => read_failed = true,
+        }
     }
 
     // Every candidate keeps its explicit or cached verdict. Only the closest ones are asked
@@ -443,9 +451,11 @@ where
         .cloned()
         .collect();
 
+    let mut asked = Vec::new();
     if !pending.is_empty()
         && let (Some(service), Some(started)) = (service, started)
     {
+        asked = pending.clone();
         let mut pending_set: HashSet<TrackId> = pending.iter().cloned().collect();
         let mut unsaved = Vec::new();
         let deadline = Instant::now() + policy.total_timeout;
@@ -495,8 +505,9 @@ where
         for id in &lookup_ids {
             verdicts.remove(id);
         }
-        if let Ok(refreshed) = read(cache, lookup_ids.clone()).await {
-            verdicts.extend(refreshed);
+        match read(cache, lookup_ids.clone()).await {
+            Ok(refreshed) => verdicts.extend(refreshed),
+            Err(_) => read_failed = true,
         }
         // A verdict the cache holds now was written after the lookup began and wins.
         // Otherwise an answer the cache refused still counts for this page.
@@ -505,7 +516,7 @@ where
         }
     }
 
-    let unanswered = lookup_ids.iter().any(|id| !verdicts.contains_key(id));
+    let unanswered = read_failed || asked.iter().any(|id| !verdicts.contains_key(id));
     let songs = unique
         .into_iter()
         .filter_map(|(id, mut track)| {
@@ -1007,6 +1018,24 @@ mod tests {
             .await
             .songs;
         assert_eq!(track_ids(&from_cache), expected);
+    }
+
+    #[tokio::test]
+    async fn only_a_lookup_that_failed_leaves_a_page_unanswered() {
+        let (_dir, cache) = temp_cache();
+        let page = || vec![track("a", ContentKind::Unknown)];
+        // A provider without classification has nothing to ask: no verdict, but no outage.
+        let unclassified = resolve_in(cache.clone(), None, page(), fast_policy()).await;
+        assert!(unclassified.songs.is_empty() && !unclassified.unanswered);
+        let failing = Arc::new(ScriptedClassifier::new(vec![Err(anyhow::anyhow!("503"))]));
+        let outage = resolve_in(cache.clone(), Some(failing), page(), fast_policy()).await;
+        assert!(outage.songs.is_empty() && outage.unanswered);
+        let videos = Arc::new(ScriptedClassifier::new(vec![Ok(vec![(
+            TrackId::Provider("a".to_owned()),
+            ContentKind::Video,
+        )])]));
+        let answered = resolve_in(cache, Some(videos), page(), fast_policy()).await;
+        assert!(answered.songs.is_empty() && !answered.unanswered);
     }
 
     #[tokio::test]

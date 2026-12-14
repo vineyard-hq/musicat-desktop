@@ -6941,6 +6941,9 @@ impl Playback {
         self.deferred_load = None;
         self.start_classification = None;
         self.cancel_classification();
+        // A station waiting to ask again belongs to the account going, even under a local file.
+        self.station_wait = None;
+        self.unanswered = 0;
         self.clear_sync(cx);
         self.task = None;
         // the queue an outside song plays in is the account's, and it goes with the account
