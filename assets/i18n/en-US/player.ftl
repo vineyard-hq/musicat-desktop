@@ -38,24 +38,24 @@ devices-jam-host = Host
 devices-jam-you = You
 devices-jam-remove = Remove
 devices-jam-remove-member = Remove { $name }
-player-sessions = Sessions
-devices-session-start = Start a Session
-devices-session-join = Join a Session…
-devices-session-join-title = Join a Session
+player-sessions = Listen together
+devices-session-start = Start a session
+devices-session-join = Join with a code…
+devices-session-join-title = Join a session
 devices-session-join-detail = Enter the code a friend shared with you
 devices-session-join-confirm = Join
-devices-session-code = Session code
-devices-session-code-menu = Show Session code
-devices-session-code-title = Your Session code
+devices-session-code = Invite code
+devices-session-code-menu = Show invite code
+devices-session-code-title = Your invite code
 devices-session-code-detail = Anyone signed in to { $provider } can join with this code
 devices-session-code-close = Done
 devices-session-copy = Copy code
-devices-session-leave = Leave Session
-devices-session-end = End Session
+devices-session-leave = Leave session
+devices-session-end = End session
 devices-session-reconnecting = Reconnecting…
 devices-session-people = { $count ->
-    [one] { $count } person in this Session
-   *[other] { $count } people in this Session
+    [one] { $count } person in this session
+   *[other] { $count } people in this session
     }
 fullscreen-artwork = Artwork
 fullscreen-panels = Now playing views

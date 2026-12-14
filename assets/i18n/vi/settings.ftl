@@ -200,7 +200,6 @@ settings-discord = Hiện trên Discord
 settings-discord-detail = Hiện bài hát bạn đang phát trên hồ sơ Discord
 settings-discord-name = Tên trạng thái
 settings-discord-name-detail = Tên trạng thái mà bạn bè thấy sau chữ "Đang nghe"
-settings-discord-name-provider = Dịch vụ
 settings-discord-name-music = Nhạc
 settings-discord-name-title = Tên bài hát
 settings-discord-name-artist = Nghệ sĩ

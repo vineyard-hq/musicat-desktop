@@ -201,7 +201,6 @@ settings-discord = 在 Discord 上显示
 settings-discord-detail = 将你正在播放的歌曲显示在 Discord 个人资料上
 settings-discord-name = 状态名称
 settings-discord-name-detail = 状态在“正在收听”后显示的名称，你的好友会看到
-settings-discord-name-provider = 服务提供商
 settings-discord-name-music = 音乐
 settings-discord-name-title = 标题
 settings-discord-name-artist = 歌手

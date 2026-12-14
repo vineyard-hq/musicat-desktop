@@ -31,7 +31,6 @@ login-cookie-step-note = Wklej całą wartość: panel Ciasteczka nie wystarczy,
 login-cookie-header-title = Wklej pliki cookie { $provider }, aby dokończyć logowanie
 login-guest-title = Tryb gościa
 login-guest-use = Otwórz tryb gościa
-login-usage-consent = Pomóż nam oszacować, ile osób korzysta z Musicata.
 login-device-code = Wpisz ten kod na stronie { $url }
 login-quick-connect = Zaloguj się przez Quick Connect
 login-username-hint = Nazwa użytkownika

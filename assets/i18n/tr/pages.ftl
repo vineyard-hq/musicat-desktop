@@ -31,7 +31,6 @@ login-cookie-step-note = SAPISID ve __Secure-3PAPISID dahil olmak üzere değeri
 login-cookie-header-title = Oturum açmayı bitirmek için { $provider } çerezlerini yapıştır
 login-guest-title = Konuk modu
 login-guest-use = Konuk modunu kullan
-login-usage-consent = Musicat'ı kaç kişinin kullandığını tahmin etmemize yardımcı ol.
 login-device-code = Bu kodu { $url } adresinde gir
 login-quick-connect = Quick Connect ile oturum aç
 login-username-hint = Kullanıcı adı

@@ -23,7 +23,7 @@ use discord_rich_presence::DiscordIpcClient as Client;
 #[cfg(unix)]
 use socket::Socket as Client;
 
-const APPLICATION_ID: &str = "1547350467904806923";
+const APPLICATION_ID: &str = "1581997045143576669";
 const RETRY_DELAY: Duration = Duration::from_secs(3);
 /// The longest wait between connection attempts while Discord is closed.
 const RETRY_CAP: Duration = Duration::from_secs(30);
@@ -35,10 +35,10 @@ const MAX_IMAGE_UTF16_UNITS: usize = 300;
 const MAX_LINK_UTF16_UNITS: usize = 256;
 /// What the status says when it names the music rather than a service.
 const MUSIC: &str = "Music";
-/// The key of Sonora's icon among the images uploaded to the Discord application, and its
+/// The key of Musicat's icon among the images uploaded to the Discord application, and its
 /// tooltip.
-const SONORA_KEY: &str = "sonora";
-const SONORA: &str = "Sonora";
+const MUSICAT_KEY: &str = "musicat";
+const MUSICAT: &str = "Musicat";
 /// How long an uploaded cover is shown before it is uploaded again. The cover server keeps it for
 /// three hours, so a status that runs longer never points at a picture that has gone.
 const UPLOAD_FRESH: Duration = Duration::from_secs(150 * 60);
@@ -73,7 +73,7 @@ enum Shown {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Presence {
-    /// What the status calls itself, or `None` for Discord's own name, which is Sonora.
+    /// What the status calls itself, or `None` for Discord's own name, which is Musicat.
     listening: Option<String>,
     badge: Option<Badge>,
     details: String,
@@ -411,9 +411,7 @@ impl Discord {
         }
         let session = self.session.read(cx);
         let provider = track.id.as_ref().and_then(|id| session.provider_for(id));
-        let named = provider.and_then(|provider| {
-            listening(settings.discord_name(), track, provider.listening_to())
-        });
+        let named = listening(settings.discord_name(), track);
         let hidden = settings.discord_without_details();
         let badge = self.badge(settings.discord_badge(), track, provider, hidden, cx);
         if hidden {
@@ -461,7 +459,7 @@ impl Discord {
     /// The small picture `choice` asks for. The artist's picture is the first credited artist's,
     /// shown only when the provider's art is public and Discord can fetch it. While it is being
     /// asked for, when there is none, or when hidden details would give the artist away, the
-    /// provider's badge stands in. An artist not yet asked about is left in `portrait`.
+    /// Musicat's icon stands in. An artist not yet asked about is left in `portrait`.
     fn badge(
         &mut self,
         choice: DiscordBadge,
@@ -470,25 +468,21 @@ impl Discord {
         hidden: bool,
         cx: &App,
     ) -> Option<Badge> {
-        let provider_badge = || {
-            provider.map(|provider| Badge {
-                image: provider.kind().to_owned(),
-                text: provider.name().to_owned(),
+        let icon = || {
+            Some(Badge {
+                image: MUSICAT_KEY.to_owned(),
+                text: MUSICAT.to_owned(),
             })
         };
         match choice {
             DiscordBadge::Off => None,
-            DiscordBadge::Provider => provider_badge(),
-            DiscordBadge::Sonora => Some(Badge {
-                image: SONORA_KEY.to_owned(),
-                text: SONORA.to_owned(),
-            }),
+            DiscordBadge::Sonora => icon(),
             DiscordBadge::Artist => {
                 let artist = (!hidden && provider.is_some_and(|provider| provider.public_art()))
                     .then(|| first_artist(track))
                     .flatten();
                 let Some((id, name)) = artist else {
-                    return provider_badge();
+                    return icon();
                 };
                 let picture = match self.portraits.read(cx).get(id) {
                     Some(picture) => picture.filter(|url| shareable(url)).map(str::to_owned),
@@ -500,9 +494,9 @@ impl Discord {
                 match picture {
                     Some(image) => Some(Badge {
                         image,
-                        text: fit_text(name).unwrap_or_else(|| SONORA.to_owned()),
+                        text: fit_text(name).unwrap_or_else(|| MUSICAT.to_owned()),
                     }),
-                    None => provider_badge(),
+                    None => icon(),
                 }
             }
         }
@@ -904,14 +898,12 @@ fn shareable(url: &str) -> bool {
 }
 
 /// What the status calls itself for `name`, or `None` to leave Discord's own name, which is
-/// Sonora. `provider` is what the provider the track came from calls listening to it. A value
-/// the track leaves empty, such as an album artist the provider does not name, says Music
-/// rather than borrowing another field.
-fn listening(name: DiscordName, track: &Track, provider: &str) -> Option<String> {
+/// Musicat. A value the track leaves empty, such as an album artist the provider does not name,
+/// says Music rather than borrowing another field.
+fn listening(name: DiscordName, track: &Track) -> Option<String> {
     let music = || Some(MUSIC.to_owned());
     match name {
         DiscordName::Sonora => None,
-        DiscordName::Provider => Some(provider.to_owned()),
         DiscordName::Music => music(),
         DiscordName::Title => fit_text(&track.name).or_else(music),
         DiscordName::Artist => fit_text(&track.artists).or_else(music),
@@ -994,23 +986,23 @@ mod tests {
     #[test]
     fn the_album_artist_names_the_status() {
         let track = track("New Order, Arthur Baker", "New Order");
-        let name = listening(DiscordName::AlbumArtist, &track, "Spotify");
+        let name = listening(DiscordName::AlbumArtist, &track);
         assert_eq!(name.as_deref(), Some("New Order"));
     }
 
     #[test]
     fn a_missing_album_artist_says_music_rather_than_the_track_artists() {
         let track = track("New Order, Arthur Baker", "  ");
-        let name = listening(DiscordName::AlbumArtist, &track, "Spotify");
+        let name = listening(DiscordName::AlbumArtist, &track);
         assert_eq!(name.as_deref(), Some(MUSIC));
     }
 
     #[test]
     fn the_track_artists_still_name_the_status() {
         let track = track("New Order, Arthur Baker", "New Order");
-        let name = listening(DiscordName::Artist, &track, "Spotify");
+        let name = listening(DiscordName::Artist, &track);
         assert_eq!(name.as_deref(), Some("New Order, Arthur Baker"));
-        let both = listening(DiscordName::ArtistTitle, &track, "Spotify");
+        let both = listening(DiscordName::ArtistTitle, &track);
         assert_eq!(
             both.as_deref(),
             Some("New Order, Arthur Baker - Blue Monday")

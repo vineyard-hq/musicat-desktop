@@ -31,7 +31,6 @@ login-cookie-step-note = Pastikan untuk menyalin seluruh isinya, termasuk SAPISI
 login-cookie-header-title = Tempel cookie { $provider } Anda untuk menyelesaikan proses masuk
 login-guest-title = Mode Tamu
 login-guest-use = Gunakan Mode Tamu
-login-usage-consent = Bantu kami memperkirakan jumlah pengguna aktif Musicat.
 login-device-code = Masukkan kode ini di { $url }
 login-quick-connect = Masuk dengan Quick Connect
 login-username-hint = Nama pengguna

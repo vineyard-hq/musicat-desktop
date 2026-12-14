@@ -201,7 +201,6 @@ settings-discord = Mostra su Discord
 settings-discord-detail = Mostra il brano che stai ascoltando sul tuo profilo Discord
 settings-discord-name = Nome dello stato
 settings-discord-name-detail = Come si chiama lo stato, dopo l'«Sta ascoltando» che vedono i tuoi amici
-settings-discord-name-provider = Servizio
 settings-discord-name-music = Musica
 settings-discord-name-title = Titolo
 settings-discord-name-artist = Artista

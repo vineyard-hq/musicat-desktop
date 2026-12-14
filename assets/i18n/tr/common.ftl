@@ -27,7 +27,6 @@ common-server-address = Sunucu adresi
 common-api-key = API anahtarı
 common-not-now = Şimdi değil
 common-not-connected = Bağlı değil
-common-sonora = Sonora
 common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = { $name } seçenekleri

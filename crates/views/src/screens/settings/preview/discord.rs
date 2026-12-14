@@ -1,4 +1,4 @@
-//! A replica of the activity card Discord shows in a profile for the status Sonora sets, in
+//! A replica of the activity card Discord shows in a profile for the status Musicat sets, in
 //! Discord's own dark theme, sizes and type. It follows every setting on the page and draws the
 //! status the way `state::discord` would send it for the track playing, or the last one played
 //! while nothing is loaded. It is also where those settings change: the status name opens a menu
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, Pixels, SharedString,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight, Pixels, SharedString,
     Subscription, Window, div, px, relative, rgb, rgba, svg,
 };
 use i18n::t;
@@ -27,7 +27,6 @@ use ui::{Artwork, HoverFade, Label, Menu, MenuItem, Picker, Popover, Popovers, T
 use super::PreviewFrame;
 use super::Tick;
 use crate::screens::settings::SettingsView;
-use crate::shared::marks::ProviderMark;
 
 /// The face Discord's cards are set in here.
 const FONT: &str = "Inter";
@@ -48,7 +47,7 @@ const BAR_FILL: u32 = 0xdbdee1;
 const BUTTON: u32 = 0x4e5058;
 const BUTTON_HOVER: u32 = 0x6d6f78;
 const BUTTON_TEXT: u32 = 0xffffff;
-/// Sonora's application icon, which Discord shows in place of art the status leaves out: the
+/// Musicat's application icon, which Discord shows in place of art the status leaves out: the
 /// mark in black on white.
 const APP_ICON: u32 = 0xffffff;
 const APP_MARK: u32 = 0x000000;
@@ -68,13 +67,11 @@ const ART_GAP: Pixels = px(12.);
 const BADGE_SIZE: Pixels = px(32.);
 const BADGE_RING: Pixels = px(4.);
 const BADGE_OVERHANG: Pixels = px(4.);
-/// Sonora's mark on the application icon, as a share of the icon.
+/// Musicat's mark on the application icon, as a share of the icon.
 const APP_MARK_SHARE: f32 = 0.56;
-/// Sonora's mark on the badge, as a share of the badge, the same share as in the `sonora` image
+/// Musicat's mark on the badge, as a share of the badge, the same share as in the `musicat` image
 /// uploaded to the Discord application.
-const SONORA_MARK_SHARE: f32 = 0.63;
-/// A provider's mark on the badge, as a share of the badge.
-const BADGE_MARK_SHARE: f32 = 0.5;
+const MUSICAT_MARK_SHARE: f32 = 0.63;
 /// Discord's type sizes: the header, the title, the artist and album lines, the times and the
 /// buttons.
 const HEADER_SIZE: Pixels = px(14.);
@@ -93,8 +90,8 @@ const BUTTON_RADIUS: Pixels = px(8.);
 const BUTTON_GAP: Pixels = px(8.);
 /// How far through the track the card starts, as a share of its length, before it counts on.
 const START_SHARE: f32 = 0.3;
-/// What the status calls itself when the setting names Sonora, Discord's name for the app.
-const SONORA: &str = "Sonora";
+/// What the status calls itself when the setting names Musicat, Discord's name for the app.
+const MUSICAT: &str = "Musicat";
 /// The dashed outline and the plus of a badge or button that is off, white at low strength
 /// over the card.
 const GHOST_EDGE: u32 = 0xffffff4d;
@@ -161,8 +158,8 @@ impl DiscordPreview {
     }
 }
 
-/// The Discord page's card, the one Discord shows for the status Sonora sets. It shows the
-/// track playing at its own position, paused while Sonora is paused, or the last one played
+/// The Discord page's card, the one Discord shows for the status Musicat sets. It shows the
+/// track playing at its own position, paused while Musicat is paused, or the last one played
 /// counting on from part way through while nothing is loaded. While the status is on its name,
 /// badge and buttons change where they stand, and a line under the card says so. While it is
 /// off the card dims and shows only what the status would.
@@ -211,12 +208,8 @@ pub(in crate::screens::settings) fn preview(
         .id
         .as_ref()
         .and_then(|id| session.provider_for(id))
-        .map(|provider| (provider.slug(), provider.name(), provider.listening_to()))
-        .or_else(|| {
-            let slug = session.provider_slug()?;
-            let name = session.provider_name()?;
-            Some((slug, name, name))
-        });
+        .map(|provider| provider.name())
+        .or_else(|| session.provider_name());
     let local = sample.id.as_ref().is_some_and(music::TrackId::is_local);
     // music whose own art cannot be shared shows a cover only when the listener allowed a lookup
     // by name, as the status itself does
@@ -229,14 +222,11 @@ pub(in crate::screens::settings) fn preview(
     // one of the service in use, and there is none to offer while no service is
     let listen_on = match local {
         true => session.provider_name(),
-        false => provider.map(|(_, name, _)| name),
+        false => provider,
     };
 
     let listening: SharedString = match name {
-        DiscordName::Sonora => SONORA.into(),
-        DiscordName::Provider => provider
-            .map(|(_, _, listening)| SharedString::from(listening))
-            .unwrap_or_else(|| SONORA.into()),
+        DiscordName::Sonora => MUSICAT.into(),
         DiscordName::Music => t!("settings-discord-preview-music"),
         DiscordName::Title => sample.title.clone(),
         DiscordName::Artist => sample.artist.clone(),
@@ -273,18 +263,12 @@ pub(in crate::screens::settings) fn preview(
         false => sample.large_cover(cx),
     };
     // the badge stands in for what it cannot show the way the status itself does
-    let provider_face = provider.map(|(slug, name, _)| Face::Provider {
-        slug,
-        name,
-        brand: ProviderMark::of(slug).brand(cx),
-    });
     let face = match choice {
         DiscordBadge::Off => None,
-        DiscordBadge::Provider => provider_face,
         DiscordBadge::Sonora => Some(Face::Sonora),
         DiscordBadge::Artist => match portrait {
             Some(url) if url.starts_with("https://") => Some(Face::Artist(url)),
-            _ => provider_face,
+            _ => Some(Face::Sonora),
         },
     };
     let badge = Badge {
@@ -454,14 +438,8 @@ struct Badge {
     menu: Option<(Popovers, Menu)>,
 }
 
-/// What the badge shows: the provider by slug, name and own colour, an artist's picture by url,
-/// or Sonora's icon.
+/// What the badge shows: an artist's picture by url, or Musicat's icon.
 enum Face {
-    Provider {
-        slug: &'static str,
-        name: &'static str,
-        brand: Hsla,
-    },
     Artist(String),
     Sonora,
 }
@@ -541,7 +519,7 @@ fn link(link: Link) -> impl IntoElement {
         })
 }
 
-/// The large image with the badge at its bottom right, or Sonora's application icon when the
+/// The large image with the badge at its bottom right, or Musicat's application icon when the
 /// status carries no art, as Discord falls back to it. A badge the status leaves out is drawn as
 /// a dashed circle with a plus while it can be changed, and not at all otherwise. One that can
 /// be changed shows a pencil while hovered and opens its menu on a click.
@@ -555,30 +533,15 @@ fn image(art: Option<String>, badge: Badge) -> Div {
     };
     let Badge { face, menu } = badge;
     let spoken = face.as_ref().map(|face| match face {
-        Face::Provider { name, .. } => SharedString::from(*name),
         Face::Artist(_) => t!("settings-discord-badge-artist"),
-        Face::Sonora => SharedString::from(SONORA),
+        Face::Sonora => SharedString::from(MUSICAT),
     });
     let disc = match face {
-        Some(Face::Provider { slug, brand, .. }) => div()
-            .size(BADGE_SIZE)
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(brand)
-            .child(
-                svg()
-                    .path(icons::path(ProviderMark::of(slug).logo()))
-                    .size(BADGE_SIZE * BADGE_MARK_SHARE)
-                    .text_color(rgb(BADGE_MARK)),
-            )
-            .into_any_element(),
         Some(Face::Artist(url)) => Artwork::new(Some(url))
             .size(BADGE_SIZE)
             .circle()
             .into_any_element(),
-        Some(Face::Sonora) => app_icon(BADGE_SIZE, BADGE_SIZE / 2., SONORA_MARK_SHARE),
+        Some(Face::Sonora) => app_icon(BADGE_SIZE, BADGE_SIZE / 2., MUSICAT_MARK_SHARE),
         None if menu.is_some() => div()
             .size(BADGE_SIZE)
             .flex()
@@ -676,7 +639,7 @@ impl RenderOnce for Shaded {
     }
 }
 
-/// Sonora's application icon at `size`: the mark in black on white, rounded by `radius`, the
+/// Musicat's application icon at `size`: the mark in black on white, rounded by `radius`, the
 /// mark taking `share` of the icon.
 fn app_icon(size: Pixels, radius: Pixels, share: f32) -> AnyElement {
     div()

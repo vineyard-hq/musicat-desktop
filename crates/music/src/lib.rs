@@ -1625,11 +1625,6 @@ pub trait MusicProvider: Send + Sync {
                 .is_ok()
         }))
     }
-    /// What a status calls this provider after "listening to". A service answers with its own
-    /// name; one that is only the user's own files says what the files are instead.
-    fn listening_to(&self) -> &'static str {
-        self.name()
-    }
     /// Whether the artwork urls this provider hands out can be given to another service. A path
     /// on disk means nothing elsewhere, and a self-hosted url carries the credentials that fetch
     /// it, so the default is no.

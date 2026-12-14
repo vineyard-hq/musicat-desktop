@@ -1,15 +1,6 @@
 {
   description = "A native, familiar music streaming client";
 
-  # CI builds the `stable` and `nightly` branches and every push to main for Linux and Apple
-  # silicon macOS and pushes the result here, so the package downloads instead of compiling.
-  nixConfig = {
-    extra-substituters = [ "https://sonora.cachix.org" ];
-    extra-trusted-public-keys = [
-      "sonora.cachix.org-1:qbPeDsvZPbwUWHpQS5Oe0bjz5oHAVscHem+MCzwrc9Q="
-    ];
-  };
-
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     rust-overlay = {

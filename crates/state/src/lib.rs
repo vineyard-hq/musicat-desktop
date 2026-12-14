@@ -51,7 +51,6 @@ mod tags;
 mod toast;
 mod updates;
 mod uploads;
-mod usage;
 mod vault;
 mod wake;
 mod window_shape;
@@ -128,7 +127,6 @@ pub use uploads::{
     Decision, Failure as UploadFailure, Halt, Match, Picked, Running, Step, UploadItem, Uploads,
     Verdict,
 };
-pub use usage::Usage;
 
 /// The name the app goes by wherever the system shows it: the window title, the taskbar, the
 /// tray and the system's media controls.
@@ -589,7 +587,6 @@ pub struct Sonora {
     pub updates: Entity<Updates>,
     /// The owner's uploads into the signed-in provider's cloud library.
     pub uploads: Entity<Uploads>,
-    pub usage: Entity<Usage>,
     pub wake: Entity<Wake>,
     pub autostart: Entity<Autostart>,
 }
@@ -803,7 +800,6 @@ pub fn init(
             cx,
         )
     });
-    let usage = cx.new(|cx| Usage::new(session.clone(), database, io.clone(), cx));
     let pins = cx.new(|cx| Pins::new(settings.clone(), library.clone(), session.clone(), cx));
     let potoken = potoken::attach(cx);
     let signal = cx.new(|cx| Signal::new(playback.clone(), outputs.clone(), equalizer.clone(), cx));
@@ -871,7 +867,6 @@ pub fn init(
         signal,
         updates,
         uploads,
-        usage,
         wake,
         autostart,
     });

@@ -202,7 +202,6 @@ settings-discord = Pokaż na Discordzie
 settings-discord-detail = Pokazuje odtwarzany utwór na profilu Discord
 settings-discord-name = Nazwa statusu
 settings-discord-name-detail = Jak nazywa się status po „Słucha”, który widzą znajomi
-settings-discord-name-provider = Serwis
 settings-discord-name-music = Muzyka
 settings-discord-name-title = Tytuł
 settings-discord-name-artist = Wykonawca

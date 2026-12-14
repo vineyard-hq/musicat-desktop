@@ -27,7 +27,6 @@ common-server-address = 服务器地址
 common-api-key = API 密钥
 common-not-now = 以后再说
 common-not-connected = 未连接
-common-sonora = Sonora
 common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = { $name } 的变体

@@ -22,10 +22,10 @@ use staged::Staged;
 
 pub use staged::start_staged;
 
-const RELEASES: &str = "https://api.github.com/repos/sonorahq/sonora/releases";
-/// Whether this build looks for updates at all. The releases above are Sonora's, and Musicat has
-/// no update service of its own yet, so a Musicat build never asks GitHub, never downloads and
-/// never installs: an update from there would put Sonora in place of Musicat.
+const RELEASES: &str = "https://api.github.com/repos/vineyard-hq/musicat-desktop/releases";
+/// Whether this build looks for updates at all. Musicat publishes no signed releases with checksums
+/// there yet, so a Musicat build never asks GitHub, never downloads and never installs. Turn this
+/// on once releases carry the assets and `SHA256SUMS` the installer expects.
 const ENABLED: bool = false;
 const SUMS: &str = "SHA256SUMS";
 /// The tag of the one nightly prerelease. The older `nightly` release is immutable and frozen, so
@@ -48,9 +48,9 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Held while an update is prepared or cleared away.
 static STAGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) const AGENT: &str = concat!(
-    "sonora/",
+    "musicat/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
+    " (https://github.com/vineyard-hq/musicat-desktop)"
 );
 
 /// The builds Sonora updates to. Stable follows tagged releases, and Nightly follows the build

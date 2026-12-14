@@ -31,7 +31,6 @@ login-cookie-step-note = Cole o valor completo abaixo: o painel Cookies do pedid
 login-cookie-header-title = Cole os seus cookies do { $provider } para concluir o início de sessão
 login-guest-title = Modo convidado
 login-guest-use = Usar modo convidado
-login-usage-consent = Ajude-nos a estimar quantas pessoas usam o Musicat.
 login-device-code = Introduza este código em { $url }
 login-quick-connect = Iniciar sessão com o Quick Connect
 login-username-hint = Utilizador

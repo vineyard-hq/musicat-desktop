@@ -201,7 +201,6 @@ settings-discord = Mostra a Discord
 settings-discord-detail = Mostra al teu perfil de Discord la pista que estàs reproduint
 settings-discord-name = Nom de l'estat
 settings-discord-name-detail = Nom que veuen els teus amics després d'«Escoltant» a l'estat
-settings-discord-name-provider = Proveïdor
 settings-discord-name-music = Música
 settings-discord-name-title = Títol
 settings-discord-name-artist = Artista

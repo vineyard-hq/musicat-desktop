@@ -1,7 +1,7 @@
 name: nix
 
 # Builds the flake's package for x86_64 and aarch64 Linux and for Apple silicon macOS and pushes it
-# to sonora.cachix.org. A push to main caches main. release.yml runs it for every stable tag, moving
+# to musicat.cachix.org. A push to main caches main. release.yml runs it for every stable tag, moving
 # the `stable` branch to the tag once every build is cached, and for every nightly. So a channel
 # only ever points at a commit the cache already holds.
 #
@@ -74,7 +74,7 @@ permissions:
 jobs:
   build:
     name: nix ${{ matrix.system }}
-    if: vars.MUSICAT_CACHIX == 'true' && (github.repository == 'vincentt-cmd/musicat-native')
+    if: vars.MUSICAT_CACHIX == 'true' && (github.repository == 'vineyard-hq/musicat-desktop')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -95,7 +95,7 @@ jobs:
 
       - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
-          name: sonora
+          name: musicat
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       # `--fallback` builds a path from source when its download from a cache breaks off, so a
@@ -116,8 +116,8 @@ jobs:
           PIN: ${{ inputs.pin }}-${{ matrix.system }}
           KEEP: ${{ inputs.keep }}
         run: |
-          cachix push sonora "$OUT"
-          cachix pin sonora "$PIN" "$OUT" --keep-revisions "$KEEP"
+          cachix push musicat "$OUT"
+          cachix pin musicat "$PIN" "$OUT" --keep-revisions "$KEEP"
 
   # A plain push, so a branch that would not fast-forward fails here instead of being rewound.
   promote:

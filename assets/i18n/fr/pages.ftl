@@ -31,7 +31,6 @@ login-cookie-step-note = Collez la valeur entière ci-dessous : le panneau Cooki
 login-cookie-header-title = Collez vos cookies { $provider } pour terminer la connexion
 login-guest-title = Mode invité
 login-guest-use = Utiliser le mode invité
-login-usage-consent = Aidez-nous à estimer combien de personnes utilisent Musicat.
 login-device-code = Saisissez ce code sur { $url }
 login-quick-connect = Se connecter avec Quick Connect
 login-username-hint = Nom d'utilisateur

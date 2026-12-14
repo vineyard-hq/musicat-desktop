@@ -189,7 +189,7 @@ cargo clippy --workspace --all-targets
 
 The devShell brings cargo, clippy and rustfmt of the pinned `rust-toolchain.toml`. The flake's
 default package compiles the working tree. CI caches the `stable` branch, the `nightly` branch and
-main on sonora.cachix.org.
+main on musicat.cachix.org.
 A debug build runs as the `dev` instance, with folders, an instance pipe and a vault keychain entry
 apart from the installed Musicat, so it starts signed out and never touches the person's own data.
 `MUSICAT_INSTANCE=<name>` picks another instance for any build, and `MUSICAT_INSTANCE=default` the

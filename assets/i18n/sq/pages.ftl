@@ -31,7 +31,6 @@ login-cookie-step-note = Sigurohu që të ngjitësh të gjithë vlerën, përfsh
 login-cookie-header-title = Ngjit cookies e { $provider } për të përfunduar hyrjen
 login-guest-title = Modaliteti mysafir
 login-guest-use = Përdor modalitetin mysafir
-login-usage-consent = Na ndihmo të vlerësojmë sa njerëz përdorin Musicat.
 login-device-code = Shkruaj këtë kod te { $url }
 login-quick-connect = Hyr me Quick Connect
 login-username-hint = Emri i përdoruesit
