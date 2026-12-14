@@ -294,7 +294,7 @@ def compile_icon_bundle(bundle, workdir, target):
     """Compiles the bundle with actool, which needs macOS and Xcode 26 or later."""
     out = workdir / "actool"
     out.mkdir()
-    subprocess.run(
+    run = subprocess.run(
         [
             "xcrun", "actool", str(bundle),
             "--compile", str(out),
@@ -306,9 +306,12 @@ def compile_icon_bundle(bundle, workdir, target):
             "--errors", "--warnings",
             "--output-format", "human-readable-text",
         ],
-        check=True,
-        stdout=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
     )
+    # actool reports its errors on stdout, so they are shown only when it fails
+    if run.returncode != 0:
+        sys.exit(f"icons: actool failed\n{run.stdout}{run.stderr}")
     shutil.copyfile(out / "Assets.car", target)
 
 

@@ -36,6 +36,8 @@ jobs:
             exit 1
           fi
           sudo xcode-select -s "$xcode/Contents/Developer"
+          # a freshly selected Xcode installs its system components on first launch
+          sudo xcodebuild -runFirstLaunch
           xcrun actool --version
 
       - name: rsvg-convert
