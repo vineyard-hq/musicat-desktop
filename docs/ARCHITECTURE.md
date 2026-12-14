@@ -173,5 +173,3 @@ to local-only mode without deleting remote data.
 The default build needs no sign-in configuration. To override the client ID or API address
 for one run, set `MUSICAT_CLIENT_ID` or `MUSICAT_API_URL` before launch. The client requires
 HTTPS except on loopback. Debug builds use a separate `dev` profile.
-
-See [Privacy](PRIVACY.md) for what the app sends and what stays on the device.

@@ -2,7 +2,7 @@
 
 # Musicat
 
-[Run locally](#run-locally) · [Changelog](CHANGELOG.md) · [Privacy](docs/PRIVACY.md) · [Roadmap](docs/ROADMAP.md)
+[Run locally](#run-locally) · [Changelog](CHANGELOG.md) · [Roadmap](docs/ROADMAP.md)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/vineyard-hq/musicat-desktop/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/vineyard-hq/musicat-desktop/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-534dff?style=flat-square)](COPYING)
