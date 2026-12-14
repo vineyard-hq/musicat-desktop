@@ -4279,7 +4279,9 @@ impl Playback {
                 }
             }
         }
+        let before = self.queue.read(cx).generation();
         if let Some(track) = self.queue.update(cx, |queue, cx| queue.rewind(cx)) {
+            self.on_sync_rewound(before, cx);
             self.follow_after(track, start, cx);
         }
     }

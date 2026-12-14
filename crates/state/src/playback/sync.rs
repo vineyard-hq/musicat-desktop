@@ -142,6 +142,16 @@ impl Carried {
             })
     }
 
+    /// These rows after a repeat-all rewind moved the queue from generation `before` to
+    /// `after`. A rewind rebuilds the queue, so they last only when it was still the continued
+    /// queue, is not shuffled, and plays exactly the continued songs in the same order.
+    fn rewound(self, before: u64, after: u64, shuffled: bool, queue: &[String]) -> Option<Self> {
+        (before == self.generation && !shuffled && queue == self.queue.as_slice()).then_some(Self {
+            generation: after,
+            ..self
+        })
+    }
+
     /// The rows to send with `write` for `account` from a queue at `generation`, with gaps
     /// counted over the write's own queue. `None` once the listener's queue no longer plays
     /// through the checkpoint's: another account, a new queue, an edit or a shuffle leaves no
@@ -539,6 +549,29 @@ impl Playback {
         if let Some(id) = self.sync.reset() {
             Toasts::close(id, cx);
         }
+    }
+
+    /// Keeps the carried rows through a repeat-all rewind of the queue that was at generation
+    /// `before`, or lets them go when the rewound queue is not the continued one.
+    pub(super) fn on_sync_rewound(&mut self, before: u64, cx: &mut Context<Self>) {
+        let Some(carried) = self.sync.carried.take() else {
+            return;
+        };
+        let Some(sync) = self.sync_feature(cx) else {
+            return;
+        };
+        let queue = self.queue.read(cx);
+        let ids: Option<Vec<String>> = queue
+            .past()
+            .chain(queue.current())
+            .chain(queue.chosen_upcoming())
+            .filter(|track| is_eligible_track(&*sync, track))
+            .map(|track| track.provider_id().map(str::to_owned))
+            .collect();
+        let Some(ids) = ids else {
+            return;
+        };
+        self.sync.carried = carried.rewound(before, queue.generation(), queue.shuffle(), &ids);
     }
 
     /// Clears sync state like [`Self::clear_sync`] and lets go of the carried rows too, for
@@ -1906,6 +1939,19 @@ mod tests {
             gaps(carried.place(&write(&ids(&[b, a]), c, &[]), 5, Some(&other))),
             None
         );
+
+        // Repeat all rebuilds the queue: the rows last only through an exact, unshuffled rewind.
+        let continued = ids(&[b, a, c]);
+        let rewound = carried.clone().rewound(5, 9, false, &continued).unwrap();
+        assert_eq!(rewound.generation, 9);
+        assert_eq!(
+            gaps(rewound.place(&write(&[], b, &[a, c]), 9, Some(&account()))),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(carried.clone().rewound(6, 9, false, &continued), None);
+        assert_eq!(carried.clone().rewound(5, 9, true, &continued), None);
+        assert_eq!(carried.clone().rewound(5, 9, false, &ids(&[b, c, a])), None);
+        assert_eq!(carried.rewound(5, 9, false, &ids(&[b, a])), None);
 
         // A full past drops its oldest song as playback moves on, and the rows shift with it.
         let full: Vec<String> = (0..PLAYBACK_PAST_LIMIT)
