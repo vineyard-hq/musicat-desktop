@@ -509,7 +509,7 @@ impl std::fmt::Display for PartialAlbumDate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} other files of the album already took the new date",
+            "{} other files of the album already had their date changed",
             self.dated
         )
     }

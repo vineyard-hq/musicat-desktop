@@ -169,7 +169,7 @@ toast-tags-failed = The tags could not be saved
 toast-tags-album-partly-dated = The tags could not be saved, but { $count ->
         [one] one other song
        *[other] { $count } other songs
-    } of the album already took the new year
+    } of the album already changed
 toast-output-select-failed = Unable to select { $name }
 toast-output-default-failed = Unable to select the system default device
 toast-output-direct-failed = Unable to play directly on the device
