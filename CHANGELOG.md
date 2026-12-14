@@ -119,7 +119,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Starting an album or playlist that cannot play now leaves the current song and queue alone.
 - Removing a song from the queue no longer drops a replayed song from the order shuffle returns to.
 - SoundCloud songs start sooner, sets with many removed songs still open, and seeking in a SoundCloud song no longer stops it with an error.
-- Simplified Chinese names Musicat throughout and no longer mentions services it does not support.
+- Simplified Chinese names Musicat where English does and no longer mentions services it does not support.
 - Pausing or seeking right after skipping a song on a YouTube Music cast screen now applies to the new song.
 - Clear search history also removes searches saved by an earlier version before you signed in to Musicat.
 - Long playlists scroll more smoothly.
