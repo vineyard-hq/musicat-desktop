@@ -7232,6 +7232,14 @@ impl Library {
         }));
     }
 
+    /// Cancels a draining quit or update after a playlist change failed, so the failure and what
+    /// it put back stay in view, as a failed removal does.
+    fn fail_drain(&mut self, cx: &mut Context<Self>) {
+        if self.quitting.take().is_some() {
+            self.cancel_quit(cx);
+        }
+    }
+
     /// Answers waiting quit and update callers with `Cancelled` and invokes the quit-cancelled
     /// window hook if a normal quit was active.
     fn cancel_quit(&mut self, cx: &mut Context<Self>) {
@@ -7483,6 +7491,13 @@ impl Library {
         wanted: Vec<TrackId>,
         cx: &mut Context<Self>,
     ) {
+        // once an update swap or shutdown is under way, the order would never be written
+        if !self.quit.accepts_removals() {
+            log::warn!("library: cannot reorder a playlist while Musicat is quitting");
+            Toasts::show(Outcome::Failed, "toast-playlist-busy", cx);
+            cx.emit(LibraryEvent::ReorderFailed(playlist_id));
+            return;
+        }
         if let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&playlist_id)) {
             catalog.forget_ahead(&playlist_id);
         }
@@ -7491,7 +7506,11 @@ impl Library {
             .entry(playlist_id)
             .and_modify(|pending| pending.wanted.clone_from(&wanted))
             .or_insert(PendingOrder { base: seen, wanted });
-        self.arm_reorders(REORDER_PAUSE, cx);
+        let pause = match self.quit.is_draining() {
+            true => Duration::ZERO,
+            false => REORDER_PAUSE,
+        };
+        self.arm_reorders(pause, cx);
     }
 
     /// Whether a playlist change is running, so another one cannot start yet.
@@ -7585,9 +7604,7 @@ impl Library {
             if !self.reorders.is_empty() && self.reorder_timer.is_none() {
                 self.arm_reorders(REORDER_RETRY, cx);
             }
-            if self.quit.is_draining() {
-                self.write_held_rows(cx);
-            }
+            self.fail_drain(cx);
         }
     }
 
@@ -7645,6 +7662,7 @@ impl Library {
             }
             Err(error) => {
                 log::warn!("library: cannot reorder a playlist: {error:#}");
+                self.fail_drain(cx);
                 self.reorders.remove(&id);
                 if music::Gone::of(&error) {
                     Toasts::show(Outcome::Failed, "toast-playlist-gone", cx);
@@ -8204,6 +8222,7 @@ impl Library {
                     }
                     Err(error) => {
                         log::warn!("library: cannot {action}: {error:#}");
+                        this.fail_drain(cx);
                         let partial_add = error.is::<music::PartialAddition>();
                         let partial_move = error.is::<PartialPlaylistMove>();
                         let partial = partial_add || partial_move;
