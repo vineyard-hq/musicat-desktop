@@ -1485,15 +1485,19 @@ impl FileDeletion for LocalClient {
             .ok_or_else(|| anyhow!("{track_id} is not a local track id"))?
             .to_path_buf();
 
+        let aliases = self.aliases(&track_id, false);
+        let store = self.store.clone();
         // a tag save under way would move its copy back over the deleted file, so the delete
-        // waits for it, on a blocking thread since a save can take a while
+        // waits for it, on a blocking thread since a save can take a while. The references go in
+        // the same job, so they leave with the file even if the caller stops waiting.
         tokio::task::spawn_blocking(move || {
             let _saving = tags::saving();
             // a file that cannot be found may sit on an unplugged drive, so its references stay
-            std::fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))
+            std::fs::remove_file(&path)
+                .with_context(|| format!("cannot delete {}", path.display()))?;
+            store.forget_track(&aliases)
         })
-        .await??;
-        self.store.forget_track(&self.aliases(&track_id, false))
+        .await?
     }
 }
 

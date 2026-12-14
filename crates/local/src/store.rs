@@ -48,6 +48,7 @@ pub struct TrackMigration {
     pub playlists: HashSet<String>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     database: Database,
 }
