@@ -18,16 +18,16 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
-    DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps, ManagedPlaylistCovers,
-    OutsideInPlaylists, PlaybackSync, PlaylistManagement, PlaylistOrder, PlaylistPatch, Radio,
-    ServerShares, SongFavorites, TrackClassification,
+    CollectionRadio, DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps,
+    ManagedPlaylistCovers, OutsideInPlaylists, PlaybackSync, PlaylistManagement, PlaylistOrder,
+    PlaylistPatch, Radio, ServerShares, SongFavorites, TrackClassification,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Conflict, CoverOrigin, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail,
     GenreSection, Gone, HomeFeed, ItemId, MediaKind, MusicApi, PlaybackFactory, Playlist,
-    PlaylistDetail, PlaylistPreview, ProviderSession, SOUNDCLOUD, SavedArtist, SearchPart, Shape,
-    SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
+    PlaylistDetail, PlaylistPreview, ProviderSession, RadioSeed, SOUNDCLOUD, SavedArtist,
+    SearchPart, Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
 };
 use reqwest::header::ACCEPT;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -123,6 +123,7 @@ pub(crate) fn session(
         client: client.clone(),
         guest: catalog.features.get::<dyn GuestCatalog>(),
         radio: catalog.features.get::<dyn Radio>(),
+        collection_radio: catalog.features.get::<dyn CollectionRadio>(),
         catalog: catalog.api,
         removed: Mutex::default(),
         covers,
@@ -133,6 +134,7 @@ pub(crate) fn session(
                 .features
                 .with::<dyn music::features::PlaylistInsert>(api.clone())
                 .with_if::<dyn Radio>(api.0.guest.is_some(), || api.clone())
+                .with_if::<dyn CollectionRadio>(api.0.collection_radio.is_some(), || api.clone())
                 .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
                 .with::<dyn OutsideInPlaylists>(api.clone())
                 .with::<dyn PlaylistOrder>(api.clone())
@@ -221,6 +223,8 @@ struct Inner {
     client: ApiClient,
     guest: Option<Arc<dyn GuestCatalog>>,
     radio: Option<Arc<dyn Radio>>,
+    /// The catalogue's own collection radio, which knows only the catalogue's collections.
+    collection_radio: Option<Arc<dyn CollectionRadio>>,
     /// The public catalogue every read beyond the account's own playlists goes to. It is a guest
     /// client, so it is never handed the account's token or a Musicat playlist id.
     catalog: Arc<dyn MusicApi>,
@@ -1288,6 +1292,37 @@ impl Radio for AccountApi {
     }
 }
 
+/// The catalogue builds the radio of its own collections only. A SoundCloud set or profile, or
+/// one of the account's playlists, is refused here without a request, so the station blends it
+/// from its songs and the catalogue never sees an id it does not hold.
+#[async_trait]
+impl CollectionRadio for AccountApi {
+    fn seeds(&self) -> &'static [RadioSeed] {
+        self.0
+            .collection_radio
+            .as_ref()
+            .map_or(&[], |radio| radio.seeds())
+    }
+
+    async fn collection_radio(
+        &self,
+        seed: RadioSeed,
+        id: &str,
+        from: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>)> {
+        anyhow::ensure!(
+            catalog_collection(seed, id),
+            "the catalogue builds no radio from this collection"
+        );
+        self.0
+            .collection_radio
+            .as_ref()
+            .context("radio unavailable")?
+            .collection_radio(seed, id, from)
+            .await
+    }
+}
+
 /// Only public guest recordings have a remote fallback for a missing link.
 fn public_recording(kind: MediaKind, id: &str) -> bool {
     kind == MediaKind::Track
@@ -2071,6 +2106,16 @@ fn video_id(id: &str) -> bool {
 
 /// Older clients also stored SoundCloud user URNs in credits; return the canonical positive
 /// numeric spelling so artist links never carry leading zeroes the catalogue rejects.
+/// Whether the `seed` collection `id` is the catalogue's own, rather than a SoundCloud set or
+/// profile or one of the account's playlists.
+fn catalog_collection(seed: RadioSeed, id: &str) -> bool {
+    let held = match seed {
+        RadioSeed::Playlist => Held::read(id),
+        RadioSeed::Album | RadioSeed::Artist => Held::Catalog(id),
+    };
+    ItemId::read(id).soundcloud_id().is_none() && matches!(held, Held::Catalog(_))
+}
+
 fn soundcloud_artist(id: &str) -> Option<String> {
     let raw = id.strip_prefix("soundcloud:users:").unwrap_or(id);
     if !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -2189,6 +2234,17 @@ mod tests {
     }
 
     /// A video id in a SoundCloud row never falls through to the video catalogue.
+    #[test]
+    fn collection_radio_reaches_the_catalogue_only_for_its_own_collections() {
+        let set = ItemId::soundcloud("123");
+        for seed in [RadioSeed::Album, RadioSeed::Playlist, RadioSeed::Artist] {
+            assert!(!catalog_collection(seed, set.as_str()));
+            assert!(catalog_collection(seed, "VLPLabc"));
+        }
+        let own = "6f1c0c5e-8a5b-4a51-9b0e-2f6a1d2c3b4a";
+        assert!(!catalog_collection(RadioSeed::Playlist, own));
+    }
+
     #[test]
     fn recordings_play_only_under_their_own_service() {
         for raw in ["123", "soundcloud:tracks:123"] {
