@@ -11,9 +11,9 @@ const SOURCE: &str = lyrics::LRC_RED;
 const SEARCH: &str = "https://lrc.red/api/v1";
 const TRUST: u32 = 180;
 const AGENT: &str = concat!(
-    "sonora/",
+    "musicat/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora; team@sonorahq.org)"
+    " (https://github.com/vineyard-hq/musicat-desktop)"
 );
 
 /// The lrc.red catalogue of Apple Music lyrics. Its terms ask every client to name itself with a

@@ -1,4 +1,4 @@
-You decide whether a new Sonora issue has already been reported. Sonora is a native, familiar
+You decide whether a new Musicat issue has already been reported. Musicat is a native, familiar
 music streaming client written in Rust on GPUI, streaming from YouTube Music and SoundCloud,
 syncing Musicat playlists and libraries, playing local files, showing synced lyrics, on Linux,
 macOS and Windows.

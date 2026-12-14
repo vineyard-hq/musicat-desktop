@@ -27,7 +27,7 @@ const PLC: &str = "https://plc.directory";
 /// `.well-known/atproto-did`.
 const RESOLVER: &str = "https://public.api.bsky.app";
 /// The client half of `submissionClientAgent`, in the reverse DNS form the lexicon recommends.
-const CLIENT: &str = concat!("org.sonorahq.sonora/", env!("CARGO_PKG_VERSION"));
+const CLIENT: &str = concat!("network.vinn.musicat/", env!("CARGO_PKG_VERSION"));
 /// How long a handle's own host gets to answer before resolution falls back to the AppView.
 const WELL_KNOWN_WAIT: Duration = Duration::from_secs(5);
 /// How long any other teal.fm request may take, so a stalled PDS cannot hold a link or a write.
@@ -558,7 +558,7 @@ fn http() -> Result<&'static reqwest::Client> {
     .map_err(|error| anyhow!("cannot build the teal.fm http client: {error}"))
 }
 
-/// The `submissionClientAgent` string, `org.sonorahq.sonora/<version> (<os>)`.
+/// The `submissionClientAgent` string, `network.vinn.musicat/<version> (<os>)`.
 fn agent() -> String {
     format!("{CLIENT} ({})", std::env::consts::OS)
 }

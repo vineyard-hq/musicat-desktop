@@ -32,6 +32,19 @@ credential. See [Recover a saved sign-in](docs/ARCHITECTURE.md#recover-a-saved-s
 To reconnect, use a build that targets `https://api.musicat.studio`, remove any
 outdated `MUSICAT_API_URL` override and restart. Sign in through your browser if prompted.
 
+## Linux
+
+Musicat plays through ALSA, so on a desktop running a sound server it needs the ALSA plugin for
+that server:
+
+| Sound server | Package |
+| --- | --- |
+| PipeWire | `pipewire-alsa` |
+| PulseAudio | `pulseaudio-alsa` |
+
+Signing in to YouTube Music in a browser window needs `webkit2gtk-4.1`. Without it, paste your
+cookies instead.
+
 ## Contributing
 
 Read the [contributing guide](.github/CONTRIBUTING.md), then see the

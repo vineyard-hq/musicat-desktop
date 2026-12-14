@@ -332,8 +332,9 @@
           };
 
         in
-        # The flake ref picks the channel: `github:sonorahq/sonora/stable` is the latest release,
-        # `github:sonorahq/sonora/nightly` the nightly and `github:sonorahq/sonora` main.
+        # The flake ref picks the channel: `github:vineyard-hq/musicat-desktop/stable` is the latest
+        # release, `github:vineyard-hq/musicat-desktop/nightly` the nightly and
+        # `github:vineyard-hq/musicat-desktop` main.
         {
           inherit sonora;
           default = sonora;
