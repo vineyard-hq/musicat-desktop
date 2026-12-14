@@ -302,9 +302,9 @@ impl Client {
         body(response, limit).await
     }
 
-    /// Sends a GET to `url`, asking again a couple of times while SoundCloud answers that it is
-    /// busy. Only reads go through here, since asking twice must change nothing.
-    async fn read(&self, url: Url) -> Result<Response> {
+    /// Sends a GET to `url`, asking up to `attempts` times in all while SoundCloud answers that
+    /// it is busy. Only reads go through here, since asking twice must change nothing.
+    async fn read(&self, url: Url, attempts: u32) -> Result<Response> {
         let mut attempt = 1;
         loop {
             let response = self
@@ -318,7 +318,7 @@ impl Client {
                 response.status(),
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
             );
-            if !busy || attempt == BUSY_ATTEMPTS {
+            if !busy || attempt >= attempts {
                 return Ok(response);
             }
             let asked = response
@@ -331,15 +331,31 @@ impl Client {
         }
     }
 
+    /// Reads from the API, asking again briefly while SoundCloud is busy.
+    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.fetch(path, query, BUSY_ATTEMPTS).await
+    }
+
+    /// Reads from the API once, busy or not. Playback asks this way, since the stream above it
+    /// has a deadline of its own that a wait here would use up.
+    async fn get_once<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.fetch(path, query, 1).await
+    }
+
     /// Pagination and media locators can be absolute URLs. Only the API host receives
     /// application parameters. Never propagate an obsolete client id from a next_href.
-    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+    async fn fetch<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        attempts: u32,
+    ) -> Result<T> {
         let url = api_request_url(path, query)?;
         let mut id = self.application(None).await?;
         for attempt in 0..2 {
             let mut request = url.clone();
             request.query_pairs_mut().append_pair("client_id", &id);
-            let response = self.read(request).await?;
+            let response = self.read(request, attempts).await?;
             let status = response.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 self.application.refused(&id, url.as_str());

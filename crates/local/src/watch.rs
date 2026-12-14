@@ -107,8 +107,9 @@ fn matters(event: &Event) -> bool {
     );
     changes
         && event.paths.iter().any(|path| {
-            let scanned = read_by_scan(path)
-                || (!hidden(path) && (path.is_dir() || (leaves && !path.exists())));
+            // a scan walks into a hidden folder too, so any folder counts
+            let scanned =
+                read_by_scan(path) || path.is_dir() || (!hidden(path) && leaves && !path.exists());
             scanned && !is_own_write(path)
         })
 }
