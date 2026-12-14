@@ -117,6 +117,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Undoing a move, moving a song, quitting or signing out no longer loses or brings back playlist songs, and liked songs and new or deleted playlists stay put while the library refreshes.
 - Saving the tags of a local file no longer risks emptying it if the computer loses power right after, except for a file with several hard links or one another account owns.
 - Seeking a paused song before it finishes loading no longer leaves the player stuck loading.
+- Stopping, skipping or seeking just as one SoundCloud song runs into the next takes effect at once instead of waiting for the next song to open.
+- Seeking at the moment a song ends moves the next song and no longer reports a jump in the song that ended.
 - Starting an album or playlist that cannot play now leaves the current song and queue alone.
 - Removing a song from the queue no longer drops a replayed song from the order shuffle returns to.
 - SoundCloud songs start sooner, sets with many removed songs still open, and seeking in a SoundCloud song no longer stops it with an error.

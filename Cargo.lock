@@ -2011,6 +2011,7 @@ version = "0.52.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "futures",
  "log",
  "music",
