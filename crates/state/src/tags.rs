@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui::{App, Context, Entity, SharedString, Task};
-use music::features::TagEditing;
+use music::features::{PartialAlbumDate, TagEditing};
 use music::{ScanDepth, Track, TrackId, TrackTags};
 
-use crate::{AppSettings, Io, Library, Outcome, Session, Shelf, Target, Toasts, join};
+use crate::{AppSettings, Io, Library, Outcome, Session, Shelf, Target, Toast, Toasts, join};
 
 pub enum TagState {
     Loading,
@@ -125,17 +125,27 @@ impl Tags {
 
             this.update(cx, |this, cx| {
                 this.saving = false;
-                match written {
-                    Ok(()) => {
+                // Files that took a new date before a save failed changed on disk all the same,
+                // so the library reads them again just as it does after a save.
+                let partial = written
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<PartialAlbumDate>().copied());
+                if has_local_folder && (written.is_ok() || partial.is_some()) {
+                    library.update(cx, |library, cx| library.rescan_local(ScanDepth::Quick, cx));
+                }
+                match (written, partial) {
+                    (Ok(()), _) => {
                         this.track = None;
-                        if has_local_folder {
-                            library.update(cx, |library, cx| {
-                                library.rescan_local(ScanDepth::Quick, cx)
-                            });
-                        }
                         Toasts::linked(Outcome::Done, "toast-tags-saved", name, target, cx);
                     }
-                    Err(error) => {
+                    (Err(error), Some(partial)) => {
+                        log::warn!("tags: cannot save the tags: {error:#}");
+                        let toast = Toast::new(Outcome::Failed, "toast-tags-album-partly-dated")
+                            .count(partial.dated);
+                        Toasts::post(toast, cx);
+                    }
+                    (Err(error), None) => {
                         log::warn!("tags: cannot save the tags: {error:#}");
                         Toasts::show(Outcome::Failed, "toast-tags-failed", cx);
                     }

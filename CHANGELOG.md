@@ -115,6 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Undoing a move, moving a song, quitting or signing out no longer loses or brings back playlist songs, and liked songs and new or deleted playlists stay put while the library refreshes.
 - Saving the tags of a local file no longer risks emptying it if the computer loses power right after, except for a file with several hard links or one another account owns.
+- When a new year for a local album saves to only some of its songs, Musicat says how many changed and the library shows their new year.
 - Seeking a paused song before it finishes loading no longer leaves the player stuck loading.
 - Starting an album or playlist that cannot play now leaves the current song and queue alone.
 - Removing a song from the queue no longer drops a replayed song from the order shuffle returns to.

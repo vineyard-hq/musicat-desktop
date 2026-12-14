@@ -9,8 +9,8 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use music::cover::{self, CoverLimits};
 use music::features::{
-    DurablePlaylistTracks, FileDeletion, PlaylistCovers, PlaylistFiles, PlaylistMigrations,
-    PlaylistOrder, TagEditing,
+    DurablePlaylistTracks, FileDeletion, PartialAlbumDate, PlaylistCovers, PlaylistFiles,
+    PlaylistMigrations, PlaylistOrder, TagEditing,
 };
 use music::order;
 use music::{
@@ -1729,8 +1729,7 @@ fn save_tags(
     }
     // the person's other files changed, so the error says so rather than look like nothing did
     if dated > 0 {
-        saved = saved
-            .with_context(|| format!("{dated} other files of the album already took the new date"));
+        saved = saved.context(PartialAlbumDate { dated });
     }
     // A file whose tags changed may keep its own time with `keep_dates`, so the next scan
     // would trust the old tags. Dropping the rows of every file written, even when a later
@@ -2902,5 +2901,31 @@ mod tests {
         assert!(second.insert_track(&mix, &b).await.unwrap());
         assert_eq!(second.store.tracks(&mix).unwrap(), ["local:a", "local:b"]);
         assert!(!third.insert_track(&mix, &b).await.unwrap());
+    }
+
+    #[test]
+    fn a_date_save_that_fails_part_way_names_the_files_already_dated() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let edited = dir.join("a.flac");
+        let sibling = dir.join("b.flac");
+        tags::tests::flac(&edited, &["TITLE=A", "DATE=2000"]);
+        tags::tests::flac(&sibling, &["TITLE=B", "DATE=2000"]);
+        let index = Index::new(storage::Cache::at(dir.join("cache.sqlite")));
+        let mut updated = tags::read(&edited).unwrap();
+        updated.title = "Renamed".to_owned();
+        updated.date = "2001".to_owned();
+
+        // the album's last file went missing after the scan, so the save stops there
+        let album = vec![edited.clone(), sibling.clone(), dir.join("gone.flac")];
+        let error = save_tags(&edited, album, &updated, false, &index).unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<PartialAlbumDate>(),
+            Some(&PartialAlbumDate { dated: 1 })
+        );
+        assert_eq!(tags::read(&sibling).unwrap().date, "2001");
+        let kept = tags::read(&edited).unwrap();
+        assert_eq!((kept.title.as_str(), kept.date.as_str()), ("A", "2000"));
     }
 }
