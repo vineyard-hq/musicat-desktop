@@ -14,6 +14,7 @@ sound.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 rodio.workspace = true
 
 [lints]
