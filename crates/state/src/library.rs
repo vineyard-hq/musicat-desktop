@@ -593,7 +593,8 @@ async fn ensure_destination(
 #[derive(Debug)]
 struct DestinationWrite {
     playlist: ItemId,
-    track: TrackId,
+    /// The moved track and every held row of its recording, by their own ids.
+    tracks: Vec<TrackId>,
 }
 
 impl std::fmt::Display for DestinationWrite {
@@ -608,7 +609,7 @@ impl DestinationWrite {
     fn reconcile(
         error: anyhow::Error,
         playlist: &ItemId,
-        track: &TrackId,
+        tracks: &[TrackId],
         acknowledged: bool,
     ) -> anyhow::Error {
         // Failed verification after removing the source can leave this as the only copy.
@@ -618,7 +619,7 @@ impl DestinationWrite {
         if acknowledged || unrecovered || error.is::<music::UnconfirmedPlaylistWrite>() {
             return error.context(Self {
                 playlist: playlist.clone(),
-                track: track.clone(),
+                tracks: tracks.to_vec(),
             });
         }
         error
@@ -628,17 +629,17 @@ impl DestinationWrite {
 /// A destination read alone does not supersede a pending removal if the source rejects the move.
 async fn transfer_song(
     playlist: &ItemId,
-    track: &TrackId,
+    tracks: &[TrackId],
     destination: impl Future<Output = anyhow::Result<bool>>,
     remove_source: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<bool> {
-    let failed_add = |error| DestinationWrite::reconcile(error, playlist, track, false);
+    let failed_add = |error| DestinationWrite::reconcile(error, playlist, tracks, false);
     let present = destination.await.map_err(failed_add)?;
     if let Err(error) = remove_source.await {
         // A lost source reply can mean the destination is now the only copy.
         // Only a definite rejection may leave a pre-existing copy queued for deletion.
         return Err(
-            DestinationWrite::reconcile(error, playlist, track, !present)
+            DestinationWrite::reconcile(error, playlist, tracks, !present)
                 .context(PartialPlaylistMove),
         );
     }
@@ -6014,8 +6015,8 @@ impl Library {
             &self.recordings(Shelf::of(&playlist_id), cx),
         );
         let restore = !readded.is_empty();
-        let guarded = readded.first().unwrap_or(&track_id).clone();
         let cancelled: Vec<TrackId> = std::iter::once(track_id.clone()).chain(readded).collect();
+        let protected = cancelled.clone();
         // The provider takes out every copy, so an Undo must not touch a track already there.
         let held = self.holds(&playlist_id, &track_id) == Some(true);
         let (origin, liked) = match leaving {
@@ -6088,7 +6089,7 @@ impl Library {
                     )
                     .await
                 };
-                let mut present = transfer_song(&target, &guarded, ensure(), async {
+                let mut present = transfer_song(&target, &protected, ensure(), async {
                     if let Some(from) = &from {
                         let removed = client
                             .remove_track_from_playlist(from.as_str(), &track_text)
@@ -6139,7 +6140,7 @@ impl Library {
                     })
                     .await
                     .map_err(|error| {
-                        DestinationWrite::reconcile(error, &target, &guarded, false)
+                        DestinationWrite::reconcile(error, &target, &protected, false)
                     })?;
                 }
                 Ok(match present {
@@ -8355,7 +8356,7 @@ impl Library {
                             }
                             // Protect the destination independently of the source outcome.
                             let protected = if let Some(added) = moved {
-                                Some((&added.playlist, std::slice::from_ref(&added.track)))
+                                Some((&added.playlist, added.tracks.as_slice()))
                             } else if let Some(added) =
                                 error.downcast_ref::<music::PartialAddition>()
                                 && let [id] = invalidated.as_slice()
@@ -10349,13 +10350,16 @@ mod tests {
         let error = back.failed(lost(), &super::Recordings::default());
         let protected = &error.downcast_ref::<super::Readds>().unwrap().append;
         assert_eq!(protected, std::slice::from_ref(&a));
-        let error = super::transfer_song(&id, &a, async { Err(lost()) }, async {
-            panic!("source must remain untouched")
-        })
+        let error = super::transfer_song(
+            &id,
+            std::slice::from_ref(&a),
+            async { Err(lost()) },
+            async { panic!("source must remain untouched") },
+        )
         .await
         .unwrap_err();
         let moved = error.downcast_ref::<super::DestinationWrite>().unwrap();
-        for rows in [protected.as_slice(), std::slice::from_ref(&moved.track)] {
+        for rows in [protected.as_slice(), moved.tracks.as_slice()] {
             let mut queue = HeldQueue::default();
             queue.hold(id.clone(), None, 1, vec![a.clone(), b.clone()], |_| false);
             queue.take_back_tracks(&id, 1, rows, queue.next, |_| false);
@@ -10376,7 +10380,8 @@ mod tests {
             .await
             .unwrap_err();
             // A destination that was present before the move needed no acknowledged add.
-            let error = super::DestinationWrite::reconcile(error, &id, &a, false);
+            let error =
+                super::DestinationWrite::reconcile(error, &id, std::slice::from_ref(&a), false);
             assert_eq!(error.is::<super::DestinationWrite>(), !restored);
             assert_eq!(
                 error
@@ -10398,7 +10403,7 @@ mod tests {
             let before = queue.next;
             let error = super::transfer_song(
                 &id,
-                &a,
+                std::slice::from_ref(&a),
                 super::ensure_destination(true, async { Ok(present) }, async { Ok(()) }),
                 async {
                     if lost {
@@ -10412,13 +10417,7 @@ mod tests {
             .await
             .unwrap_err();
             if let Some(added) = error.downcast_ref::<super::DestinationWrite>() {
-                queue.take_back_tracks(
-                    &added.playlist,
-                    1,
-                    std::slice::from_ref(&added.track),
-                    before,
-                    |_| false,
-                );
+                queue.take_back_tracks(&added.playlist, 1, &added.tracks, before, |_| false);
             }
             let writing = queue.start_next_waiting().unwrap();
             let expected = if present && !lost {
@@ -11769,7 +11768,7 @@ mod tests {
         let mut removed_called = false;
         let err = super::transfer_song(
             &playlist,
-            &track,
+            std::slice::from_ref(&track),
             async { anyhow::bail!("add refused") },
             async {
                 removed_called = true;
@@ -11782,9 +11781,12 @@ mod tests {
         assert!(!err.is::<PartialPlaylistMove>());
 
         // A missing source must never be mistaken for a deleted destination.
-        let err = super::transfer_song(&playlist, &track, async { Ok(false) }, async {
-            Err(anyhow::Error::new(music::Gone))
-        })
+        let err = super::transfer_song(
+            &playlist,
+            std::slice::from_ref(&track),
+            async { Ok(false) },
+            async { Err(anyhow::Error::new(music::Gone)) },
+        )
         .await
         .unwrap_err();
         assert!(err.is::<PartialPlaylistMove>());
@@ -11793,14 +11795,24 @@ mod tests {
 
         // Normal success preserves whether the destination already held the song for Undo.
         assert!(
-            !super::transfer_song(&playlist, &track, async { Ok(false) }, async { Ok(()) })
-                .await
-                .unwrap()
+            !super::transfer_song(
+                &playlist,
+                std::slice::from_ref(&track),
+                async { Ok(false) },
+                async { Ok(()) }
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            super::transfer_song(&playlist, &track, async { Ok(true) }, async { Ok(()) })
-                .await
-                .unwrap()
+            super::transfer_song(
+                &playlist,
+                std::slice::from_ref(&track),
+                async { Ok(true) },
+                async { Ok(()) }
+            )
+            .await
+            .unwrap()
         );
     }
 }
