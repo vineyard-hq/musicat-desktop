@@ -395,6 +395,9 @@ pub struct Imports {
     /// The batches whose loading toast still says they wait for another import, which turns
     /// into the started toast as their first playlist's run begins.
     queued_toasts: HashSet<String>,
+    /// The cards' covers of the playlists imports made this session, kept once their import
+    /// ended, by playlist, for [`Imports::cover`].
+    lent: HashMap<ItemId, String>,
     /// The jobs of an import being saved, shown to the library before they are taken on.
     starting: Vec<Job>,
 }
@@ -450,6 +453,7 @@ impl Imports {
             review: review::Review::default(),
             toasts: HashMap::new(),
             queued_toasts: HashSet::new(),
+            lent: HashMap::new(),
             starting: Vec::new(),
         };
         imports.load(cx);
@@ -524,6 +528,20 @@ impl Imports {
                 progress: job.progress(waiting || self.waiting),
             })
             .collect()
+    }
+
+    /// The cover the card showed for the list a new playlist `playlist` was imported from, for
+    /// its tile to keep while the library has no cover of its own for it, so the cover the
+    /// arriving tile showed does not go when the library lists the playlist or the import ends.
+    /// `None` for any playlist an import of this session did not make.
+    pub fn cover(&self, playlist: &ItemId) -> Option<&str> {
+        self.starting
+            .iter()
+            .chain(&self.jobs)
+            .filter(|job| !job.refresh && !job.revisit)
+            .find(|job| ItemId::provider(&job.playlist) == *playlist)
+            .and_then(|job| job.artwork.as_deref())
+            .or_else(|| self.lent.get(playlist).map(String::as_str))
     }
 
     /// Takes the text of the dialog's link field, which the view hands over on every change.
@@ -898,6 +916,7 @@ impl Imports {
     /// failure that says so, and goes on with the next. A playlist not made yet is not theirs
     /// to delete, so its job goes on.
     fn gone(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
+        self.lent.remove(playlist);
         let Some(index) = self
             .jobs
             .iter()
@@ -935,6 +954,7 @@ impl Imports {
             self.retries = Retries::default();
         }
         self.keep(&job, cx);
+        self.lend(&job);
         self.say_ended_now(&job, ended_toast(&job), cx);
         self.run(cx);
         cx.notify();
@@ -1115,6 +1135,7 @@ impl Imports {
         self.review = review::Review::default();
         self.toasts.clear();
         self.queued_toasts.clear();
+        self.lent.clear();
         self.starting.clear();
         cx.notify();
     }
@@ -1220,6 +1241,7 @@ impl Imports {
                 let toast = self.offer_review(ended_toast(&job), &job, cx);
                 self.say_ended(&job, toast, cx);
             }
+            self.lend(&job);
             if job.created {
                 self.changed(&job.playlist, false, cx);
                 self.review_again(&job.playlist, cx);
@@ -1231,6 +1253,19 @@ impl Imports {
             }
         }
         self.run(cx);
+    }
+
+    /// Keeps the card's cover of a new playlist `job` made for [`Imports::cover`] once the job
+    /// is over.
+    fn lend(&mut self, job: &Job) {
+        if job.created
+            && !job.refresh
+            && !job.revisit
+            && let Some(artwork) = &job.artwork
+        {
+            self.lent
+                .insert(ItemId::provider(&job.playlist), artwork.clone());
+        }
     }
 
     /// Turns the loading toast of `job`'s import from waiting for another import into the
