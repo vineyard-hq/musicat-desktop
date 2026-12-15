@@ -578,10 +578,10 @@ impl ToastStack {
                 .inert()
                 .on_dismiss(|_, _, _| {})
                 .when_some(toast.cancel.clone(), |card, cancel| {
-                    card.cancel(i18n::lookup(&cancel.key, None), |_, _, _| {})
+                    card.cancel(i18n::lookup(&cancel.key, Some(&args)), |_, _, _| {})
                 })
                 .when_some(toast.action.clone(), |card, action| {
-                    card.action(i18n::lookup(&action.key, None), |_, _, _| {})
+                    card.action(i18n::lookup(&action.key, Some(&args)), |_, _, _| {})
                 });
         }
 
@@ -601,15 +601,18 @@ impl ToastStack {
         let card = match toast.cancel.clone() {
             Some(cancel) => {
                 let toasts = toasts.clone();
-                card.cancel(i18n::lookup(&cancel.key, None), move |_, _, cx| {
+                card.cancel(i18n::lookup(&cancel.key, Some(&args)), move |_, _, cx| {
                     cancel.run(cx);
+                    if let Some(target) = cancel.target.clone() {
+                        navigate(destination(target), cx);
+                    }
                     toasts.update(cx, |this, cx| this.dismiss(id, cx));
                 })
             }
             None => card,
         };
         match toast.action.clone() {
-            Some(action) => card.action(i18n::lookup(&action.key, None), move |_, _, cx| {
+            Some(action) => card.action(i18n::lookup(&action.key, Some(&args)), move |_, _, cx| {
                 action.run(cx);
                 match action.target.clone() {
                     Some(Target::Search(query)) => {
