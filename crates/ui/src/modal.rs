@@ -844,7 +844,7 @@ fn settle(opener: Option<FocusHandle>, owned: bool, window: &mut Window, cx: &mu
             }
             let behind = opener
                 .filter(|opener| !scope.contains(opener, window))
-                .or(placed.filter(|placed| !scope.contains(placed, window)));
+                .or_else(|| placed.filter(|placed| !scope.contains(placed, window)));
             let open = open.read(cx);
             let saved = open
                 .opener
