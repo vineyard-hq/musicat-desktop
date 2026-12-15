@@ -222,6 +222,9 @@ pub struct Root {
     /// this rather than an offset the page could not reach yet, so the restore picks up again
     /// once the page comes back.
     restore_target: Option<RestoreTarget>,
+    /// The history visit of the move handled last. Several moves in one update reach the root
+    /// one by one, so the trail's own current visit may already be a later one.
+    visit: Visit,
     /// The visit the workspace page on show was last shown for. A move that brings the same
     /// page back for this visit picks a restore back up, and one for another visit puts the page
     /// exactly where that visit left it.
@@ -317,6 +320,7 @@ impl Root {
                 true => Scroll::At(navigation.read(cx).spot(*visit)),
                 false => Scroll::Top,
             };
+            this.visit = *visit;
             this.transition_to(destination.clone(), scroll, cx);
         })
         .detach();
@@ -483,6 +487,7 @@ impl Root {
             navigation_transition: None,
             restoring: None,
             restore_target: None,
+            visit: router::trail(cx).read(cx).visit(),
             page_visit: None,
             shell_entrance: None,
             shell_zoom: None,
@@ -1293,7 +1298,7 @@ impl Root {
         // the page may be cached, and a placement that lands at once has no tick to redraw it
         App::notify(cx, view);
         let nudges = bar.read(cx).nudges();
-        let visit = router::trail(cx).read(cx).visit();
+        let visit = self.visit;
         self.restore_target = Some(RestoreTarget {
             visit,
             bar: bar.entity_id(),
@@ -1310,7 +1315,7 @@ impl Root {
                     // only while the same visit shows the page through the same scrollbar, which
                     // a switch between Library's list and grid changes
                     let shown = this.page_bar(&page, cx).map(|(shown, _)| shown.entity_id());
-                    if router::trail(cx).read(cx).visit() != visit
+                    if this.visit != visit
                         || this.screens.beneath.as_ref() != Some(&page)
                         || shown != Some(bar.entity_id())
                     {
@@ -1357,7 +1362,7 @@ impl Root {
     /// restore back up, if the page stands short of its offset. Any other visit of the same page
     /// takes it exactly to that visit's offset, up or down.
     fn come_back(&mut self, page: &Destination, scroll: Scroll, cx: &mut Context<Self>) {
-        let visit = router::trail(cx).read(cx).visit();
+        let visit = self.visit;
         let same = self.page_visit.replace(visit) == Some(visit);
         let Scroll::At(spot) = scroll else {
             return;
@@ -1676,7 +1681,7 @@ impl Root {
         match (moved, scroll) {
             (true, scroll) => {
                 // a history move straight into settings lays out a page of another visit
-                self.page_visit = (!settings).then(|| router::trail(cx).read(cx).visit());
+                self.page_visit = (!settings).then_some(self.visit);
                 if let Scroll::At(spot) = scroll
                     && let Some((bar, _)) = self.page_bar(&page_shown, cx)
                     && fits(spot, &bar)
