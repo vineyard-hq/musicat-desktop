@@ -107,7 +107,50 @@ enum Intent {
     Pause,
 }
 
+/// What follows a track that failed to load or reopen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterFailure {
+    /// The listener paused: the track and its place are kept, and play asks for it again.
+    Keep,
+    /// Too many failed in a row: the next track is held paused.
+    HoldNext,
+    /// Repeat one: the same track again.
+    Again,
+    /// The queue moves on and plays.
+    Advance,
+}
+
 impl Intent {
+    /// Whether playback may start, carry on or move to another track without the listener
+    /// asking. Only their latest word counts: nothing starts while it is pause, whatever the
+    /// engine still reports. Every automatic start in `Playback` asks this.
+    fn sounds(self) -> bool {
+        self == Self::Play
+    }
+
+    /// Whether a track whose engine is rebuilt, as after a change of output or a reconnect,
+    /// plays on the new one. `None` is a track that failed, which is not reloaded.
+    fn carries(self, state: &PlaybackState) -> Option<bool> {
+        match state {
+            PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Paused => {
+                Some(self.sounds())
+            }
+            PlaybackState::Idle => Some(false),
+            PlaybackState::Failed(_) => None,
+        }
+    }
+
+    /// What follows a track that failed to load or reopen, after `exhausted` says too many have
+    /// failed in a row.
+    fn after_failure(self, exhausted: bool, repeat: Repeat) -> AfterFailure {
+        match (self.sounds(), exhausted, repeat) {
+            (false, _, _) => AfterFailure::Keep,
+            (true, true, _) => AfterFailure::HoldNext,
+            (true, false, Repeat::One) => AfterFailure::Again,
+            (true, false, _) => AfterFailure::Advance,
+        }
+    }
+
     /// While a file check holds the load, the engine cannot yet reflect the latest press.
     fn overtakes(self, reported: Self, deferred: bool, elapsed: Option<Duration>) -> bool {
         self != reported && (deferred || elapsed.is_some_and(|age| age < ECHO_WINDOW))
@@ -2467,7 +2510,7 @@ impl Playback {
                 if this.is_track_pending(&track) {
                     return this.wait_for_file(id, at, cx);
                 }
-                if this.intent == Intent::Pause {
+                if !this.intent.sounds() {
                     this.seek_target = None;
                     return this.hold(at, cx);
                 }
@@ -2670,7 +2713,7 @@ impl Playback {
                     // during the gap so the deferred load opens the decoder paused.
                     let intent = this.intent;
                     this.follow_queue(Start::Segue, cx);
-                    if intent == Intent::Pause && this.track.is_some() {
+                    if !intent.sounds() && this.track.is_some() {
                         this.intent = Intent::Pause;
                     }
                 } else if this.topping.is_none() && this.classification.is_none() {
@@ -2843,7 +2886,7 @@ impl Playback {
             .update(cx, |queue, cx| queue.insert(tracks, origin, placement, cx));
         // a queue that ended while the start waited plays the song queued in its place, which
         // then counts as started so a caller does not skip past it
-        if called_off && self.intent == Intent::Play {
+        if called_off && self.intent.sounds() {
             let current = |this: &Self, cx: &App| {
                 this.queue
                     .read(cx)
@@ -4376,7 +4419,7 @@ impl Playback {
             return;
         }
         let waiting = self.track.is_none()
-            && self.intent == Intent::Play
+            && self.intent.sounds()
             && self.deferred_advance.as_ref().is_some_and(|deferred| {
                 deferred.matches(self.starts, self.queue.read(cx).uid(QueuePosition::Current))
             });
@@ -4397,7 +4440,7 @@ impl Playback {
         {
             let selected = self.track.as_ref().and_then(|track| track.id.as_ref()) == Some(id);
             self.deferred_load = None;
-            if selected && self.intent == Intent::Play {
+            if selected && self.intent.sounds() {
                 self.reload_and_seek(self.position, cx);
             }
         }
@@ -4742,7 +4785,7 @@ impl Playback {
     fn follow_station(&mut self, cx: &mut Context<Self>) {
         let intent = self.intent;
         self.follow_queue(Start::Segue, cx);
-        if intent == Intent::Pause && self.track.is_some() {
+        if !intent.sounds() && self.track.is_some() {
             self.intent = Intent::Pause;
         }
     }
@@ -5798,7 +5841,7 @@ impl Playback {
             return;
         }
         self.deferred_load = None;
-        if self.intent == Intent::Play {
+        if self.intent.sounds() {
             self.reload_and_seek(self.position, cx);
         }
     }
@@ -5859,6 +5902,7 @@ impl Playback {
         // read blocked on the network can hold up. The pause it reports puts it where it stopped.
         if self.clock_runs() {
             let at = self.live_position();
+            self.position = at;
             self.clock.reset(at, false);
         }
         self.intent = Intent::Pause;
@@ -6019,7 +6063,7 @@ impl Playback {
     }
 
     /// Moves to `position`. While playing, the clock parks there until the engine reports
-    /// audio from it. SoundCloud can interrupt an older seek immediately. A restored track
+    /// audio from it. An engine whose seeks interrupt one another takes a newer one at once. A restored track
     /// not yet held by the engine only moves its resume point.
     pub fn seek(&mut self, position: Duration, cx: &mut Context<Self>) {
         if !self.local {
@@ -6085,13 +6129,11 @@ impl Playback {
         cx.notify();
     }
 
-    /// A blocked SoundCloud segment must never hold a newer scrub behind it.
+    /// A seek blocked on the network must never hold a newer scrub behind it, on an engine
+    /// whose seeks can interrupt one another.
     fn interruptible_seek(&self) -> bool {
-        self.track
-            .as_ref()
-            .and_then(|track| track.id.as_ref())
-            .and_then(TrackId::service)
-            == Some(music::SOUNDCLOUD)
+        self.active_engine()
+            .is_some_and(|engine| engine.interrupts_seeks())
     }
 
     fn send_seek(&self, position: Duration) {
@@ -6208,7 +6250,7 @@ impl Playback {
     /// Whether the shown position moves on its own: the engine is playing and no pause has been
     /// pressed since that it has yet to answer.
     fn clock_runs(&self) -> bool {
-        self.state == PlaybackState::Playing && self.intent == Intent::Play
+        self.state == PlaybackState::Playing && self.intent.sounds()
     }
 
     pub fn track(&self) -> Option<&Track> {
@@ -6774,13 +6816,7 @@ impl Playback {
         // a play the engine has yet to confirm, as when the output it woke had to reopen,
         // still plays on the new one, and a pause it has yet to confirm, as while a read blocks
         // on the network, stays paused on it
-        let playing = match self.state {
-            PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Paused => {
-                Some(self.intent == Intent::Play)
-            }
-            PlaybackState::Idle => Some(false),
-            PlaybackState::Failed(_) => None,
-        };
+        let playing = self.intent.carries(&self.state);
         // the engine holds a paused track where it stood as it starts, as it does a restored one
         // whatever the engine held is gone or about to be, so play goes through the gated load
         // at `resume_at` until a new hold says otherwise
@@ -6835,11 +6871,13 @@ impl Playback {
     /// Moves playback onto a fresh engine, as after a reconnect, and resumes where it was if it
     /// was playing, loading to play, or waiting to.
     fn rebind(&mut self, playback: Arc<dyn PlaybackFactory>, cx: &mut Context<Self>) {
-        // a pause the engine has yet to confirm stays paused on the new engine
-        let resume = match self.state {
-            PlaybackState::Playing | PlaybackState::Loading => self.intent == Intent::Play,
-            _ => false,
-        } || self.awaiting_reconnect;
+        // a reconnect was asked for by a track that was loading; a pause pressed since, or one
+        // the engine has yet to confirm, stays paused on the new engine
+        let state = match self.awaiting_reconnect {
+            true => PlaybackState::Loading,
+            false => self.state.clone(),
+        };
+        let resume = self.intent.carries(&state) == Some(true);
         self.awaiting_reconnect = false;
         let at = self.live_position();
         self.task = None;
@@ -6947,7 +6985,7 @@ impl Playback {
                 self.halt();
                 self.wait_for_file(id.clone(), self.position, cx);
             } else {
-                let playing = self.intent == Intent::Play
+                let playing = self.intent.sounds()
                     && matches!(self.state, PlaybackState::Playing | PlaybackState::Loading);
                 self.intent = match playing {
                     true => Intent::Play,
@@ -7165,8 +7203,7 @@ impl Playback {
                 }
             }
             // an end already on its way when the listener stopped the station moves nowhere
-            BackendEvent::Ended { .. }
-                if self.listen_mode().live() && self.intent == Intent::Pause => {}
+            BackendEvent::Ended { .. } if self.listen_mode().live() && !self.intent.sounds() => {}
             BackendEvent::Ended { .. } if self.dropped_live() => {
                 let Some(station) = self.track.clone() else {
                     return;
@@ -7207,6 +7244,14 @@ impl Playback {
             {
                 self.state = PlaybackState::Loading;
                 log::warn!("playback: the provider went stale, waiting for a reconnect");
+            }
+            // a listener who paused keeps the track where it was asked for, and play asks again
+            BackendEvent::Unavailable { .. }
+                if self.track.is_some()
+                    && self.intent.after_failure(false, self.repeat) == AfterFailure::Keep =>
+            {
+                log::warn!("playback: the track failed while paused, waiting for play");
+                self.hold(self.position, cx);
             }
             BackendEvent::Unavailable { timed_out, .. } => {
                 let failed = self.track.take();
@@ -7260,10 +7305,10 @@ impl Playback {
                     }
                 }
                 cx.emit(PlaybackEvent::EndedPlayback);
-                match (exhausted || self.intent == Intent::Pause, self.repeat) {
-                    (true, _) => self.hold_next(cx),
-                    (false, Repeat::One) => self.segue_queue(cx),
-                    (false, _) => self.advance(failed, cx),
+                match self.intent.after_failure(exhausted, self.repeat) {
+                    AfterFailure::Keep | AfterFailure::HoldNext => self.hold_next(cx),
+                    AfterFailure::Again => self.segue_queue(cx),
+                    AfterFailure::Advance => self.advance(failed, cx),
                 }
             }
             BackendEvent::Gated => {
@@ -7423,7 +7468,7 @@ impl Playback {
             .to_owned();
         let at = self.position;
         self.throttles = self.throttles.saturating_add(1);
-        if self.intent == Intent::Pause {
+        if !self.intent.sounds() {
             return self.hold(at, cx);
         }
         if self.throttles > THROTTLE_LIMIT {
@@ -8371,16 +8416,17 @@ mod tests {
     use music::{ItemId, Track, TrackId};
 
     use super::{
-        AdvanceStep, BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME, DeferredAdvance,
-        DeletionOwner, Intent, Lane, LibraryEvent, LiveClock, LoadRejection, MuteMemory, Origin,
-        PendingDeletions, PlaybackState, PlaylistInvalidation, QueuePick, QueuePosition, Refusal,
-        Repeat, Sought, StartRejection, SwitchedOff, Unreachable, VOLUME_STEP, Warm,
-        automatic_advance_step, begin_action, check_load_gate, check_ordered_start, check_start,
-        collection_opener, deletion_owner_on_queue_empty, deletion_owner_on_sign_in,
-        deletion_owner_on_sign_out, drop_withheld, gain, invalidate_playlist_reads, is_withheld,
-        may_request, partition_dropped_songs, playlist_enqueue_stale, queue_pick,
-        reloads_after_retune, reloads_without, request_pending_play, resolve_collection_source,
-        seek_target, switched_off, unavailable_toast, volume_after,
+        AdvanceStep, AfterFailure, BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME,
+        DeferredAdvance, DeletionOwner, Intent, Lane, LibraryEvent, LiveClock, LoadRejection,
+        MuteMemory, Origin, PendingDeletions, PlaybackState, PlaylistInvalidation, QueuePick,
+        QueuePosition, Refusal, Repeat, Sought, StartRejection, SwitchedOff, Unreachable,
+        VOLUME_STEP, Warm, automatic_advance_step, begin_action, check_load_gate,
+        check_ordered_start, check_start, collection_opener, deletion_owner_on_queue_empty,
+        deletion_owner_on_sign_in, deletion_owner_on_sign_out, drop_withheld, gain,
+        invalidate_playlist_reads, is_withheld, may_request, partition_dropped_songs,
+        playlist_enqueue_stale, queue_pick, reloads_after_retune, reloads_without,
+        request_pending_play, resolve_collection_source, seek_target, switched_off,
+        unavailable_toast, volume_after,
     };
 
     #[test]
@@ -9838,6 +9884,49 @@ mod tests {
             .find(|track| !pending.is_track_pending(&owner, track));
         assert_eq!(landed.as_ref().map(|t| t.name.as_str()), Some("earlier"));
         assert_eq!(order.current().map(|t| t.name.as_str()), Some("earlier"));
+    }
+
+    /// Nothing starts or moves on by itself while the listener's latest word is pause: an engine
+    /// rebuilt under a pause it has yet to confirm stays paused, as does one rebuilt after a
+    /// reconnect, and a track that fails while paused is kept rather than passed over.
+    #[test]
+    fn nothing_starts_or_moves_on_while_the_listener_paused() {
+        let live = [
+            PlaybackState::Playing,
+            PlaybackState::Loading,
+            PlaybackState::Paused,
+        ];
+        for state in &live {
+            assert_eq!(Intent::Pause.carries(state), Some(false), "{state:?}");
+            assert_eq!(Intent::Play.carries(state), Some(true), "{state:?}");
+        }
+        for intent in [Intent::Play, Intent::Pause] {
+            assert_eq!(intent.carries(&PlaybackState::Idle), Some(false));
+            assert_eq!(intent.carries(&PlaybackState::Failed("gone".into())), None);
+        }
+
+        for exhausted in [false, true] {
+            for repeat in [Repeat::Off, Repeat::All, Repeat::One] {
+                assert_eq!(
+                    Intent::Pause.after_failure(exhausted, repeat),
+                    AfterFailure::Keep
+                );
+            }
+        }
+        assert_eq!(
+            Intent::Play.after_failure(true, Repeat::One),
+            AfterFailure::HoldNext
+        );
+        assert_eq!(
+            Intent::Play.after_failure(false, Repeat::One),
+            AfterFailure::Again
+        );
+        assert_eq!(
+            Intent::Play.after_failure(false, Repeat::All),
+            AfterFailure::Advance
+        );
+        assert!(Intent::Play.sounds());
+        assert!(!Intent::Pause.sounds());
     }
 
     #[test]
