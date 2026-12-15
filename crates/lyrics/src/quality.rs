@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use music::{Lyrics, LyricsLine, LyricsWord};
+use music::{Lyrics, LyricsLine, LyricsWord, Voice};
 
 /// The fewest sung lines a sheet needs before its timing can be trusted, so one timed line
 /// cannot pass for a timed song.
@@ -87,7 +87,7 @@ pub(crate) fn native(lyrics: &Lyrics, duration: Duration) -> bool {
     !spacing.interpolated()
 }
 
-/// Count evenly split lines separately for lead and background vocals. One regular
+/// Count evenly split lines separately for each voice. One regular
 /// phrase is not enough evidence to discard its timing.
 #[derive(Default)]
 struct Spacing {
@@ -129,6 +129,16 @@ fn line_end(lines: &[LyricsLine], i: usize) -> Option<Duration> {
         .filter(|end| lines.get(i + 1).is_none_or(|next| next.start != *end))
 }
 
+/// Clean a candidate before deciding whether it has native timing. A source can
+/// check a shared copy without changing the sheet it returns.
+pub(super) fn prepare(lyrics: &mut Lyrics, duration: Duration) -> bool {
+    if !lyrics.worded() {
+        return false;
+    }
+    clean(lyrics, duration);
+    native(lyrics, duration)
+}
+
 /// Drop bad spans only from the ranked copy. On an interpolated sheet keep phrases
 /// with independent timing. Short spans alone cannot rule out interpolation.
 pub(super) fn clean(lyrics: &mut Lyrics, duration: Duration) {
@@ -138,6 +148,7 @@ pub(super) fn clean(lyrics: &mut Lyrics, duration: Duration) {
     // A single vocal beyond the track can mean the whole sheet belongs to a longer take.
     let overrun = overruns(lines, duration);
     let mut lead = Spacing::default();
+    let mut counter = Spacing::default();
     let mut background = Spacing::default();
     let mut drops = Vec::new();
     for (index, line) in lines.iter().enumerate() {
@@ -147,9 +158,10 @@ pub(super) fn clean(lyrics: &mut Lyrics, duration: Duration) {
             };
             let words = visible(Some(words));
             let invalid = overrun || !credible_words(&words, text, start, end);
-            let spacing = match lane {
-                None => &mut lead,
-                Some(_) => &mut background,
+            let spacing = match (lane, line.voice) {
+                (Some(_), _) => &mut background,
+                (None, Voice::Lead) => &mut lead,
+                (None, Voice::Counter) => &mut counter,
             };
             if invalid || (words.len() < JUDGED_WORDS && touching(&words)) || spacing.check(&words)
             {
@@ -174,9 +186,10 @@ pub(super) fn clean(lyrics: &mut Lyrics, duration: Duration) {
         }
     }
     for (index, lane, invalid) in drops {
-        let filled = match lane {
-            None => lead.interpolated(),
-            Some(_) => background.interpolated(),
+        let filled = match (lane, lines[index].voice) {
+            (Some(_), _) => background.interpolated(),
+            (None, Voice::Lead) => lead.interpolated(),
+            (None, Voice::Counter) => counter.interpolated(),
         };
         if invalid || filled {
             let line = &mut std::sync::Arc::make_mut(lines)[index];

@@ -202,7 +202,14 @@ fn take_key(label: &str) -> String {
                 })
         })
         .map_or(label, |(name, _)| name);
-    music::text::key(name)
+    let key = music::text::key(name);
+    if let Some(number) = key.strip_prefix("alternate take ")
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return format!("take {number}");
+    }
+    key
 }
 
 /// Takes can be identified on the single release instead of the track itself.
@@ -251,11 +258,16 @@ fn distinctions(title: &str, album: Option<&str>, versions: &[Named]) -> Vec<Det
             else {
                 continue;
             };
-            if kinds.contains(&Version::Language) {
-                continue;
-            }
+            // A language and a venue may share one qualifier. Only the former
+            // is already accounted for by the language version.
+            let languages = version::languages(&label);
             let name = label
                 .split_whitespace()
+                .filter(|word| {
+                    languages.is_empty()
+                        || (!languages.iter().any(|language| language == word)
+                            && version::languages(word).is_empty())
+                })
                 .filter(|word| {
                     !matches!(
                         *word,
@@ -665,6 +677,9 @@ mod tests {
     fn numbered_takes_are_distinct() {
         let first = query("Song (Take 1)");
         assert!(apart(&first, "Song (Take 2)", None));
+        assert!(apart(&first, "Song (Alternate Take 2)", None));
+        assert!(confirmed(&first, "Song (Alternate Take 1)", None));
+        assert!(confirmed(&first, "Song", Some("Song (Alternate Take 1)")));
         assert!(confirmed(&first, "Song (Take 1)", None));
         let mut album = query("Song");
         album.album = Some(first.title.clone());
@@ -694,6 +709,11 @@ mod tests {
 
     #[test]
     fn named_performances_and_mixes_must_agree() {
+        let paris = query("Song (Live in Paris - Japanese Ver.)");
+        let london = "Song (Live in London - Japanese Ver.)";
+        assert!(apart(&paris, london, None));
+        assert!(!confirmed(&paris, london, None));
+        assert!(confirmed(&paris, "Song (Live in Paris) (JP Ver.)", None));
         for (wanted, found) in [
             ("Live in Paris", "Live in London"),
             ("Club Remix", "Dub Remix"),

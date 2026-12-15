@@ -120,11 +120,10 @@ pub fn rank_with_priority(
         .into_iter()
         .filter(|hit| eligible(query, hit))
         .map(|mut hit| {
-            // Even a native sheet can have a broken line or background lane.
-            if worded_first && hit.lyrics.worded() {
-                quality::clean(&mut hit.lyrics, query.duration);
-            }
-            let native = quality::native(&hit.lyrics, query.duration);
+            let native = match worded_first {
+                true => quality::prepare(&mut hit.lyrics, query.duration),
+                false => quality::native(&hit.lyrics, query.duration),
+            };
             (
                 grade(query, &hit, worded_first, native),
                 position(hit.source),
@@ -345,15 +344,11 @@ pub fn best_kind(query: &LyricsQuery, lyrics: &Lyrics, worded_first: bool) -> bo
     !worded_first || quality::native(lyrics, query.duration)
 }
 
-/// The grade of a hit returned by automatic ranking, for comparing the first display
-/// with later arrivals without treating a different source as a quality improvement.
+/// Apply the same timing checks to a source's early-stop decision and the ranked copy.
+/// Cleanup only drops word spans, so the recording and line-based duration stay the same.
 pub fn automatic_grade(query: &LyricsQuery, hit: &LyricsHit) -> Grade {
-    grade(
-        query,
-        hit,
-        true,
-        quality::native(&hit.lyrics, query.duration),
-    )
+    let native = hit.lyrics.synced() && quality::prepare(&mut hit.lyrics.clone(), query.duration);
+    grade(query, hit, true, native)
 }
 
 /// What kind of lyrics a hit is, for ranking: plain below synced, and with `worded_first`
@@ -496,12 +491,23 @@ fn titles_alike(left: &str, right: &str) -> bool {
 
 /// A title up to any unbracketed guest credit, such as the `Song` of `Song feat. Guest`.
 fn uncredited(title: &str) -> &str {
-    let lowered = title.to_ascii_lowercase();
-    CREDITS
-        .iter()
-        .filter_map(|credit| lowered.find(credit))
-        .min()
-        .map_or(title, |end| &title[..end])
+    let credit_at = |index: usize| {
+        CREDITS.iter().any(|credit| {
+            title[index..]
+                .get(..credit.len())
+                .is_some_and(|text| text.eq_ignore_ascii_case(credit))
+        })
+    };
+    let mut depth = 0usize;
+    for (index, ch) in title.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ' ' if depth == 0 && credit_at(index) => return &title[..index],
+            _ => {}
+        }
+    }
+    title
 }
 
 /// A guest in common cannot establish the performer. Accept omitted guests after
@@ -1067,7 +1073,8 @@ mod tests {
                 words: echo.words,
             });
         }
-        assert!(!excellent(&query(), &lanes));
+        assert!(!quality::native(&lanes.lyrics, query().duration));
+        assert!(excellent(&query(), &lanes));
         let mut synced = hit("Jaded", "Spiritbox", 263, true);
         synced.source = "First";
 
@@ -1502,5 +1509,58 @@ mod tests {
     fn a_title_can_drop_a_guest_credit_but_not_part_of_its_name() {
         assert!(!titles_alike("Jaded", "Jaded Heart"));
         assert!(titles_alike("Jaded", "JADED feat. Someone"));
+        let east = "Song (with Strings feat. Guest) East";
+        assert!(!titles_alike(east, "Song (with Strings feat. Guest) West"));
+        assert!(titles_alike(east, "Song East feat. Guest"));
+    }
+
+    #[test]
+    fn a_counter_phrase_survives_interpolated_lead_vocals() {
+        let mut counter = timed(205, &[(0, 300, "one "), (300, 920, "two")]);
+        counter.voice = Voice::Counter;
+        let mut lines = (0..3)
+            .map(|i| {
+                timed(
+                    5 + i * 20,
+                    &[
+                        (0, 500, "a "),
+                        (500, 1000, "b "),
+                        (1000, 1500, "c "),
+                        (1500, 2000, "d"),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>();
+        lines.push(counter.clone());
+        let mut lyrics = sheet(lines);
+        quality::clean(&mut lyrics, query().duration);
+        let Lyrics::Synced { lines } = lyrics else {
+            unreachable!()
+        };
+        assert!(lines[..3].iter().all(|line| !line.worded()));
+        assert_eq!(lines[3], counter);
+    }
+
+    #[test]
+    fn early_stop_grades_the_same_voices_as_automatic_ranking() {
+        let mut hit = measured("Jaded", 263);
+        let Lyrics::Synced { lines } = &mut hit.lyrics else {
+            unreachable!()
+        };
+        for line in &mut std::sync::Arc::make_mut(lines)[..3] {
+            line.voice = Voice::Counter;
+            for (i, word) in line.words.iter_mut().flatten().enumerate() {
+                word.start = line.start + Duration::from_millis(i as u64 * 500);
+                word.end = word.start + Duration::from_millis(500);
+            }
+        }
+        let ranked = rank_with_priority(&query(), vec![hit.clone()], &[], true);
+        assert!(!excellent(&query(), &hit));
+        assert_eq!(automatic_grade(&query(), &hit), Grade::Synced);
+        assert_eq!(automatic_grade(&query(), &ranked[0]), Grade::Synced);
+        assert_eq!(
+            rank_with_priority(&query(), ranked.clone(), &[], true),
+            ranked
+        );
     }
 }
