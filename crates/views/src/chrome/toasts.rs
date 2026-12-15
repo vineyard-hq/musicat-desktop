@@ -393,7 +393,8 @@ impl ToastStack {
                 None => self.slots.push(Slot::new(toast)),
             }
         }
-        self.slots.sort_by_key(|slot| slot.toast.id);
+        // the toast shown or settled last is in front
+        self.slots.sort_by_key(|slot| slot.toast.order());
 
         let mut measured = self.measured.borrow_mut();
         measured.retain(|id, _| self.slots.iter().any(|slot| slot.toast.id == *id));

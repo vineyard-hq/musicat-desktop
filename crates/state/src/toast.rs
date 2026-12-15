@@ -109,6 +109,8 @@ pub struct Toast {
     rest: Instant,
     /// Time the clock already ran before it was last paused.
     spent: Duration,
+    /// Where the toast stands in the stack, the latest shown or settled in front.
+    order: usize,
 }
 
 impl Toast {
@@ -136,7 +138,26 @@ impl Toast {
             },
             rest: Instant::now(),
             spent: Duration::ZERO,
+            order: 0,
         }
+    }
+
+    /// The toast shown as `id` from `now`, standing at `order`, with a whole life ahead of it,
+    /// as a new toast and a settled one both are.
+    fn begun(self, id: usize, order: usize, now: Instant) -> Self {
+        Self {
+            id,
+            order,
+            rest: now,
+            spent: Duration::ZERO,
+            ..self
+        }
+    }
+
+    /// Where the toast stands in the stack: the one with the highest order is in front, so a
+    /// toast settled into its result comes to the front as it changes.
+    pub fn order(&self) -> usize {
+        self.order
     }
 
     /// Fills the message's `$name` and shows it in bold.
@@ -291,7 +312,12 @@ impl Toast {
 
     /// How long a running clock still has to go, or `None` for a toast that never expires.
     fn left(&self) -> Option<Duration> {
-        let ran = self.spent + self.rest.elapsed();
+        self.left_at(Instant::now())
+    }
+
+    /// How long a clock running at `now` still has to go.
+    fn left_at(&self, now: Instant) -> Option<Duration> {
+        let ran = self.spent + now.saturating_duration_since(self.rest);
         self.linger.map(|linger| linger.saturating_sub(ran))
     }
 
@@ -388,20 +414,18 @@ impl Toasts {
         toasts.update(cx, |this, cx| this.push(toast, cx))
     }
 
-    /// Replaces what toast `id` says and restarts its clock, the way a loading toast turns into
-    /// its result. Nothing happens when the toast is already gone.
+    /// Replaces what toast `id` says, the way a loading toast turns into its result: it comes to
+    /// the front of the stack and its clock starts over, so the result stays its whole life from
+    /// the moment it changes, whatever the toast it replaces had used. Nothing happens when the
+    /// toast is already gone.
     pub fn settle(id: usize, toast: Toast, cx: &mut App) {
         let toasts = Self::entity(cx);
         toasts.update(cx, |this, cx| {
             let Some(at) = this.shown.iter().position(|shown| shown.id == id) else {
                 return;
             };
-            this.shown[at] = Toast {
-                id,
-                rest: Instant::now(),
-                spent: Duration::ZERO,
-                ..toast
-            };
+            let order = this.take_turn();
+            this.shown[at] = toast.begun(id, order, Instant::now());
             this.arm(id, cx);
             cx.notify();
         });
@@ -537,17 +561,18 @@ impl Toasts {
             return id;
         }
 
-        let id = self.next;
-        self.next += 1;
-        self.shown.push(Toast {
-            id,
-            rest: Instant::now(),
-            spent: Duration::ZERO,
-            ..toast
-        });
+        let id = self.take_turn();
+        self.shown.push(toast.begun(id, id, Instant::now()));
         self.arm(id, cx);
         cx.notify();
         id
+    }
+
+    /// The next number for a toast's id or order, each used once.
+    fn take_turn(&mut self) -> usize {
+        let turn = self.next;
+        self.next += 1;
+        turn
     }
 
     /// Starts the clock that dismisses toast `id` once the time it has left runs out. A paused
@@ -612,6 +637,29 @@ mod tests {
         assert_eq!(Toast::new(Outcome::Info, "plain").linger, Some(LINGER));
         let kept = Toast::new(Outcome::Info, "kept").lasting().undo(|_| {});
         assert_eq!(kept.linger, None);
+    }
+
+    #[test]
+    fn a_settled_toast_lives_its_whole_life_from_when_it_changes_and_comes_to_the_front() {
+        let start = Instant::now();
+        let mut loading = Toast::new(Outcome::Loading, "toast-import-started").begun(3, 3, start);
+        // the loading toast was up a long while, its clock paused and run again
+        loading.spent = Duration::from_secs(90);
+        let newer = Toast::new(Outcome::Info, "plain").begun(4, 4, start);
+        let changed = start + Duration::from_secs(95);
+        let settled =
+            Toast::new(Outcome::Info, "toast-import-stopped").begun(loading.id, 5, changed);
+        assert_eq!(settled.id, 3);
+        assert_eq!(settled.left_at(changed), Some(LINGER));
+        let almost = changed + LINGER - Duration::from_millis(1);
+        assert_eq!(settled.left_at(almost), Some(Duration::from_millis(1)));
+        assert_eq!(settled.left_at(changed + LINGER), Some(Duration::ZERO));
+        assert!(settled.order() > newer.order());
+        // a toast with Undo settled in place keeps its longer life
+        let undo = Toast::new(Outcome::Info, "undo")
+            .undo(|_| {})
+            .begun(3, 6, changed);
+        assert_eq!(undo.left_at(changed), Some(UNDO_LINGER));
     }
 
     #[test]
