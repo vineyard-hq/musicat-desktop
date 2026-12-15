@@ -721,7 +721,24 @@ impl LibraryView {
             ),
             None => Vacancy::new(i18n::lookup(self.section.vacancy(lead, shape), None))
                 .spoken("library-vacancy")
-                .icon(self.section.glyph(shape)),
+                .icon(self.section.glyph(shape))
+                // an empty Playlists page says where a playlist comes from, made or imported
+                .when(self.section == Section::Playlists, |vacancy| {
+                    vacancy.action(
+                        Button::new("library-create-playlist")
+                            .outline()
+                            .reachable()
+                            .icon("icons/plus.svg")
+                            .label(t!("library-create-or-import"))
+                            .on_click(move |_, window, cx| {
+                                let edit = Edit::Create {
+                                    addition: Addition::Tracks(Vec::new()),
+                                    shelf: lead,
+                                };
+                                PlaylistEditor::open(edit, window, cx);
+                            }),
+                    )
+                }),
         })
     }
 

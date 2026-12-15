@@ -183,6 +183,7 @@ library-liked-songs = Favorites
 library-no-songs = No favorites yet
 library-no-albums = No saved albums yet
 library-no-playlists = No playlists yet
+library-create-or-import = Create or import a playlist
 library-no-artists = No favorite artists yet
 library-no-local-songs = No imported songs found
 library-no-local-albums = No imported albums found
