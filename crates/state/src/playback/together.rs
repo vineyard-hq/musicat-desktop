@@ -24,6 +24,9 @@ pub(crate) struct Hold {
     /// Whether the account had yet to vouch for the queue when it was put aside, so it is
     /// checked before its song is prepared once it comes back.
     unvetted: bool,
+    /// The song held when the session began and the occurrence it was taken up as, which it
+    /// plays as again when it comes back, whatever a queue edit renamed its row to.
+    taken: Option<(TrackId, String)>,
 }
 
 /// The provider and account playback here belongs to.
@@ -60,11 +63,13 @@ impl Playback {
         // nothing is looked up during the session, so a play waiting on a lookup goes ahead
         // with the track as it was saved
         self.play_bare_current(cx);
+        let held = self.track.as_ref().and_then(|track| track.id.clone());
         Hold {
             order,
             position,
             owner: self.owner(cx),
             unvetted,
+            taken: held.zip(self.loaded.clone()),
         }
     }
 
@@ -113,6 +118,7 @@ impl Playback {
     /// the song that played went with its file, the next one waits paused at its beginning.
     fn take_back(&mut self, hold: Hold, deleted: &[(Owner, Vec<TrackId>)], cx: &mut Context<Self>) {
         let mut order = hold.order;
+        let taken = hold.taken;
         let include_videos = self.include_music_videos;
         let at = restore_order(
             &mut order,
@@ -131,7 +137,10 @@ impl Playback {
         let Some(track) = revived else {
             return;
         };
-        self.take_up_occurrence(&track, cx);
+        match taken {
+            Some((id, uid)) if track.id.as_ref() == Some(&id) => self.loaded = Some(uid),
+            _ => self.take_up_occurrence(&track, cx),
+        }
         self.track = Some(track);
         self.state = PlaybackState::Paused;
         self.position = at;

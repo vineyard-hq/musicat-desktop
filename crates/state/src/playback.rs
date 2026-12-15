@@ -5548,11 +5548,14 @@ impl Playback {
 
     /// Loads the track already taken up again, as `load_from` does, keeping the occurrence it
     /// plays as: the queue's cursor may since sit on another copy of it, after a skip refused
-    /// before it loaded, or on the same entry renamed by a queue edit. A reload turned down may
-    /// pass over to the next song, which keeps the occurrence it was taken up as.
+    /// before it loaded, or on the same entry renamed by a queue edit. That holds for a reload
+    /// that waits on a lookup too, while one turned down that passed over to another song keeps
+    /// the occurrence that song was taken up as.
     fn reload(&mut self, track: &Track, at: Duration, start: Start, cx: &mut Context<Self>) {
         let kept = self.loaded.clone();
-        if self.load_from(track, at, start, cx) {
+        self.load_from(track, at, start, cx);
+        let id = |track: Option<&Track>| track.and_then(|track| track.id.clone());
+        if id(self.track.as_ref()) == track.id {
             self.loaded = kept;
         }
     }
