@@ -767,6 +767,34 @@ mod tests {
     }
 
     #[test]
+    fn a_version_saying_more_needs_the_album_to_say_it() {
+        for (own, theirs) in [
+            ("Song (Radio Mix)", "Song (UK Radio Mix)"),
+            ("Song (UK Radio Mix)", "Song (Radio Mix)"),
+            ("Song (Remix)", "Song (Skrillex Remix)"),
+        ] {
+            let mut named = source(own, "Artist", 200);
+            named.album = Some("Album".to_owned());
+            let outcome = decided(&named, &[song("other", theirs, "Artist", "Album", 200)]);
+            assert!(!confident(&outcome), "{own} for {theirs}");
+        }
+        // a title saying only live on an album that names no concert
+        let mut live = source("Song (Live)", "Artist", 200);
+        live.album = Some("Live".to_owned());
+        let outcome = decided(
+            &live,
+            &[song(
+                "other",
+                "Song (Live at Wembley)",
+                "Artist",
+                "Live",
+                200,
+            )],
+        );
+        assert!(!confident(&outcome));
+    }
+
+    #[test]
     fn the_same_concert_in_other_small_words_agrees() {
         for (own, theirs) in [
             ("Song (Live at Wembley)", "Song (Live from Wembley)"),

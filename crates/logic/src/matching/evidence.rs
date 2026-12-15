@@ -294,13 +294,29 @@ fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
 }
 
 /// Whether two titles name their versions in conflicting words: each says something the other
-/// does not, as `Japanese Ver.` and `Korean Ver.` or two remixers do. `Live` beside `Live at
-/// Wembley` does not conflict, since one only says more. The small words that introduce a venue
-/// are left out.
+/// does not, as `Japanese Ver.` and `Korean Ver.` or two remixers do. One that only says more
+/// does not conflict when its album says it too: `Live` on the album `Live at Wembley` beside
+/// `Live at Wembley`. Otherwise the extra words may name another mix or concert, as `UK Radio
+/// Mix` does beside `Radio Mix`. The small words that introduce a venue are left out.
 fn conflict(one: &Form, other: &Form) -> bool {
-    let (one, other) = (words(&one.title.marks), words(&other.title.marks));
-    let within = |some: &[String], all: &[String]| some.iter().all(|word| all.contains(word));
-    !within(&one, &other) && !within(&other, &one)
+    let (mine, theirs) = (words(&one.title.marks), words(&other.title.marks));
+    !says_more(&theirs, &mine, one) && !says_more(&mine, &theirs, other)
+}
+
+/// Whether `more` holds every word of `fewer`, and each word it adds is in the album of the side
+/// that said `fewer`, `form`.
+fn says_more(more: &[String], fewer: &[String], form: &Form) -> bool {
+    let album: Vec<&str> = form
+        .concert
+        .iter()
+        .chain(&form.album)
+        .flat_map(|key| key.split(' '))
+        .collect();
+    fewer.iter().all(|word| more.contains(word))
+        && more
+            .iter()
+            .filter(|word| !fewer.contains(word))
+            .all(|word| album.contains(&word.as_str()))
 }
 
 /// The words of version marks, without the small words that introduce a venue in a live or
