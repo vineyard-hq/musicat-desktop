@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Use Listen together with a Musicat account to share playback and a queue, then return to your own queue when you leave.
 - Undo and redo typing in text fields with Ctrl+Z and Ctrl+Y or Ctrl+Shift+Z, or Cmd+Z and Cmd+Shift+Z on macOS.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
+- Read listeners' comments on SoundCloud and YouTube Music songs in the Comments panel, with long comments folded behind Read more and timed comments popping up in the lower third as the song plays.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.

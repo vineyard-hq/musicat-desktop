@@ -1946,6 +1946,15 @@ impl Playback {
         }
     }
 
+    /// How far into the shown track playback is right now: the other device's position while
+    /// one is steered, else this app's live clock rather than its last report.
+    pub fn shown_live_position(&self, cx: &App) -> Duration {
+        match self.steered(cx) {
+            Some(remote) => remote.state.live_position(),
+            None => self.live_position(),
+        }
+    }
+
     /// The volume the controls show and change, on the other device while one is steered.
     pub fn shown_volume(&self, cx: &App) -> f32 {
         if let Some(slide) = &self.sliding {

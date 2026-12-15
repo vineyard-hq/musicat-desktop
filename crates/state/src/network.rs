@@ -65,6 +65,12 @@ impl Network {
         }
     }
 
+    /// Whether the network is gone or offline mode is on, for an entity that holds the network
+    /// and observes it, so it hears the moment either changes.
+    pub(crate) fn cut_off(&self) -> bool {
+        self.lost || self.offline
+    }
+
     /// Whether the listener turned offline mode on, which a screen tells apart from a lost
     /// connection by offering to go online rather than to try again.
     pub fn offline(cx: &App) -> bool {

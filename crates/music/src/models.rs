@@ -55,6 +55,35 @@ impl Contributor {
     }
 }
 
+/// A listener's comment on a song, as the service's own page lists it. Comments are only read,
+/// never kept, so nothing about them is stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Comment {
+    pub id: String,
+    /// Who wrote it.
+    pub author: Contributor,
+    pub body: String,
+    /// The moment of the song it was left at, for a comment pinned to one.
+    pub at: Option<std::time::Duration>,
+    /// When it was written, in seconds since the Unix epoch.
+    pub posted: Option<i64>,
+    /// How many listeners liked it, on a service that counts likes on comments.
+    pub likes: Option<u64>,
+    /// Whether the song's own artist wrote it.
+    pub by_artist: bool,
+    /// The comment it answers, for a reply listed among the comments.
+    pub parent: Option<String>,
+    /// How many replies it has, on a service that reads them apart through
+    /// [`crate::features::Comments::comment_replies`] with `thread`. One that lists replies among
+    /// the comments leaves it at zero, and their `parent` counts them.
+    pub reply_count: usize,
+    /// What the service needs to read its replies apart.
+    pub thread: Option<String>,
+    /// How a reply to it starts, naming whoever wrote it, such as `@permalink`, on a service
+    /// whose replies do.
+    pub mention: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtistRef {

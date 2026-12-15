@@ -197,6 +197,13 @@ impl Workspace {
             .update(cx, |panel, cx| panel.show(tab, cx));
     }
 
+    /// Notes whether the fullscreen player stands over the workspace, so the panels in it that
+    /// read only while they show stop reading.
+    pub fn cover(&self, covered: bool, cx: &mut Context<Self>) {
+        self.sidebar_right
+            .update(cx, |panel, cx| panel.cover(covered, cx));
+    }
+
     /// Opens the right sidebar on `tab` without closing it when it already shows there.
     pub fn reveal_side(&self, tab: SideTab, cx: &mut Context<Self>) {
         self.sidebar_right
@@ -291,6 +298,11 @@ impl Render for Workspace {
         let reserved = self.sidebar_right.read(cx).reserved_width();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.adapt(reserved, window, cx));
+        let fits = SidebarRight::available(window);
+        self.sidebar_right.update(cx, |sidebar, cx| {
+            sidebar.fit(fits, cx);
+            sidebar.watch(window, cx);
+        });
         // Each sidebar beside the page slides out and back, and the page gives way as it goes.
         let left_target = self.sidebar.read(cx).occupied_width();
         let right_target = self.sidebar_right.read(cx).occupied_width(window);

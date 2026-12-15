@@ -405,7 +405,7 @@ fn face(member: &RoomMember, size: Pixels) -> AnyElement {
 }
 
 /// The round picture behind `face` and `adder_face`, for the person `id` names.
-fn portrait(id: &str, name: &str, image: Option<&String>, size: Pixels) -> AnyElement {
+pub(super) fn portrait(id: &str, name: &str, image: Option<&String>, size: Pixels) -> AnyElement {
     if let Some(image) = image {
         return Avatar::new(Some(image.clone()))
             .size(size)

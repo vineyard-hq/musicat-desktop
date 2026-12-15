@@ -5,7 +5,7 @@ use input::{
     COVER_VIEWER_CONTEXT, CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenAlbums,
     OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenSearch, OpenSettings,
     OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers, Throttle as _,
-    ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleSidebar,
+    ToggleComments, ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleSidebar,
     ToggleWindowFullscreen, ZoomWindow,
 };
 use music::TrackId;
@@ -1274,6 +1274,9 @@ impl Root {
             self.shells
                 .fullscreen
                 .update(cx, |fullscreen, cx| fullscreen.set_shown(opening, cx));
+            self.shells
+                .workspace
+                .update(cx, |workspace, cx| workspace.cover(opening, cx));
             if opening {
                 self.ambient.update(cx, |ambient, _| ambient.enter());
             }
@@ -2064,6 +2067,11 @@ impl Render for Root {
             }))
             .on_action(
                 cx.listener(|this, _: &ShowMembers, _, cx| this.reveal_side(SideTab::Members, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleComments, _, cx| {
+                    this.show_side(SideTab::Comments, cx)
+                }),
             )
             // The background image lies under all of it and takes the page colour over itself.
             .when(backed, |this| {

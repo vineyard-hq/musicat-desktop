@@ -1,4 +1,5 @@
 mod aside;
+mod comments;
 mod downloads;
 pub(crate) mod members;
 mod notice;
@@ -20,6 +21,7 @@ pub(crate) mod tools;
 pub(crate) mod wallpaper;
 
 pub(crate) use aside::{Aside, PerchMoved, VerseLook, verse, verse_gap, verse_sizes};
+pub(crate) use comments::Comments;
 pub(crate) use members::Members;
 pub(crate) use notice::AppNotice;
 pub(crate) use output_picker::OutputPicker;
@@ -341,6 +343,16 @@ impl Chrome {
     /// The extra scroll space needed to bring a page's last item above the player bar.
     pub fn bottom(cx: &App) -> Pixels {
         Self::get(cx).player_bottom
+    }
+
+    /// How far up a sidebar's foot a player bar that runs under it reaches. Beside an island
+    /// standing clear of the sidebar, nothing does.
+    pub fn sidebar_bottom(cx: &App) -> Pixels {
+        let chrome = Self::get(cx);
+        match chrome.island_clear {
+            true => Pixels::ZERO,
+            false => chrome.player_bottom,
+        }
     }
 
     /// How far above a page's foot its scrollbar ends: clear of a translucent player bar, or of
