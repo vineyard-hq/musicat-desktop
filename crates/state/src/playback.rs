@@ -2454,8 +2454,10 @@ impl Playback {
             return false;
         }
         // a track a restored queue kept by id alone is looked up before an engine gets it; one
-        // the last lookup missed is asked about once more when it is picked
-        if self.missed.contains(&id) && self.asked_again.as_ref() != Some(&id) {
+        // the last lookup missed is asked about once more when it is picked, unless the network
+        // is down, when it plays as it was saved and is asked about once the network is back
+        if self.missed.contains(&id) && self.asked_again.as_ref() != Some(&id) && !Network::lost(cx)
+        {
             self.missed.remove(&id);
             self.asked_again = self.awaits_details(track, cx).then(|| id.clone());
             if self.asked_again.is_none() {

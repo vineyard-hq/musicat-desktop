@@ -3287,21 +3287,31 @@ mod tests {
 
     #[test]
     fn bare_history_is_looked_up_after_what_is_ahead() {
-        let tracks: Vec<Track> = (0..100).map(|index| track(&index.to_string())).collect();
+        let tracks: Vec<Track> = (0..1_000).map(|index| track(&index.to_string())).collect();
         let mut order = super::Order::new(false);
-        order.start(tracks, 79, Some("playlist"));
+        order.start(tracks, 300, Some("playlist"));
         let mut revived = super::Order::new(false);
         revived.revive(order.record("test").unwrap());
         revived.move_upcoming_to_gap(0, 2);
         revived.reset();
 
-        let id = |index: usize| TrackId::from(index.to_string().as_str());
-        let wanted = revived.bare(usize::MAX, |_| true);
-        assert!(wanted.contains(&id(0)));
-        assert!(wanted.contains(&id(58)));
-        let last_ahead = wanted.iter().position(|it| *it == id(99));
-        let first_heard = wanted.iter().position(|it| *it == id(58));
-        assert!(last_ahead.is_none_or(|ahead| first_heard.is_some_and(|heard| ahead < heard)));
+        let index = |id: &TrackId| id.to_string().parse::<usize>().unwrap();
+        let wanted: Vec<usize> = revived
+            .bare(usize::MAX, |_| true)
+            .iter()
+            .map(index)
+            .collect();
+        let first_heard = wanted
+            .iter()
+            .position(|it| *it < 300)
+            .expect("reset leaves history bare");
+        // more than the saved window lies ahead, so some of it is bare and asked about first
+        assert!(first_heard > 0);
+        assert!(wanted[..first_heard].iter().all(|it| *it > 300));
+        // then the history, from its most recent
+        let heard = &wanted[first_heard..];
+        assert!(heard.iter().all(|it| *it < 300));
+        assert!(heard.windows(2).all(|pair| pair[0] > pair[1]));
     }
 
     #[test]
