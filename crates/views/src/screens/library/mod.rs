@@ -1567,9 +1567,13 @@ impl LibraryView {
 
     /// Takes the keyboard one `walk` through the grid and brings the tile it reaches into view,
     /// gliding there when `glide`. The first key into a grid with no tile marked marks the first
-    /// tile in view rather than moving on from it.
+    /// tile in view rather than moving on from it. A grid the pointer focused hands the keys on,
+    /// so the arrows keep setting the volume and seeking for someone using the mouse.
     fn walk_grid(&mut self, walk: Walk, glide: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.grid_clicked = false;
+        if self.grid_clicked {
+            cx.propagate();
+            return;
+        }
         let reached = self
             .grid_caret
             .and_then(|caret| grid_walk::walk(&self.card_rows, caret, walk))
