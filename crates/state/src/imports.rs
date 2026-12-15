@@ -365,6 +365,13 @@ struct Retries {
     waits: usize,
 }
 
+/// A service's request that the job `id` be left alone until `until`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Hold {
+    id: String,
+    until: Instant,
+}
+
 /// What one run of a job needs, gathered on the app thread.
 #[derive(Clone)]
 struct Run {
@@ -412,6 +419,10 @@ pub struct Imports {
     retries: Retries,
     /// The job set aside after waiting too long, which its next run ends.
     aside: Option<String>,
+    /// The job a service asked to be left alone, and until when, capped at the longest wait
+    /// between runs. No run of that job starts before it, whatever woke the queue, unless the
+    /// listener stopped it.
+    hold: Option<Hold>,
     preview_task: Option<Task<()>>,
     /// The saves of accepted imports, by batch, each kept until its jobs join the queue, so a
     /// second import accepted meanwhile never drops the first.
@@ -505,6 +516,7 @@ impl Imports {
             waiting: false,
             retries: Retries::default(),
             aside: None,
+            hold: None,
             preview_task: None,
             start_tasks: Vec::new(),
             load_task: None,
@@ -1017,6 +1029,7 @@ impl Imports {
             self.retry_task = None;
             self.waiting = false;
             self.retries = Retries::default();
+            self.hold = None;
         }
         let mut job = self.jobs.remove(index);
         log::info!("imports: the playlist of an import was deleted, so the import ends");
@@ -1038,6 +1051,7 @@ impl Imports {
             self.retry_task = None;
             self.waiting = false;
             self.retries = Retries::default();
+            self.hold = None;
         }
         self.keep(&job, cx);
         self.lend(&job);
@@ -1228,6 +1242,7 @@ impl Imports {
         self.waiting = false;
         self.retries = Retries::default();
         self.aside = None;
+        self.hold = None;
         self.preview_task = None;
         self.start_tasks.clear();
         self.load_task = None;
@@ -1242,7 +1257,8 @@ impl Imports {
         cx.notify();
     }
 
-    /// Goes again at once with a job waiting for a connection.
+    /// Goes again at once with a job waiting for a connection, or for its wait to end. A job a
+    /// service asked to be left alone still waits out what is left of that.
     fn retry_now(&mut self, cx: &mut Context<Self>) {
         if !self.waiting {
             return;
@@ -1261,6 +1277,23 @@ impl Imports {
         let Some(job) = self.jobs.first().cloned() else {
             return;
         };
+        // a service that asked to be left alone is left alone however the queue was woken, by a
+        // reconnect or a set-aside run alike, while Stop still settles the job at once
+        if !job.stop_asked
+            && let Some(left) = self
+                .hold
+                .as_ref()
+                .and_then(|hold| hold.left(&job.id, Instant::now()))
+        {
+            self.waiting = true;
+            log::info!("imports: the service asked to wait {left:?} more before going on");
+            self.retry_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(left).await;
+                this.update(cx, |this, cx| this.retry_now(cx)).ok();
+            }));
+            cx.notify();
+            return;
+        }
         // a lost connection pauses the job until the network comes back
         if Network::lost(cx) {
             self.waiting = true;
@@ -1306,6 +1339,10 @@ impl Imports {
     fn ended(&mut self, id: &str, ended: Ended, cx: &mut Context<Self>) {
         self.run_task = None;
         let (stopped, online) = (self.stop.load(Ordering::Relaxed), !Network::lost(cx));
+        self.hold = match ended {
+            Ended::Busy { after, .. } if !stopped => Some(Hold::new(id, after, Instant::now())),
+            _ => None,
+        };
         match self.retries.after(ended, stopped, online) {
             Next::Nothing => {}
             Next::Finish => self.finish(id, None, cx),
@@ -1346,6 +1383,7 @@ impl Imports {
     /// how it ended and starts the next.
     fn finish(&mut self, id: &str, failure: Option<Failure>, cx: &mut Context<Self>) {
         self.retries = Retries::default();
+        self.hold = None;
         if self.aside.as_deref() == Some(id) {
             self.aside = None;
         }
@@ -1650,6 +1688,25 @@ impl Retries {
         Next::Wait {
             delay: delay.max(after.min(longest)),
         }
+    }
+}
+
+impl Hold {
+    /// The hold a service asked for at `now` by saying to come back after `after`, capped at the
+    /// longest wait between runs so a service asking for hours never holds the queue for good.
+    fn new(id: &str, after: Duration, now: Instant) -> Self {
+        let longest = RETRY_BACKOFF[RETRY_BACKOFF.len() - 1];
+        Self {
+            id: id.to_owned(),
+            until: now + after.min(longest),
+        }
+    }
+
+    /// How much longer the job `id` has to wait at `now`, or `None` when it may go.
+    fn left(&self, id: &str, now: Instant) -> Option<Duration> {
+        (self.id == id)
+            .then(|| self.until.saturating_duration_since(now))
+            .filter(|left| !left.is_zero())
     }
 }
 
@@ -3569,6 +3626,26 @@ mod tests {
         // it counts towards setting the job aside as any other wait while online
         assert_eq!(retries.waits, 3);
         assert_eq!(retries.after(busy(90), true, true), Next::Stop);
+    }
+
+    #[test]
+    fn a_service_hold_outlasts_a_reconnect_and_a_set_aside_run_for_its_job_only() {
+        let now = Instant::now();
+        let hold = Hold::new("one", Duration::from_secs(90), now);
+        // whatever wakes the queue early, the held job waits out what is left of the hold
+        assert_eq!(hold.left("one", now), Some(Duration::from_secs(90)));
+        assert_eq!(
+            hold.left("one", now + Duration::from_secs(60)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(hold.left("one", now + Duration::from_secs(90)), None);
+        // another job is never held by it
+        assert_eq!(hold.left("two", now), None);
+        // a hold is capped at the longest wait between runs
+        let longest = RETRY_BACKOFF[RETRY_BACKOFF.len() - 1];
+        let long = Hold::new("one", Duration::from_secs(86_400), now);
+        assert_eq!(long.left("one", now), Some(longest));
+        assert_eq!(long.left("one", now + longest), None);
     }
 
     #[test]
