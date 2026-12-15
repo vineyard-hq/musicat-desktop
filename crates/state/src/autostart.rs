@@ -3,10 +3,9 @@ use gpui::{Context, Entity, Task};
 
 use crate::{AppSettings, Io, Outcome, Toasts};
 
-/// The name the prototype's entry goes by in the Windows Run key, apart from Sonora's own so an
-/// installed Sonora's launch at login is never changed or removed.
+/// The name Musicat's entry goes by in the Windows Run key.
 #[cfg(target_os = "windows")]
-const RUN_VALUE: &str = "Musicat Prototype";
+const RUN_VALUE: &str = "Musicat";
 /// Where Windows looks for the programs to start at login.
 #[cfg(target_os = "windows")]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -14,12 +13,18 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(target_os = "windows")]
 const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-/// The line that marks a desktop entry as one Sonora wrote, so only that one is ever removed.
+/// The line that marks a desktop entry as one Musicat wrote, so only that one is ever removed.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const MARKER: &str = "X-Musicat-Prototype-Autostart=true";
+const MARKER: &str = "X-Musicat-Autostart=true";
+/// The marker and file of the entry Musicat wrote before the rename, removed on every change.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const OLD_ENTRY: (&str, &str) = (
+    "X-Musicat-Prototype-Autostart=true",
+    "musicat-prototype.desktop",
+);
 
 /// Keeps the system's launch-at-login entry in step with `AppSettings::launch_at_login`. Each
-/// launch applies the setting once: on writes the entry again, so it follows Sonora to wherever an
+/// launch applies the setting once: on writes the entry again, so it follows Musicat to wherever an
 /// update moved it, and off quietly removes one Musicat left behind. Writes land in the order they
 /// were asked for. A write that fails flips the setting back and says so.
 pub struct Autostart {
@@ -152,18 +157,19 @@ async fn portal(on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Writes or removes `~/.config/autostart/musicat-prototype.desktop`, launching the AppImage the
-/// prototype came from when there is one. Only an entry carrying `MARKER` is removed, since GNOME
+/// Writes or removes `~/.config/autostart/musicat.desktop`, launching the AppImage
+/// Musicat came from when there is one. Only an entry carrying `MARKER` is removed, since GNOME
 /// Tweaks and other tools copy the menu entry to this same name.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn entry(on: bool) -> Result<()> {
-    let path = dirs::config_dir()
+    let folder = dirs::config_dir()
         .context("no config folder")?
-        .join("autostart")
-        .join(format!(
-            "{}.desktop",
-            instance::Instance::current().folder()
-        ));
+        .join("autostart");
+    remove_marked(&folder.join(OLD_ENTRY.1), OLD_ENTRY.0).ok();
+    let path = folder.join(format!(
+        "{}.desktop",
+        instance::Instance::current().folder()
+    ));
     if !on {
         return remove_ours(&path);
     }
@@ -172,7 +178,7 @@ fn entry(on: bool) -> Result<()> {
         .map_or_else(|| std::env::current_exe().map(launcher), Ok)
         .context("cannot find the running program")?;
     let file = format!(
-        "[Desktop Entry]\nType=Application\nName=Musicat Prototype\nIcon=sonora\nExec={}\n\
+        "[Desktop Entry]\nType=Application\nName=Musicat\nIcon=musicat\nExec={}\n\
          X-GNOME-Autostart-enabled=true\n{MARKER}\n",
         exec_quoted(&program)
     );
@@ -185,11 +191,17 @@ fn entry(on: bool) -> Result<()> {
 /// Removes the desktop entry at `path` only when it carries `MARKER`.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn remove_ours(path: &std::path::Path) -> Result<()> {
+    remove_marked(path, MARKER)
+}
+
+/// Removes the desktop entry at `path` only when it carries `marker`.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn remove_marked(path: &std::path::Path, marker: &str) -> Result<()> {
     match std::fs::read(path) {
         Ok(file)
             if file
-                .windows(MARKER.len())
-                .any(|bytes| bytes == MARKER.as_bytes()) =>
+                .windows(marker.len())
+                .any(|bytes| bytes == marker.as_bytes()) =>
         {
             remove(path)
         }
@@ -203,12 +215,15 @@ fn remove_ours(path: &std::path::Path) -> Result<()> {
 /// Writes or removes a LaunchAgent that opens Musicat at login.
 #[cfg(target_os = "macos")]
 fn entry(on: bool) -> Result<()> {
-    const LABEL: &str = "dev.musicat.prototype";
+    const LABEL: &str = "network.vinn.musicat";
+    /// The agent Musicat wrote before the rename, removed on every change.
+    const OLD_LABEL: &str = "dev.musicat.prototype";
 
-    let path = dirs::home_dir()
+    let agents = dirs::home_dir()
         .context("no home folder")?
-        .join("Library/LaunchAgents")
-        .join(format!("{LABEL}.plist"));
+        .join("Library/LaunchAgents");
+    remove(&agents.join(format!("{OLD_LABEL}.plist"))).ok();
+    let path = agents.join(format!("{LABEL}.plist"));
     if !on {
         return remove(&path);
     }
@@ -241,7 +256,7 @@ fn entry(on: bool) -> Result<()> {
     })
 }
 
-/// Sets or deletes the prototype's value under the current user's Run key.
+/// Sets or deletes Musicat's value under the current user's Run key.
 #[cfg(target_os = "windows")]
 fn entry(on: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -252,8 +267,14 @@ fn entry(on: bool) -> Result<()> {
     /// The status a delete returns when there was nothing to delete.
     const NOT_FOUND: u32 = 2;
 
+    /// The value Musicat wrote before the rename, removed on every change.
+    const OLD_RUN_VALUE: &str = "Musicat Prototype";
+
     let wide = |text: &std::ffi::OsStr| -> Vec<u16> { text.encode_wide().chain(Some(0)).collect() };
     let key = wide(RUN_KEY.as_ref());
+    let old = wide(OLD_RUN_VALUE.as_ref());
+    // SAFETY: both strings are NUL-terminated. Nothing there to delete is the usual case.
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), old.as_ptr()) };
     let name = wide(RUN_VALUE.as_ref());
     // SAFETY: every string is NUL-terminated, and the data length is the buffer's size in bytes.
     let status = match on {
@@ -284,7 +305,7 @@ fn entry(on: bool) -> Result<()> {
     }
 }
 
-/// Clears a startup disable that Task Manager recorded for the prototype, since it outranks the
+/// Clears a startup disable that Task Manager recorded for Musicat, since it outranks the
 /// Run key.
 /// Only an enable the user asks for calls this, so a launch never undoes their choice there.
 #[cfg(target_os = "windows")]

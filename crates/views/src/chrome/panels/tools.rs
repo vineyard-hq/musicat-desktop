@@ -5,7 +5,7 @@
 use gpui::{App, Window};
 use input::{OpenSearch, ShowMembers, ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue};
 use router::{Destination, LibraryTab, NavEntry, SettingsPage, navigate, open_settings};
-use state::{Item, SideTab, Sonora};
+use state::{Item, Musicat, SideTab};
 
 use crate::chrome::SidebarRight;
 use crate::shared::nav::entry_offered;
@@ -392,11 +392,11 @@ impl Tool for Side {
 
     fn present(&self, window: &Window, cx: &App) -> bool {
         SidebarRight::available(window)
-            && (self.0 != SideTab::Lyrics || Sonora::global(cx).settings.read(cx).lyrics_enabled())
+            && (self.0 != SideTab::Lyrics || Musicat::global(cx).settings.read(cx).lyrics_enabled())
     }
 
     fn on(&self, cx: &App) -> Option<bool> {
-        let settings = Sonora::global(cx).settings.read(cx);
+        let settings = Musicat::global(cx).settings.read(cx);
         Some(settings.sidebar_right_open() && settings.sidebar_right_tab() == self.0)
     }
 
@@ -423,16 +423,16 @@ impl Tool for Sessions {
     }
 
     fn present(&self, _window: &Window, cx: &App) -> bool {
-        let sonora = Sonora::global(cx);
-        sonora.devices.read(cx).available() || sonora.listening.read(cx).available(cx)
+        let musicat = Musicat::global(cx);
+        musicat.devices.read(cx).available() || musicat.listening.read(cx).available(cx)
     }
 
     fn on(&self, cx: &App) -> Option<bool> {
-        let sonora = Sonora::global(cx);
-        let devices = sonora.devices.read(cx);
+        let musicat = Musicat::global(cx);
+        let devices = musicat.devices.read(cx);
         let connect = devices.available();
         Some(
-            sonora.listening.read(cx).room().is_some()
+            musicat.listening.read(cx).room().is_some()
                 || (connect && devices.elsewhere().is_some()),
         )
     }

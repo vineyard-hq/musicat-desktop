@@ -10,7 +10,7 @@ use gpui::{
 };
 use i18n::t;
 use router::{Destination, SettingsPage, navigate};
-use state::{Decision, Halt, Match, Sonora, Step, UploadFailure, UploadItem, Uploads, Verdict};
+use state::{Decision, Halt, Match, Musicat, Step, UploadFailure, UploadItem, Uploads, Verdict};
 use ui::{ActiveTheme as _, Artwork, Button, Label, Perch, TabBar, Text, Tipped as _};
 
 use super::{Group, SettingsView, Slot};
@@ -67,7 +67,7 @@ impl SettingsView {
 
     /// The row that opens the uploads page, saying what is waiting there.
     pub(super) fn uploads_link_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let uploads = Sonora::global(cx).uploads.read(cx);
+        let uploads = Musicat::global(cx).uploads.read(cx);
         let waiting = uploads
             .items()
             .iter()
@@ -89,7 +89,7 @@ impl SettingsView {
         let view = cx.entity();
         let cx: &App = cx;
         let theme = *cx.theme();
-        let entity = Sonora::global(cx).uploads.clone();
+        let entity = Musicat::global(cx).uploads.clone();
         let uploads = entity.read(cx);
         let items = uploads.items();
 
@@ -317,7 +317,7 @@ impl SettingsView {
                 let view = view.clone();
                 ui::Lazy::new(placed.block.clone(), move |_, cx| {
                     let placed = &albums[index].0;
-                    let items = Sonora::global(cx).uploads.read(cx).items();
+                    let items = Musicat::global(cx).uploads.read(cx).items();
                     let album = Album {
                         key: placed.key.clone(),
                         items: placed
@@ -513,7 +513,7 @@ impl SettingsView {
         cx: &App,
     ) -> AnyElement {
         let theme = *cx.theme();
-        let uploads = Sonora::global(cx).uploads.clone();
+        let uploads = Musicat::global(cx).uploads.clone();
         let running = uploads
             .read(cx)
             .running(&item.id)
@@ -660,7 +660,7 @@ impl SettingsView {
         let removable = matches!(item.step, Step::Review | Step::Failed(_));
         let remove = removable.then(|| {
             let id = item.id.clone();
-            let uploads = Sonora::global(cx).uploads.clone();
+            let uploads = Musicat::global(cx).uploads.clone();
             Button::new(SharedString::from(format!("uploads-remove-{}", item.id)))
                 .ghost()
                 .icon("icons/x.svg")
@@ -731,7 +731,7 @@ impl SettingsView {
 
 /// Whether the signed-in account may upload, which is what puts Studio in settings.
 pub(super) fn uploads_open(cx: &App) -> bool {
-    Sonora::global(cx).uploads.read(cx).available(cx)
+    Musicat::global(cx).uploads.read(cx).available(cx)
 }
 
 /// Asks for FLAC files, or for folders when `folders` is set, and queues what is picked. The
@@ -743,7 +743,7 @@ fn choose(folders: bool, cx: &mut App) {
         multiple: true,
         prompt: None,
     });
-    let uploads = Sonora::global(cx).uploads.clone();
+    let uploads = Musicat::global(cx).uploads.clone();
     cx.spawn(async move |cx| {
         let paths = match receiver.await {
             Ok(Ok(Some(paths))) => paths,

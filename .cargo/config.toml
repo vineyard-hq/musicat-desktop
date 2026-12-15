@@ -2,5 +2,5 @@
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
 [alias]
-prof = "run --release --package sonora --features profiler"
+prof = "run --release --package musicat-desktop --features profiler"
 prober = "run --package probe --example lyrics-prober --"

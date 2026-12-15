@@ -52,5 +52,5 @@ jobs:
           name: macos-icon
           path: |
             assets/macos/Assets.car
-            assets/macos/sonora.icon
+            assets/macos/musicat.icon
           if-no-files-found: error

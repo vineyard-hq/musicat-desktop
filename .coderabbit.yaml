@@ -26,7 +26,6 @@ reviews:
     # Most work here is opened as a draft and stacked on another branch, so both are reviewed.
     drafts: true
     base_branches: [".*"]
-    # Upstream Sonora merges are reviewed too, for the Musicat side only: see the "**" instructions.
     ignore_title_keywords: ["wip"]
 
   pre_merge_checks:
@@ -63,24 +62,9 @@ reviews:
         formatting, naming preferences, or refactors that change no behaviour. Do not suggest
         adding tests in general; do point out a correctness or security fix that has no test
         covering the case it fixes.
-        Musicat is a fork of Sonora. Code outside `crates/musicat` is mostly upstream Sonora:
-        review what the pull request changes, not upstream code it merely touches.
-        A pull request that merges upstream Sonora (its title says so, e.g. "merge sonora main at
-        <sha>") brings in a large amount of upstream code that Sonora has already reviewed. On such a
-        pull request, comment only on:
-        - conflict resolutions: the files its description lists as resolved, and any hunk where
-          Musicat's side and upstream's side were combined;
-        - Musicat's own code and adaptations: `crates/musicat/**`, Musicat's gating in `.github/`,
-          and anything named `musicat` elsewhere;
-        - places where an upstream change silently breaks a Musicat assumption, such as a renamed
-          trait method a Musicat provider implements, a moved registration, a changed default that
-          re-enables a Sonora service Musicat turned off (updater, install counter, hosted
-          sessions), or a dropped Fluent key Musicat uses.
-        Do not comment on upstream code that arrives unchanged by Musicat. Summarise the merge in
-        the walkthrough instead of reviewing each upstream file.
     - path: "crates/musicat/**"
       instructions: |
-        Musicat's own provider: the Authentik browser sign-in, the Musicat API's playlist calls,
+        Musicat's own provider: the browser sign-in, the Musicat API's playlist calls,
         and lyrics.
         - Tokens, refresh tokens, signed URLs and passwords never reach logs, errors shown to the
           user, panics or anything persisted outside the vault.
@@ -110,8 +94,8 @@ reviews:
       instructions: |
         CI for a public repository. Third-party actions are pinned to a full commit SHA with the
         version in a comment, and `permissions` stay minimal. Secrets are never exposed to
-        `pull_request` runs from forks. Sonora's release, nightly and bot workflows stay gated
-        behind `MUSICAT_*` repository variables. Keep the existing caching (rust-cache, sccache,
+        `pull_request` runs from forks. The release, nightly and bot workflows stay gated behind
+        `MUSICAT_*` repository variables. Keep the existing caching (rust-cache, sccache,
         Dev Drive) unless the change is about it.
         `ci passed` in ci.yml is the one check main's ruleset requires. It must fail when any job
         it needs fails or is cancelled. The `changes` job that lets a pull request skip the builds

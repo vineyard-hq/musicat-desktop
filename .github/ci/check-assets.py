@@ -15,23 +15,23 @@ def required():
     """Fluent syntax and translated keys are checked by the i18n crate."""
     for name in (
         "COPYING", "docs/THIRD-PARTY.md", "packaging/windows/musicat.iss",
-        "assets/linux/sonora.desktop", "assets/macos/Info.plist",
-        "assets/macos/sonora.entitlements", "assets/macos/Assets.car",
-        "assets/macos/sonora.icns", "assets/windows/sonora.ico",
+        "assets/linux/musicat.desktop", "assets/macos/Info.plist",
+        "assets/macos/musicat.entitlements", "assets/macos/Assets.car",
+        "assets/macos/musicat.icns", "assets/windows/musicat.ico",
         "assets/fonts/LICENSE.txt", "assets/icons/LICENSE", "assets/icon.svg",
     ):
         yield ROOT / name
     for family in ("Inter", "Vazirmatn"):
         for face in ("Regular", "Medium", "SemiBold", "Bold"):
             yield ASSETS / "fonts" / f"{family}-{face}.ttf"
-    for face in ("Inter-Italic", "SonoraHangul"):
+    for face in ("Inter-Italic", "MusicatHangul"):
         yield ASSETS / "fonts" / f"{face}.ttf"
     for bundle in ("common", "equalizer", "menus", "pages", "player", "settings", "toasts"):
         yield ASSETS / "i18n/en-US" / f"{bundle}.ftl"
     for pack in ("lucide", "solar", "iconoir", "remix"):
         yield ASSETS / "icons" / pack / "pin.svg"
     for size in (16, 22, 24, 32, 48, 64, 128, 256, 512):
-        yield ASSETS / f"linux/icons/hicolor/{size}x{size}/apps/sonora.png"
+        yield ASSETS / f"linux/icons/hicolor/{size}x{size}/apps/musicat.png"
     for extension in ("svg", "ttf", "ftl", "png"):
         yield from ASSETS.rglob(f"*.{extension}")
 
@@ -54,7 +54,7 @@ def check(path):
         plistlib.loads(data)
     if path.suffix == ".ftl" and not data.decode("utf-8").strip():
         raise ValueError("empty translation bundle")
-    if path.name == "sonora.png":
+    if path.name == "musicat.png":
         size = int(path.parents[1].name.split("x")[0])
         if struct.unpack(">II", data[16:24]) != (size, size):
             raise ValueError(f"expected {size}x{size} icon")

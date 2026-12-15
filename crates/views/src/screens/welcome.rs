@@ -33,11 +33,11 @@ const COLUMN: Pixels = px(360.);
 pub struct WelcomeView {
     session: Entity<Session>,
     /// The provider the welcome signs in to: the Musicat account signed in through the browser.
-    /// With none, the welcome is Sonora's own sign-in screen.
+    /// With none, the welcome is Musicat's own sign-in screen.
     slug: Option<&'static str>,
     /// The address the browser was last opened on, so a prompt redrawn is not opened twice.
     opened: Option<String>,
-    /// Sonora's own sign-in screen, shown only when no provider signs in through the browser.
+    /// Musicat's own sign-in screen, shown only when no provider signs in through the browser.
     /// With Musicat there, no other provider or the music folders open the app without its
     /// account.
     others: Entity<LoginView>,

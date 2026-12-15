@@ -1,6 +1,6 @@
 //! A provider song, an outside recording, or a file in the music folder. Legacy station
 //! addresses remain readable so an old queue or pin does not prevent loading the rest.
-//! Only storage, Sonora Sessions and JSON see the text form.
+//! Only storage, listen-together sessions and JSON see the text form.
 
 use std::fmt;
 use std::path::{Path, PathBuf};

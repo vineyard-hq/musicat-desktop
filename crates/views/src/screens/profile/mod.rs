@@ -23,7 +23,7 @@ use gpui::{
 use i18n::t;
 use logic::profile::{CardKind, Draft, Layout, Range, plays_since};
 use music::{ItemId, UserProfile};
-use state::{PlaybackState, Session, SessionState, Sonora};
+use state::{Musicat, PlaybackState, Session, SessionState};
 use ui::{
     ActiveTheme as _, Button, Input, Label, ModalFocus, Popovers, Room, Scrollbar, Text, Vacancy,
     corners,
@@ -104,12 +104,12 @@ struct Frame {
 impl ProfileView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let me = cx.entity_id();
-        let sonora = Sonora::global(cx);
+        let musicat = Musicat::global(cx);
         let (session, library, history, playback) = (
-            sonora.session.clone(),
-            sonora.library.clone(),
-            sonora.history.clone(),
-            sonora.playback.clone(),
+            musicat.session.clone(),
+            musicat.library.clone(),
+            musicat.history.clone(),
+            musicat.playback.clone(),
         );
         // a switch to another account starts afresh, so a draft, a picture still being chosen
         // or a card in hand never lands on the account that came after. Going offline or
@@ -161,7 +161,7 @@ impl ProfileView {
     /// visit from another page, `arrived`, also starts with no editor, chooser, menu or Customize
     /// left open from before and resets scroll. Refreshing the page in place preserves all of them.
     pub(crate) fn open(&mut self, arrived: bool, cx: &mut Context<Self>) {
-        let history = Sonora::global(cx).history.clone();
+        let history = Musicat::global(cx).history.clone();
         history.update(cx, |history, cx| history.refresh(cx));
         if arrived {
             self.reset(cx);
@@ -268,9 +268,9 @@ impl ProfileView {
             return div().into_any_element();
         };
         let theme = *cx.theme();
-        let sonora = Sonora::global(cx);
-        let listening = matches!(sonora.playback.read(cx).state(), PlaybackState::Playing);
-        let plays = plays_since(sonora.history.read(cx).tracks(), Range::Month.since(now()));
+        let musicat = Musicat::global(cx);
+        let listening = matches!(musicat.playback.read(cx).state(), PlaybackState::Playing);
+        let plays = plays_since(musicat.history.read(cx).tracks(), Range::Month.since(now()));
 
         let mut strip = HeroMetaStrip::new();
         let mut told = false;

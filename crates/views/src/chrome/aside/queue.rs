@@ -15,8 +15,8 @@ use music::features::Radio;
 use music::{Contributor, RadioSeed, Shape, Track};
 use router::{Destination, LibraryTab, Link as _};
 use state::{
-    ListenMode, Playback, Queue, QueuePosition, QueueSections as Sections, QueueSlot as Slot,
-    QueueView, Shelf, Sonora, Whence,
+    ListenMode, Musicat, Playback, Queue, QueuePosition, QueueSections as Sections,
+    QueueSlot as Slot, QueueView, Shelf, Whence,
 };
 use ui::{
     ActiveTheme as _, Avatar, Button, Card, ClippedText, DraggedPin, Edge, Glowing as _, Initials,
@@ -125,14 +125,14 @@ impl QueuePanel {
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |this, _, cx| this.panel.redraw(cx))
             .detach();
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |this, _, cx| {
             if this.context_menu.is_some() {
                 this.panel.redraw(cx);
             }
         })
         .detach();
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         cx.observe(&settings, |this, _, cx| this.panel.redraw(cx))
             .detach();
 
@@ -191,7 +191,7 @@ impl QueuePanel {
             // Only where a station exists to keep the queue going, and never under an internet
             // radio station, which has no end for it to follow.
             .when(
-                Sonora::global(cx)
+                Musicat::global(cx)
                     .session
                     .read(cx)
                     .features_of(Shelf::Streaming)
@@ -261,7 +261,7 @@ impl QueuePanel {
     /// The account's songs from the one playing to the end of what is lined up, or `None` while
     /// no account is signed in to save them to.
     fn lined_up(&self, cx: &App) -> Option<Vec<Track>> {
-        let session = Sonora::global(cx).session.read(cx);
+        let session = Musicat::global(cx).session.read(cx);
         if !session.shelf_in_use(Shelf::Streaming) {
             return None;
         }
@@ -661,7 +661,7 @@ impl QueuePanel {
             Whence::Saved | Whence::Local => Destination::Library(LibraryTab::Songs),
         };
         let name = match origin.whence {
-            Whence::Saved => match Sonora::global(cx).library.read(cx).shape(Shelf::Streaming) {
+            Whence::Saved => match Musicat::global(cx).library.read(cx).shape(Shelf::Streaming) {
                 Shape::Saved => t!("library-liked-songs"),
                 Shape::Catalog(_) => t!("nav-songs"),
             },

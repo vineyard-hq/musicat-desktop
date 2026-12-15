@@ -221,7 +221,6 @@ settings-discord-preview-hint = Clique no nome, no selo ou em um botão para alt
 
 # the Discord status when the track is left out of it
 discord-listening = Ouvindo música
-get-sonora = Baixar o Sonora
 settings-fullscreen-controls-autohide-automatic = Automático
 settings-fullscreen-controls-autohide-always-hidden = Sempre ocultos
 settings-fullscreen-controls-autohide-always-shown = Sempre visíveis

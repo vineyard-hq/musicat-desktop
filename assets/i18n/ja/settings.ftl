@@ -220,7 +220,6 @@ settings-discord-preview-hint = 名前、バッジ、ボタンをクリックし
 
 # the Discord status when the track is left out of it
 discord-listening = 音楽を再生中
-get-sonora = Sonora を入手
 settings-fullscreen-controls-autohide-automatic = 自動
 settings-fullscreen-controls-autohide-always-hidden = 常に隠す
 settings-fullscreen-controls-autohide-always-shown = 常に表示

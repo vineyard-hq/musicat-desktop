@@ -177,7 +177,7 @@ impl Io {
             .worker_threads(WORKERS)
             .max_blocking_threads(BLOCKING)
             .thread_keep_alive(LINGER)
-            .thread_name("sonora-io")
+            .thread_name("musicat-io")
             .enable_all()
             .build()?;
 
@@ -550,7 +550,7 @@ struct QuitCancelledHook(QuitCancelled);
 
 impl Global for QuitCancelledHook {}
 
-pub struct Sonora {
+pub struct Musicat {
     pub session: Entity<Session>,
     /// Reads the page of the link the pointer rests on before it is pressed.
     pub ahead: Entity<Ahead>,
@@ -591,9 +591,9 @@ pub struct Sonora {
     pub autostart: Entity<Autostart>,
 }
 
-impl Global for Sonora {}
+impl Global for Musicat {}
 
-impl Sonora {
+impl Musicat {
     /// Finish deferred playlist removals before the platform shuts down.
     pub fn quit(cx: &mut App) {
         Self::global(cx)
@@ -837,7 +837,7 @@ pub fn init(
         cx,
     );
 
-    cx.set_global(Sonora {
+    cx.set_global(Musicat {
         ahead,
         sponsorblock,
         ai_filter,

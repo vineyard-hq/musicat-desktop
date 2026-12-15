@@ -1,6 +1,6 @@
 //! What the id of an album, artist, playlist or genre names: something the signed-in provider
 //! keeps, or something of the music folder. Inside the app such an id is always this type, and
-//! only storage, Sonora Sessions, navigation and JSON see its text form.
+//! only storage, listen-together sessions, navigation and JSON see its text form.
 
 use std::fmt;
 use std::sync::{Arc, LazyLock};

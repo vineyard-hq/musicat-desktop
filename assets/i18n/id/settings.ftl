@@ -220,7 +220,6 @@ settings-discord-preview-hint = Klik nama, lencana, atau tombol untuk mengubahny
 
 # the Discord status when the track is left out of it
 discord-listening = Mendengarkan musik
-get-sonora = Dapatkan Sonora
 settings-fullscreen-controls-autohide-automatic = Otomatis
 settings-fullscreen-controls-autohide-always-hidden = Selalu tersembunyi
 settings-fullscreen-controls-autohide-always-shown = Selalu tampil

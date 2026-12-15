@@ -221,7 +221,6 @@ settings-discord-preview-hint = Fai clic sul nome, sul badge o su un pulsante pe
 
 # the Discord status when the track is left out of it
 discord-listening = Sta ascoltando musica
-get-sonora = Scarica Sonora
 settings-fullscreen-controls-autohide-automatic = Automatico
 settings-fullscreen-controls-autohide-always-hidden = Sempre nascosti
 settings-fullscreen-controls-autohide-always-shown = Sempre visibili

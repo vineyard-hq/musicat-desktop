@@ -4,11 +4,6 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      sign:
-        description: Sign the Windows executables with the SignPath test certificate
-        type: boolean
-        default: false
   # nightly.yml builds main through here. The input is the nightly's version number, and its
   # presence publishes the build as the nightly prerelease instead of a tagged release.
   workflow_call:
@@ -123,9 +118,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$NIGHTLY" ]; then
-            export SONORA_VERSION="$NIGHTLY" SONORA_CHANNEL=nightly SONORA_COMMIT="$GITHUB_SHA"
+            export MUSICAT_VERSION="$NIGHTLY" MUSICAT_CHANNEL=nightly MUSICAT_COMMIT="$GITHUB_SHA"
           fi
-          cargo build --release --locked --package sonora --target "$TARGET"
+          cargo build --release --locked --package musicat-desktop --target "$TARGET"
 
       - name: reuse the released executable
         if: inputs.reuse && runner.os != 'macOS'
@@ -138,8 +133,8 @@ jobs:
           set -euo pipefail
           suffix=""
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
-          bash scripts/download-release-asset.sh "$TAG" "sonora-$TAG-$TARGET$suffix" \
-            "target/$TARGET/release/sonora$suffix"
+          bash scripts/download-release-asset.sh "$TAG" "musicat-$TAG-$TARGET$suffix" \
+            "target/$TARGET/release/musicat$suffix"
 
       - name: stage the executable
         if: ${{ !inputs.reuse || runner.os != 'macOS' }}
@@ -153,20 +148,20 @@ jobs:
           case "$RUNNER_OS" in
             macOS)
               cp \
-                "target/$TARGET/release/sonora" \
-                "dist/sonora-$TARGET"
+                "target/$TARGET/release/musicat" \
+                "dist/musicat-$TARGET"
               ;;
 
             Windows)
               cp \
-                "target/$TARGET/release/sonora.exe" \
-                "dist/sonora-$VERSION-$TARGET.exe"
+                "target/$TARGET/release/musicat.exe" \
+                "dist/musicat-$VERSION-$TARGET.exe"
               ;;
 
             *)
               cp \
-                "target/$TARGET/release/sonora" \
-                "dist/sonora-$VERSION-$TARGET"
+                "target/$TARGET/release/musicat" \
+                "dist/musicat-$VERSION-$TARGET"
               ;;
           esac
 
@@ -177,9 +172,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The executable is signed before the installer that wraps it is built, and the installer is
-  # signed after. This runs apart from the build because every request under the SignPath
-  # Foundation certificate waits for a manual approval.
+  # Musicat ships unsigned, so the installer wraps the executable the build job made as it is.
   windows:
     if: vars.MUSICAT_RELEASES == 'true'
     name: "windows installer (${{ matrix.target }})"
@@ -213,43 +206,10 @@ jobs:
           if [ -n "$NIGHTLY" ]; then version=nightly; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # A tag signs with the policy named by the SIGNPATH_RELEASE_POLICY variable, which stays unset
-      # until SignPath imports the production certificate. A manual run signs with the test
-      # certificate only when its sign input is ticked, since SignPath mails every request.
-      # Nightlies stay unsigned, since each signature would need an approval every night.
-      - name: pick the signing policy
-        id: signing
-        shell: bash
-        env:
-          NIGHTLY: ${{ inputs.nightly }}
-          EVENT: ${{ github.event_name }}
-          SIGN: ${{ inputs.sign }}
-          RELEASE_POLICY: ${{ vars.SIGNPATH_RELEASE_POLICY }}
-          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
-        run: |
-          policy=""
-          if [ -z "$NIGHTLY" ] && [ "$HAS_TOKEN" = true ]; then
-            case "$GITHUB_REF" in
-              refs/tags/*) policy="$RELEASE_POLICY" ;;
-              *) if [ "$EVENT" = workflow_dispatch ] && [ "$SIGN" = true ]; then policy=test-signing; fi ;;
-            esac
-          fi
-          echo "policy=$policy" >> "$GITHUB_OUTPUT"
-          echo "signing policy: ${policy:-none}"
-
       - uses: actions/download-artifact@v8
         with:
           name: windows-${{ matrix.target }}
           path: dist
-
-      - name: sign the executable
-        if: steps.signing.outputs.policy != ''
-        uses: ./.github/actions/sign
-        with:
-          file: dist/sonora-${{ steps.meta.outputs.version }}-${{ matrix.target }}.exe
-          artifact: unsigned-exe-${{ matrix.target }}
-          policy: ${{ steps.signing.outputs.policy }}
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
 
       - name: install Inno Setup
         shell: pwsh
@@ -261,30 +221,21 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           NIGHTLY: ${{ inputs.nightly }}
           TARGET: ${{ matrix.target }}
-          SONORA_ARCH: ${{ matrix.arch }}
-          SONORA_SETUP: ${{ matrix.setup }}
+          MUSICAT_ARCH: ${{ matrix.arch }}
+          MUSICAT_SETUP: ${{ matrix.setup }}
         run: |
           $number = if ($env:NIGHTLY) { $env:NIGHTLY } else { $env:VERSION.TrimStart("v") }
           if ($number -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
             $number = "0.0.0"
           }
-          $env:SONORA_VERSION = $number
+          $env:MUSICAT_VERSION = $number
           $channel = if ($env:NIGHTLY) { "nightly" } else { "stable" }
           @{ version = $number; channel = $channel; commit = $env:GITHUB_SHA } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM build.json
-          $env:SONORA_BUILD_METADATA = (Resolve-Path build.json).Path
-          $env:SONORA_EXE = (Resolve-Path "dist/sonora-$env:VERSION-$env:TARGET.exe").Path
-          $env:SONORA_DIST = (Resolve-Path "dist").Path
-          & "packaging/windows/check-executable.ps1" -Executable $env:SONORA_EXE
+          $env:MUSICAT_BUILD_METADATA = (Resolve-Path build.json).Path
+          $env:MUSICAT_EXE = (Resolve-Path "dist/musicat-$env:VERSION-$env:TARGET.exe").Path
+          $env:MUSICAT_DIST = (Resolve-Path "dist").Path
+          & "packaging/windows/check-executable.ps1" -Executable $env:MUSICAT_EXE
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/musicat.iss"
-
-      - name: sign the installer
-        if: steps.signing.outputs.policy != ''
-        uses: ./.github/actions/sign
-        with:
-          file: dist/${{ matrix.setup }}.exe
-          artifact: unsigned-setup-${{ matrix.target }}
-          policy: ${{ steps.signing.outputs.policy }}
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
 
       - uses: actions/upload-artifact@v7
         with:
@@ -341,56 +292,56 @@ jobs:
           set -euo pipefail
 
           mkdir -p \
-            Sonora.app/Contents/MacOS \
-            Sonora.app/Contents/Resources
+            Musicat.app/Contents/MacOS \
+            Musicat.app/Contents/Resources
 
           lipo -create \
-            -output Sonora.app/Contents/MacOS/sonora \
-            darwin/sonora-aarch64-apple-darwin \
-            darwin/sonora-x86_64-apple-darwin
-          chmod +x Sonora.app/Contents/MacOS/sonora
-          lipo -info Sonora.app/Contents/MacOS/sonora
+            -output Musicat.app/Contents/MacOS/musicat \
+            darwin/musicat-aarch64-apple-darwin \
+            darwin/musicat-x86_64-apple-darwin
+          chmod +x Musicat.app/Contents/MacOS/musicat
+          lipo -info Musicat.app/Contents/MacOS/musicat
 
           # Shell completions ship inside the bundle for anyone linking them into their shell.
-          completions=Sonora.app/Contents/Resources/completions
+          completions=Musicat.app/Contents/Resources/completions
           mkdir -p "$completions"
-          Sonora.app/Contents/MacOS/sonora completions bash > "$completions/sonora.bash"
-          Sonora.app/Contents/MacOS/sonora completions zsh > "$completions/_sonora"
-          Sonora.app/Contents/MacOS/sonora completions fish > "$completions/sonora.fish"
-          test -s "$completions/sonora.bash"
-          test -s "$completions/_sonora"
-          test -s "$completions/sonora.fish"
+          Musicat.app/Contents/MacOS/musicat completions bash > "$completions/musicat.bash"
+          Musicat.app/Contents/MacOS/musicat completions zsh > "$completions/_musicat"
+          Musicat.app/Contents/MacOS/musicat completions fish > "$completions/musicat.fish"
+          test -s "$completions/musicat.bash"
+          test -s "$completions/_musicat"
+          test -s "$completions/musicat.fish"
 
           cp \
-            assets/macos/sonora.icns \
+            assets/macos/musicat.icns \
             assets/macos/Assets.car \
-            Sonora.app/Contents/Resources/
+            Musicat.app/Contents/Resources/
 
           cp \
             COPYING \
-            Sonora.app/Contents/Resources/LICENSE
+            Musicat.app/Contents/Resources/LICENSE
 
           cp \
             docs/THIRD-PARTY.md \
-            Sonora.app/Contents/Resources/
+            Musicat.app/Contents/Resources/
 
           cp \
             assets/fonts/LICENSE.txt \
-            Sonora.app/Contents/Resources/LICENSE.Inter
+            Musicat.app/Contents/Resources/LICENSE.Inter
 
-          mkdir -p Sonora.app/Contents/Resources/icons
-          cp assets/icons/LICENSE Sonora.app/Contents/Resources/icons/LICENSE
+          mkdir -p Musicat.app/Contents/Resources/icons
+          cp assets/icons/LICENSE Musicat.app/Contents/Resources/icons/LICENSE
           for licence in assets/icons/*/LICENSE; do
             pack="$(basename "$(dirname "$licence")")"
-            cp "$licence" "Sonora.app/Contents/Resources/icons/LICENSE.$pack"
+            cp "$licence" "Musicat.app/Contents/Resources/icons/LICENSE.$pack"
           done
 
           sed \
             "s/@VERSION@/$NUMBER/g" \
             assets/macos/Info.plist \
-            > Sonora.app/Contents/Info.plist
+            > Musicat.app/Contents/Info.plist
 
-          plutil -lint Sonora.app/Contents/Info.plist
+          plutil -lint Musicat.app/Contents/Info.plist
 
       - name: reuse the released bundle
         if: inputs.reuse
@@ -399,10 +350,10 @@ jobs:
           TAG: ${{ inputs.reuse }}
         run: |
           set -euo pipefail
-          bash scripts/download-release-asset.sh "$TAG" "sonora-$TAG-macos.dmg" release.dmg
+          bash scripts/download-release-asset.sh "$TAG" "musicat-$TAG-macos.dmg" release.dmg
           mkdir mounted
           hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mounted" release.dmg
-          cp -R mounted/Sonora.app .
+          cp -R mounted/Musicat.app .
           hdiutil detach "$PWD/mounted"
 
       - name: record the bundle's channel
@@ -414,7 +365,7 @@ jobs:
           channel=stable
           if [ -n "$NIGHTLY" ]; then channel=nightly; fi
           jq -n --arg version "$version" --arg channel "$channel" --arg commit "$GITHUB_SHA" \
-            '{version: $version, channel: $channel, commit: $commit}' > Sonora.app/Contents/Resources/sonora-build.json
+            '{version: $version, channel: $channel, commit: $commit}' > Musicat.app/Contents/Resources/musicat-build.json
 
       # MACOS_CERTIFICATE is the base64 of a .p12 holding the Developer ID Application certificate
       # and its key, and APPLE_API_KEY the .p8 of an App Store Connect API key with the Developer
@@ -472,26 +423,26 @@ jobs:
           set -euo pipefail
 
           # A bundle reused from a release still carries that release's stapled ticket.
-          rm -f Sonora.app/Contents/CodeResources
+          rm -f Musicat.app/Contents/CodeResources
 
           if [ "$IDENTITY" = - ]; then
-            codesign --force --sign - Sonora.app
+            codesign --force --sign - Musicat.app
           else
             codesign \
               --force \
               --options runtime \
               --timestamp \
-              --entitlements assets/macos/sonora.entitlements \
+              --entitlements assets/macos/musicat.entitlements \
               --sign "$IDENTITY" \
-              Sonora.app
+              Musicat.app
           fi
 
           codesign \
             --verify \
             --strict \
             --verbose=2 \
-            Sonora.app
-          codesign --display --entitlements - --verbose=2 Sonora.app
+            Musicat.app
+          codesign --display --entitlements - --verbose=2 Musicat.app
 
       # The app gets its own ticket stapled before it goes on the disk image, so a copy someone or
       # the updater takes off the image opens offline too.
@@ -504,11 +455,11 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
-          ditto -c -k --keepParent Sonora.app "$RUNNER_TEMP/Sonora.zip"
-          bash scripts/notarize-macos.sh "$RUNNER_TEMP/Sonora.zip"
-          rm "$RUNNER_TEMP/Sonora.zip"
-          xcrun stapler staple Sonora.app
-          spctl --assess --type execute --verbose=2 Sonora.app
+          ditto -c -k --keepParent Musicat.app "$RUNNER_TEMP/Musicat.zip"
+          bash scripts/notarize-macos.sh "$RUNNER_TEMP/Musicat.zip"
+          rm "$RUNNER_TEMP/Musicat.zip"
+          xcrun stapler staple Musicat.app
+          spctl --assess --type execute --verbose=2 Musicat.app
 
       - name: create the disk image
         shell: bash
@@ -518,12 +469,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist staging
-          cp -R Sonora.app staging/
+          cp -R Musicat.app staging/
           ln -s /Applications staging/Applications
           megabytes=$(du -ms staging | cut -f1)
-          image="dist/sonora-$VERSION-macos.dmg"
+          image="dist/musicat-$VERSION-macos.dmg"
           hdiutil create \
-            -volname Sonora \
+            -volname Musicat \
             -srcfolder staging \
             -size "$((megabytes + 128))m" \
             -ov \
@@ -545,7 +496,7 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
-          image="dist/sonora-$VERSION-macos.dmg"
+          image="dist/musicat-$VERSION-macos.dmg"
           bash scripts/notarize-macos.sh "$image"
           xcrun stapler staple "$image"
           spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
@@ -616,12 +567,12 @@ jobs:
           update=""
           case "$number" in
             "" | *-*) ;;
-            *) update="$zsync|latest|sonora-*-$ARCH.AppImage.zsync" ;;
+            *) update="$zsync|latest|musicat-*-$ARCH.AppImage.zsync" ;;
           esac
           if [ -n "$NIGHTLY" ]; then
             version=nightly
             number="$NIGHTLY"
-            update="$zsync|nightly|sonora-*-$ARCH.AppImage.zsync"
+            update="$zsync|nightly|musicat-*-$ARCH.AppImage.zsync"
           fi
 
           {
@@ -668,12 +619,12 @@ jobs:
           set -euo pipefail
 
           mkdir -p AppDir/usr/bin
-          cp "staged/sonora-$VERSION-$TARGET" AppDir/usr/bin/sonora
-          chmod +x AppDir/usr/bin/sonora
+          cp "staged/musicat-$VERSION-$TARGET" AppDir/usr/bin/musicat
+          chmod +x AppDir/usr/bin/musicat
           channel=stable
           if [ -n "$NIGHTLY" ]; then channel=nightly; fi
           jq -n --arg version "$NUMBER" --arg channel "$channel" --arg commit "$GITHUB_SHA" \
-            '{version: $version, channel: $channel, commit: $commit}' > AppDir/usr/bin/sonora-build.json
+            '{version: $version, channel: $channel, commit: $commit}' > AppDir/usr/bin/musicat-build.json
 
           # Artwork is compiled into the executable. The AppDir supplies launcher integration.
           mkdir -p AppDir/usr/share/icons
@@ -683,38 +634,38 @@ jobs:
           # entry the Nix package installs stays as it is.
           homepage="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           mkdir -p desktop
-          cp assets/linux/sonora.desktop desktop/sonora.desktop
+          cp assets/linux/musicat.desktop desktop/musicat.desktop
           {
-            echo "X-AppImage-Name=Sonora"
+            echo "X-AppImage-Name=Musicat"
             echo "X-AppImage-Arch=$ARCH"
             echo "X-AppImage-Homepage=$homepage"
             if [ -n "$NUMBER" ]; then echo "X-AppImage-Version=$NUMBER"; fi
             if [ -n "$UPDATE" ]; then echo "X-AppImage-UpdateURL=$homepage"; fi
-          } >> desktop/sonora.desktop
-          desktop-file-validate desktop/sonora.desktop
+          } >> desktop/musicat.desktop
+          desktop-file-validate desktop/musicat.desktop
 
           ./linuxdeploy \
             --appdir AppDir \
-            --executable AppDir/usr/bin/sonora \
-            --desktop-file desktop/sonora.desktop \
-            --icon-file assets/linux/sonora.svg
+            --executable AppDir/usr/bin/musicat \
+            --desktop-file desktop/musicat.desktop \
+            --icon-file assets/linux/musicat.svg
 
           # appimagetool makes the image's own icon only from a PNG or XPM in the top level of the
           # AppDir, and linuxdeploy puts the SVG there.
-          cp assets/linux/icons/hicolor/256x256/apps/sonora.png AppDir/sonora.png
+          cp assets/linux/icons/hicolor/256x256/apps/musicat.png AppDir/musicat.png
 
           # The Vulkan loader has to be the host's: it is what finds the host's ICD, and a loader
           # this old paired with a current driver is how an AppImage stops starting.
           rm -f AppDir/usr/lib/libvulkan.so.1*
 
-          mkdir -p AppDir/usr/share/doc/sonora/icons
-          cp COPYING AppDir/usr/share/doc/sonora/LICENSE
-          cp docs/THIRD-PARTY.md AppDir/usr/share/doc/sonora/
-          cp assets/fonts/LICENSE.txt AppDir/usr/share/doc/sonora/LICENSE.Inter
-          cp assets/icons/LICENSE AppDir/usr/share/doc/sonora/icons/LICENSE
+          mkdir -p AppDir/usr/share/doc/musicat/icons
+          cp COPYING AppDir/usr/share/doc/musicat/LICENSE
+          cp docs/THIRD-PARTY.md AppDir/usr/share/doc/musicat/
+          cp assets/fonts/LICENSE.txt AppDir/usr/share/doc/musicat/LICENSE.Inter
+          cp assets/icons/LICENSE AppDir/usr/share/doc/musicat/icons/LICENSE
           for licence in assets/icons/*/LICENSE; do
             pack="$(basename "$(dirname "$licence")")"
-            cp "$licence" "AppDir/usr/share/doc/sonora/icons/LICENSE.$pack"
+            cp "$licence" "AppDir/usr/share/doc/musicat/icons/LICENSE.$pack"
           done
 
       - name: build the AppImage
@@ -724,7 +675,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          image="sonora-$VERSION-$ARCH.AppImage"
+          image="musicat-$VERSION-$ARCH.AppImage"
 
           # Given update information, appimagetool embeds it and writes the .zsync that
           # AppImageUpdate diffs against beside the image, with a zsyncmake of its own.
@@ -743,13 +694,13 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          image="sonora-$VERSION-$ARCH.AppImage"
+          image="musicat-$VERSION-$ARCH.AppImage"
           "./$image" --appimage-extract > /dev/null
-          test -x squashfs-root/usr/bin/sonora
-          test -f squashfs-root/sonora.desktop
-          grep -qx "X-AppImage-Arch=$ARCH" squashfs-root/sonora.desktop
+          test -x squashfs-root/usr/bin/musicat
+          test -f squashfs-root/musicat.desktop
+          grep -qx "X-AppImage-Arch=$ARCH" squashfs-root/musicat.desktop
           if [ -n "$NUMBER" ]; then
-            grep -qx "X-AppImage-Version=$NUMBER" squashfs-root/sonora.desktop
+            grep -qx "X-AppImage-Version=$NUMBER" squashfs-root/musicat.desktop
           fi
           if [ -n "$UPDATE" ]; then
             test -f "$image.zsync"
@@ -758,9 +709,9 @@ jobs:
           else
             test ! -e "$image.zsync"
           fi
-          test -f squashfs-root/usr/share/doc/sonora/THIRD-PARTY.md
+          test -f squashfs-root/usr/share/doc/musicat/THIRD-PARTY.md
           test ! -e squashfs-root/usr/lib/libvulkan.so.1
-          ldd squashfs-root/usr/bin/sonora
+          ldd squashfs-root/usr/bin/musicat
           rm -rf squashfs-root
 
       - uses: actions/upload-artifact@v7
@@ -787,7 +738,7 @@ jobs:
       - name: stage the licenses
         env:
           VERSION: ${{ github.ref_name }}
-        run: ./scripts/licenses-tarball.sh "dist/sonora-$VERSION-licenses.tar.gz"
+        run: ./scripts/licenses-tarball.sh "dist/musicat-$VERSION-licenses.tar.gz"
 
       - name: checksums
         run: cd dist && shasum -a 256 * > SHA256SUMS
@@ -830,14 +781,14 @@ jobs:
           merge-multiple: true
 
       - name: stage the licenses
-        run: ./scripts/licenses-tarball.sh dist/sonora-nightly-licenses.tar.gz
+        run: ./scripts/licenses-tarball.sh dist/musicat-nightly-licenses.tar.gz
 
       - name: record portable build metadata
         env:
           NIGHTLY: ${{ inputs.nightly }}
         run: |
           jq -n --arg version "$NIGHTLY" --arg commit "$GITHUB_SHA" \
-            '{version: $version, channel: "nightly", commit: $commit}' > dist/sonora-build.json
+            '{version: $version, channel: "nightly", commit: $commit}' > dist/musicat-build.json
 
       - name: checksums
         run: cd dist && shasum -a 256 * > SHA256SUMS
@@ -872,14 +823,14 @@ jobs:
           set -euo pipefail
           commit="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
           {
-            printf 'Sonora %s, built from [`%s`](%s) on `main`.\n\n' "$NIGHTLY" "${GITHUB_SHA:0:7}" "$commit"
+            printf 'Musicat %s, built from [`%s`](%s) on `main`.\n\n' "$NIGHTLY" "${GITHUB_SHA:0:7}" "$commit"
             if [ -n "$REUSED" ]; then
               printf 'This nightly uses the executables from stable release %s.\n' "$REUSED"
             else
               printf 'A nightly build has not been through the testing a release gets. '
               printf 'Report what breaks in the issues and mention that it is the nightly.\n'
             fi
-            printf '\nFor a portable executable, keep sonora-build.json beside it to preserve its nightly version and update channel.\n'
+            printf '\nFor a portable executable, keep musicat-build.json beside it to preserve its nightly version and update channel.\n'
           } > notes.md
           if gh release view nightly-build > /dev/null 2>&1; then
             gh release upload nightly-build dist/* --clobber

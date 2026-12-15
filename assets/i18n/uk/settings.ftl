@@ -222,7 +222,6 @@ settings-discord-preview-hint = Натисніть назву, значок аб
 
 # the Discord status when the track is left out of it
 discord-listening = Слухає музику
-get-sonora = Завантажити Sonora
 settings-fullscreen-controls-autohide-automatic = Автоматично
 settings-fullscreen-controls-autohide-always-hidden = Завжди приховано
 settings-fullscreen-controls-autohide-always-shown = Завжди показано

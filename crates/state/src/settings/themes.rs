@@ -25,10 +25,12 @@ use ui::{Theme, ThemeKind, ThemeOverrides};
 include!(concat!(env!("OUT_DIR"), "/themes.rs"));
 
 const FORMAT_VERSION: u32 = 1;
-/// The scheme every link meant for Musicat itself uses.
-const SCHEME: &str = "sonora:";
-/// What a theme link starts with. The theme file or family follows as unpadded base64url.
-const THEME_LINK: &str = "sonora://theme/";
+/// The schemes a link meant for Musicat itself uses: its own, and Sonora's, which theme links
+/// shared from Sonora's gallery still carry.
+const SCHEMES: [&str; 2] = ["musicat:", "sonora:"];
+/// What a theme link has after its scheme. The theme file or family follows as unpadded
+/// base64url.
+const THEME_PATH: &str = "//theme/";
 /// The longest theme link read. A full theme file encodes to about 2 KiB.
 const LINK_LIMIT: usize = 16 * 1024;
 /// How many variants a linked family may have.
@@ -323,22 +325,22 @@ pub(super) fn load(directory: &Path, previous: &[ThemeVariant]) -> Loaded {
 /// Whether `text` is a link in Musicat's own scheme, which no provider reads and which is never
 /// a file to play.
 pub fn is_own_link(text: &str) -> bool {
-    text.trim()
-        .get(..SCHEME.len())
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(SCHEME))
+    after_scheme(text.trim()).is_some()
 }
 
-/// Reads the theme a `sonora://theme/` link carries. The link has to be short, its payload pure
+/// Reads the theme a `musicat://theme/` or `sonora://theme/` link carries. The link has to be short, its payload pure
 /// base64url, and the file inside has to pass the same checks as one in the themes folder. A
 /// name or author with control or direction characters is refused, since both are shown as
 /// they are.
 pub fn read_link(text: &str) -> Result<ThemeOffer> {
     let text = text.trim();
     anyhow::ensure!(text.len() <= LINK_LIMIT, "theme link is too long");
-    let payload = text
-        .get(..THEME_LINK.len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case(THEME_LINK))
-        .map(|_| &text[THEME_LINK.len()..])
+    let payload = after_scheme(text)
+        .and_then(|rest| {
+            rest.get(..THEME_PATH.len())
+                .filter(|path| path.eq_ignore_ascii_case(THEME_PATH))
+                .map(|_| &rest[THEME_PATH.len()..])
+        })
         .context("not a theme link")?;
     // a browser on Windows may hand the link over with a slash added
     let payload = payload.strip_suffix('/').unwrap_or(payload);
@@ -762,4 +764,13 @@ fn write(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(std::io::Error::from)
         .with_context(|| format!("cannot publish {}", path.display()))?;
     Ok(())
+}
+
+/// What follows one of Musicat's schemes in `text`, case aside, or `None` for any other link.
+fn after_scheme(text: &str) -> Option<&str> {
+    SCHEMES.into_iter().find_map(|scheme| {
+        text.get(..scheme.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            .map(|_| &text[scheme.len()..])
+    })
 }

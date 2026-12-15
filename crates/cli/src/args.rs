@@ -21,9 +21,9 @@ use crate::item;
 /// shapes are kept apart and joined in `into_command`.
 #[derive(Parser)]
 #[command(
-    name = "sonora",
+    name = "musicat",
     about = "A native, familiar music streaming client",
-    override_usage = "sonora [FILE_OR_LINK]...\n       sonora [--json] <COMMAND>",
+    override_usage = "musicat [FILE_OR_LINK]...\n       musicat [--json] <COMMAND>",
     disable_help_subcommand = true,
     disable_version_flag = true,
     arg = Arg::new("version")
@@ -54,10 +54,10 @@ impl Refusal {
     }
 }
 
-/// Edits of the play order, available under `sonora queue`.
+/// Edits of the play order, available under `musicat queue`.
 #[derive(Subcommand)]
 enum QueueEdit {
-    /// Remove an upcoming row by the `uid` printed in `sonora queue --json`.
+    /// Remove an upcoming row by the `uid` printed in `musicat queue --json`.
     Remove { uid: String },
     /// Move an upcoming row to a gap in the upcoming queue.
     Move { uid: String, gap: usize },
@@ -175,10 +175,10 @@ enum Sub {
     Providers,
     /// Print the current provider, or switch to one that has an account.
     Provider {
-        /// A provider as `sonora providers` lists it, such as `musicat-account`.
+        /// A provider as `musicat providers` lists it, such as `musicat-account`.
         slug: Option<String>,
     },
-    /// Print the Sonora Session Sonora is in, or start, join or leave one.
+    /// Print the listen-together session Musicat is in, or start, join or leave one.
     Session {
         #[command(subcommand)]
         action: Option<SessionSub>,
@@ -187,7 +187,7 @@ enum Sub {
     Completions { shell: Shell },
 }
 
-/// Edits of the listener's playlists, available under `sonora playlist`.
+/// Edits of the listener's playlists, available under `musicat playlist`.
 #[derive(Subcommand)]
 enum PlaylistArg {
     /// List the playlists in the library.
@@ -226,7 +226,7 @@ enum PlaylistArg {
     Delete { id: String },
 }
 
-/// What `sonora session` does with a Sonora Session.
+/// What `musicat session` does with a listen-together session.
 #[derive(Subcommand)]
 enum SessionSub {
     /// Start a session on the current provider and print its code.
@@ -340,7 +340,7 @@ pub fn completions(shell: Shell) {
     // the version only has to be there for `-v` to build, a script never shows it
     let mut command = Args::command().version(env!("CARGO_PKG_VERSION"));
     let mut script = Vec::new();
-    clap_complete::generate(shell, &mut command, "sonora", &mut script);
+    clap_complete::generate(shell, &mut command, "musicat", &mut script);
     io::stdout().write_all(&script).ok();
 }
 
@@ -587,7 +587,7 @@ mod tests {
     use super::*;
 
     fn parsed(args: &[&str]) -> CommandType {
-        let args: Vec<OsString> = std::iter::once("sonora")
+        let args: Vec<OsString> = std::iter::once("musicat")
             .chain(args.iter().copied())
             .map(OsString::from)
             .collect();
@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn queue_reads_as_a_snapshot_request() {
         let CommandType::Remote(request, format) = parsed(&["queue"]) else {
-            panic!("`sonora queue` should ask the running Musicat");
+            panic!("`musicat queue` should ask the running Musicat");
         };
         assert_eq!(request, Request::Queue(QueueCommand::Snapshot));
         assert_eq!(format, Format::Text);
@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn queue_json_keeps_the_snapshot_request() {
         let CommandType::Remote(request, format) = parsed(&["queue", "--json"]) else {
-            panic!("`sonora queue --json` should ask the running Musicat");
+            panic!("`musicat queue --json` should ask the running Musicat");
         };
         assert_eq!(request, Request::Queue(QueueCommand::Snapshot));
         assert_eq!(format, Format::Json);
@@ -648,7 +648,7 @@ mod tests {
             (&["lyrics", "--json"], Format::Json),
         ] {
             let CommandType::Remote(request, format) = parsed(args) else {
-                panic!("`sonora lyrics` should ask the running Musicat");
+                panic!("`musicat lyrics` should ask the running Musicat");
             };
             assert_eq!(request, Request::Lyrics);
             assert_eq!(format, expected);
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn quit_asks_the_running_app_to_close() {
         let CommandType::Remote(request, _) = parsed(&["quit"]) else {
-            panic!("`sonora quit` should ask the running Musicat");
+            panic!("`musicat quit` should ask the running Musicat");
         };
         assert_eq!(request, Request::Quit);
         assert!(!request.streams());
@@ -675,7 +675,7 @@ mod tests {
             (&["mute", "--json"][..], None, Format::Json),
         ] {
             let CommandType::Remote(actual, actual_format) = parsed(args) else {
-                panic!("`sonora mute` should ask the running Musicat");
+                panic!("`musicat mute` should ask the running Musicat");
             };
             assert_eq!(actual, Request::Playback(PlaybackCommand::Mute(switch)));
             assert_eq!(actual_format, format);
@@ -704,7 +704,7 @@ mod tests {
             (&["like", "--json"][..], Request::Like(None), Format::Json),
         ] {
             let CommandType::Remote(actual, actual_format) = parsed(args) else {
-                panic!("`sonora like` should ask the running Musicat");
+                panic!("`musicat like` should ask the running Musicat");
             };
             assert_eq!(actual, request);
             assert_eq!(actual_format, format);
@@ -713,13 +713,13 @@ mod tests {
 
     #[test]
     fn mute_rejects_an_unknown_switch() {
-        let args = ["sonora", "mute", "perhaps"].map(OsString::from);
+        let args = ["musicat", "mute", "perhaps"].map(OsString::from);
         assert!(parse(args.to_vec(), "0.0.0").is_err());
     }
 
     #[test]
     fn like_rejects_an_unknown_switch() {
-        let args = ["sonora", "like", "perhaps"].map(OsString::from);
+        let args = ["musicat", "like", "perhaps"].map(OsString::from);
         assert!(parse(args.to_vec(), "0.0.0").is_err());
     }
 
@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn add_refuses_a_position_below_one() {
         for at in ["0", "-1", "not-a-number"] {
-            let args = ["sonora", "add", "--at", at, "-s", "queen"].map(OsString::from);
+            let args = ["musicat", "add", "--at", at, "-s", "queen"].map(OsString::from);
             assert!(parse(args.to_vec(), "0.0.0").is_err(), "position: {at}");
         }
     }
@@ -815,7 +815,7 @@ mod tests {
 
     #[test]
     fn playlist_public_refuses_other_words() {
-        let args = ["sonora", "playlist", "public", "p1", "perhaps"].map(OsString::from);
+        let args = ["musicat", "playlist", "public", "p1", "perhaps"].map(OsString::from);
         assert!(parse(args.to_vec(), "0.0.0").is_err());
     }
 
@@ -877,7 +877,7 @@ mod tests {
 
     #[test]
     fn local_needs_a_search() {
-        let args = ["sonora", "play", "--local"].map(OsString::from);
+        let args = ["musicat", "play", "--local"].map(OsString::from);
         assert!(parse(args.to_vec(), "0.0.0").is_err());
     }
 }
