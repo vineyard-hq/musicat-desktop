@@ -2626,6 +2626,9 @@ async fn retrieve(
     if entries.is_empty() {
         return Err(Halt::Fail(Failure::Empty));
     }
+    // the app's copy moves past the read with the disk's, so a run that fails before matching
+    // reports anything goes again from the entries kept rather than reading the list again
+    publish(job, &entries, this, cx)?;
     Ok(entries)
 }
 
