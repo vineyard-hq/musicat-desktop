@@ -8803,10 +8803,20 @@ impl Library {
     /// filled, the way the library's own edits of a playlist do. Its count first takes the
     /// `songs` the import knows it holds, so a mosaic is painted for that count rather than for
     /// the empty playlist the import made. One read of the playlist's songs; nothing when the
-    /// library does not list the playlist yet, since its listing reads them once it lands.
+    /// library does not list the playlist yet, since its listing reads them once it lands. A
+    /// mosaic painted for fewer songs, while the import was still writing or before an update,
+    /// is dropped so the one for the songs it holds now is painted; its own picture stays.
     pub(crate) fn imported(&mut self, id: &ItemId, songs: u32, cx: &mut Context<Self>) {
+        let cache = mosaic::cache();
         if !self.amend_playlist_quietly(id, |playlist| {
             playlist.track_count = playlist.track_count.max(songs);
+            if playlist
+                .cover
+                .as_deref()
+                .is_some_and(|cover| cache.painted(cover))
+            {
+                playlist.cover = None;
+            }
         }) {
             return;
         }
