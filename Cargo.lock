@@ -4675,7 +4675,6 @@ dependencies = [
  "icons",
  "identity",
  "image",
- "import-sources",
  "input",
  "instance",
  "interprocess",
