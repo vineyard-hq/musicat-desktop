@@ -1148,6 +1148,37 @@ mod tests {
         assert_eq!(picked(&decided(&starboy, &[tribute])), Some("tribute"));
     }
 
+    /// The Vitamin String Quartet's "Starboy" as YouTube Music lists it (`OZ2poUsw9WY`, 3:54 on
+    /// "VSQ Performs the Weeknd"), against the original's row of a playlist file. Also as an
+    /// album track list could give it, credited to the act it covers.
+    #[test]
+    fn a_string_quartet_cover_never_stands_in_for_the_original() {
+        let mut starboy = source("Starboy", "The Weeknd", 230);
+        starboy.album = Some("Starboy".to_owned());
+        let cover = song(
+            "OZ2poUsw9WY",
+            "Starboy",
+            "Vitamin String Quartet",
+            "VSQ Performs the Weeknd",
+            234,
+        );
+        let credited = song(
+            "OZ2poUsw9WY",
+            "Starboy",
+            "The Weeknd",
+            "VSQ Performs the Weeknd",
+            234,
+        );
+        for candidate in [&cover, &credited] {
+            let outcome = decided(&starboy, std::slice::from_ref(candidate));
+            assert!(matches!(outcome, Outcome::NoMatch { .. }), "{outcome:?}");
+        }
+        // the quartet's own row of the file takes its own recording
+        let mut quartet = source("Starboy", "Vitamin String Quartet", 233);
+        quartet.album = Some("VSQ Performs the Weeknd".to_owned());
+        assert_eq!(picked(&decided(&quartet, &[cover])), Some("OZ2poUsw9WY"));
+    }
+
     #[test]
     fn an_explicit_source_with_only_a_clean_version_is_ambiguous() {
         let mut explicit = source("Song", "Artist", 200);
