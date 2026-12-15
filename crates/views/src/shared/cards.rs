@@ -104,11 +104,20 @@ pub(crate) fn playlist_card(
 }
 
 /// A playlist an import is filling that the library does not list yet: its name and cover from
-/// the import's card, and how far the import has got where the owner would stand. It opens
-/// nothing and plays nothing until the playlist itself takes its place.
-pub(crate) fn arriving_playlist_card(id: impl Into<ElementId>, arriving: &ImportArriving) -> Card {
+/// the import's card, and how far the import has got where the owner would stand. It plays
+/// nothing until the playlist itself takes its place, and the caller gives it a `press` that
+/// opens the playlist once it exists.
+pub(crate) fn arriving_playlist_card(
+    id: impl Into<ElementId>,
+    arriving: &ImportArriving,
+    cx: &App,
+) -> Card {
+    let spoken = ImportLine::spoken(&arriving.playlist, Some(arriving.progress), cx);
     Card::new(id, SharedString::from(arriving.name.clone()))
-        .aria_description(t!("kind-playlist"))
+        .aria_description(spoken_caption([
+            t!("kind-playlist"),
+            spoken.unwrap_or_default(),
+        ]))
         // the same stand-in as any other playlist without a cover, so the tile keeps it on
         .cover(arriving.artwork.clone())
         .weight(FontWeight::SEMIBOLD)
@@ -117,6 +126,19 @@ pub(crate) fn arriving_playlist_card(id: impl Into<ElementId>, arriving: &Import
                 .at(arriving.progress)
                 .compact(),
         )
+}
+
+/// `card` of `playlist` saying how far the import filling it has got, on the tile where its
+/// owner stands and to a screen reader after the owner, while an import does.
+pub(crate) fn importing_playlist(card: Card, playlist: &Playlist, cx: &App) -> Card {
+    let Some(spoken) = ImportLine::spoken(&playlist.id, None, cx) else {
+        return card;
+    };
+    card.aria_description(spoken_caption([
+        SharedString::from(playlist.owner.clone()),
+        spoken,
+    ]))
+    .bare_meta(ImportLine::new(playlist.id.clone()).compact())
 }
 
 /// A folder among the playlists it sits with. It wears the cover of a playlist inside it under

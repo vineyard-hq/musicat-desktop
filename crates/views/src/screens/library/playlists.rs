@@ -595,6 +595,29 @@ fn unlisted(
         .collect()
 }
 
+/// What a press on the tile of a playlist arriving from an import comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Awaited {
+    /// The library lists the playlist, so its page opens.
+    Open,
+    /// The import has not made the playlist yet, so the page opens once it has.
+    Wait,
+    /// No import brings the playlist any longer, so there is nothing to open.
+    Forget,
+}
+
+impl Awaited {
+    /// What the press comes to, told whether the library lists the playlist and whether an
+    /// import still brings it.
+    pub(super) fn of(listed: bool, arriving: bool) -> Self {
+        match (listed, arriving) {
+            (true, _) => Self::Open,
+            (false, true) => Self::Wait,
+            (false, false) => Self::Forget,
+        }
+    }
+}
+
 /// Whether an import is filling the playlist now.
 fn importing(id: &ItemId, cx: &App) -> bool {
     Musicat::global(cx).imports.read(cx).progress(id).is_some()
@@ -639,5 +662,13 @@ mod tests {
         assert_eq!(names, ["a", "c"]);
         assert!(unlisted(vec![arriving("a")], |_| true).is_empty());
         assert_eq!(unlisted(vec![arriving("a")], |_| false).len(), 1);
+    }
+
+    #[test]
+    fn a_pressed_arriving_tile_opens_its_playlist_once_the_library_lists_it() {
+        assert_eq!(Awaited::of(false, true), Awaited::Wait);
+        assert_eq!(Awaited::of(true, false), Awaited::Open);
+        assert_eq!(Awaited::of(true, true), Awaited::Open);
+        assert_eq!(Awaited::of(false, false), Awaited::Forget);
     }
 }

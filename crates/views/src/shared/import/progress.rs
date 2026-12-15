@@ -50,6 +50,18 @@ impl ImportLine {
         self.stop = true;
         self
     }
+
+    /// What the line says to a screen reader for `playlist`, from `given` or else from the
+    /// import, for a tile to carry in its own description. `None` while no import fills it.
+    pub fn spoken(
+        playlist: &ItemId,
+        given: Option<ImportProgress>,
+        cx: &App,
+    ) -> Option<SharedString> {
+        let imports = Musicat::global(cx).imports.read(cx);
+        let progress = given.or_else(|| imports.progress(playlist))?;
+        Some(Stage::of(progress, imports.queued(playlist)).text(false))
+    }
 }
 
 impl Styled for ImportLine {

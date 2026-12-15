@@ -10,7 +10,6 @@ use std::time::Duration;
 use crate::chrome::tools::{self, Sliders};
 use crate::chrome::{Chrome, Searchable, SheetTint, Tool, Toolbar, Tooled};
 use crate::shared::artist_links::ArtistLinks as _;
-use crate::shared::import::ImportLine;
 use crate::shared::menus::{ItemMenu, liked_menu, new_playlist_menu};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 
@@ -47,7 +46,7 @@ use crate::shared::tracks::{
 use crate::shared::{cards, local, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
-use playlists::{PlaylistField, PlaylistSource};
+use playlists::{Awaited, PlaylistField, PlaylistSource};
 
 impl From<LibraryTab> for Section {
     fn from(tab: LibraryTab) -> Self {
@@ -284,9 +283,44 @@ pub struct LibraryView {
     /// The playlists arriving from imports as the Playlists rows last counted them, so the rows
     /// are read again only when one comes or goes, not on every song an import adds.
     arriving: Vec<ItemId>,
+    /// The playlist arriving from an import whose tile was pressed before the library listed
+    /// it, opened as soon as the library does.
+    awaited: Option<ItemId>,
 }
 
 impl LibraryView {
+    /// Opens the playlist an arriving tile stands for, at once when the library lists it already
+    /// and otherwise as soon as it does.
+    fn await_playlist(&mut self, playlist: ItemId, cx: &mut Context<Self>) {
+        self.awaited = Some(playlist);
+        self.open_awaited(cx);
+    }
+
+    /// Opens the awaited playlist once the library lists it, and lets the wish go when no
+    /// import brings the playlist any longer.
+    fn open_awaited(&mut self, cx: &mut Context<Self>) {
+        let Some(playlist) = self.awaited.clone() else {
+            return;
+        };
+        let listed = self.library.read(cx).playlist(&playlist).is_some();
+        let arriving = Musicat::global(cx)
+            .imports
+            .read(cx)
+            .arriving(cx)
+            .iter()
+            .any(|arriving| arriving.playlist == playlist);
+        match Awaited::of(listed, arriving) {
+            Awaited::Wait => {}
+            Awaited::Forget => self.awaited = None,
+            Awaited::Open => {
+                self.awaited = None;
+                let opened = SharedString::from(playlist.text());
+                // the router may ask this page to redraw, so it moves after this update
+                cx.defer(move |cx| navigate(Destination::Playlist(opened), cx));
+            }
+        }
+    }
+
     /// Starts the page at the top when navigation returns to it.
     pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
         for table in self.tables() {
@@ -377,6 +411,7 @@ impl LibraryView {
 
         cx.observe(&library, |this, _, cx| {
             this.rebuild(cx);
+            this.open_awaited(cx);
             cx.notify();
         })
         .detach();
@@ -422,6 +457,7 @@ impl LibraryView {
                     Section::ALL.map(|section| section == Section::Playlists),
                     cx,
                 );
+                this.open_awaited(cx);
             }
             cx.notify();
         })
@@ -544,6 +580,7 @@ impl LibraryView {
             sliders: Section::ALL.map(|_| Sliders::default()),
             me: me.downgrade(),
             arriving: Vec::new(),
+            awaited: None,
         };
         view.restore(cx);
         view
@@ -1361,8 +1398,13 @@ impl LibraryView {
             .arriving_at(row, cx)
         {
             let id = SharedString::from(format!("library-arriving-{}", arriving.playlist));
+            let (me, awaited) = (self.me.clone(), arriving.playlist.clone());
             return Some(
-                cards::arriving_playlist_card(id, &arriving)
+                cards::arriving_playlist_card(id, &arriving, cx)
+                    .press(move |_, _, cx| {
+                        me.update(cx, |this, cx| this.await_playlist(awaited.clone(), cx))
+                            .ok();
+                    })
                     .tile(card)
                     .flat()
                     .aria_position_in_set(display + 1)
@@ -1378,19 +1420,11 @@ impl LibraryView {
             false => cards::playlist_card,
         };
         let id = SharedString::from(format!("library-playlist-{}", playlist.id));
-        let importing = Musicat::global(cx)
-            .imports
-            .read(cx)
-            .progress(&playlist.id)
-            .is_some();
 
         Some(
             build(id, &playlist, &self.playback, cx)
                 .map(|card| cards::marked_local(card, local))
-                // an importing playlist says how far it has got where its owner stands
-                .when(importing, |card| {
-                    card.bare_meta(ImportLine::new(playlist.id.clone()).compact())
-                })
+                .map(|card| cards::importing_playlist(card, &playlist, cx))
                 .tile(card)
                 .flat()
                 .aria_position_in_set(display + 1)
