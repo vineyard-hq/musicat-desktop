@@ -140,8 +140,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- A streamed song now carries on after its connection drops for up to about 45 seconds instead of being skipped after 20.
-- Pausing while a song waits on a slow connection now pauses at once, and the song carries on from the same spot when you resume.
+- A YouTube Music or SoundCloud song streamed as one file now carries on after its connection drops for up to about 45 seconds instead of being skipped after 20.
+- Stopping, skipping or seeking a YouTube Music song that waits on a stalled connection now takes effect at once, and a YouTube Music song whose connection breaks is reported as failed instead of ending early.
+- Pausing while a song waits on a slow connection now pauses at once, stays paused when the output device changes, and the song carries on from the same spot when you resume.
 - Password fields no longer copy or cut their text to the clipboard.
 - A restored queue shows right away when Musicat starts signed in, and comes back even if the first check of its songs fails.
 - Restarting partway through a long playlist keeps the whole queue, and turning shuffle off afterwards returns to the playlist's own order.

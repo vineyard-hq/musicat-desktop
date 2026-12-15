@@ -5852,6 +5852,12 @@ impl Playback {
         }
         self.deferred_advance = None;
         self.deferred_open = None;
+        // The clock stops with the press, not when the engine gets round to answering it, which a
+        // read blocked on the network can hold up. The pause it reports puts it where it stopped.
+        if self.clock_runs() {
+            let at = self.live_position();
+            self.clock.reset(at, false);
+        }
         self.intent = Intent::Pause;
         self.pressed = Some(Instant::now());
         if let Some(engine) = self.active_engine() {
@@ -6186,7 +6192,7 @@ impl Playback {
 
     /// The position right now: the clock while playing, else `position`. Never past the end.
     pub fn live_position(&self) -> Duration {
-        let live = match self.state == PlaybackState::Playing {
+        let live = match self.clock_runs() {
             true => self.clock.now(),
             false => self.position,
         };
@@ -6194,6 +6200,12 @@ impl Playback {
             Some(total) if !total.is_zero() => live.min(total),
             _ => live,
         }
+    }
+
+    /// Whether the shown position moves on its own: the engine is playing and no pause has been
+    /// pressed since that it has yet to answer.
+    fn clock_runs(&self) -> bool {
+        self.state == PlaybackState::Playing && self.intent == Intent::Play
     }
 
     pub fn track(&self) -> Option<&Track> {
@@ -6757,10 +6769,12 @@ impl Playback {
             .map(|(_, at)| at)
             .unwrap_or_else(|| self.live_position());
         // a play the engine has yet to confirm, as when the output it woke had to reopen,
-        // still plays on the new one
+        // still plays on the new one, and a pause it has yet to confirm, as while a read blocks
+        // on the network, stays paused on it
         let playing = match self.state {
-            PlaybackState::Playing => Some(true),
-            PlaybackState::Loading | PlaybackState::Paused => Some(self.intent == Intent::Play),
+            PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Paused => {
+                Some(self.intent == Intent::Play)
+            }
             PlaybackState::Idle => Some(false),
             PlaybackState::Failed(_) => None,
         };
@@ -6818,9 +6832,9 @@ impl Playback {
     /// Moves playback onto a fresh engine, as after a reconnect, and resumes where it was if it
     /// was playing, loading to play, or waiting to.
     fn rebind(&mut self, playback: Arc<dyn PlaybackFactory>, cx: &mut Context<Self>) {
+        // a pause the engine has yet to confirm stays paused on the new engine
         let resume = match self.state {
-            PlaybackState::Playing => true,
-            PlaybackState::Loading => self.intent == Intent::Play,
+            PlaybackState::Playing | PlaybackState::Loading => self.intent == Intent::Play,
             _ => false,
         } || self.awaiting_reconnect;
         self.awaiting_reconnect = false;
@@ -7103,12 +7117,10 @@ impl Playback {
                 self.follow_up_seek(cx);
             }
             BackendEvent::Seeked { at, .. } => {
-                self.position = self.clock.landed(
-                    at,
-                    &mut self.seek_target,
-                    pending.is_some(),
-                    self.state == PlaybackState::Playing,
-                );
+                let running = self.clock_runs();
+                self.position =
+                    self.clock
+                        .landed(at, &mut self.seek_target, pending.is_some(), running);
                 self.remember(true, cx);
                 cx.emit(PlaybackEvent::Seeked);
                 self.on_sync_seeked(cx);
@@ -7126,7 +7138,7 @@ impl Playback {
                     failed = true;
                 }
                 self.position = at;
-                match (self.state == PlaybackState::Playing, failed) {
+                match (self.clock_runs(), failed) {
                     (true, true) => self.clock.reset(at, true),
                     (true, false) => self.clock.correct(at),
                     (false, _) => self.clock.reset(at, false),
