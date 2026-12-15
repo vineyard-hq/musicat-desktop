@@ -207,12 +207,17 @@ impl Http {
             }
             if status.is_server_error() {
                 log::warn!("import: {place} answered {status} on attempt {attempt}");
+                // a 503 may say when to come back: a long wait is handed back as a throttle is,
+                // rather than asked again before it is over
+                if let Some(after) = reply.retry_after.filter(|after| *after > LONGEST_WAIT) {
+                    return Err(RetrieveError::RateLimited {
+                        retry_after: Some(after),
+                    });
+                }
                 if last {
                     return Err(RetrieveError::Offline);
                 }
-                // a 503 may say when to come back, which is kept to when it is not too long
-                let after = reply.retry_after.filter(|after| *after <= LONGEST_WAIT);
-                tokio::time::sleep(after.unwrap_or(wait).max(wait)).await;
+                tokio::time::sleep(reply.retry_after.unwrap_or(wait).max(wait)).await;
                 wait *= 2;
                 continue;
             }
@@ -403,6 +408,21 @@ pub(crate) mod tests {
             error,
             Some(RetrieveError::RateLimited {
                 retry_after: Some(Duration::from_secs(3600))
+            })
+        );
+        assert_eq!(http.sent(), 1);
+
+        // a server error that names a long wait is handed back the same way, sent once
+        let http = scripted(vec![Ok(Reply {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: Some(Duration::from_secs(120)),
+            body: Ok(Vec::new()),
+        })]);
+        let error = http.get("https://example.com/a", &[]).await.err();
+        assert_eq!(
+            error,
+            Some(RetrieveError::RateLimited {
+                retry_after: Some(Duration::from_secs(120))
             })
         );
         assert_eq!(http.sent(), 1);
