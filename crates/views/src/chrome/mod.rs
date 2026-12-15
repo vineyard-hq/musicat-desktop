@@ -176,6 +176,31 @@ fn page_fit(content: Pixels, page: Pixels, width: PageWidth) -> Pixels {
     }
 }
 
+/// The content area between the sidebars and the page standing in it, as a frame shows them or
+/// as they stand once every sliding sidebar has landed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pane {
+    pub(crate) content: Pixels,
+    /// The width a page lays itself out in. The centred layout stops it at `metrics.page`, and
+    /// the wide layout lets it fill the content area.
+    pub(crate) page: Pixels,
+}
+
+impl Pane {
+    /// The pane a content area `content` wide holds under the chosen page width.
+    fn of(content: Pixels, cx: &App) -> Self {
+        Self {
+            content,
+            page: page_of(content, cx),
+        }
+    }
+
+    /// How much wider than its page the content area is on each side.
+    pub(crate) fn margin(self) -> Pixels {
+        ((self.content - self.page) / 2.).max(Pixels::ZERO)
+    }
+}
+
 /// The padding on either side of a page, which differs when the page stands centred on the
 /// window rather than on the content area.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -362,30 +387,31 @@ impl Chrome {
         content_beside(chrome.sidebar_left, chrome.sidebar_right, window)
     }
 
-    /// How much wider the page will be once every sliding sidebar has landed, negative while one
-    /// slides out over it and nothing at rest. A layout that packs by width reads it to pack once
-    /// for where the page is going rather than again on every frame of the slide.
-    pub fn landing(window: &Window, cx: &App) -> Pixels {
+    /// The content area and page this frame shows.
+    pub(crate) fn pane(window: &Window, cx: &App) -> Pane {
+        Pane::of(Self::content(window, cx), cx)
+    }
+
+    /// The content area and page once every sliding sidebar has landed, which is the pane this
+    /// frame shows while nothing slides. A layout that packs by width packs for it, so it packs
+    /// once for where the page is going rather than again on every frame of a slide.
+    pub(crate) fn landing(window: &Window, cx: &App) -> Pane {
         let chrome = Self::get(cx);
-        let landed = content_beside(chrome.rest_left, chrome.rest_right, window);
-        page_of(landed, cx) - Self::page(window, cx)
+        Pane::of(
+            content_beside(chrome.rest_left, chrome.rest_right, window),
+            cx,
+        )
     }
 
     pub fn room(window: &Window, cx: &App) -> Room {
         Room::of(Self::content(window, cx))
     }
 
-    /// The width a page lays itself out in. The centred layout stops it at `metrics.page`, and
-    /// the wide layout lets it fill the content area.
-    pub fn page(window: &Window, cx: &App) -> Pixels {
-        page_of(Self::content(window, cx), cx)
-    }
-
     /// How much wider than its page the content area is on each side. A page adds it to its
     /// side padding, so on a wide window it stands centred while its scrollbar and any
     /// background it bleeds still reach the edges.
     pub fn margin(window: &Window, cx: &App) -> Pixels {
-        ((Self::content(window, cx) - Self::page(window, cx)) / 2.).max(Pixels::ZERO)
+        Self::pane(window, cx).margin()
     }
 
     /// How far right of the content area's centre a column with `slack` free on either side

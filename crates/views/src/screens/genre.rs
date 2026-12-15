@@ -10,7 +10,7 @@ use ui::{ActiveTheme as _, Label, Mode, Popovers, Scrollbar, Skeleton, Steady, T
 
 use crate::chrome::{Chrome, Tool, Toolbar, Tooled, tools};
 use crate::shared::cards;
-use crate::shared::page::Page;
+use crate::shared::page::{Page, Span};
 use crate::shared::shelves::{self, CardRail, Shelves};
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
@@ -120,7 +120,7 @@ impl Tooled for GenreView {
 impl GenreView {
     /// The picks the page leads with, as one rail of larger cards that each wear the
     /// provider's badge over their title. Nothing on a page that leads with nothing.
-    fn featured(&self, width: Pixels, cx: &Context<Self>) -> Option<AnyElement> {
+    fn featured(&self, width: Span, cx: &Context<Self>) -> Option<AnyElement> {
         let count = self.detail.read(cx).featured().len();
         if count == 0 {
             return None;
@@ -193,10 +193,10 @@ impl Render for GenreView {
 
         let theme = *cx.theme();
         let pad = theme.metrics.inset;
-        let room = Page::content_width(window, pad * 2., cx);
-        self.width.follow(room);
+        let span = Page::span(window, pad * 2., cx);
+        self.width.glide(span.now(), span.sliding());
 
-        let (mode, width) = (self.mode, self.width.get());
+        let (mode, width) = (self.mode, span.held(self.width.get()));
         let featured = self.featured(width, cx);
         let detail = self.detail.read(cx);
         let loading = detail.is_loading();
@@ -221,7 +221,7 @@ impl Render for GenreView {
             Some(categories) => vec![shelves::categories(
                 "genre-directory",
                 &categories,
-                width,
+                width.now(),
                 cx,
             )],
             None => self

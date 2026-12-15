@@ -1032,8 +1032,7 @@ impl LibraryView {
     /// window. Artists get round ones, like their cards.
     fn pending_cards(&self, window: &Window, cx: &App) -> AnyElement {
         let inset = cx.theme().metrics.inset;
-        let room = Page::framed_width(window, cx);
-        let layout = CardGrid::layout(room, window, cx);
+        let layout = CardGrid::layout(Page::framed_span(window, cx), window);
         let gap = deck_gap(window);
         let tile = Card::tile_height(layout.card, window, cx);
         let rows = (window.viewport_size().height / (tile + gap))
@@ -1064,8 +1063,7 @@ impl LibraryView {
     fn cards(&mut self, window: &Window, cx: &App) -> AnyElement {
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
-        let room = Page::framed_width(window, cx);
-        let layout = CardGrid::layout(room, window, cx);
+        let layout = CardGrid::layout(Page::framed_span(window, cx), window);
         let columns = layout.columns;
         let card = layout.card;
 

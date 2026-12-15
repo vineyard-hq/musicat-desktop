@@ -16,6 +16,7 @@ use ui::{
 
 use crate::shared::album_grid::CardGrid;
 use crate::shared::cards;
+use crate::shared::page::Span;
 
 const PLATE: Pixels = px(260.);
 const LANES: usize = 5;
@@ -64,9 +65,9 @@ impl Shelves {
     }
 
     /// Draws loading rows through the page edges, with their headings inside the content inset.
-    pub(crate) fn pending(&self, width: Pixels, window: &Window, cx: &App) -> Vec<AnyElement> {
+    pub(crate) fn pending(&self, width: Span, window: &Window, cx: &App) -> Vec<AnyElement> {
         let theme = *cx.theme();
-        let layout = CardGrid::layout(width, window, cx);
+        let layout = CardGrid::layout(width, window);
 
         (0..PENDING)
             .map(|shelf| {
@@ -83,7 +84,7 @@ impl Shelves {
                             .rounded(theme.radius),
                     )
                     .child(skeletons(
-                        width,
+                        width.now(),
                         layout.card,
                         layout.columns,
                         theme.metrics.inset,
@@ -103,7 +104,7 @@ impl Shelves {
         &mut self,
         sections: Rc<Vec<GenreSection>>,
         mode: Mode,
-        width: Pixels,
+        width: Span,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -146,7 +147,7 @@ impl Shelves {
         &self,
         section: &GenreSection,
         mode: Mode,
-        width: Pixels,
+        width: Span,
         window: &Window,
         cx: &App,
     ) -> Pixels {
@@ -154,7 +155,7 @@ impl Shelves {
         let head = head(window, cx) + HEADING_GAP;
         let body = match mode {
             Mode::Grid => {
-                let layout = CardGrid::layout(width, window, cx);
+                let layout = CardGrid::layout(width, window);
                 let rows = match self.whole {
                     true => section.items.len().div_ceil(layout.columns).max(1),
                     false => 1,
@@ -163,7 +164,7 @@ impl Shelves {
                     + RAIL_GAP * (rows - 1) as f32
             }
             Mode::List => {
-                let lanes = lanes(width);
+                let lanes = lanes(width.now());
                 let rows = self.listed(section, lanes).div_ceil(lanes);
                 let row = snapped(theme.metrics.list_row, window);
                 row * rows as f32 + LANE_GAP * rows.saturating_sub(1) as f32
@@ -187,11 +188,11 @@ impl Shelves {
         &self,
         place: usize,
         section: &GenreSection,
-        width: Pixels,
+        width: Span,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let lanes = lanes(width);
+        let lanes = lanes(width.now());
         let total = self.listed(section, lanes);
         let cards = section
             .items
@@ -227,11 +228,11 @@ impl Shelves {
         &self,
         place: usize,
         section: &GenreSection,
-        width: Pixels,
+        width: Span,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let layout = CardGrid::layout(width, window, cx);
+        let layout = CardGrid::layout(width, window);
         let total = section.items.len();
         let rows = section
             .items
@@ -269,7 +270,7 @@ impl Shelves {
         &self,
         place: usize,
         sections: &Rc<Vec<GenreSection>>,
-        width: Pixels,
+        width: Span,
         me: &WeakEntity<Self>,
     ) -> AnyElement {
         let Some(section) = sections.get(place) else {
@@ -492,7 +493,7 @@ pub(crate) struct CardRail {
     title: SharedString,
     /// The width of the content the cards span, which decides how wide each stands and how many
     /// fit across.
-    width: Pixels,
+    width: Span,
     cards: Option<(usize, DrawCard)>,
     /// A hash of what the rail recommends from, so it starts over at its first card for
     /// another one.
@@ -520,7 +521,7 @@ impl CardRail {
     /// A rail under `title`, unique on its page by `tag` and `place`, laid out across content
     /// `width` wide. It fills its parent, which reaches past the content by the page inset on
     /// either side.
-    pub(crate) fn new(tag: &'static str, place: usize, title: SharedString, width: Pixels) -> Self {
+    pub(crate) fn new(tag: &'static str, place: usize, title: SharedString, width: Span) -> Self {
         Self {
             tag,
             place,
@@ -578,7 +579,8 @@ impl RenderOnce for CardRail {
             featured,
             more,
         } = self;
-        let layout = CardGrid::layout(width, window, cx);
+        let layout = CardGrid::layout(width, window);
+        let width = width.now();
         let (card, columns) = match featured {
             true => {
                 let columns = (layout.columns * 2 / 3).max(1);

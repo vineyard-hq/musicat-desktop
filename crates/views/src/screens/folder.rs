@@ -14,7 +14,7 @@ use crate::chrome::Chrome;
 use crate::shared::album_grid::CardGrid;
 use crate::shared::cards;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
-use crate::shared::page::Page;
+use crate::shared::page::{Page, Span};
 use crate::shared::shelved::routed;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 
@@ -128,6 +128,11 @@ impl FolderView {
         self.contents = Rc::new(Contents { cards, inside });
     }
 
+    /// The width the cards span, held steady at rest.
+    fn span(&self, window: &Window, cx: &App) -> Span {
+        Page::span(window, cx.theme().metrics.inset * 2., cx).held(self.width.get())
+    }
+
     fn folder<'a>(&self, cx: &'a App) -> Option<&'a Folder> {
         let id = self.id.as_ref()?;
         self.library.read(cx).outline(Shelf::of(id)).folder(id)
@@ -183,7 +188,7 @@ impl FolderView {
     /// The folders and playlists directly inside, folders first, a grid row at a time. Only
     /// the rows in view are built.
     fn cards(&self, window: &Window, cx: &App) -> AnyElement {
-        let grid = CardGrid::layout(self.width.get(), window, cx);
+        let grid = CardGrid::layout(self.span(window, cx), window);
         let columns = grid.columns.max(1);
         let contents = self.contents.clone();
         let total = contents.cards.len();
@@ -230,8 +235,8 @@ impl FolderView {
 impl Render for FolderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pad = cx.theme().metrics.inset;
-        let room = Page::content_width(window, pad * 2., cx);
-        self.width.follow(room);
+        let span = Page::span(window, pad * 2., cx);
+        self.width.glide(span.now(), span.sliding());
 
         let shelf = self.id.as_ref().map(Shelf::of);
         let arriving = shelf.is_some_and(|shelf| self.library.read(cx).outlining(shelf, cx));

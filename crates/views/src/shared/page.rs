@@ -4,11 +4,21 @@ use gpui::{AnyElement, App, ElementId, Entity, Pixels, StyleRefinement, Window, 
 use ui::ActiveTheme as _;
 use ui::{Listing, Scrollbar, Scroller, Table, TableSource, TableState, Viewport, scrolled};
 
-use crate::chrome::{Chrome, SheetTint};
+use crate::chrome::{Chrome, Pane, SheetTint};
 
 /// The width of the border around a framed table, which starts its rows this much lower than
 /// the box the page measures the scroll from.
 const TABLE_BORDER: Pixels = px(1.);
+
+/// How wide a page's content stands this frame and once every sliding sidebar has landed. A
+/// card grid packs its columns for the landing and stretches them across the width it has now,
+/// so they change once as a slide starts. Both widths come from one reading of the pane, so the
+/// landing keeps the insets and the floor the content has at rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Span {
+    now: Pixels,
+    landing: Pixels,
+}
 
 /// Draws the page's table once the page knows whether it stands framed.
 type DrawTable = Box<dyn FnOnce(bool, &App) -> AnyElement>;
@@ -105,25 +115,35 @@ impl Page {
         Chrome::margin(window, cx) > Pixels::ZERO
     }
 
-    /// The width of a framed table, which leaves room for the frame's inset and border on
-    /// either side. Card grids that line up with a framed table take this width too.
-    pub(crate) fn framed_width(window: &Window, cx: &App) -> Pixels {
-        let inset = cx.theme().metrics.inset;
-        Self::content_width(window, inset * 2. + TABLE_BORDER * 2., cx)
-    }
-
     /// The width of a table that fills the page, framed or not.
     pub(crate) fn table_width(window: &Window, cx: &App) -> Pixels {
-        match Self::framed(window, cx) {
-            true => Self::framed_width(window, cx),
-            false => Self::content_width(window, Pixels::ZERO, cx),
+        Self::table_width_in(Chrome::pane(window, cx), cx)
+    }
+
+    /// The width of a table that fills the page of `pane`, framed or not.
+    pub(crate) fn table_width_in(pane: Pane, cx: &App) -> Pixels {
+        match pane.margin() > Pixels::ZERO {
+            true => room(pane, framing(cx)),
+            false => room(pane, Pixels::ZERO),
         }
     }
 
     /// The room a page leaves for its content once `inset` is taken off its width. On a wide
     /// window this is measured against the centred page, not the whole content area.
     pub(crate) fn content_width(window: &Window, inset: Pixels, cx: &App) -> Pixels {
-        (Chrome::page(window, cx) - inset).max(ui::MIN_CONTENT)
+        room(Chrome::pane(window, cx), inset)
+    }
+
+    /// [`content_width`](Self::content_width) now and once every sliding sidebar has landed.
+    pub(crate) fn span(window: &Window, inset: Pixels, cx: &App) -> Span {
+        Span::of(window, cx, |pane| room(pane, inset))
+    }
+
+    /// The width of a framed table, which leaves room for the frame's inset and border on
+    /// either side, now and once every sliding sidebar has landed. Card grids that line up with
+    /// a framed table take this width too.
+    pub(crate) fn framed_span(window: &Window, cx: &App) -> Span {
+        Self::span(window, framing(cx), cx)
     }
 
     /// The padding the caller gave the top of the page, which is where the first child starts.
@@ -170,6 +190,51 @@ impl Seat {
             false => viewport,
         };
         table.set_viewport(viewport, cx);
+    }
+}
+
+impl Span {
+    /// `width` of the pane this frame shows and of the pane a slide lands on, for content whose
+    /// width follows from the pane.
+    pub(crate) fn of(window: &Window, cx: &App, width: impl Fn(Pane) -> Pixels) -> Self {
+        Self {
+            now: width(Chrome::pane(window, cx)),
+            landing: width(Chrome::landing(window, cx)),
+        }
+    }
+
+    /// This span with `held` in place of both widths while nothing slides. `held` is the width
+    /// a screen keeps steady against the window's float jitter, which has to have followed this
+    /// span exactly through the slide (`ui::Steady::glide`) so the grid lands where it packed.
+    pub(crate) fn held(self, held: Pixels) -> Self {
+        match self.sliding() {
+            true => self,
+            false => Self {
+                now: held,
+                landing: held,
+            },
+        }
+    }
+
+    /// A span standing `now` wide on its way to `landing`.
+    #[cfg(test)]
+    pub(crate) fn between(now: Pixels, landing: Pixels) -> Self {
+        Self { now, landing }
+    }
+
+    /// The width content lays out across this frame.
+    pub(crate) fn now(self) -> Pixels {
+        self.now
+    }
+
+    /// The width content lays out across once every sliding sidebar has landed.
+    pub(crate) fn landing(self) -> Pixels {
+        self.landing
+    }
+
+    /// Whether the content is on its way to another width.
+    pub(crate) fn sliding(self) -> bool {
+        self.now != self.landing
     }
 }
 
@@ -244,8 +309,52 @@ fn bleed<S: TableSource>(table: Table<S>, framed: bool, cx: &App) -> impl IntoEl
         })
 }
 
+/// The room the page of `pane` leaves for its content once `inset` is taken off its width.
+fn room(pane: Pane, inset: Pixels) -> Pixels {
+    (pane.page - inset).max(ui::MIN_CONTENT)
+}
+
+/// What a framed table takes off the page: the frame's inset and border on either side.
+fn framing(cx: &App) -> Pixels {
+    (cx.theme().metrics.inset + TABLE_BORDER) * 2.
+}
+
 /// How far below the top of the page its scrollbar starts when a table fills it, which is under
 /// the table's head that sticks to the top as the page scrolls.
 fn below_head(window: &Window, cx: &App) -> Pixels {
     ui::snapped(cx.theme().metrics.header, window).max(Chrome::sheet_corners(cx).top_right)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::px;
+
+    use super::*;
+
+    #[test]
+    fn a_held_width_stands_in_only_at_rest() {
+        let resting = Span::between(px(800.), px(800.));
+        assert_eq!(resting.held(px(800.3)).now(), px(800.3));
+        assert!(!resting.held(px(800.3)).sliding());
+
+        let sliding = Span::between(px(700.), px(900.));
+        assert_eq!(sliding.held(px(700.4)), sliding);
+    }
+
+    #[test]
+    fn the_landing_keeps_the_inset_and_floor_of_the_page_it_lands_on() {
+        // A right sidebar closing over a 740px window: the page widens from the floor to the
+        // whole window, and the framed content lands 50px inside it, not at the window's width.
+        let now = Pane {
+            content: ui::MIN_CONTENT,
+            page: ui::MIN_CONTENT,
+        };
+        let landed = Pane {
+            content: px(740.),
+            page: px(740.),
+        };
+        let inset = px(50.);
+        assert_eq!(room(now, inset), ui::MIN_CONTENT);
+        assert_eq!(room(landed, inset), px(690.));
+    }
 }

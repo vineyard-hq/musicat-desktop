@@ -35,7 +35,7 @@ use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{
     ACTION_GAP, HeroMetaStrip, HeroPlayButton, PageHero, copyright_notices, release_date_label,
 };
-use crate::shared::page::Page;
+use crate::shared::page::{Page, Span};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 use crate::shared::shelved::Shelved;
 use crate::shared::shelves::CardRail;
@@ -833,8 +833,11 @@ impl DetailView {
     /// The recommendation rails under the table, on album pages only: related releases,
     /// then similar artists, each shown while its list holds something. While nothing of
     /// either is up yet, a pending releases rail stands in for both.
-    fn recommended(&self, cx: &mut App) -> Vec<AnyElement> {
-        let width = self.width - cx.theme().metrics.inset * 2.;
+    fn recommended(&self, window: &Window, cx: &mut App) -> Vec<AnyElement> {
+        let inset = cx.theme().metrics.inset;
+        let width = Span::of(window, cx, |pane| {
+            Page::table_width_in(pane, cx) - inset * 2.
+        });
         let detail = self.detail.read(cx);
         let Some(album) = detail.album() else {
             return Vec::new();
@@ -976,7 +979,7 @@ impl Render for DetailView {
             )
         });
 
-        let rails = self.recommended(cx);
+        let rails = self.recommended(window, cx);
         let stage = self.stage(window, cx);
         let release_at = self
             .detail
