@@ -1702,6 +1702,7 @@ async fn retrieve(
     let added = further_parts(job, ranges.len() as u32, &known, &earlier, || {
         run.feature.mint_id()
     });
+    let found: HashSet<String> = added.iter().map(|part| part.id.clone()).collect();
     let mut entries = read.entries;
     let mut parts = Vec::with_capacity(1 + waiting.len() + added.len());
     for mut part in std::iter::once(job.clone()).chain(waiting).chain(added) {
@@ -1718,15 +1719,26 @@ async fn retrieve(
         let held = part_entries(&part, taken, run).await?;
         parts.push((part, held));
     }
-    {
+    // a waiting part the listener stopped meanwhile is left stopped, and only the parts saved
+    // go on
+    let saved: HashSet<String> = {
         let (database, scope, saved) = (run.database.clone(), run.scope.clone(), parts.clone());
-        blocking(run, move || store::save_parts(&database, &scope, &saved)).await?;
-    }
+        blocking(run, move || store::save_parts(&database, &scope, &saved))
+            .await?
+            .into_iter()
+            .collect()
+    };
     run.progressed.store(true, Ordering::Relaxed);
     let mut parts = parts.into_iter();
     let (own, entries) = parts.next().ok_or(Halt::Retry)?;
     *job = own;
-    let others: Vec<Job> = parts.map(|(part, _)| part).collect();
+    let others: Vec<(Job, bool)> = parts
+        .filter(|(part, _)| saved.contains(&part.id))
+        .map(|(part, _)| {
+            let fresh = found.contains(&part.id);
+            (part, fresh)
+        })
+        .collect();
     if !others.is_empty() {
         this.update(cx, |this, cx| this.add_parts(others, cx))
             .map_err(|_| Halt::Gone)?;
@@ -1839,13 +1851,15 @@ fn earlier_playlist(earlier: &[(u32, String)], part: u32) -> Option<String> {
 }
 
 impl Imports {
-    /// Takes in the parts of an import a read gave entries to, saved already: those waiting
-    /// take their place, and those found only now join the queue.
-    fn add_parts(&mut self, parts: Vec<Job>, cx: &mut Context<Self>) {
-        for part in parts {
+    /// Takes in the parts of an import a read gave entries to, saved already, each marked whether
+    /// it was found only now: those still waiting take their place, those found only now join
+    /// the queue, and a waiting part the listener stopped meanwhile stays out.
+    fn add_parts(&mut self, parts: Vec<(Job, bool)>, cx: &mut Context<Self>) {
+        for (part, fresh) in parts {
             match self.jobs.iter_mut().find(|held| held.id == part.id) {
                 Some(held) => *held = part,
-                None => self.jobs.push(part),
+                None if fresh => self.jobs.push(part),
+                None => {}
             }
         }
         cx.notify();

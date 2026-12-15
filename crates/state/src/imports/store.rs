@@ -18,6 +18,8 @@ use super::{Entry, EntryOutcome, Failure, Job, Phase};
 const UNDER_WAY: &str = "('retrieving', 'matching', 'saving')";
 /// The phases of a job that made its playlist and ended, as stored.
 const ENDED: &str = "('done', 'needs-attention', 'stopped')";
+/// The phases of a job that is over, however it ended, as stored.
+const ENDED_OR_FAILED: &str = "('done', 'needs-attention', 'stopped', 'failed')";
 /// The outcomes of entries left for the listener, as stored.
 const UNSETTLED: &str = "('\"ambiguous\"', '\"unresolved\"')";
 /// How `import_decisions.verdict` stores a confirmed pick; a rejected one is `0`.
@@ -159,23 +161,41 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
 }
 
 /// Saves each job of one import with the entries a read of its list gave it, replacing any it
-/// had, in one transaction: every part of a list read once is on disk whole or not at all.
+/// had, in one transaction: every part of a list read once is on disk whole or not at all. A
+/// part after the first that has ended meanwhile, as one the listener stopped, is left as it is.
+/// Answers the ids of the jobs it saved.
 pub(super) fn save_parts(
     database: &Database,
     scope: &str,
     parts: &[(Job, Vec<Entry>)],
-) -> Result<()> {
+) -> Result<Vec<String>> {
     guarded(scope, || {
         let mut connection = database.open()?;
         let transaction = connection.transaction()?;
-        for (job, entries) in parts {
+        let mut saved = Vec::with_capacity(parts.len());
+        for (index, (job, entries)) in parts.iter().enumerate() {
+            let ended = transaction
+                .query_row(
+                    &format!(
+                        "SELECT 1 FROM import_jobs WHERE id = ?1
+                         AND phase IN {ENDED_OR_FAILED}"
+                    ),
+                    [&job.id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if index > 0 && ended {
+                continue;
+            }
             transaction.execute("DELETE FROM import_entries WHERE job = ?1", [&job.id])?;
             transaction.execute("DELETE FROM import_alternatives WHERE job = ?1", [&job.id])?;
             write_entries(&transaction, &job.id, entries)?;
             write_job(&transaction, scope, job)?;
+            saved.push(job.id.clone());
         }
         transaction.commit()?;
-        Ok(())
+        Ok(saved)
     })
 }
 
@@ -964,6 +984,53 @@ mod tests {
                 (3, "three".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_part_stopped_before_a_read_saves_its_siblings_stays_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let part = |id: &str, part: u32, phase| {
+            let mut job = job(id, phase, false);
+            job.batch = "split".to_owned();
+            job.part = part;
+            job
+        };
+        save_parts(
+            &database,
+            SCOPE,
+            &[
+                (part("p1", 1, Phase::Retrieving), Vec::new()),
+                (part("p2", 2, Phase::Retrieving), Vec::new()),
+            ],
+        )
+        .unwrap();
+        // the listener stops the second part while the first reads the list
+        save_job(&database, SCOPE, &part("p2", 2, Phase::Stopped)).unwrap();
+        let saved = save_parts(
+            &database,
+            SCOPE,
+            &[
+                (part("p1", 1, Phase::Matching), vec![entry(0, "one", false)]),
+                (
+                    part("p2", 2, Phase::Matching),
+                    vec![entry(5000, "two", false)],
+                ),
+                (
+                    part("p3", 3, Phase::Matching),
+                    vec![entry(10000, "three", false)],
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(saved, ["p1", "p3"]);
+        let under_way: Vec<String> = jobs(&database, SCOPE)
+            .unwrap()
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(under_way, ["p1", "p3"]);
+        assert!(entries(&database, "p2").unwrap().is_empty());
     }
 
     #[test]
