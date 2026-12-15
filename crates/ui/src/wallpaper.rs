@@ -1,8 +1,10 @@
-use std::io::Cursor;
+use std::error::Error as _;
+use std::io::{Cursor, ErrorKind};
 
 use gpui::{App, Global, ImageCacheError, RenderImage};
 use image::{
-    AnimationDecoder, ColorType, DynamicImage, Frame, ImageDecoder, ImageFormat, Limits, RgbaImage,
+    AnimationDecoder, ColorType, DynamicImage, Frame, ImageDecoder, ImageError, ImageFormat,
+    Limits, RgbaImage,
     codecs::{gif::GifDecoder, webp::WebPDecoder},
     imageops,
 };
@@ -18,6 +20,12 @@ const MAX_EDGE: u32 = 4096;
 /// What the frames of an animated background may take together. Every frame is held decoded
 /// and uploaded to the GPU once shown, so a long animation is kept at a lower resolution.
 const ANIMATION_BYTES: usize = 128 * 1024 * 1024;
+/// What holding one frame costs besides its pixels: the frame itself, its own allocation and its
+/// place in the GPU atlas. Charged against `ANIMATION_BYTES` so tiny frames are not free.
+const FRAME_OVERHEAD: usize = 1024;
+/// The most frames an animated background may have. A minute at 50 frames a second fits, and
+/// an animation of countless tiny frames is refused before it is held.
+const MAX_FRAMES: usize = 4096;
 
 /// Whether an image is laid behind the window, which is then opaque to the desktop. A surface
 /// that thins its own alpha to let the desktop through has nothing behind it there and would
@@ -102,8 +110,9 @@ fn still(mut decoder: impl ImageDecoder, room: (u32, u32)) -> Result<Frame, Imag
 }
 
 /// Decodes every frame of an animation at the size that covers `room`, halving all of them
-/// each time they outgrow `ANIMATION_BYTES`. The animation ends at the first frame that does not
-/// decode, and fails when that is the first one or when its frames cannot be made to fit.
+/// each time they outgrow `ANIMATION_BYTES`. A file cut short ends the animation at its last
+/// whole frame. It fails when no frame decodes, when a later frame is corrupt, when it has more
+/// than `MAX_FRAMES` frames or when its frames cannot be made to fit.
 fn animation<'a>(
     decoder: impl AnimationDecoder<'a>,
     room: (u32, u32),
@@ -115,14 +124,17 @@ fn animation<'a>(
     for frame in decoder.into_frames() {
         let frame = match frame {
             Ok(frame) => frame,
-            Err(error) if frames.is_empty() => return Err(error.into()),
+            Err(error) if frames.is_empty() || !cut_short(&error) => return Err(error.into()),
             Err(error) => {
-                log::debug!(
-                    "wallpaper: the animation ends at a frame that does not decode: {error}"
-                );
+                log::debug!("wallpaper: the animation is cut short after its last frame: {error}");
                 break;
             }
         };
+        if frames.len() == MAX_FRAMES {
+            return Err(ImageCacheError::Asset(
+                format!("the animation has more than {MAX_FRAMES} frames").into(),
+            ));
+        }
         let delay = frame.delay();
         let mut buffer = frame.into_buffer();
         premultiply(&mut buffer);
@@ -130,7 +142,7 @@ fn animation<'a>(
         let (width, height) =
             *size.get_or_insert_with(|| covering((image.width(), image.height()), room));
         let image = scaled(image, (width, height));
-        spent = spent.saturating_add(image.as_raw().len());
+        spent = spent.saturating_add(held(&image));
         frames.push(Frame::from_parts(image, 0, 0, delay));
 
         if spent > ANIMATION_BYTES {
@@ -144,10 +156,7 @@ fn animation<'a>(
                 let small = imageops::thumbnail(frame.buffer(), half.0, half.1);
                 *frame = Frame::from_parts(small, 0, 0, frame.delay());
             }
-            spent = frames
-                .iter()
-                .map(|frame| frame.buffer().as_raw().len())
-                .sum();
+            spent = frames.iter().map(|frame| held(frame.buffer())).sum();
             size = Some(half);
         }
     }
@@ -160,6 +169,24 @@ fn animation<'a>(
         bgra(frame.buffer_mut());
     }
     Ok(frames)
+}
+
+/// Whether a frame failed to decode only because the file ends before it, which keeps the frames
+/// before it. Any other failure means the data itself is corrupt.
+fn cut_short(error: &ImageError) -> bool {
+    match error {
+        ImageError::IoError(error) => error.kind() == ErrorKind::UnexpectedEof,
+        ImageError::Decoding(error) => error
+            .source()
+            .and_then(|source| source.downcast_ref::<gif::DecodingError>())
+            .is_some_and(|error| matches!(error, gif::DecodingError::UnexpectedEof)),
+        _ => false,
+    }
+}
+
+/// The memory a decoded frame of `image` takes while it is held.
+fn held(image: &RgbaImage) -> usize {
+    image.as_raw().len().saturating_add(FRAME_OVERHEAD)
 }
 
 /// `image` with its colour premultiplied by alpha when it has an alpha channel. This has to
@@ -235,10 +262,49 @@ mod tests {
             .collect()
     }
 
+    /// A 1x1 GIF of `frames` frames, each one pixel in the same colour.
+    fn frames(frames: usize) -> Vec<u8> {
+        let (header, frame, trailer) = (&GIF[..38], &GIF[38..68], &GIF[68..]);
+        gif(&format!("{header}{}{trailer}", frame.repeat(frames)))
+    }
+
     #[test]
     fn animation_without_its_trailer_keeps_the_frames_before_it() {
         let image = wallpaper(&gif(&GIF[..GIF.len() - 2]), (1, 1)).unwrap();
         assert_eq!(image.frame_count(), 1);
+        // Cut off partway through the descriptor of a second frame.
+        let image = wallpaper(&gif(&format!("{}{}", &GIF[..68], &GIF[38..50])), (1, 1)).unwrap();
+        assert_eq!(image.frame_count(), 1);
+    }
+
+    #[test]
+    fn animation_with_a_corrupt_later_frame_is_refused() {
+        // A block of an unknown kind where the second frame or the trailer belongs.
+        let corrupt = format!("{}99{}", &GIF[..68], &GIF[38..]);
+        assert!(wallpaper(&gif(&corrupt), (1, 1)).is_err());
+    }
+
+    #[test]
+    fn animation_of_many_tiny_frames_is_refused_past_the_frame_limit() {
+        assert_eq!(wallpaper(&frames(3), (1, 1)).unwrap().frame_count(), 3);
+        assert_eq!(
+            wallpaper(&frames(super::MAX_FRAMES), (1, 1))
+                .unwrap()
+                .frame_count(),
+            super::MAX_FRAMES
+        );
+        let error = wallpaper(&frames(super::MAX_FRAMES + 1), (1, 1))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("frames"), "{error}");
+    }
+
+    #[test]
+    fn tiny_frames_are_charged_for_more_than_their_pixels() {
+        let pixel = RgbaImage::new(1, 1);
+        assert!(super::held(&pixel) > pixel.as_raw().len());
+        assert!(super::MAX_FRAMES * super::held(&pixel) < super::ANIMATION_BYTES);
     }
 
     #[test]

@@ -101,6 +101,8 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
 ] }
 fast_image_resize = { version = "6.2", default-features = false, features = ["image"] }
+# The GIF decoder `image` uses, named so a file cut short can be told apart from a corrupt one.
+gif = "0.14"
 jiff = { version = "1.0", default-features = false, features = [
     "std",
     "tz-system",

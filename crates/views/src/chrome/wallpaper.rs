@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +21,8 @@ const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// would use up.
 #[derive(Default)]
 pub(crate) struct Wallpaper {
-    /// The file `image` was read from, or the one being read now.
+    /// The file the settings named when last followed: the one `image` was read from, the one
+    /// being read now, or one that did not decode while `image` keeps the one before it.
     path: Option<PathBuf>,
     image: Option<Arc<RenderImage>>,
     load: Option<Task<()>>,
@@ -49,9 +52,10 @@ pub(crate) fn hand_over(path: PathBuf, image: RenderImage, cx: &mut App) {
 
 impl Wallpaper {
     /// Takes over an image just picked in Settings, or starts reading the image the settings
-    /// name when it is not the one held, and lets go of the held one when they name another or
-    /// none. Returns whether the settings name an image, which is what makes the window opaque
-    /// to the desktop, whether or not the file decodes.
+    /// name when it is not the one held. The held image stays until the new one decodes, so a
+    /// file that does not keeps the last good background, and goes at once when they name none.
+    /// Returns whether the settings name an image, which is what makes the window opaque to the
+    /// desktop, whether or not the file decodes.
     pub(crate) fn follow(&mut self, window: &mut Window, cx: &mut Context<Root>) -> bool {
         let picked = cx
             .try_global::<Picked>()
@@ -74,10 +78,10 @@ impl Wallpaper {
         }
         self.path = wanted.map(Path::to_path_buf);
         self.load = None;
-        if let Some(image) = self.image.take() {
-            cx.drop_image(image, Some(window));
-        }
         let Some(path) = self.path.clone() else {
+            if let Some(image) = self.image.take() {
+                cx.drop_image(image, Some(window));
+            }
             return false;
         };
 
@@ -93,7 +97,11 @@ impl Wallpaper {
                     return;
                 }
                 match decoded {
-                    Ok(image) => root.wallpaper.image = Some(Arc::new(image)),
+                    Ok(image) => {
+                        if let Some(old) = root.wallpaper.image.replace(Arc::new(image)) {
+                            cx.drop_image(old, None);
+                        }
+                    }
                     Err(error) => {
                         log::warn!("wallpaper: cannot show {}: {error}", path.display());
                         Toasts::show(Outcome::Failed, "toast-background-image-failed", cx);
@@ -153,11 +161,65 @@ pub(crate) fn room(window: &Window, cx: &App) -> (u32, u32) {
 
 /// Reads the file at `path` and decodes it for a screen of `room` device pixels.
 fn read(path: &Path, room: (u32, u32)) -> Result<RenderImage, ImageCacheError> {
-    let size = std::fs::metadata(path)?.len();
-    if size > MAX_FILE_BYTES {
+    ui::wallpaper(&bytes(path, MAX_FILE_BYTES)?, room)
+}
+
+/// The bytes of the regular file at `path`, which may be no longer than `limit`. Never more than
+/// that is read, even from a file that grows while it is read, and anything but a regular file,
+/// such as a folder, a pipe or a device, is refused before it is read.
+fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>, ImageCacheError> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ImageCacheError::Asset(
+            "the path is not a regular file".into(),
+        ));
+    }
+    let size = metadata.len();
+    if size > limit {
         return Err(ImageCacheError::Asset(
             format!("the file is {size} bytes, more than a background may be").into(),
         ));
     }
-    ui::wallpaper(&std::fs::read(path)?, room)
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(ImageCacheError::Asset(
+            format!("the file grew past {limit} bytes while it was read").into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::bytes;
+
+    #[test]
+    fn a_file_is_read_up_to_its_limit_and_refused_past_it() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("picture.gif");
+        fs::write(&path, [7; 16]).unwrap();
+        assert_eq!(bytes(&path, 16).unwrap(), [7; 16]);
+        assert!(bytes(&path, 15).is_err());
+    }
+
+    #[test]
+    fn a_folder_or_a_missing_file_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(bytes(root.path(), u64::MAX).is_err());
+        assert!(bytes(&root.path().join("gone.png"), u64::MAX).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_endless_device_is_refused_rather_than_read() {
+        let error = bytes(std::path::Path::new("/dev/zero"), 16)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("regular file"), "{error}");
+    }
 }
