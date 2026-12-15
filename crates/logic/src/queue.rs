@@ -794,6 +794,9 @@ pub struct Order<O> {
     /// taking them out, by the history cap or a restart, so Reset tells those from a deleted
     /// row. Unknown for a queue restored from an older save or shared by a listen together host.
     dropped: Option<usize>,
+    /// The row Reset rebuilt the song playing as, and the occurrence it was playing as before,
+    /// so the play under way keeps one identity across the rebuild.
+    carried: Option<(String, String)>,
 }
 
 impl<O: Clone + PartialEq> Order<O> {
@@ -814,6 +817,7 @@ impl<O: Clone + PartialEq> Order<O> {
             rebuild: 0,
             consumed: HashMap::new(),
             dropped: None,
+            carried: None,
         }
     }
 
@@ -1051,10 +1055,14 @@ impl<O: Clone + PartialEq> Order<O> {
             self.widen_source(&ordinals, window);
         }
         // what the save left out of the history is no edit of the listener's, unlike what was
-        // already missing from it when it was saved
-        self.dropped = resume.history_kept.map(|kept| match kept {
-            true => self.history_gap().unwrap_or(0),
-            false => 0,
+        // already missing from it when it was saved; a queue saved without saying is taken as
+        // it comes back, so a row deleted from it later still counts, and one that comes back
+        // with no history had nothing cut from it
+        let heard = self.heard().next().is_some();
+        self.dropped = Some(match resume.history_kept {
+            Some(false) => 0,
+            None if !heard => 0,
+            Some(true) | None => self.history_gap().unwrap_or(0),
         });
         self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
@@ -1086,12 +1094,14 @@ impl<O: Clone + PartialEq> Order<O> {
     }
 
     /// The ids of up to `limit` tracks that came back bare from a saved queue and that `wanted`
-    /// accepts, the current one and the soonest to play first, for the owner to look up.
+    /// accepts, the current one and the soonest to play first, then the history from its most
+    /// recent, which Reset or a jump past a pending batch can leave bare, for the owner to look up.
     pub fn bare(&self, limit: usize, wanted: impl Fn(&TrackId) -> bool) -> Vec<TrackId> {
         let mut seen = HashSet::new();
         self.current
             .iter()
             .chain(self.upcoming.iter())
+            .chain(self.past.iter().rev())
             .filter(|entry| entry.bare)
             .filter_map(Entry::id)
             .filter(|id| wanted(id) && seen.insert(*id))
@@ -1277,6 +1287,16 @@ impl<O: Clone + PartialEq> Order<O> {
     /// The occurrence identity of the song playing, independent of its queue position.
     pub fn current_uid(&self) -> Option<&str> {
         self.current.as_ref().map(|entry| entry.uid.as_str())
+    }
+
+    /// The occurrence the song playing has played as since it started, which outlasts Reset
+    /// rebuilding its row, so one uninterrupted play counts once.
+    pub fn play_uid(&self) -> Option<&str> {
+        let current = self.current.as_ref()?;
+        match &self.carried {
+            Some((rebuilt, playing)) if *rebuilt == current.uid => Some(playing),
+            _ => Some(&current.uid),
+        }
     }
 
     pub fn connect_current(&self) -> Option<QueuedTrack> {
@@ -1585,7 +1605,8 @@ impl<O: Clone + PartialEq> Order<O> {
         // and lack only what the history cap or a restart left out of it
         match self.dropped {
             Some(dropped) => missing > dropped,
-            // unknown, the history may have been kept short anywhere but at its very start
+            // unknown, as a listen together host's, the history may have been kept short
+            // anywhere but at its very start
             None => missing == end && end > 0,
         }
     }
@@ -1622,11 +1643,19 @@ impl<O: Clone + PartialEq> Order<O> {
         }
 
         let source = self.source.clone();
-        match self.place() {
+        let playing = self.play_uid().map(str::to_owned);
+        let track = match self.place() {
             Some(index) => self.fill(source, index),
             None if self.current.is_some() => self.fill_around(source),
             None => self.fill(source, 0),
+        };
+        // a replay playing comes back as the collection's own row, still the same play
+        if let (Some(playing), Some(current)) = (playing, self.current.as_ref())
+            && playing != current.uid
+        {
+            self.carried = Some((current.uid.clone(), playing));
         }
+        track
     }
 
     /// Plays the track at `index` and queues the collection from `origin`, leaving out preview slots.
@@ -3245,6 +3274,79 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_from_an_older_saves_history_is_a_reorder() {
+        let tracks: Vec<Track> = (0..50).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, 30, Some("playlist"));
+        let mut resume = order.record("test").unwrap();
+        resume.history_kept = None;
+
+        let mut revived = super::Order::new(false);
+        revived.revive(resume);
+        assert!(!revived.reordered());
+        revived.remove(super::QueuePosition::Past(0));
+        assert!(revived.reordered());
+    }
+
+    #[test]
+    fn bare_history_is_looked_up_after_what_is_ahead() {
+        let tracks: Vec<Track> = (0..1_000).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, 300, Some("playlist"));
+        let mut revived = super::Order::new(false);
+        revived.revive(order.record("test").unwrap());
+        revived.move_upcoming_to_gap(0, 2);
+        revived.reset();
+
+        let index = |id: &TrackId| id.to_string().parse::<usize>().unwrap();
+        let wanted: Vec<usize> = revived
+            .bare(usize::MAX, |_| true)
+            .iter()
+            .map(index)
+            .collect();
+        let first_heard = wanted
+            .iter()
+            .position(|it| *it < 300)
+            .expect("reset leaves history bare");
+        // more than the saved window lies ahead, so some of it is bare and asked about first
+        assert!(first_heard > 0);
+        assert!(wanted[..first_heard].iter().all(|it| *it > 300));
+        // then the history, from its most recent
+        let heard = &wanted[first_heard..];
+        assert!(heard.iter().all(|it| *it < 300));
+        assert!(heard.windows(2).all(|pair| pair[0] > pair[1]));
+    }
+
+    #[test]
+    fn a_replay_keeps_its_play_through_a_reset() {
+        let mut order = super::Order::new(false);
+        order.start(
+            vec![track("a"), track("b"), track("c")],
+            0,
+            Some("playlist"),
+        );
+        order.advance();
+        order.set_shuffle(true);
+        let replay = order
+            .upcoming()
+            .position(|t| t.name == "a")
+            .expect("shuffle lines a up again");
+        order.select(super::QueuePosition::Upcoming(replay));
+        let playing = order.play_uid().map(str::to_owned);
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("a"));
+
+        order.set_shuffle(false);
+        order.reset();
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("a"));
+        assert_eq!(order.play_uid().map(str::to_owned), playing);
+        assert!(!order.reordered());
+
+        // the next song is a play of its own
+        order.advance();
+        assert_ne!(order.play_uid().map(str::to_owned), playing);
+    }
+
+    #[test]
     fn a_deletion_ahead_of_a_hand_queued_song_is_a_reorder() {
         let mut order = super::Order::new(false);
         order.start(
@@ -3262,6 +3364,13 @@ mod tests {
         assert_eq!(order.current().map(|t| t.name.as_str()), Some("manual"));
         assert!(order.upcoming().map(|t| t.name.as_str()).eq(["c"]));
         assert!(order.reordered());
+
+        // a save from before the history's cut was recorded still offers Reset
+        let mut resume = order.record("test").unwrap();
+        resume.history_kept = None;
+        let mut revived = super::Order::new(false);
+        revived.revive(resume);
+        assert!(revived.reordered());
     }
 
     #[test]

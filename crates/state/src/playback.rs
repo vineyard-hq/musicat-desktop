@@ -161,8 +161,8 @@ use serde::{Deserialize, Serialize};
 use crate::devices::{collection_of, lined_up};
 use crate::{
     AppSettings, Devices, Elsewhere, Equalizer, Io, Library, LibraryEvent, Musicat, Network,
-    Outcome, QueueKind, QueuePosition, Session, SessionEvent, SessionState, Shelf, Target, Toast,
-    Toasts,
+    Outcome, QueueKind, QueuePosition, Reconnected, Session, SessionEvent, SessionState, Shelf,
+    Target, Toast, Toasts,
 };
 
 mod classification;
@@ -1369,6 +1369,12 @@ pub struct Playback {
     /// Tracks kept by id alone that the account did not answer for in this pass, left out of the
     /// lookups until the next sign-in or reconnect asks about them again.
     missed: HashSet<TrackId>,
+    /// The missed track a pick asked about once more, so the answer, whatever it is, lets it
+    /// play rather than ask again, until the next sign-in, reconnect or return of the network.
+    asked_again: Option<TrackId>,
+    /// Set when the network came back while a check or lookup of the restored queue was out,
+    /// so it is asked again once, when that answers, rather than alongside it.
+    recovered: bool,
     /// Set while the queue on show was restored before the account said which of its songs it
     /// may still play, so it is checked once the account is signed in and reachable.
     unvetted: bool,
@@ -1651,6 +1657,10 @@ impl Playback {
             playback_entity
                 .update(cx, |this, cx| {
                     this.watch_sync_network(&network, cx);
+                    // a lookup the outage failed, or a check it held up, is asked again once
+                    // the network is back, whether or not the session had to reconnect
+                    cx.subscribe(&network, |this, _, _: &Reconnected, cx| this.vet(cx))
+                        .detach();
                     cx.observe(&network, |this, _, cx| {
                         if Network::lost(cx) {
                             this.stop_online.send_replace(());
@@ -1749,6 +1759,8 @@ impl Playback {
             vetting: None,
             looking_up: None,
             missed: HashSet::new(),
+            asked_again: None,
+            recovered: false,
             unvetted: false,
             sleep: None,
             sleep_task: None,
@@ -2441,7 +2453,17 @@ impl Playback {
             }
             return false;
         }
-        // a track a restored queue kept by id alone is looked up before an engine gets it
+        // a track a restored queue kept by id alone is looked up before an engine gets it; one
+        // the last lookup missed is asked about once more when it is picked, unless the network
+        // is down, when it plays as it was saved and is asked about once the network is back
+        if self.missed.contains(&id) && self.asked_again.as_ref() != Some(&id) && !Network::lost(cx)
+        {
+            self.missed.remove(&id);
+            self.asked_again = self.awaits_details(track, cx).then(|| id.clone());
+            if self.asked_again.is_none() {
+                self.missed.insert(id.clone());
+            }
+        }
         if self.awaits_details(track, cx) {
             // what played before stops, so the one picked is the one paused or played
             self.halt();
@@ -5605,13 +5627,20 @@ impl Playback {
     /// The restored song is held ready to play only once the answer is in.
     fn vet(&mut self, cx: &mut Context<Self>) {
         // the queue on show during a listen together session is the session's
-        if self.together || self.vetting.is_some() {
+        if self.together {
             return;
         }
-        // a sign-in or reconnect asks again about the tracks the last lookups missed, and a
-        // lookup still out with the client it replaced is asked again of the new one
+        // A check or lookup still out, perhaps with a client a reconnect replaced, asks again
+        // once it answers rather than run alongside a new one, whose request would only add to
+        // the old one still running.
+        if self.vetting.is_some() || self.looking_up.is_some() {
+            self.recovered = true;
+            return;
+        }
+        // a sign-in or reconnect asks again about the tracks the last lookups missed
         self.missed.clear();
-        self.looking_up = None;
+        self.asked_again = None;
+        self.recovered = false;
         if !self.unvetted {
             return self.look_up_bare(cx);
         }
@@ -5639,19 +5668,24 @@ impl Playback {
             async move { client.tracks_by_id(&asked).await },
             move |this: &mut Self, read, cx| {
                 this.vetting = None;
+                let recovered = std::mem::take(&mut this.recovered);
                 let session = this.session.read(cx);
+                // a sign-in that came while this was out asks about its own queue now
                 if session.saved_account() != account {
+                    if recovered {
+                        this.vet(cx);
+                    }
                     return;
-                }
-                // an answer about a queue the listener has since replaced is not this one's
-                if this.queue.read(cx).replacements() != replacements {
-                    return this.vet(cx);
                 }
                 // the queue on show belongs to a listen together session started meanwhile, and
                 // the listener's own is checked once it comes back
                 if this.together {
                     this.unvetted = true;
                     return;
+                }
+                // an answer about a queue the listener has since replaced is not this one's
+                if this.queue.read(cx).replacements() != replacements {
+                    return this.vet(cx);
                 }
                 // Only a provider whose answers are whole says a song is gone by leaving it
                 // out; any other may have failed to look it up. A song queued since the check
@@ -5696,7 +5730,11 @@ impl Playback {
                         // a pick waiting on a row the check just answered plays now, as nothing
                         // else is left to look up for it
                         this.play_bare_current(cx);
-                        this.look_up_bare(cx);
+                        // a recovery while this was out asks again about what was missed
+                        match recovered {
+                            true => this.vet(cx),
+                            false => this.look_up_bare(cx),
+                        }
                     }
                     answered => {
                         if let Err(error) = answered {
@@ -5705,6 +5743,11 @@ impl Playback {
                             );
                         }
                         this.unvetted = true;
+                        // the network or the session came back meanwhile, so the check is asked
+                        // again now, of the client there is now
+                        if recovered {
+                            return this.vet(cx);
+                        }
                         // the tracks kept by id alone are looked up all the same
                         this.look_up_bare(cx);
                     }
@@ -5746,15 +5789,24 @@ impl Playback {
             async move { client.tracks_by_id(&asked).await },
             move |this: &mut Self, read, cx| {
                 this.looking_up = None;
+                let recovered = std::mem::take(&mut this.recovered);
                 let session = this.session.read(cx);
                 // the queue on show belongs to a listen together session started meanwhile, and
                 // the listener's own is looked up once it comes back
                 if session.saved_account() != account || this.together {
+                    // a sign-in that came while this was out asks about its own queue now
+                    if recovered && !this.together {
+                        this.vet(cx);
+                    }
                     return;
                 }
-                // an answer about a queue the listener has since replaced is not this one's
+                // an answer about a queue the listener has since replaced is not this one's, and
+                // a recovery or a check owed meanwhile, as after listen together, goes first
                 if this.queue.read(cx).replacements() != replacements {
-                    return this.look_up_bare(cx);
+                    return match recovered {
+                        true => this.vet(cx),
+                        false => this.look_up_bare(cx),
+                    };
                 }
                 let whole = session.answers_whole();
                 let read = match read {
@@ -5763,7 +5815,12 @@ impl Playback {
                         log::warn!("playback: cannot look up the restored queue: {error:#}");
                         this.missed.extend(ids);
                         this.play_bare_current(cx);
-                        this.look_up_bare(cx);
+                        // the network or the session came back meanwhile, so what was missed is
+                        // asked again
+                        match recovered {
+                            true => this.vet(cx),
+                            false => this.look_up_bare(cx),
+                        }
                         return;
                     }
                 };
@@ -5785,7 +5842,10 @@ impl Playback {
                     this.remove_from_queue(&gone, cx);
                 }
                 this.play_bare_current(cx);
-                this.look_up_bare(cx);
+                match recovered {
+                    true => this.vet(cx),
+                    false => this.look_up_bare(cx),
+                }
             },
             cx,
         ));
@@ -6177,7 +6237,7 @@ impl Playback {
     /// The queue occurrence the current track plays as, which tells two plays of the same song
     /// apart.
     pub fn occurrence<'a>(&self, cx: &'a App) -> Option<&'a str> {
-        self.queue.read(cx).current_uid()
+        self.queue.read(cx).play_uid()
     }
 
     /// How many seeks the listener asked for since launch.
@@ -7361,6 +7421,7 @@ impl Playback {
         // a check of the saved queue still out belongs to the account going
         self.vetting = None;
         self.looking_up = None;
+        self.recovered = false;
         self.unvetted = false;
     }
 
