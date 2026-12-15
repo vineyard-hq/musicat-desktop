@@ -67,7 +67,7 @@ impl RenderOnce for PlaylistReview {
         let previewing = status.0.filter(|_| status.1 == Some(true));
         let held = imports.read(cx);
         let unresolved = held.unresolved(&playlist);
-        let retrying = held.retrying();
+        let (retrying, choosing) = (held.retrying(), held.choosing());
         let entries: Vec<ReviewEntry> = unresolved
             .iter()
             .map(|entry| review_entry(entry, previewing.as_ref()))
@@ -80,6 +80,7 @@ impl RenderOnce for PlaylistReview {
                 this.child(
                     ImportReview::new(id, Rc::new(entries))
                         .retrying(retrying)
+                        .choosing(choosing)
                         .handlers(handlers(&imports, &playback, &playlist, keys)),
                 )
             })

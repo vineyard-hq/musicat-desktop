@@ -22,6 +22,7 @@ pub struct ImportReview {
     entries: Rc<Vec<ReviewEntry>>,
     handlers: ReviewHandlers,
     retrying: bool,
+    choosing: bool,
 }
 
 impl ImportReview {
@@ -32,6 +33,7 @@ impl ImportReview {
             entries,
             handlers: ReviewHandlers::default(),
             retrying: false,
+            choosing: false,
         }
     }
 
@@ -43,6 +45,13 @@ impl ImportReview {
     /// Holds Try again still while the songs are being looked for again.
     pub fn retrying(mut self, retrying: bool) -> Self {
         self.retrying = retrying;
+        self
+    }
+
+    /// Holds Try again still while a choice for one of the songs is being applied, which a new
+    /// look would otherwise undo.
+    pub fn choosing(mut self, choosing: bool) -> Self {
+        self.choosing = choosing;
         self
     }
 }
@@ -61,6 +70,7 @@ impl RenderOnce for ImportReview {
             entries,
             handlers,
             retrying,
+            choosing,
         } = self;
         if entries.is_empty() {
             return div().into_any_element();
@@ -96,7 +106,7 @@ impl RenderOnce for ImportReview {
                             false => t!("import-review-retry"),
                         })
                         .name(t!("import-review-retry-named"))
-                        .disabled(retrying)
+                        .disabled(retrying || choosing)
                         .on_click(move |_, window, cx| retry(window, cx)),
                 )
             });

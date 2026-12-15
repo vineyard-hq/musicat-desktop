@@ -324,12 +324,14 @@ impl Imports {
 
     /// Try again: sends every entry of `playlist` still left for the listener back to the
     /// matcher, which looks each up again with an import's own paced requests. The section stays
-    /// away while it runs and is read again once it ends.
+    /// away while it runs and is read again once it ends. Refused while a choice is being
+    /// applied, which it would otherwise undo.
     pub fn retry(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
         let Some(scope) = self.scope.clone() else {
             return;
         };
         if self.review.retry_task.is_some()
+            || self.choosing()
             || self
                 .jobs
                 .iter()
@@ -361,6 +363,12 @@ impl Imports {
     /// Whether Try again is on its way for the page's playlist.
     pub fn retrying(&self) -> bool {
         self.review.retry_task.is_some()
+    }
+
+    /// Whether an Accept, a choice, a skip or an undo is being applied, while which Try again
+    /// is refused.
+    pub fn choosing(&self) -> bool {
+        !self.review.writes.is_empty() || self.review.entries.iter().any(|held| held.busy)
     }
 
     /// Adds Review to the toast that says how `job` ended when some of its songs were left for
