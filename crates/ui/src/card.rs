@@ -7,6 +7,7 @@ use gpui::{
     MouseDownEvent, Pixels, SharedString, Stateful, StyleRefinement, Window, div, px, relative,
     rems, svg,
 };
+use i18n::t;
 
 use crate::artwork::cover_palette;
 use crate::artwork::{Artwork, Avatar};
@@ -771,7 +772,11 @@ impl RenderOnce for Card {
             playing,
         );
         let name = match said.filter(|said| !said.is_empty()) {
-            Some(said) => SharedString::from(format!("{title}, {said}")),
+            Some(said) => t!(
+                "common-name-with-fact",
+                title = title.as_ref(),
+                fact = said.as_ref()
+            ),
             None => title.clone(),
         };
         let name_tip = title.clone();

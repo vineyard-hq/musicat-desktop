@@ -72,7 +72,11 @@ impl ImportLine {
         cx: &App,
     ) -> SharedString {
         match Self::spoken(playlist, given, cx) {
-            Some(spoken) => format!("{name}, {spoken}").into(),
+            Some(spoken) => t!(
+                "common-name-with-fact",
+                title = name,
+                fact = spoken.as_ref()
+            ),
             None => SharedString::from(name.to_owned()),
         }
     }
