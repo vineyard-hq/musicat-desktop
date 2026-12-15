@@ -183,11 +183,11 @@ impl Imports {
         if self.scope.is_none() || self.review.playlist.as_ref() == Some(playlist) {
             return;
         }
-        self.review = Review {
-            playlist: Some(playlist.clone()),
-            reveal: self.review.reveal.take(),
-            ..Review::default()
-        };
+        // choices on their way finish even as the page moves on, so none stops between the
+        // playlist's write and the database's
+        self.review.playlist = Some(playlist.clone());
+        self.review.entries.clear();
+        self.review.searches.clear();
         self.read_review(cx);
         cx.notify();
     }
@@ -430,10 +430,12 @@ impl Imports {
                 }
                 match read {
                     Ok(mut entries) => {
-                        // a search the listener ran stays with its entry
+                        // a search the listener ran, and a choice on its way, stay with
+                        // their entry
                         for entry in &mut entries {
                             if let Some(held) = this.held(&entry.key) {
                                 entry.search = held.search.clone();
+                                entry.busy = held.busy;
                             }
                         }
                         this.review.entries = entries;
@@ -480,7 +482,6 @@ impl Imports {
         let (database, io) = (self.database.clone(), self.io.clone());
         let task = cx.spawn({
             let key = key.clone();
-            let playlist = playlist.clone();
             async move |this, cx| {
                 let placed = async {
                     let id = chosen
