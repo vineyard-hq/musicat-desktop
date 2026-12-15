@@ -21,7 +21,7 @@ use gpui::{App, AsyncApp, Context, Entity, Task, WeakEntity};
 use logic::matching::{
     Candidate, Doubt, Import, Lookup, MATCHER, Outcome as Match, Policy, Verdict,
 };
-use music::features::{GuestCatalog, Placed, PlaylistImport, SongIdentity};
+use music::features::{GuestCatalog, ListCards, Placed, PlaylistImport, SongIdentity};
 use music::import::{
     Availability, Completeness, Preview, RetrieveError, Source, SourceRecording, SourceRef, plan,
 };
@@ -48,6 +48,22 @@ const TRIES: usize = 6;
 /// pace, so this bounds the work under way, not the rate.
 const IN_FLIGHT: usize = 4;
 
+/// How long typing in the link field has to pause before a whole link's card is asked for.
+const PAUSE: Duration = Duration::from_millis(400);
+
+/// Aborts a tokio task when dropped, so a card replaced by newer text stops its request.
+struct Aborting(tokio::task::AbortHandle);
+
+/// What a card is read with once typing paused on a whole link.
+struct Asked {
+    named: read::Named,
+    reach: Reach,
+    scope: store::Admitted,
+    limit: usize,
+    database: Database,
+    io: Io,
+}
+
 /// What the dialog shows for the link being typed or pasted.
 #[derive(Clone)]
 pub enum Recognition {
@@ -67,10 +83,23 @@ pub struct Found {
     /// When this account last imported the same list into a playlist it still has, in seconds
     /// since the epoch.
     pub earlier: Option<i64>,
+    /// The name the playlist an update would bring up to date has now, the first part's when
+    /// the list was split, so the dialog can say which playlist Update touches even after the
+    /// listener renamed it. Set with `earlier`.
+    pub earlier_name: Option<String>,
     /// The playlists that earlier import made, by part, as long as they are still there.
     earlier_playlists: Vec<(u32, String)>,
     /// What the card says of a chosen file, when the list is one.
     pub file: Option<Box<FileFacts>>,
+}
+
+/// An earlier import of a list as the dialog offers to update it: when it started, the name
+/// its first playlist has now and its playlists still there, by part.
+#[derive(Default)]
+struct StillThere {
+    at: Option<i64>,
+    name: Option<String>,
+    playlists: Vec<(u32, String)>,
 }
 
 /// A file chosen in the dialog, read: its recordings and how much of it could be read.
@@ -385,8 +414,12 @@ impl Imports {
         })
     }
 
-    /// Reads `text` for a link and looks up the list it names. Text that did not change since
-    /// the last call is left alone.
+    /// Takes the text of the dialog's link field, which the view hands over on every change.
+    /// Text that did not change since the last call is left alone. A card is asked for only
+    /// once typing has paused for [`PAUSE`] on a whole link, and any card still being asked for
+    /// stops, its request with it. Until then the dialog shows what it showed before for a
+    /// whole link, as Reading, and nothing for text that is not one yet. Costs at most what
+    /// [`read`] states for one card per pause.
     pub fn recognise(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
         if text == self.text {
@@ -404,30 +437,32 @@ impl Imports {
             cx.notify();
             return;
         }
-        let named = match read::recognise(text, &self.sources) {
-            Ok(named) => named,
-            Err(problem) => {
-                self.recognition = Some(Recognition::Problem(problem));
-                cx.notify();
-                return;
-            }
+        let gate = read::gate(text, &self.sources);
+        self.recognition = match gate {
+            read::Gate::Read(_) => Some(Recognition::Reading),
+            read::Gate::Problem(_) | read::Gate::Partial => None,
         };
-        let (Some(reach), Some(feature), Some(scope)) =
-            (self.reach(cx), self.feature(cx), self.scope.clone())
-        else {
-            self.recognition = Some(Recognition::Problem(Problem::Unavailable));
-            cx.notify();
-            return;
-        };
-        self.recognition = Some(Recognition::Reading);
-        let limit = feature.limit();
-        let database = self.database.clone();
-        let io = self.io.clone();
         self.preview_task = Some(cx.spawn(async move |this, cx| {
-            let previewed = io
-                .spawn(async move { read::preview(named, &reach).await })
-                .await
-                .unwrap_or(Err(Problem::Offline));
+            cx.background_executor().timer(PAUSE).await;
+            let asked = this
+                .update(cx, |this, cx| this.ask(gate, cx))
+                .ok()
+                .flatten();
+            let Some(Asked {
+                named,
+                reach,
+                scope,
+                limit,
+                database,
+                io,
+            }) = asked
+            else {
+                return;
+            };
+            let reading = io.spawn(async move { read::preview(named, &reach).await });
+            // dropping this task, as newer text does, stops the request too
+            let _stop = Aborting(reading.abort_handle());
+            let previewed = reading.await.unwrap_or(Err(Problem::Offline));
             let found = match previewed {
                 Ok((source, preview)) => {
                     let earlier = {
@@ -451,13 +486,14 @@ impl Imports {
                 this.preview_task = None;
                 this.recognition = Some(match found {
                     Ok((source, preview, parts, earlier)) => {
-                        let (earlier, earlier_playlists) = this.still_there(earlier, cx);
+                        let earlier = this.still_there(earlier, cx);
                         Recognition::Found(Found {
                             source,
                             preview,
                             parts,
-                            earlier,
-                            earlier_playlists,
+                            earlier: earlier.at,
+                            earlier_name: earlier.name,
+                            earlier_playlists: earlier.playlists,
                             file: None,
                         })
                     }
@@ -467,6 +503,45 @@ impl Imports {
             })
             .ok();
         }));
+        cx.notify();
+    }
+
+    /// What typing paused on means: a problem said at once, a link not whole yet said to be one
+    /// the dialog cannot import, or a whole link, answered with what its card is read with.
+    fn ask(&mut self, gate: read::Gate, cx: &mut Context<Self>) -> Option<Asked> {
+        let named = match gate {
+            read::Gate::Read(named) => named,
+            read::Gate::Problem(problem) => {
+                self.shown(Recognition::Problem(problem), cx);
+                return None;
+            }
+            read::Gate::Partial => {
+                self.shown(Recognition::Problem(Problem::Unrecognised), cx);
+                return None;
+            }
+        };
+        let (Some(reach), Some(feature), Some(scope)) =
+            (self.reach(cx), self.feature(cx), self.scope.clone())
+        else {
+            self.shown(Recognition::Problem(Problem::Unavailable), cx);
+            return None;
+        };
+        self.recognition = Some(Recognition::Reading);
+        cx.notify();
+        Some(Asked {
+            named,
+            reach,
+            scope,
+            limit: feature.limit(),
+            database: self.database.clone(),
+            io: self.io.clone(),
+        })
+    }
+
+    /// Shows `recognition` once the card asked for has settled.
+    fn shown(&mut self, recognition: Recognition, cx: &mut Context<Self>) {
+        self.preview_task = None;
+        self.recognition = Some(recognition);
         cx.notify();
     }
 
@@ -499,7 +574,7 @@ impl Imports {
                 this.preview_task = None;
                 this.recognition = Some(match read {
                     Ok((chosen, earlier)) => {
-                        let (earlier, earlier_playlists) = this.still_there(earlier, cx);
+                        let earlier = this.still_there(earlier, cx);
                         let rows = chosen.entries.len() as u32;
                         this.file = Some(ChosenFile {
                             entries: Arc::new(chosen.entries),
@@ -509,8 +584,9 @@ impl Imports {
                             source: chosen.source,
                             preview: chosen.preview,
                             parts: plan::parts(rows, limit).len(),
-                            earlier,
-                            earlier_playlists,
+                            earlier: earlier.at,
+                            earlier_name: earlier.name,
+                            earlier_playlists: earlier.playlists,
                             file: Some(Box::new(chosen.facts)),
                         })
                     }
@@ -751,15 +827,12 @@ impl Imports {
             .get::<dyn PlaylistImport>()
     }
 
-    /// The start and the playlists of an earlier import of a list, keeping only the playlists
-    /// still there. It counts only while its first part's playlist is.
-    fn still_there(
-        &self,
-        earlier: Option<store::Earlier>,
-        cx: &App,
-    ) -> (Option<i64>, Vec<(u32, String)>) {
+    /// The start, the first playlist's name and the playlists of an earlier import of a list,
+    /// keeping only the playlists still there. It counts only while its first part's playlist
+    /// is.
+    fn still_there(&self, earlier: Option<store::Earlier>, cx: &App) -> StillThere {
         let Some(earlier) = earlier else {
-            return (None, Vec::new());
+            return StillThere::default();
         };
         let library = self.library.read(cx);
         let playlists: Vec<(u32, String)> = earlier
@@ -767,9 +840,15 @@ impl Imports {
             .into_iter()
             .filter(|(_, playlist)| library.playlist(&ItemId::provider(playlist)).is_some())
             .collect();
-        match earlier_playlist(&playlists, 1) {
-            Some(_) => (Some(earlier.at), playlists),
-            None => (None, Vec::new()),
+        let Some(first) = earlier_playlist(&playlists, 1) else {
+            return StillThere::default();
+        };
+        StillThere {
+            at: Some(earlier.at),
+            name: library
+                .playlist(&ItemId::provider(&first))
+                .map(|playlist| playlist.name.clone()),
+            playlists,
         }
     }
 
@@ -777,6 +856,7 @@ impl Imports {
         let session = self.session.read(cx);
         Some(Reach {
             client: session.client_of(Shelf::Streaming)?,
+            cards: session.features_of(Shelf::Streaming).get::<dyn ListCards>(),
             guest: session
                 .features_of(Shelf::Streaming)
                 .get::<dyn GuestCatalog>(),
@@ -992,6 +1072,12 @@ impl Imports {
                 log::warn!("imports: cannot save an import: {error:#}");
             }
         }));
+    }
+}
+
+impl Drop for Aborting {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

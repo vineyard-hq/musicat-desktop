@@ -1,11 +1,18 @@
 //! Reading a list to import: what a pasted link names, the card the dialog shows for it, and the
 //! whole list with how much of it came back. YouTube Music, YouTube and SoundCloud are read
 //! through the signed-in account's own catalogue, every other service through its `Source`.
+//!
+//! Request budget of a card, once typing has paused on a whole link: a YouTube Music or YouTube
+//! playlist, album or song costs one request for its header, and never a song search, since
+//! [`ListCards`] reads no rows; a SoundCloud address costs one resolve request (a short link one
+//! more to follow it, and the catalogue's first request of a session one to read its client id);
+//! a short link of another service one request to follow it, then what its `Source::preview`
+//! states. The look at an earlier import of the same list reads the app's database only.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use music::features::GuestCatalog;
+use music::features::{GuestCatalog, ListCards};
 use music::import::links::{self as import_links, Pasted};
 use music::import::{
     Availability, Completeness, Credit, Explicit, Isrc, ListKind, Preview, Recognised, RecordingId,
@@ -69,6 +76,15 @@ pub(super) enum Named {
     },
 }
 
+/// Whether pasted text is worth a request yet: what it names when it is a whole link, a problem
+/// to say at once, or a link still being typed.
+pub(super) enum Gate {
+    Read(Named),
+    Problem(Problem),
+    /// A link of a service Musicat reads whose id is not whole yet.
+    Partial,
+}
+
 /// What a whole read brought back: the list's own facts, and each entry with the playable song
 /// it names when the service is one Musicat plays.
 pub(super) struct Read {
@@ -83,6 +99,8 @@ pub(super) struct Read {
 #[derive(Clone)]
 pub(super) struct Reach {
     pub client: Arc<dyn MusicApi>,
+    /// The catalogue's one-request cards for its own links.
+    pub cards: Option<Arc<dyn ListCards>>,
     pub guest: Option<Arc<dyn GuestCatalog>>,
     pub sources: Arc<[Arc<dyn Source>]>,
 }
@@ -117,6 +135,32 @@ pub(super) fn recognise(text: &str, sources: &[Arc<dyn Source>]) -> Result<Named
         Some(Pasted::Mix) => Err(Problem::Mix),
         Some(Pasted::Elsewhere(kind)) => Err(Problem::Elsewhere(kind)),
         None => Err(Problem::Unrecognised),
+    }
+}
+
+/// Whether `text` names a list worth one request now. Only a whole link passes: a link whose id
+/// is still being typed waits, so typing a link never asks the network for every partial id.
+pub(super) fn gate(text: &str, sources: &[Arc<dyn Source>]) -> Gate {
+    match recognise(text, sources) {
+        Ok(named) if worth_reading(&named) => Gate::Read(named),
+        Ok(_) => Gate::Partial,
+        Err(problem) => Gate::Problem(problem),
+    }
+}
+
+/// Whether what `named` points at is whole enough to ask about. Another service's source and a
+/// short link are asked as they are, since their readers know their own shapes.
+fn worth_reading(named: &Named) -> bool {
+    match named {
+        Named::Ref {
+            source: Some(_), ..
+        }
+        | Named::Follow { .. } => true,
+        Named::Ref {
+            source: None,
+            named,
+        } => import_links::complete(named),
+        Named::SoundCloud(address) => import_links::soundcloud_complete(address),
     }
 }
 
@@ -282,41 +326,25 @@ async fn whole_list(
     Ok((expected, tracks, short))
 }
 
+/// The card of a YouTube Music or YouTube list or song, from one request for its header.
 async fn native_preview(named: &SourceRef, reach: &Reach) -> Result<Preview, Problem> {
-    let client = &reach.client;
-    let (name, owner, artwork, expected) = match named.list {
-        ListKind::Track => {
-            let track = client.track(&named.id).await.map_err(read_problem)?;
-            let artists = Some(track.artists.to_string()).filter(|line| !line.is_empty());
-            (
-                track.name.to_string(),
-                artists,
-                track.cover.map(|cover| cover.to_string()),
-                Some(1),
-            )
-        }
-        ListKind::Album => {
-            let album = client.album(&named.id).await.map_err(read_problem)?.album;
-            let artists = Some(album.artists).filter(|line| !line.is_empty());
-            (album.name, artists, album.cover, stated(album.track_count))
-        }
-        ListKind::Playlist | ListKind::Likes => {
-            let list = client.playlist(&named.id).await.map_err(read_problem)?;
-            if list.tracks.is_empty() && list.continuation.is_none() {
-                return Err(Problem::Empty);
-            }
-            let owner = Some(list.playlist.owner).filter(|owner| !owner.is_empty());
-            let count = stated(list.playlist.track_count);
-            (list.playlist.name, owner, list.playlist.cover, count)
-        }
-    };
+    let cards = reach.cards.as_ref().ok_or(Problem::Changed)?;
+    let card = match named.list {
+        ListKind::Track => cards.song_card(&named.id).await,
+        ListKind::Album => cards.album_card(&named.id).await,
+        ListKind::Playlist | ListKind::Likes => cards.playlist_card(&named.id).await,
+    }
+    .map_err(read_problem)?;
+    if card.empty {
+        return Err(Problem::Empty);
+    }
     Ok(Preview {
         kind: named.kind,
         list: named.list,
-        name,
-        owner,
-        artwork,
-        expected,
+        name: card.name,
+        owner: card.owner,
+        artwork: card.artwork,
+        expected: card.expected,
     })
 }
 
@@ -494,6 +522,37 @@ mod tests {
             RetrieveError::NotFound
         );
         assert_eq!(problem(RetrieveError::NotFound), Problem::Unavailable);
+    }
+
+    fn gated(text: &str) -> &'static str {
+        match gate(text, &[]) {
+            Gate::Read(_) => "read",
+            Gate::Partial => "partial",
+            Gate::Problem(_) => "problem",
+        }
+    }
+
+    #[test]
+    fn only_a_whole_link_is_worth_a_request() {
+        let link = "https://music.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG";
+        assert_eq!(gated(link), "read");
+        // every shorter link typed on the way there waits, apart from the old 16-letter id
+        let asked = (1..link.len())
+            .filter(|end| gated(&link[..*end]) == "read")
+            .count();
+        assert_eq!(asked, 1);
+        assert_eq!(gated("https://youtu.be/dQw4w9WgXcQ"), "read");
+        assert_eq!(gated("https://youtu.be/dQw4w9W"), "partial");
+        assert_eq!(gated("https://soundcloud.com/daftpunk"), "partial");
+        assert_eq!(
+            gated("https://soundcloud.com/daftpunk/sets/discovery"),
+            "read"
+        );
+        assert_eq!(gated("hello world"), "problem");
+        assert_eq!(
+            gated("https://music.youtube.com/watch?v=abc&list=RDAMVMabc"),
+            "problem"
+        );
     }
 
     #[test]
