@@ -1,6 +1,6 @@
-//! MusicBrainz as an enrichment catalog: the canonical title, length, artist credit and first
-//! release year of the recordings carrying an ISRC, and the other names of an artist, in every
-//! script MusicBrainz holds, when exactly one artist answers to the name.
+//! MusicBrainz as an enrichment catalog: the length and first release year of the recordings
+//! carrying an ISRC, and the other names of an artist, in every script MusicBrainz holds, when
+//! exactly one artist answers to the name. Each is asked only when it could add something.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -24,9 +24,11 @@ const ATTEMPTS: u32 = 5;
 /// The wait after the first failure, doubled after each one that follows.
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 /// The longest `Retry-After` waited out in place. A longer one is handed back to the caller.
-const LONGEST_WAIT: Duration = Duration::from_secs(20);
+const LONGEST_WAIT: Duration = musicbrainz::LONGEST_HOLD;
 /// How long one request may take, body included.
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// The largest answer read. An ISRC or artist answer is a few kilobytes.
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// How many artists a name search weighs. Namesakes of an exact name come first.
 const ARTISTS: &str = "10";
 /// How many artist names are remembered with what MusicBrainz said of them, so a playlist that
@@ -37,9 +39,10 @@ const REMEMBERED: usize = 1024;
 /// whole process, naming itself with [`musicbrainz::AGENT`] as MusicBrainz asks.
 ///
 /// What leaves the machine, as the path and query of a GET to `musicbrainz.org`: for a
-/// recording with an ISRC, that ISRC (`/ws/2/isrc/<code>`); for every recording, the name of
-/// its main artist (`/ws/2/artist?query=artist:"…" OR alias:"…"`), once per name in the life
-/// of the enricher. Titles, the list, its name and the person importing it are never sent.
+/// recording with an ISRC that lacks a length or a year, that ISRC (`/ws/2/isrc/<code>`); for a
+/// recording whose artists kept it undecided, the name of its main artist
+/// (`/ws/2/artist?query=artist:"…" OR alias:"…"`), once per name in the life of the enricher.
+/// Titles, the list, its name and the person importing it are never sent.
 pub struct MusicBrainzEnricher {
     client: reqwest::Client,
     /// What a name search found, by the name's comparison key.
@@ -55,7 +58,6 @@ struct IsrcAnswer {
 #[derive(Deserialize)]
 struct Recording {
     id: String,
-    title: String,
     /// In milliseconds.
     #[serde(default)]
     length: Option<u64>,
@@ -191,6 +193,7 @@ impl MusicBrainzEnricher {
             {
                 Ok(response) => response,
                 Err(error) => {
+                    let error = error.without_url();
                     log::warn!(
                         "import: a musicbrainz request failed on attempt {attempt}: {error}"
                     );
@@ -209,6 +212,7 @@ impl MusicBrainzEnricher {
             ) {
                 let after = retry_after(&response).unwrap_or(wait);
                 log::warn!("import: musicbrainz busy on attempt {attempt}, retry after {after:?}");
+                // the shared hold is capped, so a long wait stalls no other lookup for long
                 musicbrainz::hold(after).await;
                 if after > LONGEST_WAIT || last {
                     return Err(EnrichError::RateLimited {
@@ -234,14 +238,19 @@ impl MusicBrainzEnricher {
                 log::warn!("import: musicbrainz refused with {status}");
                 return Err(EnrichError::Refused);
             }
-            match response.text().await {
-                Ok(body) => {
+            match body(response).await {
+                Ok(Some(body)) => {
                     return serde_json::from_str(&body).map_err(|error| {
                         log::warn!("import: musicbrainz answered in an unknown shape: {error}");
                         EnrichError::Changed
                     });
                 }
+                Ok(None) => {
+                    log::warn!("import: a musicbrainz answer is larger than any it sends");
+                    return Err(EnrichError::Changed);
+                }
                 Err(error) => {
+                    let error = error.without_url();
                     log::warn!(
                         "import: a musicbrainz answer broke off on attempt {attempt}: {error}"
                     );
@@ -263,16 +272,22 @@ impl Enricher for MusicBrainzEnricher {
         Catalog::MusicBrainz
     }
 
-    /// Both lookups must answer: a recording whose artist search failed is given back as that
-    /// failure, to be asked again, rather than with half of what it could learn.
-    async fn enrich(&self, recording: &SourceRecording) -> Result<Enrichment, EnrichError> {
+    /// Both lookups asked must answer: a recording whose artist search failed is given back as
+    /// that failure, to be asked again, rather than with half of what it could learn. The ISRC
+    /// is asked about only while the source lacks a length or a year, the artist only when
+    /// `names` says another name could help.
+    async fn enrich(
+        &self,
+        recording: &SourceRecording,
+        names: bool,
+    ) -> Result<Enrichment, EnrichError> {
         let found = match &recording.isrc {
-            Some(isrc) => self.by_isrc(recording, isrc).await?,
-            None => None,
+            Some(isrc) if wants_isrc(recording) => self.by_isrc(recording, isrc).await?,
+            _ => None,
         };
         let artist = match recording.primary() {
-            Some(name) => self.names(name).await?,
-            None => None,
+            Some(name) if names => self.names(name).await?,
+            _ => None,
         };
         let enrichment = Enrichment {
             catalog: Catalog::MusicBrainz,
@@ -325,8 +340,6 @@ fn chosen(source: &SourceRecording, recordings: Vec<Recording>) -> Option<Found>
     Some(Found {
         how: How::Isrc,
         id: best.id.clone(),
-        title: Some(best.title.clone()),
-        artists: best.credit.iter().map(|part| part.name.clone()).collect(),
         duration: length(best).filter(|_| source.duration.is_some() || agreed),
         isrc: None,
         album: None,
@@ -390,6 +403,23 @@ fn answering(name: &str, artists: Vec<Artist>) -> Option<Names> {
     })
 }
 
+/// Whether an ISRC lookup, which gives a length and a year alone, could fill a gap of `source`.
+fn wants_isrc(source: &SourceRecording) -> bool {
+    source.duration.is_none_or(|length| length.is_zero()) || source.year.is_none()
+}
+
+/// Reads a body up to [`BODY_LIMIT`], or `None` when it is larger.
+async fn body(mut response: reqwest::Response) -> Result<Option<String>, reqwest::Error> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > BODY_LIMIT {
+            return Ok(None);
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 /// `text` safe inside a quoted Lucene term.
 fn escaped(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
@@ -447,8 +477,18 @@ mod tests {
     fn takes_of_different_lengths_give_no_length_to_a_source_without_one() {
         let found = chosen(&source(None), recordings(TWO_TAKES)).unwrap();
         assert_eq!(found.duration, None);
-        assert_eq!(found.title.as_deref(), Some("Never Gonna Give You Up"));
+        assert_eq!(found.year, Some(1987));
         assert!(chosen(&source(None), Vec::new()).is_none());
+    }
+
+    #[test]
+    fn an_isrc_is_asked_about_only_while_a_length_or_a_year_is_missing() {
+        let mut full = source(Some(213));
+        assert!(wants_isrc(&full));
+        full.year = Some(1987);
+        assert!(!wants_isrc(&full));
+        full.duration = None;
+        assert!(wants_isrc(&full));
     }
 
     /// The shape of an artist search: names, sort names and aliases with their types.

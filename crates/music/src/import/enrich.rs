@@ -34,17 +34,13 @@ pub enum How {
     Name,
 }
 
-/// The recording a catalog found, with whatever it knows of it. Every field but the id is
-/// optional, since catalogs leave things out.
+/// The recording a catalog found, with whatever it knows of it that the matcher reads. Every
+/// field but the id is optional, since catalogs leave things out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub how: How,
     /// The catalog's own id of the recording.
     pub id: String,
-    /// The title as the catalog writes it.
-    pub title: Option<String>,
-    /// The credited artists as the catalog writes them, main artist first.
-    pub artists: Vec<String>,
     pub duration: Option<Duration>,
     /// The catalog's ISRC. Derived when `how` is [`How::Search`].
     pub isrc: Option<Isrc>,
@@ -101,7 +97,8 @@ pub struct Enrichment {
 /// means the question is to be asked again later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnrichError {
-    /// The catalog knows nothing it could match to the recording. A normal answer.
+    /// The catalog knows nothing it could match to the recording, or nothing it could add to
+    /// what the source already said, in which case nothing was asked. A normal answer.
     NotFound,
     /// The catalog is refusing for now. Ask again after `retry_after` when it says.
     RateLimited { retry_after: Option<Duration> },
@@ -115,14 +112,21 @@ pub enum EnrichError {
 
 /// A public catalog that adds details to an imported recording. It sends only the recording's
 /// title, artist names and ISRC, never anything about the list or the person importing it, and
-/// paces and retries its own requests.
+/// paces and retries its own requests. A request that could not change what the matcher decides
+/// is not sent.
 #[async_trait]
 pub trait Enricher: Send + Sync {
     fn catalog(&self) -> Catalog;
 
-    /// What the catalog knows of `recording`. A failure is never reported as
+    /// What the catalog knows of `recording`. `names` says whether the main artist's other
+    /// names could help, because the artists were what kept the recording undecided; a catalog
+    /// that learns names asks for them only then. A failure is never reported as
     /// [`EnrichError::NotFound`].
-    async fn enrich(&self, recording: &SourceRecording) -> Result<Enrichment, EnrichError>;
+    async fn enrich(
+        &self,
+        recording: &SourceRecording,
+        names: bool,
+    ) -> Result<Enrichment, EnrichError>;
 }
 
 /// One fact about a recording, with where it came from.
@@ -142,19 +146,14 @@ pub enum Origin {
 }
 
 /// What is known of a source recording once the catalogs have been asked: the source's own
-/// length, ISRC, album and year, with the gaps filled from the catalogs, and the other titles
-/// and artist names the catalogs know it by. Built by [`Enriched::new`] and [`Enriched::fold`].
+/// length, ISRC, album and year, with the gaps filled from the catalogs, and the other names
+/// the catalogs know its main artist by. Built by [`Enriched::new`] and [`Enriched::fold`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Enriched {
     pub duration: Option<Fact<Duration>>,
     pub isrc: Option<Fact<Isrc>>,
     pub album: Option<Fact<String>>,
     pub year: Option<Fact<i32>>,
-    /// Titles a catalog writes differently from the source, compared under [`text::key`].
-    pub titles: Vec<Fact<String>>,
-    /// Credited artists a catalog names that the source does not, compared under
-    /// [`text::key`].
-    pub artists: Vec<Fact<String>>,
     /// The main artist's other names.
     pub names: Vec<Fact<Names>>,
 }
@@ -227,11 +226,10 @@ impl Enriched {
         }
     }
 
-    /// Adds what `enrichment` says about `source`. A field the source gave is never replaced; a
-    /// gap is filled by the first catalog to answer, unless a later one answered for the
-    /// source's ISRC where the first only searched. Titles and artist names are added only
-    /// when they differ from the source's and from each other.
-    pub fn fold(&mut self, source: &SourceRecording, enrichment: &Enrichment) {
+    /// Adds what `enrichment` says. A field the source gave is never replaced; a gap is filled
+    /// by the first catalog to answer, unless a later one answered for the source's ISRC where
+    /// the first only searched. An artist's names are kept once.
+    pub fn fold(&mut self, enrichment: &Enrichment) {
         if let Some(found) = &enrichment.recording {
             let from = Origin::Catalog {
                 catalog: enrichment.catalog,
@@ -241,13 +239,6 @@ impl Enriched {
             fill(&mut self.isrc, found.isrc.clone(), from);
             fill(&mut self.album, found.album.clone(), from);
             fill(&mut self.year, found.year, from);
-            if let Some(title) = &found.title {
-                add(&mut self.titles, title, [source.title.as_str()], from);
-            }
-            for artist in &found.artists {
-                let credited = source.artists.iter().map(|credit| credit.name.as_str());
-                add(&mut self.artists, artist, credited, from);
-            }
         }
         if let Some(names) = &enrichment.artist
             && !self.names.iter().any(|fact| fact.value.id == names.id)
@@ -316,25 +307,6 @@ fn fill<T>(slot: &mut Option<Fact<T>>, value: Option<T>, from: Origin) {
     }
 }
 
-/// Adds `value` to `facts` unless it folds to nothing, or to the same key as one of `said` or of
-/// the facts already held.
-fn add<'a>(
-    facts: &mut Vec<Fact<String>>,
-    value: &str,
-    said: impl IntoIterator<Item = &'a str>,
-    from: Origin,
-) {
-    let key = text::key(value);
-    let held = |seen: &str| text::key(seen) == key;
-    if key.is_empty() || said.into_iter().any(held) || facts.iter().any(|fact| held(&fact.value)) {
-        return;
-    }
-    facts.push(Fact {
-        value: value.to_owned(),
-        from,
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,8 +322,6 @@ mod tests {
         Found {
             how,
             id: "3135553".to_owned(),
-            title: Some("One More Time".to_owned()),
-            artists: vec!["Daft Punk".to_owned(), "Romanthony".to_owned()],
             duration: Some(Duration::from_secs(320)),
             isrc: Isrc::new("GBDUW0000053"),
             album: Some("Discovery".to_owned()),
@@ -421,7 +391,7 @@ mod tests {
         source.duration = Some(Duration::from_secs(321));
         source.album = Some("Discovery (Deluxe)".to_owned());
         let mut known = Enriched::new(&source);
-        known.fold(&source, &enrichment(Catalog::Deezer, found(How::Search)));
+        known.fold(&enrichment(Catalog::Deezer, found(How::Search)));
 
         let duration = known.duration.as_ref().unwrap();
         assert_eq!(duration.value, Duration::from_secs(321));
@@ -439,15 +409,6 @@ mod tests {
             }
         );
         assert_eq!(known.year.as_ref().unwrap().value, 2001);
-        assert!(known.titles.is_empty());
-        assert_eq!(
-            known
-                .artists
-                .iter()
-                .map(|fact| fact.value.as_str())
-                .collect::<Vec<_>>(),
-            ["Romanthony"]
-        );
     }
 
     #[test]
@@ -455,7 +416,7 @@ mod tests {
         let mut source = source();
         source.isrc = Isrc::new("GBDUW0000059");
         let mut known = Enriched::new(&source);
-        known.fold(&source, &enrichment(Catalog::Deezer, found(How::Isrc)));
+        known.fold(&enrichment(Catalog::Deezer, found(How::Isrc)));
         let isrc = known.isrc.unwrap();
         assert_eq!(isrc.value.as_str(), "GBDUW0000059");
         assert_eq!(isrc.from, Origin::Source);
@@ -465,18 +426,17 @@ mod tests {
     fn an_isrc_answer_outranks_a_search_and_the_first_of_equals_stays() {
         let source = source();
         let mut known = Enriched::new(&source);
-        known.fold(&source, &enrichment(Catalog::Deezer, found(How::Search)));
+        known.fold(&enrichment(Catalog::Deezer, found(How::Search)));
         let mut exact = found(How::Isrc);
         exact.duration = Some(Duration::from_secs(319));
-        exact.title = Some("One More Time (Short Radio Edit)".to_owned());
-        known.fold(&source, &enrichment(Catalog::MusicBrainz, exact.clone()));
+        known.fold(&enrichment(Catalog::MusicBrainz, exact.clone()));
         assert_eq!(
             known.duration.as_ref().unwrap().value,
             Duration::from_secs(319)
         );
 
         exact.duration = Some(Duration::from_secs(100));
-        known.fold(&source, &enrichment(Catalog::Deezer, exact));
+        known.fold(&enrichment(Catalog::Deezer, exact));
         let duration = known.duration.unwrap();
         assert_eq!(duration.value, Duration::from_secs(319));
         assert_eq!(
@@ -486,7 +446,6 @@ mod tests {
                 how: How::Isrc
             }
         );
-        assert_eq!(known.titles.len(), 1);
     }
 
     #[test]
@@ -507,8 +466,8 @@ mod tests {
             artist: Some(names),
         };
         let mut known = Enriched::new(&source);
-        known.fold(&source, &enrichment);
-        known.fold(&source, &enrichment);
+        known.fold(&enrichment);
+        known.fold(&enrichment);
         assert_eq!(known.names.len(), 1);
         assert!(known.names[0].is_derived());
         assert_eq!(known.duration, None);

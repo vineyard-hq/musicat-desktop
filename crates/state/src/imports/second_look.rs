@@ -69,10 +69,14 @@ pub(super) async fn look(
     }
     let mut enriched = Enriched::new(&source);
     let mut learned = false;
+    let names = match &verdict {
+        Verdict::Decided(outcome) => outcome.wants_names(),
+        Verdict::Deferred(_) => true,
+    };
     for enricher in enrichers {
-        match enricher.enrich(&source).await {
+        match enricher.enrich(&source, names).await {
             Ok(enrichment) => {
-                enriched.fold(&source, &enrichment);
+                enriched.fold(&enrichment);
                 learned = true;
             }
             Err(error) if !error.is_transient() => {}

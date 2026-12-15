@@ -97,6 +97,24 @@ impl Outcome {
     }
 }
 
+impl Outcome {
+    /// Whether another name of the main artist could still change this outcome: a no-match,
+    /// which a search by another name may find, or a proposal the artists or a cross-script
+    /// comparison held back.
+    pub fn wants_names(&self) -> bool {
+        match self {
+            Self::Confident { .. } => false,
+            Self::NoMatch { .. } => true,
+            Self::Ambiguous { doubts, .. } => doubts.iter().any(|doubt| {
+                matches!(
+                    doubt,
+                    Doubt::CrossScript | Doubt::Credits | Doubt::ExtraArtists
+                )
+            }),
+        }
+    }
+}
+
 impl Doubt {
     /// Whether more of what the source or a catalog knows can lift this doubt.
     fn lifted_by_evidence(self) -> bool {
@@ -551,6 +569,10 @@ mod tests {
         assert!(proposal(vec![Doubt::UnknownLength, Doubt::NearTitle]).wants_evidence());
         assert!(proposal(vec![Doubt::CrossScript]).wants_evidence());
         assert!(!proposal(vec![Doubt::UnknownLength, Doubt::VideoOnly]).wants_evidence());
+        // another name of the artist helps only where the artists held the match back
+        assert!(!proposal(vec![Doubt::UnknownLength]).wants_names());
+        assert!(proposal(vec![Doubt::UnknownLength, Doubt::CrossScript]).wants_names());
+        assert!(proposal(vec![Doubt::ExtraArtists]).wants_names());
         assert!(!proposal(vec![Doubt::SameSongTaken]).wants_evidence());
         assert!(!proposal(vec![Doubt::CloseSecond]).wants_evidence());
     }

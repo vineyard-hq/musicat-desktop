@@ -26,7 +26,7 @@ async fn ask(source: &SourceRecording) -> Vec<(Catalog, Result<Enrichment, Enric
     let mut answers = Vec::new();
     let mut known = Enriched::new(source);
     for enricher in enrich::all(client()) {
-        let answer = enricher.enrich(source).await;
+        let answer = enricher.enrich(source, true).await;
         eprintln!(
             "{} / {:?}: {}: {answer:#?}",
             source.title,
@@ -34,7 +34,7 @@ async fn ask(source: &SourceRecording) -> Vec<(Catalog, Result<Enrichment, Enric
             enricher.catalog().key()
         );
         if let Ok(enrichment) = &answer {
-            known.fold(source, enrichment);
+            known.fold(enrichment);
         }
         answers.push((enricher.catalog(), answer));
     }
@@ -43,14 +43,16 @@ async fn ask(source: &SourceRecording) -> Vec<(Catalog, Result<Enrichment, Enric
 }
 
 #[tokio::test]
-#[ignore = "asks Deezer and MusicBrainz about three well-known recordings, about ten requests"]
+#[ignore = "asks Deezer and MusicBrainz about three well-known recordings, about eight requests"]
 async fn both_catalogs_enrich_recordings_with_and_without_an_isrc() -> Result<()> {
-    let with_isrc = recording(
+    let mut with_isrc = recording(
         "Never Gonna Give You Up",
         "Rick Astley",
         213,
         Some("GBARL9300135"),
     );
+    // a length is all deezer's isrc lookup gives, so it is asked only about a song without one
+    with_isrc.duration = None;
     let answers = ask(&with_isrc).await;
     let Ok(deezer) = &answers[0].1 else {
         bail!("deezer knew nothing of an isrc: {:?}", answers[0].1);
