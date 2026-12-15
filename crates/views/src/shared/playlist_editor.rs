@@ -355,10 +355,13 @@ impl PlaylistEditor {
             prompt: None,
         });
         self.picking = Some(cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            // a dialog cancelled, failed or left empty gives Choose cover back at once
+            let Some(path) = picked(receiver.await) else {
+                this.update(cx, |this, cx| {
+                    this.picking = None;
+                    cx.notify();
+                })
+                .ok();
                 return;
             };
             let checked = cx
@@ -1337,6 +1340,14 @@ fn editor_width(shows_preview: bool, links: bool, cover: Pixels, pad: Pixels) ->
 /// What clicking the remove-cover button sets the pending edit to: [`CoverEdit::Remove`] when the
 /// playlist may hold a custom cover, or [`CoverEdit::Keep`] to discard a newly picked file without
 /// deleting a provider cover or mosaic.
+/// The picture a file dialog's `answer` picked: none when it was cancelled, failed or came back
+/// empty.
+fn picked<E, F>(
+    answer: Result<Result<Option<Vec<std::path::PathBuf>>, E>, F>,
+) -> Option<std::path::PathBuf> {
+    answer.ok()?.ok()??.into_iter().next()
+}
+
 fn cover_after_remove(origin: &CoverOrigin) -> CoverEdit {
     match origin.removable() {
         true => CoverEdit::Remove,
@@ -1647,5 +1658,16 @@ mod tests {
         let has = |name: &str| taken.contains(&name);
         assert_eq!(unused_name("Road trip", has), "Road trip");
         assert_eq!(unused_name("Chart", has), "Chart (3)");
+    }
+
+    #[test]
+    fn a_cover_dialog_cancelled_failed_or_empty_picks_nothing() {
+        let pick = |answer: Result<Result<Option<Vec<PathBuf>>, ()>, ()>| picked(answer);
+        assert_eq!(pick(Ok(Ok(None))), None);
+        assert_eq!(pick(Ok(Ok(Some(Vec::new())))), None);
+        assert_eq!(pick(Ok(Err(()))), None);
+        assert_eq!(pick(Err(())), None);
+        let cover = PathBuf::from("/tmp/cover.png");
+        assert_eq!(pick(Ok(Ok(Some(vec![cover.clone()])))), Some(cover));
     }
 }
