@@ -10,19 +10,20 @@ use super::{Group, SettingsView, Slot};
 use crate::shared::row_button::RowButton as _;
 
 impl SettingsView {
-    /// The Discord page: the status drawn as Discord shows it, changed by clicking its parts,
-    /// then the choices the card cannot show as chips under it, and while covers are uploaded,
-    /// which cover server takes them. The switch that turns the status on stands at the page's
-    /// title. While the status is off the card stays, dimmed, and the rest leaves, since it
-    /// shapes a status nobody sees. The address row stands only while the official server is off.
+    /// The Discord page: the switch that turns the status on, then the status drawn as Discord
+    /// shows it, changed by clicking its parts, then the choices the card cannot show as chips
+    /// under it, and while covers are uploaded, which cover server takes them. While the status
+    /// is off the card stays, dimmed, and the rest leaves, since it shapes a status nobody sees.
+    /// The address row stands only while the official server is off.
     pub(super) fn discord_groups(&self, cx: &App) -> Vec<Group> {
         let settings = self.settings.read(cx);
         let on = settings.discord_presence();
         let upload = on && settings.discord_upload_covers();
         let own = upload && !settings.discord_cover_official();
         vec![
+            Group::untitled().rows([Slot::DiscordPresence]),
             Group::untitled()
-                .rows([Slot::Discord])
+                .cards(Slot::Discord)
                 .rows(on.then_some(Slot::DiscordOptions))
                 .rows(upload.then_some(Slot::DiscordCoverOfficial))
                 .rows(own.then_some(Slot::DiscordCoverServer)),
@@ -88,17 +89,19 @@ impl SettingsView {
         Toasts::show(Outcome::Done, "toast-cover-server-saved", cx);
     }
 
-    /// The switch at the Discord section's title that puts the playing track on the profile.
-    pub(super) fn discord_switch(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The row at the top of the Discord page that puts the playing track on the profile.
+    pub(super) fn discord_presence_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = self.settings.read(cx).discord_presence();
 
-        Switch::new("discord", on)
-            .name(t!("settings-discord"))
-            .on_click(cx.listener(move |this, _, _, cx| {
+        Row::switch(
+            t!("settings-discord"),
+            Switch::new("discord", on).on_click(cx.listener(move |this, _, _, cx| {
                 this.settings
                     .update(cx, |settings, cx| settings.set_discord_presence(!on, cx));
-            }))
-            .into_any_element()
+            })),
+        )
+        .detail(t!("settings-discord-detail"))
+        .into_any_element()
     }
 
     /// The status card, whose name, badge and buttons change where they stand.

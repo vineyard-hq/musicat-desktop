@@ -41,7 +41,7 @@ impl RowButton for Button {
             .name(label.clone())
             .aria_description(status.clone())
             .h_auto()
-            .min_h(theme.metrics.list_row)
+            .min_h(theme.metrics.row)
             .py_1()
             .leading(
                 div()
@@ -94,7 +94,7 @@ fn whole(button: Button, trailing: &'static str, cx: &App) -> Button {
     button
         .ghost()
         .trailing(trailing)
-        .h(cx.theme().metrics.list_row)
+        .h(cx.theme().metrics.row)
         .mx_neg_3()
         .px_3()
         .gap_3()

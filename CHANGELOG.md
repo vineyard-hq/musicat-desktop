@@ -73,6 +73,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat opens its window sooner, loading the Korean font after it appears.
 - YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
 - Settings opens in a slightly wider, shorter dialog.
+- Settings lists its pages under Preferences, Interface, Player and Integrations, with Library, About and Player bar opening from General and Appearance.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.

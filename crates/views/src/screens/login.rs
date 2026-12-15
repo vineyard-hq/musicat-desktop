@@ -273,6 +273,7 @@ impl LoginView {
                 .label(info.name)
                 .detail(detail)
                 .drill(cx)
+                .h(theme.metrics.list_row)
                 .disabled(pending && !busy)
                 .aria_position_in_set(index + 1)
                 .aria_size_of_set(count)

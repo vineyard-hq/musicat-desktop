@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, SharedString};
 use i18n::{Language, t};
-use router::Screen;
+use router::{Screen, SettingsPage};
 use ui::{MenuItem, Picker, Switch};
 
 use super::Row;
@@ -25,6 +25,10 @@ impl SettingsView {
                 .rows(taskbar_slots()),
             Group::new("settings-group-context-menus").rows([Slot::AdaptiveMenu]),
             Group::new("settings-group-browsing").rows([Slot::ReadAhead]),
+            Group::untitled().rows([
+                Slot::Subpage(SettingsPage::Library),
+                Slot::Subpage(SettingsPage::About),
+            ]),
         ]
     }
 

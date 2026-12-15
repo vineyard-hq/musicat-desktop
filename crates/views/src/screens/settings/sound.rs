@@ -242,7 +242,7 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_3()
-            .min_h(theme.metrics.list_row)
+            .min_h(theme.metrics.row)
             .mx_neg_3()
             .px_3()
             .rounded(theme.radius)
