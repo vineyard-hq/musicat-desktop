@@ -6,6 +6,7 @@
 
 mod comments;
 mod links;
+mod uploads;
 mod wire;
 
 use std::collections::{HashMap, HashSet, VecDeque};
