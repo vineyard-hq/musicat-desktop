@@ -239,7 +239,7 @@ impl DetailView {
                     let imports = Musicat::global(cx).imports.clone();
                     imports.update(cx, |imports, cx| {
                         imports.revisit(id, cx);
-                        imports.review(id, cx);
+                        imports.open_review(id, cx);
                     });
                 }
                 this.shown = shown;

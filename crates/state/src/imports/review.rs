@@ -9,10 +9,11 @@
 //! Previews play through `Playback::preview`, which leaves the queue alone, counts as no listen
 //! and puts back whatever the listener had loaded once the preview is over.
 
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher as _};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use gpui::{Context, Task, WeakEntity};
@@ -25,6 +26,11 @@ use super::{Entry, Phase};
 use super::{EntryOutcome, Halt, Imports, Job, Run, blocking, save_entries, store};
 use crate::match_catalog::MatchCatalog;
 use crate::{Outcome, Shelf, Target, Toast, Toasts, join};
+
+/// How many times a chosen song's choice is saved once the song is in the playlist, and how long
+/// apart, before the entry is kept to that song alone.
+const RESOLVE_ATTEMPTS: u32 = 3;
+const RESOLVE_WAIT: Duration = Duration::from_millis(500);
 
 /// Which entry of which import a review row stands for. It stays the same while the page is
 /// open and across reads of the section, so a row keeps its open search and its place.
@@ -86,9 +92,13 @@ enum Shown {
 }
 
 /// How putting a chosen song into the playlist went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Chosen {
     Added,
+    /// The song went into the playlist, but the choice could not be saved, so the entry still
+    /// reads as left out. Only the same song may be chosen for it again, which the playlist
+    /// already holds, until the choice is saved.
+    Unsaved(TrackId),
     /// The playlist would not take the song.
     Refused,
     /// The playlist was full.
@@ -114,9 +124,18 @@ pub(super) struct Review {
     nameless: usize,
     /// The list's rows that repeat a song an earlier row named, which the playlist holds once.
     repeats: usize,
+    /// The import the section was read from, so an undone skip of another one stays out of it.
+    job: Option<Arc<str>>,
     load_task: Option<Task<()>>,
-    /// Accepts, choices and skips being saved, by entry. Dropping one stops it.
+    /// Whether the last read of the section failed, so the listener coming back to the page
+    /// reads it again rather than finding it empty.
+    failed: bool,
+    /// Accepts, choices and skips being saved, by entry, one at most for each. Dropping one
+    /// stops it.
     writes: Vec<(ReviewKey, Task<()>)>,
+    /// The songs that went into the playlist for an entry whose choice could not be saved:
+    /// only the same song may be chosen for it again, never a second one.
+    placed: HashMap<ReviewKey, TrackId>,
     /// Manual searches under way, by entry.
     searches: Vec<(ReviewKey, Task<()>)>,
     retry_task: Option<Task<()>>,
@@ -267,12 +286,29 @@ impl Imports {
         // choices on their way finish even as the page moves on, so none stops between the
         // playlist's write and the database's
         self.review.playlist = Some(playlist.clone());
+        self.review.job = None;
+        self.review.failed = false;
         self.review.entries.clear();
         self.review.nameless = 0;
         self.review.repeats = 0;
         self.review.searches.clear();
         self.read_review(cx);
         cx.notify();
+    }
+
+    /// Like [`Imports::review`], for the listener opening the page of `playlist`: a section whose
+    /// last read failed is read again. Notifications of progress go through `review`, which never
+    /// reads the same playlist twice, so a read that keeps failing is not tried in a loop.
+    pub fn open_review(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
+        if self.review.failed
+            && self.review.load_task.is_none()
+            && self.review.playlist.as_ref() == Some(playlist)
+        {
+            self.review.failed = false;
+            self.read_review(cx);
+            return cx.notify();
+        }
+        self.review(playlist, cx);
     }
 
     /// The songs of `playlist` not added yet, in source order. Empty while an import into it
@@ -361,6 +397,13 @@ impl Imports {
         let Some(scope) = self.scope.clone() else {
             return;
         };
+        // a song already in the playlist for this entry is not skipped past
+        let Some(playlist) = self.held(key).map(|held| held.playlist.clone()) else {
+            return;
+        };
+        if !self.may_write(key, &playlist) || self.review.placed.contains_key(key) {
+            return;
+        }
         let Some(held) = self.held_mut(key).filter(|held| !held.busy) else {
             return;
         };
@@ -472,6 +515,16 @@ impl Imports {
         cx.notify();
     }
 
+    /// Whether a choice, a skip or an undo for the entry `key` may begin: not while Try again
+    /// reopens the import, which the matcher would then decide over, nor while another write for
+    /// the same entry is on its way, even one begun before the listener left the page and came
+    /// back, nor while an import into its playlist runs.
+    fn may_write(&self, key: &ReviewKey, playlist: &str) -> bool {
+        self.review.retry_task.is_none()
+            && !self.review.writes.iter().any(|(held, _)| held == key)
+            && !self.jobs.iter().any(|job| job.playlist == playlist)
+    }
+
     /// Whether Try again is on its way for the page's playlist.
     pub fn retrying(&self) -> bool {
         self.review.retry_task.is_some()
@@ -523,7 +576,7 @@ impl Imports {
         let id = playlist.as_str().to_owned();
         let read = self.io.spawn_blocking(move || {
             let Some((job, source)) = store::latest(&database, &scope, &id)? else {
-                return Ok((Vec::new(), 0, 0));
+                return Ok((None, Vec::new(), 0, 0));
             };
             let entries = store::entries(&database, &job)?;
             let job: Arc<str> = job.into();
@@ -550,7 +603,7 @@ impl Imports {
                     busy: false,
                 })
                 .collect::<Vec<_>>();
-            Ok((rows, nameless, repeats))
+            Ok((Some(job), rows, nameless, repeats))
         });
         self.review.load_task = Some(cx.spawn(async move |this, cx| {
             let read = join(read).await;
@@ -560,20 +613,27 @@ impl Imports {
                     return;
                 }
                 match read {
-                    Ok((mut entries, nameless, repeats)) => {
+                    Ok((job, mut entries, nameless, repeats)) => {
+                        this.review.failed = false;
+                        this.review.job = job;
                         this.review.nameless = nameless;
                         this.review.repeats = repeats;
                         // a search the listener ran, and a choice on its way, stay with
-                        // their entry
+                        // their entry, also one begun before the listener left the page
                         for entry in &mut entries {
                             if let Some(held) = this.held(&entry.key) {
                                 entry.search = held.search.clone();
                                 entry.busy = held.busy;
                             }
+                            let key = &entry.key;
+                            entry.busy |= this.review.writes.iter().any(|(held, _)| held == key);
                         }
                         this.review.entries = entries;
                     }
-                    Err(error) => log::warn!("imports: cannot read the songs to review: {error:#}"),
+                    Err(error) => {
+                        this.review.failed = true;
+                        log::warn!("imports: cannot read the songs to review: {error:#}");
+                    }
                 }
                 cx.notify();
             })
@@ -600,6 +660,18 @@ impl Imports {
             .read(cx)
             .features_of(Shelf::Streaming)
             .get::<dyn SongIdentity>();
+        let Some(playlist) = self.held(key).map(|held| held.playlist.clone()) else {
+            return;
+        };
+        if !self.may_write(key, &playlist) {
+            return;
+        }
+        // a song already went in for this entry, so only that song may be chosen again
+        if let Some(placed) = self.review.placed.get(key)
+            && chosen.track.id.as_ref() != Some(placed)
+        {
+            return;
+        }
         let Some(held) = self.held_mut(key).filter(|held| !held.busy) else {
             return;
         };
@@ -650,11 +722,28 @@ impl Imports {
             if !named(&answered.placed) {
                 return Ok(Chosen::Refused);
             }
-            join(io.spawn_blocking(move || {
-                store::resolve(&database, &scope, &job, &entry, &decisions)
-            }))
-            .await?;
-            anyhow::Ok(Chosen::Added)
+            // the song is in the playlist now, so saving the choice is tried a few times, and a
+            // choice still unsaved says so rather than leaving the entry open to a second song
+            for attempt in 1..=RESOLVE_ATTEMPTS {
+                let saved = {
+                    let (database, scope, job) = (database.clone(), scope.clone(), job.clone());
+                    let (entry, decisions) = (entry.clone(), decisions.clone());
+                    join(io.spawn_blocking(move || {
+                        store::resolve(&database, &scope, &job, &entry, &decisions)
+                    }))
+                    .await
+                };
+                match saved {
+                    Ok(()) => return anyhow::Ok(Chosen::Added),
+                    Err(error) => {
+                        log::warn!("imports: cannot save a reviewed song ({attempt}): {error:#}");
+                    }
+                }
+                if attempt < RESOLVE_ATTEMPTS {
+                    tokio::time::sleep(RESOLVE_WAIT).await;
+                }
+            }
+            anyhow::Ok(Chosen::Unsaved(id))
         });
         let task = cx.spawn({
             let key = key.clone();
@@ -687,8 +776,22 @@ impl Imports {
         self.review.writes.retain(|(held, _)| held != key);
         match placed {
             Ok(Chosen::Added) => {
+                self.review.placed.remove(key);
                 self.review.entries.retain(|held| held.key != *key);
+                // a read begun before the choice was saved may still hold the entry, so the
+                // section is read again after it
+                if self.review.load_task.is_some() {
+                    self.read_review(cx);
+                }
                 Toasts::about(Outcome::Done, "toast-import-review-added", name, cx);
+                self.changed(playlist, false, cx);
+            }
+            Ok(Chosen::Unsaved(song)) => {
+                self.review.placed.insert(key.clone(), song);
+                if let Some(held) = self.held_mut(key) {
+                    held.busy = false;
+                }
+                Toasts::about(Outcome::Failed, "toast-import-review-failed", name, cx);
                 self.changed(playlist, false, cx);
             }
             Ok(refused) => {
@@ -736,16 +839,24 @@ impl Imports {
             return;
         }
         self.review.entries.retain(|held| held.key != *key);
-        let this = cx.weak_entity();
-        let name = kept.name();
-        let toast = Toast::new(Outcome::Info, "toast-import-review-skipped")
-            .name(name)
-            .undo(move |cx| {
-                let kept = kept.clone();
-                this.update(cx, |this, cx| this.unskip(kept, cx)).ok();
-            });
-        Toasts::post(toast, cx);
+        self.offer_unskip(kept, Outcome::Info, "toast-import-review-skipped", cx);
         cx.notify();
+    }
+
+    /// Posts the toast with the Fluent `key` about the skip of `kept`, offering Undo.
+    fn offer_unskip(
+        &self,
+        kept: Unresolved,
+        outcome: Outcome,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.weak_entity();
+        let toast = Toast::new(outcome, key).name(kept.name()).undo(move |cx| {
+            let kept = kept.clone();
+            this.update(cx, |this, cx| this.unskip(kept, cx)).ok();
+        });
+        Toasts::post(toast, cx);
     }
 
     /// Undo of a skip: puts the entry back as it was, on disk first and then in the section.
@@ -753,6 +864,9 @@ impl Imports {
         let Some(scope) = self.scope.clone() else {
             return;
         };
+        if !self.may_write(&kept.key, &kept.playlist) {
+            return;
+        }
         let (database, job, entry) = (
             self.database.clone(),
             kept.key.job.to_string(),
@@ -769,8 +883,11 @@ impl Imports {
                 match saved {
                     Ok(()) => {
                         let same = this.review.entries.iter().any(|held| held.key == kept.key);
+                        // the section shows the latest import into the playlist, and a row of an
+                        // earlier one stays on disk without joining it
                         let shown = this.review.playlist.as_ref()
-                            == Some(&ItemId::provider(&kept.playlist));
+                            == Some(&ItemId::provider(&kept.playlist))
+                            && this.review.job.as_ref() == Some(&kept.key.job);
                         if shown && !same {
                             let at = this
                                 .review
@@ -785,7 +902,12 @@ impl Imports {
                             );
                         }
                     }
-                    Err(error) => log::warn!("imports: cannot undo a skip: {error:#}"),
+                    Err(error) => {
+                        log::warn!("imports: cannot undo a skip: {error:#}");
+                        // the skip stands, so Undo is offered again rather than lost
+                        let key = "toast-import-review-unskip-failed";
+                        this.offer_unskip(kept, Outcome::Failed, key, cx);
+                    }
                 }
                 cx.notify();
             })
