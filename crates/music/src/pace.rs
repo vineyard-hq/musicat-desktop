@@ -40,6 +40,10 @@ pub struct Spacing {
     base: Duration,
     gap: Duration,
     next: Option<Instant>,
+    /// Until when the host asked to be left alone, as its last refusal said.
+    held: Option<Instant>,
+    /// How many refusals were heard, so a start booked before one can tell it came since.
+    refusals: u64,
 }
 
 /// The request rate of one host, shared by everything that asks it.
@@ -103,7 +107,24 @@ impl Spacing {
             base,
             gap: base,
             next: None,
+            held: None,
+            refusals: 0,
         }
+    }
+
+    /// How many refusals the host has sent so far, to hand back to [`Spacing::recheck`].
+    pub fn refusals(&self) -> u64 {
+        self.refusals
+    }
+
+    /// Checks a start booked after `refusals` refusals once it comes at `now`: when the host has
+    /// refused since and asked for a wait that has not passed, the start is booked again after
+    /// it, keeping the spacing; otherwise `None`, and the start stands.
+    pub fn recheck(&mut self, refusals: u64, now: Instant) -> Option<Instant> {
+        if self.refusals == refusals || self.held.is_none_or(|until| until <= now) {
+            return None;
+        }
+        Some(self.book(now))
     }
 
     /// The time between two request starts now.
@@ -126,6 +147,8 @@ impl Spacing {
         let hold = retry_after.unwrap_or(self.gap).min(MAX_HOLD);
         let resume = now + hold;
         self.next = Some(self.next.map_or(resume, |next| next.max(resume)));
+        self.held = Some(self.held.map_or(resume, |held| held.max(resume)));
+        self.refusals += 1;
     }
 
     /// A request went through, so a widened spacing relaxes a step towards where it started.
@@ -149,8 +172,19 @@ impl Pace {
             .acquire()
             .await
             .expect("a pace never closes its slots");
-        let start = self.spacing().book(Instant::now());
-        tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
+        let (mut start, mut refusals) = {
+            let mut spacing = self.spacing();
+            (spacing.book(Instant::now()), spacing.refusals())
+        };
+        // a refusal heard while this start waited holds it back too, not only later bookings
+        loop {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
+            let mut spacing = self.spacing();
+            let Some(later) = spacing.recheck(refusals, Instant::now()) else {
+                break;
+            };
+            (start, refusals) = (later, spacing.refusals());
+        }
         Turn {
             pace: self,
             _slot: slot,
@@ -232,6 +266,22 @@ mod tests {
             spacing.book(at + ms(10)),
             at + Duration::from_secs(7) + ms(1_000)
         );
+    }
+
+    #[test]
+    fn a_start_booked_before_a_refusal_waits_out_its_hold() {
+        let at = Instant::now();
+        let mut spacing = Spacing::new(4.0);
+        spacing.book(at);
+        let booked = spacing.book(at);
+        let before = spacing.refusals();
+        spacing.throttled(at + ms(10), Some(Duration::from_secs(30)));
+        // the start comes and finds the host still holding off, so it goes after the hold
+        let again = spacing.recheck(before, booked).unwrap();
+        assert!(again >= at + ms(10) + Duration::from_secs(30));
+        // with no refusal since, or once the hold passed, the start stands
+        assert_eq!(spacing.recheck(spacing.refusals(), again), None);
+        assert_eq!(spacing.recheck(before, at + Duration::from_secs(31)), None);
     }
 
     #[test]

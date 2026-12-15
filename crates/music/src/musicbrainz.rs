@@ -24,16 +24,23 @@ pub const LONGEST_HOLD: Duration = Duration::from_secs(20);
 static NEXT: Mutex<Option<Instant>> = Mutex::const_new(None);
 
 /// Waits until this process may send its next MusicBrainz request, and books the slot after it.
-/// Every MusicBrainz request of the app waits here first, whichever crate sends it.
+/// Every MusicBrainz request of the app waits here first, whichever crate sends it. The slot is
+/// not held while waiting, so a hold a busy answer asks for meanwhile pushes this turn back too.
 pub async fn turn() {
-    let mut next = NEXT.lock().await;
-    if let Some(due) = *next {
-        let now = Instant::now();
-        if due > now {
-            tokio::time::sleep(due - now).await;
-        }
+    loop {
+        let due = {
+            let mut next = NEXT.lock().await;
+            let now = Instant::now();
+            match *next {
+                Some(due) if due > now => due,
+                _ => {
+                    *next = Some(now + SPACING);
+                    return;
+                }
+            }
+        };
+        tokio::time::sleep_until(due.into()).await;
     }
-    *next = Some(Instant::now() + SPACING);
 }
 
 /// Holds every MusicBrainz request of this process back for `wait`, as a `Retry-After` or a 503
