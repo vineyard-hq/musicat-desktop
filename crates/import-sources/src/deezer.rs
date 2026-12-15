@@ -151,8 +151,13 @@ struct Contributor {
 impl Deezer {
     /// Sends every request through `client`, paced to Deezer's published limit.
     pub fn new(client: reqwest::Client) -> Self {
+        Self::paced(client, GAP)
+    }
+
+    /// Like [`Deezer::new`], with requests at least `gap` apart, for checks that must go slower.
+    pub fn paced(client: reqwest::Client, gap: Duration) -> Self {
         Self {
-            http: Http::new(client, GAP),
+            http: Http::new(client, gap.max(GAP)),
         }
     }
 
