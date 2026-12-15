@@ -126,10 +126,12 @@ pub fn read(bytes: &[u8]) -> Result<Sheet, CsvError> {
         .map(|(at, header)| (at, Layout::detect(&header.cells, &records[at + 1..])))
         .filter(|(_, layout)| layout.readable())
         .collect();
-    // a known tool's header wins over a row of details above it that happens to name a title
+    // a known tool's header wins over a row of details above it that happens to name a title,
+    // but a format guessed from the rows below never wins over an earlier header that reads, so
+    // a track row is never taken for the header
     let (at, layout) = candidates
         .iter()
-        .find(|(_, layout)| layout.format != Format::Other)
+        .find(|(_, layout)| layout.format != Format::Other && !layout.inferred)
         .or_else(|| candidates.first())
         .cloned()
         .ok_or(CsvError::NoTitles)?;
@@ -524,6 +526,35 @@ mod tests {
                 expected: 501,
                 why: Shortfall::Unreadable
             }
+        );
+    }
+
+    #[test]
+    fn a_header_that_reads_is_never_replaced_by_a_track_row() {
+        let text = "URL,Title,Artist\n\
+            https://open.spotify.com/track/0000000000000000000011,Song One,Band\n\
+            https://open.spotify.com/track/0000000000000000000012,Song Two,Band\n";
+        let sheet = read(text.as_bytes()).unwrap();
+        assert_eq!(sheet.format, Format::Other);
+        let titles: Vec<&str> = sheet
+            .entries
+            .iter()
+            .map(|entry| entry.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Song One", "Song Two"]);
+        assert!(sheet.unreadable.is_empty());
+    }
+
+    #[test]
+    fn a_column_a_header_names_is_never_read_as_ids() {
+        let text = "Title,Artist,Playlist Name\nSong,Band,Summer-2024\nOther,Band,Summer-2024\n";
+        let sheet = read(text.as_bytes()).unwrap();
+        assert_eq!(sheet.name.as_deref(), Some("Summer-2024"));
+        assert!(
+            sheet
+                .entries
+                .iter()
+                .all(|entry| entry.native.is_none() && entry.id.is_none())
         );
     }
 

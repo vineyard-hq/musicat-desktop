@@ -75,6 +75,10 @@ pub(super) struct Layout {
     pub ids: Vec<Ids>,
     /// A column of web addresses of the recording.
     pub link: Option<usize>,
+    /// Whether the format was told from what the rows below look like rather than from the
+    /// header's names, as for a translated Exportify file. Such a guess never wins over a
+    /// header above it that reads.
+    pub inferred: bool,
 }
 
 /// Where a file keeps its artists.
@@ -157,6 +161,7 @@ impl Layout {
             playlist: None,
             ids: Vec::new(),
             link: None,
+            inferred: false,
         }
     }
 }
@@ -326,7 +331,8 @@ fn synonyms(headers: &[Header]) -> Layout {
 }
 
 /// Fills what the headers left unknown from what the cells of each other column look like:
-/// track links or URIs, YouTube video ids, ISRCs and `m:ss` lengths.
+/// track links or URIs, YouTube video ids, ISRCs and `m:ss` lengths. A column a header already
+/// named is never read again, so a playlist named `Summer-2024` is not taken for a video id.
 fn sniff(layout: &mut Layout, width: usize, rows: &[Record]) {
     let taken = |layout: &Layout, at: usize| {
         layout.title == Some(at)
@@ -335,6 +341,14 @@ fn sniff(layout: &mut Layout, width: usize, rows: &[Record]) {
             || layout.isrc == Some(at)
             || layout.duration.is_some_and(|(column, _)| column == at)
             || layout.link == Some(at)
+            || layout.playlist == Some(at)
+            || layout.explicit == Some(at)
+            || layout.year == Some(at)
+            || layout.artwork == Some(at)
+            || layout.ids.iter().any(|ids| match *ids {
+                Ids::Linked(column) | Ids::Bare(column, _) => column == at,
+                Ids::ByPlatform { id, platform } => id == at || platform == at,
+            })
             || match &layout.artists {
                 Artists::Missing => false,
                 Artists::Joined(column, _) => *column == at,
@@ -388,6 +402,7 @@ fn positional_exportify(rows: &[Record]) -> Option<Layout> {
         return None;
     }
     let mut layout = Layout::empty(Format::Exportify);
+    layout.inferred = true;
     layout.title = Some(1);
     layout.ids = vec![Ids::Linked(0)];
     let artist_uris = column(2).count() > 0
