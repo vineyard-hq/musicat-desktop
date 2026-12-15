@@ -14,6 +14,7 @@ use ui::{ActiveTheme as _, ArrowRing, Button, Text};
 pub(crate) struct ImportLine {
     base: Div,
     playlist: ItemId,
+    given: Option<ImportProgress>,
     stop: bool,
     compact: bool,
 }
@@ -23,9 +24,17 @@ impl ImportLine {
         Self {
             base: div(),
             playlist,
+            given: None,
             stop: false,
             compact: false,
         }
+    }
+
+    /// Draws `progress` rather than asking the import for it, for a playlist arriving from an
+    /// import that has not begun to fill it yet.
+    pub fn at(mut self, progress: ImportProgress) -> Self {
+        self.given = Some(progress);
+        self
     }
 
     /// Leaves the turning ring out, so the words alone fill a tile's narrow line.
@@ -52,11 +61,12 @@ impl RenderOnce for ImportLine {
         let Self {
             base,
             playlist,
+            given,
             stop,
             compact,
         } = self;
         let imports = Musicat::global(cx).imports.clone();
-        let Some(progress) = imports.read(cx).progress(&playlist) else {
+        let Some(progress) = given.or_else(|| imports.read(cx).progress(&playlist)) else {
             return base.into_any_element();
         };
         let theme = cx.theme();

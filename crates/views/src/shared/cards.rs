@@ -5,11 +5,12 @@ use music::{
     Album, ArtistRef, Genre, GenreItem, ItemId, Playlist, ReleaseType, SavedArtist, Track, TrackId,
 };
 use router::{Destination, navigate};
-use state::{Folder, Musicat, Origin, Peek, Playback};
+use state::{Folder, ImportArriving, Musicat, Origin, Peek, Playback};
 use ui::{ActiveTheme as _, Card, InlineLinks, Pin, PinKind, Pinnable, Text, Theme};
 
 use crate::shared::ahead::CardAhead as _;
 use crate::shared::artist_links::ArtistLinks as _;
+use crate::shared::import::ImportLine;
 use crate::shared::menus::{CardMenu, Item};
 use crate::shared::pins::Pinned as _;
 
@@ -105,6 +106,22 @@ pub(crate) fn playlist_card(
             playback.clone(),
         ))
         .when_some(pin, Pinnable::pin)
+}
+
+/// A playlist an import is filling that the library does not list yet: its name and cover from
+/// the import's card, and how far the import has got where the owner would stand. It opens
+/// nothing and plays nothing until the playlist itself takes its place.
+pub(crate) fn arriving_playlist_card(id: impl Into<ElementId>, arriving: &ImportArriving) -> Card {
+    Card::new(id, SharedString::from(arriving.name.clone()))
+        .aria_description(t!("kind-playlist"))
+        .cover(arriving.artwork.clone())
+        .fallback(PinKind::Playlist.icon())
+        .weight(FontWeight::SEMIBOLD)
+        .bare_meta(
+            ImportLine::new(arriving.playlist.clone())
+                .at(arriving.progress)
+                .compact(),
+        )
 }
 
 /// A folder among the playlists it sits with. It wears the cover of a playlist inside it under

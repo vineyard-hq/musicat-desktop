@@ -281,6 +281,9 @@ pub struct LibraryView {
     popovers: Popovers,
     sliders: [Sliders; 4],
     me: WeakEntity<Self>,
+    /// The playlists arriving from imports as the Playlists rows last counted them, so the rows
+    /// are read again only when one comes or goes, not on every song an import adds.
+    arriving: Vec<ItemId>,
 }
 
 impl LibraryView {
@@ -406,8 +409,23 @@ impl LibraryView {
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         cx.observe(&Scan::global(cx), |_, _, cx| cx.notify())
             .detach();
-        cx.observe(&Musicat::global(cx).imports.clone(), |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&Musicat::global(cx).imports.clone(), |this, imports, cx| {
+            let arriving: Vec<ItemId> = imports
+                .read(cx)
+                .arriving(cx)
+                .into_iter()
+                .map(|arriving| arriving.playlist)
+                .collect();
+            if arriving != this.arriving {
+                this.arriving = arriving;
+                this.invalidate(
+                    Section::ALL.map(|section| section == Section::Playlists),
+                    cx,
+                );
+            }
+            cx.notify();
+        })
+        .detach();
 
         let current_playback = playback_status(&playback, cx);
         cx.observe(&playback, |this, playback, cx| {
@@ -525,6 +543,7 @@ impl LibraryView {
             popovers: Popovers::default(),
             sliders: Section::ALL.map(|_| Sliders::default()),
             me: me.downgrade(),
+            arriving: Vec::new(),
         };
         view.restore(cx);
         view
@@ -1327,6 +1346,23 @@ impl LibraryView {
             let id = SharedString::from(format!("library-folder-{}", folder.id));
             return Some(
                 cards::folder_card(id, &folder, &self.playback, cx)
+                    .tile(card)
+                    .flat()
+                    .aria_position_in_set(display + 1)
+                    .aria_size_of_set(total)
+                    .into_any_element(),
+            );
+        }
+        if let Some(arriving) = self
+            .playlists
+            .read(cx)
+            .delegate()
+            .source()
+            .arriving_at(row, cx)
+        {
+            let id = SharedString::from(format!("library-arriving-{}", arriving.playlist));
+            return Some(
+                cards::arriving_playlist_card(id, &arriving)
                     .tile(card)
                     .flat()
                     .aria_position_in_set(display + 1)
