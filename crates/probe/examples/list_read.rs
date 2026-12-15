@@ -51,7 +51,11 @@ async fn main() -> Result<()> {
     println!("read {} rows in {sent} requests", tracks.len());
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (at, track) in tracks.iter().enumerate() {
-        let id = track.id.as_ref().and_then(|id| id.provider()).map(str::to_owned);
+        let id = track
+            .id
+            .as_ref()
+            .and_then(|id| id.provider())
+            .map(str::to_owned);
         let repeat = id.as_ref().and_then(|id| seen.get(id).copied());
         if let Some(id) = &id {
             seen.entry(id.clone()).or_insert(at + 1);
