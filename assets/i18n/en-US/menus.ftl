@@ -180,8 +180,10 @@ confirm-continue = Continue
 
 # playlist import
 playlist-import-label = Or import from a link or a file
+playlist-import-link-name = Playlist link
+playlist-import-clear-file = Remove file
 playlist-import-choose = Choose file
-playlist-import-placeholder = Paste a link to a playlist
+playlist-import-placeholder = Paste a playlist link
 playlist-import-sign-in = Sign in to import playlists
 playlist-import-offline = You're offline
 playlist-import-reading = Reading the list…
@@ -205,15 +207,16 @@ playlist-import-card-uncounted = { $list ->
 }
 playlist-import-card-owner = { $line } · { $owner }
 playlist-import-parts = Playlists here hold up to 5,000 songs, so this one goes into { $count } playlists
-playlist-import-earlier = You imported this list before. Updating adds only what's new since, and leaves the songs you removed out.
+playlist-import-earlier = You imported this before. Updating adds new songs and keeps your edits.
+playlist-import-earlier-named = You imported this into { $name } before. Updating adds new songs and keeps your edits.
 playlist-import-unrecognised = Musicat can't import this link
-playlist-import-unrecognised-hint = Paste a link to a YouTube Music, YouTube or SoundCloud playlist, album or song.
+playlist-import-unrecognised-hint = Paste a YouTube Music, YouTube or SoundCloud link.
 playlist-import-mix = Mixes can't be imported
-playlist-import-mix-hint = YouTube makes a mix up again each time it's opened. Save it as a playlist first, then paste that link.
+playlist-import-mix-hint = YouTube mixes change each time they open. Save it as a playlist first, then paste that link.
 playlist-import-elsewhere = Musicat can't read { $service } links yet
 playlist-import-elsewhere-hint = Export the playlist from { $service } as a CSV file, and import that file instead.
 playlist-import-unavailable = This playlist is private or doesn't exist
-playlist-import-unavailable-hint = Make it public, or check the link and paste it again.
+playlist-import-unavailable-hint = Make it public, check the link, or export it as a CSV or M3U file instead.
 playlist-import-dead = This link leads nowhere
 playlist-import-dead-hint = Check the link and paste it again.
 playlist-import-changed = Musicat couldn't read this page
@@ -228,18 +231,24 @@ playlist-import-file-card = { $format ->
     [takeout] Google Takeout file
     [apple] Apple Music file
     [m3u] M3U file
-   *[sheet] Spreadsheet
+   *[sheet] Playlist file
 } · { $count ->
     [one] { $count } song
    *[other] { $count } songs
 }
 playlist-import-file-name = From { $file }
-playlist-import-left-out = { $count ->
-    [one] 1 song in this file couldn't be read, so it will be left out.
-   *[other] { $count } songs in this file couldn't be read, so they will be left out.
+playlist-import-left-out = { $format ->
+    [m3u] { $count ->
+        [one] 1 song in this file is a file on your computer or couldn't be read, so it will be left out.
+       *[other] { $count } songs in this file are files on your computer or couldn't be read, so they will be left out.
+    }
+   *[other] { $count ->
+        [one] 1 song in this file couldn't be read, so it will be left out.
+       *[other] { $count } songs in this file couldn't be read, so they will be left out.
+    }
 }
 playlist-import-file-kind = Musicat can't read this kind of file
-playlist-import-file-kind-hint = Choose a CSV, TSV, TXT, M3U or M3U8 file.
+playlist-import-file-kind-hint = Choose a CSV, M3U or text playlist file.
 playlist-import-file-large = This file is too large
 playlist-import-file-large-hint = Files up to 20 MB can be imported. Split the playlist into smaller files and import each one.
 playlist-import-file-unreadable = Musicat couldn't open this file

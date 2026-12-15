@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, Entity, Focusable as _, Global, PathPromptOptions, Pixels, Render,
-    SharedString, Task, Window, div,
+    App, Context, Div, Entity, FocusHandle, Focusable as _, Global, PathPromptOptions, Pixels,
+    Render, SharedString, Task, Window, div,
 };
 use i18n::t;
 use music::features::{
@@ -14,7 +14,7 @@ use state::{
 };
 use ui::{
     ActiveTheme as _, Artwork, Button, Field, Form, Input, Label, Modal, ModalFocus, PinKind,
-    TabBar, Text, single_line, tabular,
+    Separator, TabBar, Text, single_line, tabular,
 };
 
 use crate::shared::import::{ImportCard, ImportCardLoading, ImportTrouble};
@@ -127,6 +127,16 @@ pub(crate) struct PlaylistEditor {
     /// The name the dialog filled in from a found list, which another list replaces for as long
     /// as the listener has not changed it.
     filled_name: Option<String>,
+    /// The dialog's buttons, which Tab reaches after its fields.
+    buttons: Buttons,
+}
+
+/// The focus of each button of the dialog, so Tab walks from the fields on to them in order.
+struct Buttons {
+    choose: FocusHandle,
+    cancel: FocusHandle,
+    other: FocusHandle,
+    apply: FocusHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +174,8 @@ impl PlaylistEditor {
                     Input::new("playlist-description-placeholder", cx)
                         .name("playlist-description-label")
                 });
-                cx.observe(&name, |this: &mut Self, _, cx| {
+                cx.observe(&name, |this: &mut Self, name, cx| {
+                    this.link_from_name(&name, cx);
                     this.sync_validity(cx);
                     cx.notify();
                 })
@@ -175,7 +186,7 @@ impl PlaylistEditor {
                 })
                 .detach();
                 let link = cx.new(|cx| {
-                    Input::new("playlist-import-placeholder", cx).name("playlist-import-label")
+                    Input::new("playlist-import-placeholder", cx).name("playlist-import-link-name")
                 });
                 cx.observe(&link, |this: &mut Self, link, cx| {
                     if this.links(cx) {
@@ -202,6 +213,12 @@ impl PlaylistEditor {
                     picking: None,
                     focus: ModalFocus::new(cx),
                     filled_name: None,
+                    buttons: Buttons {
+                        choose: cx.focus_handle(),
+                        cancel: cx.focus_handle(),
+                        other: cx.focus_handle(),
+                        apply: cx.focus_handle(),
+                    },
                 }
             });
             cx.set_global(Installed(editor));
@@ -241,16 +258,11 @@ impl PlaylistEditor {
             .clone()
             .update(cx, |imports, cx| imports.clear(cx));
         self.edit = Some(edit);
-        // a blank streaming playlist can come from a link, which is what the dialog asks first
-        let first = match (self.edit.as_ref().is_some_and(Edit::plain), self.links(cx)) {
-            (true, _) => None,
-            (false, true) => Some(&self.link),
-            (false, false) => Some(&self.name),
-        };
-        match first {
-            None => self.focus.take_own(window, cx),
-            Some(input) => {
-                let target = input.read(cx).focus_handle(cx);
+        // the name comes first, as the dialog reads, and a link pasted there finds its own field
+        match self.edit.as_ref().is_some_and(Edit::plain) {
+            true => self.focus.take_own(window, cx),
+            false => {
+                let target = self.name.read(cx).focus_handle(cx);
                 self.focus.take(&target, window, cx);
             }
         }
@@ -375,16 +387,41 @@ impl PlaylistEditor {
                 || Musicat::global(cx).imports.read(cx).file_chosen())
     }
 
-    /// Fills the name with the name of the list the link names, once it is found: a blank name,
-    /// or one filled in from an earlier link that the listener has not changed since.
-    fn name_from_link(&mut self, imports: &Entity<state::Imports>, cx: &mut Context<Self>) {
-        let Some(Recognition::Found(found)) = imports.read(cx).recognition() else {
+    /// Moves a link typed or pasted into the name field over to the link field, which looks the
+    /// list up and fills the name in from it, so pasting a link and pressing Import works from
+    /// the field the dialog starts in.
+    fn link_from_name(&mut self, name: &Entity<Input>, cx: &mut Context<Self>) {
+        if !self.links(cx) {
             return;
+        }
+        let text = name.read(cx).text().trim().to_owned();
+        if !link_in_name(&text) {
+            return;
+        }
+        self.filled_name = None;
+        name.update(cx, |input, cx| input.set_text("", cx));
+        self.link.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
+    /// Fills the name with the name of the list the link names, once it is found: a blank name,
+    /// or one filled in from an earlier link that the listener has not changed since. Once the
+    /// link is cleared or names nothing to import, a name the dialog filled in goes with it.
+    fn name_from_link(&mut self, imports: &Entity<state::Imports>, cx: &mut Context<Self>) {
+        let typed = self.name.read(cx).text().trim().to_owned();
+        let found = match imports.read(cx).recognition() {
+            Some(Recognition::Found(found)) => found,
+            Some(Recognition::Reading) => return,
+            None | Some(Recognition::Problem(_)) => {
+                if filled_by_dialog(&typed, self.filled_name.as_deref()) {
+                    self.name.update(cx, |input, cx| input.set_text("", cx));
+                }
+                self.filled_name = None;
+                return;
+            }
         };
         if !self.importing(cx) {
             return;
         }
-        let typed = self.name.read(cx).text().trim().to_owned();
         if !replaceable(&typed, self.filled_name.as_deref()) || typed == found.preview.name {
             return;
         }
@@ -535,17 +572,61 @@ fn queue_plan(songs: &[Track], cx: &App) -> Option<QueuePlan> {
 }
 
 impl PlaylistEditor {
-    /// The cover preview with its buttons beside the name field. The cover buttons show only
-    /// where the provider takes a cover.
-    /// The playlist's name as a form of one field. Enter and Escape go on to the dialog around it.
-    fn name_form(&self, cx: &App) -> Form {
-        Form::new("playlist-name-form").field(Field::new(&self.name, cx))
+    /// The playlist's name as a form. Where the dialog offers a link to import, the form holds
+    /// the name under its label, a rule, and the link field with Choose file beside it, so Tab
+    /// walks from one to the next and on to the dialog's buttons in `buttons`. Enter and Escape
+    /// go on to the dialog around it.
+    fn name_form(&self, buttons: Vec<FocusHandle>, cx: &App) -> Form {
+        match self.links(cx) {
+            true => Form::new("playlist-create-form")
+                .field(Field::new(&self.name, cx).label(t!("playlist-name-label")))
+                .child(Separator::horizontal())
+                .field(self.link_field(cx))
+                .placed(buttons),
+            false => Form::new("playlist-name-form")
+                .field(Field::new(&self.name, cx))
+                .placed(buttons),
+        }
     }
 
-    /// The link field of a blank streaming playlist and Choose file beside it, with the card of
-    /// the list the link or file names or the reason it cannot be imported. A guest is told to
-    /// sign in instead.
-    fn link_section(&self, edit: &Edit, cx: &App) -> Option<Div> {
+    /// The link field of a blank streaming playlist, with Choose file at its end as tall as the
+    /// field.
+    fn link_field(&self, cx: &App) -> Field {
+        let offline = Network::lost(cx);
+        let imports = Musicat::global(cx).imports.clone();
+        let link = self.link.clone();
+        let choose = Button::new("import-choose-file")
+            .outline()
+            .large()
+            .reachable()
+            .focus(&self.buttons.choose)
+            .icon("icons/file-music.svg")
+            .label(t!("playlist-import-choose"))
+            .disabled(offline)
+            .flex_none()
+            .on_click(move |_, _, cx| {
+                let (link, imports) = (link.clone(), imports.clone());
+                crate::shared::local::pick_path(
+                    false,
+                    "imports",
+                    move |path, cx| {
+                        // the file takes the place of any link typed before it
+                        link.update(cx, |input, cx| input.set_text("", cx));
+                        imports.update(cx, |imports, cx| imports.choose_file(path, cx));
+                    },
+                    cx,
+                );
+            });
+        Field::new(&self.link, cx)
+            .label(t!("playlist-import-label"))
+            .end(choose)
+            .error(offline.then(|| t!("playlist-import-offline")))
+    }
+
+    /// What goes under the link field of a blank streaming playlist: the card of the list the
+    /// link or file names, its stand-in while it is looked up, or the reason it cannot be
+    /// imported. A guest is told to sign in instead.
+    fn link_section(&self, edit: &Edit, cx: &mut Context<Self>) -> Option<Div> {
         let Edit::Create { addition, shelf } = edit else {
             return None;
         };
@@ -563,62 +644,39 @@ impl PlaylistEditor {
                 ),
             );
         }
-        if !self.links(cx) {
+        if !self.importing(cx) || Network::lost(cx) {
             return None;
         }
-        let offline = Network::lost(cx);
-        let field = Field::new(&self.link, cx)
-            .label(t!("playlist-import-label"))
-            .error(offline.then(|| t!("playlist-import-offline")));
         let imports = Musicat::global(cx).imports.clone();
-        let shown = match self.importing(cx) && !offline {
-            true => imports.read(cx).recognition().cloned(),
-            false => None,
+        let shown = imports.read(cx).recognition().cloned()?;
+        let chosen = imports.read(cx).file_chosen();
+        let editor = cx.entity().downgrade();
+        let card = match shown {
+            Recognition::Reading => ImportCardLoading::new().into_any_element(),
+            Recognition::Found(found) => {
+                let earlier = earlier_name(&found, cx);
+                ImportCard::new(*found)
+                    .earlier_name(earlier)
+                    .when(chosen, |card| {
+                        card.on_clear(move |_, cx| {
+                            editor.update(cx, |this, cx| this.clear_file(cx)).ok();
+                        })
+                    })
+                    .into_any_element()
+            }
+            Recognition::Problem(problem) => ImportTrouble::new(problem).into_any_element(),
         };
-        let link = self.link.clone();
-        let choose = Button::new("import-choose-file")
-            .outline()
-            .reachable()
-            .icon("icons/file-music.svg")
-            .label(t!("playlist-import-choose"))
-            .disabled(offline)
-            .on_click(move |_, _, cx| {
-                let (link, imports) = (link.clone(), imports.clone());
-                crate::shared::local::pick_path(
-                    false,
-                    "imports",
-                    move |path, cx| {
-                        // the file takes the place of any link typed before it
-                        link.update(cx, |input, cx| input.set_text("", cx));
-                        imports.update(cx, |imports, cx| imports.choose_file(path, cx));
-                    },
-                    cx,
-                );
-            });
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme.metrics.pad)
-                .child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap(theme.metrics.pad)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Form::new("playlist-import-form").field(field)),
-                        )
-                        .child(choose.flex_none()),
-                )
-                .when_some(shown, |column, shown| match shown {
-                    Recognition::Reading => column.child(ImportCardLoading::new()),
-                    Recognition::Found(found) => column.child(ImportCard::new(*found)),
-                    Recognition::Problem(problem) => column.child(ImportTrouble::new(problem)),
-                }),
-        )
+        Some(div().child(card))
+    }
+
+    /// Puts a chosen file away, which leaves the dialog making a blank playlist again.
+    fn clear_file(&mut self, cx: &mut Context<Self>) {
+        self.link.update(cx, |input, cx| input.set_text("", cx));
+        Musicat::global(cx)
+            .imports
+            .clone()
+            .update(cx, |imports, cx| imports.clear(cx));
+        cx.notify();
     }
 
     /// Where a blank new playlist goes, the streaming account or the local files. It shows only
@@ -713,6 +771,7 @@ impl PlaylistEditor {
         &self,
         playlist: &Playlist,
         validation: Option<DetailsValidation>,
+        buttons: Vec<FocusHandle>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = *cx.theme();
@@ -772,8 +831,9 @@ impl PlaylistEditor {
                             .aside(counter)
                             .error(description_error),
                     )
+                    .placed(buttons)
             }
-            None => self.name_form(cx),
+            None => self.name_form(buttons, cx),
         };
         div()
             .flex()
@@ -870,28 +930,58 @@ impl Render for PlaylistEditor {
 
         let validation = self.details_validation(cx);
         let invalid = validation.is_some_and(DetailsValidation::has_error);
+        let links = self.links(cx);
         let width = editor_width(
             matches!(&edit, Edit::Details(_)),
-            self.links(cx),
+            links,
             theme.metrics.cover,
             theme.metrics.pad,
         );
+        let blocked = invalid || (importing && found.is_none());
+        // Tab walks the fields, then the buttons the dialog draws and can press
+        let buttons: Vec<FocusHandle> = [
+            (links && !Network::lost(cx)).then(|| self.buttons.choose.clone()),
+            Some(self.buttons.cancel.clone()),
+            (found == Some(true)).then(|| self.buttons.other.clone()),
+            (!blocked).then(|| self.buttons.apply.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let fields: Vec<FocusHandle> = match &edit {
+            _ if edit.plain() => Vec::new(),
+            Edit::Details(_) if validation.is_some() => vec![
+                self.name.read(cx).focus_handle(cx),
+                self.description.read(cx).focus_handle(cx),
+            ],
+            _ if links => vec![
+                self.name.read(cx).focus_handle(cx),
+                self.link.read(cx).focus_handle(cx),
+            ],
+            _ => vec![self.name.read(cx).focus_handle(cx)],
+        };
+        let order = fields.into_iter().chain(buttons.clone());
 
         Modal::new("playlist-editor", edit.title())
             .focus(self.focus.handle())
+            .tab_order(order)
             .w(width)
             .when_some(detail, Modal::detail)
             .when_some(shelves, Modal::child)
             .map(|modal| match &edit {
-                Edit::Details(playlist) => modal.child(self.details(playlist, validation, cx)),
+                Edit::Details(playlist) => {
+                    modal.child(self.details(playlist, validation, buttons.clone(), cx))
+                }
                 _ if edit.plain() => modal,
-                _ => modal.child(self.name_form(cx)),
+                _ => modal.child(self.name_form(buttons.clone(), cx)),
             })
             .when_some(link, Modal::child)
             .when_some(imports, Modal::child)
             .action(
                 Button::new("cancel-playlist-edit")
                     .ghost()
+                    .reachable()
+                    .focus(&self.buttons.cancel)
                     .label(t!("common-cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
@@ -899,6 +989,8 @@ impl Render for PlaylistEditor {
                 modal.action(
                     Button::new("import-as-new")
                         .outline()
+                        .reachable()
+                        .focus(&self.buttons.other)
                         .label(t!("playlist-import-new"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.import(ImportStart::New, window, cx)
@@ -912,7 +1004,9 @@ impl Render for PlaylistEditor {
                         |button| button.destructive(),
                         |button| button.primary(),
                     )
-                    .disabled(invalid || (importing && found.is_none()))
+                    .reachable()
+                    .focus(&self.buttons.apply)
+                    .disabled(blocked)
                     .label(match (importing, found) {
                         (true, Some(true)) => t!("playlist-import-update"),
                         (true, _) => t!("playlist-import-start"),
@@ -921,7 +1015,15 @@ impl Render for PlaylistEditor {
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             )
             .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx)))
-            .on_submit(cx.listener(|this, _, window, cx| this.apply(window, cx)))
+            .on_submit(cx.listener(|this, _, window, cx| {
+                // Enter on another button presses that button instead
+                let elsewhere = [&this.buttons.choose, &this.buttons.cancel, &this.buttons.other]
+                    .into_iter()
+                    .any(|handle| handle.is_focused(window));
+                if !elsewhere {
+                    this.apply(window, cx);
+                }
+            }))
             .into_any_element()
     }
 }
@@ -1035,6 +1137,31 @@ fn cover_preview(edit: &CoverEdit, playlist: &Playlist) -> Option<SharedString> 
 /// while the field is blank or still holds `filled`, the name the dialog put there itself.
 fn replaceable(typed: &str, filled: Option<&str>) -> bool {
     typed.is_empty() || filled.is_some_and(|filled| filled.trim() == typed)
+}
+
+/// Whether `typed`, the name field's text, is still the name the dialog filled in itself, which
+/// it may take away again. A name the listener typed or changed is theirs and stays.
+fn filled_by_dialog(typed: &str, filled: Option<&str>) -> bool {
+    !typed.is_empty() && filled.is_some_and(|filled| filled.trim() == typed)
+}
+
+/// Whether text in the name field is a link to import rather than a name: the whole text is one
+/// link an import knows, of a service Musicat reads or one it can say it cannot read yet.
+fn link_in_name(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && !text.contains(char::is_whitespace)
+        && music::link::pasted(text).is_some_and(|url| music::import::links::read(&url).is_some())
+}
+
+/// The name of the playlist an earlier import of the found list made, which the card's note
+/// names, as the library knows it now.
+fn earlier_name(found: &state::Found, cx: &App) -> Option<String> {
+    // GAP(state): `Found` keeps the earlier import's playlists private. Once it answers
+    // `found.earlier_playlist() -> Option<ItemId>` (its first part), look its name up here:
+    // `Musicat::global(cx).library.read(cx).playlist(&id).map(|it| it.name.clone())`.
+    let _ = (found, cx);
+    None
 }
 
 #[cfg(test)]
@@ -1200,6 +1327,38 @@ mod tests {
             assert_eq!(details, create + cover + pad);
             assert!(details > cover * 3.4);
             assert!(import > create);
+        }
+    }
+
+    #[test]
+    fn only_a_name_the_dialog_filled_in_goes_when_the_link_does() {
+        assert!(filled_by_dialog("Road trip", Some("Road trip")));
+        assert!(filled_by_dialog("Road trip", Some(" Road trip ")));
+        // the listener typed their own, changed the filled one, or there is nothing to take
+        assert!(!filled_by_dialog("Mine", None));
+        assert!(!filled_by_dialog("Road trip 2", Some("Road trip")));
+        assert!(!filled_by_dialog("", Some("Road trip")));
+    }
+
+    #[test]
+    fn a_link_in_the_name_field_moves_over_but_a_name_stays() {
+        for link in [
+            "https://music.youtube.com/playlist?list=PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i",
+            "  https://www.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG ",
+            "https://soundcloud.com/someone/sets/road-trip",
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+            "music.youtube.com/playlist?list=PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i",
+        ] {
+            assert!(link_in_name(link), "{link} should move to the link field");
+        }
+        for name in [
+            "",
+            "Road trip",
+            "Songs from https://music.youtube.com/playlist?list=PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i",
+            "https://example.com/my-playlist",
+            "hello.world",
+        ] {
+            assert!(!link_in_name(name), "{name:?} should stay a name");
         }
     }
 
