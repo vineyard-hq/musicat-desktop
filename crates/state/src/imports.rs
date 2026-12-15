@@ -9,6 +9,7 @@ mod read;
 mod review;
 mod second_look;
 mod store;
+mod update;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1721,12 +1722,24 @@ async fn matching(
     cx: &mut AsyncApp,
 ) -> std::result::Result<bool, Halt> {
     look_up_songs(job, run, entries).await?;
-    let mut passed = Vec::new();
+    // an update leaves out what an earlier import into the same playlist put in, and a row an
+    // earlier import decided keeps that decision rather than being matched again
+    let before = before(job, run).await?;
+    let mut passed = before.carry(entries, MATCHER);
     for entry in entries
         .iter_mut()
         .filter(|entry| entry.outcome == EntryOutcome::Pending)
     {
         let outcome = match (&entry.pick, entry.original.availability) {
+            (Some(track), _)
+                if track
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| before.holds(track, &key(run, id))) =>
+            {
+                entry.written = true;
+                EntryOutcome::Earlier
+            }
             (Some(_), _) => EntryOutcome::Confident,
             (None, Availability::Unavailable) if own_song(&entry.original) => {
                 EntryOutcome::Unavailable
@@ -1749,17 +1762,6 @@ async fn matching(
         return Ok(false);
     }
     let catalog = run.catalog.clone().ok_or(Halt::Retry)?;
-    // an update leaves out what an earlier import into the same playlist wrote
-    let before: HashSet<TrackId> = {
-        let (database, playlist, id) = (run.database.clone(), job.playlist.clone(), job.id.clone());
-        blocking(run, move || {
-            store::written_before(&database, &playlist, &id)
-        })
-        .await?
-        .iter()
-        .map(|id| key(run, id))
-        .collect()
-    };
     let memory = {
         let (database, scope) = (run.database.clone(), run.scope.clone());
         blocking(run, move || store::memory(&database, &scope)).await?
@@ -2016,7 +2018,7 @@ fn settle(
     entry: &mut Entry,
     outcome: Match,
     taken: &mut HashMap<TrackId, u32>,
-    before: &HashSet<TrackId>,
+    before: &update::Before,
     run: &Run,
 ) {
     entry.matcher = Some(MATCHER);
@@ -2030,7 +2032,11 @@ fn settle(
             let Some(id) = id else {
                 return;
             };
-            if before.contains(&id) {
+            let held = entry
+                .pick
+                .as_ref()
+                .is_some_and(|track| before.holds(track, &id));
+            if held {
                 entry.outcome = EntryOutcome::Earlier;
                 entry.written = true;
                 taken.entry(id).or_insert(entry.position);
@@ -2241,28 +2247,34 @@ async fn part_entries(
         return Ok(entries);
     }
     // an update leaves out what an earlier import of this list put in, kept or taken out since
-    let before: HashSet<TrackId> = {
-        let (database, playlist, id) =
-            (run.database.clone(), part.playlist.clone(), part.id.clone());
-        blocking(run, move || {
-            store::written_before(&database, &playlist, &id)
-        })
-        .await?
-        .iter()
-        .map(|id| key(run, id))
-        .collect()
-    };
+    let before = before(part, run).await?;
     for entry in entries
         .iter_mut()
         .filter(|entry| entry.outcome == EntryOutcome::Pending)
     {
-        let id = entry.pick.as_ref().and_then(|track| track.id.as_ref());
-        if id.is_some_and(|id| before.contains(&key(run, id))) {
+        let Some(track) = &entry.pick else {
+            continue;
+        };
+        if track
+            .id
+            .as_ref()
+            .is_some_and(|id| before.holds(track, &key(run, id)))
+        {
             entry.outcome = EntryOutcome::Earlier;
             entry.written = true;
         }
     }
     Ok(entries)
+}
+
+/// What earlier imports put into the playlist `job` fills, which only an update's playlist has.
+async fn before(job: &Job, run: &Run) -> std::result::Result<update::Before, Halt> {
+    if !job.created {
+        return Ok(update::Before::default());
+    }
+    let (database, playlist, id) = (run.database.clone(), job.playlist.clone(), job.id.clone());
+    let kept = blocking(run, move || store::kept_before(&database, &playlist, &id)).await?;
+    Ok(update::Before::new(kept, |id| key(run, id)))
 }
 
 /// What a read that failed means for the job: a lost connection or a pacing service waits, a

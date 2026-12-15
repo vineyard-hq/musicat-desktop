@@ -14,6 +14,7 @@ use rusqlite::{OptionalExtension as _, params};
 use storage::Database;
 
 use super::review::Decision;
+use super::update::Kept;
 use super::{Entry, EntryOutcome, Failure, Job, Phase};
 
 /// The phases a job is still under way in, as stored.
@@ -508,28 +509,44 @@ pub(super) fn parts_in(database: &Database, scope: &str, batch: &str) -> Result<
     Ok(parts)
 }
 
-/// The songs earlier jobs than `job` wrote into `playlist`, so an update leaves out what the
-/// listener has since taken out.
-pub(super) fn written_before(
-    database: &Database,
-    playlist: &str,
-    job: &str,
-) -> Result<Vec<TrackId>> {
+/// The songs jobs other than `job` put into `playlist`, or decided to put in, each with the row it
+/// came from, so an update leaves out what the listener has since taken out and never matches a
+/// row an earlier import decided again.
+pub(super) fn kept_before(database: &Database, playlist: &str, job: &str) -> Result<Vec<Kept>> {
     let connection = database.open()?;
     let mut statement = connection.prepare(
-        "SELECT entries.pick FROM import_entries entries
+        "SELECT entries.original, entries.pick, entries.written, entries.outcome
+         FROM import_entries entries
          JOIN import_jobs jobs ON jobs.id = entries.job
-         WHERE jobs.playlist_id = ?1 AND jobs.id != ?2 AND entries.written = 1",
+         WHERE jobs.playlist_id = ?1 AND jobs.id != ?2 AND entries.pick IS NOT NULL",
     )?;
-    let picks = statement
+    let rows = statement
         .query_map(params![playlist, job], |row| {
-            row.get::<_, Option<String>>(0)
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, String>(3)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(picks
+    Ok(rows
         .into_iter()
-        .flatten()
-        .filter_map(|pick| serde_json::from_str::<Track>(&pick).ok()?.id)
+        .filter_map(|(original, pick, written, outcome)| {
+            let outcome = serde_json::from_str::<EntryOutcome>(&outcome).ok()?;
+            // only a song that went in, or was to go in, says anything of the row
+            let going = matches!(outcome, EntryOutcome::Confident | EntryOutcome::Earlier);
+            if !written && !going {
+                return None;
+            }
+            let pick = serde_json::from_str::<Track>(&pick).ok()?;
+            pick.id.as_ref()?;
+            Some(Kept {
+                original: serde_json::from_str(&original).ok()?,
+                pick,
+                written,
+            })
+        })
         .collect())
 }
 
@@ -973,8 +990,19 @@ mod tests {
         assert_eq!(found.playlists, [(1, "playlist-of-a".to_owned())]);
         let playlist = found.playlists[0].1.clone();
         assert!(jobs(&database, LEAVING).unwrap().is_empty());
-        let before = written_before(&database, &playlist, "update").unwrap();
-        assert_eq!(before, [TrackId::outside("youtube", "one")]);
+        let before = kept_before(&database, &playlist, "update").unwrap();
+        let picks: Vec<_> = before
+            .iter()
+            .map(|kept| (kept.pick.id.clone(), kept.written))
+            .collect();
+        // the song decided but not written still names its row
+        assert_eq!(
+            picks,
+            [
+                (Some(TrackId::outside("youtube", "one")), true),
+                (Some(TrackId::outside("youtube", "two")), false)
+            ]
+        );
 
         let before = admit(LEAVING);
         forget(database.clone(), LEAVING.to_owned()).run().unwrap();

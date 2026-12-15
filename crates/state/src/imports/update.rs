@@ -1,0 +1,220 @@
+//! What an update of a list owes to the imports of it before: a row an earlier import already
+//! decided keeps that decision rather than being matched again, which could land on another copy
+//! of the same recording, and a song the playlist already holds is never written twice, under
+//! its own id or another copy's.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use music::import::{SourceKey, SourceRecording};
+use music::{Track, TrackId, text};
+
+use super::{Entry, EntryOutcome};
+
+/// How far apart two copies' lengths may be for them to be one recording.
+const SAME_LENGTH: Duration = Duration::from_secs(3);
+
+/// A song an earlier import into the same playlist decided to put in, with the row it came from
+/// and whether it went in.
+#[derive(Clone, Debug)]
+pub(super) struct Kept {
+    pub original: SourceRecording,
+    pub pick: Track,
+    pub written: bool,
+}
+
+/// The songs earlier imports put into the playlist a job fills, read before the job decides
+/// anything. Empty for a new playlist.
+#[derive(Default)]
+pub(super) struct Before {
+    kept: Vec<Kept>,
+    /// The membership keys of the songs that went in.
+    written: HashSet<TrackId>,
+}
+
+impl Before {
+    /// What `kept` says, with each id read as a membership key by `key`.
+    pub fn new(kept: Vec<Kept>, key: impl Fn(&TrackId) -> TrackId) -> Self {
+        let written = kept
+            .iter()
+            .filter(|kept| kept.written)
+            .filter_map(|kept| kept.pick.id.as_ref())
+            .map(key)
+            .collect();
+        Self { kept, written }
+    }
+
+    /// Whether the playlist holds `track` already from an earlier import: the very song, by its
+    /// membership key `id`, or another copy of the same recording, such as the single beside the
+    /// album track.
+    pub fn holds(&self, track: &Track, id: &TrackId) -> bool {
+        self.written.contains(id)
+            || self
+                .kept
+                .iter()
+                .filter(|kept| kept.written)
+                .any(|kept| same_recording(&kept.pick, track))
+    }
+
+    /// Gives every pending entry that is a row an earlier import already decided that import's
+    /// song: in the playlist already, it is earlier; still to go in, it goes in as that song,
+    /// which the writer finds in the playlist when a stopped run put it there unrecorded. The
+    /// entries changed, to be saved.
+    pub fn carry(&self, entries: &mut [Entry], matcher: u32) -> Vec<Entry> {
+        let mut changed = Vec::new();
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| entry.outcome == EntryOutcome::Pending)
+        {
+            let Some(kept) = self
+                .kept
+                .iter()
+                .filter(|kept| same_row(&kept.original, &entry.original))
+                // one that went in wins over one still waiting
+                .max_by_key(|kept| kept.written)
+            else {
+                continue;
+            };
+            entry.pick = Some(kept.pick.clone());
+            entry.matcher = Some(matcher);
+            match kept.written {
+                true => {
+                    entry.outcome = EntryOutcome::Earlier;
+                    entry.written = true;
+                }
+                false => entry.outcome = EntryOutcome::Confident,
+            }
+            changed.push(entry.clone());
+        }
+        changed
+    }
+}
+
+/// Whether two rows of a list are the same row read again: the same id when the source names
+/// one, else the same ISRC or the same title, main artist, length and explicit flag.
+fn same_row(one: &SourceRecording, other: &SourceRecording) -> bool {
+    match (&one.id, &other.id) {
+        (Some(one), Some(other)) => one == other,
+        (None, None) => {
+            let keys = other.keys();
+            one.keys().iter().any(|key| {
+                matches!(key, SourceKey::Isrc(_) | SourceKey::Text { .. }) && keys.contains(key)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether two catalog songs are copies of one recording: the same title and artists, and
+/// lengths within [`SAME_LENGTH`].
+fn same_recording(one: &Track, other: &Track) -> bool {
+    let title = text::key(&one.name);
+    !title.is_empty()
+        && title == text::key(&other.name)
+        && text::key(&one.artists) == text::key(&other.artists)
+        && !one.duration.is_zero()
+        && one.duration.abs_diff(other.duration) <= SAME_LENGTH
+}
+
+#[cfg(test)]
+mod tests {
+    use music::import::Credit;
+
+    use super::*;
+
+    fn row(position: u32, title: &str, artist: &str) -> SourceRecording {
+        let mut row = SourceRecording::new(position, title);
+        row.artists = vec![Credit::primary(artist)];
+        row.duration = Some(Duration::from_secs(242));
+        if title.starts_with("Viva") {
+            row.isrc = music::import::Isrc::new("GBAYE0800265");
+        }
+        row
+    }
+
+    fn track(id: &str, name: &str, artist: &str, seconds: u64) -> Track {
+        Track {
+            id: Some(TrackId::Provider(id.to_owned())),
+            name: name.to_owned(),
+            artists: artist.into(),
+            duration: Duration::from_secs(seconds),
+            playable: true,
+            ..Track::default()
+        }
+    }
+
+    fn pending(original: SourceRecording) -> Entry {
+        Entry::pending(original, None)
+    }
+
+    /// The third VM run: an import stopped after writing the album's "Viva La Vida", and the
+    /// update of the same file then matched that row to the single.
+    #[test]
+    fn a_row_an_earlier_import_put_in_is_never_matched_again() {
+        let album = track("album", "Viva La Vida", "Coldplay", 242);
+        let before = Before::new(
+            vec![Kept {
+                original: row(5, "Viva La Vida", "Coldplay"),
+                pick: album.clone(),
+                written: true,
+            }],
+            TrackId::clone,
+        );
+        let mut entries = vec![
+            pending(row(5, "Viva La Vida", "Coldplay")),
+            pending(row(6, "Believer", "Imagine Dragons")),
+        ];
+        let changed = before.carry(&mut entries, 8);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(entries[0].outcome, EntryOutcome::Earlier);
+        assert!(entries[0].written);
+        assert_eq!(entries[0].pick.as_ref(), Some(&album));
+        // a row the earlier import never decided is matched as any other
+        assert_eq!(entries[1].outcome, EntryOutcome::Pending);
+        // and the single, should a row land on it, is the song the playlist holds already
+        let single = track("single", "Viva La Vida", "Coldplay", 241);
+        assert!(before.holds(&single, single.id.as_ref().unwrap()));
+        let other = track("live", "Viva La Vida (Live)", "Coldplay", 260);
+        assert!(!before.holds(&other, other.id.as_ref().unwrap()));
+        let namesake = track("one", "One", "Metallica", 242);
+        assert!(!before.holds(&namesake, namesake.id.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn a_row_a_stopped_import_decided_but_did_not_record_goes_in_as_that_song() {
+        let album = track("album", "Viva La Vida", "Coldplay", 242);
+        let before = Before::new(
+            vec![Kept {
+                original: row(5, "Viva La Vida", "Coldplay"),
+                pick: album.clone(),
+                written: false,
+            }],
+            TrackId::clone,
+        );
+        let mut entries = vec![pending(row(5, "Viva La Vida", "Coldplay"))];
+        before.carry(&mut entries, 8);
+        assert_eq!(entries[0].outcome, EntryOutcome::Confident);
+        assert!(!entries[0].written);
+        assert_eq!(entries[0].pick.as_ref(), Some(&album));
+        // a song not written is not one the playlist holds
+        assert!(!before.holds(&album, album.id.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn rows_are_the_same_by_id_or_else_by_isrc_or_text() {
+        let one = row(0, "One", "U2");
+        let mut other = row(3, "One", "Metallica");
+        other.isrc = None;
+        assert!(same_row(&one, &row(9, "One", "U2")));
+        assert!(!same_row(&one, &other));
+        let mut named = one.clone();
+        named.id = Some(music::import::RecordingId::new(
+            music::import::SourceKind::Spotify,
+            "a",
+        ));
+        assert!(!same_row(&one, &named));
+        let mut again = named.clone();
+        again.title = "One (2017 Remaster)".to_owned();
+        assert!(same_row(&named, &again));
+    }
+}
