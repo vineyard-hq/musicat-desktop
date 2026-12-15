@@ -278,6 +278,16 @@ impl Set {
     }
 }
 
+/// A snapshot of the download progress the views draw, so the ticker can tell whether a redraw
+/// would change anything.
+#[derive(PartialEq)]
+struct Shown {
+    /// Each running download by serial, with how much of it is in, in tenths of a percent.
+    running: Vec<(u64, Option<u16>)>,
+    /// The remaining song count, share in tenths of a percent, seconds of rest and minutes to go.
+    remaining: Option<(usize, u16, Option<u64>, Option<u64>)>,
+}
+
 /// A downloaded track, or one on its way.
 struct Entry {
     /// Whether the listener asked for this track on its own rather than as part of a set, which
@@ -398,6 +408,9 @@ pub struct Downloads {
     /// Completed tracks with persisted metadata in enlistment order, borrowed by views without
     /// cloning. Kept in sync with `tracks`.
     completed: Vec<Track>,
+    /// The `(added_at, order)` of each track in `completed`, side by side, so one finished
+    /// download is placed with a binary search rather than a rebuild of the whole list.
+    completed_keys: Vec<(i64, u64)>,
     /// Monotonic counter assigning deterministic order to restored and enlisted entries.
     next_order: u64,
     sets: HashMap<(Collection, ItemId), Set>,
@@ -562,6 +575,7 @@ impl Downloads {
             stamp: Stamp::default(),
             tracks: HashMap::new(),
             completed: Vec::new(),
+            completed_keys: Vec::new(),
             next_order: 0,
             sets: HashMap::new(),
             songs: HashMap::new(),
@@ -641,17 +655,34 @@ impl Downloads {
 
     /// Rebuilds the ordered slice of completed tracks from `self.tracks`.
     fn rebuild_completed(&mut self) {
-        let mut done: Vec<(i64, u64, &Track)> = self
+        let mut done: Vec<((i64, u64), &Track)> = self
             .tracks
             .values()
             .filter(|entry| entry.done)
-            .filter_map(|entry| Some((entry.added_at, entry.order, entry.track.as_ref()?)))
+            .filter_map(|entry| Some(((entry.added_at, entry.order), entry.track.as_ref()?)))
             .collect();
-        done.sort_by_key(|(added_at, order, _)| (*added_at, *order));
-        self.completed = done
-            .into_iter()
-            .map(|(_, _, track)| track.clone())
-            .collect();
+        done.sort_unstable_by_key(|(key, _)| *key);
+        self.completed_keys = done.iter().map(|(key, _)| *key).collect();
+        self.completed = done.into_iter().map(|(_, track)| track.clone()).collect();
+    }
+
+    /// Places the one track that just finished into `completed`, in the spot a rebuild would
+    /// give it, so a bulk download does not re-sort the whole list after every track.
+    fn complete_one(&mut self, id: &str) {
+        let Some(entry) = self.tracks.get(id).filter(|entry| entry.done) else {
+            return;
+        };
+        let Some(track) = entry.track.clone() else {
+            return;
+        };
+        let key = (entry.added_at, entry.order);
+        match self.completed_keys.binary_search(&key) {
+            Ok(at) => self.completed[at] = track,
+            Err(at) => {
+                self.completed_keys.insert(at, key);
+                self.completed.insert(at, track);
+            }
+        }
     }
 
     /// Where a downloaded album or playlist stands, taken from the tracks in it that can be
@@ -1753,17 +1784,22 @@ impl Downloads {
     }
 
     /// Keeps the views that show progress redrawing while a download runs, and stops once none
-    /// does.
+    /// does. A tick redraws only when what they show has moved since the last one.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.ticker.is_some() {
             return;
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
+            let mut shown = None;
             loop {
                 cx.background_executor().timer(TICK).await;
                 let going = this
                     .update(cx, |this, cx| {
-                        cx.notify();
+                        let now = Some(this.shown());
+                        if now != shown {
+                            shown = now;
+                            cx.notify();
+                        }
                         let going = !this.running.is_empty() || this.paused().is_some();
                         if !going {
                             this.ticker = None;
@@ -1776,6 +1812,28 @@ impl Downloads {
                 }
             }
         }));
+    }
+
+    /// What the progress views show, at the precision they draw it: each running download's
+    /// share in whole tenths of a percent, and the remaining count, share, rest and wait. Two equal
+    /// snapshots draw the same, so the ticker skips a redraw between them.
+    fn shown(&self) -> Shown {
+        let permille = |fraction: f32| (fraction.clamp(0., 1.) * 1000.).floor() as u16;
+        let mut running: Vec<(u64, Option<u16>)> = self
+            .running
+            .values()
+            .map(|run| (run.serial, run.progress.get().map(permille)))
+            .collect();
+        running.sort_unstable();
+        let remaining = self.remaining().map(|left| {
+            (
+                left.songs,
+                permille(left.share),
+                left.paused.map(|paused| paused.as_secs()),
+                left.eta.map(|eta| eta.as_secs().div_ceil(60)),
+            )
+        });
+        Shown { running, remaining }
     }
 
     /// Settles download `serial` of track `id`. One that was removed while it ran has its file
@@ -1822,7 +1880,7 @@ impl Downloads {
                         keep_meta.then(|| entry.track.clone()).flatten()
                     })
                 {
-                    self.rebuild_completed();
+                    self.complete_one(&id);
                     let done = id.clone();
                     let target = provider.clone();
                     self.write_for(provider, move |store| {
@@ -2488,6 +2546,7 @@ impl Downloads {
     fn clear_active(&mut self) {
         self.tracks.clear();
         self.completed.clear();
+        self.completed_keys.clear();
         self.songs.clear();
         self.sets.clear();
         self.queue.clear();

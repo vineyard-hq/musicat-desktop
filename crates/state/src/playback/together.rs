@@ -54,6 +54,9 @@ impl Playback {
             self.idle(cx);
         }
         self.unvetted = unvetted;
+        // nothing is looked up during the session, so a play waiting on a lookup goes ahead
+        // with the track as it was saved
+        self.play_bare_current(cx);
         Hold {
             order,
             position,

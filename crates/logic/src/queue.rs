@@ -19,6 +19,10 @@ pub use sections::{QueuePosition, QueueSections, QueueSlot};
 const PAST_LIMIT: usize = 500;
 const KEPT_PAST: usize = 20;
 const KEPT_UPCOMING: usize = 200;
+/// How many more upcoming tracks, and how much of the collection's own order, a saved queue
+/// keeps by id alone past the tracks it keeps whole, so a long queue survives a restart while an
+/// absurd one stays small.
+const KEPT_LATER: usize = 5_000;
 
 /// A queue as it is saved for the next launch. `O` is how the app names the collection a track
 /// was queued from.
@@ -46,6 +50,25 @@ pub struct Resume<O> {
     pub past: Vec<Stub>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub upcoming: Vec<Stub>,
+    /// The upcoming tracks after `upcoming`, by id alone. A queue saved before these were kept
+    /// has none, and ends where `upcoming` does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Mark>,
+    /// The collection's own order around the current track, which turning shuffle off goes back
+    /// to. Each mark shares its `occurrence` with the saved track it stands for, if one was saved.
+    /// A queue saved without it rebuilds the order from the saved tracks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<Mark>,
+    /// Where `source` starts in the collection when the collection is longer than the stretch
+    /// kept, so the saved tracks outside it can be put back where they stood.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<usize>,
+    /// Whether the saved history runs in the collection's own order up to where the queue is,
+    /// missing only what the history cap or the save left out, so a restart offers no Reset
+    /// for the shorter history while a row the listener took out still counts. A queue saved
+    /// without it has its history taken as it comes back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_kept: Option<bool>,
     /// Legacy boundary, read only to migrate queues saved before per-song provenance.
     #[serde(skip_serializing)]
     pub manual: usize,
@@ -98,6 +121,61 @@ pub struct Stub {
     /// Whether the service marked the track as made by AI when it listed it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ai: bool,
+    /// Whether the track was saved before it could be looked up, so it has no details yet and is
+    /// looked up again once restored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
+    /// Where the track stands in a collection longer than the resume's `source` keeps, for a
+    /// collection song saved outside that stretch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<usize>,
+}
+
+/// A track of a saved queue kept by its id alone, with where it came from, so a long queue stays
+/// small. It is looked up again once the queue is restored, unless it carries its `details`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    pub id: TrackId,
+    /// Which of the resume's `origins` the track was queued from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<usize>,
+    #[serde(skip_serializing_if = "QueueKind::is_context")]
+    pub kind: QueueKind,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recommended: bool,
+    /// Shared with the saved rows that are the same occurrence, as [`Stub::occurrence`] is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<usize>,
+    /// What the track shows, kept for one the account cannot be asked about, such as a file
+    /// outside the music folder or another service's song, so it never comes back unnamed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<Stub>>,
+    /// Where the track stands in a collection longer than the resume's `source` keeps, as
+    /// [`Stub::ordinal`] is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<usize>,
+}
+
+impl Mark {
+    /// The saved track as a whole row, for taking it up as the current one: its kept details
+    /// when it has them, otherwise its id alone, bare until looked up.
+    pub fn stub(&self) -> Stub {
+        let details = self.details.as_deref().cloned();
+        Stub {
+            id: self.id.clone(),
+            from: self.from,
+            kind: self.kind,
+            manual: self.manual,
+            recommended: self.recommended,
+            occurrence: self.occurrence,
+            bare: details.is_none(),
+            ordinal: self.ordinal,
+            ..details.unwrap_or_default()
+        }
+    }
 }
 
 impl<O> Resume<O> {
@@ -106,6 +184,8 @@ impl<O> Resume<O> {
     pub fn keep(&mut self, keep: impl Fn(&TrackId) -> bool) {
         self.past.retain(|stub| keep(&stub.id));
         self.upcoming.retain(|stub| keep(&stub.id));
+        self.later.retain(|mark| keep(&mark.id));
+        self.source.retain(|mark| keep(&mark.id));
         if self.current.as_ref().is_some_and(|stub| !keep(&stub.id)) {
             self.current = None;
             self.position = 0.;
@@ -119,6 +199,7 @@ impl<O> Resume<O> {
             .chain(self.current.as_ref())
             .chain(self.upcoming.iter())
             .map(|stub| &stub.id)
+            .chain(self.later.iter().map(|mark| &mark.id))
     }
 }
 
@@ -133,6 +214,10 @@ impl<O> Default for Resume<O> {
             current: None,
             past: Vec::new(),
             upcoming: Vec::new(),
+            later: Vec::new(),
+            source: Vec::new(),
+            window: None,
+            history_kept: None,
             manual: 0,
         }
     }
@@ -161,6 +246,9 @@ struct Entry<O> {
     recommended: bool,
     /// Whether this entry was filtered out of future playback while staying in history or current.
     filtered: bool,
+    /// Whether the track was restored by id alone and is still to be looked up, so it has no
+    /// name or length to show yet.
+    bare: bool,
 }
 
 /// Borrowed view of a queue entry's track and provenance for filtering predicates.
@@ -274,6 +362,7 @@ impl<O> Entry<O> {
             manual: kind == QueueKind::Queued,
             recommended: false,
             filtered: false,
+            bare: false,
         }
     }
 
@@ -352,6 +441,8 @@ fn stub(track: &Track) -> Option<Stub> {
         occurrence: None,
         released: track.release_date,
         ai: track.meta.ai,
+        bare: false,
+        ordinal: None,
     })
 }
 
@@ -379,23 +470,43 @@ fn hydrate(stub: Stub) -> Track {
     }
 }
 
-/// Snapshots provenance and collection metadata for the next launch, omitting suggestions.
+/// Snapshots provenance and collection metadata for the next launch, omitting suggestions. The
+/// nearest tracks are kept whole and the rest of the queue and of `source` by id alone.
 fn record<'a, O: Clone + PartialEq + 'a>(
     provider: &str,
     past: &'a [Entry<O>],
     current: Option<&'a Entry<O>>,
     upcoming: impl Iterator<Item = &'a Entry<O>>,
+    source: &'a [Entry<O>],
 ) -> Resume<O> {
+    // the stretch of the collection around the song playing, which is what unshuffling resumes
+    let at = current
+        .and_then(|playing| {
+            source
+                .iter()
+                .position(|entry| entry.uid == playing.source_uid())
+        })
+        .unwrap_or(0);
+    let start = at
+        .saturating_sub(KEPT_LATER / 2)
+        .min(source.len().saturating_sub(KEPT_LATER));
+    let end = (start + KEPT_LATER).min(source.len());
+    // a collection song saved outside that stretch keeps where it stood
+    let outside: HashMap<&'a str, usize> = match source.len() > KEPT_LATER {
+        true => source
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index < start || *index >= end)
+            .map(|(index, entry)| (entry.uid.as_str(), index))
+            .collect(),
+        false => HashMap::new(),
+    };
     let mut origins: Vec<O> = Vec::new();
     let mut seen: HashMap<&'a str, usize> = HashMap::new();
-    let mut save = |entry: &'a Entry<O>| {
-        let mut stub = stub(&entry.track)?;
-        stub.kind = entry.kind;
-        stub.manual = entry.manual || entry.kind == QueueKind::Queued;
-        stub.recommended = entry.recommended;
+    let mut mark = |entry: &'a Entry<O>| {
         let next = seen.len();
-        stub.occurrence = Some(*seen.entry(entry.source_uid()).or_insert(next));
-        stub.from = entry.origin.as_ref().map(|origin| {
+        let occurrence = Some(*seen.entry(entry.source_uid()).or_insert(next));
+        let from = entry.origin.as_ref().map(|origin| {
             match origins.iter().position(|known| known == origin) {
                 Some(index) => index,
                 None => {
@@ -404,17 +515,58 @@ fn record<'a, O: Clone + PartialEq + 'a>(
                 }
             }
         });
+        Some(Mark {
+            id: entry.track.id.clone()?,
+            from,
+            kind: entry.kind,
+            manual: entry.manual || entry.kind == QueueKind::Queued,
+            recommended: entry.recommended,
+            occurrence,
+            details: None,
+            ordinal: outside.get(entry.source_uid()).copied(),
+        })
+    };
+    // a track no lookup can name keeps what it shows, unless it was never named itself
+    let marked = |entry: &'a Entry<O>, mark: Mark| Mark {
+        details: entry
+            .id()
+            .filter(|id| id.provider().is_none() && !entry.bare)
+            .and_then(|_| stub(&entry.track))
+            .map(Box::new),
+        ..mark
+    };
+    let mut save = |entry: &'a Entry<O>| {
+        let mut stub = stub(&entry.track)?;
+        let mark = mark(entry)?;
+        stub.kind = mark.kind;
+        stub.manual = mark.manual;
+        stub.recommended = mark.recommended;
+        stub.occurrence = mark.occurrence;
+        stub.from = mark.from;
+        stub.bare = entry.bare;
+        stub.ordinal = mark.ordinal;
         Some(stub)
     };
     let past = past[past.len().saturating_sub(KEPT_PAST)..]
         .iter()
         .filter_map(&mut save)
         .collect();
-    let current = current.and_then(&mut save);
-    let upcoming = upcoming
-        .filter(|entry| entry.kind != QueueKind::Suggested)
+    let playing = current.and_then(&mut save);
+    let mut upcoming = upcoming.filter(|entry| entry.kind != QueueKind::Suggested);
+    let near = upcoming
+        .by_ref()
         .take(KEPT_UPCOMING)
-        .filter_map(save)
+        .filter_map(&mut save)
+        .collect();
+    drop(save);
+    let later = upcoming
+        .take(KEPT_LATER)
+        .filter_map(|entry| Some(marked(entry, mark(entry)?)))
+        .collect();
+    let window = (source.len() > KEPT_LATER).then_some(start);
+    let source = source[start..end]
+        .iter()
+        .filter_map(|entry| Some(marked(entry, mark(entry)?)))
         .collect();
     Resume {
         provider: provider.to_owned(),
@@ -422,9 +574,13 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         position: 0.,
         origin: None,
         origins,
-        current,
+        current: playing,
         past,
-        upcoming,
+        upcoming: near,
+        later,
+        source,
+        window,
+        history_kept: None,
         manual: 0,
     }
 }
@@ -624,6 +780,9 @@ pub struct Order<O> {
     station_generation: u64,
     /// Counts the times the suggestions were replaced or dropped.
     suggested: u64,
+    /// Counts the times the whole queue was replaced, emptied or restored, so an answer asked
+    /// about one queue is never applied to the next.
+    replaced: u64,
     /// Counts the times upcoming was rebuilt from `source`, so Undo only deduplicates
     /// replacements created by a later rebuild rather than distinct rows from one snapshot.
     rebuild: u64,
@@ -631,6 +790,10 @@ pub struct Order<O> {
     /// or past, so Undo rejects replacements regenerated after removal without rejecting
     /// coexisting rows that already existed.
     consumed: HashMap<String, u64>,
+    /// How many of the collection's songs before the history left it without the listener
+    /// taking them out, by the history cap or a restart, so Reset tells those from a deleted
+    /// row. Unknown for a queue restored from an older save or shared by a listen together host.
+    dropped: Option<usize>,
 }
 
 impl<O: Clone + PartialEq> Order<O> {
@@ -647,8 +810,10 @@ impl<O: Clone + PartialEq> Order<O> {
             generation: 0,
             station_generation: 0,
             suggested: 0,
+            replaced: 0,
             rebuild: 0,
             consumed: HashMap::new(),
+            dropped: None,
         }
     }
 
@@ -747,6 +912,9 @@ impl<O: Clone + PartialEq> Order<O> {
     }
 
     fn changed(&mut self) {
+        if let Some(dropped) = self.dropped.as_mut() {
+            *dropped += self.past.len().saturating_sub(PAST_LIMIT);
+        }
         trim(&mut self.past, PAST_LIMIT);
         self.sections = QueueSections::new(
             self.past.len(),
@@ -762,43 +930,87 @@ impl<O: Clone + PartialEq> Order<O> {
 
     /// What to save of this order for the next launch of `provider`, or nothing when it is empty.
     pub fn record(&self, provider: &str) -> Option<Resume<O>> {
-        (!self.blank()).then(|| {
-            record(
+        (!self.blank()).then(|| Resume {
+            history_kept: self
+                .dropped
+                .map(|dropped| self.history_gap().is_some_and(|missing| missing <= dropped)),
+            ..record(
                 provider,
                 &self.past,
                 self.current.as_ref(),
                 self.upcoming.iter(),
+                &self.source,
             )
         })
     }
 
     /// Restores a saved queue. A queue saved by an older version has one origin for all of it,
-    /// which goes to every track except the ones queued by hand.
+    /// which goes to every track except the ones queued by hand. Tracks saved by id alone come
+    /// back bare, for [`Order::bare`] to name until they are looked up.
     pub fn revive(&mut self, resume: Resume<O>) -> Option<Track> {
         let origins = resume.origins;
-        let mut occurrences = HashMap::new();
+        // the first row of each saved occurrence, which its replays and the source point to
+        let mut firsts: HashMap<usize, Entry<O>> = HashMap::new();
+        // where each saved collection song outside the kept stretch stood, by row
+        let mut ordinals: HashMap<String, usize> = HashMap::new();
+        let mut place = |mut entry: Entry<O>, occurrence: Option<usize>| {
+            if let Some(key) = occurrence {
+                let first = firsts.entry(key).or_insert_with(|| entry.clone());
+                if first.uid != entry.uid {
+                    entry.replay_of = Some(first.uid.clone());
+                }
+            }
+            entry
+        };
         let mut entry = |stub: Stub| {
             let kind = stub.kind;
             let manual = stub.manual || kind == QueueKind::Queued;
             let recommended = stub.recommended;
             let origin = stub.from.and_then(|index| origins.get(index).cloned());
             let occurrence = stub.occurrence;
-            let mut entry = Entry {
+            let bare = stub.bare;
+            let ordinal = stub.ordinal;
+            let entry = Entry {
                 manual,
                 recommended,
+                bare,
                 ..Entry::new(hydrate(stub), origin, kind)
             };
-            if let Some(key) = occurrence {
-                let first = occurrences.entry(key).or_insert_with(|| entry.uid.clone());
-                if *first != entry.uid {
-                    entry.replay_of = Some(first.clone());
-                }
+            if let Some(ordinal) = ordinal {
+                ordinals.insert(entry.uid.clone(), ordinal);
             }
-            entry
+            place(entry, occurrence)
         };
         self.past = resume.past.into_iter().map(&mut entry).collect();
         self.current = resume.current.map(&mut entry);
-        self.upcoming = resume.upcoming.into_iter().map(entry).collect();
+        self.upcoming = resume.upcoming.into_iter().map(&mut entry).collect();
+        drop(entry);
+        let bare = |mark: Mark| Entry {
+            manual: mark.manual || mark.kind == QueueKind::Queued,
+            recommended: mark.recommended,
+            bare: mark.details.is_none(),
+            ..Entry::new(
+                match mark.details {
+                    Some(details) => hydrate(*details),
+                    None => Track {
+                        id: Some(mark.id),
+                        playable: true,
+                        ..Track::default()
+                    },
+                },
+                mark.from.and_then(|index| origins.get(index).cloned()),
+                mark.kind,
+            )
+        };
+        for mark in resume.later {
+            let occurrence = mark.occurrence;
+            let ordinal = mark.ordinal;
+            let entry = place(bare(mark), occurrence);
+            if let Some(ordinal) = ordinal {
+                ordinals.insert(entry.uid.clone(), ordinal);
+            }
+            self.upcoming.push_back(entry);
+        }
         for entry in self.upcoming.iter_mut().take(resume.manual) {
             entry.kind = QueueKind::Queued;
             entry.manual = true;
@@ -814,17 +1026,105 @@ impl<O: Clone + PartialEq> Order<O> {
                 .filter(|entry| entry.kind == QueueKind::Context)
                 .for_each(|entry| entry.origin = Some(origin.clone()));
         }
-        self.source = source_of(
-            self.past
-                .iter()
-                .chain(self.current.as_ref())
-                .chain(self.upcoming.iter())
-                .filter(|entry| entry.replay_of.is_none())
-                .cloned(),
-        );
+        self.source = match resume.source.is_empty() {
+            // a song of the collection that was not saved on its own comes back bare
+            false => resume
+                .source
+                .into_iter()
+                .map(
+                    |mark| match mark.occurrence.and_then(|key| firsts.get(&key)) {
+                        Some(first) => first.clone(),
+                        None => bare(mark),
+                    },
+                )
+                .collect(),
+            true => source_of(
+                self.past
+                    .iter()
+                    .chain(self.current.as_ref())
+                    .chain(self.upcoming.iter())
+                    .filter(|entry| entry.replay_of.is_none())
+                    .cloned(),
+            ),
+        };
+        if let Some(window) = resume.window {
+            self.widen_source(&ordinals, window);
+        }
+        // what the save left out of the history is no edit of the listener's, unlike what was
+        // already missing from it when it was saved
+        self.dropped = resume.history_kept.map(|kept| match kept {
+            true => self.history_gap().unwrap_or(0),
+            false => 0,
+        });
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
         self.current().cloned()
+    }
+
+    /// Puts back into `source` the collection songs the queue holds that the kept stretch of it,
+    /// starting at `window`, left out, each where it stood by `ordinals`, so turning shuffle off
+    /// keeps them in the collection rather than queuing them by hand. A row saved without its
+    /// place, as an older queue's is, stays out of the collection order rather than be guessed in.
+    fn widen_source(&mut self, ordinals: &HashMap<String, usize>, window: usize) {
+        let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
+        let mut missing: Vec<(usize, Entry<O>)> = self
+            .past
+            .iter()
+            .chain(self.current.as_ref())
+            .chain(self.upcoming.iter())
+            .filter(|entry| entry.replay_of.is_none() && !known.contains(entry.source_uid()))
+            .filter_map(|entry| Some((*ordinals.get(&entry.uid)?, entry.clone())))
+            .collect();
+        missing.sort_by_key(|(ordinal, _)| *ordinal);
+        let split = missing.partition_point(|(ordinal, _)| *ordinal < window);
+        let after = missing.split_off(split);
+        self.source
+            .splice(0..0, missing.into_iter().map(|(_, entry)| entry));
+        self.source
+            .extend(after.into_iter().map(|(_, entry)| entry));
+    }
+
+    /// The ids of up to `limit` tracks that came back bare from a saved queue and that `wanted`
+    /// accepts, the current one and the soonest to play first, for the owner to look up.
+    pub fn bare(&self, limit: usize, wanted: impl Fn(&TrackId) -> bool) -> Vec<TrackId> {
+        let mut seen = HashSet::new();
+        self.current
+            .iter()
+            .chain(self.upcoming.iter())
+            .filter(|entry| entry.bare)
+            .filter_map(Entry::id)
+            .filter(|id| wanted(id) && seen.insert(*id))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the current track came back bare and has not been looked up yet.
+    pub fn current_bare(&self) -> bool {
+        self.current.as_ref().is_some_and(|entry| entry.bare)
+    }
+
+    /// Whether `id` is still to be looked up somewhere ahead, so it is not handed to an engine.
+    pub fn is_bare(&self, id: &TrackId) -> bool {
+        self.current
+            .iter()
+            .chain(self.upcoming.iter())
+            .any(|entry| entry.bare && entry.id() == Some(id))
+    }
+
+    /// Whether `id` is still to be looked up in the history, which repeat all plays again, so it
+    /// is not handed to an engine ahead of time either.
+    pub fn heard_bare(&self, id: &TrackId) -> bool {
+        self.past
+            .iter()
+            .any(|entry| entry.bare && entry.id() == Some(id))
+    }
+
+    /// How many upcoming tracks in a row, from the next one, have their details, which is how
+    /// far an engine may line up.
+    pub fn settled_ahead(&self) -> usize {
+        self.upcoming.iter().take_while(|entry| !entry.bare).count()
     }
 
     /// Drops the recommendations, saying whether there were any.
@@ -843,11 +1143,13 @@ impl<O: Clone + PartialEq> Order<O> {
         let revision = self.revision;
         let generation = self.generation;
         let suggested = self.suggested;
+        let replaced = self.replaced;
         *self = held;
         self.shuffle = shuffle;
         self.revision = revision;
         self.generation = generation;
         self.suggested = suggested.wrapping_add(1);
+        self.replaced = replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -855,6 +1157,7 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Clear the entire queue when switching accounts.
     pub fn empty(&mut self) {
         self.suggested += 1;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.rebuild += 1;
         self.consumed.clear();
@@ -873,6 +1176,7 @@ impl<O: Clone + PartialEq> Order<O> {
     pub fn purge(&mut self) {
         let suggested = self.drop_suggested();
         self.suggested += 1;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         let sifted = sift(
             &mut self.past,
@@ -925,6 +1229,7 @@ impl<O: Clone + PartialEq> Order<O> {
                     entry.track = Arc::clone(copy);
                     changed = true;
                 }
+                entry.bare = false;
             }
         }
         if changed {
@@ -935,6 +1240,12 @@ impl<O: Clone + PartialEq> Order<O> {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Moves on whenever the whole queue is replaced, emptied or restored, but not for an edit
+    /// of the queue on show, so work asked about one queue can tell it is gone.
+    pub fn replacements(&self) -> u64 {
+        self.replaced
     }
 
     /// Monotonic counter incremented on replacements, shuffles, clears and destructive edits, so
@@ -1116,6 +1427,18 @@ impl<O: Clone + PartialEq> Order<O> {
             .collect()
     }
 
+    /// The ids of the tracks whose details are known, leaving out the ones a saved queue brought
+    /// back bare, which are looked up on their own.
+    pub fn known_ids(&self) -> HashSet<TrackId> {
+        self.past
+            .iter()
+            .chain(self.current.as_ref())
+            .chain(self.upcoming.iter())
+            .filter(|entry| !entry.bare)
+            .filter_map(|entry| entry.track.id.clone())
+            .collect()
+    }
+
     /// Drops every occurrence of `ids` that is still to come, keeping the current track and what
     /// already played, so the rest of the queue leaves a song out without its history changing.
     pub fn remove_upcoming(&mut self, ids: &[TrackId]) {
@@ -1242,13 +1565,53 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Whether the play order differs from the collection's, which is what Reset undoes. A
     /// finished queue answers false, since nothing is playing that Reset could keep.
     pub fn reordered(&self) -> bool {
-        if self.current.is_none() {
+        if self.current.is_none() || self.source.is_empty() {
             return false;
         }
-        let current = self.current.as_ref().filter(|_| self.place().is_some());
-        let sequence = self.past.iter().chain(current).chain(self.upcoming.iter());
+        // what is still to come has to be the rest of the collection, exactly
+        let Some(end) = self.source.len().checked_sub(self.upcoming.len()) else {
+            return true;
+        };
+        if !in_order(self.upcoming.iter(), &self.source[end..]) {
+            return true;
+        }
+        // what was heard has to run in the collection's order up to where the rest begins
+        let Some(missing) = self.history_gap() else {
+            return true;
+        };
+        if missing + self.heard().count() != end {
+            return true;
+        }
+        // and lack only what the history cap or a restart left out of it
+        match self.dropped {
+            Some(dropped) => missing > dropped,
+            // unknown, the history may have been kept short anywhere but at its very start
+            None => missing == end && end > 0,
+        }
+    }
 
-        !self.source.is_empty() && !in_order(sequence, &self.source)
+    /// The history and the song playing when it stands in the collection, oldest first.
+    fn heard(&self) -> impl Iterator<Item = &Entry<O>> {
+        let current = self.current.as_ref().filter(|_| self.place().is_some());
+        self.past.iter().chain(current)
+    }
+
+    /// How many of the collection's songs come before the history, when the history is a run of
+    /// the collection in its own order, so the songs it lacks are only ones before it. With no
+    /// history, the run ends where what is still to come begins.
+    fn history_gap(&self) -> Option<usize> {
+        let at = |entry: &Entry<O>| {
+            self.source
+                .iter()
+                .position(|known| known.uid == entry.source_uid())
+        };
+        let heard: Vec<&Entry<O>> = self.heard().collect();
+        let end = match heard.last() {
+            Some(last) => at(last)? + 1,
+            None => self.upcoming.front().and_then(at).unwrap_or(0),
+        };
+        let start = end.checked_sub(heard.len())?;
+        in_order(heard.into_iter(), &self.source[start..end]).then_some(start)
     }
 
     /// Puts the collection back in its own order and drops what was queued by hand or
@@ -1278,6 +1641,8 @@ impl<O: Clone + PartialEq> Order<O> {
             .count();
         let tracks = tracks.into_iter().filter(included);
         self.consumed.clear();
+        // a new collection replaces the queue, where Reset and a repeat rebuild the same one
+        self.replaced = self.replaced.wrapping_add(1);
         self.fill(tagged(tracks, origin, QueueKind::Context).collect(), index)
     }
 
@@ -1303,6 +1668,7 @@ impl<O: Clone + PartialEq> Order<O> {
             past.clear();
         }
         self.past = past;
+        self.dropped = Some(0);
         self.bump_generation();
         self.changed();
         self.current().cloned()
@@ -1328,6 +1694,7 @@ impl<O: Clone + PartialEq> Order<O> {
             past.clear();
         }
         self.past = past;
+        self.dropped = Some(0);
         self.bump_generation();
         self.changed();
         self.current().cloned()
@@ -1444,6 +1811,8 @@ impl<O: Clone + PartialEq> Order<O> {
             })
             .collect();
         let window: Vec<_> = entries.split_off(past_len);
+        // a host's history says nothing of what it left out
+        self.dropped = None;
         self.past = earlier
             .into_iter()
             .chain(left_past)
@@ -1480,6 +1849,7 @@ impl<O: Clone + PartialEq> Order<O> {
             entry.detach_from_source();
         }
         self.suggested += 1;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -1573,6 +1943,7 @@ impl<O: Clone + PartialEq> Order<O> {
         });
         self.upcoming = shared.chain(tail).chain(kept).collect();
         self.suggested += 1;
+        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -2204,6 +2575,7 @@ mod tests {
             manual: false,
             recommended: false,
             filtered: false,
+            bare: false,
         }
     }
 
@@ -2480,7 +2852,7 @@ mod tests {
         upcoming[1].kind = super::QueueKind::Queued;
         let current = entry("now");
 
-        let resume = record("spotify", &past, Some(&current), upcoming.iter());
+        let resume = record("spotify", &past, Some(&current), upcoming.iter(), &[]);
 
         assert_eq!(resume.provider, "spotify");
         assert_eq!(resume.position, 0.);
@@ -2795,6 +3167,225 @@ mod tests {
         order.remove_upcoming(&[TrackId::from("auto-video")]);
         order.set_shuffle(true);
         assert!(order.upcoming().any(|t| t.name == "auto-video"));
+    }
+
+    #[test]
+    fn a_collection_one_past_the_cap_unshuffles_in_order() {
+        let count = super::KEPT_LATER + 1;
+        let tracks: Vec<Track> = (0..count).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, 0, Some("playlist"));
+        order.set_shuffle(true);
+
+        let mut revived = super::Order::new(true);
+        revived.revive(order.record("test").unwrap());
+        revived.set_shuffle(false);
+
+        let ids: Vec<_> = revived.upcoming().map(|t| t.id.clone()).collect();
+        let expected: Vec<_> = (1..count)
+            .map(|index| Some(TrackId::from(index.to_string().as_str())))
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn a_restart_with_short_history_is_no_reorder() {
+        let tracks: Vec<Track> = (0..50).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, 0, Some("playlist"));
+        for _ in 0..30 {
+            order.advance();
+        }
+
+        let mut revived = super::Order::new(false);
+        revived.revive(order.record("test").unwrap());
+
+        assert!(!revived.reordered());
+        revived.move_upcoming_to_gap(0, 2);
+        assert!(revived.reordered());
+    }
+
+    #[test]
+    fn a_deleted_history_row_is_a_reorder() {
+        let mut order = super::Order::new(false);
+        order.start(
+            vec![track("a"), track("b"), track("c")],
+            1,
+            Some("playlist"),
+        );
+        assert!(!order.reordered());
+        order.remove(super::QueuePosition::Past(0));
+        assert!(order.reordered());
+    }
+
+    #[test]
+    fn history_cut_short_is_no_reorder_but_a_deletion_from_it_is() {
+        let count = super::PAST_LIMIT + 100;
+        let tracks: Vec<Track> = (0..count).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        // started partway, past more history than is kept
+        order.start(tracks, count - 10, Some("playlist"));
+        assert!(!order.reordered());
+
+        let resume = order.record("test").unwrap();
+        assert_eq!(resume.history_kept, Some(true));
+        let mut revived = super::Order::new(false);
+        revived.revive(resume);
+        assert!(!revived.reordered());
+        revived.remove(super::QueuePosition::Past(0));
+        assert!(revived.reordered());
+
+        // a deletion made before the restart still counts after it
+        order.remove(super::QueuePosition::Past(0));
+        let resume = order.record("test").unwrap();
+        assert_eq!(resume.history_kept, Some(false));
+        let mut revived = super::Order::new(false);
+        revived.revive(resume);
+        assert!(revived.reordered());
+    }
+
+    #[test]
+    fn a_deletion_ahead_of_a_hand_queued_song_is_a_reorder() {
+        let mut order = super::Order::new(false);
+        order.start(
+            vec![track("a"), track("b"), track("c")],
+            0,
+            Some("playlist"),
+        );
+        order.insert([track("manual")], None, super::QueuePlacement::Next);
+        order.advance();
+        assert!(!order.reordered());
+
+        order.remove(super::QueuePosition::Past(0));
+        order.remove(super::QueuePosition::Upcoming(0));
+
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("manual"));
+        assert!(order.upcoming().map(|t| t.name.as_str()).eq(["c"]));
+        assert!(order.reordered());
+    }
+
+    #[test]
+    fn a_reset_keeps_the_queue_it_rebuilds() {
+        let mut order = super::Order::new(false);
+        order.start(
+            vec![track("a"), track("b"), track("c")],
+            0,
+            Some("playlist"),
+        );
+        let replacements = order.replacements();
+        order.move_upcoming_to_gap(0, 2);
+        order.reset();
+        assert_eq!(order.replacements(), replacements);
+        order.start(vec![track("d")], 0, Some("other"));
+        assert_ne!(order.replacements(), replacements);
+    }
+
+    #[test]
+    fn songs_outside_a_saved_collection_stretch_unshuffle_where_they_stood() {
+        let count = super::KEPT_LATER + 10;
+        let tracks: Vec<Track> = (0..count).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        // the last song plays, so the kept stretch leaves the collection's start out
+        order.start(tracks, count - 1, Some("playlist"));
+        order.set_shuffle(true);
+
+        let mut revived = super::Order::new(true);
+        revived.revive(order.record("test").unwrap());
+
+        let ids: Vec<_> = revived.source.iter().map(|e| e.track.id.clone()).collect();
+        let expected: Vec<_> = (0..count)
+            .map(|index| Some(TrackId::from(index.to_string().as_str())))
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn songs_saved_without_their_place_stay_out_of_the_collection_order() {
+        let count = super::KEPT_LATER + 10;
+        let tracks: Vec<Track> = (0..count).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, count - 1, Some("playlist"));
+        order.set_shuffle(true);
+        let mut resume = order.record("test").unwrap();
+        // an older save kept no places
+        for stub in resume.past.iter_mut().chain(resume.upcoming.iter_mut()) {
+            stub.ordinal = None;
+        }
+        for mark in &mut resume.later {
+            mark.ordinal = None;
+        }
+
+        let mut revived = super::Order::new(true);
+        revived.revive(resume);
+
+        assert_eq!(revived.source.len(), super::KEPT_LATER);
+    }
+
+    #[test]
+    fn files_past_the_tracks_kept_whole_come_back_named() {
+        let files: Vec<Track> = (0..300)
+            .map(|index| Track {
+                id: Some(TrackId::Local(format!("/music/{index}.flac").into())),
+                ..track(&index.to_string())
+            })
+            .collect();
+        let mut order = super::Order::new(false);
+        order.start(files, 0, Some("folder"));
+
+        let mut revived = super::Order::new(false);
+        revived.revive(order.record("test").unwrap());
+
+        assert!(revived.bare(1, |_| true).is_empty());
+        assert_eq!(
+            revived.upcoming().last().map(|t| t.name.as_str()),
+            Some("299")
+        );
+    }
+
+    #[test]
+    fn a_long_queue_survives_a_restart_in_its_own_order() {
+        let tracks: Vec<Track> = (0..1_000).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, 0, Some("playlist"));
+        for _ in 0..300 {
+            order.advance();
+        }
+        order.set_shuffle(true);
+        let shuffled: Vec<_> = order.upcoming().map(|t| t.id.clone()).collect();
+
+        let saved = order.record("test").unwrap();
+        // what the saved state keeps whole stays as small as before
+        assert_eq!(saved.upcoming.len(), super::KEPT_UPCOMING);
+        let mut revived = super::Order::new(true);
+        revived.revive(saved);
+
+        let restored: Vec<_> = revived.upcoming().map(|t| t.id.clone()).collect();
+        assert_eq!(restored, shuffled);
+        // the tracks past the ones kept whole come back bare, soonest first
+        assert_eq!(
+            revived.bare(1, |_| true),
+            [shuffled[super::KEPT_UPCOMING].clone().unwrap()]
+        );
+
+        // a save before the lookups answer keeps the bare rows bare, the current one too
+        let mut moved = super::Order::new(true);
+        moved.revive(revived.record("test").unwrap());
+        for _ in 0..=super::KEPT_UPCOMING {
+            moved.advance();
+        }
+        let again = moved.record("test").unwrap();
+        assert!(again.current.as_ref().is_some_and(|stub| stub.bare));
+        assert!(again.upcoming.iter().all(|stub| stub.bare));
+        let mut restored = super::Order::new(true);
+        restored.revive(again);
+        assert!(restored.current_bare());
+
+        revived.set_shuffle(false);
+        let names: Vec<_> = revived.upcoming().map(|t| t.id.clone()).collect();
+        let expected: Vec<_> = (301..1_000)
+            .map(|index| Some(TrackId::from(index.to_string().as_str())))
+            .collect();
+        assert_eq!(names, expected);
     }
 
     #[test]
