@@ -236,6 +236,8 @@ enum Credentials {
         token: String,
         playback_sync: bool,
         track_classification: bool,
+        /// Set while the token is handed out, as a Stop pressed during a token refresh is.
+        stops: Option<Arc<AtomicBool>>,
     },
 }
 
@@ -410,6 +412,7 @@ impl ApiClient {
                 token: token.into(),
                 playback_sync,
                 track_classification: false,
+                stops: None,
             },
             base,
             rejected: AtomicBool::new(false),
@@ -427,6 +430,22 @@ impl ApiClient {
                 token: token.into(),
                 playback_sync: false,
                 track_classification,
+                stops: None,
+            },
+            base,
+            rejected: AtomicBool::new(false),
+        }))
+    }
+
+    /// A test client that sets `stop` while it hands out its token.
+    #[cfg(test)]
+    pub(super) fn stopping_on_sign_in(base: String, stop: Arc<AtomicBool>) -> Self {
+        Self(Arc::new(ClientInner {
+            credentials: Credentials::Test {
+                token: "token".to_owned(),
+                playback_sync: false,
+                track_classification: false,
+                stops: Some(stop),
             },
             base,
             rejected: AtomicBool::new(false),
@@ -521,7 +540,12 @@ impl ApiClient {
         match &self.0.credentials {
             Credentials::Account(account) => account.bearer().await,
             #[cfg(test)]
-            Credentials::Test { token, .. } => Ok(token.clone()),
+            Credentials::Test { token, stops, .. } => {
+                if let Some(stop) = stops {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Ok(token.clone())
+            }
         }
     }
 
@@ -553,6 +577,25 @@ impl ApiClient {
             .await
     }
 
+    /// Like [`Self::write`], but `stop` is read once the access token is in hand, immediately
+    /// before the request goes out, so a Stop pressed while the token refreshes sends nothing
+    /// and answers [`Stopped`].
+    async fn write_unless_stopped<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        self.dispatch(
+            http()?.request(method, self.url(path)).json(body),
+            ForbiddenPolicy::RejectCredentials,
+            refused,
+            Some(stop),
+        )
+        .await
+    }
+
     async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
         self.send_refusing(request, refused).await
     }
@@ -578,7 +621,22 @@ impl ApiClient {
         forbidden: ForbiddenPolicy,
         on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
     ) -> Result<T> {
+        self.dispatch(request, forbidden, on_refusal, None).await
+    }
+
+    /// Sends `request` as [`Self::send_refusing_with`] does, answering [`Stopped`] without
+    /// sending anything when `stop` is set once the access token is in hand.
+    async fn dispatch<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        forbidden: ForbiddenPolicy,
+        on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
+        stop: Option<&AtomicBool>,
+    ) -> Result<T> {
         let token = self.access_token().await?;
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(Stopped.into());
+        }
         let response = request
             .header(ACCEPT, "application/json")
             .bearer_auth(token)
@@ -657,6 +715,20 @@ impl AccountApi {
         self.0.client.write(method, path, body).await
     }
 
+    /// A write that sends nothing once `stop` is set, read after authentication.
+    async fn write_unless_stopped<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        self.0
+            .client
+            .write_unless_stopped(method, path, body, stop)
+            .await
+    }
+
     fn removed(&self) -> std::sync::MutexGuard<'_, Removed> {
         self.0
             .removed
@@ -711,36 +783,45 @@ impl AccountApi {
         let Some(tracks) = change(sheet.tracks)? else {
             return Ok(false);
         };
-        self.replace_tracks(id, sheet.revision, &tracks).await
+        self.replace_tracks(id, sheet.revision, &tracks, None).await
     }
 
-    /// Only replace the revision used to decide which songs belong in the new list.
-    async fn replace_tracks(&self, id: Uuid, base_revision: u32, tracks: &[Row]) -> Result<bool> {
+    /// Only replace the revision used to decide which songs belong in the new list. With
+    /// `stop`, nothing is sent once it is set, read after authentication.
+    async fn replace_tracks(
+        &self,
+        id: Uuid,
+        base_revision: u32,
+        tracks: &[Row],
+        stop: Option<&AtomicBool>,
+    ) -> Result<bool> {
         anyhow::ensure!(
             tracks.len() <= SONGS,
             "a musicat playlist holds at most {SONGS} songs"
         );
-        let _: Sheet = self
-            .write(
-                Method::PUT,
-                &format!("/playlists/{id}/tracks"),
-                &Replace {
-                    base_revision,
-                    tracks,
-                },
-            )
-            .await
-            .map_err(|error| match error.downcast_ref::<reqwest::Error>() {
-                Some(cause)
-                    if error.is::<RequestFailed>()
-                        && !cause.is_connect()
-                        && !cause.is_builder()
-                        && !cause.is_status() =>
-                {
-                    error.context(music::UnconfirmedPlaylistWrite)
-                }
-                _ => error.context("musicat did not save the playlist"),
-            })?;
+        let body = Replace {
+            base_revision,
+            tracks,
+        };
+        let path = format!("/playlists/{id}/tracks");
+        let written: Result<Sheet> = match stop {
+            Some(stop) => {
+                self.write_unless_stopped(Method::PUT, &path, &body, stop)
+                    .await
+            }
+            None => self.write(Method::PUT, &path, &body).await,
+        };
+        written.map_err(|error| match error.downcast_ref::<reqwest::Error>() {
+            Some(cause)
+                if error.is::<RequestFailed>()
+                    && !cause.is_connect()
+                    && !cause.is_builder()
+                    && !cause.is_status() =>
+            {
+                error.context(music::UnconfirmedPlaylistWrite)
+            }
+            _ => error.context("musicat did not save the playlist"),
+        })?;
         Ok(true)
     }
 
@@ -857,7 +938,7 @@ impl AccountApi {
         }
         let (updated, inserted) = append_change(sheet.tracks, rows);
         if let Some(tracks) = updated {
-            self.replace_tracks(playlist, sheet.revision, &tracks)
+            self.replace_tracks(playlist, sheet.revision, &tracks, None)
                 .await
                 .map_err(|error| append_error(error, &inserted))?;
         }
@@ -1472,15 +1553,16 @@ impl music::features::PlaylistImport for AccountApi {
 
     /// The API answers a repeated create with the playlist it already made, so a resent
     /// request is a success. An id another account holds answers 404, which stays an error.
-    async fn create_with_id(&self, id: &str, name: &str) -> Result<()> {
+    async fn create_with_id(&self, id: &str, name: &str, stop: &AtomicBool) -> Result<()> {
         let uuid = playlist_uuid(id)?;
         let name = fit(name, NAME_LENGTH);
         anyhow::ensure!(!name.is_empty(), "the playlist needs a name");
         let sheet: Sheet = self
-            .write(
+            .write_unless_stopped(
                 Method::POST,
                 "/playlists",
                 &serde_json::json!({ "id": uuid.to_string(), "name": name }),
+                stop,
             )
             .await
             .context("musicat did not make the playlist")?;
@@ -1532,7 +1614,10 @@ impl music::features::PlaylistImport for AccountApi {
             if stop.load(Ordering::Relaxed) {
                 return Err(Stopped.into());
             }
-            match self.replace_tracks(id, sheet.revision, &updated).await {
+            match self
+                .replace_tracks(id, sheet.revision, &updated, Some(stop))
+                .await
+            {
                 Ok(_) => return Ok(placement),
                 Err(error) if Conflict::of(&error) && tries < PLACE_TRIES => {
                     log::info!("playlists: the playlist changed under an import write, again");
@@ -3754,5 +3839,30 @@ mod tests {
         .await
         .expect("classification 403 must complete without invalidating credentials");
         assert!(client.alive());
+    }
+
+    /// A Stop that lands while the token is being fetched sends nothing: the playlist create and
+    /// the import's track replace both go through this write.
+    #[tokio::test]
+    async fn a_stop_during_sign_in_sends_no_import_write() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = ApiClient::stopping_on_sign_in(base, stop.clone());
+        for method in [Method::POST, Method::PUT] {
+            let answer = client
+                .write_unless_stopped::<serde_json::Value>(
+                    method,
+                    "/playlists",
+                    &serde_json::json!({}),
+                    &stop,
+                )
+                .await;
+            assert!(Stopped::of(&answer.unwrap_err()));
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "no request may reach the account");
     }
 }

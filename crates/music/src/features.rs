@@ -339,8 +339,15 @@ pub trait PlaylistImport: Send + Sync {
     fn mint_id(&self) -> String;
 
     /// Makes the playlist `id` named `name`. A playlist this account already has under `id`
-    /// counts as made, so sending the same request again is safe.
-    async fn create_with_id(&self, id: &str, name: &str) -> Result<()>;
+    /// counts as made, so sending the same request again is safe. `stop` is read immediately
+    /// before the request goes out, after any sign-in it needs: once it is set nothing is sent
+    /// and the answer is [`crate::import::Stopped`].
+    async fn create_with_id(
+        &self,
+        id: &str,
+        name: &str,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<()>;
 
     /// The songs the playlist holds now, in order. A playlist that is gone answers
     /// [`crate::Gone`].
@@ -350,8 +357,8 @@ pub trait PlaylistImport: Send + Sync {
     /// in the playlist, else before the nearest of its `before` songs, else at the end. A song
     /// the playlist holds already keeps its place. A song that would take the playlist past
     /// [`limit`](Self::limit) is left out rather than failing the write, so the same write is
-    /// never sent again to fail the same way. `stop` is read before every request: once it is
-    /// set no further request goes out and the answer is [`crate::import::Stopped`], so the
+    /// never sent again to fail the same way. `stop` is read before every request, the last time
+    /// after any sign-in it needs: once it is set no further request goes out and the answer is [`crate::import::Stopped`], so the
     /// playlist was left as this call found it. A request already out is let finish.
     async fn place(
         &self,

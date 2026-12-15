@@ -26,8 +26,11 @@ pub(super) async fn create(
     if stop.load(Ordering::Relaxed) {
         return Ok(false);
     }
-    feature.create_with_id(&id, &name).await?;
-    Ok(true)
+    match feature.create_with_id(&id, &name, &stop).await {
+        Ok(()) => Ok(true),
+        Err(error) if Stopped::of(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether the playlist `id` is there, asked after a create whose answer was lost, since the
@@ -109,7 +112,10 @@ mod tests {
             "minted".to_owned()
         }
 
-        async fn create_with_id(&self, _: &str, _: &str) -> Result<()> {
+        async fn create_with_id(&self, _: &str, _: &str, stop: &AtomicBool) -> Result<()> {
+            if stop.load(Ordering::Relaxed) {
+                return Err(Stopped.into());
+            }
             self.calls.lock().unwrap().push("create");
             if let Some(hold) = &self.hold {
                 hold.notified().await;
