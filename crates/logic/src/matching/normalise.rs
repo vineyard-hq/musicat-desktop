@@ -123,8 +123,15 @@ impl Title {
             if producer(&key) {
                 continue;
             }
-            // `(Explicit)`, `(Explicit Version)`: whatever else the qualifier says
-            read.explicit |= key.split(' ').any(|word| word == "explicit");
+            // `(Explicit)`, `(Explicit Version)`: whatever else the qualifier says, unless it
+            // negates the word, as `(Clean Non-Explicit Version)` does
+            let words: Vec<&str> = key.split(' ').collect();
+            read.explicit |= words.iter().enumerate().any(|(at, word)| {
+                *word == "explicit"
+                    && !at
+                        .checked_sub(1)
+                        .is_some_and(|before| matches!(words[before], "non" | "not" | "no"))
+            });
             if noise(&key) {
                 continue;
             }
@@ -448,5 +455,13 @@ mod tests {
             assert!(read.versions.is_empty() && read.marks.is_empty(), "{title}");
         }
         assert!(read("Song [Clean]").clean);
+    }
+
+    #[test]
+    fn a_negated_explicit_label_is_not_explicit() {
+        for title in ["Song (Clean Non-Explicit Version)", "Song (Non Explicit)"] {
+            assert!(!read(title).explicit, "{title}");
+        }
+        assert!(read("Song (Explicit Version)").explicit);
     }
 }

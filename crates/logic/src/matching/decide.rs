@@ -1248,14 +1248,22 @@ mod tests {
 
     #[test]
     fn a_clean_title_keeps_an_explicit_copy_in_review() {
-        // the title's own clean mark counts, whether the flag is unknown or says clean
-        for flag in [Explicit::Unknown, Explicit::No] {
-            let mut clean = source("Song [Clean]", "Artist", 200);
+        // the title's own clean mark counts, whether the flag is unknown or says clean, and a
+        // negated "explicit" beside it never reads as an explicit mark
+        let titles = ["Song [Clean]", "Song (Clean Non-Explicit Version)"];
+        for (title, flag) in titles
+            .into_iter()
+            .flat_map(|title| [(title, Explicit::Unknown), (title, Explicit::No)])
+        {
+            let mut clean = source(title, "Artist", 200);
             clean.explicit = flag;
             let mut explicit = track("explicit", "Song", &["Artist"], "", 200);
             explicit.explicit = true;
             let outcome = decided(&clean, &[Candidate::song(explicit)]);
-            assert!(doubts_of(&outcome).contains(&Doubt::NotClean), "{flag:?}");
+            assert!(
+                doubts_of(&outcome).contains(&Doubt::NotClean),
+                "{title} {flag:?}"
+            );
         }
     }
 
