@@ -18,9 +18,9 @@ use music::import::{Details, RetrieveError, Source, SourceRecording};
 #[derive(Debug, PartialEq)]
 pub(super) enum Looked {
     /// It ran to its end. `described` is the source's fuller description when its details
-    /// added any, and `verdict` the one to keep.
+    /// added any, boxed since a recording is large, and `verdict` the one to keep.
     Done {
-        described: Option<SourceRecording>,
+        described: Option<Box<SourceRecording>>,
         verdict: Verdict,
     },
     /// A source or a catalog could not be reached, or is refusing for now. The entry is left
@@ -80,7 +80,7 @@ pub(super) async fn look(
                     return Looked::Cut(why);
                 }
                 source = fuller.clone();
-                described = Some(fuller);
+                described = Some(Box::new(fuller));
             }
             Ok(false) => {}
             Err(error) => match passing(error) {

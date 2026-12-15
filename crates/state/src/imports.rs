@@ -1708,7 +1708,9 @@ async fn matching(
     // the source's fuller description of the song when a second look read one, and whether a
     // second look ran to its end
     let (mut sender, mut outcomes) =
-        futures::channel::mpsc::channel::<(u32, Verdict, Option<SourceRecording>, bool)>(IN_FLIGHT);
+        futures::channel::mpsc::channel::<(u32, Verdict, Option<Box<SourceRecording>>, bool)>(
+            IN_FLIGHT,
+        );
     let stop = run.stop.clone();
     let (sources, enrichers) = (run.reach.sources.clone(), run.enrichers.clone());
     let matcher = run.io.spawn(async move {
@@ -1776,7 +1778,7 @@ async fn matching(
         };
         // the source's own fuller word on the song is kept with it for review
         if let Some(described) = described {
-            entry.original = described;
+            entry.original = *described;
         }
         if looked {
             entry.looked = Some(MATCHER);
