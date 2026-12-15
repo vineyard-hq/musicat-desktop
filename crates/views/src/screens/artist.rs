@@ -100,6 +100,9 @@ pub(crate) struct ArtistView {
     /// The owner's dialog for linking the artist to their page on another service.
     link_dialog: Entity<ArtistLinkDialog>,
     favorites_open: bool,
+    /// The listener's favorites credited to this artist, read again only when the library or
+    /// the artist on show changes.
+    favorites: Rc<Vec<Track>>,
     table: Entity<TableState<TrackSource>>,
     /// How many popular tracks the list shows, `LISTED` or `LISTED_MAX`.
     shown: usize,
@@ -211,6 +214,7 @@ impl ArtistView {
                 this.release_padding_offset = Pixels::ZERO;
                 this.about_open = false;
                 this.favorites_open = false;
+                this.freshen_favorites(cx);
                 this.show(LISTED, cx);
                 this.scrollbar.update(cx, |bar, cx| {
                     bar.set_max_offset(None, cx);
@@ -230,12 +234,14 @@ impl ArtistView {
 
         let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |this, _, cx| {
+            this.freshen_favorites(cx);
             this.table.update(cx, |table, cx| table.refresh(cx));
             cx.notify();
         })
         .detach();
         let current_playback = playback_status(&playback, cx);
         let artist_id = detail.read(cx).id().cloned();
+        let favorites = Rc::new(favorites_of(artist_id.as_ref(), cx));
         cx.observe(&playback, |this, playback, cx| {
             if !this.playback_status.changed(&playback, cx) {
                 return;
@@ -277,6 +283,7 @@ impl ArtistView {
             credits_open: false,
             link_dialog,
             favorites_open: false,
+            favorites,
             table,
             shown: LISTED,
             mode,
@@ -974,14 +981,15 @@ impl ArtistView {
         .into_any_element()
     }
 
+    /// Reads the listener's favorites credited to the artist on show.
+    fn freshen_favorites(&mut self, cx: &App) {
+        self.favorites = Rc::new(favorites_of(self.artist_id.as_ref(), cx));
+    }
+
     /// Opens the listener's favorites for this artist without adding songs to the page.
     fn favorites_link(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = self.detail.read(cx).id()?;
-        let count = Musicat::global(cx)
-            .library
-            .read(cx)
-            .favorites_by_artist(id)
-            .count();
+        self.detail.read(cx).id()?;
+        let count = self.favorites.len();
         if count == 0 {
             return None;
         }
@@ -1009,15 +1017,8 @@ impl ArtistView {
         if !self.favorites_open {
             return None;
         }
-        let detail = self.detail.read(cx);
-        let tracks = Rc::new(
-            Musicat::global(cx)
-                .library
-                .read(cx)
-                .favorites_by_artist(detail.id()?)
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
+        self.detail.read(cx).id()?;
+        let tracks = self.favorites.clone();
         let count = tracks.len();
         let from = self.playing_from(cx);
         let playback = self.playback.clone();
@@ -1751,6 +1752,19 @@ impl AboutPresence<'_> {
             || self.check != ProfileCheck::Settled
             || self.can_link
     }
+}
+
+/// The listener's favorites credited to `artist`, collaborations included.
+fn favorites_of(artist: Option<&ItemId>, cx: &App) -> Vec<Track> {
+    let Some(artist) = artist else {
+        return Vec::new();
+    };
+    Musicat::global(cx)
+        .library
+        .read(cx)
+        .favorites_by_artist(artist)
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

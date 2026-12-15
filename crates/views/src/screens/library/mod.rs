@@ -24,12 +24,12 @@ use music::{Arrival, ItemId, Shape, Track, TrackId};
 use router::{Destination, LibraryTab, navigate};
 use state::{
     Addition, AppSettings, DownloadsChanged, Library, LibraryPart, LibraryState, Musicat, Network,
-    Origin, Playback, Scan, Shelf,
+    Origin, Playback, Scan, Shelf, Whence,
 };
 use ui::{
     ActiveTheme as _, Button, Card, Deck, FilterChange, LEADING, Label, Mode, Pin, Pinnable,
-    Popovers, Popup, Scrollbar, Sort, SortAxis, TableDelegate, TableEvent, TableSource, TableState,
-    Text, Vacancy, runtime, scrolled, snapped,
+    Playing, Popovers, Popup, Scrollbar, Sort, SortAxis, TableDelegate, TableEvent, TableSource,
+    TableState, Text, Vacancy, runtime, scrolled, snapped,
 };
 
 use crate::shared::album_grid::{AlbumTiles, CardGrid, TileLook};
@@ -1662,6 +1662,23 @@ fn deck_lead(rows: &[DeckRow], inset: Pixels, window: &Window) -> Pixels {
         Some(DeckRow::Heading(_)) => (inset - head_lead(window)).max(Pixels::ZERO),
         _ => inset,
     }
+}
+
+/// Which row of a list of `whence` items plays: the one whose id is the origin playback shows,
+/// while a play button for that origin would show playing or paused. The origin is read once
+/// for the whole list, rather than built and compared for every row.
+pub(super) fn playing_row<'a>(
+    playback: &Entity<Playback>,
+    whence: Whence,
+    mut ids: impl Iterator<Item = &'a ItemId>,
+    cx: &App,
+) -> Playing {
+    let playback = playback.read(cx);
+    let row = playback
+        .shown_origin(cx)
+        .filter(|origin| origin.whence == whence && playback.playing_from(origin, cx).is_some())
+        .and_then(|origin| ids.position(|id| *id == origin.id));
+    Playing::One(row)
 }
 
 fn deck_gap(window: &Window) -> Pixels {

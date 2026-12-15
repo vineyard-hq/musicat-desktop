@@ -30,6 +30,7 @@ use crate::shared::menus::ItemMenu;
 use crate::shared::page::Page;
 use crate::shared::pins::Pinned as _;
 use crate::shared::shelved::{Shelved, routed};
+use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 
 const PANEL: Pixels = px(300.);
@@ -39,6 +40,9 @@ const ACTION_SKELETON: Pixels = px(96.);
 const FACT_SKELETON: Pixels = px(120.);
 
 pub(crate) struct SongView {
+    /// What playback showed when this page last redrew for it, so a notify that changes none
+    /// of it, such as a volume step, leaves the page alone.
+    playback_status: PlaybackStatus,
     detail: Entity<SongDetail>,
     playback: Entity<Playback>,
     scrollbar: Entity<Scrollbar>,
@@ -93,7 +97,13 @@ impl SongView {
         })
         .detach();
         cx.observe(&detail, |_, _, cx| cx.notify()).detach();
-        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        let current_playback = playback_status(&playback, cx);
+        cx.observe(&playback, |this, playback, cx| {
+            if this.playback_status.changed(&playback, cx) {
+                cx.notify();
+            }
+        })
+        .detach();
         let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         let settings = Musicat::global(cx).settings.clone();
@@ -107,6 +117,7 @@ impl SongView {
         cx.observe(&cover_viewer, |_, _, cx| cx.notify()).detach();
 
         Self {
+            playback_status: current_playback,
             detail,
             playback,
             scrollbar: cx.new(|_| Scrollbar::new(gpui::ScrollHandle::new()).watching(me)),
