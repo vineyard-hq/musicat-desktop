@@ -514,6 +514,8 @@ impl ToastStack {
             .cancel
             .clone()
             .filter(|cancel| !leads_here(cancel, &here));
+        // a button beside the action that only opens a page looks as it does on its own
+        let leads_on = cancel.as_ref().is_some_and(|cancel| cancel.only_opens);
         let swiped = self.swipe.as_ref().filter(|swipe| swipe.id == id);
         let (sway, drop) = match swiped {
             Some(swipe) => (swipe.offset.x / px(1.), swipe.offset.y / px(1.)),
@@ -523,6 +525,7 @@ impl ToastStack {
         let theme = *cx.theme();
 
         let card = Toast::new(("toast", id), message)
+            .when(leads_on, Toast::outlined_cancel)
             .absolute()
             .left_0()
             .right_0()

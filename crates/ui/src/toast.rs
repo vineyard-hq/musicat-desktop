@@ -65,6 +65,8 @@ pub struct Toast {
     action: Option<(SharedString, Press)>,
     action_icon: Option<SharedString>,
     cancel: Option<(SharedString, Press)>,
+    /// Whether the button before the action is outlined like the action.
+    cancel_outlined: bool,
     shown: f32,
     dismiss: Option<Press>,
     open: Option<Open>,
@@ -90,6 +92,7 @@ impl Toast {
             single_line: false,
             action: None,
             action_icon: None,
+            cancel_outlined: false,
             cancel: None,
             shown: 1.,
             dismiss: None,
@@ -167,6 +170,14 @@ impl Toast {
         self
     }
 
+    /// Outlines the button before the action like the action itself, for one that leads on
+    /// rather than backs out, such as Open playlist beside Review, so it looks as it does when
+    /// it is a toast's only button.
+    pub fn outlined_cancel(mut self) -> Self {
+        self.cancel_outlined = true;
+        self
+    }
+
     /// Keeps the buttons drawn but unpressable, for a card on its way out, so nothing reflows and
     /// a press reaches the card under it.
     pub fn inert(mut self) -> Self {
@@ -232,6 +243,7 @@ impl RenderOnce for Toast {
             single_line,
             action,
             action_icon,
+            cancel_outlined,
             cancel,
             shown,
             dismiss,
@@ -360,7 +372,10 @@ impl RenderOnce for Toast {
                 .gap_1p5()
                 .children(cancel.map(|(label, press)| {
                     Button::new((id.clone(), "cancel"))
-                        .ghost()
+                        .map(|button| match cancel_outlined {
+                            true => button.outline(),
+                            false => button.ghost(),
+                        })
                         .small()
                         .label(label)
                         .when(!inert, |button| {
