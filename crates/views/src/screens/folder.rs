@@ -45,11 +45,6 @@ struct Contents {
 }
 
 impl FolderView {
-    /// The scrollbar of the page, whose place Back and Forward keep.
-    pub(crate) fn page_bar(&self) -> Entity<Scrollbar> {
-        self.scrollbar.clone()
-    }
-
     /// Starts the page at the top when navigation returns to it.
     pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
         self.scrollbar

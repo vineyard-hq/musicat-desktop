@@ -2,7 +2,7 @@ mod link;
 mod navigation;
 
 pub use link::Link;
-pub use navigation::{Navigation, NavigationEvent, Spot, Visit};
+pub use navigation::{Navigation, NavigationEvent};
 
 use gpui::{App, AppContext as _, Entity, Global, SharedString};
 

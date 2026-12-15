@@ -139,7 +139,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Password fields no longer copy or cut their text to the clipboard.
-- Back and Forward return a page to where you left it instead of the top. Customize, the equalizer and settings still open at the top.
 - History offers Try again when it cannot load.
 - Opening another album or playlist no longer keeps the filter text from the last one.
 - Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
