@@ -183,6 +183,9 @@ struct Drawn {
     held: Cell<bool>,
     /// Whether the dialog has drawn before, so it takes the keyboard only as it opens.
     shown: Cell<bool>,
+    /// The `LATEST` mark of the frame that drew it last. Dialogs draw in the order they stack,
+    /// so the highest mark is the one on top, however the dialogs came to open.
+    mark: Cell<u64>,
 }
 
 impl Drawn {
@@ -425,6 +428,7 @@ impl RenderOnce for Modal {
                     opener: RefCell::default(),
                     held: Cell::new(false),
                     shown: Cell::new(false),
+                    mark: Cell::new(0),
                 }
             },
         );
@@ -443,6 +447,7 @@ impl RenderOnce for Modal {
             latest.set(latest.get() + 1);
             latest.get()
         });
+        drawn.read(cx).mark.set(mark);
         if let Some(dismiss) = dismiss.clone() {
             let guard = window.use_keyed_state(
                 ElementId::NamedChild(Arc::new(id.clone()), "escape".into()),
@@ -833,15 +838,17 @@ fn give_back(opener: FocusHandle, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// The dialog drawn last in `window` that is still open, which stands on top of the others.
+/// The open dialog drawn on top in `window`: the one with the latest mark, since each frame
+/// draws the dialogs it holds in the order they stack. One that opened later beneath another
+/// draws before it and so carries a lower mark.
 fn topmost(window: &Window, cx: &App) -> Option<Entity<Drawn>> {
     let id = window.window_handle().window_id();
     cx.try_global::<OpenModals>().and_then(|open| {
         open.0
             .iter()
-            .rev()
             .filter(|(at, _)| *at == id)
-            .find_map(|(_, drawn)| drawn.upgrade())
+            .filter_map(|(_, drawn)| drawn.upgrade())
+            .max_by_key(|drawn| drawn.read(cx).mark.get())
     })
 }
 
@@ -1207,7 +1214,15 @@ mod tests {
             cx.run_until_parked();
         };
         set(cx, true, false);
+        // the dialog that opened beneath the prompt keeps out of the keyboard's way
         set(cx, true, true);
+        for keys in ["tab", "shift-tab"] {
+            walk(cx, keys);
+            cx.update(|window, cx| {
+                assert!(Modal::holds_focus(window, cx));
+                assert!(!beneath.contains_focused(window, cx), "{keys} went beneath");
+            });
+        }
         set(cx, false, true);
         cx.update(|window, cx| {
             assert!(!target.is_focused(window));
@@ -1215,43 +1230,63 @@ mod tests {
         });
     }
 
-    /// A settings dialog with one control and a focusless confirmation over it.
+    /// A settings dialog with one control and a focusless confirmation drawn over it, each
+    /// shown while its flag is set, so either can open first.
     struct Stacked {
         settings: FocusHandle,
+        lower: bool,
+        upper: bool,
     }
 
     impl Render for Stacked {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
-                .child(
-                    Modal::new("settings", "Settings")
-                        .focus(&self.settings)
-                        .action(button("setting")),
-                )
-                .child(
-                    Modal::new("confirm", "Confirm")
-                        .action(button("yes"))
-                        .action(button("no")),
-                )
+                .when(self.lower, |this| {
+                    this.child(
+                        Modal::new("settings", "Settings")
+                            .focus(&self.settings)
+                            .action(button("setting")),
+                    )
+                })
+                .when(self.upper, |this| {
+                    this.child(
+                        Modal::new("confirm", "Confirm")
+                            .action(button("yes"))
+                            .action(button("no")),
+                    )
+                })
         }
     }
 
     #[gpui::test]
     async fn tab_in_a_dialog_beneath_walks_the_one_on_top(cx: &mut TestAppContext) {
         bind_tab(cx);
-        let (host, cx) = cx.add_window_view(|_, cx| Stacked {
-            settings: cx.focus_handle(),
-        });
-        cx.run_until_parked();
-        let settings = host.read_with(cx, |host, _| host.settings.clone());
-        for keys in ["tab", "shift-tab"] {
-            focus_on(cx, &settings);
-            walk(cx, keys);
-            assert!(
-                !cx.update(|window, cx| settings.contains_focused(window, cx)),
-                "{keys} stayed in the dialog beneath"
-            );
+        // the lower dialog opening first, then the upper one first with the lower beneath it
+        for lower_first in [true, false] {
+            let (host, cx) = cx.add_window_view(|_, cx| Stacked {
+                settings: cx.focus_handle(),
+                lower: lower_first,
+                upper: !lower_first,
+            });
+            cx.run_until_parked();
+            host.update(cx, |host, cx| {
+                host.lower = true;
+                host.upper = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|_, _| {});
+            cx.run_until_parked();
+            let settings = host.read_with(cx, |host, _| host.settings.clone());
+            for keys in ["tab", "shift-tab"] {
+                focus_on(cx, &settings);
+                walk(cx, keys);
+                assert!(
+                    !cx.update(|window, cx| settings.contains_focused(window, cx)),
+                    "{keys} stayed in the dialog beneath (lower first: {lower_first})"
+                );
+            }
         }
     }
 
