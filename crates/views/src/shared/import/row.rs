@@ -294,6 +294,7 @@ impl RenderOnce for ReviewRow {
             .child(match entry.proposal.clone() {
                 Some(proposal) => CandidateLine::new(("import-proposal", key), proposal)
                     .preview(handlers.preview.clone())
+                    .previews_off(handlers.previews_off)
                     .disabled(busy)
                     .into_any_element(),
                 None => div()

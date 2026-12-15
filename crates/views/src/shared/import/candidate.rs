@@ -25,6 +25,7 @@ pub struct CandidateLine {
     preview: Option<Listen>,
     action: Option<AnyElement>,
     disabled: bool,
+    previews_off: bool,
 }
 
 /// The original recording as the source gave it, drawn like a candidate but with nothing to
@@ -45,6 +46,7 @@ impl CandidateLine {
             preview: None,
             action: None,
             disabled: false,
+            previews_off: false,
         }
     }
 
@@ -64,6 +66,13 @@ impl CandidateLine {
     /// Holds the preview button still while a choice is applied.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Turns the preview button off and says why, for while a listen together session drives
+    /// playback and everything played here would be the room's.
+    pub fn previews_off(mut self, off: bool) -> Self {
+        self.previews_off = off;
         self
     }
 }
@@ -99,6 +108,7 @@ impl RenderOnce for CandidateLine {
             preview,
             action,
             disabled,
+            previews_off,
         } = self;
         let overrides = std::mem::take(base.style());
         let spoken = candidate.song.spoken();
@@ -132,7 +142,10 @@ impl RenderOnce for CandidateLine {
                 true => cx.theme().primary,
                 false => cx.theme().muted_foreground,
             })
-            .disabled(disabled)
+            .disabled(disabled || previews_off)
+            .when(previews_off, |button| {
+                button.reason(t!("import-review-preview-together"))
+            })
             .on_click(move |_, window, cx| preview(&track, window, cx))
         });
 

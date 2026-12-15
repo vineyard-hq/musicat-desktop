@@ -96,6 +96,7 @@ pub struct ReviewHandlers {
     pub(super) use_alternative: Option<Choose>,
     pub(super) skip: Option<Act>,
     pub(super) preview: Option<Listen>,
+    pub(super) previews_off: bool,
     pub(super) retry: Option<Again>,
     pub(super) reveal: Option<Reveal>,
 }
@@ -203,6 +204,13 @@ impl ReviewHandlers {
         handler: impl Fn(&TrackId, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.preview = Some(Rc::new(handler));
+        self
+    }
+
+    /// Keeps the preview buttons in place but off, with the reason on hover and for screen
+    /// readers, while a listen together session drives playback and previews are not offered.
+    pub fn previews_off(mut self, off: bool) -> Self {
+        self.previews_off = off;
         self
     }
 }

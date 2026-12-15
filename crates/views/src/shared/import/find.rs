@@ -152,6 +152,7 @@ impl RenderOnce for FindAnother {
                 .child(
                     CandidateLine::new(line, candidate)
                         .preview(handlers.preview.clone())
+                        .previews_off(handlers.previews_off)
                         .disabled(entry.busy)
                         .action(
                             Button::new(use_id)

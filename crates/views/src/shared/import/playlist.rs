@@ -106,6 +106,8 @@ impl RenderOnce for PlaylistReview {
         let (imports, playback) = (musicat.imports.clone(), musicat.playback.clone());
         // a paused preview still shows Stop, since it is still the song the preview holds
         let previewing = playback.read(cx).previewing().cloned();
+        // a listen together room hears everything played here, so previews are off meanwhile
+        let together = playback.read(cx).together();
         let held = imports.read(cx);
         let unresolved = held.unresolved(&playlist);
         let unnamed = held.unavailable_unnamed(&playlist);
@@ -122,6 +124,7 @@ impl RenderOnce for PlaylistReview {
             .when(!entries.is_empty() || unnamed > 0 || repeats > 0, |this| {
                 let mut handlers = handlers(&imports, &playback, &playlist, keys);
                 handlers.reveal = reveal;
+                let handlers = handlers.previews_off(together);
                 this.child(
                     ImportReview::new(id, Rc::new(entries))
                         .unavailable(unnamed)

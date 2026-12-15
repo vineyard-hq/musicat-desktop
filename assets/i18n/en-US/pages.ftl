@@ -425,6 +425,7 @@ import-review-use = Use
 import-review-use-named = Use { $song }
 import-review-preview = Preview
 import-review-preview-named = Preview { $song }
+import-review-preview-together = Previews are off while listening together
 import-review-stop-preview = Stop preview
 import-review-stop-preview-named = Stop the preview of { $song }
 import-review-others = Other matches
