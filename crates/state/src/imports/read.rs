@@ -200,7 +200,7 @@ pub(super) async fn preview(named: Named, reach: &Reach) -> Result<(SourceRef, P
             named,
         } => {
             let card = source.preview(&named).await.map_err(problem)?;
-            Ok((named, card))
+            Ok((named, outside(card)))
         }
         Named::Follow { source, link } => {
             // a host that could not be reached says nothing about where the link leads; a link
@@ -225,7 +225,7 @@ pub(super) async fn preview(named: Named, reach: &Reach) -> Result<(SourceRef, P
                 })
                 .ok_or(missing)?;
             let card = source.preview(&named).await.map_err(problem)?;
-            Ok((named, card))
+            Ok((named, outside(card)))
         }
         Named::Ref {
             source: None,
@@ -259,7 +259,10 @@ pub(super) async fn retrieve(
             entries: retrieved
                 .entries
                 .into_iter()
-                .map(|recording| (recording, None))
+                .map(|mut recording| {
+                    recording.artwork = web(recording.artwork);
+                    (recording, None)
+                })
                 .collect(),
         });
     }
@@ -559,6 +562,25 @@ pub(super) fn retrieve_error(error: anyhow::Error) -> RetrieveError {
     }
 }
 
+/// A card read from a service the app does not play, with only artwork on the web kept.
+fn outside(card: Preview) -> Preview {
+    Preview {
+        artwork: web(card.artwork),
+        ..card
+    }
+}
+
+/// Artwork named by a service the app does not play, kept only when it is on the web, since
+/// the cover drawer reads a `file://` address from the disk.
+fn web(artwork: Option<String>) -> Option<String> {
+    artwork.filter(|url| {
+        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+        scheme.is_some_and(|scheme| {
+            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -568,6 +590,16 @@ mod tests {
     use reqwest::Url;
 
     use super::*;
+
+    #[test]
+    fn only_artwork_on_the_web_is_kept_from_an_outside_service() {
+        let kept = |url: &str| web(Some(url.to_owned())).is_some();
+        assert!(kept("https://i.scdn.co/image/ab67"));
+        assert!(kept("HTTP://example.com/a.jpg"));
+        assert!(!kept("file:///etc/passwd"));
+        assert!(!kept("/home/someone/cover.png"));
+        assert!(!kept("C:\\cover.png"));
+    }
 
     #[test]
     fn an_unknown_read_error_is_tried_again_rather_than_called_unavailable() {
