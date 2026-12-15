@@ -145,8 +145,11 @@ impl RenderOnce for ReviewRow {
             })
         };
         let find_focus = focus("find-focus", find_focus, true);
+        let find_focus_held = find_focus.clone();
         let row_focus = focus("row-focus", row_focus, false);
         let pair_focus = focus("pair-focus", None, false);
+        let accept_focus = focus("accept-focus", None, true);
+        let skip_focus = focus("skip-focus", None, true);
         let layout = Layout::of(Chrome::room(window, cx));
         // whether Find another is open, and how many times it has opened, which names each
         // opening afresh so it starts again from the matcher's songs and the first words
@@ -205,6 +208,7 @@ impl RenderOnce for ReviewRow {
                 .reachable()
                 .label(t!("import-review-accept"))
                 .name(t!("import-review-accept-named", song = name.as_ref()))
+                .focus(&accept_focus)
                 .disabled(busy || accept.is_none())
                 .on_click(move |_, window, cx| {
                     if let Some(accept) = &accept {
@@ -250,6 +254,7 @@ impl RenderOnce for ReviewRow {
                 .reachable()
                 .label(t!("import-review-skip"))
                 .name(t!("import-review-skip-named", song = spoken.as_ref()))
+                .focus(&skip_focus)
                 .disabled(busy || skip.is_none())
                 .on_click(move |_, window, cx| {
                     if let Some(skip) = &skip {
@@ -373,6 +378,12 @@ impl RenderOnce for ReviewRow {
                 })
         });
 
+        // the row's controls in order, each with whether it can be pressed now
+        let controls = [
+            (accept_focus, !busy && proposed && handlers.accept.is_some()),
+            (find_focus_held, !busy),
+            (skip_focus, !busy && handlers.skip.is_some()),
+        ];
         let mut row = base
             .keeps_in_view(named("row-spot"), &row_focus, None, window, cx)
             .id(id.clone())
@@ -380,12 +391,18 @@ impl RenderOnce for ReviewRow {
             .aria_label(t!("import-review-entry", song = spoken.as_ref()))
             .set_index(place)
             .key_context(input::REVIEW_ROW_CONTEXT)
-            // Enter on the row itself steps into its first control, Accept or Find another
+            // Enter on the row itself steps into its first control that can be pressed, and
+            // leaves the focus on the row while none can
             .on_action({
                 let row_focus = row_focus.clone();
-                move |_: &Activate, window, cx| match row_focus.is_focused(window) {
-                    true => window.focus_next(cx),
-                    false => cx.propagate(),
+                move |_: &Activate, window, cx| {
+                    if !row_focus.is_focused(window) {
+                        cx.propagate();
+                        return;
+                    }
+                    if let Some(control) = first_enabled(&controls) {
+                        window.focus(control, cx);
+                    }
                 }
             })
             .flex()
@@ -412,4 +429,31 @@ pub(super) fn from(source: SourceKind) -> gpui::SharedString {
         SourceKind::Csv | SourceKind::M3u => "file",
     };
     t!("import-review-from", source = source)
+}
+
+/// The first of a row's `controls` that can be pressed now, each given with whether it can.
+fn first_enabled<T>(controls: &[(T, bool)]) -> Option<&T> {
+    controls
+        .iter()
+        .find(|(_, enabled)| *enabled)
+        .map(|(focus, _)| focus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_on_a_row_steps_into_its_first_control_that_can_be_pressed() {
+        // Accept, Find another and Skip, with nothing proposed to accept
+        assert_eq!(
+            first_enabled(&[("accept", false), ("find", true), ("skip", true)]),
+            Some(&"find")
+        );
+        // a busy row has nothing to press, so the focus stays on the row
+        assert_eq!(
+            first_enabled(&[("accept", false), ("find", false), ("skip", false)]),
+            None
+        );
+    }
 }
