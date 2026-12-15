@@ -284,13 +284,13 @@ impl Deezer {
         let album: Album = self
             .fetch_until(&format!("/album/{id}"), Some(stop))
             .await?;
-        let (rows, _, short) = self.rows(&format!("/album/{id}/tracks"), stop).await?;
+        let (rows, total, short) = self.rows(&format!("/album/{id}/tracks"), stop).await?;
         let entries: Vec<_> = rows
             .into_iter()
             .enumerate()
             .map(|(at, row)| recording(at, row, Some(&album)))
             .collect();
-        let expected = Some(album.nb_tracks);
+        let expected = Some(total.unwrap_or(album.nb_tracks).max(album.nb_tracks));
         Ok(Retrieved {
             completeness: read::completeness(
                 entries.len(),
@@ -414,8 +414,13 @@ impl Details for Deezer {
 
 /// Fills what `recording`, a list row, leaves out from `found`, the same song's own lookup:
 /// both are Deezer's word, so the lookup's credits, which tell guests apart, take the row's
-/// place. Answers whether anything was added.
+/// place. A lookup that answered with another song adds nothing, since its ISRC would match the
+/// wrong recording. Answers whether anything was added.
 fn fill(recording: &mut SourceRecording, found: SourceRecording) -> bool {
+    if found.id != recording.id {
+        log::warn!("import: deezer answered a song lookup with another song");
+        return false;
+    }
     let before = (
         recording.isrc.clone(),
         recording.artists.clone(),
@@ -907,6 +912,10 @@ mod tests {
         row.isrc = None;
         let detail = parse::<Row>(&fixture("track.json")).ok().unwrap();
         let found = recording(0, detail, None);
+        // the lookup of another song is never merged into this one
+        assert_ne!(row.id, found.id);
+        assert!(!fill(&mut row.clone(), found.clone()));
+        row.id.clone_from(&found.id);
         let album_name = row.album.clone();
         assert!(fill(&mut row, found.clone()));
         assert_eq!(row.position, 3);
