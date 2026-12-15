@@ -82,12 +82,14 @@ impl RenderOnce for FinePrint {
                                 .id(id)
                                 .role(Role::Label)
                                 .aria_value(SharedString::from(format!("{name}: {value}")))
+                                // a fact that fits keeps to one line, and one wider than
+                                // the page, as a long list of languages, wraps its value
                                 .flex()
-                                .flex_none()
+                                .min_w_0()
                                 .items_baseline()
                                 .gap_1p5()
-                                .child(name)
-                                .child(div().text_color(theme.foreground).child(value))
+                                .child(div().flex_none().child(name))
+                                .child(div().min_w_0().text_color(theme.foreground).child(value))
                         }))
                         .children(
                             self.notice

@@ -21,8 +21,9 @@ use crate::shared::shelved::routed;
 pub(crate) struct Yours {
     /// How many plays the history holds, and the Unix time of the last.
     plays: Option<(usize, i64)>,
-    /// The Unix time the listener liked the song, where their library tells it.
-    liked: Option<i64>,
+    /// Whether the listener liked the song, with the Unix time they did where their library
+    /// tells it. A service that keeps no day for a favorite still has it liked.
+    liked: Option<Option<i64>>,
     /// Whether the song is downloaded.
     downloaded: bool,
     /// The listener's playlists that hold the song, each as the link that opens it.
@@ -35,13 +36,14 @@ impl Yours {
     pub(crate) fn of(id: &TrackId, plays: Option<(usize, i64)>, cx: &App) -> Option<Self> {
         let library = Musicat::global(cx).library.read(cx);
         // the day the tables show under Date liked, else the one the favorite row keeps
-        let liked = library
+        let day = library
             .track_liked_at(id)
             .or_else(|| library.track_saved_at(id));
+        let liked = liked(library.saved(id), day);
         let downloaded = id.provider().is_some_and(|id| state::downloaded(id, cx));
-        let playlists: Vec<InlineLink> = Shelf::of_track(id)
-            .map(|shelf| library.state(shelf).playlists())
-            .unwrap_or_default()
+        let playlists: Vec<InlineLink> = library
+            .state(playlist_shelf(id))
+            .playlists()
             .iter()
             .filter(|playlist| library.holds(&playlist.id, id) == Some(true))
             .map(|playlist| InlineLink::new(playlist.name.clone(), Some(playlist.id.text().into())))
@@ -103,11 +105,14 @@ impl RenderOnce for Yours {
             )
         });
         let liked = self.liked.map(|at| {
-            let date = stamp(Some(at));
-            fact("icons/heart.svg").child(lines().child(said(
-                "song-yours-liked",
-                t!("song-yours-liked", date = date.as_ref()),
-            )))
+            let said_liked = match at {
+                Some(at) => {
+                    let date = stamp(Some(at));
+                    t!("song-yours-liked", date = date.as_ref())
+                }
+                None => t!("song-yours-liked-undated"),
+            };
+            fact("icons/heart.svg").child(lines().child(said("song-yours-liked", said_liked)))
         });
         let playlists = (!self.playlists.is_empty()).then(|| {
             let count = self.playlists.len();
@@ -166,5 +171,41 @@ impl RenderOnce for Yours {
                     .children(playlists)
                     .children(downloaded),
             )
+    }
+}
+
+/// Whether a song is liked, as a favorite `saved` or one with a `day` it was liked, with that
+/// day when known. A favorite the service keeps no day for is liked all the same.
+fn liked(saved: bool, day: Option<i64>) -> Option<Option<i64>> {
+    (saved || day.is_some()).then_some(day)
+}
+
+/// The shelf whose playlists may hold the song `id`. An outside song sits on no shelf, yet the
+/// account's playlists can take one, while a local playlist never does. Which of them hold it
+/// is read from the playlists the library already keeps, so the account is never asked.
+fn playlist_shelf(id: &TrackId) -> Shelf {
+    Shelf::of_track(id).unwrap_or(Shelf::Streaming)
+}
+
+#[cfg(test)]
+mod tests {
+    use music::TrackId;
+    use state::Shelf;
+
+    use super::{liked, playlist_shelf};
+
+    #[test]
+    fn a_favorite_without_a_day_is_still_liked() {
+        assert_eq!(liked(true, None), Some(None));
+        assert_eq!(liked(true, Some(1_700_000_000)), Some(Some(1_700_000_000)));
+        assert_eq!(liked(false, None), None);
+    }
+
+    #[test]
+    fn an_outside_song_is_looked_for_in_the_accounts_playlists() {
+        let outside = TrackId::outside(music::SOUNDCLOUD, "42");
+        assert_eq!(playlist_shelf(&outside), Shelf::Streaming);
+        let file = TrackId::Local("song.flac".into());
+        assert_eq!(playlist_shelf(&file), Shelf::Local);
     }
 }

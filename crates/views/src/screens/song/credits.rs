@@ -93,12 +93,15 @@ impl Credits {
                 .push(i18n::lookup(section_key(row.section), None).to_string());
         }
         let rows = whole(rows);
-        // one performer and nothing else they did only repeats the hero
-        let repeats = matches!(
-            rows.as_slice(),
-            [row] if row.section == CreditSection::Performance && row.roles.len() <= 1
-        );
-        if rows.is_empty() || repeats {
+        // one performer credited only as the artist repeats the hero, while a role of their
+        // own, such as the guitar they played, is worth its row
+        let plain = [
+            role_label("Main artist"),
+            role_label("Performer"),
+            t!("song-performed-by").to_string(),
+            i18n::lookup(section_key(CreditSection::Performance), None).to_string(),
+        ];
+        if rows.is_empty() || repeats_hero(&rows, &plain) {
             return None;
         }
         let portraits = detail.portraits();
@@ -143,6 +146,10 @@ impl RenderOnce for Credits {
         };
         let mut index = 0;
         let mut groups = Vec::new();
+        let size = match long && !expanded {
+            true => ROWS,
+            false => total,
+        };
         for (at, group) in self.groups.into_iter().enumerate() {
             if left == 0 {
                 break;
@@ -163,7 +170,7 @@ impl RenderOnce for Credits {
                 .child(ui::ClippedText::new("roles", roles.clone()));
             let rows = group.people.into_iter().take(shown).map(|person| {
                 index += 1;
-                credit_row(index, person, &roles, cx)
+                credit_row(index, size, person, &roles, cx)
             });
             groups.push(
                 div()
@@ -207,16 +214,25 @@ impl RenderOnce for Credits {
     }
 }
 
-/// The row of `person`, credited with `roles`, which opens their page when they have one.
-/// `index` keys the row and must differ for every row of the credits.
-fn credit_row(index: usize, person: Person, roles: &SharedString, cx: &App) -> AnyElement {
+/// The row of `person`, credited with `roles`, which opens their page when they have one. The
+/// row is keyed by who it credits, so it keeps its id when another song lists people in another
+/// order, and `index` of `size` only tells screen readers where it stands.
+fn credit_row(
+    index: usize,
+    size: usize,
+    person: Person,
+    roles: &SharedString,
+    cx: &App,
+) -> AnyElement {
     let thumb = cx.theme().metrics.thumb;
     let Person { name, id, portrait } = person;
     let avatar = match portrait {
         Some(portrait) => Avatar::new(Some(portrait)).size(thumb).into_any_element(),
         None => Initials::new(name.clone(), thumb).into_any_element(),
     };
-    let row = person_row(("song-credit", index), cx)
+    let row = person_row(credit_key(id.as_ref(), &name), cx)
+        .aria_position_in_set(index)
+        .aria_size_of_set(size)
         // A row with a page takes the link role from `Link` and is named by its label. One
         // without stays a label, which AccessKit names by its value. The roles follow as the
         // description.
@@ -244,6 +260,27 @@ fn credit_row(index: usize, person: Person, roles: &SharedString, cx: &App) -> A
         ),
         None => row.into_any_element(),
     }
+}
+
+/// The id of the row crediting the person `id` or, for someone without a page, `name`. `whole`
+/// lists each person once, by id or else by name regardless of case, so the key is unique among
+/// the rows.
+fn credit_key(id: Option<&ItemId>, name: &str) -> ElementId {
+    let key = match id {
+        Some(id) => format!("song-credit-id-{id}"),
+        None => format!("song-credit-name-{}", name.to_ascii_lowercase()),
+    };
+    ElementId::Name(key.into())
+}
+
+/// Whether `rows` credit only one performer and nothing they did beyond being the artist, each
+/// of their roles one of the `plain` labels, which only repeats the artist the hero names.
+fn repeats_hero(rows: &[CreditRow], plain: &[String]) -> bool {
+    matches!(
+        rows,
+        [row] if row.section == CreditSection::Performance
+            && row.roles.iter().all(|role| plain.contains(role))
+    )
 }
 
 /// One person in the credits, with the roles they hold: in one section as `credit_rows` reads
@@ -384,7 +421,7 @@ fn role_label(role: &str) -> String {
 mod tests {
     use music::{CreditSection, ItemId};
 
-    use super::{CreditRow, whole};
+    use super::{CreditRow, credit_key, repeats_hero, whole};
 
     fn row(section: CreditSection, name: &str, role: &str, id: Option<&str>) -> CreditRow {
         CreditRow {
@@ -418,5 +455,32 @@ mod tests {
                 ("Bo", "Producer".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_solo_artist_keeps_the_instrument_they_played() {
+        let plain = ["Main artist".to_owned(), "Performer".to_owned()];
+        let artist = [row(CreditSection::Performance, "Ada", "Main artist", None)];
+        assert!(repeats_hero(&artist, &plain));
+        let guitar = [row(CreditSection::Performance, "Ada", "Guitar", None)];
+        assert!(!repeats_hero(&guitar, &plain));
+        let writer = [row(CreditSection::Writing, "Ada", "Writer", None)];
+        assert!(!repeats_hero(&writer, &plain));
+    }
+
+    #[test]
+    fn a_credit_row_is_keyed_by_who_it_credits() {
+        let ada = ItemId::provider("ada");
+        assert_eq!(
+            credit_key(Some(&ada), "Ada"),
+            credit_key(Some(&ada), "Ada Lovelace")
+        );
+        assert_ne!(
+            credit_key(Some(&ada), "Ada"),
+            credit_key(Some(&ItemId::provider("bo")), "Ada")
+        );
+        // someone without a page is the same person in any case, as `whole` joins them
+        assert_eq!(credit_key(None, "Bo"), credit_key(None, "bo"));
+        assert_ne!(credit_key(None, "Bo"), credit_key(None, "Ada"));
     }
 }

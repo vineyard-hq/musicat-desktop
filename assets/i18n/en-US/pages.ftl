@@ -222,6 +222,7 @@ song-yours-plays = { $count ->
    *[other] Played { $count } times
 }
 song-yours-liked = Liked on { $date }
+song-yours-liked-undated = Liked
 song-yours-playlists = { $count ->
     [one] In your playlist
    *[other] In your playlists
@@ -234,6 +235,8 @@ song-streams-count = { $count ->
 }
 song-position = Position
 song-label = Label
+song-disc-track = Disc { $disc }, track { $track }
+song-track = Track { $track }
 song-credits = Credits
 song-performed-by = Performed by
 song-credits-performance = Performers

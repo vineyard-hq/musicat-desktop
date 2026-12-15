@@ -575,8 +575,9 @@ impl SongView {
     }
 
     /// The small print that closes the page: what kind of song it is, and its label, tempo,
-    /// language, ISRC and copyright where the provider gave them.
-    fn fine_print(&self, track: &Track, cx: &Context<Self>) -> FinePrint {
+    /// language, ISRC and copyright where the provider gave them. Its disc and track stand
+    /// there too when the album's rows above cannot tell them, `listed` saying whether they show.
+    fn fine_print(&self, track: &Track, listed: bool, cx: &Context<Self>) -> FinePrint {
         let detail = self.detail.read(cx);
         let album = detail.album();
         let meta = &track.meta;
@@ -610,6 +611,10 @@ impl SongView {
         let notice = album
             .and_then(|album| album.album.copyright_lines().first().copied())
             .map(copyright_notice);
+        let number = position(track, &self.album, listed).map(|(disc, number)| match disc {
+            Some(disc) => t!("song-disc-track", disc = disc, track = number),
+            None => t!("song-track", track = number),
+        });
 
         FinePrint::new()
             .chips(chips)
@@ -625,6 +630,7 @@ impl SongView {
                 meta.bpm
                     .map(|bpm| t!("unit-bpm", value = f64::from(bpm.round()))),
             )
+            .fact("song-fact-position", t!("song-position"), number)
             .fact("song-fact-language", t!("song-language"), languages)
             .fact(
                 "song-fact-isrc",
@@ -811,6 +817,7 @@ impl Render for SongView {
                     .when_some(track, |page, track| {
                         let detail = self.detail.read(cx);
                         let place = self.place(&track, cx);
+                        let listed = place.is_some();
                         let rail = Rail::new([
                             Credits::of(detail).map(IntoElement::into_any_element),
                             track
@@ -847,7 +854,7 @@ impl Render for SongView {
                         .into_iter()
                         .flatten()
                         .collect();
-                        let fine_print = self.fine_print(&track, cx);
+                        let fine_print = self.fine_print(&track, listed, cx);
                         let actions = self.actions(&track, window, cx);
                         page.child(self.stage(&track, actions, cx)).child(
                             div()
@@ -960,6 +967,20 @@ fn local_reveal_path(track: &Track) -> Option<&Path> {
     track.id.as_ref()?.local()
 }
 
+/// The disc and track number of `track` on its album of `album`, for a page whose album rows
+/// cannot tell them: none are `listed`, or the album spans discs, which the rows do not number.
+/// The disc is `None` on an album of one disc, and nothing is told for a song without a number.
+fn position(track: &Track, album: &[Track], listed: bool) -> Option<(Option<u32>, u32)> {
+    if track.track_number == 0 {
+        return None;
+    }
+    let discs = track.disc_number > 1 || album.iter().any(|song| song.disc_number > 1);
+    if listed && !discs {
+        return None;
+    }
+    Some((discs.then(|| track.disc_number.max(1)), track.track_number))
+}
+
 /// Whether the song page's About the artist card has anything to show: the provider keeps
 /// biographies, or the artist profile already carries one.
 fn show_song_artist_profile(has_bios: bool, artist: &ArtistProfile) -> bool {
@@ -1057,5 +1078,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(album_link_info(None, &blank), None);
+    }
+
+    #[test]
+    fn a_song_keeps_its_disc_and_track_where_the_album_rows_cannot_tell_them() {
+        let song = |disc, number| Track {
+            disc_number: disc,
+            track_number: number,
+            ..Default::default()
+        };
+        let one_disc = [song(1, 1), song(1, 2)];
+        let two_discs = [song(1, 1), song(2, 1)];
+
+        // the rows of an album of one disc number the song already
+        assert_eq!(position(&one_disc[1], &one_disc, true), None);
+        // the rows do not tell the first song of the second disc from the first of the first
+        assert_eq!(
+            position(&two_discs[0], &two_discs, true),
+            Some((Some(1), 1))
+        );
+        assert_eq!(
+            position(&two_discs[1], &two_discs, true),
+            Some((Some(2), 1))
+        );
+        // a single, or a song whose album shows no rows, tells its place in the facts
+        assert_eq!(position(&song(1, 1), &[], false), Some((None, 1)));
+        assert_eq!(position(&song(2, 3), &[], false), Some((Some(2), 3)));
+        assert_eq!(position(&song(0, 0), &[], false), None);
     }
 }
