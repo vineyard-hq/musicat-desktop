@@ -32,6 +32,17 @@ pub(super) trait KeepsInView: Sized {
         window: &mut Window,
         cx: &mut App,
     ) -> Self;
+
+    /// Like [`Self::keeps_in_view`], but shows the part only when `focus` itself takes the
+    /// focus, not a control inside it, as a review row does when Up and Down reach it.
+    fn keeps_self_in_view(
+        self,
+        key: ElementId,
+        focus: &FocusHandle,
+        reveal: Option<&Reveal>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self;
 }
 
 impl KeepsInView for Div {
@@ -43,35 +54,58 @@ impl KeepsInView for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let tracked = self.track_focus(focus);
-        let Some(reveal) = reveal.cloned() else {
-            return tracked;
-        };
-        let spot = window
-            .use_keyed_state(key, cx, |_, _| Spot {
-                held: Rc::new(Cell::new(false)),
-                due: Rc::new(Cell::new(false)),
-            })
-            .read(cx)
-            .clone();
         let holds = focus.contains_focused(window, cx);
-        if holds && !spot.held.get() {
-            spot.due.set(true);
-        }
-        spot.held.set(holds);
-        let due = spot.due;
-        tracked.relative().child(
-            canvas(
-                move |bounds, window, _| {
-                    if due.replace(false) {
-                        let reveal = reveal.clone();
-                        window.on_next_frame(move |window, cx| reveal(bounds, window, cx));
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        )
+        watch(self.track_focus(focus), key, holds, reveal, window, cx)
     }
+
+    fn keeps_self_in_view(
+        self,
+        key: ElementId,
+        focus: &FocusHandle,
+        reveal: Option<&Reveal>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let holds = focus.is_focused(window);
+        watch(self.track_focus(focus), key, holds, reveal, window, cx)
+    }
+}
+
+/// Asks `reveal` to show `tracked` on the first frame it is laid out after `holds` turned true.
+fn watch(
+    tracked: Div,
+    key: ElementId,
+    holds: bool,
+    reveal: Option<&Reveal>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let Some(reveal) = reveal.cloned() else {
+        return tracked;
+    };
+    let spot = window
+        .use_keyed_state(key, cx, |_, _| Spot {
+            held: Rc::new(Cell::new(false)),
+            due: Rc::new(Cell::new(false)),
+        })
+        .read(cx)
+        .clone();
+    if holds && !spot.held.get() {
+        spot.due.set(true);
+    }
+    spot.held.set(holds);
+    let due = spot.due;
+    tracked.relative().child(
+        canvas(
+            move |bounds, window, _| {
+                if due.replace(false) {
+                    let reveal = reveal.clone();
+                    window.on_next_frame(move |window, cx| reveal(bounds, window, cx));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    )
 }

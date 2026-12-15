@@ -385,7 +385,14 @@ impl RenderOnce for ReviewRow {
             (skip_focus, !busy && handlers.skip.is_some()),
         ];
         let mut row = base
-            .keeps_in_view(named("row-spot"), &row_focus, None, window, cx)
+            // Up and Down move the focus onto the row itself, which then scrolls into view
+            .keeps_self_in_view(
+                named("row-spot"),
+                &row_focus,
+                handlers.reveal.as_ref(),
+                window,
+                cx,
+            )
             .id(id.clone())
             .role(Role::ListItem)
             .aria_label(t!("import-review-entry", song = spoken.as_ref()))
