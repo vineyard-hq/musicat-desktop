@@ -417,6 +417,10 @@ pub struct Imports {
     /// The saves of jobs nothing waits on, one after another in the order they were asked for.
     /// It outlives a sign-out, so a stop is never lost to one.
     keep_task: Option<Task<()>>,
+    /// The Stops pressed whose save has not reached the disk yet, by account and job, saved
+    /// again as the app quits, so an exit while one waits behind earlier saves never lets the
+    /// job carry on as ordinary work at the next start.
+    unkept_stops: Vec<(store::Admitted, String)>,
     /// The songs a playlist's page offers for review, and the choices being applied to them.
     review: review::Review,
     /// The loading toast each import posted as it started, by batch, which the end of its last
@@ -456,6 +460,24 @@ impl Imports {
             }
         })
         .detach();
+        cx.on_app_quit(|this, _| {
+            let (database, stops) = (
+                this.database.clone(),
+                std::mem::take(&mut this.unkept_stops),
+            );
+            let saved = this.io.spawn_blocking(move || {
+                for (scope, id) in &stops {
+                    store::ask_stop(&database, scope, id)?;
+                }
+                Ok(())
+            });
+            async move {
+                if let Err(error) = join(saved).await {
+                    log::warn!("imports: cannot keep that an import was stopped: {error:#}");
+                }
+            }
+        })
+        .detach();
         let mut imports = Self {
             session,
             library,
@@ -480,6 +502,7 @@ impl Imports {
             retry_task: None,
             revisit_task: None,
             keep_task: None,
+            unkept_stops: Vec::new(),
             review: review::Review::default(),
             toasts: HashMap::new(),
             queued_toasts: HashSet::new(),
@@ -1416,14 +1439,24 @@ impl Imports {
             return;
         };
         let (database, io) = (self.database.clone(), self.io.clone());
+        self.unkept_stops.push((scope.clone(), id.clone()));
         let before = self.keep_task.take();
-        self.keep_task = Some(cx.spawn(async move |_, _| {
+        self.keep_task = Some(cx.spawn(async move |this, cx| {
             if let Some(before) = before {
                 before.await;
             }
+            let unkept = (scope.clone(), id.clone());
             let saved = join(io.spawn_blocking(move || store::ask_stop(&database, &scope, &id)));
-            if let Err(error) = saved.await {
-                log::warn!("imports: cannot keep that an import was stopped: {error:#}");
+            match saved.await {
+                Ok(()) => {
+                    this.update(cx, |this, _| {
+                        this.unkept_stops.retain(|held| *held != unkept)
+                    })
+                    .ok();
+                }
+                Err(error) => {
+                    log::warn!("imports: cannot keep that an import was stopped: {error:#}")
+                }
             }
         }));
     }
