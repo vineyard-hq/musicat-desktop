@@ -609,6 +609,42 @@ mod tests {
         assert_eq!(Mirror::default().moving_on(), None);
     }
 
+    /// The host taking the room off a song held here moves it only with a song the room can
+    /// play. A file on this disk plans nothing and a play of the held song itself moves nothing,
+    /// so the hold stays and the room is still moved on once the held song would have played
+    /// out. A song the room holds, or one it is sent, is a move that ends the hold.
+    #[test]
+    fn only_a_song_the_room_can_play_takes_it_off_a_held_song() {
+        let mirror = room(&[("e2", "x")], &[("e3", "b")]);
+        let taken = Changed {
+            track: true,
+            playback: true,
+            ..Changed::default()
+        };
+        let file = Local {
+            current: Now::of(Some(&TrackId::Local("C:/Music/f.flac".into()))),
+            playing: true,
+            queued: vec![id("x")],
+            context: vec![id("b")],
+            capped: false,
+        };
+        assert_eq!(mirror.plan(&file, taken, 0, found), vec![]);
+
+        let played = Changed {
+            playback: true,
+            ..Changed::default()
+        };
+        let same = mirror.plan(&local("a", &["x"], &["b"]), played, 0, found);
+        assert!(!same.is_empty() && !same.iter().any(Op::moves));
+
+        let queued = mirror.plan(&local("x", &[], &["b"]), taken, 0, found);
+        assert!(queued.iter().any(Op::moves));
+        let fresh = mirror.plan(&local("n", &["x"], &["b"]), taken, 0, found);
+        assert!(fresh.iter().any(Op::moves));
+
+        assert!(mirror.moving_on().is_some_and(|op| op.moves()));
+    }
+
     /// A pause names the entry it is meant for, and says nothing of the queue.
     #[test]
     fn a_pause_is_one_scoped_command() {

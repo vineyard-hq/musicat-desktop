@@ -110,6 +110,14 @@ pub(crate) enum Op {
     },
 }
 
+impl Op {
+    /// Whether this change moves the room off the entry it plays, to another entry or a song
+    /// started anew, rather than play, pause or seek it or edit what follows.
+    pub fn moves(&self) -> bool {
+        matches!(self, Self::Start { .. } | Self::Advance { .. })
+    }
+}
+
 /// What the server tells the client.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

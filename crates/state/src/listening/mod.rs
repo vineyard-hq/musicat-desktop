@@ -160,7 +160,7 @@ impl Mark {
 
 /// Local playback as last shared with or aligned to the session, so the next position tick
 /// knows whether the listener changed anything worth publishing.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PublishBaseline {
     mark: Option<Mark>,
     /// `Playback::seeks` when playback was last shared or brought in step.
@@ -1619,11 +1619,22 @@ impl Listening {
         {
             return;
         }
-        if self.link.is_none() || self.notice_failure(cx) || !self.keep_hold(cx) {
+        if self.link.is_none() || self.notice_failure(cx) {
             return;
         }
+        let taking_over = match self.keep_hold(cx) {
+            HoldGate::Free => None,
+            HoldGate::Held => return,
+            HoldGate::TakeOver(song) => Some(song),
+        };
         self.trim_overflow(cx);
         let mark = self.mark(cx);
+        // the host taking over is told apart from the held song, so whatever plays here goes out
+        // as a move off it. That is made on a copy, kept only once the room is moved off.
+        let mut baseline = self.baseline.clone();
+        if let Some(song) = &taking_over {
+            baseline.moved_off(song.clone());
+        }
         let (seeks, ends, loading, position) = {
             let playback = self.playback.read(cx);
             (
@@ -1634,10 +1645,10 @@ impl Listening {
             )
         };
         let announces = self.room.as_ref().is_some_and(Room::announces);
-        let Some(changed) = self
-            .baseline
-            .changes(&mark, seeks, ends, loading, announces)
-        else {
+        let Some(changed) = baseline.changes(&mark, seeks, ends, loading, announces) else {
+            if taking_over.is_some() {
+                self.hold_where(mark);
+            }
             return;
         };
         // nothing plays while the track loads here, so the others load it paused and play once
@@ -1667,14 +1678,27 @@ impl Listening {
             "listening: {changed:?} here, {} changes for the room",
             ops.len()
         );
+        // only a move of the room ends the hold: a file on this disk or a station plays here
+        // alone, and the room stays on the held song, which this app still moves on once it
+        // would have played out. Nothing goes out, so a song queued meanwhile still waits.
+        if let Some(song) = &taking_over
+            && !ops.iter().any(Op::moves)
+        {
+            log::info!("listening: the host played something the session cannot, still on {song}");
+            return self.hold_where(mark);
+        }
         // a batch the link refused never went out: the baseline stays as it was, so the edits
         // are still told apart from it and go out on the room once the seat is back
         if !self.send(ops, cx) {
             return;
         }
+        if let Some(song) = taking_over {
+            log::info!("listening: the host moved the session off {song}, which cannot play here");
+            self.held = None;
+        }
         let entries = self.mirror.queued_entries();
-        self.baseline
-            .published(mark, seeks, ends, starting, entries);
+        baseline.published(mark, seeks, ends, starting, entries);
+        self.baseline = baseline;
     }
 
     /// Sends `ops` to the room as commands, each answered on its own. Answers `false` when the
@@ -1762,29 +1786,31 @@ impl Listening {
 
     /// Keeps playback here held while the session plays a song that cannot play here, and
     /// answers whether what the listener changed may go to the session. Only the host may move
-    /// the session off such a song, by playing or picking anything here, which then plays for
-    /// everyone, with any song queued meanwhile. Anyone else is held again, so no member takes
+    /// the session off such a song, by playing or picking a song here the room can play, which
+    /// then plays for everyone, with any song queued meanwhile. Anyone else is held again, so no member takes
     /// the others off a song they have. A queue edit alone waits for the session to move on.
-    fn keep_hold(&mut self, cx: &mut Context<Self>) -> bool {
+    fn keep_hold(&mut self, cx: &mut Context<Self>) -> HoldGate {
         let Some(held) = &self.held else {
-            return true;
+            return HoldGate::Free;
         };
         let hosting = self.room.as_ref().is_some_and(Room::hosting);
         let song = held.song.clone();
         match on_hold(&held.mark, &self.mark(cx), hosting) {
-            OnHold::Unchanged => false,
+            OnHold::Unchanged => HoldGate::Held,
             OnHold::Again => {
                 self.stay_on(song, cx);
-                false
+                HoldGate::Held
             }
-            OnHold::TakenOver => {
-                log::info!(
-                    "listening: the host moved the session off {song}, which cannot play here"
-                );
-                self.held = None;
-                self.baseline.moved_off(song);
-                true
-            }
+            OnHold::TakenOver => HoldGate::TakeOver(song),
+        }
+    }
+
+    /// Keeps the hold after the host played something the room cannot be moved to, taking
+    /// `mark` as where playback here stands for it, so it is not looked at again until the host
+    /// changes something else.
+    fn hold_where(&mut self, mark: Mark) {
+        if let Some(held) = self.held.as_mut() {
+            held.mark = mark;
         }
     }
 
@@ -2300,6 +2326,17 @@ fn held_for(
         (_, Some(held)) => Some(held.clone()),
         _ => None,
     }
+}
+
+/// Whether what the listener changed here may go to the session while playback here may be held.
+enum HoldGate {
+    /// Nothing is held: changes go out as usual.
+    Free,
+    /// Playback here is held, and nothing goes out.
+    Held,
+    /// The host played or picked something while held for this song. The hold ends only once
+    /// that moves the room off it.
+    TakeOver(TrackId),
 }
 
 /// What a look at playback here calls for while it is held for a song that cannot play here.
