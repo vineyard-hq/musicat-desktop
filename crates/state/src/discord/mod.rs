@@ -296,8 +296,11 @@ impl Discord {
     }
 
     fn publish(&mut self, cx: &mut Context<Self>) {
-        // a preview is no listen, so the status keeps the listener's own track meanwhile
-        if self.playback.read(cx).previewing().is_some() {
+        // a preview is no listen, so the status keeps the listener's own track meanwhile, unless
+        // the listener turned the status off, which takes it down at once
+        if self.playback.read(cx).previewing().is_some()
+            && self.settings.read(cx).discord_presence()
+        {
             return;
         }
         let shown = self.shown(cx);
