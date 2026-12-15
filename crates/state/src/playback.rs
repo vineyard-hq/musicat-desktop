@@ -1155,6 +1155,23 @@ fn deletion_owner_on_queue_empty(
     }
 }
 
+/// Every seek supersedes older previews. Only listener actions are shared with a
+/// listen-together session, or incoming commands would echo back to the sender.
+#[derive(Default)]
+struct SeekHistory {
+    listener: u64,
+    revision: u64,
+}
+
+impl SeekHistory {
+    fn record(&mut self, local_only: bool) {
+        self.revision = self.revision.wrapping_add(1);
+        if !local_only {
+            self.listener += 1;
+        }
+    }
+}
+
 /// Identifies the playback request and current queue occurrence that an automatic advance was
 /// deferred from, so unrelated queue edits or metadata refreshes do not cancel it while a new
 /// playback request or a change to the current occurrence does.
@@ -1404,9 +1421,7 @@ pub struct Playback {
     devices: Option<WeakEntity<Devices>>,
     /// Whether the call being carried out is this app's own doing, which never steers.
     local: bool,
-    /// How many seeks the listener asked for, which a listen-together session watches to share them. Seeks
-    /// made for the session itself, through `locally`, are not counted.
-    seeks: u64,
+    seeks: SeekHistory,
     /// How many tracks played out to their end, which a listen-together session tells apart from the
     /// listener moving on.
     ends: u64,
@@ -1785,7 +1800,7 @@ impl Playback {
             opening: false,
             devices: None,
             local: false,
-            seeks: 0,
+            seeks: SeekHistory::default(),
             starts: 0,
             sleeps: 0,
             ends: 0,
@@ -6165,9 +6180,7 @@ impl Playback {
     /// audio from it. An engine whose seeks interrupt one another takes a newer one at once. A restored track
     /// not yet held by the engine only moves its resume point.
     pub fn seek(&mut self, position: Duration, cx: &mut Context<Self>) {
-        if !self.local {
-            self.seeks += 1;
-        }
+        self.seeks.record(self.local);
         if self.steer_shown(
             |devices, remote, cx| devices.seek_device(&remote.device.id, position, cx),
             cx,
@@ -6300,7 +6313,18 @@ impl Playback {
 
     /// How many seeks the listener asked for since launch.
     pub fn seeks(&self) -> u64 {
-        self.seeks
+        self.seeks.listener
+    }
+
+    /// Changes on listener and incoming seeks, including commands waiting for a load.
+    pub fn seek_revision(&self) -> u64 {
+        self.seeks.revision
+    }
+
+    /// A remote seek waiting for audio must supersede previews as soon as it arrives.
+    pub(crate) fn queue_remote_seek(&mut self, cx: &mut Context<Self>) {
+        self.seeks.record(true);
+        cx.notify();
     }
 
     /// How many tracks played out to their end since launch.
@@ -8574,6 +8598,16 @@ mod tests {
         request_pending_play, resolve_collection_source, seek_target, switched_off,
         unavailable_toast, volume_after,
     };
+
+    #[test]
+    fn incoming_seek_invalidates_previews_without_echoing_to_listeners() {
+        let mut seeks = super::SeekHistory::default();
+        seeks.record(false);
+        let preview = seeks.revision;
+        seeks.record(true);
+        assert_ne!(seeks.revision, preview);
+        assert_eq!(seeks.listener, 1);
+    }
 
     #[test]
     fn cast_play_now_preserves_repeats_and_rejects_overflow_before_replacement() {

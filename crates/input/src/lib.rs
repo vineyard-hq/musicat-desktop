@@ -48,6 +48,8 @@ actions!(
         NextSettingsTab,
         PreviousSettingsTab,
         ToggleFullscreen,
+        ToggleMiniPlayer,
+        RestorePlayer,
         ToggleQueue,
         ToggleLyrics,
         TogglePowerbar,
@@ -87,6 +89,9 @@ pub const CHECKLIST_CONTEXT: &str = "Checklist";
 /// has no use for walk the list the page shows, so what the query narrowed can be picked and
 /// played without the query being left behind.
 pub const FILTER_CONTEXT: &str = "Filter";
+
+/// The floating player owns its close and restore shortcuts only while focused.
+pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
 
 /// Every key binding, in precedence order: GPUI prefers the deepest matching context and,
 /// within one, the binding registered last, so the macOS set at the end overrides the shared one.
@@ -186,6 +191,8 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("tab", SelectNext, menu),
         KeyBinding::new("shift-tab", SelectPrevious, menu),
         KeyBinding::new("enter", Submit, menu),
+        KeyBinding::new("escape", CloseWindow, Some(MINI_PLAYER_CONTEXT)),
+        KeyBinding::new("enter", RestorePlayer, Some(MINI_PLAYER_CONTEXT)),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("down", SelectNext, Some(POWERBAR_CONTEXT)),

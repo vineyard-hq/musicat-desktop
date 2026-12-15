@@ -1050,6 +1050,15 @@ pub struct LyricsLine {
     pub voice: Voice,
 }
 
+/// Overlapping voices can finish in a different order from the displayed words.
+fn last_sung_word(words: Option<&[LyricsWord]>, start: Duration) -> Option<Duration> {
+    words?
+        .iter()
+        .filter(|word| !word.text.trim().is_empty())
+        .map(|word| word.end.max(word.start).max(start))
+        .max()
+}
+
 impl LyricsLine {
     pub fn worded(&self) -> bool {
         self.words.as_ref().is_some_and(|words| !words.is_empty())
@@ -1057,12 +1066,7 @@ impl LyricsLine {
     }
 
     pub fn sung_end(&self) -> Option<Duration> {
-        let primary = self
-            .words
-            .as_ref()
-            .and_then(|words| words.iter().rev().find(|word| !word.text.trim().is_empty()))
-            .map(|word| word.end.max(word.start).max(self.start))
-            .or(self.end);
+        let primary = last_sung_word(self.words.as_deref(), self.start).or(self.end);
         self.secondary
             .iter()
             .filter_map(LyricsLane::sung_end)
@@ -1090,11 +1094,7 @@ impl LyricsLane {
     }
 
     pub fn sung_end(&self) -> Option<Duration> {
-        self.words
-            .as_ref()
-            .and_then(|words| words.iter().rev().find(|word| !word.text.trim().is_empty()))
-            .map(|word| word.end.max(word.start).max(self.start))
-            .or(self.end)
+        last_sung_word(self.words.as_deref(), self.start).or(self.end)
     }
 }
 
@@ -1255,6 +1255,29 @@ pub enum PinOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sung_end_accounts_for_overlapping_voices_and_ignores_blank_words() {
+        let word = |text: &str, start, end| LyricsWord {
+            start: Duration::from_secs(start),
+            end: Duration::from_secs(end),
+            text: text.to_owned(),
+        };
+        let mut line = LyricsLine {
+            words: Some(vec![
+                word("alpha", 8, 10),
+                word("beta", 1, 2),
+                word(" ", 11, 12),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(line.sung_end(), Some(Duration::from_secs(10)));
+        line.secondary.push(LyricsLane {
+            words: Some(vec![word("one", 7, 13), word("two", 8, 9)]),
+            ..Default::default()
+        });
+        assert_eq!(line.sung_end(), Some(Duration::from_secs(13)));
+    }
 
     fn labelled(label: &str, copyrights: &[&str]) -> Album {
         Album {

@@ -75,7 +75,7 @@ pub fn guard_window_close(window: &Window, cx: &App) {
 /// since the tray it was hidden from brings it back.
 #[cfg(target_os = "linux")]
 pub fn hide_to_tray(cx: &mut App) {
-    let Some(window) = cx.windows().first().copied() else {
+    let Some(window) = crate::main_window(cx) else {
         return;
     };
     cx.set_global(HidingToTray);
@@ -100,10 +100,23 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
     cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
 
-    cx.on_window_closed(move |cx, _| {
-        if !cx.windows().is_empty() {
+    cx.on_action(|_: &input::ToggleMiniPlayer, cx| cx.defer(crate::mini_player::toggle));
+    cx.on_action(|_: &input::RestorePlayer, cx| cx.defer(crate::mini_player::restore));
+
+    cx.on_window_closed(move |cx, closed| {
+        if crate::main_window(cx).is_none_or(|main| main.window_id() != closed) {
+            if cx.windows().is_empty() {
+                ui::clear_artwork_cache(cx);
+            }
             return;
         }
+        cx.remove_global::<crate::MainWindow>();
+        // A companion can stay open after the workspace closes into the tray.
+        // The workspace alone owns fullscreen and the display wake lock.
+        Musicat::global(cx).wake.clone().update(cx, |wake, cx| {
+            wake.set_focused(false, cx);
+            wake.set_fullscreen(false, cx);
+        });
         let hiding = cx.has_global::<HidingToTray>();
         if hiding {
             cx.remove_global::<HidingToTray>();
@@ -112,9 +125,10 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
         // the tray is asked only when the window is to hide into it
         let lingers = (hiding || close_to_tray) && lingers(hiding, cx);
         match last_window_action(lingers, hiding, close_to_tray) {
-            // Nothing draws a cover in the tray, so their pixels go until a window opens again.
             LastWindow::HideToTray => {
-                ui::clear_artwork_cache(cx);
+                if cx.windows().is_empty() {
+                    ui::clear_artwork_cache(cx);
+                }
                 crate::dock::show(false);
             }
             LastWindow::Quit => state::Musicat::quit(cx),
@@ -282,6 +296,7 @@ fn menus() -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action(t!("app-close-window"), CloseWindow),
+                MenuItem::action(t!("mini-player-toggle"), input::ToggleMiniPlayer),
                 MenuItem::action(t!("app-minimize"), MinimizeWindow),
                 MenuItem::action(t!("app-zoom"), ZoomWindow),
             ],
@@ -336,7 +351,13 @@ fn change_font_size(
 /// Evaluates an OS close request on a live window, starting the quit drain without removing the
 /// final window when pending playlist removals must finish first.
 fn should_close_window(cx: &mut App) -> bool {
-    let last_window = cx.windows().len() <= 1;
+    // Only the workspace installs the close guard. The mini player never keeps a quit pending.
+    let last_window = cx
+        .windows()
+        .iter()
+        .filter(|window| window.downcast::<views::MiniPlayer>().is_none())
+        .count()
+        <= 1;
     let hiding = cx.has_global::<HidingToTray>();
     let close_to_tray = Musicat::global(cx).settings.read(cx).close_to_tray();
     let check = CloseCheck {

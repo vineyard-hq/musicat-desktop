@@ -1498,7 +1498,8 @@ impl RenderOnce for Artwork {
                 let cache = ArtworkCache::entity(cx);
                 let resource = resource(url);
                 let sampled = sample.map_or(size, |sample| snapped(sample, window));
-                let edge = match wide {
+                // A downsampled blur can use a square thumbnail for a wide backdrop.
+                let edge = match wide && !(soft && sample.is_some()) {
                     true => sample_edge(sampled, window) | WIDE,
                     false => sample_edge(sampled, window),
                 };

@@ -186,6 +186,7 @@ impl ksni::Tray for Item {
             self.checkmark(&shown.shuffle, shown.shuffle_on, Event::Shuffle),
             self.checkmark(&shown.repeat, shown.repeat_on, Event::Repeat),
             MenuItem::Separator,
+            self.entry(&shown.mini_player, Event::MiniPlayer),
             self.entry(&shown.show, Event::Show),
             self.entry(&shown.quit, Event::Quit),
         ]
