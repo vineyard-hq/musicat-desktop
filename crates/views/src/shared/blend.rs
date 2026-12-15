@@ -64,10 +64,6 @@ impl<'a, T> Joined<'a, T> {
         self.head.len() + self.extra.len() + self.tail.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.head.is_empty() && self.extra.is_empty() && self.tail.is_empty()
-    }
-
     pub(crate) fn get(&self, row: usize) -> Option<&'a T> {
         if let Some(item) = self.head.get(row) {
             return Some(item);
@@ -204,7 +200,6 @@ mod tests {
     fn joined_with_extra_indexes_and_marks_slices_in_order() {
         let joined = Joined::new(&[1, 2], &[5]).with_extra(&[3, 4]);
         assert_eq!(joined.len(), 5);
-        assert!(!joined.is_empty());
         assert!(joined.mixed());
         assert_eq!(
             joined.iter().copied().collect::<Vec<_>>(),
