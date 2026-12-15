@@ -72,15 +72,23 @@ pub struct Entry {
     pub key: String,
     pub categories: Vec<String>,
     pub note: String,
-    /// `full` for a row as a streaming service gives it, with ids and codes, or `csv` for a row
-    /// as a file gives it.
-    pub shape: String,
+    pub shape: Shape,
     /// The public catalog's id of the track the metadata was taken from.
     pub deezer: u64,
     pub source: Described,
     /// The key of an earlier entry this one repeats in the same list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeats: Option<String>,
+}
+
+/// How much of a recording a source row gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    /// A row as a streaming service gives it, with its ids and codes.
+    Full,
+    /// A row as a file export gives it, without the service's id.
+    Csv,
 }
 
 /// The fields of a source recording as the source gave them.
@@ -109,7 +117,7 @@ impl Entry {
     pub fn recording(&self, position: u32) -> SourceRecording {
         let described = &self.source;
         let mut source = SourceRecording::new(position, &described.title);
-        if self.shape == "full" {
+        if self.shape == Shape::Full {
             source.id = Some(RecordingId::new(
                 SourceKind::Deezer,
                 self.deezer.to_string(),

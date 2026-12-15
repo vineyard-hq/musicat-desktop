@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use music::import::{Availability, SourceKind, SourceRecording};
 use music::{SOUNDCLOUD, Track, TrackId};
 
-use super::catalog::{Answer, Candidate, Catalog, Endpoint, Lookup, Request, Upload};
+use super::catalog::{Answer, Candidate, Catalog, Lookup, Request, RequestKey, Upload};
 use super::decide::{Outcome, judge};
 use super::form::Form;
 use super::memory::{Memory, Taken};
@@ -21,7 +21,7 @@ pub struct Import<'a> {
     memory: Memory,
     policy: Policy,
     /// Every answer of this import, by endpoint and folded query, so a query is asked once.
-    memo: HashMap<(Endpoint, String), Answer>,
+    memo: HashMap<RequestKey, Answer>,
     taken: Taken,
 }
 
@@ -205,7 +205,7 @@ impl<'a> Import<'a> {
     async fn ask(
         &mut self,
         request: Request,
-        asked: &mut HashSet<(Endpoint, String)>,
+        asked: &mut HashSet<RequestKey>,
         requests: &mut Vec<Request>,
         budget: u32,
     ) -> Result<Option<Answer>, Lookup> {
@@ -369,7 +369,7 @@ mod tests {
     use music::{Album, ArtistRef, ItemId, text};
 
     use super::*;
-    use crate::matching::Doubt;
+    use crate::matching::{Doubt, Endpoint};
 
     /// A catalog that answers from a script and writes down every request.
     #[derive(Default)]

@@ -69,6 +69,18 @@ pub enum Request {
     Tracks(Vec<TrackId>),
 }
 
+/// What two requests share when they would get the same answer, so an import asks each once.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RequestKey {
+    /// A text search, by endpoint and folded query, so `Song (Live)` and `song live` are asked
+    /// once.
+    Search(Endpoint, String),
+    /// An album's track list.
+    AlbumTracks(ItemId),
+    /// A check that the tracks named, in order, still play.
+    Tracks(Vec<TrackId>),
+}
+
 /// A catalog's answer to one [`Request`].
 #[derive(Clone, Debug)]
 pub(crate) enum Answer {
@@ -128,7 +140,8 @@ impl Request {
         }
     }
 
-    /// The query as sent: the search text, the album's id or the track ids one per line.
+    /// The query as sent, for a report or a recording: the search text, the album's id, or the
+    /// track ids separated by commas.
     pub fn query(&self) -> String {
         match self {
             Self::Songs(query) | Self::Videos(query) | Self::Albums(query) => query.clone(),
@@ -138,18 +151,17 @@ impl Request {
                 .iter()
                 .map(TrackId::to_string)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join(", "),
         }
     }
 
-    /// The key two requests share when they would get the same answer: the endpoint and the
-    /// folded query, so `Song (Live)` and `song live` are asked once.
-    pub fn key(&self) -> (Endpoint, String) {
-        let query = match self {
-            Self::AlbumTracks(_) | Self::Tracks(_) => self.query(),
-            _ => text::key(&self.query()),
-        };
-        (self.endpoint(), query)
+    /// The key two requests share when they would get the same answer.
+    pub fn key(&self) -> RequestKey {
+        match self {
+            Self::AlbumTracks(album) => RequestKey::AlbumTracks(album.clone()),
+            Self::Tracks(ids) => RequestKey::Tracks(ids.clone()),
+            _ => RequestKey::Search(self.endpoint(), text::key(&self.query())),
+        }
     }
 
     /// Asks `catalog`.

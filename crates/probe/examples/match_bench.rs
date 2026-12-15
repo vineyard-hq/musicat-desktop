@@ -36,8 +36,8 @@ use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use logic::matching::recorded::{Entry, Recorded, Release, Song};
 use logic::matching::{
-    Candidate, Catalog, Endpoint, Import, Lookup, Memory, Outcome, Policy, Request, TitleMatch,
-    Verdict, every_search, observe,
+    Candidate, Catalog, Endpoint, Import, Lookup, Memory, Outcome, Policy, Request, RequestKey,
+    TitleMatch, Verdict, every_search, observe,
 };
 use music::features::GuestCatalog;
 use music::{Album, ItemId, Track, TrackId};
@@ -121,7 +121,7 @@ async fn main() -> Result<()> {
 /// Asks every search of every entry not yet in `answers`, and appends each answer.
 async fn record(live: &Live, entries: &[Entry], answers: &PathBuf) -> Result<()> {
     let album_hits: usize = number("ALBUM_HITS").unwrap_or(3);
-    let mut done: HashSet<(Endpoint, String)> = HashSet::new();
+    let mut done: HashSet<RequestKey> = HashSet::new();
     if let Ok(text) = fs::read_to_string(answers) {
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let recorded: Recorded = serde_json::from_str(line).context("cannot read an answer")?;
@@ -223,7 +223,7 @@ fn trim(entries: &[Entry], raw: &PathBuf, out: &PathBuf) -> Result<()> {
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()
         .context("cannot read an answer")?;
-    let by_key: HashMap<(Endpoint, String), usize> = answers
+    let by_key: HashMap<RequestKey, usize> = answers
         .iter()
         .enumerate()
         .map(|(at, recorded)| (recorded.request().key(), at))

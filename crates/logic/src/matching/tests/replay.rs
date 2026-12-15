@@ -27,7 +27,8 @@ use serde::Deserialize;
 
 use crate::matching::recorded::{Entry, Recorded};
 use crate::matching::{
-    Candidate, Catalog, Endpoint, Import, Lookup, Memory, Outcome, Policy, Request, Verdict,
+    Candidate, Catalog, Endpoint, Import, Lookup, Memory, Outcome, Policy, Request, RequestKey,
+    Verdict,
 };
 
 const DATASET: &str = include_str!("dataset.jsonl");
@@ -69,7 +70,7 @@ struct Strategy {
 /// The recorded answers as a catalog. A request with no recorded answer fails, so it defers the
 /// recording rather than reading as nothing found, and is counted.
 struct Replay<'a> {
-    answers: &'a HashMap<(Endpoint, String), Recorded>,
+    answers: &'a HashMap<RequestKey, Recorded>,
     soundcloud: bool,
     official: bool,
     unrecorded: Mutex<Vec<Request>>,
@@ -466,7 +467,7 @@ fn strategies_compared() -> Vec<Strategy> {
 struct Bench {
     entries: Vec<Entry>,
     labels: HashMap<String, Label>,
-    answers: HashMap<(Endpoint, String), Recorded>,
+    answers: HashMap<RequestKey, Recorded>,
 }
 
 impl Bench {

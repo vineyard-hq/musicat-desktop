@@ -18,7 +18,7 @@ mod policy;
 pub mod recorded;
 mod script;
 
-pub use catalog::{Candidate, Catalog, Endpoint, Lookup, Request, Upload};
+pub use catalog::{Candidate, Catalog, Endpoint, Lookup, Request, RequestKey, Upload};
 pub use decide::{Doubt, Outcome, decide};
 #[cfg(any(test, feature = "bench"))]
 pub use evidence::{
