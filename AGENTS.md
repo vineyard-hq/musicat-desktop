@@ -106,8 +106,9 @@ desktop → views → state → logic → lyrics → music → sound
   tooltip). Keep ids stable across frames and unique within a list: wrap rows in
   `div().id(("kind", stable_id))`, never a bare row index. Place each row with
   `ui::InSet::set_index`, counted from 0, and give the list node around the rows the count with
-  `set_size`, since AccessKit reads the count off the container and never off the row. Extend
-  `crates/ui/tests/a11y_tree.rs` with every new primitive.
+  `set_size`, since the Windows and Linux adapters add one to the index and read the count off the
+  nearest container (macOS reads neither). Extend `crates/ui/tests/a11y_tree.rs` with every new
+  primitive.
 - **Network work runs on tokio.** Anything touching `MusicApi` or sockets goes inside
   `Io::global(cx).spawn`, awaited from `cx.spawn` and applied in `this.update` ending with
   `cx.notify()`. Store the returned `Task` in a field and never detach a data load. Network-backed

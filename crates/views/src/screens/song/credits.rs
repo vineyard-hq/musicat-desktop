@@ -147,10 +147,6 @@ impl RenderOnce for Credits {
         };
         let mut index = 0;
         let mut groups = Vec::new();
-        let size = match long && !expanded {
-            true => ROWS,
-            false => total,
-        };
         for (at, group) in self.groups.into_iter().enumerate() {
             if left == 0 {
                 break;
@@ -187,7 +183,8 @@ impl RenderOnce for Credits {
             .id("song-credits")
             .role(Role::Group)
             .aria_label(t!("song-credits"))
-            .set_size(size)
+            // the whole credit list, also while Show all holds the rest back
+            .set_size(total)
             .flex()
             .flex_col()
             .min_w_0()

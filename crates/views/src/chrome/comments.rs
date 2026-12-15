@@ -440,7 +440,15 @@ impl Render for CommentList {
                     .id("comments-list")
                     .role(Role::List)
                     .aria_label(t!("comments-title"))
-                    .set_size(Musicat::global(cx).comments.read(cx).comments().len())
+                    // the comments come a page at a time and the service gives no total, so
+                    // the list says how many it holds only once every page is in
+                    .map(|list| {
+                        let thread = Musicat::global(cx).comments.read(cx);
+                        match thread.has_more() {
+                            true => list,
+                            false => list.set_size(thread.comments().len()),
+                        }
+                    })
                     .size_full()
                     .child(list(self.rows.clone(), cx.processor(Self::item)).size_full()),
             )
@@ -648,7 +656,6 @@ impl CommentList {
             true => thread.replies(&comment.id).to_vec(),
             false => Vec::new(),
         };
-        let shown = replies.len();
         let key = comment.id.as_str();
         let toggled = comment.clone();
         let toggle = inline(
@@ -711,7 +718,8 @@ impl CommentList {
                                     .id(SharedString::from(format!("comment-replies-{key}")))
                                     .role(Role::List)
                                     .aria_label(t!("comments-replies", count = total))
-                                    .set_size(shown)
+                                    // the thread's own count, not the page of it loaded
+                                    .when(total > 0, |list| list.set_size(total))
                                     .flex()
                                     .flex_col()
                                     .children(rows),
