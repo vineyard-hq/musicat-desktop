@@ -527,7 +527,9 @@ impl Imports {
     /// Whether the job at `index` was stopped and its run is still finishing the request it had
     /// out, which only the running job can be.
     fn stopping(&self, index: usize) -> bool {
-        index == 0 && self.run_task.is_some() && self.stop.load(Ordering::Relaxed)
+        index == 0
+            && ((self.run_task.is_some() && self.stop.load(Ordering::Relaxed))
+                || self.jobs.first().is_some_and(|job| job.stop_asked))
     }
 
     /// Whether the import into `playlist` waits for another import to finish before it starts,
@@ -942,6 +944,15 @@ impl Imports {
             // start, so two imports never write at once
             self.stop.store(true, Ordering::Relaxed);
             // its line says it is stopping until the run ends
+            cx.notify();
+            return;
+        }
+        // a job waiting after a create whose answer was lost may have made its playlist, so a
+        // run settles it, reading back whether it did, rather than ending it without one
+        if index == 0 && self.waiting && settles_on_stop(&self.jobs[0]) {
+            self.retry_task = None;
+            self.waiting = false;
+            self.run(cx);
             cx.notify();
             return;
         }
@@ -1752,24 +1763,35 @@ async fn settle_stopped(
     };
     if !job.created {
         let (feature, id) = (run.feature.clone(), job.playlist.clone());
-        match network(run, async move { feature.held(&id).await }).await {
-            Ok(_) => {
-                // kept before the membership read, which may fail, so a later import of the
-                // same source finds this playlist rather than offering to make it again
-                job.created = true;
-                save_job(run, job).await?;
-            }
-            // a playlist the account does not have was never made
-            Err(Halt::Fail(Failure::Gone)) => {}
-            // a read that failed says nothing of whether it was made, so the job is settled
-            // again later rather than ended without its playlist
-            Err(halt) => return Err(halt),
+        let probe = network(run, async move { feature.held(&id).await }).await;
+        if made_on_stop(probe.map(|_| ())) {
+            // kept before the membership read, which may fail, so a later import of the
+            // same source finds this playlist rather than offering to make it again, and
+            // reported so the job the app holds, which ends it if that read fails, says so too
+            job.created = true;
+            save_job(run, job).await?;
+            this.update(cx, |this, cx| this.report(job, cx))
+                .map_err(|_| Halt::Gone)?;
         }
     }
     if job.created {
         Writer::new().reconcile(job, run, &mut entries).await?;
     }
     stopped(job, run, &entries, this, cx).await
+}
+
+/// Whether Stop on `job` is settled by a run rather than ended at once: a job past reading its
+/// list whose playlist is not known to be made may have sent a create whose answer was lost.
+fn settles_on_stop(job: &Job) -> bool {
+    !job.created && job.phase != Phase::Retrieving
+}
+
+/// Whether a stopped job's playlist counts as made, from `probe`, a read-back of it: only one
+/// the account does not have was never made. One it could not answer for counts as made, as
+/// [`Writer::create`] keeps it once Stop was pressed, so a playlist the job may have made is
+/// never left unrecorded and a later import of the list never makes a second one.
+fn made_on_stop(probe: std::result::Result<(), Halt>) -> bool {
+    !matches!(probe, Err(Halt::Fail(Failure::Gone)))
 }
 
 /// Writes a job's decided songs into its playlist in growing batches, making the playlist
@@ -3312,6 +3334,23 @@ mod tests {
             revisit: false,
             stop_asked: false,
         }
+    }
+
+    #[test]
+    fn a_stop_never_leaves_a_playlist_the_job_may_have_made_unrecorded() {
+        // a list not read yet has sent no create, so Stop ends it at once
+        let mut waiting = job(1, "one");
+        assert!(!settles_on_stop(&waiting));
+        // past the read, a create may have gone out with its answer lost, so a run settles it
+        waiting.phase = Phase::Matching;
+        assert!(settles_on_stop(&waiting));
+        waiting.created = true;
+        assert!(!settles_on_stop(&waiting));
+        // and that run keeps the playlist unless the account says it does not have it
+        assert!(made_on_stop(Ok(())));
+        assert!(made_on_stop(Err(Halt::Wait)));
+        assert!(made_on_stop(Err(Halt::Retry)));
+        assert!(!made_on_stop(Err(Halt::Fail(Failure::Gone))));
     }
 
     #[test]
