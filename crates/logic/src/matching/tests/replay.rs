@@ -11,9 +11,10 @@
 //! `BENCH_ANSWERS` replays another answers file, such as the untrimmed recording, and
 //! `BENCH_TRACE` has `strategies` write every outcome to a file, so two runs can be compared.
 //!
-//! A fifth of the dataset, picked by a hash of each entry's key, is held out: the report shows
-//! the other four fifths unless `BENCH=holdout` or `BENCH=all` asks otherwise, so tuning never
-//! looks at it. `README.md` beside the fixtures says how the labels were made.
+//! A fifth of the dataset, picked by a hash of the key of each recording's first entry, is held
+//! out: the report shows the other four fifths unless `BENCH=holdout` or `BENCH=all` asks
+//! otherwise, so tuning never looks at it. `README.md` beside the fixtures says how the labels
+//! were made.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -264,11 +265,12 @@ impl Part {
         }
     }
 
-    fn holds(self, entry: &Entry) -> bool {
+    /// Whether the part holds `entry`, one of `entries`.
+    fn holds(self, entry: &Entry, entries: &[Entry]) -> bool {
         match self {
             Self::All => true,
-            Self::Holdout => held_out(entry),
-            Self::Tuning => !held_out(entry),
+            Self::Holdout => held_out(entry, entries),
+            Self::Tuning => !held_out(entry, entries),
         }
     }
 
@@ -590,7 +592,7 @@ impl Bench {
     fn tallies(&self, scored: &[Scored], part: Part) -> BTreeMap<String, Tally> {
         let mut tallies: BTreeMap<String, Tally> = BTreeMap::new();
         for (entry, scored) in self.entries.iter().zip(scored) {
-            if !part.holds(entry) {
+            if !part.holds(entry, &self.entries) {
                 continue;
             }
             tallies.entry("overall".to_owned()).or_default().add(scored);
@@ -606,7 +608,7 @@ impl Bench {
         let unsure = self
             .entries
             .iter()
-            .filter(|entry| part.holds(entry) && self.labels[&entry.key].unsure)
+            .filter(|entry| part.holds(entry, &self.entries) && self.labels[&entry.key].unsure)
             .count();
         let mut out = format!(
             "matching benchmark, default policy, {}: {} entries, {unsure} labels unsure, \
@@ -645,7 +647,7 @@ impl Bench {
         let _ = writeln!(out, "{}", tallies["overall"].row("overall"));
         let mut reached: BTreeMap<String, usize> = BTreeMap::new();
         for (entry, scored) in self.entries.iter().zip(scored) {
-            if part.holds(entry) {
+            if part.holds(entry, &self.entries) {
                 let name = match scored.reached {
                     Some(endpoint) => format!("{endpoint:?}"),
                     None => "memo only".to_owned(),
@@ -670,7 +672,7 @@ impl Bench {
             .entries
             .iter()
             .zip(scored)
-            .filter(|(entry, scored)| part.holds(entry) && scored.kind == Kind::Wrong)
+            .filter(|(entry, scored)| part.holds(entry, &self.entries) && scored.kind == Kind::Wrong)
             .map(|(entry, _)| entry.key.as_str())
             .collect();
         let _ = writeln!(out, "incorrect automatic matches: {wrong:?}");
@@ -726,10 +728,14 @@ fn named(verdict: &Verdict) -> Option<String> {
     candidate.track.id.as_ref().map(ToString::to_string)
 }
 
-/// Whether an entry belongs to the held-out fifth: a hash of its key, or of the key it repeats,
-/// so a repeat stays with its original.
-fn held_out(entry: &Entry) -> bool {
-    let base = entry.repeats.as_deref().unwrap_or(&entry.key);
+/// Whether an entry belongs to the held-out fifth: a hash of the key of the first entry taken
+/// from the same catalog track, so a repeat or a misspelled copy of a recording stays on the
+/// side of its original.
+fn held_out(entry: &Entry, entries: &[Entry]) -> bool {
+    let base = entries
+        .iter()
+        .find(|first| first.deezer == entry.deezer)
+        .map_or(entry.key.as_str(), |first| first.key.as_str());
     let hash = base.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
