@@ -33,11 +33,14 @@ pub(super) enum Looked {
 
 /// The recordings a second look under this matcher already reached, by their keys: those an
 /// earlier run reached, and those this run reached, with what each look found. A recording
-/// reached once is never asked about again, so a song a list holds twice costs one look.
+/// reached once is never asked about again, so a song a list holds twice costs one look. A
+/// recording the source names by id is known by that id alone, since two songs can share an
+/// ISRC or a title, artist and length; only one with no id falls back on those.
 pub(super) struct Reached {
+    /// The keys of the recordings an earlier run reached.
     keys: HashSet<SourceKey>,
     /// What this run's looks found, by each key of the recording looked at.
-    found: HashMap<SourceKey, Arc<Found>>,
+    found: HashMap<SourceKey, Vec<Arc<Found>>>,
 }
 
 /// What one finished look found, with the recording it looked at.
@@ -57,9 +60,21 @@ impl Reached {
         }
     }
 
-    /// Whether a look already reached a recording sharing a key with `source`.
+    /// Whether a look already reached `source`: one with its id, or for a recording with no id,
+    /// one with no id sharing a key with it.
     pub fn contains(&self, source: &SourceRecording) -> bool {
-        source.keys().iter().any(|key| self.keys.contains(key))
+        source.keys().iter().any(|key| {
+            let earlier = match key {
+                SourceKey::Id { .. } => true,
+                // an earlier run's key says nothing of the id it came with
+                SourceKey::Isrc(_) | SourceKey::Text { .. } => source.id.is_none(),
+            } && self.keys.contains(key);
+            earlier
+                || self
+                    .found
+                    .get(key)
+                    .is_some_and(|found| found.iter().any(|found| found.source.id == source.id))
+        })
     }
 
     /// What this run's look at the very same recording found, at whatever place in the list.
@@ -70,6 +85,7 @@ impl Reached {
             .keys()
             .iter()
             .filter_map(|key| self.found.get(key))
+            .flatten()
             .find(|found| same(&found.source, source))
             .cloned()
     }
@@ -88,8 +104,7 @@ impl Reached {
             described: described.clone(),
         });
         for key in source.keys() {
-            self.keys.insert(key.clone());
-            self.found.entry(key).or_insert_with(|| found.clone());
+            self.found.entry(key).or_default().push(found.clone());
         }
     }
 }
@@ -662,6 +677,41 @@ mod tests {
         let earlier = Reached::new(song().keys().into_iter().collect());
         assert!(earlier.contains(&copy));
         assert!(earlier.found(&copy).is_none());
+    }
+
+    #[test]
+    fn two_recordings_sharing_only_a_text_key_each_get_their_own_look() {
+        let verdict = Verdict::Decided(Box::new(proposal(vec![Doubt::UnknownLength])));
+        // two different songs of the source, alike in title, artist, length and flag
+        let first = song();
+        let mut second = song();
+        second.id = Some(RecordingId::new(SourceKind::Deezer, "2"));
+        second.position = 3;
+        assert!(first.keys().iter().any(|key| second.keys().contains(key)));
+        let mut reached = Reached::new(HashSet::new());
+        reached.insert(&first, &verdict, &None);
+        assert!(!reached.contains(&second));
+        assert!(reached.found(&second).is_none());
+        // nor does an earlier run's look at the first hold the second back
+        let earlier = Reached::new(first.keys().into_iter().collect());
+        assert!(!earlier.contains(&second));
+        // once the second has had its own look, its copy takes that result
+        reached.insert(&second, &verdict, &None);
+        let mut copy = second.clone();
+        copy.position = 9;
+        assert!(reached.contains(&copy));
+        assert!(reached.found(&copy).is_some());
+        // a row naming no id falls back on the text key, and is held back only by another such
+        // row, never by a song whose id it cannot share
+        let mut unnamed = song();
+        unnamed.id = None;
+        assert!(!reached.contains(&unnamed));
+        reached.insert(&unnamed, &verdict, &None);
+        let mut again = unnamed.clone();
+        again.position = 11;
+        assert!(reached.contains(&again));
+        assert!(reached.found(&again).is_some());
+        assert!(earlier.contains(&unnamed));
     }
 
     #[test]
