@@ -3,6 +3,8 @@
 //! `Cowboys and Angels - Remastered` or `Sorry (Alternate Edit)`, and two tracks with the same
 //! name and different versions are different recordings.
 
+use unicode_normalization::UnicodeNormalization as _;
+
 /// One way a recording differs from the song's plain studio take. A track can be several at
 /// once, such as a live acoustic set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -265,6 +267,8 @@ fn named(qualifier: &str, scope: Scope, into: &mut Vec<Version>) {
     {
         return;
     }
+    // composed, so a decomposed accent does not split a word such as `acústica`
+    let qualifier: String = qualifier.nfc().collect();
     let words: Vec<&str> = qualifier
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -348,7 +352,8 @@ fn named(qualifier: &str, scope: Scope, into: &mut Vec<Version>) {
         add(Version::SpedUp);
     }
     // chopped and screwed, and daycore, are slowed too
-    if has("slowed") || has("screwed") || has("chopped") || has("daycore") {
+    let slowed = has("slowed") || has("screwed") || has("chopped") || has("daycore");
+    if slowed {
         add(Version::Slowed);
     }
     if has("nightcore") {
@@ -393,7 +398,7 @@ fn named(qualifier: &str, scope: Scope, into: &mut Vec<Version>) {
         add(Version::Reprise);
     }
     let effect = has("8d")
-        || has("reverb") && !has("slowed")
+        || has("reverb") && !slowed
         || pair("bass", "boosted")
         || has("bassboosted")
         || has("lofi")
@@ -567,6 +572,20 @@ mod tests {
             [Version::SpedUp]
         );
         assert_eq!(versions("Heather - Slowed + Reverb", ""), [Version::Slowed]);
+        // every slowed word takes its reverb along, and reverb alone is an effect
+        for title in [
+            "Heather (Daycore + Reverb)",
+            "Heather (Chopped & Screwed Reverb)",
+        ] {
+            assert_eq!(versions(title, ""), [Version::Slowed], "{title}");
+        }
+        assert_eq!(versions("Heather (Reverb)", ""), [Version::Altered]);
+        // a decomposed accent reads as the composed one
+        assert_eq!(
+            versions("Canción (Acu\u{301}stica)", ""),
+            [Version::Acoustic]
+        );
+        assert_eq!(versions("Canción (Acústica)", ""), [Version::Acoustic]);
         assert_eq!(
             versions("Shallow (Karaoke Version)", ""),
             [Version::Karaoke]
