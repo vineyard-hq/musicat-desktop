@@ -12,7 +12,8 @@ import stat
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -208,21 +209,74 @@ class Merge(unittest.TestCase):
         self.write(other, '[playback]\ngapless = false # other\n')
         os.makedirs(self.folder)
         self.link(original, self.path)
-        write = apply_settings.write
+        replace = os.replace
 
-        def redirect_before_write(path, text, replace=True):
-            if os.path.basename(path) != apply_settings.BACKUP:
+        def redirect_before_write(source, target):
+            if target == original:
                 os.unlink(self.path)
                 self.link(other, self.path)
-            write(path, text, replace)
+            replace(source, target)
 
-        apply_settings.write = redirect_before_write
-        try:
+        with patch.object(os, "replace", redirect_before_write):
             self.run_apply('[playback]\ngapless = true\n')
-        finally:
-            apply_settings.write = write
         self.assertEqual(self.read(other), '[playback]\ngapless = false # other\n')
         self.assertEqual(self.read(os.path.join(self.folder, apply_settings.BACKUP)), APP_FILE)
+
+    def test_a_redirect_during_staging_leaves_the_recovery_copy_alone(self):
+        original = os.path.join(self.root, "original")
+        other = os.path.join(self.root, "other")
+        backup = os.path.join(self.folder, apply_settings.BACKUP)
+        self.write(backup, "# previous backup\n")
+        self.write(original, APP_FILE)
+        self.write(other, '[playback]\ngapless = true\n')
+        self.link(original, self.path)
+        staged = apply_settings.staged
+
+        @contextmanager
+        def redirect(target, text):
+            with staged(target, text) as temporary:
+                if target == backup:
+                    os.unlink(self.path)
+                    self.link(other, self.path)
+                yield temporary
+
+        with patch.object(apply_settings, "staged", redirect):
+            self.run_apply('[playback]\ngapless = true\n')
+        self.assertEqual(self.read(backup), "# previous backup\n")
+        self.assertEqual(self.read(original), APP_FILE)
+        self.assertEqual(self.read(other), '[playback]\ngapless = true\n')
+
+    def test_a_hard_linked_backup_keeps_the_old_bytes(self):
+        self.write(self.path, APP_FILE)
+        backup = os.path.join(self.folder, apply_settings.BACKUP)
+        os.link(self.path, backup)
+        self.run_apply('[playback]\ngapless = true\n')
+        self.assertEqual(self.read(backup), APP_FILE)
+        self.assertIn("gapless = true", self.read(self.path))
+        self.assertFalse(os.path.samefile(self.path, backup))
+
+    @unittest.skipUnless(os.name == "posix", "needs flock")
+    def test_the_merge_holds_the_directory_lock_through_both_replacements(self):
+        import fcntl
+
+        self.write(self.path, APP_FILE)
+        replace = os.replace
+        writes = []
+        descriptor = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY)
+
+        def check_lock(source, target):
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            writes.append(target)
+            replace(source, target)
+
+        try:
+            with patch.object(os, "replace", check_lock):
+                self.run_apply('[playback]\ngapless = true\n')
+            self.assertEqual(len(writes), 2)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(descriptor)
 
     def test_a_backup_linked_to_the_live_profile_refuses_the_merge(self):
         self.write(self.path, APP_FILE)
@@ -275,10 +329,10 @@ class Merge(unittest.TestCase):
         errors = io.StringIO()
         source = os.path.join(self.root, "generated.toml")
         self.write(source, '[playback]\ngapless = true\n')
-        with redirect_stderr(errors):
-            sys.argv = ["musicat-apply-settings", source]
-            os.environ["XDG_CONFIG_HOME"] = os.path.join(self.root, "config")
-            apply_settings.main()
+        environment = {"MUSICAT_INSTANCE": "default", "XDG_CONFIG_HOME": os.path.join(self.root, "config")}
+        with patch.dict(os.environ, environment), patch.object(sys, "argv", ["musicat-apply-settings", source]):
+            with redirect_stderr(errors):
+                apply_settings.main()
         self.assertEqual(self.read(self.path), APP_FILE)
         self.assertIn("could not be merged", errors.getvalue())
 

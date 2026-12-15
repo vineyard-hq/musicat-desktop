@@ -137,7 +137,9 @@ once one of them is a file of its own.
 Home Manager merges `programs.musicat.settings` on activation. Both Home Manager and NixOS
 apply those settings at launch. If only `settings.json` exists, Musicat migrates it first and
 the declared settings take effect on the following launch. The merge keeps comments and
-undeclared preferences and retries if it detects a concurrent save. A launch as another
+undeclared preferences. On Linux and macOS both writers lock the settings directory from
+the disk check through replacement. Musicat retries a busy save and checks for external edits
+again. The Nix helper skips a merge if the filesystem cannot lock the directory. A launch as another
 instance through `MUSICAT_INSTANCE` leaves every settings file alone. It moves keys spelt the
 `settings.json` way to their tables with a warning, through
 [`legacy-keys.json`](../packaging/nix/legacy-keys.json), which mirrors `PLACES` in `file.rs`.

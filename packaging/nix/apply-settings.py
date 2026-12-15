@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import tomllib
+from contextlib import contextmanager
 
 import tomlkit
 from tomlkit.items import InlineTable
@@ -45,10 +46,9 @@ def resolve(path):
     return os.path.realpath(path)
 
 
-def write(target, text, replace=True):
-    """Replaces the resolved `target` with `text` through a synced file beside it, so an interrupted write
-    leaves the previous contents intact. Refuses a file made read-only on purpose. Without
-    `replace`, a file that appeared meanwhile is kept and FileExistsError raised."""
+@contextmanager
+def staged(target, text):
+    """Prepare a synced file beside the target, without replacing it until validation."""
     if os.path.exists(target) and not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is read-only")
     folder = os.path.dirname(target) or "."
@@ -60,10 +60,7 @@ def write(target, text, replace=True):
             file.flush()
             os.fsync(file.fileno())
         os.chmod(temporary, 0o600)
-        if replace:
-            os.replace(temporary, target)
-        else:
-            os.link(temporary, target)
+        yield temporary
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -134,6 +131,23 @@ def inline(value):
     return table
 
 
+@contextmanager
+def profile_lock(folder):
+    """Share Musicat's directory lock, which survives replacement of both files."""
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    os.makedirs(folder, exist_ok=True)
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def apply(generated, folder):
     """Merges the declared settings in `generated` into the settings file in `folder`. A
     running Musicat may save the file meanwhile, so the file is read again before each write,
@@ -141,9 +155,10 @@ def apply(generated, folder):
     with open(generated, "rb") as file:
         wanted = tomllib.load(file)
     path = os.path.join(folder, SETTINGS)
-    for _ in range(ATTEMPTS):
-        if merged(wanted, folder, path):
-            return
+    with profile_lock(folder):
+        for _ in range(ATTEMPTS):
+            if merged(wanted, folder, path):
+                return
     print(
         f"musicat: {path} kept changing, so the Nix settings apply from the next launch",
         file=sys.stderr,
@@ -163,7 +178,8 @@ def merged(wanted, folder, path):
             )
             return True
         try:
-            write(target, tomlkit.dumps(wanted), replace=False)
+            with staged(target, tomlkit.dumps(wanted)) as new:
+                os.link(new, target)
         except FileExistsError:
             return False
         return True
@@ -180,17 +196,20 @@ def merged(wanted, folder, path):
         return True
     if not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is read-only")
-    backup = resolve(os.path.join(folder, BACKUP))
-    if backup == target or (os.path.exists(backup) and os.path.samefile(backup, target)):
+    backup_path = os.path.join(folder, BACKUP)
+    backup = resolve(backup_path)
+    # Distinct hard links are safe because replacement detaches each directory entry.
+    if backup == target or (backup.casefold() == target.casefold()
+                            and os.path.exists(backup) and os.path.samefile(backup, target)):
         raise ValueError("settings and backup lead to the same file")
     if resolve(path) != target or snapshot(target) != raw:
         return False
-    write(backup, current)
-    if resolve(path) != target or snapshot(target) != raw:
-        return False
-    # Never resolve the profile link again during publication. A replacement link
-    # must not redirect this snapshot into a different profile.
-    write(target, text)
+    with staged(backup, current) as old, staged(target, text) as new:
+        # A retargeted profile must leave the recovery copy intact too.
+        if resolve(path) != target or resolve(backup_path) != backup or snapshot(target) != raw:
+            return False
+        os.replace(old, backup)
+        os.replace(new, target)
     return True
 
 
