@@ -51,6 +51,18 @@ pub(crate) struct Shared {
     pub at: u64,
 }
 
+/// Where the room stood after one revision: the entry playing and its song, and its clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Playhead {
+    pub revision: u64,
+    pub entry: Option<String>,
+    pub song: Option<TrackId>,
+    pub playing: bool,
+    /// Where `entry` was, in milliseconds, at `at` on the server's clock.
+    pub position: u64,
+    pub at: u64,
+}
+
 impl Shared {
     pub fn track(&self) -> Option<&Track> {
         self.current.as_ref().map(|(_, track)| track)
@@ -210,8 +222,35 @@ impl Mirror {
         }
     }
 
+    /// Where the room stands now, with the revision that put it there.
+    pub fn playhead(&self) -> Playhead {
+        Playhead {
+            revision: self.revision,
+            entry: self.current.clone(),
+            song: self
+                .current
+                .as_deref()
+                .and_then(|entry| self.song(entry))
+                .cloned(),
+            playing: self.playing,
+            position: self.position,
+            at: self.at,
+        }
+    }
+
     fn song(&self, entry: &str) -> Option<&TrackId> {
         self.entries.get(entry)?.track.id.as_ref()
+    }
+
+    /// The command that moves the room on from the entry it plays to whatever it holds next, as
+    /// a song playing out does, `playing` or not, or `None` when it plays nothing.
+    pub fn moving_on(&self, playing: bool) -> Option<Op> {
+        Some(Op::Advance {
+            from: Some(self.current.clone()?),
+            to: None,
+            position: 0,
+            playing,
+        })
     }
 
     /// The commands that bring the room to `local`, for the kinds of change `changed` says the
@@ -579,6 +618,63 @@ mod tests {
             context: context.iter().map(|song| id(song)).collect(),
             capped: false,
         }
+    }
+
+    /// Moving the room on names the entry it plays and leaves the next one to the room, as a song
+    /// playing out does. A room that plays nothing has nothing to move on from.
+    #[test]
+    fn moving_on_names_the_entry_playing_and_lets_the_room_pick_the_next() {
+        let mirror = room(&[("e2", "x")], &[("e3", "b")]);
+        assert_eq!(
+            mirror.moving_on(true),
+            Some(Op::Advance {
+                from: Some("e1".into()),
+                to: None,
+                position: 0,
+                playing: true,
+            })
+        );
+        assert!(matches!(
+            mirror.moving_on(false),
+            Some(Op::Advance { playing: false, .. })
+        ));
+        assert_eq!(Mirror::default().moving_on(true), None);
+    }
+
+    /// The host taking the room off a song held here moves it only with a song the room can
+    /// play. A file on this disk plans nothing and a play of the held song itself moves nothing,
+    /// so the hold stays and the room is still moved on once the held song would have played
+    /// out. A song the room holds, or one it is sent, is a move that ends the hold.
+    #[test]
+    fn only_a_song_the_room_can_play_takes_it_off_a_held_song() {
+        let mirror = room(&[("e2", "x")], &[("e3", "b")]);
+        let taken = Changed {
+            track: true,
+            playback: true,
+            ..Changed::default()
+        };
+        let file = Local {
+            current: Now::of(Some(&TrackId::Local("C:/Music/f.flac".into()))),
+            playing: true,
+            queued: vec![id("x")],
+            context: vec![id("b")],
+            capped: false,
+        };
+        assert_eq!(mirror.plan(&file, taken, 0, found), vec![]);
+
+        let played = Changed {
+            playback: true,
+            ..Changed::default()
+        };
+        let same = mirror.plan(&local("a", &["x"], &["b"]), played, 0, found);
+        assert!(!same.is_empty() && !same.iter().any(Op::moves));
+
+        let queued = mirror.plan(&local("x", &[], &["b"]), taken, 0, found);
+        assert!(queued.iter().any(Op::moves));
+        let fresh = mirror.plan(&local("n", &["x"], &["b"]), taken, 0, found);
+        assert!(fresh.iter().any(Op::moves));
+
+        assert!(mirror.moving_on(true).is_some_and(|op| op.moves()));
     }
 
     /// A pause names the entry it is meant for, and says nothing of the queue.

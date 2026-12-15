@@ -1227,6 +1227,22 @@ fn automatic_advance_step<O: Clone + PartialEq>(
     }
 }
 
+/// The tracks given up on after failing to load: how many since launch and the last one.
+#[derive(Default)]
+struct GivenUp {
+    count: u64,
+    last: Option<TrackId>,
+}
+
+impl GivenUp {
+    /// Counts one more track given up on. The same track failing again counts again, so each
+    /// failure is noticed on its own.
+    fn record(&mut self, id: Option<TrackId>) {
+        self.count += 1;
+        self.last = id;
+    }
+}
+
 /// Everything the UI knows about what is playing, and the only thing that drives an engine.
 /// Holds one engine for the streaming provider and one for local files, a `Queue` for what
 /// comes next, and a clock for the position between the engine's reports. Views act through
@@ -1429,6 +1445,10 @@ pub struct Playback {
     /// How many tracks played out to their end, which a listen-together session tells apart from the
     /// listener moving on.
     ends: u64,
+    /// The tracks given up on after failing to load, which a listen together session tells
+    /// apart from the listener moving on, so one member's failure never skips the song for
+    /// everyone.
+    given_up: GivenUp,
     /// How many times something was started or asked for, so work that gathers tracks for a
     /// while can tell whether the listener moved on before it finished.
     starts: u64,
@@ -1809,6 +1829,7 @@ impl Playback {
             starts: 0,
             sleeps: 0,
             ends: 0,
+            given_up: GivenUp::default(),
             lead_in: None,
             sync: sync::SyncState::new(playback_sync),
             together: false,
@@ -2604,6 +2625,9 @@ impl Playback {
                 match engine.load(&id, at, seamless) {
                     Ok(request) => this.play_request = Some(request),
                     Err(error) => {
+                        // counted as given up on, as a failure the engine reports later is, so a
+                        // listen together session holds for the song rather than follow it
+                        this.give_up(Some(id.clone()));
                         let reason = crate::blamed(&error, cx);
                         this.failed(reason, cx);
                     }
@@ -6362,6 +6386,16 @@ impl Playback {
         self.ends
     }
 
+    /// How many tracks failed to load and were given up on since launch.
+    pub fn fails(&self) -> u64 {
+        self.given_up.count
+    }
+
+    /// The track given up on last after it failed to load.
+    pub fn given_up(&self) -> Option<&TrackId> {
+        self.given_up.last.as_ref()
+    }
+
     /// How many starts and fetches were asked for since launch.
     pub fn starts(&self) -> u64 {
         self.starts
@@ -7437,6 +7471,7 @@ impl Playback {
             }
             BackendEvent::Unavailable { timed_out, .. } => {
                 let failed = self.track.take();
+                self.give_up(failed.as_ref().and_then(|track| track.id.clone()));
                 let target = failed.as_ref().and_then(song_target);
                 let name = failed
                     .as_ref()
@@ -7626,6 +7661,12 @@ impl Playback {
             self.failed(problem, cx);
         }
         Toasts::post(unavailable_toast(track), cx);
+    }
+
+    /// Counts the track `id` as given up on after it failed to load, however the failure came:
+    /// the engine refusing the load at once or reporting it unavailable later.
+    fn give_up(&mut self, id: Option<TrackId>) {
+        self.given_up.record(id);
     }
 
     /// Stops with a reason the UI can show.
@@ -8626,10 +8667,10 @@ mod tests {
     use super::taken_up;
     use super::{
         AdvanceStep, AfterFailure, BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME,
-        DeferredAdvance, DeletionOwner, Intent, Lane, LibraryEvent, LiveClock, LoadRejection,
-        MuteMemory, Origin, PendingDeletions, PlaybackState, PlaylistInvalidation, QueuePick,
-        QueuePosition, Refusal, Repeat, Sought, StartRejection, SwitchedOff, Unreachable,
-        VOLUME_STEP, Warm, automatic_advance_step, begin_action, check_load_gate,
+        DeferredAdvance, DeletionOwner, GivenUp, Intent, Lane, LibraryEvent, LiveClock,
+        LoadRejection, MuteMemory, Origin, PendingDeletions, PlaybackState, PlaylistInvalidation,
+        QueuePick, QueuePosition, Refusal, Repeat, Sought, StartRejection, SwitchedOff,
+        Unreachable, VOLUME_STEP, Warm, automatic_advance_step, begin_action, check_load_gate,
         check_ordered_start, check_start, collection_opener, deletion_owner_on_queue_empty,
         deletion_owner_on_sign_in, deletion_owner_on_sign_out, drop_withheld, gain,
         invalidate_playlist_reads, is_withheld, may_request, partition_dropped_songs,
@@ -10453,5 +10494,21 @@ mod tests {
             None
         );
         assert_eq!(taken_up(None, None, Some(&a), kept()), None);
+    }
+
+    /// Every failure to load counts, a load the engine refused at once included, and the same
+    /// track failing again counts again, so a listen together session notices each one and
+    /// holds for its song.
+    #[test]
+    fn each_failure_to_load_is_counted_with_its_track() {
+        let song = TrackId::Provider("a".into());
+        let mut given_up = GivenUp::default();
+        assert_eq!((given_up.count, given_up.last.as_ref()), (0, None));
+        given_up.record(Some(song.clone()));
+        assert_eq!((given_up.count, given_up.last.as_ref()), (1, Some(&song)));
+        given_up.record(Some(song.clone()));
+        assert_eq!((given_up.count, given_up.last.as_ref()), (2, Some(&song)));
+        given_up.record(None);
+        assert_eq!((given_up.count, given_up.last.as_ref()), (3, None));
     }
 }
