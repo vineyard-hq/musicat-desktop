@@ -12,7 +12,10 @@
 //! smaller. `record` asks only the API that `identity::Config::configured` names
 //! (`MUSICAT_API_URL` overrides it), sends no credentials and follows no redirect. Each event is
 //! written as it arrives, so an interrupted run keeps what it saw and the next run redoes only
-//! the unfinished track. `--retry` also redoes tracks that failed or timed out.
+//! the unfinished track. `--retry` also redoes tracks that failed or timed out, and a stream
+//! that ends without one recognised reply counts as failed, as it does in Desktop. A recording
+//! holds one API's answers, so another API needs its own `--db`. A `.lock` file beside it keeps
+//! a second recorder, or a replay, off a recording that is being written.
 //!
 //! The recording lives in `target/lyrics-replay/replay.sqlite` (or `--db`), which holds the
 //! lyrics the server sent and must stay out of the repository. Nothing printed carries lyrics or
@@ -21,10 +24,12 @@
 //! `replay` ranks every arrival with `lyrics::rank_with_priority(query, hits, &[], true)`. A
 //! sheet is shown at once when `lyrics::excellent` holds for one, otherwise the best one at the
 //! deadline (1 s), or when the stream ends before it, or the first usable one after it. That
-//! shown sheet is locked, and compared with the best of the whole stream.
+//! shown sheet is locked, and compared with the best of the whole stream. A finished stream
+//! that shows nothing but confirms an instrumental counts as instrumental.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -124,6 +129,8 @@ struct Forecast {
     first_ms: Option<u64>,
     done_ms: Option<u64>,
     lock: Option<Lock>,
+    /// The stream finished with nothing to show and a matching source calls it instrumental.
+    instrumental: bool,
     locked: Option<Pick>,
     best: Option<Pick>,
     same: bool,
@@ -149,6 +156,7 @@ async fn main() -> Result<()> {
     if let Some(parent) = args.db.parent() {
         std::fs::create_dir_all(parent).context("cannot create the recording folder")?;
     }
+    let _claim = claim(&args.db, args.command == "record")?;
     let db = open(&args.db)?;
     match args.command.as_str() {
         "record" => record(&db, &entries, args.retry).await,
@@ -242,7 +250,62 @@ fn default_db() -> PathBuf {
     target.join("lyrics-replay").join("replay.sqlite")
 }
 
-fn open(path: &std::path::Path) -> Result<Connection> {
+/// Locks the `.lock` file beside the recording, exclusively for `record` and shared for
+/// `replay`, so neither runs against a recording another `record` is writing. The OS lets go
+/// when the process ends, so a crashed run never blocks the next one.
+fn claim(path: &Path, exclusive: bool) -> Result<File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(PathBuf::from(name))
+        .context("cannot open the recording lock")?;
+    let held = match exclusive {
+        true => file.try_lock(),
+        false => file.try_lock_shared(),
+    };
+    match held {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            bail!("another lyrics_replay run is using this recording; wait or pass another --db")
+        }
+        Err(TryLockError::Error(error)) => Err(error).context("cannot lock the recording"),
+    }
+}
+
+/// Refuses a recording that holds another API's answers, since resuming would mix them.
+fn same_api(db: &Connection, api: &str) -> Result<()> {
+    let other: Option<String> = db
+        .query_row(
+            "SELECT api FROM tracks WHERE api <> ?1 LIMIT 1",
+            [api],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if other.is_some() {
+        bail!("this recording holds another API's answers; pass a separate --db for each API");
+    }
+    Ok(())
+}
+
+/// Clears a track's earlier attempt and marks it partial in one transaction, so a crash never
+/// leaves old events under a new attempt.
+fn begin(db: &Connection, key: &str, api: &str) -> Result<()> {
+    let attempt = db.unchecked_transaction()?;
+    attempt.execute("DELETE FROM events WHERE key = ?1", [key])?;
+    attempt.execute(
+        "INSERT INTO tracks (key, api, status) VALUES (?1, ?2, 'partial')
+         ON CONFLICT(key) DO UPDATE SET api = ?2, status = 'partial', done_ms = NULL, error = NULL",
+        params![key, api],
+    )?;
+    attempt.commit()?;
+    Ok(())
+}
+
+fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path).context("cannot open the recording")?;
     db.execute_batch(SCHEMA)
         .context("cannot set up the recording")?;
@@ -292,6 +355,7 @@ async fn record(db: &Connection, entries: &[&Entry], retry: bool) -> Result<()> 
         .install_default()
         .ok();
     let api = identity::Config::configured()?.api;
+    same_api(db, &api)?;
     let url = format!("{api}/lyrics");
     let http = music::tls::preconfigure(reqwest::Client::builder())
         .redirect(reqwest::redirect::Policy::none())
@@ -337,12 +401,7 @@ async fn stream(
     api: &str,
     entry: &Entry,
 ) -> Result<(Status, usize, Option<u64>)> {
-    db.execute("DELETE FROM events WHERE key = ?1", [&entry.key])?;
-    db.execute(
-        "INSERT INTO tracks (key, api, status) VALUES (?1, ?2, 'partial')
-         ON CONFLICT(key) DO UPDATE SET api = ?2, status = 'partial', done_ms = NULL, error = NULL",
-        params![entry.key, api],
-    )?;
+    begin(db, &entry.key, api)?;
     let body = serde_json::to_vec(&Request::from(&entry.query))?;
     let started = Instant::now();
     let finish = |status: Status, done: Option<u64>, error: Option<String>| {
@@ -368,7 +427,7 @@ async fn stream(
         let mut seq = 0usize;
         loop {
             let chunk = response.chunk().await.map_err(|error| failure(&error))?;
-            let ended = chunk.is_none();
+            let eof = chunk.is_none();
             if let Some(chunk) = chunk {
                 buffer.extend_from_slice(&chunk);
             }
@@ -377,7 +436,7 @@ async fn stream(
                 let ms = started.elapsed().as_millis() as u64;
                 match take(&line).map_err(|error| format!("bad event: {error:#}"))? {
                     Taken::Skip => {}
-                    Taken::Done => return Ok((seq, Some(ms))),
+                    Taken::Done => return ended(seq, ms),
                     Taken::Reply(source, text) => {
                         db.execute(
                             "INSERT INTO events (key, seq, ms, source, line)
@@ -389,7 +448,7 @@ async fn stream(
                     }
                 }
             }
-            if ended {
+            if eof {
                 return Err("the stream ended without done".to_owned());
             }
         }
@@ -430,6 +489,15 @@ fn take(line: &[u8]) -> Result<Taken> {
         Ok(None) => Taken::Done,
         Err(_) => Taken::Skip,
     })
+}
+
+/// The outcome of a `done` after `replies` recognised replies. Like Desktop, a stream in which
+/// no source answered is a failure, while a reply with no sheets is an answer.
+fn ended(replies: usize, ms: u64) -> Result<(usize, Option<u64>), String> {
+    match replies {
+        0 => Err("no lyrics source answered".to_owned()),
+        _ => Ok((replies, Some(ms))),
+    }
 }
 
 /// A request error by kind only, so no address or header reaches the recording.
@@ -480,6 +548,13 @@ fn load(db: &Connection, key: &str) -> Result<Option<Recorded>> {
 }
 
 fn replay(db: &Connection, entries: &[&Entry], deadline: u64, verbose: bool) -> Result<()> {
+    // Old recordings could combine runs made against different APIs.
+    let count: i64 = db.query_row("SELECT COUNT(DISTINCT api) FROM tracks", [], |row| {
+        row.get(0)
+    })?;
+    if count > 1 {
+        bail!("the recording mixes APIs; record again with a separate --db for each API");
+    }
     let mut forecasts = Vec::new();
     let mut missing = 0;
     let mut statuses: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -532,6 +607,9 @@ fn forecast(entry: &Entry, recorded: &Recorded, deadline: u64) -> Result<Forecas
     let locked = lock.and_then(|lock| shown[lock.point].clone());
     let ranked = lyrics::rank_with_priority(query, hits.clone(), &[], true);
     let best = ranked.first();
+    // Desktop settles on instrumental only once the stream is done and nothing can be shown.
+    let instrumental =
+        recorded.status == Status::Done && ranked.is_empty() && lyrics::instrumental(query, &hits);
     let describe = |hit: &LyricsHit| {
         (
             hit.source,
@@ -568,6 +646,7 @@ fn forecast(entry: &Entry, recorded: &Recorded, deadline: u64) -> Result<Forecas
         first_ms: points.first().map(|point| point.ms),
         done_ms: recorded.done_ms,
         lock,
+        instrumental,
         locked: locked.as_ref().map(describe),
         best: best.map(describe),
         same,
@@ -641,10 +720,11 @@ fn print_track(forecast: &Forecast) {
             .lock
             .map(|lock| format!("{}ms", lock.ms))
             .unwrap_or_else(|| "-".to_owned()),
-        forecast
-            .lock
-            .map(|lock| format!("{:?}", lock.reason).to_lowercase())
-            .unwrap_or_default(),
+        match (forecast.lock, forecast.instrumental) {
+            (Some(lock), _) => format!("{:?}", lock.reason).to_lowercase(),
+            (None, true) => "instrum.".to_owned(),
+            (None, false) => String::new(),
+        },
         shown(forecast.locked),
         shown(forecast.best),
         clip(&forecast.title, 48),
@@ -716,15 +796,22 @@ fn report(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    let instrumental = forecasts.iter().filter(|f| f.instrumental).count();
+    println!(
+        "instrumental {instrumental} of {replayed} ({}), shown once done with no lyrics",
+        percent(instrumental, replayed)
+    );
 
     println!("\nquality             locked   final");
     for tier in [Tier::Worded, Tier::Synced, Tier::Plain, Tier::None] {
         let locked = forecasts
             .iter()
+            .filter(|f| !f.instrumental)
             .filter(|f| f.locked.map_or(Tier::None, |(_, tier, _)| tier) == tier)
             .count();
         let best = forecasts
             .iter()
+            .filter(|f| !f.instrumental)
             .filter(|f| f.best.map_or(Tier::None, |(_, tier, _)| tier) == tier)
             .count();
         println!("  {:<16} {locked:>7} {best:>7}", tier.name());
@@ -895,5 +982,101 @@ mod tests {
         assert_eq!(recorded.status, Status::Partial);
         assert_eq!(recorded.events, vec![(12, "{}".to_owned())]);
         assert!(load(&db, "b").unwrap().is_none());
+    }
+
+    fn recording() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db
+    }
+
+    #[test]
+    fn another_api_needs_its_own_recording() {
+        let db = recording();
+        same_api(&db, "https://a").unwrap();
+        begin(&db, "k", "https://a").unwrap();
+        same_api(&db, "https://a").unwrap();
+        assert!(same_api(&db, "https://b").is_err());
+        begin(&db, "another", "https://b").unwrap();
+        assert!(replay(&db, &[], 1000, false).is_err());
+    }
+
+    #[test]
+    fn a_new_attempt_clears_the_last_one() {
+        let db = recording();
+        db.execute(
+            "INSERT INTO tracks (key, api, status, done_ms, error) VALUES ('k', 'x', 'failed', 5, 'e')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events (key, seq, ms, source, line) VALUES ('k', 0, 1, 's', '{}')",
+            [],
+        )
+        .unwrap();
+        begin(&db, "k", "x").unwrap();
+        let recorded = load(&db, "k").unwrap().unwrap();
+        assert_eq!(recorded.status, Status::Partial);
+        assert_eq!(recorded.done_ms, None);
+        assert!(recorded.events.is_empty());
+    }
+
+    #[test]
+    fn a_recorder_keeps_others_off_the_recording() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("replay.sqlite");
+        let recorder = claim(&path, true).unwrap();
+        assert!(claim(&path, true).is_err());
+        assert!(claim(&path, false).is_err());
+        drop(recorder);
+        let reader = claim(&path, false).unwrap();
+        let _second = claim(&path, false).unwrap();
+        assert!(claim(&path, true).is_err());
+        drop(reader);
+    }
+
+    #[test]
+    fn done_without_a_reply_is_a_failure() {
+        assert!(ended(0, 40).is_err());
+        assert_eq!(ended(1, 40), Ok((1, Some(40))));
+    }
+
+    #[test]
+    fn instrumental_is_settled_only_once_done() {
+        let entry = Entry {
+            key: "k".to_owned(),
+            query: LyricsQuery {
+                title: "Song".to_owned(),
+                artist: "Band".to_owned(),
+                album: None,
+                duration: Duration::from_secs(200),
+                track: None,
+            },
+        };
+        let hit = LyricsHit {
+            source: "LrcLib",
+            trust: 0,
+            lyrics: Lyrics::Plain {
+                text: String::new(),
+                romanized: None,
+            },
+            instrumental: true,
+            title: "Song".to_owned(),
+            artist: "Band".to_owned(),
+            album: None,
+            duration: Some(Duration::from_secs(200)),
+            writers: Vec::new(),
+        };
+        let line = serde_json::to_string(&Event::reply("LrcLib", vec![hit])).unwrap();
+        let recorded = |status| Recorded {
+            status,
+            done_ms: Some(300),
+            events: vec![(200, line.clone())],
+        };
+        let done = forecast(&entry, &recorded(Status::Done), DEADLINE_MS).unwrap();
+        assert!(done.instrumental);
+        assert_eq!(done.lock, None);
+        let cut = forecast(&entry, &recorded(Status::Timeout), DEADLINE_MS).unwrap();
+        assert!(!cut.instrumental);
     }
 }

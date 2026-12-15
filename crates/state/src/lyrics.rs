@@ -51,6 +51,22 @@ const SEEN_WAIT: Duration = Duration::from_millis(400);
 /// so this only has to cover the track playing, the next one and a few just played.
 const RECENT: usize = 16;
 
+/// A remote queue occurrence must not change when the local player starts a song.
+#[derive(PartialEq, Eq)]
+enum Play {
+    Local(u64),
+    Remote { device: String, uid: Option<String> },
+}
+
+/// The best offer belongs to the running lookup until it is adopted or canceled.
+struct Ahead {
+    id: TrackId,
+    query: LyricsQuery,
+    started: Instant,
+    offer: Option<Offer>,
+    task: Task<()>,
+}
+
 pub struct Lyrics {
     state: LyricsState,
     hits: Vec<LyricsHit>,
@@ -64,10 +80,8 @@ pub struct Lyrics {
     deadline: Option<Task<()>>,
     /// The latest ranking of the lookup for the followed track, weighed by [`Self::decide`].
     offer: Option<(TrackId, Offer)>,
-    /// The latest ranking of the lookup ahead, handed over when its track is followed.
-    ahead_offer: Option<(TrackId, Offer)>,
     revision: u64,
-    play_id: u64,
+    play: Play,
     following: Option<TrackId>,
     following_query: Option<LyricsQuery>,
     /// The followed track while its lyrics wait to be asked for. A track with a sole source is
@@ -104,9 +118,7 @@ pub struct Lyrics {
     settings: Entity<AppSettings>,
     io: Io,
     task: Option<Task<()>>,
-    ahead: Option<Task<()>>,
-    ahead_started: Instant,
-    ahead_of: Option<TrackId>,
+    ahead: Option<Ahead>,
     /// Rankings being made off the main thread for answers held in memory, by track and stamp.
     preparing: Vec<(TrackId, u64, Task<()>)>,
     romanizing: Option<Task<()>>,
@@ -147,8 +159,6 @@ impl Lyrics {
             }
             this.recent.retain(|(id, _)| !id.is_local());
             this.ahead = None;
-            this.ahead_of = None;
-            this.ahead_offer = None;
             if !this.locked && this.following.as_ref().is_some_and(TrackId::is_local) {
                 this.forget(cx);
                 this.follow(cx);
@@ -174,9 +184,7 @@ impl Lyrics {
             this.offline = offline;
             this.task = None;
             this.ahead = None;
-            this.ahead_of = None;
             this.preparing.clear();
-            this.ahead_offer = None;
             if on && this.locked {
                 if turned_on {
                     this.reromanize(cx);
@@ -201,9 +209,8 @@ impl Lyrics {
             due: false,
             deadline: None,
             offer: None,
-            ahead_offer: None,
             revision: 0,
-            play_id: 0,
+            play: Play::Local(0),
             following: None,
             following_query: None,
             waiting: None,
@@ -226,8 +233,6 @@ impl Lyrics {
             io,
             task: None,
             ahead: None,
-            ahead_started: Instant::now(),
-            ahead_of: None,
             preparing: Vec::new(),
             romanizing: None,
             stamp: 0,
@@ -291,7 +296,7 @@ impl Lyrics {
                     let search = query.clone();
                     let worker = io.spawn(async move { gather(providers, search, sender).await });
                     while let Some((_, found)) = incoming.recv().await {
-                        merge(&mut hits, found);
+                        merge(&query, &mut hits, found);
                     }
                     let gathered = join(worker)
                         .await
@@ -335,8 +340,15 @@ impl Lyrics {
             return self.forget(cx);
         }
         // playback ticks twice a second, almost always with the same track
-        let play = self.playback.read(cx).lyrics_play_id();
-        if self.play_id == play && self.still_following(cx) {
+        let playback = self.playback.read(cx);
+        let play = match playback.steered(cx) {
+            Some(remote) => Play::Remote {
+                device: remote.device.id,
+                uid: remote.state.track.as_ref().map(|track| track.uid.clone()),
+            },
+            None => Play::Local(playback.lyrics_play_id()),
+        };
+        if matches!(play, Play::Local(_)) && self.play == play && self.still_following(cx) {
             return;
         }
         let shown = self.playback.read(cx).shown_track(cx);
@@ -347,31 +359,39 @@ impl Lyrics {
             return self.forget(cx);
         };
         let query = self.query(track, id, cx);
-        if self.play_id == play && self.following.as_ref() == Some(id) {
-            if self
-                .following_query
-                .as_ref()
-                .is_some_and(|following| following.asks_same(&query))
-            {
-                return;
+        if self.following.as_ref() == Some(id)
+            && let Some(previous) = &self.following_query
+        {
+            if previous.asks_same(&query) {
+                if self.play == play {
+                    return;
+                }
+                // Repeating the same recording can reuse the unfinished search. Settings
+                // changes cancel it separately, before a change of permission can reach here.
+                if self.task.is_some() {
+                    self.play = play;
+                    if self.locked
+                        && self
+                            .offer
+                            .as_ref()
+                            .is_some_and(|(_, o)| o.verdict(true) == Verdict::Show)
+                    {
+                        self.locked = false;
+                        self.due = true;
+                        self.decide(cx);
+                    }
+                    return;
+                }
+            } else {
+                // a sheet on screen stays for the rest of the play when only the length was learned
+                if self.play == play && self.locked && same_song(previous, &query) {
+                    self.following_query = Some(query);
+                    return;
+                }
+                self.recent.retain(|(held, _)| held != id);
             }
-            // a sheet on screen stays for the rest of the play when only the length was learned
-            if self.locked
-                && self
-                    .following_query
-                    .as_ref()
-                    .is_some_and(|following| same_song(following, &query))
-            {
-                self.following_query = Some(query);
-                return;
-            }
-            self.task = None;
-            self.ahead = None;
-            self.ahead_of = None;
-            self.ahead_offer = None;
-            self.recent.retain(|(held, _)| held != id);
         }
-        self.play_id = play;
+        self.play = play;
         self.task = None;
         self.following_query = Some(query);
         let (track, id) = (track.clone(), id.to_owned());
@@ -382,8 +402,7 @@ impl Lyrics {
         self.locked = false;
         self.due = false;
         self.deadline = None;
-        // what a lookup ahead found so far goes along when that lookup is handed over
-        self.offer = self.ahead_offer.take().filter(|(held, _)| *held == id);
+        self.offer = None;
 
         let query = self.query(&track, &id, cx);
         self.waiting = None;
@@ -452,7 +471,8 @@ impl Lyrics {
                     return;
                 }
                 log::debug!("lyrics: rechecking track ({})", this.rechecks);
-                this.load(id, track, cx);
+                let query = this.query(&track, &id, cx);
+                this.load(id, track, &query, cx);
             })
             .ok();
         }));
@@ -489,7 +509,7 @@ impl Lyrics {
             // A refresh publishes the held answer first. Only a prepared ranking can
             // be shown separately without competing with the refresh for the same task.
             if refresh {
-                if self.ahead_of.as_ref() != Some(&id)
+                if !self.looking_ahead(&id)
                     && let Some(ready) = &found.shown
                     && ready.ranking.ranks_like(&self.ranking(query.clone()))
                 {
@@ -497,19 +517,18 @@ impl Lyrics {
                     self.task = Some(self.fetch(id, track, true, cx));
                     return;
                 }
-                return self.load(id, track, cx);
+                return self.load(id, track, query, cx);
             }
-            if self.ahead_of.as_ref() == Some(&id) {
-                self.ahead_of = None;
+            if self.looking_ahead(&id) {
                 self.ahead = None;
             }
             return self.show(&id, &found, query, cx);
         }
-        self.load(id, track, cx);
+        self.load(id, track, query, cx);
     }
 
-    /// Checks the local track against the current query without cloning it. Steered tracks
-    /// return false so [`Self::follow`] can compare their snapshots.
+    /// Checks the local track without cloning it. For a remote device [`Self::follow`]
+    /// compares its snapshot instead.
     fn still_following(&self, cx: &App) -> bool {
         let (Some(following), Some(query)) =
             (self.following.as_ref(), self.following_query.as_ref())
@@ -517,9 +536,6 @@ impl Lyrics {
             return false;
         };
         let playback = self.playback.read(cx);
-        if playback.steered(cx).is_some() {
-            return false;
-        }
         let Some(track) = playback.track() else {
             return false;
         };
@@ -626,8 +642,10 @@ impl Lyrics {
                 cx.notify();
                 self.prefetch(cx);
             }
-        } else if self.ahead_of.as_ref() == Some(id) {
-            self.ahead_offer = Some((id.clone(), offer));
+        } else if let Some(ahead) = &mut self.ahead
+            && ahead.id == *id
+        {
+            ahead.offer = Some(offer);
         }
     }
 
@@ -932,8 +950,8 @@ impl Lyrics {
         if current {
             self.task = None;
         }
-        if self.ahead_of.as_ref() == Some(id) {
-            self.ahead_of = None;
+        if self.looking_ahead(id) {
+            self.ahead = None;
         }
         current
     }
@@ -961,27 +979,34 @@ impl Lyrics {
 
     /// Looks the followed track up with nothing on screen. The lookup waits up to [`PATIENCE`]
     /// for a sheet no source can beat, including time already spent looking ahead.
-    fn load(&mut self, id: TrackId, track: Track, cx: &mut Context<Self>) {
+    fn load(&mut self, id: TrackId, track: Track, query: &LyricsQuery, cx: &mut Context<Self>) {
         self.hits.clear();
         self.state = LyricsState::Loading;
         self.locked = false;
-        let adopting = self.ahead_of.as_ref() == Some(&id) && self.ahead.is_some();
-        let remaining = match adopting {
-            true => PATIENCE.saturating_sub(self.ahead_started.elapsed()),
-            false => PATIENCE,
+        let ahead = self
+            .ahead
+            .take_if(|ahead| ahead.id == id)
+            .filter(|ahead| ahead.query.asks_same(query));
+        let remaining = match &ahead {
+            Some(ahead) => PATIENCE.saturating_sub(ahead.started.elapsed()),
+            None => PATIENCE,
         };
         self.due = remaining.is_zero();
         self.deadline = (!self.due).then(|| self.wait(id.clone(), remaining, cx));
         cx.notify();
 
-        if adopting {
-            self.task = self.ahead.take();
-            self.ahead_of = None;
+        if let Some(ahead) = ahead {
+            self.task = Some(ahead.task);
+            self.offer = ahead.offer.map(|offer| (id, offer));
             self.decide(cx);
             return;
         }
         self.offer = None;
         self.task = Some(self.fetch(id, track, true, cx));
+    }
+
+    fn looking_ahead(&self, id: &TrackId) -> bool {
+        self.ahead.as_ref().is_some_and(|ahead| ahead.id == *id)
     }
 
     fn prefetch(&mut self, cx: &mut Context<Self>) {
@@ -996,7 +1021,7 @@ impl Lyrics {
             return;
         };
         // Consecutive copies share the current lookup and its late cache updates.
-        if self.following.as_ref() == Some(&id) || self.ahead_of.as_ref() == Some(&id) {
+        if self.following.as_ref() == Some(&id) || self.looking_ahead(&id) {
             return;
         }
         // a track with a sole source is asked about only once its own lyrics are on screen
@@ -1012,10 +1037,13 @@ impl Lyrics {
             }
             return;
         }
-        self.ahead_offer = None;
-        self.ahead_started = Instant::now();
-        self.ahead_of = Some(id.clone());
-        self.ahead = Some(self.fetch(id, track, false, cx));
+        self.ahead = Some(Ahead {
+            query: self.query(&track, &id, cx),
+            id: id.clone(),
+            started: Instant::now(),
+            offer: None,
+            task: self.fetch(id, track, false, cx),
+        });
     }
 
     /// Checks the local queue for an upcoming track that still needs a lookup or ranking.
@@ -1030,7 +1058,7 @@ impl Lyrics {
         let Some(id) = track.id.as_ref().filter(|id| !id.is_station()) else {
             return true;
         };
-        self.ahead_of.as_ref().is_some_and(|ahead| id == ahead)
+        self.looking_ahead(id)
             || self.recent.iter().any(|(held, found)| {
                 id == held
                     && (found
@@ -1115,13 +1143,9 @@ impl Lyrics {
             let background = cx.background_executor().clone();
             let mut romanizer = Romanizer::new(ranking.scripts);
             let mut hits = Vec::new();
-            let mut fresh = Vec::new();
             let mut offer = Offer::new(ranking.scripts);
 
             while let Some((from, found)) = incoming.recv().await {
-                if from.is_some() {
-                    fresh.extend(found.iter().cloned());
-                }
                 // Ranking and romanizing what survives can take milliseconds, so it never runs
                 // on the main thread. The romanizer goes along, so a sheet seen in an earlier
                 // ranking is not romanized again.
@@ -1132,7 +1156,7 @@ impl Lyrics {
                 (hits, romanizer, offer) = background
                     .spawn(async move {
                         let mut hits = hits;
-                        merge(&mut hits, found);
+                        merge(&order.query, &mut hits, found);
                         let instrumental = lyrics::instrumental(&order.query, &hits);
                         let ranked = rank(&order.query, hits.clone(), &mut romanizer);
                         let quick = quick
@@ -1145,6 +1169,7 @@ impl Lyrics {
                             ranked,
                             instrumental,
                             quick,
+                            reading_file,
                             done: false,
                             scripts: order.scripts,
                         };
@@ -1169,7 +1194,7 @@ impl Lyrics {
                         crate::Network::reached(cx);
                         let replied = !answered.is_empty();
                         let empty = done.ranked.is_empty() && !done.instrumental;
-                        let stamp = this.keep(id.clone(), key, cached, &fresh, answered, cx);
+                        let stamp = this.keep(id.clone(), key, cached, &hits, answered, cx);
                         // everything held now, later answers included, is ranked for the next play
                         if stamp.is_some() && !this.reads_file(&id) {
                             this.prepare(&id, &ranking.query, cx);
@@ -1213,7 +1238,7 @@ impl Lyrics {
         })
     }
 
-    /// Stores fresh answers and retains the previous answers from failed sources.
+    /// Stores the same merged batches used for display, preserving unasked and failed sources.
     /// Returns the cache stamp when the lookup can be held in memory.
     fn keep(
         &mut self,
@@ -1232,10 +1257,7 @@ impl Lyrics {
             answered.into_iter().filter(|name| *name != LOCAL).collect();
         if !answered.is_empty() {
             found.shown = None;
-            // An empty answer may be temporary. Keep the last usable sheet for offline use.
-            found
-                .hits
-                .retain(|hit| !hits.iter().any(|new| hit.source == new.source));
+            found.hits.retain(|hit| !answered.contains(&hit.source));
             if answered.iter().any(|source| SOURCES.contains(source)) {
                 found
                     .answered
@@ -1404,6 +1426,8 @@ struct Offer {
     /// Whether the ranking may show at once: it holds a sheet kept from an earlier play, one
     /// read from the file, or one no source can beat.
     quick: bool,
+    /// The file's tags or sidecar get a chance to answer even after the online deadline.
+    reading_file: bool,
     /// Whether every source has replied.
     done: bool,
     scripts: Scripts,
@@ -1426,6 +1450,7 @@ impl Offer {
             ranked: Vec::new(),
             instrumental: false,
             quick: false,
+            reading_file: false,
             done: false,
             scripts,
         }
@@ -1434,7 +1459,7 @@ impl Offer {
     /// Whether the ranking goes up now. A quick ranking goes up at once, any other once the
     /// lookup is `due` or every source has replied, and nothing goes up until there is a sheet.
     fn verdict(&self, due: bool) -> Verdict {
-        let ready = self.quick || due || self.done;
+        let ready = self.done || (!self.reading_file && (self.quick || due));
         let found = !self.ranked.is_empty() || (self.instrumental && (self.quick || self.done));
         match (found, ready, self.done) {
             (true, true, _) => Verdict::Show,
@@ -1473,9 +1498,15 @@ fn asks(query: &LyricsQuery, track: &Track, provider: Option<&'static str>, id: 
         }
 }
 
-/// Adds one source's reply to `hits`, in place of what that source said before. A reply with
-/// nothing leaves the earlier sheets, so a source that fails this time takes nothing away.
-fn merge(hits: &mut Vec<LyricsHit>, found: Vec<LyricsHit>) {
+/// Replace usable lyrics only with another usable sheet. In particular, an instrumental
+/// marker from a refresh must not erase words available on the next offline play.
+fn merge(query: &LyricsQuery, hits: &mut Vec<LyricsHit>, mut found: Vec<LyricsHit>) {
+    found.retain(|new| {
+        !hits
+            .iter()
+            .any(|old| old.source == new.source && lyrics::eligible(query, old))
+            || lyrics::eligible(query, new)
+    });
     hits.retain(|hit| !found.iter().any(|fresh| fresh.source == hit.source));
     hits.extend(found);
 }
@@ -1592,14 +1623,34 @@ mod tests {
             hit("Kugou", lyrics::plain("old")),
             hit("LrcLib", lyrics::plain("kept")),
         ];
-        merge(&mut hits, vec![hit("Kugou", synced("new"))]);
-        merge(&mut hits, Vec::new());
+        merge(&query(), &mut hits, vec![hit("Kugou", synced("new"))]);
+        merge(&query(), &mut hits, Vec::new());
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().any(|hit| hit.source == "LrcLib"));
         assert!(
             hits.iter()
                 .any(|hit| hit.source == "Kugou" && hit.lyrics.synced())
         );
+    }
+
+    #[test]
+    fn an_instrumental_refresh_cannot_erase_a_usable_sheet() {
+        let previous = hit("LrcLib", synced("kept"));
+        let mut hits = vec![previous.clone()];
+        let mut marker = hit("LrcLib", lyrics::plain(""));
+        marker.instrumental = true;
+        merge(&query(), &mut hits, vec![marker]);
+        assert_eq!(hits, vec![previous]);
+        assert!(!lyrics::instrumental(&query(), &hits));
+    }
+
+    #[test]
+    fn a_slow_file_gets_to_answer_after_the_online_deadline() {
+        let mut pending = offer(vec![hit("LrcLib", synced("line"))], false, false);
+        pending.reading_file = true;
+        assert_eq!(pending.verdict(true), Verdict::Wait);
+        pending.reading_file = false;
+        assert_eq!(pending.verdict(true), Verdict::Show);
     }
 
     #[test]

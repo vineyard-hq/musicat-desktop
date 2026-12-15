@@ -249,6 +249,34 @@ enum Scope {
     Album,
 }
 
+/// Return only the languages followed by a version marker, even in a compound
+/// qualifier such as "Japanese Ver. - Live". The caller passes a lowercased qualifier.
+pub fn languages(qualifier: &str) -> Vec<String> {
+    let composed: String = qualifier.nfc().collect();
+    let words: Vec<_> = composed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    language_words(&words).map(str::to_owned).collect()
+}
+
+/// A marker may follow a separate word or be attached, as in "日本語ver".
+fn language_words<'a>(words: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
+    words.iter().enumerate().filter_map(|(index, &word)| {
+        if words
+            .get(index + 1)
+            .is_some_and(|next| VERSION_WORDS.contains(next))
+            && LANGUAGES.contains(&word)
+        {
+            return Some(word);
+        }
+        VERSION_WORDS.iter().find_map(|suffix| {
+            word.strip_suffix(suffix)
+                .filter(|rest| LANGUAGES.contains(rest))
+        })
+    })
+}
+
 /// The versions one lowercased qualifier of [`qualifiers`] names, in a fixed order, so a caller
 /// can tell which qualifier named which version. A credit such as `feat. …` names none.
 pub fn named_by(qualifier: &str) -> Vec<Version> {
@@ -378,17 +406,7 @@ fn named(qualifier: &str, scope: Scope, into: &mut Vec<Version>) {
     if a_cappella {
         add(Version::Acappella);
     }
-    // "Japanese Ver.", "Korean Version", "日本語ver"
-    let language = words
-        .windows(2)
-        .any(|pair| LANGUAGES.contains(&pair[0]) && VERSION_WORDS.contains(&pair[1]))
-        || words.iter().any(|word| {
-            VERSION_WORDS.iter().any(|ver| {
-                word.strip_suffix(ver)
-                    .is_some_and(|rest| LANGUAGES.contains(&rest))
-            })
-        });
-    if language {
+    if language_words(&words).next().is_some() {
         add(Version::Language);
     }
     if any(ARRANGED) {

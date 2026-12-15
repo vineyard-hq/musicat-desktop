@@ -50,6 +50,7 @@ impl NetEase {
             .header("Referer", "https://music.163.com")
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach netease")?;
         let status = response.status();
         if !status.is_success() {
@@ -58,6 +59,7 @@ impl NetEase {
         response
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot read the netease lyric response")
     }
 }
@@ -85,9 +87,11 @@ struct Song {
 }
 
 impl Song {
-    /// Whether this is the queried track, judged as the lookup judges the hit built from it.
+    /// Whether this is the queried track, judged as the lookup judges the hit built from it,
+    /// album included.
     fn is(&self, query: &LyricsQuery) -> bool {
-        lyrics::matches(query, &self.name, &self.artist(), self.length())
+        let album = self.album.as_ref().and_then(|album| album.name.as_deref());
+        lyrics::released(query, &self.name, &self.artist(), album, self.length())
     }
 
     fn artist(&self) -> String {
@@ -137,6 +141,7 @@ impl LyricsProvider for NetEase {
             .header("Referer", "https://music.163.com")
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach netease")?;
         let status = response.status();
         if !status.is_success() {
@@ -145,6 +150,7 @@ impl LyricsProvider for NetEase {
         let answer: SearchAnswer = response
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot read the netease search response")?;
         let songs = answer.result.map(|result| result.songs).unwrap_or_default();
         // a song the lookup would drop for not being the track is never asked for its sheet,
@@ -160,9 +166,7 @@ impl LyricsProvider for NetEase {
                 let sheet = netease
                     .lyric(song.id)
                     .await
-                    .inspect_err(|error| {
-                        log::warn!("lyrics: netease did not hand over {}: {error:#}", song.id)
-                    })
+                    .inspect_err(|_| log::warn!("lyrics: netease did not hand over a sheet"))
                     .ok()?;
                 hit(&song, &sheet)
             });
@@ -194,29 +198,30 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
             .and_then(|verse| verse.lyric.clone())
             .filter(|text| !text.trim().is_empty())
     };
+    let artists: Vec<String> = song
+        .artists
+        .iter()
+        .filter_map(|artist| artist.name.clone())
+        .collect();
+    // each sheet is checked for heading another song before the two are weighed, so a wrong
+    // line-timed sheet never displaces a word-timed one that is right
+    let headed = |mut lines: Vec<LyricsLine>| {
+        (lyrics::sheet::headed(&mut lines, &song.name, &artists) && !lines.is_empty())
+            .then_some(lines)
+    };
     let worded = lyric(&sheet.yrc)
         .map(|yrc| parse_yrc(&yrc))
         .filter(|lines| !lines.is_empty());
     let timed = lyric(&sheet.lrc)
         .map(|text| lrc::parse(&text))
         .filter(|lines| !lines.is_empty());
-    let lines = fuller(worded, timed);
+    let lines = fuller(worded.and_then(headed), timed.and_then(headed));
     let quiet = sheet.pure_music || lines.as_deref().is_some_and(lyrics::sheet::instrumental);
     let lyrics = match (lines, quiet) {
         (_, true) => lyrics::plain(""),
-        (Some(mut lines), false) => {
-            let artists: Vec<String> = song
-                .artists
-                .iter()
-                .filter_map(|artist| artist.name.clone())
-                .collect();
-            if !lyrics::sheet::headed(&mut lines, &song.name, &artists) {
-                return None;
-            }
-            Lyrics::Synced {
-                lines: lines.into(),
-            }
-        }
+        (Some(lines), false) => Lyrics::Synced {
+            lines: lines.into(),
+        },
         (None, false) => return None,
     };
 
@@ -243,7 +248,9 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
 }
 
 /// The word-timed sheet unless it stops well short of the line-timed one, as a yrc cut off
-/// after the first chorus does, since a whole song beats word timing over part of it.
+/// after the first chorus does, since a whole song beats word timing over part of it. Each sheet
+/// is measured by the stamps it sings to: a word's end, or a line-timed line's start, since the
+/// end a line-timed line is closed with can be padding such as a blank closing stamp.
 fn fuller(
     worded: Option<Vec<LyricsLine>>,
     timed: Option<Vec<LyricsLine>>,
@@ -251,7 +258,8 @@ fn fuller(
     let end = |lines: &[LyricsLine]| {
         lines
             .iter()
-            .map(|line| line.end.unwrap_or(line.start))
+            .filter(|line| !line.text.trim().is_empty())
+            .map(LyricsLine::last_vocal_stamp)
             .max()
             .unwrap_or_default()
             .as_secs_f64()
@@ -434,6 +442,79 @@ mod tests {
         assert!(picked.iter().all(|line| line.words.is_some()));
 
         assert_eq!(fuller(None, Some(whole.clone())), Some(whole));
+    }
+
+    #[test]
+    fn a_blank_closing_stamp_never_displaces_word_timing() {
+        // the last sung line starts at 3:00, and a blank stamp pads the sheet out to 4:20
+        let padded = lrc::parse("[00:10.00]one\n[01:00.00]two\n[03:00.00]three\n[04:20.00]\n");
+        let full = parse_yrc("[10000,2000](10000,500,0)one\n[160000,4000](160000,2000,0)three\n");
+
+        let picked = fuller(Some(full), Some(padded)).expect("a sheet is kept");
+        assert!(picked.iter().all(|line| line.words.is_some()));
+    }
+
+    #[test]
+    fn a_wrong_lrc_header_never_displaces_a_right_yrc() {
+        let song = Song {
+            id: 1,
+            name: "Blinding Lights".to_owned(),
+            duration: 200_000,
+            artists: vec![Named {
+                name: Some("The Weeknd".to_owned()),
+            }],
+            album: None,
+        };
+        let verse = |text: &str| {
+            Some(Verse {
+                lyric: Some(text.to_owned()),
+            })
+        };
+        let sheet = Sheet {
+            yrc: verse("[10000,2000](10000,500,0)one\n[170000,4000](170000,2000,0)three\n"),
+            lrc: verse("[00:01.00]The Weeknd - Save Your Tears\n[00:10.00]one\n[03:30.00]three\n"),
+            pure_music: false,
+        };
+
+        let found = hit(&song, &sheet).expect("the yrc is kept");
+        let Lyrics::Synced { lines } = found.lyrics else {
+            panic!("the sheet is synced");
+        };
+        assert!(lines.iter().all(|line| line.words.is_some()));
+
+        let wrong = Sheet { yrc: None, ..sheet };
+        assert!(hit(&song, &wrong).is_none());
+    }
+
+    #[test]
+    fn a_live_album_song_never_takes_a_shortlist_place() {
+        let song = |id: u64, album: &str| Song {
+            id,
+            name: "Blinding Lights".to_owned(),
+            duration: 200_000,
+            artists: vec![Named {
+                name: Some("The Weeknd".to_owned()),
+            }],
+            album: Some(Named {
+                name: Some(album.to_owned()),
+            }),
+        };
+        let query = LyricsQuery {
+            title: "Blinding Lights".to_owned(),
+            artist: "The Weeknd".to_owned(),
+            duration: Duration::from_secs(200),
+            ..LyricsQuery::default()
+        };
+        let songs = (0..CANDIDATES as u64)
+            .map(|id| song(id, "Live at SoFi Stadium"))
+            .chain([song(9, "After Hours")]);
+
+        let songs = songs.filter(|song| song.is(&query)).collect();
+        let ids: Vec<u64> = shortlist(songs, query.duration)
+            .iter()
+            .map(|song| song.id)
+            .collect();
+        assert_eq!(ids, vec![9]);
     }
 
     #[test]

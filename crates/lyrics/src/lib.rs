@@ -99,9 +99,11 @@ pub fn rank_with_priority(
         .into_iter()
         .filter(|hit| eligible(query, hit))
         .map(|mut hit| {
-            let native = quality::native(&hit.lyrics, query.duration);
+            let mut native = quality::native(&hit.lyrics, query.duration);
             if worded_first && !native && hit.lyrics.worded() {
                 quality::clean(&mut hit.lyrics, query.duration);
+                // a sheet held back only by a broken background lane is native once it is gone
+                native = quality::native(&hit.lyrics, query.duration);
             }
             (
                 grade(query, &hit, worded_first, native),
@@ -206,8 +208,33 @@ pub fn instrumental(query: &LyricsQuery, hits: &[LyricsHit]) -> bool {
 /// in its title or album that the track lacks, and a length close enough when both are known.
 /// Ranking and the instrumental check never look at any other hit.
 pub fn matched(query: &LyricsQuery, hit: &LyricsHit) -> bool {
-    matches(query, &hit.title, &hit.artist, hit.duration)
-        && !recording::apart(query, &hit.title, hit.album.as_deref())
+    released(
+        query,
+        &hit.title,
+        &hit.artist,
+        hit.album.as_deref(),
+        hit.duration,
+    )
+}
+
+/// [`matches`] with the album a source lists the song on, read as [`matched`] reads a hit's, so
+/// a song on a live or session record never takes a place a source keeps for its candidates.
+pub fn released(
+    query: &LyricsQuery,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    duration: Option<Duration>,
+) -> bool {
+    if !alike(title, &query.title) || !artists_alike(artist, &query.artist) {
+        return false;
+    }
+    if recording::apart(query, title, album) {
+        return false;
+    }
+    duration.is_none_or(|duration| {
+        query.duration.is_zero() || duration.as_secs().abs_diff(query.duration.as_secs()) <= WAY_OFF
+    })
 }
 
 /// [`matched`] for a song a source lists before handing over its lyrics, so a source can skip
@@ -215,15 +242,7 @@ pub fn matched(query: &LyricsQuery, hit: &LyricsHit) -> bool {
 /// `(Live)` for a studio track or `(Sped Up)`, is another recording. The music video tags of a
 /// YouTube title and remaster labels name none.
 pub fn matches(query: &LyricsQuery, title: &str, artist: &str, duration: Option<Duration>) -> bool {
-    if !alike(title, &query.title) || !artists_alike(artist, &query.artist) {
-        return false;
-    }
-    if recording::apart(query, title, None) {
-        return false;
-    }
-    duration.is_none_or(|duration| {
-        query.duration.is_zero() || duration.as_secs().abs_diff(query.duration.as_secs()) <= WAY_OFF
-    })
+    released(query, title, artist, None, duration)
 }
 
 /// How well a hit matches the query, higher being better. Word timing earns its bonus only when
@@ -776,6 +795,98 @@ mod tests {
         assert_eq!(ranked[1].duration, None);
         assert!(ranked[2..4].iter().all(|hit| !hit.lyrics.worded()));
         assert!(!ranked[4].lyrics.synced());
+    }
+
+    #[test]
+    fn a_padded_line_end_does_not_erase_the_other_lines_word_timing() {
+        let mut hit = measured("Jaded", 263);
+        let Lyrics::Synced { lines } = &mut hit.lyrics else {
+            unreachable!()
+        };
+        let last = std::sync::Arc::make_mut(lines).last_mut().unwrap();
+        last.words = None;
+        last.end = Some(Duration::from_secs(280));
+        let ranked = rank_with_priority(&query(), vec![hit], &[], true);
+        assert!(excellent(&query(), &ranked[0]));
+    }
+
+    #[test]
+    fn cleaning_an_overrun_cannot_certify_a_longer_recording() {
+        let mut hit = measured("Jaded", 263);
+        let Lyrics::Synced { lines } = &mut hit.lyrics else {
+            unreachable!()
+        };
+        let last = std::sync::Arc::make_mut(lines).last_mut().unwrap();
+        last.end = None;
+        last.words.as_mut().unwrap().last_mut().unwrap().end = Duration::from_secs(280);
+        let ranked = rank_with_priority(&query(), vec![hit], &[], true);
+        assert!(ranked[0].lyrics.synced());
+        assert!(!excellent(&query(), &ranked[0]));
+    }
+
+    #[test]
+    fn a_sheet_cleaned_of_broken_lanes_is_graded_again() {
+        let mut lanes = measured("Jaded", 263);
+        let Lyrics::Synced { lines } = &mut lanes.lyrics else {
+            unreachable!()
+        };
+        for line in std::sync::Arc::make_mut(lines) {
+            // a background word held for half a minute is a stamp of something else
+            let echo = timed(line.start.as_secs(), &[(500, 30_500, "(ooh)")]);
+            line.secondary.push(music::LyricsLane {
+                start: echo.start,
+                end: echo.end,
+                text: echo.text,
+                romanized: None,
+                words: echo.words,
+            });
+        }
+        assert!(!excellent(&query(), &lanes));
+        let mut synced = hit("Jaded", "Spiritbox", 263, true);
+        synced.source = "First";
+
+        let ranked = rank_with_priority(
+            &query(),
+            vec![synced, lanes],
+            &["First".to_owned(), "test".to_owned()],
+            true,
+        );
+
+        assert_eq!(ranked[0].source, "test");
+        assert!(best_hit(&query(), &ranked[0], true));
+        let Lyrics::Synced { lines } = &ranked[0].lyrics else {
+            unreachable!()
+        };
+        assert!(lines.iter().all(|line| line.secondary[0].words.is_none()));
+    }
+
+    #[test]
+    fn a_live_album_song_never_takes_a_candidate_place() {
+        assert!(released(
+            &query(),
+            "Jaded",
+            "Spiritbox",
+            Some("Eternal Blue"),
+            None
+        ));
+        assert!(!released(
+            &query(),
+            "Jaded",
+            "Spiritbox",
+            Some("Live in London"),
+            None
+        ));
+        let mut korean = query();
+        korean.title = "Jaded (Korean Ver.)".to_owned();
+        assert!(!released(
+            &korean,
+            "Jaded (Japanese Ver.)",
+            "Spiritbox",
+            None,
+            None
+        ));
+        assert!(!excellent(&korean, &measured("Jaded (Japanese Ver.)", 263)));
+        assert!(excellent(&korean, &measured("Jaded (Korean Version)", 263)));
     }
 
     #[test]

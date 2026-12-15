@@ -49,13 +49,7 @@ pub(crate) fn native(lyrics: &Lyrics, duration: Duration) -> bool {
     if sung.len() < LEAST_LINES {
         return false;
     }
-    // one line sung past the end is enough to show the sheet is for a longer recording
-    let overrun = !duration.is_zero()
-        && sung
-            .iter()
-            .filter_map(|line| line.sung_end())
-            .any(|end| end > duration.saturating_add(OVERRUN));
-    if overrun {
+    if overruns(lines, duration) {
         return false;
     }
     let timed: Vec<&LyricsLine> = sung
@@ -92,19 +86,27 @@ pub(crate) fn native(lyrics: &Lyrics, duration: Duration) -> bool {
     judged.len() < JUDGED_LINES || even as f64 <= EVEN_LINES * judged.len() as f64
 }
 
+/// Even a single vocal past the end may indicate a longer recording.
+fn overruns(lines: &[LyricsLine], duration: Duration) -> bool {
+    !duration.is_zero()
+        && lines
+            .iter()
+            .filter(|line| lettered(&line.text))
+            .map(LyricsLine::last_vocal_stamp)
+            .any(|end| end > duration.saturating_add(OVERRUN))
+}
+
 /// A partial sheet may have genuine timing on just a few lines. Keep those words, but
 /// fall back to line highlighting where individual spans or the text are unusable.
 pub(super) fn clean(lyrics: &mut Lyrics, duration: Duration) {
     let Lyrics::Synced { lines } = lyrics else {
         return;
     };
+    // Removing just the outlying word could promote the rest of a different recording
+    // to excellent. Keep the original in the cache, and use line timing for this play.
+    let overrun = overruns(lines, duration);
     let usable = |words: Option<&[LyricsWord]>, text: &str, start: Duration| {
-        credible_words(words, text, start)
-            && (duration.is_zero()
-                || words
-                    .iter()
-                    .flat_map(|w| w.iter())
-                    .all(|w| w.end <= duration.saturating_add(OVERRUN)))
+        !overrun && credible_words(words, text, start)
     };
     for line in std::sync::Arc::make_mut(lines) {
         if line.worded() && !usable(line.words.as_deref(), &line.text, line.start) {

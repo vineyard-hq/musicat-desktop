@@ -51,6 +51,7 @@ impl Kugou {
             .header("User-Agent", AGENT)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach kugou")?;
         let status = response.status();
         if !status.is_success() {
@@ -59,6 +60,7 @@ impl Kugou {
         let answer: SearchAnswer = response
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot read the kugou search response")?;
         Ok(answer.data.map(|data| data.info).unwrap_or_default())
     }
@@ -77,6 +79,7 @@ impl Kugou {
             .header("User-Agent", AGENT)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach the kugou lyric index")?;
         let status = response.status();
         if !status.is_success() {
@@ -85,6 +88,7 @@ impl Kugou {
         let answer: CandidateAnswer = response
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot read the kugou candidate response")?;
         Ok(answer.candidates)
     }
@@ -104,6 +108,7 @@ impl Kugou {
             .header("User-Agent", AGENT)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach the kugou lyric download")?;
         let status = response.status();
         if !status.is_success() {
@@ -112,6 +117,7 @@ impl Kugou {
         let answer: Download = response
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot read the kugou download response")?;
         let content = answer
             .content
@@ -146,9 +152,11 @@ struct Song {
 }
 
 impl Song {
-    /// Whether this is the queried track, judged as the lookup judges the hits built from it.
+    /// Whether this is the queried track, judged as the lookup judges the hits built from it,
+    /// album included.
     fn is(&self, query: &LyricsQuery) -> bool {
-        lyrics::matches(query, &self.name, &self.singer, self.length())
+        let album = (!self.album.is_empty()).then_some(self.album.as_str());
+        lyrics::released(query, &self.name, &self.singer, album, self.length())
     }
 
     fn length(&self) -> Option<Duration> {
@@ -202,18 +210,15 @@ impl LyricsProvider for Kugou {
                 let candidates = kugou
                     .candidates(&song)
                     .await
-                    .inspect_err(|error| {
-                        log::warn!("lyrics: kugou did not list {}: {error:#}", song.hash)
-                    })
+                    .inspect_err(|_| log::warn!("lyrics: kugou did not list a song's sheets"))
                     .ok()?;
                 let mut hits: Vec<LyricsHit> = Vec::new();
                 for candidate in worded_first(candidates) {
-                    let Ok(krc) = kugou.krc(&candidate).await.inspect_err(|error| {
-                        log::warn!(
-                            "lyrics: kugou did not hand over {}: {error:#}",
-                            candidate.id
-                        )
-                    }) else {
+                    let Ok(krc) = kugou
+                        .krc(&candidate)
+                        .await
+                        .inspect_err(|_| log::warn!("lyrics: kugou did not hand over a sheet"))
+                    else {
                         continue;
                     };
                     hits.extend(hit(&song, &krc, &title));
@@ -430,6 +435,25 @@ mod tests {
         let songs = (0..SONGS)
             .map(|index| song(&format!("cover{index}"), "Other Song", "Someone", 200))
             .chain([song("right", "Blinding Lights", "The Weeknd", 203)]);
+
+        let picked = shortlist(
+            songs.filter(|song| song.is(&query)).collect(),
+            query.duration,
+        );
+        let hashes: Vec<&str> = picked.iter().map(|song| song.hash.as_str()).collect();
+        assert_eq!(hashes, vec!["right"]);
+    }
+
+    #[test]
+    fn a_live_album_song_never_takes_a_shortlist_place() {
+        let query = query();
+        let on = |hash: &str, album: &str| Song {
+            album: album.to_owned(),
+            ..song(hash, "Blinding Lights", "The Weeknd", 200)
+        };
+        let songs = (0..SONGS)
+            .map(|index| on(&format!("live{index}"), "Live at SoFi Stadium"))
+            .chain([on("right", "After Hours")]);
 
         let picked = shortlist(
             songs.filter(|song| song.is(&query)).collect(),

@@ -6,6 +6,32 @@
 use music::LyricsQuery;
 use music::version::{self, Version};
 
+/// Short and native names of a language, each with the English name it stands for, so
+/// `JP Ver.` and `日本語ver` name the same version as `Japanese Version`.
+const LANGUAGE_NAMES: &[(&str, &str)] = &[
+    ("eng", "english"),
+    ("en", "english"),
+    ("jp", "japanese"),
+    ("jpn", "japanese"),
+    ("日本語", "japanese"),
+    ("kor", "korean"),
+    ("kr", "korean"),
+    ("韓国語", "korean"),
+    ("한국어", "korean"),
+    ("cn", "chinese"),
+    ("中文", "chinese"),
+    ("español", "spanish"),
+    ("espanol", "spanish"),
+];
+
+/// One version a title or album names. A language version carries the language it is sung in,
+/// so a Japanese version and a Korean version are told apart.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Named {
+    version: Version,
+    language: Option<String>,
+}
+
 /// Whether a hit names a version the queried track does not, such as a live take for a studio
 /// track or a sped-up upload, so its timing belongs to another recording. A hit that names no
 /// version is never apart, since sources often drop the label.
@@ -22,14 +48,90 @@ pub(crate) fn confirmed(query: &LyricsQuery, title: &str, album: Option<&str>) -
     named(title, album) == asked(query)
 }
 
-fn asked(query: &LyricsQuery) -> Vec<Version> {
+fn asked(query: &LyricsQuery) -> Vec<Named> {
     named(&query.title, query.album.as_deref())
 }
 
 /// The versions a title and album name that make a different recording, in a fixed order.
-fn named(title: &str, album: Option<&str>) -> Vec<Version> {
-    version::versions(title, album.unwrap_or_default())
+fn named(title: &str, album: Option<&str>) -> Vec<Named> {
+    let versions = version::versions(title, album.unwrap_or_default());
+    let has_language = versions.contains(&Version::Language);
+    let mut found: Vec<Named> = versions
         .into_iter()
-        .filter(|version| !version.keeps_recording() && *version != Version::Video)
-        .collect()
+        .filter(|version| {
+            !version.keeps_recording()
+                && *version != Version::Video
+                && *version != Version::Language
+        })
+        .map(|version| Named {
+            version,
+            language: None,
+        })
+        .collect();
+    if has_language {
+        // Only a title names a language version, one qualifier at a time.
+        for qualifier in version::qualifiers(title) {
+            if !version::named_by(&qualifier).contains(&Version::Language) {
+                continue;
+            }
+            for word in version::languages(&qualifier) {
+                let language = LANGUAGE_NAMES
+                    .iter()
+                    .find(|(name, _)| *name == word)
+                    .map_or(word, |(_, english)| (*english).to_owned());
+                let named = Named {
+                    version: Version::Language,
+                    language: Some(language),
+                };
+                if !found.contains(&named) {
+                    found.push(named);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(title: &str) -> LyricsQuery {
+        LyricsQuery {
+            title: title.to_owned(),
+            artist: "Artist".to_owned(),
+            ..LyricsQuery::default()
+        }
+    }
+
+    #[test]
+    fn other_qualifiers_and_decomposed_accents_do_not_change_the_language() {
+        assert!(confirmed(
+            &query("Song (English Ver. - Clean)"),
+            "Song (English Ver.)",
+            None
+        ));
+        assert!(confirmed(
+            &query("Song (Japanese Ver. - Live)"),
+            "Song (Japanese Ver.) (Live)",
+            None
+        ));
+        assert!(confirmed(
+            &query("Song (Espan\u{303}ol Versio\u{301}n)"),
+            "Song (Spanish Version)",
+            None
+        ));
+    }
+
+    #[test]
+    fn language_versions_are_told_apart() {
+        let japanese = query("Song (Japanese Ver.)");
+        assert!(apart(&japanese, "Song (Korean Version)", None));
+        assert!(!confirmed(&japanese, "Song (Korean Version)", None));
+        assert!(!apart(&japanese, "Song (日本語ver)", None));
+        assert!(confirmed(&japanese, "Song (JP Version)", None));
+        assert!(confirmed(&japanese, "Song (Japanese Ver.)", None));
+        assert!(apart(&query("Song"), "Song (Japanese Ver.)", None));
+    }
 }

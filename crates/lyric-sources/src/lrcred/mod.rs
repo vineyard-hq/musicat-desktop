@@ -54,6 +54,7 @@ impl LrcRed {
             .header("User-Agent", AGENT)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach the apple lyrics catalogue")?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -65,6 +66,7 @@ impl LrcRed {
         let found: Found = response
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot read the apple lyrics catalogue response")?;
         Ok(found.results)
     }
@@ -79,6 +81,7 @@ impl LrcRed {
             .header("User-Agent", AGENT)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach the apple lyrics sheet")?;
         let status = response.status();
         if !status.is_success() {
@@ -87,6 +90,7 @@ impl LrcRed {
         response
             .text()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot read the apple lyrics sheet")
     }
 }
@@ -118,9 +122,17 @@ impl Match {
         self.timing_type == "word" || self.timing_type == "syllable"
     }
 
-    /// Whether this is the queried track, judged as the lookup judges the hit built from it.
+    /// Whether this is the queried track, judged as the lookup judges the hit built from it,
+    /// album included.
     fn is(&self, query: &LyricsQuery) -> bool {
-        lyrics::matches(query, &self.track_name, &self.artist_name, self.length())
+        let album = (!self.album_name.is_empty()).then_some(self.album_name.as_str());
+        lyrics::released(
+            query,
+            &self.track_name,
+            &self.artist_name,
+            album,
+            self.length(),
+        )
     }
 
     fn length(&self) -> Option<Duration> {
@@ -156,10 +168,7 @@ impl LyricsProvider for LrcRed {
         let album = query.album.as_deref().filter(|album| !album.is_empty());
         let mut found = openable(query, self.find(query, album).await?);
         if found.is_empty() && album.is_some() {
-            log::debug!(
-                "lyrics: apple catalogue found no album match for {}, retrying without the album",
-                query.title
-            );
+            log::debug!("lyrics: apple catalogue found no album match, retrying without the album");
             found = openable(query, self.find(query, None).await?);
         }
 
@@ -170,10 +179,7 @@ impl LyricsProvider for LrcRed {
             let sheet = match self.sheet(url).await.and_then(|xml| ttml::parse(&xml)) {
                 Ok(sheet) => sheet,
                 Err(error) => {
-                    log::warn!(
-                        "lyrics: apple catalogue sheet for {} failed: {error:#}",
-                        found.track_name
-                    );
+                    log::warn!("lyrics: an apple catalogue sheet could not be read");
                     failure = Some(error);
                     continue;
                 }
@@ -252,6 +258,21 @@ mod tests {
         );
         let urls: Vec<&str> = picked.iter().map(|(_, url)| url.as_str()).collect();
         assert_eq!(urls, vec!["https://c", "https://b"]);
+    }
+
+    #[test]
+    fn a_live_album_match_never_takes_a_place() {
+        let on = |album: &str, url: String| Match {
+            album_name: album.to_owned(),
+            ..found("Blinding Lights", "The Weeknd", "word", Some(&url))
+        };
+        let many = (0..TRIES)
+            .map(|index| on("Live at SoFi Stadium", format!("https://live{index}")))
+            .chain([on("After Hours", "https://right".to_owned())])
+            .collect();
+        let picked = openable(&query(), many);
+        let urls: Vec<&str> = picked.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(urls, vec!["https://right"]);
     }
 
     #[test]

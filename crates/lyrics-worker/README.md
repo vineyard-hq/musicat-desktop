@@ -31,8 +31,9 @@ cargo run --locked -p probe --example lyrics_replay -- replay 50 --deadline 750
 ```
 
 The three sample sizes (10, 50 and 250) overlap. Recording resumes completed tracks
-from the same database. Replay stays offline. Use a separate `--db` path per API
-or experiment. The ignored default database under `target/lyrics-replay` contains
+from the same database. Use a separate `--db` path per API or experiment. The recorder
+locks the file for the run. Replay stays offline and rejects mixed API recordings.
+The ignored default database under `target/lyrics-replay` contains
 lyrics and should stay local. Display times are estimates from arrival times, with
 no rendering or romanization cost. An excellent result passes timing and recording
 checks. Accuracy against the audio still needs listening tests.
