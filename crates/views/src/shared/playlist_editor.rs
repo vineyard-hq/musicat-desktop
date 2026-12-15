@@ -124,6 +124,9 @@ pub(crate) struct PlaylistEditor {
     cover: CoverEdit,
     picking: Option<Task<()>>,
     focus: ModalFocus,
+    /// The name the dialog filled in from a found list, which another list replaces for as long
+    /// as the listener has not changed it.
+    filled_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +201,7 @@ impl PlaylistEditor {
                     cover: CoverEdit::Keep,
                     picking: None,
                     focus: ModalFocus::new(cx),
+                    filled_name: None,
                 }
             });
             cx.set_global(Installed(editor));
@@ -220,6 +224,7 @@ impl PlaylistEditor {
         };
         self.initial_description = initial_description.clone();
         self.cover = CoverEdit::Keep;
+        self.filled_name = None;
         self.picking = None;
         self.name.update(cx, |input, cx| {
             input.set_text(name, cx);
@@ -370,15 +375,21 @@ impl PlaylistEditor {
                 || Musicat::global(cx).imports.read(cx).file_chosen())
     }
 
-    /// Fills a blank name with the name of the list the link names, once it is found.
+    /// Fills the name with the name of the list the link names, once it is found: a blank name,
+    /// or one filled in from an earlier link that the listener has not changed since.
     fn name_from_link(&mut self, imports: &Entity<state::Imports>, cx: &mut Context<Self>) {
         let Some(Recognition::Found(found)) = imports.read(cx).recognition() else {
             return;
         };
-        if !self.importing(cx) || !self.name.read(cx).text().trim().is_empty() {
+        if !self.importing(cx) {
+            return;
+        }
+        let typed = self.name.read(cx).text().trim().to_owned();
+        if !replaceable(&typed, self.filled_name.as_deref()) || typed == found.preview.name {
             return;
         }
         let name = found.preview.name.clone();
+        self.filled_name = Some(name.clone());
         self.name.update(cx, |input, cx| input.set_text(name, cx));
     }
 
@@ -1015,6 +1026,12 @@ fn cover_preview(edit: &CoverEdit, playlist: &Playlist) -> Option<SharedString> 
     }
 }
 
+/// Whether a found list's name may take the place of `typed`, the name field's text: it may
+/// while the field is blank or still holds `filled`, the name the dialog put there itself.
+fn replaceable(typed: &str, filled: Option<&str>) -> bool {
+    typed.is_empty() || filled.is_some_and(|filled| filled.trim() == typed)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1177,5 +1194,14 @@ mod tests {
             assert_eq!(details, create + cover + pad);
             assert!(details > cover * 3.4);
         }
+    }
+
+    #[test]
+    fn a_name_filled_from_one_link_gives_way_to_the_next_until_the_listener_edits_it() {
+        assert!(replaceable("", None));
+        assert!(replaceable("Road trip", Some("Road trip")));
+        // the listener typed their own name, or changed the one filled in
+        assert!(!replaceable("Mine", None));
+        assert!(!replaceable("Road trip 2", Some("Road trip")));
     }
 }
