@@ -314,20 +314,28 @@ toast-import-added-repeats = { $count ->
     [one] { $repeats } repeat kept once
    *[other] { $repeats } repeats kept once
 }
-toast-import-some = { $count } of { $total } songs matched
-toast-import-some-repeats = { $count } of { $total } songs matched · { $repeats ->
+toast-import-some = { $count } of { $total } songs added
+toast-import-some-repeats = { $count } of { $total } songs added · { $repeats ->
     [one] { $repeats } repeat kept once
    *[other] { $repeats } repeats kept once
 }
 toast-import-partial = Playlist partly imported
-toast-import-partial-note = { $count } of { $total } songs could be read
+toast-import-partial-note = { $count } of { $total } songs added
+toast-import-partial-repeats-note = { $count } of { $total } songs added · { $repeats ->
+    [one] { $repeats } repeat kept once
+   *[other] { $repeats } repeats kept once
+}
+toast-import-unreadable-note = { $count } of { $total } songs added · { $unreadable ->
+    [one] 1 row couldn't be brought over
+   *[other] { $unreadable } rows couldn't be brought over
+}
 toast-import-partial-cut = { $count ->
     [one] Only the first song could be read
    *[other] Only the first { $count } songs could be read
 }
-toast-import-partial-full-note = { $count } of { $total } songs could be read. { $full ->
-    [one] 1 song didn't fit. Make room, then add it under Not added yet
-   *[other] { $full } songs didn't fit. Make room, then add them under Not added yet
+toast-import-partial-full-note = { $count } of { $total } songs added · { $full ->
+    [one] 1 didn't fit
+   *[other] { $full } didn't fit
 }
 toast-import-partial-full-cut = { $count ->
     [one] Only the first song could be read
@@ -343,8 +351,8 @@ toast-import-updated-added = { $count ->
    *[other] { $count } new songs added
 }
 toast-import-updated-some = { $total ->
-    [one] { $count } of { $total } new song matched
-   *[other] { $count } of { $total } new songs matched
+    [one] { $count } of { $total } new song added
+   *[other] { $count } of { $total } new songs added
 }
 toast-import-stopped = Import stopped
 toast-import-stopped-note = { $count ->
@@ -367,7 +375,7 @@ toast-import-review = { $review ->
     [one] Review 1 song
    *[other] Review { $review } songs
 }
-toast-import-review-added = Added { $name } near its original place
+toast-import-review-added = Added { $name }
 toast-import-review-refused = The playlist wouldn't take { $name }
 toast-import-review-full = The playlist is full, so { $name } didn't fit
 toast-import-review-failed = Couldn't add { $name }. Try again in a moment

@@ -11,7 +11,7 @@ type Run = Rc<dyn Fn(&mut App)>;
 
 /// What a toast reports, which picks its icon. `Loading` stays up until it is settled or
 /// dismissed.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// A plain message with no icon.
     Plain,
@@ -388,6 +388,24 @@ impl Toasts {
             this.arm(id, cx);
             cx.notify();
         });
+    }
+
+    /// Settles toast `id` into `toast` as [`Self::settle`] does, or shows `toast` anew when the
+    /// listener dismissed `id` meanwhile, so a result is never lost with the toast that waited
+    /// for it. Answers the id `toast` is shown under.
+    pub fn settle_or_post(id: usize, toast: Toast, cx: &mut App) -> usize {
+        let shown = Self::entity(cx)
+            .read(cx)
+            .shown
+            .iter()
+            .any(|shown| shown.id == id);
+        match shown {
+            true => {
+                Self::settle(id, toast, cx);
+                id
+            }
+            false => Self::post(toast, cx),
+        }
     }
 
     /// Moves the progress toast `id` shows to `done`, from 0 to 1, leaving its clock and the rest

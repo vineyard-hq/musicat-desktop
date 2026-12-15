@@ -24,7 +24,8 @@ use logic::matching::{
 };
 use music::features::{GuestCatalog, ListCards, Placed, PlaylistImport, SongIdentity};
 use music::import::{
-    Availability, Completeness, Preview, RetrieveError, Source, SourceRecording, SourceRef, plan,
+    Availability, Completeness, Preview, RetrieveError, Shortfall, Source, SourceRecording,
+    SourceRef, plan,
 };
 use music::{Gone, ItemId, RefusedWrite, SignInFailure, Track, TrackId, trouble};
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,19 @@ pub struct Progress {
     pub total: u32,
     /// Waiting for a connection, or for the import before it.
     pub waiting: bool,
+}
+
+/// A playlist an import is filling that the library does not list yet, which the grid shows as
+/// a tile of its own until the library does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arriving {
+    /// The playlist's id, the one the library will list it under.
+    pub playlist: ItemId,
+    /// The name the playlist gets, the card's name with " (2)" and so on for later parts.
+    pub name: String,
+    /// The cover the card showed, when it had one.
+    pub artwork: Option<String>,
+    pub progress: Progress,
 }
 
 /// Where a job has got. Stored by [`Phase::key`].
@@ -338,6 +352,11 @@ pub struct Imports {
     keep_task: Option<Task<()>>,
     /// The songs a playlist's page offers for review, and the choices being applied to them.
     review: review::Review,
+    /// The loading toast each import posted as it started, by batch, which the end of its last
+    /// playlist settles in place.
+    toasts: HashMap<String, usize>,
+    /// The jobs of an import being saved, shown to the library before they are taken on.
+    starting: Vec<Job>,
 }
 
 impl Imports {
@@ -380,6 +399,8 @@ impl Imports {
             revisit_task: None,
             keep_task: None,
             review: review::Review::default(),
+            toasts: HashMap::new(),
+            starting: Vec::new(),
         };
         imports.load(cx);
         imports
@@ -401,18 +422,49 @@ impl Imports {
         !self.jobs.is_empty()
     }
 
-    /// How far the import into `playlist` has got, while one is under way.
+    /// How far the import into `playlist` has got, while one is under way, also before the
+    /// playlist itself exists.
     pub fn progress(&self, playlist: &ItemId) -> Option<Progress> {
         let (index, job) = self
             .jobs
             .iter()
             .enumerate()
-            .find(|(_, job)| job.created && ItemId::provider(&job.playlist) == *playlist)?;
+            .find(|(_, job)| ItemId::provider(&job.playlist) == *playlist)?;
         Some(Progress {
             written: job.counts.written,
             total: job.counts.wanted,
             waiting: index > 0 || self.waiting,
         })
+    }
+
+    /// The playlists imports are filling that the library does not list yet, oldest first, for
+    /// the grid to show as placeholder tiles from the moment Import is pressed. Each carries the
+    /// card's name and cover, and how far it has got. A tile goes once the library lists the
+    /// playlist, which happens as its first songs go in. Updates of an earlier playlist and
+    /// second looks at songs left for review are left out, since their playlist is listed.
+    pub fn arriving(&self, cx: &App) -> Vec<Arriving> {
+        let library = self.library.read(cx);
+        let starting = self.starting.iter().map(|job| (job, true));
+        let queued = self
+            .jobs
+            .iter()
+            .enumerate()
+            .map(|(index, job)| (job, index > 0));
+        starting
+            .chain(queued)
+            .filter(|(job, _)| !job.refresh && !job.revisit)
+            .filter(|(job, _)| library.playlist(&ItemId::provider(&job.playlist)).is_none())
+            .map(|(job, waiting)| Arriving {
+                playlist: ItemId::provider(&job.playlist),
+                name: job.name.clone(),
+                artwork: job.artwork.clone(),
+                progress: Progress {
+                    written: job.counts.written,
+                    total: job.counts.wanted,
+                    waiting: waiting || self.waiting,
+                },
+            })
+            .collect()
     }
 
     /// Takes the text of the dialog's link field, which the view hands over on every change.
@@ -668,13 +720,17 @@ impl Imports {
             })
             .collect();
         self.clear(cx);
+        // the toast stays up while the import runs and turns into how it ended
         let toast = match queued {
-            true => Toast::new(Outcome::Info, "toast-import-queued").name(name),
-            false => Toast::new(Outcome::Info, "toast-import-started")
+            true => Toast::new(Outcome::Loading, "toast-import-queued").name(name),
+            false => Toast::new(Outcome::Loading, "toast-import-started")
                 .name(name)
                 .note("toast-import-keep-listening"),
         };
-        Toasts::post(toast, cx);
+        let toast = Toasts::post(toast, cx);
+        self.toasts.insert(batch.clone(), toast);
+        self.starting = jobs.clone();
+        cx.notify();
         let database = self.database.clone();
         let limit = feature.limit();
         let write = self.io.spawn_blocking(move || {
@@ -708,6 +764,7 @@ impl Imports {
             let written = join(write).await;
             this.update(cx, |this, cx| {
                 this.start_task = None;
+                this.starting.clear();
                 match written {
                     Ok(jobs) => {
                         this.jobs.extend(jobs);
@@ -715,7 +772,15 @@ impl Imports {
                     }
                     Err(error) => {
                         log::warn!("imports: cannot keep a new import: {error:#}");
-                        Toasts::show(Outcome::Failed, "toast-import-not-started", cx);
+                        let failed = Toast::new(Outcome::Failed, "toast-import-not-started");
+                        match this.toasts.remove(&batch) {
+                            Some(id) => {
+                                Toasts::settle_or_post(id, failed, cx);
+                            }
+                            None => {
+                                Toasts::post(failed, cx);
+                            }
+                        }
                     }
                 }
                 cx.notify();
@@ -751,7 +816,7 @@ impl Imports {
             self.retries = Retries::default();
         }
         self.keep(&job, cx);
-        Toasts::post(ended_toast(&job), cx);
+        self.say_ended(&job, ended_toast(&job), cx);
         self.run(cx);
         cx.notify();
     }
@@ -928,6 +993,8 @@ impl Imports {
         self.retry_task = None;
         self.revisit_task = None;
         self.review = review::Review::default();
+        self.toasts.clear();
+        self.starting.clear();
         cx.notify();
     }
 
@@ -1028,14 +1095,33 @@ impl Imports {
             // says nothing when it fails, since nobody asked for it
             if !job.revisit {
                 let toast = self.offer_review(ended_toast(&job), &job, cx);
-                Toasts::post(toast, cx);
+                self.say_ended(&job, toast, cx);
             }
             if job.created {
                 self.changed(&job.playlist, false, cx);
                 self.review_again(&job.playlist, cx);
+                // the cover the library painted while the playlist was empty or short is
+                // painted again from the songs that went in
+                let (id, songs) = (ItemId::provider(&job.playlist), job.counts.written);
+                self.library
+                    .update(cx, |library, cx| library.imported(&id, songs, cx));
             }
         }
         self.run(cx);
+    }
+
+    /// Shows how `job` ended. The last playlist of an import turns the loading toast its start
+    /// posted into `toast`; any other, or one whose start toast is gone, shows its own.
+    fn say_ended(&mut self, job: &Job, toast: Toast, cx: &mut Context<Self>) {
+        let last = !self.jobs.iter().any(|other| other.batch == job.batch);
+        match last.then(|| self.toasts.remove(&job.batch)).flatten() {
+            Some(id) => {
+                Toasts::settle_or_post(id, toast, cx);
+            }
+            None => {
+                Toasts::post(toast, cx);
+            }
+        }
     }
 
     /// Takes in what the running job has got to.
@@ -2150,61 +2236,104 @@ async fn save_entries(run: &Run, job: &Job, entries: &[Entry]) -> std::result::R
     Ok(())
 }
 
-/// The toast that says how a job ended.
+/// How a job's ending is reported: done only when every song it wanted went in, a plain note
+/// when everything was read and some songs wait for the listener's review, and a warning when
+/// rows could not be read, the read stopped short or the playlist filled.
+fn ended_outcome(job: &Job) -> Outcome {
+    let counts = job.counts;
+    match (job.phase, job.completeness) {
+        (Phase::Failed, _) => Outcome::Failed,
+        (Phase::Stopped, _) => Outcome::Info,
+        (_, Completeness::Partial { .. }) => Outcome::Warning,
+        _ if counts.full > 0 => Outcome::Warning,
+        _ if review::left_out(&counts) > 0 => Outcome::Info,
+        _ => Outcome::Done,
+    }
+}
+
+/// The toast that says how a job ended, counted as "N of M songs added".
 fn ended_toast(job: &Job) -> Toast {
     let counts = job.counts;
+    let outcome = ended_outcome(job);
     let songs = counts.entries - counts.repeats - counts.skipped;
+    // an update counts only the songs it put in itself, not those carried over
+    let carried = match job.refresh {
+        true => counts.carried,
+        false => 0,
+    };
+    let added = counts.written.saturating_sub(carried);
     let toast = match (job.phase, job.completeness) {
         (Phase::Failed, _) => {
-            let toast = Toast::new(Outcome::Failed, "toast-import-failed").name(job.name.clone());
+            let toast = Toast::new(outcome, "toast-import-failed").name(job.name.clone());
             match job.failure {
                 Some(failure) => toast.note(failure.note()),
                 None => toast,
             }
         }
-        (Phase::Stopped, _) => Toast::new(Outcome::Info, "toast-import-stopped")
+        (Phase::Stopped, _) => Toast::new(outcome, "toast-import-stopped")
             .count(counts.written as usize)
             .note("toast-import-stopped-note"),
         // a partial read is never presented as complete, even when the playlist also filled
+        // rows of a file that could not be read are no songs, so the count stays the file's
+        // songs, and the rows are named apart
+        (
+            _,
+            Completeness::Partial {
+                read,
+                expected: Some(expected),
+                why: Shortfall::Unreadable,
+            },
+        ) => Toast::new(outcome, "toast-import-partial")
+            .count(added as usize)
+            .number("total", songs.saturating_sub(carried) as usize)
+            .number("unreadable", expected.saturating_sub(read) as usize)
+            .number("full", counts.full as usize)
+            .note("toast-import-unreadable-note"),
         (_, Completeness::Partial { read, expected, .. }) => {
             let full = counts.full > 0;
-            let toast = Toast::new(Outcome::Warning, "toast-import-partial")
-                .count(read as usize)
-                .number("full", counts.full as usize);
-            match (expected, full) {
-                (Some(expected), false) => toast
-                    .number("total", expected as usize)
-                    .note("toast-import-partial-note"),
-                (Some(expected), true) => toast
-                    .number("total", expected as usize)
-                    .note("toast-import-partial-full-note"),
-                (None, false) => toast.note("toast-import-partial-cut"),
-                (None, true) => toast.note("toast-import-partial-full-cut"),
+            let toast = Toast::new(outcome, "toast-import-partial")
+                .number("full", counts.full as usize)
+                .number("repeats", counts.repeats as usize);
+            match expected {
+                // the songs the whole list would have brought, as far as the read can tell
+                Some(expected) => {
+                    let total = expected
+                        .saturating_sub(counts.repeats + counts.skipped)
+                        .saturating_sub(carried)
+                        .max(added);
+                    let note = match (full, counts.repeats > 0) {
+                        (true, _) => "toast-import-partial-full-note",
+                        (false, true) => "toast-import-partial-repeats-note",
+                        (false, false) => "toast-import-partial-note",
+                    };
+                    toast
+                        .count(added as usize)
+                        .number("total", total as usize)
+                        .note(note)
+                }
+                None => toast.count(read as usize).note(match full {
+                    true => "toast-import-partial-full-cut",
+                    false => "toast-import-partial-cut",
+                }),
             }
             .lasting()
         }
         // a full playlist is said plainly, since trying again would not help
-        _ if counts.full > 0 => Toast::new(Outcome::Warning, "toast-import-full")
+        _ if counts.full > 0 => Toast::new(outcome, "toast-import-full")
             .name(job.name.clone())
             .count(counts.full as usize)
             .note("toast-import-full-note")
             .lasting(),
-        // an update counts only the songs it put in itself, not those carried over
         _ if job.refresh => {
-            let added = counts.written.saturating_sub(counts.carried);
-            let new = songs.saturating_sub(counts.carried);
+            let new = songs.saturating_sub(carried);
             let note = match added == new {
                 true => "toast-import-updated-added",
                 false => "toast-import-updated-some",
             };
-            let toast = Toast::new(Outcome::Done, "toast-import-updated")
+            Toast::new(outcome, "toast-import-updated")
                 .count(added as usize)
                 .number("total", new as usize)
-                .note(note);
-            match added == new {
-                true => toast,
-                false => toast.lasting(),
-            }
+                .note(note)
         }
         _ => {
             let note = match (counts.written == songs, counts.repeats > 0) {
@@ -2213,17 +2342,17 @@ fn ended_toast(job: &Job) -> Toast {
                 (false, false) => "toast-import-some",
                 (false, true) => "toast-import-some-repeats",
             };
-            let toast = Toast::new(Outcome::Done, "toast-import-done")
+            Toast::new(outcome, "toast-import-done")
                 .count(counts.written as usize)
                 .number("total", songs as usize)
                 .number("repeats", counts.repeats as usize)
-                .note(note);
-            // songs left out stay on screen until the listener has seen them
-            match counts.written == songs {
-                true => toast,
-                false => toast.lasting(),
-            }
+                .note(note)
         }
+    };
+    // anything short of done stays on screen until the listener has seen it
+    let toast = match outcome {
+        Outcome::Done => toast,
+        _ => toast.lasting(),
     };
     match job.created && job.phase != Phase::Failed {
         true => toast.open(
@@ -2574,7 +2703,8 @@ mod tests {
             plan::completeness(Some(500), 200, Some(music::import::Shortfall::PageFailed));
         let toast = ended_toast(&update);
         assert_eq!(toast.key.as_ref(), "toast-import-partial");
-        assert_eq!(toast.count, Some(200));
+        // the count is of songs added, never of rows read
+        assert_eq!(toast.count, Some(0));
         assert!(toast.numbers.contains(&("total", 500)));
         assert!(toast.numbers.contains(&("full", 3)));
         assert_eq!(
@@ -2590,6 +2720,78 @@ mod tests {
         // a whole read that filled the playlist still says it is full
         update.completeness = Completeness::Whole;
         assert_eq!(ended_toast(&update).key.as_ref(), "toast-import-full");
+    }
+
+    #[test]
+    fn an_ending_is_done_only_when_every_song_went_in() {
+        let mut ended = job(1, "one");
+        ended.created = true;
+        ended.phase = Phase::Done;
+        ended.completeness = Completeness::Whole;
+        ended.counts.entries = 10;
+        ended.counts.wanted = 10;
+        ended.counts.written = 10;
+        let toast = ended_toast(&ended);
+        assert_eq!(toast.outcome, Outcome::Done);
+        assert_eq!(toast.count, Some(10));
+        assert!(toast.numbers.contains(&("total", 10)));
+        assert_eq!(toast.note.as_deref(), Some("toast-import-added"));
+
+        // everything was read and two songs wait for review: a plain note, "8 of 10 added"
+        ended.counts.written = 8;
+        ended.counts.unresolved = 2;
+        let toast = ended_toast(&ended);
+        assert_eq!(toast.outcome, Outcome::Info);
+        assert_eq!(toast.key.as_ref(), "toast-import-done");
+        assert_eq!(toast.count, Some(8));
+        assert!(toast.numbers.contains(&("total", 10)));
+        assert_eq!(toast.note.as_deref(), Some("toast-import-some"));
+
+        // a repeat is counted once on both sides
+        ended.counts.entries = 11;
+        ended.counts.repeats = 1;
+        let toast = ended_toast(&ended);
+        assert!(toast.numbers.contains(&("total", 10)));
+        assert_eq!(toast.note.as_deref(), Some("toast-import-some-repeats"));
+
+        // a full playlist warns
+        ended.counts.unresolved = 0;
+        ended.counts.full = 2;
+        assert_eq!(ended_outcome(&ended), Outcome::Warning);
+
+        // so does a read that stopped short, and its count is of songs added, not rows read
+        ended.counts.full = 0;
+        ended.completeness =
+            plan::completeness(Some(30), 11, Some(music::import::Shortfall::PageFailed));
+        let toast = ended_toast(&ended);
+        assert_eq!(toast.outcome, Outcome::Warning);
+        assert_eq!(toast.key.as_ref(), "toast-import-partial");
+        assert_eq!(toast.count, Some(8));
+        assert!(toast.numbers.contains(&("total", 29)));
+        assert_eq!(
+            toast.note.as_deref(),
+            Some("toast-import-partial-repeats-note")
+        );
+
+        // rows of a file that could not be read warn, and the count stays the file's songs
+        ended.completeness = Completeness::Partial {
+            read: 11,
+            expected: Some(14),
+            why: music::import::Shortfall::Unreadable,
+        };
+        let toast = ended_toast(&ended);
+        assert_eq!(toast.outcome, Outcome::Warning);
+        assert_eq!(toast.count, Some(8));
+        assert!(toast.numbers.contains(&("total", 10)));
+        assert!(toast.numbers.contains(&("unreadable", 3)));
+        assert_eq!(toast.note.as_deref(), Some("toast-import-unreadable-note"));
+
+        // a stop is told plainly, and a failure as one
+        ended.completeness = Completeness::Whole;
+        ended.phase = Phase::Stopped;
+        assert_eq!(ended_outcome(&ended), Outcome::Info);
+        ended.phase = Phase::Failed;
+        assert_eq!(ended_outcome(&ended), Outcome::Failed);
     }
 
     #[test]

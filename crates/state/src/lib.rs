@@ -77,9 +77,9 @@ pub use genre::{BrowsePage, GenreDetails, Genres};
 pub use history::{History, HistoryKey, HistoryState};
 pub use home::Home;
 pub use imports::{
-    FileFacts as ImportFile, FileFormat as ImportFileFormat, Found, Imports, Left as ImportLeft,
-    Problem as ImportProblem, Progress as ImportProgress, Recognition, ReviewKey, Searched,
-    Start as ImportStart, Unresolved,
+    Arriving as ImportArriving, FileFacts as ImportFile, FileFormat as ImportFileFormat, Found,
+    Imports, Left as ImportLeft, Problem as ImportProblem, Progress as ImportProgress, Recognition,
+    ReviewKey, Searched, Start as ImportStart, Unresolved,
 };
 pub use library::{
     Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem,
