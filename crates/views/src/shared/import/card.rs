@@ -380,11 +380,22 @@ impl RenderOnce for ImportCardLoading {
 #[derive(IntoElement)]
 pub(crate) struct ImportTrouble {
     problem: ImportProblem,
+    clear: Option<Clear>,
 }
 
 impl ImportTrouble {
     pub fn new(problem: ImportProblem) -> Self {
-        Self { problem }
+        Self {
+            problem,
+            clear: None,
+        }
+    }
+
+    /// Draws a button at the notice's end that puts the file that could not be read away and
+    /// calls `handler`, for a notice about a chosen file rather than a link.
+    pub fn on_clear(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.clear = Some(Rc::new(handler));
+        self
     }
 }
 
@@ -444,7 +455,26 @@ impl RenderOnce for ImportTrouble {
                 t!("playlist-import-local-only-hint"),
             ),
         };
-        Notice::new(title, message).spoken("import-trouble")
+        let notice = Notice::new(title, message).spoken("import-trouble");
+        let Some(clear) = self.clear else {
+            return notice.into_any_element();
+        };
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .child(notice.flex_1())
+            .child(
+                Button::new("import-clear-file")
+                    .ghost()
+                    .small()
+                    .reachable()
+                    .icon("icons/x.svg")
+                    .tooltip("playlist-import-clear-file")
+                    .flex_none()
+                    .on_click(move |_, window, cx| clear(window, cx)),
+            )
+            .into_any_element()
     }
 }
 

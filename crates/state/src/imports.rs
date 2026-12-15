@@ -768,6 +768,8 @@ impl Imports {
         self.file.is_some()
             || matches!(&self.recognition, Some(Recognition::Found(found)) if found.file.is_some())
             || (self.text.is_empty() && self.preview_task.is_some())
+            // a file that could not be read stands, with its reason, until put away or replaced
+            || (self.text.is_empty() && matches!(&self.recognition, Some(Recognition::Problem(_))))
     }
 
     /// Forgets the link or file the dialog was showing.
