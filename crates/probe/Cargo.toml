@@ -6,12 +6,16 @@ license.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
+fastrand.workspace = true
 image.workspace = true
 local.workspace = true
+logic = { workspace = true, features = ["bench"] }
 lyric-sources.workspace = true
 lyrics.workspace = true
 music.workspace = true
 rustls.workspace = true
+serde_json.workspace = true
 soundcloud.workspace = true
 storage.workspace = true
 tempfile.workspace = true
