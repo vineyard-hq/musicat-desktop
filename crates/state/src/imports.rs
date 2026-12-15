@@ -2064,12 +2064,16 @@ async fn retrieve(
     cx: &mut AsyncApp,
 ) -> std::result::Result<Vec<Entry>, Halt> {
     let read = {
-        let (named, reach) = (job.source.clone(), run.reach.clone());
+        let (named, reach, stop) = (job.source.clone(), run.reach.clone(), run.stop.clone());
         run.io
-            .spawn(async move { read::retrieve(&named, &reach).await })
+            .spawn(async move { read::retrieve(&named, &reach, &stop).await })
             .await
             .map_err(|_| Halt::Retry)?
     };
+    // a read Stop cut short, however it ended, is not saved: the job ends as stopped
+    if run.stop.load(Ordering::Relaxed) {
+        return Err(Halt::Wait);
+    }
     let read = read.map_err(read_halt)?;
     let count = read.entries.len() as u32;
     let completeness = plan::completeness(read.expected, count, read.short);

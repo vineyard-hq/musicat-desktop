@@ -209,16 +209,20 @@ impl Deezer {
     /// Reads every page of a list's songs from `path`, which takes `index` and `limit`. The
     /// loop ends on a page without a `next`, on a typed error, or at the most pages or rows a
     /// read takes; a page that fails once the first has been read ends the read as partial for
-    /// that reason.
+    /// that reason. Nothing more is sent once `stop` is set.
     async fn rows(
         &self,
         path: &str,
+        stop: &AtomicBool,
     ) -> Result<(Vec<Row>, Option<u32>, Option<Shortfall>), RetrieveError> {
         let mut rows = Vec::new();
         let mut total = None;
         for _ in 0..read::max_pages(PAGE) {
             let page = match self
-                .fetch::<Page>(&format!("{path}?index={}&limit={PAGE}", rows.len()))
+                .fetch_until::<Page>(
+                    &format!("{path}?index={}&limit={PAGE}", rows.len()),
+                    Some(stop),
+                )
                 .await
             {
                 Ok(page) => page,
@@ -250,9 +254,11 @@ impl Deezer {
         Ok((rows, total, Some(Shortfall::Changed)))
     }
 
-    async fn playlist(&self, id: &str) -> Result<Retrieved, RetrieveError> {
-        let playlist: Playlist = self.fetch(&format!("/playlist/{id}")).await?;
-        let (rows, total, short) = self.rows(&format!("/playlist/{id}/tracks")).await?;
+    async fn playlist(&self, id: &str, stop: &AtomicBool) -> Result<Retrieved, RetrieveError> {
+        let playlist: Playlist = self
+            .fetch_until(&format!("/playlist/{id}"), Some(stop))
+            .await?;
+        let (rows, total, short) = self.rows(&format!("/playlist/{id}/tracks"), stop).await?;
         let expected = Some(total.unwrap_or(playlist.nb_tracks).max(playlist.nb_tracks));
         let entries: Vec<_> = rows
             .into_iter()
@@ -274,9 +280,11 @@ impl Deezer {
         })
     }
 
-    async fn album(&self, id: &str) -> Result<Retrieved, RetrieveError> {
-        let album: Album = self.fetch(&format!("/album/{id}")).await?;
-        let (rows, _, short) = self.rows(&format!("/album/{id}/tracks")).await?;
+    async fn album(&self, id: &str, stop: &AtomicBool) -> Result<Retrieved, RetrieveError> {
+        let album: Album = self
+            .fetch_until(&format!("/album/{id}"), Some(stop))
+            .await?;
+        let (rows, _, short) = self.rows(&format!("/album/{id}/tracks"), stop).await?;
         let entries: Vec<_> = rows
             .into_iter()
             .enumerate()
@@ -298,8 +306,10 @@ impl Deezer {
         })
     }
 
-    async fn track(&self, id: &str) -> Result<Retrieved, RetrieveError> {
-        let row: Row = self.fetch(&format!("/track/{id}")).await?;
+    async fn track(&self, id: &str, stop: &AtomicBool) -> Result<Retrieved, RetrieveError> {
+        let row: Row = self
+            .fetch_until(&format!("/track/{id}"), Some(stop))
+            .await?;
         let entry = recording(0, row, None);
         Ok(Retrieved {
             name: entry.title.clone(),
@@ -360,11 +370,15 @@ impl Source for Deezer {
         })
     }
 
-    async fn retrieve(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+    async fn retrieve(
+        &self,
+        source: &SourceRef,
+        stop: &AtomicBool,
+    ) -> Result<Retrieved, RetrieveError> {
         match source.list {
-            ListKind::Playlist => self.playlist(&source.id).await,
-            ListKind::Album => self.album(&source.id).await,
-            ListKind::Track => self.track(&source.id).await,
+            ListKind::Playlist => self.playlist(&source.id, stop).await,
+            ListKind::Album => self.album(&source.id, stop).await,
+            ListKind::Track => self.track(&source.id, stop).await,
             ListKind::Likes => Err(RetrieveError::NotFound),
         }
     }
@@ -676,7 +690,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_read_is_whole_only_when_every_page_came_and_matches_the_count() {
         let deezer = reading(4, |index| page(index, 2, 4, index == 0));
-        let read = deezer.retrieve(&playlist()).await.unwrap();
+        let read = deezer
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert_eq!(read.completeness, Completeness::Whole);
         assert_eq!(read.entries.len(), 4);
         assert_eq!(deezer.sent(), 3);
@@ -686,7 +703,10 @@ mod tests {
             0 => page(0, 2, 4, true),
             _ => reply(500, ""),
         });
-        let read = deezer.retrieve(&playlist()).await.unwrap();
+        let read = deezer
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.entries.len(), 2);
 
@@ -695,19 +715,48 @@ mod tests {
             0 => page(0, 2, 4, true),
             _ => page(2, 0, 4, true),
         });
-        let read = deezer.retrieve(&playlist()).await.unwrap();
+        let read = deezer
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
 
         // the pages end before the count the list states
         let deezer = reading(5, |_| page(0, 2, 5, false));
-        let read = deezer.retrieve(&playlist()).await.unwrap();
+        let read = deezer
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_read_sends_no_page_nor_retry_once_stop_is_pressed() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let stop = Arc::new(AtomicBool::new(false));
+        let pressed = stop.clone();
+        // the second page fails for a passing reason, and Stop is pressed meanwhile
+        let deezer = reading(6, move |index| match index {
+            0 => page(0, 2, 6, true),
+            _ => {
+                pressed.store(true, Ordering::Relaxed);
+                reply(500, "")
+            }
+        });
+        let read = deezer.retrieve(&playlist(), &stop).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        // the list, its first page and one attempt at the second: no retry, no third page
+        assert_eq!(deezer.sent(), 3);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_list_that_never_stops_naming_pages_stops_at_the_page_cap() {
         let deezer = reading(u32::MAX, |index| page(index, 1, u32::MAX, true));
-        let read = deezer.retrieve(&playlist()).await.unwrap();
+        let read = deezer
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.entries.len(), read::max_pages(PAGE));
         assert_eq!(deezer.sent(), 1 + read::max_pages(PAGE) as u64);

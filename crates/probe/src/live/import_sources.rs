@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -120,7 +121,7 @@ async fn spotify_reads_a_long_playlist_whole_within_its_budget() -> Result<()> {
         None,
     );
     let read = spotify
-        .retrieve(&source)
+        .retrieve(&source, &AtomicBool::new(false))
         .await
         .context("cannot read the playlist")?;
     if read.expected.unwrap_or(0) <= 100 {
@@ -159,7 +160,7 @@ async fn spotify_reads_an_album_and_a_song() -> Result<()> {
         None,
     );
     let read = spotify
-        .retrieve(&album)
+        .retrieve(&album, &AtomicBool::new(false))
         .await
         .context("cannot read the album")?;
     // a list read carries no ISRC; a song's own details do, and only an import's undecided songs
@@ -177,7 +178,7 @@ async fn spotify_reads_an_album_and_a_song() -> Result<()> {
         None,
     );
     let read = spotify
-        .retrieve(&song)
+        .retrieve(&song, &AtomicBool::new(false))
         .await
         .context("cannot read the song")?;
     check("spotify song", &read, 0.0)?;
@@ -202,7 +203,7 @@ async fn apple_music_reads_a_long_playlist_whole_within_its_budget() -> Result<(
         .context("cannot preview the playlist")?;
     eprintln!("apple music preview: {preview:?}");
     let read = apple
-        .retrieve(&source)
+        .retrieve(&source, &AtomicBool::new(false))
         .await
         .context("cannot read the playlist")?;
     if read.expected.unwrap_or(0) <= 100 {
@@ -227,7 +228,7 @@ async fn apple_music_reads_an_album_and_a_song() -> Result<()> {
         Some("us"),
     );
     let read = apple
-        .retrieve(&album)
+        .retrieve(&album, &AtomicBool::new(false))
         .await
         .context("cannot read the album")?;
     check("apple music album", &read, 1.0)?;
@@ -238,7 +239,7 @@ async fn apple_music_reads_an_album_and_a_song() -> Result<()> {
         Some("us"),
     );
     let read = apple
-        .retrieve(&song)
+        .retrieve(&song, &AtomicBool::new(false))
         .await
         .context("cannot read the song")?;
     check("apple music song", &read, 1.0)?;
@@ -253,7 +254,7 @@ async fn deezer_reads_a_long_playlist_whole_within_its_budget() -> Result<()> {
     // a public playlist of over 1,000 songs, found by the API's own playlist search
     let source = list(SourceKind::Deezer, ListKind::Playlist, "10280007642", None);
     let read = deezer
-        .retrieve(&source)
+        .retrieve(&source, &AtomicBool::new(false))
         .await
         .context("cannot read the playlist")?;
     if read.expected.unwrap_or(0) <= 1000 {
@@ -273,7 +274,7 @@ async fn deezer_reads_an_album_and_a_song() -> Result<()> {
     // Discovery, and Harder, Better, Faster, Stronger on it
     let album = list(SourceKind::Deezer, ListKind::Album, "302127", None);
     let read = deezer
-        .retrieve(&album)
+        .retrieve(&album, &AtomicBool::new(false))
         .await
         .context("cannot read the album")?;
     fields("deezer album", &read);
@@ -281,12 +282,12 @@ async fn deezer_reads_an_album_and_a_song() -> Result<()> {
     check("deezer album", &read, 0.0)?;
     let song = list(SourceKind::Deezer, ListKind::Track, "3135556", None);
     let read = deezer
-        .retrieve(&song)
+        .retrieve(&song, &AtomicBool::new(false))
         .await
         .context("cannot read the song")?;
     check("deezer song", &read, 1.0)?;
     let missing = list(SourceKind::Deezer, ListKind::Playlist, "1", None);
-    match deezer.retrieve(&missing).await {
+    match deezer.retrieve(&missing, &AtomicBool::new(false)).await {
         Err(RetrieveError::NotFound) => Ok(()),
         other => bail!("a missing playlist answered {other:?}"),
     }

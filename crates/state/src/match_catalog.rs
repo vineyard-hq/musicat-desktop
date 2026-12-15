@@ -64,7 +64,8 @@ impl MatchCatalog {
 
     /// Runs `call` on `pace`, trying a request that failed for a passing reason up to three
     /// more times, after the service's own wait or 1, 2 and 4 seconds. Nothing is sent once
-    /// `stop` is set.
+    /// `stop` is set. The flag is checked only here, between calls: a call already under way
+    /// runs the YouTube Music or SoundCloud client's own retries, which are bounded, to its end.
     async fn ask<T, F, Fut>(
         pace: &Pace,
         stop: Option<&AtomicBool>,

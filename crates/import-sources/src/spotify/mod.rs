@@ -134,10 +134,14 @@ impl Spotify {
     }
 
     /// The server-rendered page of a list, which names the web player's script and holds the
-    /// list's length and first rows.
-    async fn page(&self, source: &SourceRef) -> Result<String, RetrieveError> {
+    /// list's length and first rows. Nothing is sent once `stop` is set.
+    async fn page(
+        &self,
+        source: &SourceRef,
+        stop: Option<&AtomicBool>,
+    ) -> Result<String, RetrieveError> {
         let url = format!("{OPEN}/{}/{}", kind(source.list), source.id);
-        let answer = self.http.get(&url, &[]).await?;
+        let answer = self.http.get_until(&url, &[], stop).await?;
         match answer.status {
             StatusCode::NOT_FOUND => Err(RetrieveError::NotFound),
             status if !status.is_success() => Err(refused(status)),
@@ -146,12 +150,13 @@ impl Spotify {
     }
 
     /// The web player's query ids, read from the script `page` names unless already known.
-    async fn queries(&self, page: &str) -> Result<Queries, RetrieveError> {
+    /// Nothing is sent once `stop` is set.
+    async fn queries(&self, page: &str, stop: &AtomicBool) -> Result<Queries, RetrieveError> {
         if let Some(known) = self.queries.lock().ok().and_then(|known| known.clone()) {
             return Ok(known);
         }
         let script = parse::script(page).ok_or(RetrieveError::Changed)?;
-        let answer = self.http.get(&script, &[]).await?;
+        let answer = self.http.get_until(&script, &[], Some(stop)).await?;
         if !answer.status.is_success() {
             return Err(refused(answer.status));
         }
@@ -172,13 +177,14 @@ impl Spotify {
         }
     }
 
-    /// Asks the web player's query for one page of `source` from `offset`.
+    /// Asks the web player's query for one page of `source` from `offset`, unless `stop` is set.
     async fn query(
         &self,
         source: &SourceRef,
         queries: &Queries,
         token: &str,
         offset: u32,
+        stop: &AtomicBool,
     ) -> Result<Listing, RetrieveError> {
         let (operation, id) = match source.list {
             ListKind::Album => ("queryAlbum", &queries.album),
@@ -196,7 +202,7 @@ impl Spotify {
         let bearer = format!("Bearer {token}");
         let answer = self
             .http
-            .post_json(QUERY, &[("Authorization", &bearer)], &body)
+            .post_json(QUERY, &[("Authorization", &bearer)], &body, Some(stop))
             .await?;
         match answer.status {
             // a query id Spotify no longer knows
@@ -211,15 +217,17 @@ impl Spotify {
 
     /// Reads every page of `source` through the web player's query. The loop ends only when a
     /// page names no next one, or on an error, which comes back with the rows read before it.
+    /// Nothing more is sent once `stop` is set.
     async fn full(
         &self,
         source: &SourceRef,
         page: &str,
         token: &str,
+        stop: &AtomicBool,
     ) -> Result<(Listing, Vec<SourceRecording>), Stopped> {
         let stopped = |rows, total, error| Stopped { rows, total, error };
         let mut queries = self
-            .queries(page)
+            .queries(page, stop)
             .await
             .map_err(|error| stopped(Vec::new(), None, error))?;
         let mut rows = Vec::new();
@@ -234,14 +242,14 @@ impl Spotify {
             if pages > read::max_pages(PAGE as usize) {
                 return Err(stopped(rows, total, RetrieveError::Changed));
             }
-            let listing = match self.query(source, &queries, token, offset).await {
+            let listing = match self.query(source, &queries, token, offset, stop).await {
                 Ok(listing) => listing,
                 // the ids rotate with Spotify's releases, so a stale one is read again once
                 Err(RetrieveError::Changed) if !renewed && rows.is_empty() => {
                     renewed = true;
                     self.forget_queries();
                     queries = self
-                        .queries(page)
+                        .queries(page, stop)
                         .await
                         .map_err(|error| stopped(Vec::new(), None, error))?;
                     continue;
@@ -271,12 +279,16 @@ impl Spotify {
         Ok((head, rows))
     }
 
-    async fn list(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
-        let embed = self.embed(source, None).await?;
-        let page = self.page(source).await;
+    async fn list(
+        &self,
+        source: &SourceRef,
+        stop: &AtomicBool,
+    ) -> Result<Retrieved, RetrieveError> {
+        let embed = self.embed(source, Some(stop)).await?;
+        let page = self.page(source, Some(stop)).await;
         let token = embed.token.clone();
         let full = match (&page, &token) {
-            (Ok(page), Some(token)) => Some(self.full(source, page, token).await),
+            (Ok(page), Some(token)) => Some(self.full(source, page, token, stop).await),
             _ => None,
         };
         let embedded = embed.rows;
@@ -355,8 +367,12 @@ impl Spotify {
         })
     }
 
-    async fn track(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
-        let embed = self.embed(source, None).await?;
+    async fn track(
+        &self,
+        source: &SourceRef,
+        stop: &AtomicBool,
+    ) -> Result<Retrieved, RetrieveError> {
+        let embed = self.embed(source, Some(stop)).await?;
         let rows = embed.rows;
         if rows.len() != 1 {
             return Err(RetrieveError::Changed);
@@ -398,7 +414,7 @@ impl Source for Spotify {
         let (owner, expected) = match source.list {
             ListKind::Track => (None, Some(1)),
             _ => match self
-                .page(source)
+                .page(source, None)
                 .await
                 .and_then(|page| parse::page(&page, &uri(source)))
             {
@@ -419,10 +435,14 @@ impl Source for Spotify {
         })
     }
 
-    async fn retrieve(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+    async fn retrieve(
+        &self,
+        source: &SourceRef,
+        stop: &AtomicBool,
+    ) -> Result<Retrieved, RetrieveError> {
         match source.list {
-            ListKind::Playlist | ListKind::Album => self.list(source).await,
-            ListKind::Track => self.track(source).await,
+            ListKind::Playlist | ListKind::Album => self.list(source, stop).await,
+            ListKind::Track => self.track(source, stop).await,
             ListKind::Likes => Err(RetrieveError::NotFound),
         }
     }
@@ -685,7 +705,10 @@ mod tests {
             0 => query(6, true, Some(3)),
             _ => query(6, true, None),
         });
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert_eq!(read.completeness, Completeness::Whole);
         assert_eq!(read.entries.len(), 6);
 
@@ -694,7 +717,10 @@ mod tests {
             0 => query(6, true, Some(3)),
             _ => reply(500, ""),
         });
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
 
         // an empty page that names another
@@ -702,7 +728,10 @@ mod tests {
             0 => query(6, true, Some(3)),
             _ => query(6, false, Some(6)),
         });
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
 
         // an empty first page that names another, stating no songs, while the page and the embed
@@ -710,13 +739,19 @@ mod tests {
         let spotify = reading_page(0, Some(page_listing(Some(0), false)), |_| {
             query(0, false, Some(100))
         });
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert!(read.entries.is_empty());
 
         // the pages end before the count the list states
         let spotify = reading(3, true, |_| query(50, true, None));
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.expected, Some(50));
     }
@@ -727,24 +762,36 @@ mod tests {
         // below the embed's limit or at it
         for embedded in [99, EMBED_LIMIT] {
             let spotify = reading(embedded, false, |_| reply(500, ""));
-            let read = spotify.retrieve(&playlist()).await.err();
+            let read = spotify
+                .retrieve(&playlist(), &AtomicBool::new(false))
+                .await
+                .err();
             assert_eq!(read, Some(RetrieveError::Changed), "{embedded}");
         }
 
         // the query fails before its first page and the page states no count
         let spotify = reading_page(99, Some(page_counting(None)), |_| reply(500, ""));
-        let read = spotify.retrieve(&playlist()).await.err();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .err();
         assert_eq!(read, Some(RetrieveError::Changed));
 
         // the same with a count the page states: the embed's rows are partial, out of that count
         let spotify = reading_page(99, Some(page_counting(Some(150))), |_| reply(500, ""));
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.expected, Some(150));
 
         // and whole when the embed's rows meet the count the page states
         let spotify = reading_page(99, Some(page_counting(Some(99))), |_| reply(500, ""));
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert_eq!(read.completeness, Completeness::Whole);
         assert_eq!(read.entries.len(), 99);
     }
@@ -756,7 +803,10 @@ mod tests {
             0 => query_counting(None, true, Some(3)),
             _ => reply(500, ""),
         });
-        let read = spotify.retrieve(&playlist()).await.err();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .err();
         assert_eq!(read, Some(RetrieveError::Changed));
 
         // with a count stated, the embed's rows are partial short of it and whole once they meet it
@@ -764,7 +814,10 @@ mod tests {
             0 => query(60, true, Some(3)),
             _ => reply(500, ""),
         });
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.expected, Some(60));
         assert_eq!(read.entries.len(), 50);
@@ -772,7 +825,10 @@ mod tests {
             0 => query(50, true, Some(3)),
             _ => reply(500, ""),
         });
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert_eq!(read.completeness, Completeness::Whole);
     }
 
@@ -803,11 +859,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_list_read_sends_no_page_once_stop_is_pressed() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let pressed = stop.clone();
+        // Stop is pressed while the first page comes in, and the page names another
+        let spotify = reading(3, true, move |offset| {
+            pressed.store(true, std::sync::atomic::Ordering::Relaxed);
+            query(6, true, Some(u32::try_from(offset).unwrap() + 3))
+        });
+        let _ = spotify.retrieve(&playlist(), &stop).await;
+        // the embed, the page, the script and the first page, and no page after it
+        assert_eq!(spotify.sent(), 4);
+        // with Stop already pressed, nothing at all is asked for
+        let spotify = reading(3, true, |_| query(6, true, None));
+        let read = spotify.retrieve(&playlist(), &stop).await.err();
+        assert_eq!(read, Some(RetrieveError::Offline));
+        assert_eq!(spotify.sent(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_list_that_never_stops_naming_pages_stops_at_the_page_cap() {
         let spotify = reading(3, true, |offset| {
             query(u32::MAX, true, Some(u32::try_from(offset).unwrap() + 3))
         });
-        let read = spotify.retrieve(&playlist()).await.unwrap();
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         // the embed, the page, the script and the capped pages
         assert_eq!(spotify.sent(), 3 + read::max_pages(PAGE as usize) as u64);

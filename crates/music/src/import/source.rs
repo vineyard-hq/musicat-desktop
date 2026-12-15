@@ -65,8 +65,14 @@ pub trait Source: Send + Sync {
     async fn preview(&self, source: &SourceRef) -> Result<Preview, RetrieveError>;
 
     /// Every recording of the list, in order, with how much of it could be read. Only the list's
-    /// own pages are asked for, never a request per recording.
-    async fn retrieve(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError>;
+    /// own pages are asked for, never a request per recording. `stop` is checked before every
+    /// request, a further page or a retry included; once it is set nothing more is sent and the
+    /// read ends as [`RetrieveError::Offline`] or with what came before.
+    async fn retrieve(
+        &self,
+        source: &SourceRef,
+        stop: &AtomicBool,
+    ) -> Result<Retrieved, RetrieveError>;
 
     /// The source's route to one recording's fuller description, when it has one.
     fn details(&self) -> Option<&dyn Details> {

@@ -14,6 +14,7 @@
 //! The look at an earlier import of the same list reads the app's database only.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use music::features::{GuestCatalog, ListCards};
@@ -231,11 +232,17 @@ pub(super) async fn preview(named: Named, reach: &Reach) -> Result<(SourceRef, P
     }
 }
 
-/// Every recording of `named`, in order, and what the source said its length is.
-pub(super) async fn retrieve(named: &SourceRef, reach: &Reach) -> Result<Read, RetrieveError> {
+/// Every recording of `named`, in order, and what the source said its length is. A reader sends
+/// nothing more once `stop` is set; a list of the app's own providers is read through their
+/// clients, whose own retries are bounded, and is not cut short by it.
+pub(super) async fn retrieve(
+    named: &SourceRef,
+    reach: &Reach,
+    stop: &AtomicBool,
+) -> Result<Read, RetrieveError> {
     let kind = named.kind;
     if let Some(source) = reach.sources.iter().find(|source| source.kind() == kind) {
-        let retrieved = source.retrieve(named).await?;
+        let retrieved = source.retrieve(named, stop).await?;
         let short = match retrieved.completeness {
             Completeness::Partial { why, .. } => Some(why),
             Completeness::Whole | Completeness::Unknown => None,
@@ -624,7 +631,11 @@ mod tests {
             Err(RetrieveError::NotFound)
         }
 
-        async fn retrieve(&self, _source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+        async fn retrieve(
+            &self,
+            _source: &SourceRef,
+            _stop: &AtomicBool,
+        ) -> Result<Retrieved, RetrieveError> {
             Err(RetrieveError::NotFound)
         }
     }
@@ -646,7 +657,11 @@ mod tests {
             Err(RetrieveError::NotFound)
         }
 
-        async fn retrieve(&self, _source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+        async fn retrieve(
+            &self,
+            _source: &SourceRef,
+            _stop: &AtomicBool,
+        ) -> Result<Retrieved, RetrieveError> {
             Err(RetrieveError::NotFound)
         }
     }

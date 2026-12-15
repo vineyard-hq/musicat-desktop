@@ -130,12 +130,14 @@ impl Http {
         .await
     }
 
-    /// Sends `body` as JSON in a POST with `headers` and the generic agent.
+    /// Sends `body` as JSON in a POST with `headers` and the generic agent, sending nothing once
+    /// `stop` is set, as [`Http::get_until`] does.
     pub async fn post_json(
         &self,
         url: &str,
         headers: &[(&str, &str)],
         body: &serde_json::Value,
+        stop: Option<&AtomicBool>,
     ) -> Result<Answer, RetrieveError> {
         let body = body.to_string();
         let build = || {
@@ -147,7 +149,7 @@ impl Http {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body.clone())
         };
-        self.send(build, None).await
+        self.send(build, stop).await
     }
 
     /// Sends the request `build` makes until it is answered, waiting out failures that pass. A

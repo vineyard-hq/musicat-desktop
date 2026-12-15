@@ -8,6 +8,7 @@
 mod parse;
 
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -74,15 +75,19 @@ impl AppleMusic {
         self.http.sent()
     }
 
-    /// The public page of `source`, as the text of its HTML.
-    async fn html(&self, source: &SourceRef) -> Result<String, RetrieveError> {
+    /// The public page of `source`, as the text of its HTML. Nothing is sent once `stop` is set.
+    async fn html(
+        &self,
+        source: &SourceRef,
+        stop: Option<&AtomicBool>,
+    ) -> Result<String, RetrieveError> {
         let url = format!(
             "{SITE}/{}/{}/{}",
             storefront(source),
             kind(source.list),
             source.id
         );
-        let answer = self.http.get(&url, &[]).await?;
+        let answer = self.http.get_until(&url, &[], stop).await?;
         match answer.status {
             StatusCode::NOT_FOUND | StatusCode::GONE => Err(RetrieveError::NotFound),
             status if !status.is_success() => Err(RetrieveError::Offline),
@@ -91,7 +96,12 @@ impl AppleMusic {
     }
 
     /// The catalog token, read from the web player's `script` unless a fresh one is known.
-    async fn token(&self, script: Option<&str>) -> Result<String, RetrieveError> {
+    /// Nothing is sent once `stop` is set.
+    async fn token(
+        &self,
+        script: Option<&str>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<String, RetrieveError> {
         let now = now();
         if let Some((token, expires)) = self.token.lock().ok().and_then(|known| known.clone())
             && expires > now + TOKEN_MARGIN
@@ -99,7 +109,7 @@ impl AppleMusic {
             return Ok(token);
         }
         let script = script.ok_or(RetrieveError::Changed)?;
-        let answer = self.http.get(script, &[]).await?;
+        let answer = self.http.get_until(script, &[], stop).await?;
         if !answer.status.is_success() {
             return Err(RetrieveError::Changed);
         }
@@ -119,11 +129,20 @@ impl AppleMusic {
         }
     }
 
-    /// One catalog request for `path`, which starts with `/v1/`.
-    async fn catalog(&self, path: &str, token: &str) -> Result<Catalog, RetrieveError> {
+    /// One catalog request for `path`, which starts with `/v1/`. Nothing is sent once `stop` is
+    /// set.
+    async fn catalog(
+        &self,
+        path: &str,
+        token: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Catalog, RetrieveError> {
         let bearer = format!("Bearer {token}");
         let headers = [("Authorization", bearer.as_str()), ("Origin", SITE)];
-        let answer = self.http.get(&format!("{CATALOG}{path}"), &headers).await?;
+        let answer = self
+            .http
+            .get_until(&format!("{CATALOG}{path}"), &headers, stop)
+            .await?;
         match answer.status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(RetrieveError::Changed),
             status if status.is_server_error() => Err(RetrieveError::Offline),
@@ -138,6 +157,7 @@ impl AppleMusic {
         &self,
         source: &SourceRef,
         token: &str,
+        stop: Option<&AtomicBool>,
     ) -> Result<(Resource, Vec<SourceRecording>), (Vec<SourceRecording>, RetrieveError)> {
         let store = storefront(source);
         let path = match source.list {
@@ -155,7 +175,7 @@ impl AppleMusic {
             ),
         };
         let mut head = self
-            .catalog(&path, token)
+            .catalog(&path, token, stop)
             .await
             .map_err(|error| (Vec::new(), error))?
             .data
@@ -188,7 +208,7 @@ impl AppleMusic {
                 false => '?',
             };
             let page = match self
-                .catalog(&format!("{path}{join}{WITH_ARTISTS}"), token)
+                .catalog(&format!("{path}{join}{WITH_ARTISTS}"), token, stop)
                 .await
             {
                 Ok(page) => page,
@@ -203,8 +223,13 @@ impl AppleMusic {
         Ok((head, rows))
     }
 
-    async fn read(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
-        let html = self.html(source).await?;
+    /// Reads `source` whole, through the catalog when it can. Nothing is sent once `stop` is set.
+    async fn read(
+        &self,
+        source: &SourceRef,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Retrieved, RetrieveError> {
+        let html = self.html(source, stop).await?;
         let script = parse::script(&html);
         // a song's page lists no rows, so only a list's page stands in when the catalog fails
         let page = match source.list {
@@ -213,9 +238,9 @@ impl AppleMusic {
                 .inspect_err(|error| log::warn!("import: apple music page unread: {error}"))
                 .ok(),
         };
-        let token = self.token(script.as_deref()).await;
+        let token = self.token(script.as_deref(), stop).await;
         let mut full = match &token {
-            Ok(token) => Some(self.full(source, token).await),
+            Ok(token) => Some(self.full(source, token, stop).await),
             Err(error) => {
                 log::warn!("import: no apple music catalog token: {error}");
                 None
@@ -226,8 +251,8 @@ impl AppleMusic {
         {
             // the token may have been withdrawn before it ran out, so it is read once more
             self.forget_token();
-            if let Ok(token) = self.token(script.as_deref()).await {
-                full = Some(self.full(source, &token).await);
+            if let Ok(token) = self.token(script.as_deref(), stop).await {
+                full = Some(self.full(source, &token, stop).await);
             }
         }
         let expected_from_page = page.as_ref().and_then(|page| page.total);
@@ -300,7 +325,7 @@ impl Source for AppleMusic {
     /// The name, curator, cover and length from the public page alone.
     async fn preview(&self, source: &SourceRef) -> Result<Preview, RetrieveError> {
         if source.list == ListKind::Track {
-            let read = self.read(source).await?;
+            let read = self.read(source, None).await?;
             return Ok(Preview {
                 kind: SourceKind::AppleMusic,
                 list: ListKind::Track,
@@ -310,7 +335,7 @@ impl Source for AppleMusic {
                 expected: Some(1),
             });
         }
-        let page = parse::page(&self.html(source).await?)?;
+        let page = parse::page(&self.html(source, None).await?)?;
         Ok(Preview {
             kind: SourceKind::AppleMusic,
             list: source.list,
@@ -321,10 +346,14 @@ impl Source for AppleMusic {
         })
     }
 
-    async fn retrieve(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+    async fn retrieve(
+        &self,
+        source: &SourceRef,
+        stop: &AtomicBool,
+    ) -> Result<Retrieved, RetrieveError> {
         match source.list {
             ListKind::Likes => Err(RetrieveError::NotFound),
-            _ => self.read(source).await,
+            _ => self.read(source, Some(stop)).await,
         }
     }
 }
@@ -516,24 +545,36 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_read_through_the_catalog_is_whole_only_when_every_page_came() {
         let apple = reading(|| head(NEXT), |_| tracks(true, None), asked());
-        let read = apple.retrieve(&playlist()).await.unwrap();
+        let read = apple
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert_eq!(read.completeness, Completeness::Whole);
         assert_eq!(read.entries.len(), 3);
 
         // the last page keeps failing
         let apple = reading(|| head(NEXT), |_| reply(500, ""), asked());
-        let read = apple.retrieve(&playlist()).await.unwrap();
+        let read = apple
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
 
         // an empty page that names another
         let more = format!("{NEXT}0");
         let apple = reading(|| head(NEXT), move |_| tracks(false, Some(&more)), asked());
-        let read = apple.retrieve(&playlist()).await.unwrap();
+        let read = apple
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
 
         // the pages end before the count the playlist states
         let apple = reading(|| head(NEXT), |_| tracks(false, None), asked());
-        let read = apple.retrieve(&playlist()).await.unwrap();
+        let read = apple
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.entries.len(), 2);
     }
@@ -546,7 +587,10 @@ mod tests {
             |_| tracks(true, None),
             seen.clone(),
         );
-        let read = apple.retrieve(&playlist()).await.unwrap();
+        let read = apple
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         let seen = seen.lock().unwrap();
         assert!(
@@ -573,7 +617,10 @@ mod tests {
             },
             seen.clone(),
         );
-        let read = apple.retrieve(&playlist()).await.unwrap();
+        let read = apple
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         let pages = seen
             .lock()
