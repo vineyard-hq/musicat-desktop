@@ -216,15 +216,16 @@ impl Spotify {
     }
 
     /// Reads every page of `source` through the web player's query. The loop ends only when a
-    /// page names no next one, or on an error, which comes back with the rows read before it.
-    /// Nothing more is sent once `stop` is set.
+    /// page names no next one, at [`read::MAX_SONGS`] with more to come, which the answer's flag
+    /// says, or on an error, which comes back with the rows read before it. Nothing more is sent
+    /// once `stop` is set.
     async fn full(
         &self,
         source: &SourceRef,
         page: &str,
         token: &str,
         stop: &AtomicBool,
-    ) -> Result<(Listing, Vec<SourceRecording>), Stopped> {
+    ) -> Result<(Listing, Vec<SourceRecording>, bool), Stopped> {
         let stopped = |rows, total, error| Stopped { rows, total, error };
         let mut queries = self
             .queries(page, stop)
@@ -236,7 +237,7 @@ impl Spotify {
         let mut renewed = false;
         let mut offset = 0;
         let mut pages = 0;
-        loop {
+        let cut = loop {
             // a list that keeps naming pages past what any read takes is not one Spotify serves
             pages += 1;
             if pages > read::max_pages(PAGE as usize) {
@@ -261,22 +262,24 @@ impl Spotify {
             if listing.rows.is_empty() && next.is_some() {
                 return Err(stopped(rows, total, RetrieveError::Changed));
             }
+            let served = listing.rows.len();
             let mut listing = listing;
             rows.append(&mut listing.rows);
             head.get_or_insert(listing);
             match next {
-                None => break,
-                Some(_) if rows.len() >= read::MAX_SONGS => break,
-                // the next page must start past this one, or the loop could never end
-                Some(next) if next <= offset => {
+                None => break false,
+                // the next page starts right after this one: a gap would skip songs unseen and
+                // an overlap read them twice, and either could end in a read that looks whole
+                Some(next) if next as usize != offset as usize + served => {
                     return Err(stopped(rows, total, RetrieveError::Changed));
                 }
+                Some(_) if rows.len() >= read::MAX_SONGS => break true,
                 Some(next) => offset = next,
             }
-        }
+        };
         let mut head = head.ok_or_else(|| stopped(Vec::new(), None, RetrieveError::Changed))?;
         head.total = total;
-        Ok((head, rows))
+        Ok((head, rows, cut))
     }
 
     async fn list(
@@ -293,9 +296,9 @@ impl Spotify {
         };
         let embedded = embed.rows;
         let (name, owner, artwork, expected, mut rows, (stopped, gap)) = match full {
-            Some(Ok((head, mut rows))) => {
+            Some(Ok((head, mut rows, cut))) => {
                 refine(&mut rows, &embedded);
-                let stopped = read::cut(rows.len(), head.total);
+                let stopped = cut.then_some(Shortfall::SourceLimit);
                 // a loop that ended on the list's own end read all of it, so without a stated
                 // length the rows are it
                 let total = head.total.or_else(|| match stopped {
@@ -312,6 +315,7 @@ impl Spotify {
                 )
             }
             failed => {
+                let mut limited = None;
                 let (got, total, why, cut) = match failed {
                     Some(Err(stopped)) => {
                         log::warn!("import: spotify's full route stopped: {}", stopped.error);
@@ -325,6 +329,9 @@ impl Spotify {
                             RetrieveError::Changed => Shortfall::Changed,
                             _ => Shortfall::PageFailed,
                         };
+                        if let RetrieveError::RateLimited { .. } = stopped.error {
+                            limited = Some(stopped.error);
+                        }
                         (stopped.rows, stopped.total, why, true)
                     }
                     _ => (Vec::new(), None, Shortfall::SourceLimit, false),
@@ -343,6 +350,13 @@ impl Spotify {
                 // shorter than its limit may be a list cut short, or one the query had begun
                 if total.is_none() {
                     return Err(RetrieveError::Changed);
+                }
+                // a refusal to go on is waited out rather than taken as the list's end, unless a
+                // fallback read all of it anyway
+                if let Some(limited) = limited
+                    && total.is_some_and(|total| rows.len() < total as usize)
+                {
+                    return Err(limited);
                 }
                 (
                     embed.name,
@@ -489,7 +503,7 @@ impl Details for Spotify {
                     self.forget_token();
                 }
                 status if !status.is_success() => return Err(refused(status)),
-                _ => return Ok(parse::enrich(recording, &answer.body)),
+                _ => return Ok(parse::enrich(recording, &answer.body, &gid)),
             }
         }
     }
@@ -754,6 +768,39 @@ mod tests {
             .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.expected, Some(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_next_page_that_skips_or_repeats_rows_is_never_whole() {
+        // three rows from offset 0, then a page named at 5 (a gap) or at 2 (an overlap); no count
+        // is stated anywhere, so a read taken as whole would hide the skipped or repeated rows
+        for next in [5, 2] {
+            let spotify = reading_page(3, Some(page_counting(None)), move |offset| match offset {
+                0 => query_counting(None, true, Some(next)),
+                _ => query_counting(None, true, None),
+            });
+            let read = spotify.retrieve(&playlist(), &AtomicBool::new(false)).await;
+            assert!(
+                !matches!(&read, Ok(read) if read.completeness == Completeness::Whole),
+                "{next}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_later_page_is_waited_out_rather_than_read_as_partial() {
+        let spotify = reading(3, true, |offset| match offset {
+            0 => query(6, true, Some(3)),
+            _ => reply(429, ""),
+        });
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .err();
+        assert!(
+            matches!(read, Some(RetrieveError::RateLimited { .. })),
+            "{read:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

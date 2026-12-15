@@ -119,14 +119,21 @@ pub(super) fn album_query(body: &str) -> Result<Listing, RetrieveError> {
 
 /// Adds what the web player's metadata of one song says to `recording`: the ISRC, the exact
 /// length, the credits with their roles, the album with its artist, year and cover, and the
-/// explicit flag. A body in an unknown shape leaves the recording as it was. Answers whether
-/// anything the matcher reads changed, so a song described before is not matched again for
-/// nothing.
-pub(super) fn enrich(recording: &mut SourceRecording, body: &str) -> bool {
+/// explicit flag. A body in an unknown shape, or one that names a song other than `gid`, leaves
+/// the recording as it was. Answers whether anything the matcher reads changed, so a song
+/// described before is not matched again for nothing.
+pub(super) fn enrich(recording: &mut SourceRecording, body: &str, gid: &str) -> bool {
     let Ok(meta) = serde_json::from_str::<Value>(body) else {
         return false;
     };
     if text(&meta["name"]).is_none() {
+        return false;
+    }
+    // another song's ISRC would let the second look match the wrong recording
+    if meta["gid"]
+        .as_str()
+        .is_some_and(|answered| !answered.eq_ignore_ascii_case(gid))
+    {
         return false;
     }
     let read = |recording: &SourceRecording| {
@@ -156,12 +163,14 @@ pub(super) fn enrich(recording: &mut SourceRecording, body: &str) -> bool {
         raw.put("metadata.duration_ms", ms);
         recording.duration = Some(Duration::from_millis(ms));
     }
-    let explicit = meta["explicit"].as_bool().unwrap_or(false);
-    raw.put("metadata.explicit", explicit);
-    recording.explicit = match explicit {
-        true => Explicit::Yes,
-        false => Explicit::No,
-    };
+    // an answer without the flag says nothing about it, so the row's own flag stays
+    if let Some(explicit) = meta["explicit"].as_bool() {
+        raw.put("metadata.explicit", explicit);
+        recording.explicit = match explicit {
+            true => Explicit::Yes,
+            false => Explicit::No,
+        };
+    }
     let credits: Vec<Credit> = meta["artist_with_role"]
         .as_array()
         .into_iter()
@@ -720,7 +729,7 @@ mod tests {
     #[test]
     fn metadata_adds_the_isrc_roles_and_album() {
         let mut recording = SourceRecording::new(0, "Ya Hit");
-        assert!(enrich(&mut recording, &fixture("metadata_track.json")));
+        assert!(enrich(&mut recording, &fixture("metadata_track.json"), GID));
         assert_eq!(recording.isrc.as_ref().unwrap().as_str(), "USSM12605494");
         assert_eq!(recording.duration, Some(Duration::from_millis(214000)));
         assert_eq!(recording.explicit, Explicit::Yes);
@@ -728,8 +737,44 @@ mod tests {
         assert!(recording.album.is_some());
         assert!(recording.year.is_some());
         // the same metadata again adds nothing
-        assert!(!enrich(&mut recording, &fixture("metadata_track.json")));
-        assert!(!enrich(&mut SourceRecording::new(0, "x"), "{}"));
+        assert!(!enrich(
+            &mut recording,
+            &fixture("metadata_track.json"),
+            GID
+        ));
+        assert!(!enrich(&mut SourceRecording::new(0, "x"), "{}", GID));
+    }
+
+    const GID: &str = "e958efc0fa334ec192b065f39755f319";
+
+    #[test]
+    fn metadata_for_another_song_is_not_taken() {
+        let mut recording = SourceRecording::new(0, "Ya Hit");
+        let other = "00000000000000000000000000000001";
+        assert!(!enrich(
+            &mut recording,
+            &fixture("metadata_track.json"),
+            other
+        ));
+        assert!(recording.isrc.is_none());
+    }
+
+    #[test]
+    fn metadata_without_the_explicit_flag_keeps_the_rows_own() {
+        let mut recording = SourceRecording::new(0, "Ya Hit");
+        recording.explicit = Explicit::Yes;
+        assert!(enrich(
+            &mut recording,
+            r#"{"name":"Ya Hit","duration":214000}"#,
+            GID
+        ));
+        assert_eq!(recording.explicit, Explicit::Yes);
+        assert!(enrich(
+            &mut recording,
+            r#"{"name":"Ya Hit","explicit":false}"#,
+            GID
+        ));
+        assert_eq!(recording.explicit, Explicit::No);
     }
 
     #[test]
