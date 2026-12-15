@@ -48,11 +48,18 @@ pub(super) enum Join {
 pub(super) fn duration(cell: &str, unit: Unit) -> Option<Duration> {
     let cell = cell.trim();
     if cell.contains(':') {
+        // `m:ss` or `h:mm:ss`, each part after the first below sixty, so `1:99` stays unknown
+        let parts: Vec<&str> = cell.split(':').collect();
+        if !(2..=3).contains(&parts.len()) {
+            return None;
+        }
         let mut seconds = 0u64;
-        for part in cell.split(':') {
-            seconds = seconds
-                .checked_mul(60)?
-                .checked_add(part.trim().parse::<u64>().ok()?)?;
+        for (at, part) in parts.iter().enumerate() {
+            let part: u64 = part.trim().parse().ok()?;
+            if at > 0 && part >= 60 {
+                return None;
+            }
+            seconds = seconds.checked_mul(60)?.checked_add(part)?;
         }
         return (seconds > 0).then(|| Duration::from_secs(seconds));
     }
@@ -200,13 +207,14 @@ fn spotify_id(id: &str) -> bool {
 /// unescaped reads as two names, which the matcher reads whole again where a catalog credits
 /// the act.
 fn escaped_commas(cell: &str) -> Vec<String> {
+    let protected = comma_names(cell);
     let mut names = vec![String::new()];
     let mut chars = cell.chars().peekable();
     let mut at = 0;
     while let Some(c) = chars.next() {
         let here = at;
         at += c.len_utf8();
-        if c == ',' && !inside_name(cell, here) {
+        if c == ',' && !protected[here] {
             names.push(String::new());
             continue;
         }
@@ -224,16 +232,19 @@ fn escaped_commas(cell: &str) -> Vec<String> {
     names
 }
 
-/// Whether the comma at byte `at` of `cell` belongs to an act in [`COMMA_NAMES`].
-fn inside_name(cell: &str, at: usize) -> bool {
+/// For every byte of `cell`, whether it lies inside an act of [`COMMA_NAMES`], found in one pass
+/// over the cell for each name.
+fn comma_names(cell: &str) -> Vec<bool> {
     // ASCII lowercasing keeps every byte where it was
     let lower = cell.to_ascii_lowercase();
-    COMMA_NAMES.iter().any(|name| {
+    let mut protected = vec![false; cell.len()];
+    for name in COMMA_NAMES {
         let name = name.to_ascii_lowercase();
-        lower
-            .match_indices(&name)
-            .any(|(start, _)| (start..start + name.len()).contains(&at))
-    })
+        for (start, _) in lower.match_indices(&name) {
+            protected[start..start + name.len()].fill(true);
+        }
+    }
+    protected
 }
 
 fn positive_seconds(seconds: f64) -> Option<Duration> {
@@ -273,13 +284,35 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_length_out_of_range_reads_as_none() {
+        assert_eq!(
+            duration("2:39", Unit::Unstated),
+            Some(Duration::from_secs(159))
+        );
+        assert_eq!(duration("1:99", Unit::Unstated), None);
+        assert_eq!(duration("1:02:60", Unit::Unstated), None);
+        assert_eq!(duration("1:02:03:04", Unit::Unstated), None);
+        assert_eq!(duration("1:", Unit::Unstated), None);
+    }
+
+    #[test]
+    fn a_long_cell_of_names_is_split_in_one_pass() {
+        let cell = vec!["Earth, Wind & Fire"; 2_000]
+            .into_iter()
+            .chain(vec!["A"; 20_000])
+            .collect::<Vec<_>>()
+            .join(",");
+        let names = names(&cell, Join::Exportify);
+        assert_eq!(names.len(), 22_000);
+        assert_eq!(names[0], "Earth, Wind & Fire");
+        assert_eq!(names[21_999], "A");
+    }
+
+    #[test]
     fn a_length_too_large_to_hold_reads_as_none() {
         assert_eq!(duration("1e300", Unit::Unstated), None);
         assert_eq!(duration("1e300", Unit::Milliseconds), None);
-        assert_eq!(
-            duration("307445734561825860:18446744073709551615", Unit::Unstated),
-            None
-        );
+        assert_eq!(duration("307445734561825860:59:59", Unit::Unstated), None);
         assert_eq!(duration("inf", Unit::Seconds), None);
     }
 
