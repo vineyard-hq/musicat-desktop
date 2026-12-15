@@ -8799,6 +8799,24 @@ impl Library {
         }
     }
 
+    /// Reads again the songs, and with them the cover, of the playlist `id` an import just
+    /// filled, the way the library's own edits of a playlist do. Its count first takes the
+    /// `songs` the import knows it holds, so a mosaic is painted for that count rather than for
+    /// the empty playlist the import made. One read of the playlist's songs; nothing when the
+    /// library does not list the playlist yet, since its listing reads them once it lands.
+    pub(crate) fn imported(&mut self, id: &ItemId, songs: u32, cx: &mut Context<Self>) {
+        if !self.amend_playlist_quietly(id, |playlist| {
+            playlist.track_count = playlist.track_count.max(songs);
+        }) {
+            return;
+        }
+        self.mosaics.remove(id);
+        self.contents.remove(id);
+        self.reading.remove(id);
+        self.read_playlists(Shelf::of(id), cx);
+        cx.notify();
+    }
+
     /// Drops what is cached for the playlists another client changed, so their pages read
     /// again. Root-list changes refresh playlists and pins. Changes inside individual playlists
     /// refresh their summary rows.
