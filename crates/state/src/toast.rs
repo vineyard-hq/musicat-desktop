@@ -340,6 +340,9 @@ impl Toast {
             && self.numbers == other.numbers
             && self.detail == other.detail
             && self.note == other.note
+            && self.target == other.target
+            && opens(self.action.as_ref()) == opens(other.action.as_ref())
+            && opens(self.cancel.as_ref()) == opens(other.cancel.as_ref())
     }
 }
 
@@ -609,6 +612,12 @@ impl Toasts {
     }
 }
 
+/// Where a toast's button leads, so two toasts whose buttons open different pages never merge
+/// into one that keeps only the first's.
+fn opens(action: Option<&ToastAction>) -> Option<(&Option<Target>, &Option<SharedString>)> {
+    action.map(|action| (&action.target, &action.url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +691,18 @@ mod tests {
         };
         assert!(partial(20).same(&partial(20)));
         assert!(!partial(20).same(&partial(30)));
+    }
+
+    #[test]
+    fn toasts_leading_to_different_pages_stay_apart() {
+        let partial = |playlist: &str| {
+            let target = Target::Playlist(playlist.to_owned().into());
+            Toast::new(Outcome::Warning, "toast-import-partial")
+                .count(10)
+                .open_beside("toast-open-playlist", target.clone())
+                .lead("toast-import-review", target, |_| {})
+        };
+        assert!(partial("one").same(&partial("one")));
+        assert!(!partial("one").same(&partial("two")));
     }
 }
