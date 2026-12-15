@@ -164,7 +164,7 @@ toast-downloads-cancelled = { $count ->
     [one] { $count }트랙 다운로드 취소됨
    *[other] { $count }트랙 다운로드 취소됨
 }
-toast-settings-broken = 변경 사항을 저장하려면 settings.json의 { $name }번째 줄을 수정하세요.
+toast-settings-broken = 변경 사항을 저장하려면 settings.toml의 { $name }번째 줄을 수정하세요.
 toast-tray-unavailable = 아이콘을 표시할 시스템 트레이가 없습니다.
 toast-autostart-failed = 로그인 시 Musicat 실행 설정을 변경하지 못했습니다.
 toast-link-copied = 링크가 복사되었습니다.
@@ -178,7 +178,7 @@ toast-theme-install-failed = { $name }을(를) 설치할 수 없습니다.
 toast-theme-delete-failed = { $name }을(를) 삭제할 수 없습니다.
 toast-code-copied = 코드가 복사되었습니다.
 toast-settings-save-failed = 설정을 저장하지 못했습니다.
-toast-settings-overwritten = 디스크에서 settings.json이 변경되어 마지막 변경 사항이 저장되지 않았습니다.
+toast-settings-overwritten = 디스크에서 settings.toml이 변경되어 마지막 변경 사항이 저장되지 않았습니다.
 toast-library-scanned = { $count ->
     [one] 라이브러리 스캔 완료, 1곡을 찾았습니다.
    *[other] 라이브러리 스캔 완료, { $count }곡을 찾았습니다.

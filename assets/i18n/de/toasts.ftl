@@ -168,7 +168,7 @@ toast-downloads-cancelled = { $count ->
     [one] Download von { $count } Track abgebrochen
    *[other] Download von { $count } Tracks abgebrochen
 }
-toast-settings-broken = Korrigiere Zeile { $name } in settings.json, um Änderungen zu speichern
+toast-settings-broken = Korrigiere Zeile { $name } in settings.toml, um Änderungen zu speichern
 toast-tray-unavailable = Es gibt keinen System-Tray für das Symbol
 toast-link-copied = Link kopiert
 toast-lyrics-copied = Songtext kopiert
@@ -180,7 +180,7 @@ toast-theme-install-failed = { $name } kann nicht installiert werden
 toast-theme-delete-failed = { $name } kann nicht gelöscht werden
 toast-code-copied = Code kopiert
 toast-settings-save-failed = Die Einstellungen konnten nicht gespeichert werden
-toast-settings-overwritten = settings.json wurde auf der Festplatte geändert, daher wurde deine letzte Änderung nicht gespeichert
+toast-settings-overwritten = settings.toml wurde auf der Festplatte geändert, daher wurde deine letzte Änderung nicht gespeichert
 toast-library-scanned = { $count ->
     [one] Bibliothek eingelesen, ein Song gefunden
    *[other] Bibliothek eingelesen, { $count } Songs gefunden

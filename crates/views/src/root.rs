@@ -5,8 +5,8 @@ use input::{
     COVER_VIEWER_CONTEXT, CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenAlbums,
     OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenSearch, OpenSettings,
     OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers, Throttle as _,
-    ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleWindowFullscreen,
-    ZoomWindow,
+    ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleSidebar,
+    ToggleWindowFullscreen, ZoomWindow,
 };
 use music::TrackId;
 use music::features::Playcounts;
@@ -25,7 +25,7 @@ use ui::{
 
 use crate::chrome::{
     Busy, Chrome, PlayerBar, SessionCode, SessionJoin, ThemeInvite, TitleBar, TitleBarEvent,
-    TitleBarOptions, ToastStack, Toolbar, Tooled,
+    TitleBarOptions, ToastStack, Toolbar, Tooled, Wallpaper,
 };
 use crate::screens::customize::{self, CustomizeView};
 use crate::screens::search::SearchView;
@@ -225,6 +225,8 @@ pub struct Root {
     screens: Screens,
     adaptive: Entity<Adaptive>,
     background: Option<gpui::WindowBackgroundAppearance>,
+    /// The image laid behind the window, when the settings name one.
+    pub(crate) wallpaper: Wallpaper,
     /// The font the window is set in and the name it was built from, rebuilt only when the
     /// chosen font changes since the root renders every frame anything below it animates.
     font: Option<(String, Font)>,
@@ -343,11 +345,10 @@ impl Root {
         let ambient = cx.new(Ambient::new);
 
         let title_bar = cx.new(TitleBar::new);
+        // A click goes straight to the sidebar rather than through the toggle throttle, which is
+        // there for held keys, so an accessibility client pressing twice in a row is heard.
         cx.subscribe(&title_bar, |this, _, event, cx| match event {
-            TitleBarEvent::ToggleSidebar => this
-                .shells
-                .workspace
-                .update(cx, |workspace, cx| workspace.toggle_sidebar(cx)),
+            TitleBarEvent::ToggleSidebar => this.toggle_sidebar(cx),
             TitleBarEvent::ToggleSidebarRight => this
                 .shells
                 .workspace
@@ -482,6 +483,7 @@ impl Root {
             overlays: Overlays::default(),
             toasts: cx.new(ToastStack::new),
             background: None,
+            wallpaper: Wallpaper::default(),
             font: None,
             #[cfg(target_os = "windows")]
             rounded: None,
@@ -662,6 +664,20 @@ impl Root {
             return;
         };
         toolbar.update(cx, |toolbar, cx| toolbar.focus(window, cx));
+    }
+
+    /// Shows or hides the left sidebar, from the shortcut or the title bar. Only the workspace
+    /// has one, so fullscreen and the sign-in screen leave it as it is, and Settings covers it.
+    fn toggle_sidebar(&self, cx: &mut Context<Self>) {
+        if self.signing_in
+            || self.screens.settings_open
+            || !matches!(self.view, RootView::Workspace)
+        {
+            return;
+        }
+        self.shells
+            .workspace
+            .update(cx, |workspace, cx| workspace.toggle_sidebar(cx));
     }
 
     fn show_side(&self, tab: SideTab, cx: &mut Context<Self>) {
@@ -1272,6 +1288,9 @@ impl Root {
             self.screens
                 .home
                 .update(cx, |view, cx| view.set_visible(false, cx));
+            self.screens
+                .song_detail
+                .update(cx, |detail, cx| detail.set_shown(false, cx));
             self.view = RootView::Fullscreen;
             self.announce_fullscreen(true, cx);
             self.pending = Some(Focus::Fullscreen);
@@ -1299,6 +1318,13 @@ impl Root {
         self.screens
             .home
             .update(cx, |view, cx| view.set_visible(home, cx));
+        // the song page stops its reads while another page shows, and `open` below picks them
+        // up when it shows again
+        if !matches!(page, Destination::Song(_)) {
+            self.screens
+                .song_detail
+                .update(cx, |detail, cx| detail.set_shown(false, cx));
+        }
         let kept = (settings || closing) && self.screens.beneath.as_ref() == Some(&page);
         // Only `open_search` hands the search field the keyboard, so coming back to the page from
         // fullscreen or through history leaves the field alone.
@@ -1315,6 +1341,13 @@ impl Root {
         // the page beneath keeps its listing claimed while settings stand over it, since the
         // workspace holds back the list keys while a dialog is up, so closing finds them working
         if kept {
+            // a song page kept under settings that opened over fullscreen was hidden there, so it
+            // picks up what hiding stopped, while one that stayed on show asks nothing again
+            if matches!(page, Destination::Song(_)) {
+                self.screens
+                    .song_detail
+                    .update(cx, |detail, cx| detail.set_shown(true, cx));
+            }
             cx.notify();
             return shell;
         }
@@ -1635,7 +1668,11 @@ impl Render for Root {
 
         let theme = *cx.theme();
         window.set_rem_size(theme.font_size);
-        let appearance = ui::backdrop(theme.blur_window, theme.transparent);
+        // An image behind the window covers it whole, so the desktop never shows through and
+        // the window is opaque to it however thin its fills are.
+        let backed = self.wallpaper.follow(window, cx);
+        ui::Backed::set(backed, cx);
+        let appearance = ui::backdrop(theme.blur_window, theme.transparent && !backed);
         if self.background != Some(appearance) {
             self.background = Some(appearance);
             window.set_background_appearance(appearance);
@@ -1922,6 +1959,9 @@ impl Render for Root {
             .children(self.overlays.mount(&self.theme_invite, window, cx))
             .child(self.powerbar.clone());
 
+        // Whether the page colour goes down under everything. The ambient field, the ground
+        // fading in under an opening player and a see-through workspace each bring their own.
+        let paged = !ambient && !opening && !grounded;
         let root = div()
             .relative()
             .flex()
@@ -1935,9 +1975,7 @@ impl Render for Root {
             .when_some(radius, |this, radius| {
                 this.rounded(radius).overflow_hidden()
             })
-            .when(!ambient && !opening && !grounded, |this| {
-                this.bg(theme.background)
-            })
+            .when(paged && !backed, |this| this.bg(theme.background))
             .text_color(theme.foreground)
             .capture_any_mouse_down(|_, window, cx| {
                 if ui::MiddleScroll::cancel(cx) {
@@ -1974,7 +2012,7 @@ impl Render for Root {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 |_, _, cx| forward(cx),
             )
-            // A toggle pressed twice in a row would open and close its screen mid-animation.
+            // A held toggle key would open and close its screen on every repeat.
             .throttle_toggles()
             .on_action(cx.listener(|_, _: &NavigateBack, _, cx| back(cx)))
             .on_action(cx.listener(|_, _: &NavigateForward, _, cx| forward(cx)))
@@ -2012,6 +2050,7 @@ impl Render for Root {
             .on_action(
                 cx.listener(|this, _: &ToggleLyrics, _, cx| this.show_side(SideTab::Lyrics, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &TogglePowerbar, window, cx| {
                 // The sign-in screen stands in for every shell, so there is nothing to search.
                 if !this.signing_in && !this.screens.settings_open {
@@ -2021,6 +2060,13 @@ impl Render for Root {
             .on_action(
                 cx.listener(|this, _: &ShowMembers, _, cx| this.reveal_side(SideTab::Members, cx)),
             )
+            // The background image lies under all of it and takes the page colour over itself.
+            .when(backed, |this| {
+                this.child(
+                    self.wallpaper
+                        .layer(radius, paged.then_some(theme.background), cx),
+                )
+            })
             // The ambient background sits behind everything, title bar included.
             .when(ambient && !opening, |this| this.child(self.ambient.clone()))
             .children(leaving)

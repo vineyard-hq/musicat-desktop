@@ -180,9 +180,8 @@ pub(crate) struct QueuePanel {
     scroll: UniformListScrollHandle,
     scrollbar: Entity<Scrollbar>,
     past_len: usize,
-    /// The id of the steered device's track the list was last pinned for, or `None` over this
-    /// app's own queue. A change pins the now-playing row again.
-    queue_track: Option<music::TrackId>,
+    /// Track and occurrence last shown, so Previous can select another copy of the same song.
+    queue_track: Option<(music::TrackId, Option<String>)>,
     anchor: bool,
     /// The last pin while it has not landed yet, cleared once it does.
     queue_pin: Option<Pinned>,
@@ -303,6 +302,8 @@ impl QueuePanel {
                                 false => theme.muted_foreground,
                             })
                             .disabled(!self.playback.read(cx).suggestions_allowed())
+                            // repeat all loops the queue, so nothing is left to follow it
+                            .reason(t!("queue-radio-repeat-all"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.playback
                                     .update(cx, |playback, cx| playback.toggle_radio(cx));
@@ -1040,17 +1041,16 @@ impl Render for QueuePanel {
             self.dragged_queue = None;
         }
 
-        if self.past_len != sections.past {
-            self.past_len = sections.past;
-            self.anchor = true;
-        }
-        let queue_track = listing
+        // Removing a played row shortens history without changing the current occurrence.
+        let current = listing
             .track(QueuePosition::Current, cx)
-            .and_then(|track| track.id);
-        if self.queue_track != queue_track {
-            self.queue_track = queue_track;
+            .and_then(|track| track.id)
+            .map(|id| (id, listing.uid(QueuePosition::Current, cx)));
+        if sections.past > self.past_len || self.queue_track != current {
             self.anchor = true;
         }
+        self.past_len = sections.past;
+        self.queue_track = current;
         self.settle_pin(&sections, cx);
         if self.anchor {
             self.pin(&sections, window, cx);

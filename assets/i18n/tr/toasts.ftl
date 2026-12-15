@@ -161,7 +161,7 @@ toast-download-cancelled = { $name } indirmesi iptal edildi
 toast-downloads-cancelled = { $count ->
    *[other] { $count } parçanın indirmesi iptal edildi
 }
-toast-settings-broken = Değişiklikleri kaydetmek için settings.json dosyasındaki { $name }. satırı düzelt
+toast-settings-broken = Değişiklikleri kaydetmek için settings.toml dosyasındaki { $name }. satırı düzelt
 toast-tray-unavailable = Simgeyi koyacak bir sistem tepsisi yok
 toast-autostart-failed = Musicat'ın oturum açılışında başlaması değiştirilemedi
 toast-link-copied = Bağlantı kopyalandı
@@ -175,7 +175,7 @@ toast-theme-install-failed = { $name } kurulamadı
 toast-theme-delete-failed = { $name } silinemedi
 toast-code-copied = Kod kopyalandı
 toast-settings-save-failed = Ayarlar kaydedilemedi
-toast-settings-overwritten = settings.json diskte değişti, bu yüzden son değişikliğin kaydedilmedi
+toast-settings-overwritten = settings.toml diskte değişti, bu yüzden son değişikliğin kaydedilmedi
 toast-library-scanned = { $count ->
     [one] Kitaplık tarandı, bir şarkı bulundu
    *[other] Kitaplık tarandı, { $count } şarkı bulundu

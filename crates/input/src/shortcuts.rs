@@ -12,7 +12,7 @@ use crate::{
     NavigateForward, OpenAlbums, OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists,
     OpenSearch, OpenSettings, OpenSongs, POWERBAR_CONTEXT, Refresh, ResetFontSize, SEARCH_CONTEXT,
     SeekBack, SeekForward, SongNext, SongPrevious, ToggleFullscreen, ToggleLyrics,
-    ToggleMiniPlayer, TogglePlayback, TogglePowerbar, ToggleQueue, ToggleShuffle,
+    ToggleMiniPlayer, TogglePlayback, TogglePowerbar, ToggleQueue, ToggleShuffle, ToggleSidebar,
     ToggleWindowFullscreen, VolumeDown, VolumeUp, WORKSPACE_CONTEXT,
 };
 
@@ -81,7 +81,7 @@ enum Scope {
 
 /// One action the user can bind to keys of their own.
 pub struct Shortcut {
-    /// The id the user's choice is saved under in `settings.json`.
+    /// The id the user's choice is saved under in `settings.toml`.
     pub id: &'static str,
     /// The Fluent key of what the shortcut does.
     pub key: &'static str,
@@ -380,6 +380,15 @@ const SHORTCUTS: &[Shortcut] = &[
         mac: &[],
     },
     Shortcut {
+        id: "toggle-sidebar",
+        key: "keybind-toggle-sidebar",
+        section: Section::View,
+        scope: Scope::Anywhere,
+        bind: bind::<ToggleSidebar>,
+        defaults: &["cmd-b", "ctrl-b"],
+        mac: &[],
+    },
+    Shortcut {
         id: "toggle-window-fullscreen",
         key: "keybind-toggle-window-fullscreen",
         section: Section::View,
@@ -445,7 +454,7 @@ pub fn shown(id: &str, overrides: &BTreeMap<String, Vec<String>>) -> Option<Stri
 }
 
 /// The bindings of every shortcut, each to the user's keys or to its defaults. A saved key that
-/// does not parse, from a hand edit of `settings.json`, is skipped. Saved overrides take
+/// does not parse, from a hand edit of `settings.toml`, is skipped. Saved overrides take
 /// precedence over unedited defaults, so a newly added default never shadows a key the user
 /// already bound elsewhere.
 pub(crate) fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyBinding> {
@@ -802,6 +811,22 @@ mod tests {
                 .unwrap()
                 .eval(&stack(&[MINI_PLAYER_CONTEXT]))
         );
+    }
+
+    #[gpui::test]
+    fn the_sidebar_toggles_while_a_text_field_has_focus(cx: &mut TestAppContext) {
+        let binding = cx.update(|cx| binding_of::<ToggleSidebar>(cx));
+        assert!(binding.predicate().is_none());
+    }
+
+    #[test]
+    fn settings_shows_no_sidebar_key_the_user_gave_another_shortcut() {
+        let overrides = BTreeMap::from([(
+            "toggle-powerbar".to_owned(),
+            vec!["cmd-b".to_owned(), "ctrl-b".to_owned()],
+        )]);
+        assert_eq!(crate::shown("toggle-sidebar", &overrides), None);
+        assert!(crate::shown("toggle-sidebar", &BTreeMap::new()).is_some());
     }
 
     #[gpui::test]

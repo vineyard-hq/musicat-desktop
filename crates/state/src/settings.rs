@@ -1,11 +1,14 @@
 //! User preferences and runtime state
 //!
-//! Preferences a user sets on purpose go in `settings.json` as [`Values`]. Everything the app
-//! changes on its own while running, such as the window frame or the volume, goes in
-//! `state.sqlite` as [`StateValues`]. [`AppSettings`] holds both and saves each on its own
-//! debounce, so a sidebar drag never rewrites the preferences file.
+//! Preferences a user sets on purpose go in `settings.toml` as [`Values`], which keeps only what
+//! differs from the defaults. Everything the app changes on its own while running, such as the
+//! window frame or the volume, goes in `state.sqlite` as [`StateValues`]. [`AppSettings`] holds
+//! both and saves each on its own debounce, so a sidebar drag never rewrites the preferences file.
+//! The `settings.json` an older Musicat kept is moved over once at launch.
 
 mod equalizer;
+mod file;
+mod legacy;
 mod themes;
 
 pub use self::equalizer::equalizer_profile_label;
@@ -207,7 +210,7 @@ pub enum SideTab {
 }
 
 /// The writing systems lyrics romanization applies to. Only CJK are enabled by default.
-/// A partial object in `settings.json` keeps the defaults for the scripts it leaves out.
+/// A partial table in `settings.toml` keeps the defaults for the scripts it leaves out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RomanizationScripts {
@@ -371,12 +374,16 @@ const RELOAD_DELAY: Duration = Duration::from_millis(150);
 const RELOAD_RETRY_DELAY: Duration = Duration::from_secs(1);
 const RELOAD_RETRIES: usize = 3;
 const THEMES_DIRECTORY: &str = "themes";
+/// The preferences file in the config folder.
+const SETTINGS_FILE: &str = "settings.toml";
+/// The previous valid preferences, kept beside them before each save.
+const BACKUP_FILE: &str = "settings.backup.toml";
 /// The provider kinds that are always sources on the streaming services page: Musicat, the
 /// default, and YouTube Music, searched as a guest.
 pub const MUSICAT_SOURCE: &str = "musicat";
 pub const YOUTUBE_SOURCE: &str = "youtube";
 const DEFAULT_VOLUME: f32 = 0.7;
-/// The lowest frame rate cap settings.json can set, so a typo cannot leave the window unusable.
+/// The lowest frame rate cap settings.toml can set, so a typo cannot leave the window unusable.
 const MIN_FRAME_RATE: u32 = 15;
 /// How many chosen search results the history keeps, across every provider.
 const PICKS: usize = 40;
@@ -484,12 +491,14 @@ fn read_picks<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Picked>
         .collect()
 }
 
-/// Everything `settings.json` holds. Preferences a user sets on purpose, safe to edit by hand.
-/// Missing keys take their defaults, unknown keys are ignored.
+/// The preferences a user sets on purpose, safe to edit by hand. They keep the flat shape an
+/// older Musicat saved in `settings.json`, and `file` lays them out in the tables of
+/// `settings.toml`. Missing keys take their defaults, unknown keys are ignored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Values {
-    /// Keeps the old override for older clients, while this client restores the last-used provider.
+    /// The startup provider an older Musicat saved in `settings.json`. This client restores the
+    /// last-used provider instead, and `settings.toml` leaves it out.
     #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
     legacy_startup_provider: Option<String>,
     /// Whether listening history and queue continuation sync across devices through Musicat.
@@ -802,7 +811,7 @@ impl PageWidth {
     }
 }
 
-/// The `appearance` block of `settings.json`. Fixed choices are stored by id, removed variant
+/// The `appearance` block of [`Values`]. Fixed choices are stored by id, removed variant
 /// falls back to the default instead of failing the parse.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -840,6 +849,12 @@ struct Appearance {
     font_size: f32,
     transparent: bool,
     transparency: f32,
+    /// The image laid behind the whole window, by its path. None leaves the window plain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background_image: Option<PathBuf>,
+    /// How see-through the window is over `background_image`. It is kept apart from
+    /// `transparency`, so taking the image away leaves the window as it was before.
+    background_image_transparency: f32,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     server_side_decorations: bool,
     /// The window's own corner rounding, independent of `rounding` (the UI element radius).
@@ -854,11 +869,11 @@ struct Appearance {
     ))]
     window_rounding: String,
     window_controls: bool,
-    /// Whether the window controls Musicat draws are colored dots. Set only in settings.json.
+    /// Whether the window controls Musicat draws are colored dots. Set only in settings.toml.
     #[cfg(not(target_os = "macos"))]
     traffic_light_controls: bool,
     /// Whether the dots swap minimize and maximize, so they keep the order of the plain controls
-    /// with close at the outer edge. Set only in settings.json.
+    /// with close at the outer edge. Set only in settings.toml.
     #[cfg(not(target_os = "macos"))]
     traffic_light_reversed: bool,
     controls_on_left: bool,
@@ -875,7 +890,7 @@ struct Appearance {
     os_fullscreen: bool,
     /// Whether artists, albums and playlists lay a banner or their washed cover behind the hero,
     /// and pages without a picture a darkened accent, with the hero standing lower to leave it room.
-    /// Set only in settings.json.
+    /// Set only in settings.toml.
     backdrops: bool,
 }
 
@@ -902,7 +917,7 @@ impl FileChanges {
     }
 }
 
-/// The result of trying to reload `settings.json`.
+/// The result of trying to reload `settings.toml`.
 #[derive(Clone, Copy)]
 enum SettingsReload {
     Unchanged,
@@ -917,7 +932,7 @@ enum SettingsSave {
     Retry(String),
 }
 
-/// What the app last read from or wrote to `settings.json`, shared with the writes that run on a
+/// What the app last read from or wrote to `settings.toml`, shared with the writes that run on a
 /// background thread. A write holds the lock from its read to its rename, and so does a reload,
 /// so each compares against the one before it and the watcher never takes the app's own write for
 /// another program's.
@@ -932,13 +947,14 @@ struct Disk {
     reloads: u64,
 }
 
-/// One write of `settings.json`, serialized on the UI thread and carried out wherever it runs.
+/// One write of `settings.toml`, staged on the UI thread and carried out wherever it runs.
 struct SettingsWrite {
     path: PathBuf,
-    bytes: Vec<u8>,
+    /// The values to save, laid out over the file as it stands when the write lands.
+    values: Values,
     /// Orders this write among the others, newest highest.
     sequence: u64,
-    /// [`Disk::reloads`] when the values were serialized.
+    /// [`Disk::reloads`] when the values were staged.
     reloads: u64,
     disk: Arc<Mutex<Disk>>,
 }
@@ -956,7 +972,9 @@ enum Written {
 
 impl SettingsWrite {
     /// Writes the file unless another program changed it since the app last saw it, or a newer
-    /// write already landed. Blocks on the file system, so it belongs off the UI thread.
+    /// write already landed. The values are laid out over the text the app last saw, which is
+    /// what the file still holds, so the user's comments stay. Blocks on the file system, so it
+    /// belongs off the UI thread.
     fn run(self) -> Written {
         let Some(parent) = self.path.parent() else {
             return Written::Done;
@@ -982,16 +1000,27 @@ impl SettingsWrite {
                 "settings: not saving {}, file changed on disk",
                 self.path.display()
             );
-            let overridden = current
-                .as_deref()
-                .is_some_and(|current| overrides(current, &self.bytes));
+            let overridden = current.as_deref().is_some_and(|current| {
+                file::write(&self.values, "").is_ok_and(|ours| overrides(current, ours.as_bytes()))
+            });
             return Written::Changed { overridden };
         }
-        if let Err(error) = save_settings(&self.path, &self.bytes, current.as_deref()) {
+        let previous = current
+            .as_deref()
+            .and_then(|current| file::text(current).ok())
+            .unwrap_or_default();
+        let bytes = match file::write(&self.values, previous) {
+            Ok(text) => text.into_bytes(),
+            Err(error) => {
+                log::error!("settings: cannot lay the values out: {error}");
+                return Written::Done;
+            }
+        };
+        if let Err(error) = save_settings(&self.path, &bytes, current.as_deref()) {
             log::error!("settings: cannot write {}: {error:#}", self.path.display());
             return Written::Retry(format!("{error:#}"));
         }
-        disk.bytes = Some(self.bytes);
+        disk.bytes = Some(bytes);
         disk.written = self.sequence;
         Written::Done
     }
@@ -1108,7 +1137,7 @@ pub enum FilterValue {
 }
 
 /// Everything `state.sqlite` holds under the `runtime` key: values the app changes on its own
-/// while running, so saving them never rewrites `settings.json`.
+/// while running, so saving them never rewrites `settings.toml`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct StateValues {
@@ -1343,6 +1372,8 @@ impl Default for Appearance {
             font_size: DEFAULT_FONT_SIZE,
             transparent: false,
             transparency: ui::BACKDROP_TRANSPARENCY,
+            background_image: None,
+            background_image_transparency: ui::WALLPAPER_TRANSPARENCY,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             server_side_decorations: true,
             #[cfg(target_os = "windows")]
@@ -1369,8 +1400,8 @@ impl Default for Appearance {
     }
 }
 
-/// Preferences from `settings.json` and runtime state from `state.sqlite`, each saved on its own
-/// debounce. `broken` protects nonempty invalid JSON from being overwritten with defaults.
+/// Preferences from `settings.toml` and runtime state from `state.sqlite`, each saved on its own
+/// debounce. `broken` protects a file that does not read from being overwritten with defaults.
 pub struct AppSettings {
     values: Values,
     state: StateValues,
@@ -1388,15 +1419,20 @@ pub struct AppSettings {
     state_changed: bool,
     watch: Option<Subscription>,
     writable: bool,
-    /// What `settings.json` held when it was last read or written, so the watcher can tell our
-    /// own writes from another program's.
+    /// What `settings.toml` held when it was last read or written, so the watcher can tell our
+    /// own writes from another program's, and a save can keep the user's comments.
     disk: Arc<Mutex<Disk>>,
     /// The sequence number the next settings write gets.
     sequence: u64,
+    /// Advances on a new image selection, including when a later selection restores an old path.
+    background_revision: u64,
     /// The UI thread's copy of [`Disk::reloads`], read when a write is staged.
     reloads: u64,
-    /// The line of the parse error while `settings.json` does not parse.
+    /// The line of the error while `settings.toml` does not read.
     broken: Option<usize>,
+    /// Set when the `settings.json` an older Musicat kept could not be moved over, which keeps
+    /// the settings from saving so the next launch tries again.
+    unmoved: bool,
     /// The watch on the config folder. Dropping it ends the watch.
     watcher: Option<RecommendedWatcher>,
     reload: Option<Task<()>>,
@@ -1427,32 +1463,39 @@ impl AppSettings {
                 (None, false)
             }
         };
-        let parsed = bytes.map(|bytes| (serde_json::from_slice::<Values>(json(&bytes)), bytes));
-        let parsed = parsed
-            .map(|(values, bytes)| (values.map(offer_new_lyrics).map(keep_musicat_upload), bytes));
-        let (values, writable, disk, broken) = match parsed {
-            Some((Ok(values), bytes)) => (values.settled(), writable, Some(bytes), None),
-            Some((Err(_), bytes)) if empty_settings(&bytes) => {
-                let values = Values {
-                    musicat_lyrics_offered: true,
-                    musicat_levels_offered: true,
-                    ..Values::default()
-                };
-                (values.settled(), writable, Some(bytes), None)
+        let read = bytes.map(|bytes| {
+            if let Ok(text) = file::text(&bytes) {
+                warn_unknown(&path, text);
             }
-            Some((Err(error), _)) => {
-                log::warn!("settings: cannot parse {}: {error}", path.display());
-                (Values::default().settled(), false, None, Some(error.line()))
+            (file::read_bytes(&bytes), bytes)
+        });
+        let mut unmoved = false;
+        let (values, writable, disk, broken) = match read {
+            Some((Ok(values), bytes)) => {
+                legacy::note_leftover(&path);
+                (values, writable, Some(bytes), None)
             }
-            None => {
-                let values = Values {
-                    musicat_lyrics_offered: true,
-                    musicat_levels_offered: true,
-                    ..Values::default()
-                };
-                (values.settled(), writable, None, None)
+            Some((Err(line), _)) => {
+                log::warn!("settings: cannot read {}, line {line}", path.display());
+                (Values::default(), false, None, Some(line))
             }
+            None if writable => match legacy::import(&path) {
+                Ok(Some(imported)) => {
+                    // values read but not written leave the legacy file to the next launch, so
+                    // no save may write a settings file that would hide it
+                    unmoved = imported.disk.is_none();
+                    (imported.values, !unmoved, imported.disk, None)
+                }
+                Ok(None) => (Values::default(), true, create_settings(&path), None),
+                Err(error) => {
+                    log::error!("settings: {error:#}");
+                    unmoved = true;
+                    (Values::default(), false, None, None)
+                }
+            },
+            None => (Values::default(), false, None, None),
         };
+        let values = values.settled();
 
         let mut state = match store.load() {
             Ok(Some(saved)) => saved,
@@ -1491,22 +1534,32 @@ impl AppSettings {
                 reloads: 0,
             })),
             sequence: 0,
+            background_revision: 0,
             reloads: 0,
             broken,
+            unmoved,
             watcher: None,
             reload: None,
             failing: false,
         }
     }
 
-    /// Tells the user that `settings.json` does not parse and that changes are not saved until
-    /// it does. Does nothing while the file is fine.
+    /// Tells the user that `settings.toml` does not read, or that the `settings.json` an older
+    /// Musicat kept could not be moved over, and that changes are not saved until it does. Does
+    /// nothing while the files are fine.
     pub fn report_broken(&self, cx: &mut App) {
         if let Some(line) = self.broken {
             Toasts::about(
                 Outcome::Failed,
                 "toast-settings-broken",
                 line.to_string(),
+                cx,
+            );
+        } else if self.unmoved {
+            Toasts::about(
+                Outcome::Failed,
+                "toast-settings-unmoved",
+                legacy::LEGACY_FILE.to_owned(),
                 cx,
             );
         }
@@ -1775,8 +1828,9 @@ impl AppSettings {
         self.values.launch_at_login
     }
 
-    /// Whether the values come from a `settings.json` Musicat can save to. It is false while the
-    /// file cannot be read or does not parse, when defaults stand in for what the user chose.
+    /// Whether the values come from a `settings.toml` Musicat can save to. It is false while the
+    /// file cannot be read or does not parse, or while an older `settings.json` could not be moved
+    /// over, when defaults stand in for what the user chose.
     pub fn writable(&self) -> bool {
         self.writable
     }
@@ -2056,13 +2110,13 @@ impl AppSettings {
     }
 
     /// The shortest frame interval of the window while it is behind others. Set only in
-    /// settings.json and read once at start.
+    /// settings.toml and read once at start.
     pub fn battery_saver(&self) -> Option<Duration> {
         frame_interval(self.values.appearance.battery_saver)
     }
 
     /// The shortest frame interval the window keeps even while it is in front. Set only in
-    /// settings.json and read once at start.
+    /// settings.toml and read once at start.
     pub fn frame_cap(&self) -> Option<Duration> {
         frame_interval(self.values.appearance.frame_cap)
     }
@@ -2135,18 +2189,47 @@ impl AppSettings {
             .clamp(ui::MIN_FONT, ui::MAX_FONT)
     }
 
+    /// Whether the window's fills are thinned to show what is behind them: the background
+    /// image when there is one, the desktop otherwise.
     pub fn transparent(&self) -> bool {
-        self.values.appearance.transparent
+        match self.background_image() {
+            Some(_) => self.transparency() > 0.,
+            None => self.values.appearance.transparent,
+        }
     }
 
+    /// How see-through the window is over the background image when there is one, and over
+    /// the desktop otherwise.
     pub fn transparency(&self) -> f32 {
-        self.values
-            .appearance
-            .transparency
-            .clamp(0., ui::MAX_TRANSPARENCY)
+        let appearance = &self.values.appearance;
+        match appearance.background_image {
+            Some(_) => appearance.background_image_transparency,
+            None => appearance.transparency,
+        }
+        .clamp(0., ui::MAX_TRANSPARENCY)
     }
 
-    /// Combines the selected theme file with legacy overrides from `settings.json`.
+    /// The image laid behind the whole window, when the listener chose one.
+    pub fn background_image(&self) -> Option<&Path> {
+        self.values.appearance.background_image.as_deref()
+    }
+
+    /// Identifies which selection a decoded background belongs to, without copying its path.
+    pub fn background_revision(&self) -> u64 {
+        self.background_revision
+    }
+
+    /// Captures the image and the last settings reload so a slow file picker cannot replace
+    /// a newer choice, even when two edits have brought the same path back.
+    pub fn background_selection(&self) -> (u64, u64, Option<PathBuf>) {
+        (
+            self.reloads,
+            self.background_revision,
+            self.values.appearance.background_image.clone(),
+        )
+    }
+
+    /// Combines the selected theme file with overrides from `settings.toml`.
     pub fn theme_overrides(&self) -> ThemeOverrides {
         let inline = &self.values.appearance.theme_overrides;
         self.theme_variant()
@@ -3226,13 +3309,41 @@ impl AppSettings {
         self.set_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
+    /// Makes the window see-through to the desktop or opaque. A window with a background
+    /// image shows that instead, at its own transparency, so this waits until the image goes.
     pub fn set_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
-        self.values.appearance.transparent = transparent;
+        if self.background_image().is_none() {
+            self.values.appearance.transparent = transparent;
+        }
         self.schedule_save(cx);
     }
 
+    /// Sets how see-through the window is over what `transparency` reads: the background
+    /// image when there is one, the desktop otherwise.
     pub fn set_transparency(&mut self, transparency: f32, cx: &mut Context<Self>) {
-        self.values.appearance.transparency = transparency.clamp(0., ui::MAX_TRANSPARENCY);
+        let transparency = transparency.clamp(0., ui::MAX_TRANSPARENCY);
+        let appearance = &mut self.values.appearance;
+        match appearance.background_image {
+            Some(_) => appearance.background_image_transparency = transparency,
+            None => appearance.transparency = transparency,
+        }
+        self.schedule_save(cx);
+    }
+
+    /// Lays `image` behind the whole window, or takes the image away with none. A window that
+    /// had no image starts at `ui::WALLPAPER_TRANSPARENCY`, wherever the slider was left the last
+    /// time one was shown. Swapping one image for another keeps the slider where it is.
+    pub fn set_background_image(&mut self, image: Option<PathBuf>, cx: &mut Context<Self>) {
+        // An unrepresentable path would also prevent unrelated preferences from saving.
+        if image.as_ref().is_some_and(|path| path.to_str().is_none()) {
+            return;
+        }
+        let appearance = &mut self.values.appearance;
+        if image.is_some() && appearance.background_image.is_none() {
+            appearance.background_image_transparency = ui::WALLPAPER_TRANSPARENCY;
+        }
+        self.background_revision += 1;
+        appearance.background_image = image;
         self.schedule_save(cx);
     }
 
@@ -3254,13 +3365,13 @@ impl AppSettings {
         self.save_state_quietly(cx);
     }
 
-    /// Wakes observers and debounces a `settings.json` write.
+    /// Wakes observers and debounces a `settings.toml` write.
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         self.save_quietly(cx);
     }
 
-    /// Debounces a `settings.json` write. Replacing the task restarts the delay.
+    /// Debounces a `settings.toml` write. Replacing the task restarts the delay.
     fn save_quietly(&mut self, cx: &mut Context<Self>) {
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
@@ -3344,7 +3455,7 @@ impl AppSettings {
         .detach();
     }
 
-    /// Tells the user that `settings.json` could not be written, once per run of failed saves.
+    /// Tells the user that `settings.toml` could not be written, once per run of failed saves.
     fn give_up(&mut self, error: String, cx: &mut App) {
         if std::mem::replace(&mut self.failing, true) {
             return;
@@ -3358,7 +3469,7 @@ impl AppSettings {
         );
     }
 
-    /// Writes `settings.json` now on the calling thread, or logs why it cannot. Kept for the
+    /// Writes `settings.toml` now on the calling thread, or logs why it cannot. Kept for the
     /// save on quit and the few choices that must land before they return.
     fn save_now(&mut self, cx: &mut App) -> SettingsSave {
         let Some(write) = self.stage_settings() else {
@@ -3368,23 +3479,17 @@ impl AppSettings {
         self.settled(written, cx)
     }
 
-    /// Serializes the values for a write of `settings.json`, or `None` while the file cannot be
-    /// written. Each write staged is newer than every one before it.
+    /// Takes the values for a write of `settings.toml`, or `None` while the file cannot be
+    /// written. Each write staged is newer than every one before it. The write lays them out over
+    /// whatever the file holds when it lands, so the user's comments stay.
     fn stage_settings(&mut self) -> Option<SettingsWrite> {
         if !self.writable {
             return None;
         }
-        let bytes = match serde_json::to_vec_pretty(&self.values) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                log::error!("settings: cannot serialize values: {error}");
-                return None;
-            }
-        };
         self.sequence += 1;
         Some(SettingsWrite {
             path: self.path.clone(),
-            bytes,
+            values: self.values.clone(),
             sequence: self.sequence,
             reloads: self.reloads,
             disk: self.disk.clone(),
@@ -3577,8 +3682,9 @@ impl AppSettings {
         }
     }
 
-    /// Accepts valid external settings, treats an empty file like a deletion, and protects
-    /// nonempty broken files from app saves.
+    /// Accepts valid external settings, reads an emptied file as every setting at its default,
+    /// and protects a file that does not read from app saves. A deleted file is written again by
+    /// the next save.
     /// Holds the lock on what the app last saw on disk throughout, so a write of the app's own
     /// that is still landing is never read halfway and taken for another program's.
     fn reload_settings(&mut self, cx: &mut Context<Self>) -> SettingsReload {
@@ -3587,14 +3693,7 @@ impl AppSettings {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let changed = disk.bytes.is_some() || self.broken.is_some();
-                disk.bytes = None;
-                self.writable = true;
-                self.broken = None;
-                if changed {
-                    self.save = None;
-                    self.took_up_change(&mut disk);
-                }
+                self.settings_deleted(&mut disk);
                 return SettingsReload::Unchanged;
             }
             Err(error) => {
@@ -3607,22 +3706,18 @@ impl AppSettings {
             self.broken = None;
             return SettingsReload::Unchanged;
         }
-        if empty_settings(&bytes) {
-            // emptied like a deletion, so no write staged from before replaces it
-            disk.bytes = Some(bytes);
-            self.writable = true;
-            self.broken = None;
-            self.save = None;
-            self.took_up_change(&mut disk);
-            return SettingsReload::Unchanged;
-        }
-        let values = match serde_json::from_slice::<Values>(json(&bytes)) {
-            Ok(values) => keep_musicat_upload(offer_new_lyrics(values)).settled(),
-            Err(error) => {
-                log::warn!("settings: cannot parse {}: {error}", self.path.display());
-                let newly_broken = self.broken != Some(error.line());
+        let values = match file::read_bytes(&bytes) {
+            Ok(values) => {
+                if let Ok(text) = file::text(&bytes) {
+                    warn_unknown(&self.path, text);
+                }
+                values.settled()
+            }
+            Err(line) => {
+                log::warn!("settings: cannot read {}, line {line}", self.path.display());
+                let newly_broken = self.broken != Some(line);
                 self.writable = false;
-                self.broken = Some(error.line());
+                self.broken = Some(line);
                 self.save = None;
                 self.took_up_change(&mut disk);
                 if newly_broken {
@@ -3633,12 +3728,16 @@ impl AppSettings {
         };
 
         log::info!("settings: reloaded {}", self.path.display());
+        if self.values.appearance.background_image != values.appearance.background_image {
+            self.background_revision += 1;
+        }
         let previous = std::mem::replace(&mut self.values, values);
         disk.bytes = Some(bytes);
         self.took_up_change(&mut disk);
         drop(disk);
         self.writable = true;
         self.broken = None;
+        self.unmoved = false;
         self.save = None;
         self.push_globals(&previous, cx);
         SettingsReload::Changed
@@ -3649,6 +3748,20 @@ impl AppSettings {
     fn took_up_change(&mut self, disk: &mut Disk) {
         disk.reloads += 1;
         self.reloads = disk.reloads;
+    }
+
+    /// Lets the next save write `settings.toml` again once it is gone. A failed move from
+    /// `settings.json` keeps settings from saving even then, so the next launch tries the move
+    /// again rather than finding a file written from defaults. Called with the lock on what the
+    /// app last saw on disk held, so no write staged before the deletion lands after it.
+    fn settings_deleted(&mut self, disk: &mut Disk) {
+        let had_file = disk.bytes.take().is_some();
+        let was_broken = self.broken.take().is_some();
+        if had_file || was_broken {
+            self.save = None;
+            self.took_up_change(disk);
+        }
+        self.writable = !self.unmoved;
     }
 
     /// Pushes the globals that the setters push themselves, for whatever a reload changed.
@@ -3688,45 +3801,45 @@ pub fn remember_window(window: &mut Window, cx: &mut App) {
     settings.update(cx, |settings, cx| settings.watch_window(window, cx));
 }
 
-/// Whether reloading `current` from disk would replace the values that serialize to `ours`. A
-/// file that does not parse is left to the broken-file toast, since the reload keeps our values.
+/// Whether reloading `current` from disk would replace the values written as `ours`. A file
+/// that does not read is left to the broken-file toast, since the reload keeps our values.
 fn overrides(current: &[u8], ours: &[u8]) -> bool {
-    serde_json::from_slice::<Values>(json(current))
-        .ok()
-        .and_then(|theirs| serde_json::to_vec_pretty(&theirs).ok())
-        .is_some_and(|theirs| theirs != ours)
+    let (Ok(theirs), Ok(ours)) = (file::read_bytes(current), file::read_bytes(ours)) else {
+        return false;
+    };
+    file::json(&theirs.settled()).ok() != file::json(&ours.settled()).ok()
 }
 
-/// The JSON in a file without the UTF-8 byte order mark that Notepad and PowerShell can put in
-/// front of it on Windows, which serde_json rejects as an unexpected character.
-fn json(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
-}
-
-/// Whether a file contains no settings to protect, allowing a later preference change to save.
-fn empty_settings(bytes: &[u8]) -> bool {
-    json(bytes).iter().all(u8::is_ascii_whitespace)
-}
-
-/// Puts a stream level saved before Musicat offered levels back to the default once, which plays
-/// Musicat's upload as every earlier build did. A level picked afterwards is kept.
-fn keep_musicat_upload(mut values: Values) -> Values {
-    if !values.musicat_levels_offered {
-        values.stream_quality = Quality::default().id().to_owned();
-        values.musicat_levels_offered = true;
+/// Logs the keys of a settings file that hold no setting, so a misspelt one is not ignored
+/// without a word.
+fn warn_unknown(path: &Path, text: &str) {
+    let unknown = file::unknown(text);
+    if !unknown.is_empty() {
+        log::warn!(
+            "settings: {} has keys Musicat does not know, which are ignored: {}",
+            path.display(),
+            unknown.join(", ")
+        );
     }
-    values
 }
 
-/// Offer Musicat lyrics once when upgrading a saved list, respecting later opt-outs.
-fn offer_new_lyrics(mut values: Values) -> Values {
-    if !values.musicat_lyrics_offered {
-        values.musicat_lyrics_offered = true;
-        if !values.lyrics_providers.iter().any(|name| name == "Musicat") {
-            values.lyrics_providers.push("Musicat".to_owned());
+/// Writes a settings file holding only its header on a first launch, so there is a file to
+/// edit, and hands back what it holds. A file another program made meanwhile is kept, and the
+/// first save then sees it as changed on disk. A failure is logged, and the first save tries
+/// again.
+fn create_settings(path: &Path) -> Option<Vec<u8>> {
+    let created = path
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .context("cannot create the settings folder")
+        .and_then(|()| write_settings(path, file::HEADER.as_bytes(), Publish::New));
+    match created {
+        Ok(()) => Some(file::HEADER.as_bytes().to_vec()),
+        Err(error) => {
+            log::warn!("settings: cannot create {}: {error:#}", path.display());
+            None
         }
     }
-    values
 }
 
 fn themes_path(settings: &Path) -> PathBuf {
@@ -3838,36 +3951,99 @@ fn absolute_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_owned())
 }
 
-/// Keeps the previous valid settings in `musicat.backup.json` before saving a new version.
-/// Unchanged saves and empty or broken previous files leave the backup alone. The caller must
-/// check that `previous` still matches the last contents it accepted from disk.
+/// Keeps the previous valid settings in `settings.backup.toml` before saving a new version.
+/// Unchanged saves and previous files that do not read leave the backup alone. The caller must
+/// check that `previous` still matches the last contents it accepted from disk. When links lead
+/// the backup and the settings file to one file, the save is refused before anything is
+/// written, since the new version would replace the only previous one.
 fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<()> {
     if previous == Some(bytes) {
         return Ok(());
     }
-    if let Some(previous) =
-        previous.filter(|previous| serde_json::from_slice::<Values>(json(previous)).is_ok())
-    {
-        write_settings(&path.with_file_name("musicat.backup.json"), previous)
-            .context("cannot back up settings")?;
+    if let Some(previous) = previous.filter(|previous| file::read_bytes(previous).is_ok()) {
+        let backup = path.with_file_name(BACKUP_FILE);
+        // both are resolved once, so the check and the writes see the same files
+        let (settings, kept) = (
+            write_target(path).context("cannot resolve settings file")?,
+            write_target(&backup).context("cannot back up settings")?,
+        );
+        anyhow::ensure!(
+            !same_entry(&settings, &kept),
+            "cannot back up settings, {} and {} lead to the same file",
+            backup.display(),
+            path.display()
+        );
+        write_resolved(&kept, previous, Publish::Replace).context("cannot back up settings")?;
+        return write_resolved(&settings, bytes, Publish::Replace);
     }
-    write_settings(path, bytes)
+    let publish = match previous {
+        Some(_) => Publish::Replace,
+        None => Publish::New,
+    };
+    write_settings(path, bytes, publish)
 }
 
-/// Replaces settings with a synced file beside the destination, so an interrupted save leaves
-/// the previous contents intact. Symlinks keep pointing to their target. On unix only the owner
-/// may read it, since an older Musicat kept scrobbling keys in it.
-fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
-    let path = match fs::symlink_metadata(path) {
+/// The path a [`Publish::Replace`] write of `path` lands on: where a link leads, through every
+/// link on the way, or `path` itself.
+fn write_target(path: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            fs::canonicalize(path).context("cannot resolve settings symlink")?
+            fs::canonicalize(path).context("cannot resolve settings symlink")
         }
-        Ok(_) => path.to_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
-        Err(error) => return Err(error).context("cannot inspect settings file"),
+        Ok(_) => Ok(path.to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path.to_owned()),
+        Err(error) => Err(error).context("cannot inspect settings file"),
+    }
+}
+
+/// Whether two write targets name one entry in one folder, so writing one replaces the other.
+/// Folders are compared through their links, and names as the file system compares them. Hard
+/// links count as apart, since a write moves a new file over the name and leaves the other be.
+fn same_entry(left: &Path, right: &Path) -> bool {
+    let entry = |path: &Path| {
+        let folder = path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty());
+        let folder = fs::canonicalize(folder.unwrap_or_else(|| Path::new(".")));
+        folder
+            .ok()
+            .zip(path.file_name())
+            .map(|(folder, name)| folder.join(name))
     };
+    match (entry(left), entry(right)) {
+        (Some(left), Some(right)) => same_path(&left, &right, filesystem_ignores_case(&left)),
+        // a folder that cannot be resolved cannot be told apart, so it is taken as one
+        _ => true,
+    }
+}
+
+/// Whether a settings write may replace a file already at its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publish {
+    /// Replaces the file the caller last read, following a link to where it points.
+    Replace,
+    /// Writes a file where none was, and fails with `AlreadyExists` when anything, a dangling
+    /// link included, appeared at the path meanwhile, so a file another program made is kept.
+    New,
+}
+
+/// Writes settings as a synced file beside the destination and moves it into place, so an
+/// interrupted save leaves the previous contents intact. With [`Publish::Replace`] a link keeps
+/// pointing to its target. On unix only the owner may read it, since an older Musicat kept
+/// scrobbling keys in it.
+fn write_settings(path: &Path, bytes: &[u8], publish: Publish) -> Result<()> {
+    if publish == Publish::New && fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            .context("cannot create settings file, one appeared meanwhile");
+    }
+    write_resolved(&write_target(path)?, bytes, publish)
+}
+
+/// Writes settings as [`write_settings`] does to `path`, a [`write_target`] the caller already
+/// resolved, so a link changed since then is never followed to somewhere else.
+fn write_resolved(path: &Path, bytes: &[u8], publish: Publish) -> Result<()> {
     let parent = path.parent().context("cannot find settings directory")?;
-    match fs::metadata(&path) {
+    match fs::metadata(path) {
         Ok(metadata) => anyhow::ensure!(
             !metadata.permissions().readonly(),
             "cannot write read-only settings file"
@@ -3894,10 +4070,16 @@ fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
         .as_file()
         .sync_all()
         .context("cannot sync temporary settings file")?;
-    temporary
-        .persist(&path)
-        .map_err(|error| error.error)
-        .context("cannot replace settings file")?;
+    match publish {
+        Publish::Replace => temporary
+            .persist(path)
+            .map_err(|error| error.error)
+            .context("cannot replace settings file")?,
+        Publish::New => temporary
+            .persist_noclobber(path)
+            .map_err(|error| error.error)
+            .context("cannot create settings file")?,
+    };
     #[cfg(unix)]
     if let Err(error) = fs::File::open(parent).and_then(|folder| folder.sync_all()) {
         log::debug!("settings: cannot sync {}: {error}", parent.display());
@@ -3940,7 +4122,7 @@ fn settings_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(instance::Instance::current().folder())
-        .join("settings.json")
+        .join(SETTINGS_FILE)
 }
 
 /// The pins of the given scopes, in stored order.
@@ -4349,17 +4531,353 @@ mod tests {
         }
     }
 
+    /// The settings file in `root`.
+    fn settings_file(root: &tempfile::TempDir) -> PathBuf {
+        root.path().join(SETTINGS_FILE)
+    }
+
+    /// Writes the `settings.json` an older Musicat kept in `root`.
+    fn legacy_file(root: &tempfile::TempDir, text: &str) {
+        fs::write(root.path().join(legacy::LEGACY_FILE), text).unwrap();
+    }
+
+    /// Writes what a save of `values` writes over an empty file.
+    fn save(path: &Path, values: &Values) {
+        fs::write(path, file::write(values, "").unwrap()).unwrap();
+    }
+
     #[test]
     fn taskbar_progress_defaults_on_and_loads_off_from_settings_json_after_a_restart() {
         let values: Values = serde_json::from_str("{}").unwrap();
         assert!(values.taskbar_progress);
 
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        fs::write(&path, r#"{"taskbar_progress": false}"#).unwrap();
+        legacy_file(&root, r#"{"taskbar_progress": false}"#);
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
-        let settings = AppSettings::load_from(path, store);
+        let settings = AppSettings::load_from(settings_file(&root), store);
         assert!(!settings.taskbar_progress());
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(!settings.taskbar_progress());
+    }
+
+    #[test]
+    fn a_fresh_launch_writes_a_settings_file_with_only_its_header() {
+        let root = tempfile::tempdir().unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(settings.writable());
+        let text = fs::read_to_string(settings_file(&root)).unwrap();
+        assert_eq!(text, file::HEADER);
+        assert_eq!(lock(&settings.disk).bytes.as_deref(), Some(text.as_bytes()));
+    }
+
+    #[test]
+    fn a_settings_json_that_does_not_parse_stays_and_keeps_settings_from_saving() {
+        let root = tempfile::tempdir().unwrap();
+        legacy_file(&root, "{\"gapless\": false,");
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(settings.unmoved);
+        assert!(!settings.writable());
+        assert!(settings.gapless());
+        assert!(!settings_file(&root).exists());
+        assert!(root.path().join(legacy::LEGACY_FILE).exists());
+
+        legacy_file(&root, "{\"gapless\": false}");
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(!settings.unmoved);
+        assert!(settings.writable());
+        assert!(!settings.gapless());
+    }
+
+    #[test]
+    fn deleting_settings_toml_after_a_failed_move_keeps_settings_from_saving() {
+        let root = tempfile::tempdir().unwrap();
+        legacy_file(&root, "{\"gapless\": false,");
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(settings.unmoved);
+        // the watcher read a settings.toml written by hand that does not read, then saw it go
+        settings.broken = Some(1);
+        let disk = settings.disk.clone();
+        settings.settings_deleted(&mut lock(&disk));
+        assert!(!settings.writable());
+        assert!(settings.broken.is_none());
+        assert!(settings.unmoved);
+    }
+
+    #[test]
+    fn deleting_a_settings_file_that_could_not_be_read_lets_settings_save_again() {
+        let root = tempfile::tempdir().unwrap();
+        // a folder where the settings file should be cannot be read
+        fs::create_dir(settings_file(&root)).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(!settings.writable());
+        assert!(!settings.unmoved);
+        fs::remove_dir(settings_file(&root)).unwrap();
+        let disk = settings.disk.clone();
+        settings.settings_deleted(&mut lock(&disk));
+        assert!(settings.writable());
+    }
+
+    #[test]
+    fn a_settings_json_left_unmoved_keeps_its_values_and_settings_from_saving() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("store-settings.json");
+        fs::write(&target, r#"{"gapless": false}"#).unwrap();
+        let old = root.path().join(legacy::LEGACY_FILE);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &old);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &old);
+        if let Err(error) = linked {
+            eprintln!("skipped, cannot create a link: {error}");
+            return;
+        }
+        // every backup name taken leaves the link nowhere to be kept, so it is not moved over
+        fs::write(root.path().join("settings.json.old"), "earlier").unwrap();
+        for number in 1..100 {
+            fs::write(root.path().join(format!("settings.json.old.{number}")), "").unwrap();
+        }
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(!settings.gapless());
+        assert!(settings.unmoved);
+        assert!(!settings.writable());
+        assert!(!settings_file(&root).exists());
+        assert!(fs::symlink_metadata(&old).is_ok());
+    }
+
+    #[test]
+    fn a_new_settings_file_never_replaces_one_that_appeared() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        fs::write(&path, "[playback]\ngapless = false\n").unwrap();
+        assert!(create_settings(&path).is_none());
+        let error = save_settings(&path, file::HEADER.as_bytes(), None).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[playback]\ngapless = false\n"
+        );
+    }
+
+    #[test]
+    fn a_save_never_replaces_a_settings_file_made_after_the_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let disk = Arc::new(Mutex::new(Disk {
+            bytes: None,
+            written: 0,
+            reloads: 0,
+        }));
+        fs::write(&path, "[playback]\ngapless = false\n").unwrap();
+        let write = SettingsWrite {
+            path: path.clone(),
+            values: Values::default().settled(),
+            sequence: 1,
+            reloads: 0,
+            disk,
+        };
+        assert!(matches!(write.run(), Written::Changed { .. }));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[playback]\ngapless = false\n"
+        );
+    }
+
+    #[test]
+    fn a_new_settings_file_never_replaces_a_dangling_link() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let target = root.path().join("elsewhere.toml");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &path);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &path);
+        if let Err(error) = linked {
+            eprintln!("skipped, cannot create a link: {error}");
+            return;
+        }
+        assert!(create_settings(&path).is_none());
+        assert!(save_settings(&path, file::HEADER.as_bytes(), None).is_err());
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+    }
+
+    /// Links `link` to `target`, or `false` where this account may not make links.
+    fn file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(target, link);
+        match linked {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("skipped, cannot create a link: {error}");
+                false
+            }
+        }
+    }
+
+    /// Saves over `previous` where links lead the backup and the settings file to one file, and
+    /// checks that the save is refused with every file as it was.
+    fn refused_over_one_file(root: &tempfile::TempDir, files: &[(&Path, &str)]) {
+        let path = settings_file(root);
+        let previous = "[playback]\ngapless = false\n";
+        let error = save_settings(
+            &path,
+            b"[playback]\nnormalisation = true\n",
+            Some(previous.as_bytes()),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("same file"), "{error:#}");
+        for (file, text) in files {
+            assert_eq!(
+                fs::read_to_string(file).unwrap(),
+                *text,
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_backup_linked_to_the_settings_file_refuses_the_save() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let previous = "[playback]\ngapless = false\n";
+        fs::write(&path, previous).unwrap();
+        if !file_link(&path, &root.path().join(BACKUP_FILE)) {
+            return;
+        }
+        refused_over_one_file(&root, &[(&path, previous)]);
+    }
+
+    #[test]
+    fn a_settings_file_linked_to_the_backup_refuses_the_save() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join(BACKUP_FILE);
+        let previous = "[playback]\ngapless = false\n";
+        fs::write(&backup, previous).unwrap();
+        if !file_link(&backup, &settings_file(&root)) {
+            return;
+        }
+        refused_over_one_file(&root, &[(&backup, previous)]);
+    }
+
+    #[test]
+    fn links_leading_both_files_to_one_target_refuse_the_save() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("managed.toml");
+        let middle = root.path().join("middle.toml");
+        let previous = "[playback]\ngapless = false\n";
+        fs::write(&target, previous).unwrap();
+        if !file_link(&target, &settings_file(&root))
+            || !file_link(&target, &middle)
+            || !file_link(&middle, &root.path().join(BACKUP_FILE))
+        {
+            return;
+        }
+        refused_over_one_file(&root, &[(&target, previous)]);
+    }
+
+    #[test]
+    fn a_backup_linked_elsewhere_still_takes_the_previous_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let elsewhere = root.path().join("elsewhere.toml");
+        let previous = "[playback]\ngapless = false\n";
+        fs::write(&path, previous).unwrap();
+        fs::write(&elsewhere, "").unwrap();
+        let backup = root.path().join(BACKUP_FILE);
+        if !file_link(&elsewhere, &backup) {
+            return;
+        }
+        let bytes = b"[playback]\nnormalisation = true\n";
+        save_settings(&path, bytes, Some(previous.as_bytes())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), previous);
+        assert!(
+            fs::symlink_metadata(&backup)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn one_entry_spelt_two_ways_is_the_same_entry() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("sub")).unwrap();
+        let path = settings_file(&root);
+        let spelt = root.path().join("sub").join("..").join(SETTINGS_FILE);
+        assert!(same_entry(&path, &spelt));
+        assert!(!same_entry(&path, &root.path().join(BACKUP_FILE)));
+        // a hard link is a name of its own, which a save replaces without touching the other
+        fs::write(&path, "").unwrap();
+        fs::hard_link(&path, root.path().join(BACKUP_FILE)).unwrap();
+        assert!(!same_entry(&path, &root.path().join(BACKUP_FILE)));
+    }
+
+    #[test]
+    fn settings_toml_wins_over_a_settings_json_left_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(settings_file(&root), "[playback]\ngapless = false\n").unwrap();
+        legacy_file(&root, r#"{"gapless": true, "normalisation": true}"#);
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(!settings.gapless());
+        assert!(!settings.normalisation());
+        assert!(root.path().join(legacy::LEGACY_FILE).exists());
+    }
+
+    #[test]
+    fn a_save_keeps_the_previous_file_as_a_backup_and_the_users_comments() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let previous = "# mine\n[playback]\ngapless = false # off on purpose\n";
+        fs::write(&path, previous).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut settings = AppSettings::load_from(path.clone(), store);
+        settings.values.normalisation = true;
+        let bytes = file::write(&settings.values, previous).unwrap();
+        save_settings(&path, bytes.as_bytes(), Some(previous.as_bytes())).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine\n"), "{text}");
+        assert!(
+            text.contains("gapless = false # off on purpose\nnormalisation = true"),
+            "{text}"
+        );
+        let backup = fs::read_to_string(root.path().join(BACKUP_FILE)).unwrap();
+        assert_eq!(backup, previous);
+    }
+
+    #[test]
+    fn a_change_made_by_another_program_is_told_apart_from_a_rewrite() {
+        let ours = file::write(&Values::default(), "").unwrap();
+        let gapless = Values {
+            gapless: false,
+            ..Values::default()
+        };
+        let theirs = file::write(&gapless, "").unwrap();
+        assert!(overrides(theirs.as_bytes(), ours.as_bytes()));
+        let commented = format!("{ours}\n# only a comment\n");
+        assert!(!overrides(commented.as_bytes(), ours.as_bytes()));
+        assert!(!overrides(b"[playback\n", ours.as_bytes()));
     }
 
     #[test]
@@ -4368,14 +4886,14 @@ mod tests {
         assert!(!values.include_music_videos);
 
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
+        let path = settings_file(&root);
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let default_settings = AppSettings::load_from(path.clone(), store);
         assert!(!default_settings.include_music_videos());
 
         let mut updated = default_settings.values;
         updated.include_music_videos = true;
-        fs::write(&path, serde_json::to_vec(&updated).unwrap()).unwrap();
+        save(&path, &updated);
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let reloaded = AppSettings::load_from(path, store);
         assert!(reloaded.include_music_videos());
@@ -4397,10 +4915,10 @@ mod tests {
     #[test]
     fn unreadable_settings_do_not_enable_soundcloud_search() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
+        let path = settings_file(&root);
         let store = || StateStore::new(Database::at(root.path().join("state.sqlite")));
         assert!(AppSettings::load_from(path.clone(), store()).include_soundcloud());
-        fs::write(&path, b"{malformed").unwrap();
+        fs::write(&path, b"[malformed").unwrap();
         assert!(!AppSettings::load_from(path.clone(), store()).include_soundcloud());
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
@@ -4408,16 +4926,66 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_table_written_as_something_else_keeps_its_file_and_soundcloud_off() {
+        for text in ["search = false\n", "[[search]]\nsoundcloud = false\n"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = settings_file(&root);
+            fs::write(&path, text).unwrap();
+            let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+            let mut settings = AppSettings::load_from(path.clone(), store);
+            assert!(!settings.writable(), "{text}");
+            assert!(settings.broken.is_some(), "{text}");
+            assert!(!settings.include_soundcloud(), "{text}");
+            assert!(settings.stage_settings().is_none(), "{text}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_save_keeps_comments_and_settings_this_build_has_no_field_for() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let previous = "\
+# mine
+[window]
+background_image = \"picture.png\" # the beach
+background_image_transparency = 0.4
+traffic_lights = true
+server_side_decorations = true
+";
+        fs::write(&path, previous).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut settings = AppSettings::load_from(path.clone(), store);
+        assert!(settings.writable());
+        settings.values.gapless = false;
+        let write = settings.stage_settings().expect("writable");
+        assert!(matches!(write.run(), Written::Done));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine\n"), "{text}");
+        assert!(
+            text.contains("background_image = \"picture.png\" # the beach"),
+            "{text}"
+        );
+        assert!(
+            text.contains("background_image_transparency = 0.4"),
+            "{text}"
+        );
+        assert!(text.contains("traffic_lights = true"), "{text}");
+        assert!(text.contains("server_side_decorations = true"), "{text}");
+        assert!(text.contains("[playback]\ngapless = false"), "{text}");
+        assert_eq!(lock(&settings.disk).bytes.as_deref(), Some(text.as_bytes()));
+    }
+
+    #[test]
     fn an_old_startup_override_does_not_replace_the_last_used_provider() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        fs::write(&path, r#"{"provider":"old-startup-override"}"#).unwrap();
+        legacy_file(&root, r#"{"provider":"old-startup-override"}"#);
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
-        let mut settings = AppSettings::load_from(path, store);
+        let mut settings = AppSettings::load_from(settings_file(&root), store);
         settings.state.provider = "last-used".to_owned();
         assert_eq!(settings.provider(), "last-used");
-        let saved = serde_json::to_value(&settings.values).unwrap();
-        assert_eq!(saved["provider"], "old-startup-override");
+        let saved = fs::read_to_string(settings_file(&root)).unwrap();
+        assert!(!saved.contains("old-startup-override"), "{saved}");
     }
 
     #[test]
@@ -4430,7 +4998,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
-        let settings = AppSettings::load_from(root.path().join("settings.json"), store);
+        let settings = AppSettings::load_from(settings_file(&root), store);
         assert_eq!(settings.page_width(), PageWidth::Centered);
     }
 
@@ -4440,28 +5008,161 @@ mod tests {
         assert_eq!(PageWidth::from_id("bogus"), PageWidth::Centered);
 
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        fs::write(&path, r#"{"appearance": {"page_width": "wide"}}"#).unwrap();
+        legacy_file(&root, r#"{"appearance": {"page_width": "wide"}}"#);
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
-        let settings = AppSettings::load_from(path, store);
+        let settings = AppSettings::load_from(settings_file(&root), store);
         assert_eq!(settings.page_width(), PageWidth::Wide);
     }
 
     #[test]
     fn page_width_survives_a_restart() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        fs::write(&path, r#"{"appearance": {"page_width": "wide"}}"#).unwrap();
+        let path = settings_file(&root);
+        fs::write(&path, "[appearance]\npage_width = \"wide\"\n").unwrap();
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let before = AppSettings::load_from(path.clone(), store);
         assert_eq!(before.page_width(), PageWidth::Wide);
 
         // Write what a save would write, then load again as a fresh launch does.
-        let saved = serde_json::to_vec(&before.values).unwrap();
-        fs::write(&path, saved).unwrap();
+        save(&path, &before.values);
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let after = AppSettings::load_from(path, store);
         assert_eq!(after.page_width(), PageWidth::Wide);
+    }
+
+    /// Settings loaded from an empty folder, as on a first launch, in whichever file they keep.
+    fn first_launch(root: &tempfile::TempDir) -> AppSettings {
+        let path = root.path().join(settings_path().file_name().unwrap());
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        AppSettings::load_from(path, store)
+    }
+
+    #[test]
+    fn a_pick_in_progress_expires_when_settings_reload_or_the_image_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = first_launch(&root);
+        let started = settings.background_selection();
+        settings.values.appearance.background_image = Some(PathBuf::from("new.png"));
+        assert_ne!(started, settings.background_selection());
+        let next = settings.background_selection();
+        settings.values.appearance.background_image = None;
+        assert_ne!(next, settings.background_selection());
+        let disk = settings.disk.clone();
+        settings.took_up_change(&mut lock(&disk));
+        assert_ne!(started, settings.background_selection());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[gpui::test]
+    fn an_unrepresentable_background_path_does_not_block_later_saves(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStrExt as _;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"sky\xff.png"))
+        };
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt as _;
+            PathBuf::from(std::ffi::OsString::from_wide(&[0xd800]))
+        };
+        assert!(invalid.to_str().is_none());
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        let gapless = settings.update(cx, |settings, cx| {
+            settings.set_background_image(Some(PathBuf::from("prior.png")), cx);
+            settings.set_background_image(Some(invalid), cx);
+            assert_eq!(settings.background_image(), Some(Path::new("prior.png")));
+            let next = !settings.gapless();
+            settings.set_gapless(next, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+            next
+        });
+        let restored = first_launch(&root);
+        assert_eq!(restored.background_image(), Some(Path::new("prior.png")));
+        assert_eq!(restored.gapless(), gapless);
+    }
+
+    #[gpui::test]
+    fn returning_to_the_same_background_requires_a_fresh_decode(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        settings.update(cx, |settings, cx| {
+            let a = PathBuf::from("a.png");
+            settings.set_background_image(Some(a.clone()), cx);
+            let first = settings.background_revision();
+            settings.set_background_image(Some(PathBuf::from("b.png")), cx);
+            settings.set_background_image(Some(a.clone()), cx);
+            assert_ne!(first, settings.background_revision());
+            let second = settings.background_revision();
+            settings.set_background_image(Some(a), cx);
+            assert_ne!(second, settings.background_revision());
+        });
+    }
+
+    #[gpui::test]
+    fn a_background_image_keeps_its_own_transparency_apart_from_the_desktops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        settings.update(cx, |settings, cx| {
+            settings.set_transparency(0.15, cx);
+            settings.set_background_image(Some(PathBuf::from("picture.png")), cx);
+            assert_eq!(settings.background_image(), Some(Path::new("picture.png")));
+            assert_eq!(settings.transparency(), ui::WALLPAPER_TRANSPARENCY);
+            settings.set_transparency(0.4, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+        });
+
+        // A fresh launch reads back what the save wrote.
+        let backed = first_launch(&root);
+        assert_eq!(backed.background_image(), Some(Path::new("picture.png")));
+        assert!(backed.transparent());
+        assert_eq!(backed.transparency(), 0.4);
+
+        settings.update(cx, |settings, cx| {
+            settings.set_background_image(None, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+        });
+        let plain = first_launch(&root);
+        assert_eq!(plain.background_image(), None);
+        assert!(!plain.transparent());
+        assert_eq!(plain.transparency(), 0.15);
+    }
+
+    #[test]
+    fn a_fully_opaque_background_image_leaves_the_window_fills_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = first_launch(&root);
+        let appearance = &mut settings.values.appearance;
+        appearance.transparent = true;
+        appearance.background_image = Some(PathBuf::from("picture.gif"));
+        appearance.background_image_transparency = 0.2;
+        assert_eq!(settings.background_image(), Some(Path::new("picture.gif")));
+        assert!(settings.transparent());
+
+        settings.values.appearance.background_image_transparency = 0.;
+        assert!(!settings.transparent());
+    }
+
+    #[test]
+    fn settings_without_a_background_image_do_not_save_one() {
+        let values: Values = serde_json::from_str("{}").unwrap();
+        assert_eq!(values.appearance.background_image, None);
+        assert_eq!(
+            values.appearance.background_image_transparency,
+            ui::WALLPAPER_TRANSPARENCY
+        );
+        let saved = serde_json::to_value(&values).unwrap();
+        assert!(saved["appearance"].get("background_image").is_none());
     }
 
     #[test]
@@ -4498,22 +5199,19 @@ mod tests {
     #[test]
     fn saving_settings_preserves_lyrics_source_opt_outs() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        fs::write(
-            &path,
+        legacy_file(
+            &root,
             r#"{"lyrics_providers":["YouTube Music","Kugou"],"lyrics_provider_priority":["Kugou","YouTube Music"],"musicat_lyrics_offered":true}"#,
-        )
-        .unwrap();
+        );
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
-        let settings = AppSettings::load_from(path, store);
+        let settings = AppSettings::load_from(settings_file(&root), store);
         assert!(!settings.lyrics_provider_enabled("LrcLib"));
         assert!(!settings.lyrics_provider_enabled("Musicat"));
         assert_eq!(
             settings.enabled_lyrics_provider_priority(),
             ["Kugou", "YouTube Music"]
         );
-        let saved: Values =
-            serde_json::from_slice(&serde_json::to_vec(&settings.values).unwrap()).unwrap();
+        let saved = file::read(&fs::read_to_string(settings_file(&root)).unwrap()).unwrap();
         assert_eq!(saved.lyrics_providers, settings.values.lyrics_providers);
         assert_eq!(
             saved.lyrics_provider_priority,
@@ -5074,7 +5772,7 @@ mod tests {
     #[test]
     fn launch_closes_saved_lyrics_but_restores_other_panels() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
+        let path = settings_file(&root);
         let database = Database::at(root.path().join("state.sqlite"));
         for tab in [SideTab::Lyrics, SideTab::Queue] {
             let store = StateStore::new(database.clone());
@@ -5449,14 +6147,18 @@ mod tests {
     }
 
     #[test]
-    fn picked_sources_round_trip_through_settings_json() {
+    fn picked_sources_round_trip_through_settings_toml() {
         let mut values: Values = serde_json::from_str("{}").unwrap();
         values.sources.insert("spotify".to_owned(), true);
         values.sources.insert("tidal".to_owned(), true);
         values.sources.insert("tidal".to_owned(), false);
 
-        let encoded = serde_json::to_string(&values).unwrap();
-        let loaded: Values = serde_json::from_str(&encoded).unwrap();
+        let encoded = file::write(&values, "").unwrap();
+        assert!(
+            encoded.contains("[services]\nspotify = true\ntidal = false"),
+            "{encoded}"
+        );
+        let loaded = file::read(&encoded).unwrap();
 
         assert!(source_on(&loaded.sources, "spotify"));
         assert!(!source_on(&loaded.sources, "tidal"));
@@ -5469,18 +6171,17 @@ mod tests {
         assert!(values.playback_sync);
 
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
+        let path = settings_file(&root);
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let fresh = AppSettings::load_from(path.clone(), store);
         assert!(fresh.playback_sync());
 
-        fs::write(&path, r#"{"playback_sync": false}"#).unwrap();
+        fs::write(&path, "[account]\nsync_playback = false\n").unwrap();
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let before = AppSettings::load_from(path.clone(), store);
         assert!(!before.playback_sync());
 
-        let saved = serde_json::to_vec(&before.values).unwrap();
-        fs::write(&path, saved).unwrap();
+        save(&path, &before.values);
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let after = AppSettings::load_from(path, store);
         assert!(!after.playback_sync());
@@ -5489,7 +6190,7 @@ mod tests {
     #[test]
     fn sync_device_id_generates_random_uuid_v4_and_persists_across_restarts() {
         let root = tempfile::tempdir().unwrap();
-        let settings_path = root.path().join("settings.json");
+        let settings_path = settings_file(&root);
         let db_path = root.path().join("state.sqlite");
 
         let store = StateStore::new(Database::at(db_path.clone()));

@@ -141,6 +141,9 @@ pub(crate) trait TrackTable {
     fn holds(&self, id: &TrackId, cx: &App) -> bool;
     /// Where playback started from this table says it came from.
     fn whence(&self, cx: &App) -> Option<Origin>;
+    /// Omit a full collection on a filtered handoff so a failed cast falls back to the
+    /// supplied rows instead of reloading the entire album or playlist.
+    fn start_origin(&self, playback: &Playback, cx: &App) -> Option<Origin>;
     /// The songs the filters keep in display order, the queue a play from this table starts.
     fn ordered(&self, cx: &App) -> Vec<Track>;
     /// Starts the queue from the song on display row `display`, letting `Playback` reject
@@ -185,6 +188,13 @@ impl TrackTable for Entity<TableState<TrackSource>> {
         self.read(cx).delegate().source().whence(cx)
     }
 
+    fn start_origin(&self, playback: &Playback, cx: &App) -> Option<Origin> {
+        if self.read(cx).delegate().source().favorites_only() && playback.steered(cx).is_some() {
+            return None;
+        }
+        self.whence(cx)
+    }
+
     fn ordered(&self, cx: &App) -> Vec<Track> {
         queue(self, None, cx).0
     }
@@ -196,7 +206,7 @@ impl TrackTable for Entity<TableState<TrackSource>> {
             return;
         };
         let playback = self.read(cx).delegate().source().playback.clone();
-        let from = self.whence(cx);
+        let from = self.start_origin(playback.read(cx), cx);
         playback.update(cx, |playback, cx| playback.start(queued, start, from, cx));
     }
 
@@ -546,12 +556,26 @@ impl TrackSource {
         }
     }
 
-    /// Whether any shelf with songs listed here is a catalog, so a favorites filter has
-    /// something to drop.
+    /// Whether a favorites filter has something to drop. An album or a playlist can hold songs
+    /// that are not favorites, as long as the account can favorite one of them, and a library
+    /// page only when a catalog shelf has songs listed here.
     fn starrable(&self, cx: &App) -> bool {
-        let Some(library) = self.is_liked.as_ref().filter(|_| self.shelved) else {
+        let Some(library) = self.is_liked.as_ref() else {
             return false;
         };
+        if !self.shelved {
+            if self.album.is_none() && self.playlist.is_none() {
+                return false;
+            }
+            let session = Musicat::global(cx).session.read(cx);
+            return self.tracks(cx).iter().any(|track| {
+                track
+                    .id
+                    .as_ref()
+                    .and_then(Shelf::of_track)
+                    .is_some_and(|shelf| session.saves(shelf, MediaKind::Track))
+            });
+        }
         let library = library.read(cx);
         [Shelf::Streaming, Shelf::Local].into_iter().any(|shelf| {
             library.shape(shelf).is_catalog() && !library.state(shelf).tracks().is_empty()
@@ -605,6 +629,11 @@ impl TrackSource {
             Numbering::Disc if sectioned => Some(track.track_number.to_string().into()),
             Numbering::Disc => Some(format!("{}.{}", disc(track), track.track_number).into()),
         }
+    }
+
+    /// Whether the Favorites only filter is on, so a change to the favorites changes the rows.
+    pub(crate) fn favorites_only(&self) -> bool {
+        self.sieve.favorites
     }
 
     fn starred(&self, track: &Track, cx: &App) -> bool {
@@ -755,12 +784,13 @@ impl TrackSource {
                 }
             }))
             .toggles(&self.playback, move |playback, cx| {
-                let from = whence.as_ref().and_then(|whence| whence(cx));
                 let Some(table) = table.as_ref().and_then(|table| table.upgrade()) else {
+                    let from = whence.as_ref().and_then(|whence| whence(cx));
                     playback.start(provider.tracks(cx).to_vec(), row, from, cx);
                     return;
                 };
                 if let (queued, Some(start)) = queue(&table, Some(row), cx) {
+                    let from = table.start_origin(playback, cx);
                     playback.start(queued, start, from, cx);
                 }
             })

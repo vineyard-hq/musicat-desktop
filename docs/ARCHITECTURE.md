@@ -119,6 +119,44 @@ Quit Desktop and check the same profile, including hidden files.
 If any remain, leave them intact and reopen the current build to retry. If you cannot
 read a folder, you cannot confirm cleanup.
 
+## Settings file
+
+Preferences live in `settings.toml` in the instance’s config folder, and runtime state such
+as the window frame lives in `state.sqlite`. The file keeps only settings that differ from their
+defaults, grouped into commented tables such as `[playback]` and `[lyrics]`, so a later default
+reaches everyone who never changed it. A save edits the file already on disk, keeping your
+comments, any default you wrote out and settings this build does not have, such as one only
+another platform reads. Deleting a line restores that default. A file that does not read, or
+writes a table such as `[playback]` as anything but a table, is left as it is and nothing saves
+until it is fixed. Before each save, the previous valid file is copied to
+`settings.backup.toml`. A link at either name is followed, but if links lead both names to the
+same file, Musicat refuses to save rather than replace the only previous copy, and saves again
+once one of them is a file of its own.
+[`file.rs`](../crates/state/src/settings/file.rs) maps each setting to its table.
+
+The first launch that finds an older `settings.json` and no `settings.toml` moves the settings
+over once and keeps the bytes it read as a new file, `settings.json.old`, which on Linux and
+macOS only you can read. If that name is taken, Musicat adds a number. A `settings.json` that is a link, such as one into
+the Nix store, is kept the same way, as a file holding what it pointed at. Once `settings.toml`
+is written, Musicat removes `settings.json` only if it is still the file or link it read. If
+another program replaced it in the meantime, that newer file stays as `settings.json`, or, where
+putting it back would replace something newer still, under a hidden `.settings.json.` name the
+log gives. If `settings.json` cannot be read or parsed, Musicat leaves it in
+place, writes nothing and keeps settings from saving, even if `settings.toml` is deleted. Fix
+the file and restart to try again. If `settings.toml` cannot be written, Musicat uses the
+settings it read, leaves `settings.json` where it is and saves no changes, so a restart tries
+the move again. Once `settings.toml` exists, Musicat
+ignores `settings.json`. Older builds read only `settings.json`, so to go back to one, copy the
+backup this move made back to `settings.json` first. That is `settings.json.old`, or the
+numbered name the log gives when an earlier backup took it. If the move left `settings.json` in
+place, it is already the file to use.
+
+Before switching versions, close Musicat and keep copies of both profiles. If migration was
+interrupted, also inspect hidden `.settings.json.*` files for newer edits. The last logged backup
+may predate them. Before returning to a TOML build, reconcile changes made in the older JSON
+profile with `settings.toml`. Verify privacy settings such as Discord presence, scrobbling and
+SoundCloud search in the TOML file before relaunching. A newer JSON file alone cannot override it.
+
 ## Local development
 
 Debug builds use a separate `dev` profile. To test account features locally, set

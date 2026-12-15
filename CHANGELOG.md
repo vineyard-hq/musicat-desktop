@@ -15,6 +15,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
+- Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
+- Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.
 - Drag selected songs together into a playlist or the queue.
 - Pick several songs in the queue with Ctrl or Shift and drag them to a new place together.
@@ -26,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sync recent listening history and resume playback across Musicat devices.
 - Turn Sync playback and history on or off per device in Settings → Account.
 - Album and playlist pages show their blurred cover behind the header.
+- Filter album and playlist pages to your favorite songs.
 - Songs, Liked Songs, History and Releases show the accent colour behind the header.
 - Open your Profile page from the account menu to see what you listen to, edit your details, and customize which cards show and where. Changes last until you quit.
 - Remove songs you already played from the queue history.
@@ -44,6 +47,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Each Musicat account keeps its own sidebar pins on this computer.
 - Saved songs, albums and playlist songs keep links to their credited YouTube Music artists when available.
 - Put a `banner.jpg`, `banner.jpeg`, `banner.png` or `banner.webp` file in a local artist's folder to set the banner on their artist page.
+- Pick a picture or an animated GIF in Settings → Appearance to show behind the whole app, and set how much of it shows with Opacity.
 - With Apple Music and Spotify, an Editors' Picks shelf on Home opens a page of what the service's editors picked as new: fresh albums, new songs and updated playlists, with Apple's featured picks in a larger row at the top. Add the page to the sidebar from Customize panels.
 - A New Releases shelf on Home shows the latest from the artists you follow and opens the full list from its title.
 - With Apple Music, a Home shelf that has more to show, such as Recently Played, opens in full from its title.
@@ -67,12 +71,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Opening an M3U or M3U8 playlist file plays the music files it lists, and dropping one on the queue queues them all. Sonora shows up in Open With for playlist files as well. Dropping a folder on the queue adds all the music files directly inside it.
 - Keep a file's date when editing its tags, so it holds its place.
 - The local library picks up music other apps add, rename, retag or delete in your music folders without a Refresh.
+- A song's page tells how often you played it, when you liked it, which of your playlists hold it and whether it is downloaded.
+- Song pages list the songs around it on its album, offer more songs like it and start its radio from the header.
 
 ### Changed
 
 - More of Musicat is translated into Persian, Spanish, Turkish, Korean, Indonesian, Russian and Traditional Chinese, including folders, playback plans and launch at login.
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
 - History, and the listening history of the service you play from, now count a song only once it has played as long as a scrobble needs, so skipped songs leave no entry.
+- Song pages are redesigned around the song's album, credits and similar songs, with genres, tempo and other details only where the service gives them.
 - Musicat opens its window sooner, loading the Korean font after it appears.
 - YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
 - Settings opens in a slightly wider, shorter dialog.
@@ -105,6 +112,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The playlist editor gives the name and description more room beside the cover.
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.
+- Settings live in a commented `settings.toml` holding only what you changed, and your `settings.json` moves over on its own, kept as `settings.json.old`.
 - Quick search gives songs and albums by the artist you searched for priority over unrelated results.
 - Find artists like Beyoncé and AC/DC by typing “beyonce” or “acdc”.
 - Search and quick search leave the album name out of song results and recent picks.
@@ -146,6 +154,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A song removed from the queue, cleared or moved out of the next spot near the end of the song before it no longer starts playing anyway.
 - Seeking just before the output device is unplugged or switched now carries on from where you sought, not from where you were.
 - Scrobbles are no longer lost when you play the same song twice in a row, pause right as a song earns its scrobble, or play a song from a restored queue before its title loads.
+- ListenBrainz and teal.fm link more listens to the right MusicBrainz recording and original release.
 - A YouTube Music or SoundCloud song streamed as one file now carries on after its connection drops for up to about 45 seconds instead of being skipped after 20.
 - Stopping, skipping or seeking a YouTube Music song that waits on a stalled connection now takes effect at once, and a YouTube Music song whose connection breaks is reported as failed instead of ending early.
 - Pausing while a song waits on a slow connection now pauses at once and stays paused when the output device changes or the app reconnects.
@@ -153,10 +162,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On a see-through window, the visualizer band no longer darkens and then jumps as the fullscreen player opens.
 - The player bar's controls no longer jump a pixel as the fullscreen player opens in a narrow window.
 - Password fields no longer copy or cut their text to the clipboard.
+- Quick taps of the queue, lyrics, sidebar and fullscreen shortcuts all register; only a held key is slowed.
+- Tooltips that follow the pointer stop at the window edge instead of running past it.
+- Drag past a text field’s edges to keep selecting the text hidden beyond them.
 - History offers Try again when it cannot load.
 - Opening another album or playlist no longer keeps the filter text from the last one.
 - Song tables hide columns the songs shown leave empty, as while searching or filtering.
 - A restored queue shows right away when Musicat starts signed in, and comes back even if the first check of its songs fails.
+- Removing a played song from the queue keeps the queue where you scrolled it.
 - Songs of a restored queue, its history included, get their names once the connection comes back, and after you leave Listen together.
 - Resetting the queue while a song plays again no longer counts it as a second play.
 - Restarting partway through a long playlist keeps the whole queue, and turning shuffle off afterwards returns to the playlist's own order.
@@ -166,6 +179,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SoundCloud asks again briefly when it is busy instead of failing at once.
 - Hide details on Discord now also keeps the title and artist out of the status name.
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
+- On macOS, VoiceOver can press Musicat's menu bar icon, just as a click does.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.
 - Starting a radio during a short outage of the music video check waits up to about 15 seconds for it instead of saying nothing is available.
 - A radio still waiting out that outage no longer replaces a song you queue meanwhile, nor Next, Previous or a command-line play while another device has playback, and it waits about 15 seconds in all rather than on every page.
