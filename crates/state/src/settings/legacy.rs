@@ -226,6 +226,18 @@ mod tests {
     }
 
     #[test]
+    fn panels_set_empty_in_settings_json_move_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(SETTINGS);
+        legacy(directory.path(), r#"{"panels": {}}"#);
+
+        let imported = import(&path).unwrap().expect("moved over");
+        assert_eq!(imported.values.panels, Some(Default::default()));
+        assert!(fs::read_to_string(&path).unwrap().contains("[panels]"));
+        assert!(directory.path().join(IMPORTED_FILE).exists());
+    }
+
+    #[test]
     fn an_empty_settings_json_moves_over_as_defaults() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(SETTINGS);

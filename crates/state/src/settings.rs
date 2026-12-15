@@ -3631,16 +3631,7 @@ impl AppSettings {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // a file that never existed keeps a failed move from settings.json read-only, so
-                // the next launch tries it again
-                let changed = disk.bytes.is_some() || self.broken.is_some();
-                disk.bytes = None;
-                if changed {
-                    self.writable = true;
-                    self.broken = None;
-                    self.save = None;
-                    self.took_up_change(&mut disk);
-                }
+                self.settings_deleted(&mut disk);
                 return SettingsReload::Unchanged;
             }
             Err(error) => {
@@ -3692,6 +3683,20 @@ impl AppSettings {
     fn took_up_change(&mut self, disk: &mut Disk) {
         disk.reloads += 1;
         self.reloads = disk.reloads;
+    }
+
+    /// Lets the next save write `settings.toml` again once it is gone. A failed move from
+    /// `settings.json` keeps settings from saving even then, so the next launch tries the move
+    /// again rather than finding a file written from defaults. Called with the lock on what the
+    /// app last saw on disk held, so no write staged before the deletion lands after it.
+    fn settings_deleted(&mut self, disk: &mut Disk) {
+        let had_file = disk.bytes.take().is_some();
+        let was_broken = self.broken.take().is_some();
+        if had_file || was_broken {
+            self.save = None;
+            self.took_up_change(disk);
+        }
+        self.writable = !self.unmoved;
     }
 
     /// Pushes the globals that the setters push themselves, for whatever a reload changed.
@@ -4447,6 +4452,37 @@ mod tests {
         assert!(!settings.unmoved);
         assert!(settings.writable());
         assert!(!settings.gapless());
+    }
+
+    #[test]
+    fn deleting_settings_toml_after_a_failed_move_keeps_settings_from_saving() {
+        let root = tempfile::tempdir().unwrap();
+        legacy_file(&root, "{\"gapless\": false,");
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(settings.unmoved);
+        // the watcher read a settings.toml written by hand that does not read, then saw it go
+        settings.broken = Some(1);
+        let disk = settings.disk.clone();
+        settings.settings_deleted(&mut lock(&disk));
+        assert!(!settings.writable());
+        assert!(settings.broken.is_none());
+        assert!(settings.unmoved);
+    }
+
+    #[test]
+    fn deleting_a_settings_file_that_could_not_be_read_lets_settings_save_again() {
+        let root = tempfile::tempdir().unwrap();
+        // a folder where the settings file should be cannot be read
+        fs::create_dir(settings_file(&root)).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(!settings.writable());
+        assert!(!settings.unmoved);
+        fs::remove_dir(settings_file(&root)).unwrap();
+        let disk = settings.disk.clone();
+        settings.settings_deleted(&mut lock(&disk));
+        assert!(settings.writable());
     }
 
     #[test]

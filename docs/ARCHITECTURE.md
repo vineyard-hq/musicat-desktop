@@ -120,11 +120,14 @@ save, the previous valid file is copied to `settings.backup.toml`.
 The first launch that finds an older `settings.json` and no `settings.toml` moves the settings
 over once and renames the old file, byte for byte, to `settings.json.old`. If that name is
 taken, Musicat adds a number. If `settings.json` cannot be read or parsed, Musicat leaves it in
-place, writes nothing and keeps settings from saving. Fix the file and restart to try again.
-If `settings.toml` cannot be written, Musicat uses the settings it read and keeps
-`settings.json` until a later save succeeds. Once `settings.toml` exists, Musicat ignores
-`settings.json`. Older builds read only `settings.json`, so to go back to one, copy
-`settings.json.old` back to `settings.json` first.
+place, writes nothing and keeps settings from saving, even if `settings.toml` is deleted. Fix
+the file and restart to try again. If `settings.toml` cannot be written, Musicat uses the
+settings it read and leaves `settings.json` where it is. A later save then writes
+`settings.toml` but does not rename `settings.json`. Once `settings.toml` exists, Musicat
+ignores `settings.json`. Older builds read only `settings.json`, so to go back to one, copy the
+backup this move made back to `settings.json` first. That is `settings.json.old`, or the
+numbered name the log gives when an earlier backup took it. If the move left `settings.json` in
+place, it is already the file to use.
 
 ## Local development
 

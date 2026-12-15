@@ -6,7 +6,9 @@
 //! as lenient as they were. [`PLACES`] says where each of its keys sits in the file.
 
 use serde_json::{Map, Value as Json};
-use toml_edit::{Array, ArrayOfTables, Document, DocumentMut, InlineTable, Item, Table, Value};
+use toml_edit::{
+    Array, ArrayOfTables, Document, DocumentMut, InlineTable, Item, Table, TableLike, Value,
+};
 
 use super::Values;
 
@@ -143,7 +145,8 @@ const SECTIONS: &[Section] = &[
 
 /// Where each key of [`Values`] lives in the file, as serde names it, with the keys of the
 /// appearance block under `appearance.`. The place is `table.key`, or a bare table name for an
-/// open table that holds the whole value. Keys only one platform has are listed too.
+/// open table that holds the whole value. Keys only one platform has are listed too, and so are
+/// the keys of the window's background picture, so a build that has it keeps them.
 const PLACES: &[(&str, &str)] = &[
     ("language", "general.language"),
     ("font", "general.font"),
@@ -182,6 +185,11 @@ const PLACES: &[(&str, &str)] = &[
     ("appearance.theme_overrides", "appearance.theme_overrides"),
     ("appearance.transparent", "window.transparent"),
     ("appearance.transparency", "window.transparency"),
+    ("appearance.background_image", "window.background_image"),
+    (
+        "appearance.background_image_transparency",
+        "window.background_image_transparency",
+    ),
     ("appearance.blur_window", "window.blur"),
     (
         "appearance.server_side_decorations",
@@ -340,7 +348,8 @@ pub(super) fn unknown(text: &str) -> Vec<String> {
 }
 
 /// The file for `values`, written over `previous`, the text last read or written. A value set
-/// back to its default leaves the file and a table left empty goes with it. Whatever still reads
+/// back to its default leaves the file and a table left empty goes with it, unless an empty open
+/// table is itself the setting, as an empty `[panels]` is. Whatever still reads
 /// as it did stays where it is with its comments, even a default the user wrote out. Values that
 /// cannot be written, such as a path that is not UTF-8, fail the write and leave the file as it
 /// is.
@@ -355,6 +364,8 @@ pub(super) fn write(values: &Values, previous: &str) -> serde_json::Result<Strin
         let now = &now[section.table];
         let defaults = &default[section.table];
         let wanted = wanted(now, defaults);
+        // an open table set empty reads differently from one left out, as `panels` does
+        let empty = section.open && now.as_object().is_some_and(Map::is_empty) && now != defaults;
         let root = document.as_table_mut();
         if let Some(item) = root.get_mut(section.table)
             && item.is_inline_table()
@@ -363,7 +374,7 @@ pub(super) fn write(values: &Values, previous: &str) -> serde_json::Result<Strin
             *item = Item::Table(table);
         }
         let held = root.get(section.table).is_some_and(Item::is_table);
-        if wanted.is_empty() && !held {
+        if wanted.is_empty() && !held && !empty {
             root.remove(section.table);
             continue;
         }
@@ -386,7 +397,7 @@ pub(super) fn write(values: &Values, previous: &str) -> serde_json::Result<Strin
                 None => _ = table.insert(&key, item),
             }
         }
-        if table.is_empty() {
+        if table.is_empty() && !empty {
             root.remove(section.table);
             continue;
         }
@@ -502,13 +513,14 @@ fn sparse(now: &Json, default: &Json) -> Option<Json> {
 
 /// Replaces `held` with `new`, the changed part of `now`, keeping the comments around a value
 /// and the keys of a table that still read as `now` does, and leaving a value that already reads
-/// the same untouched.
+/// the same untouched. A table the user wrote inline stays inline.
 fn merge(held: &mut Item, new: Item, now: &Json) {
     if same(&item_json(held), &item_json(&new)) {
         return;
     }
-    match (held, new) {
-        (Item::Table(held), Item::Table(new)) => {
+    let inline = held.is_inline_table();
+    let new = match (held.as_table_like_mut(), new) {
+        (Some(held), Item::Table(new)) => {
             let changed: Vec<&str> = new.iter().map(|(key, _)| key).collect();
             prune(held, now, &|_| true, &changed);
             for (key, item) in new {
@@ -517,30 +529,50 @@ fn merge(held: &mut Item, new: Item, now: &Json) {
                     None => _ = held.insert(&key, item),
                 }
             }
+            // an inline table holds no comments, so spacing its keys evenly again after one is
+            // added or taken away loses nothing and leaves no stray space
+            if inline {
+                held.fmt();
+            }
+            return;
         }
-        (Item::Value(held), Item::Value(mut new)) => {
-            *new.decor_mut() = held.decor().clone();
-            *held = new;
+        (_, new) => new,
+    };
+    // a value stays a value, since it may sit inside an inline table, which holds no other kind
+    match (held, new) {
+        (Item::Value(held), new) => {
+            if let Ok(mut new) = new.into_value() {
+                *new.decor_mut() = held.decor().clone();
+                *held = new;
+            }
         }
         (held, new) => *held = new,
     }
 }
 
 /// Removes the keys of `table` that `owned` claims and that no longer read as `now`, apart from
-/// those in `changed`, which a merge rewrites. A table under such a key loses only its stale
-/// keys, and goes once none are left.
-fn prune(table: &mut Table, now: &Json, owned: &dyn Fn(&str) -> bool, changed: &[&str]) {
+/// those in `changed`, which a merge rewrites. A table under such a key, inline or not, loses
+/// only its stale keys, and goes once none are left.
+fn prune(table: &mut dyn TableLike, now: &Json, owned: &dyn Fn(&str) -> bool, changed: &[&str]) {
     let keys: Vec<String> = table.iter().map(|(key, _)| key.to_owned()).collect();
     for key in keys {
         if !owned(&key) || changed.contains(&key.as_str()) {
             continue;
         }
-        let stale = match &mut table[key.as_str()] {
-            Item::Table(inner) => {
+        let Some(item) = table.get_mut(&key) else {
+            continue;
+        };
+        let inline = item.is_inline_table();
+        let stale = match item.as_table_like_mut() {
+            Some(inner) => {
+                let before = inner.len();
                 prune(inner, &now[&key], &|_| true, &[]);
+                if inline && inner.len() != before {
+                    inner.fmt();
+                }
                 inner.is_empty()
             }
-            item => !agrees(&item_json(item), &now[&key]),
+            None => !agrees(&item_json(item), &now[&key]),
         };
         if stale {
             table.remove(&key);
@@ -928,6 +960,60 @@ japanese = true
         assert!(!values.stay_awake);
         let text = write(&values, previous).unwrap();
         assert!(text.contains("stay_awake = false"), "{text}");
+    }
+
+    #[test]
+    fn a_table_written_inline_keeps_its_explicit_defaults_and_comment() {
+        let previous = "[lyrics]\nromanization = { japanese = true } # pinned\n";
+        let mut values = read(previous).unwrap().settled();
+        values.romanization_scripts.cyrillic = true;
+        let text = write(&values, previous).unwrap();
+        assert!(
+            text.contains("romanization = { japanese = true, cyrillic = true } # pinned"),
+            "{text}"
+        );
+        assert!(!text.contains("[lyrics.romanization]"), "{text}");
+        assert!(read(&text).unwrap().settled().romanization_scripts.cyrillic);
+
+        values.romanization_scripts.cyrillic = false;
+        let text = write(&values, &text).unwrap();
+        assert!(
+            text.contains("romanization = { japanese = true } # pinned"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn panels_set_empty_stay_in_the_file() {
+        let previous = "[panels]\n";
+        let mut values = read(previous).unwrap().settled();
+        assert_eq!(values.panels, Some(Default::default()));
+        values.gapless = false;
+        let text = write(&values, previous).unwrap();
+        assert!(text.contains("[panels]"), "{text}");
+        assert_eq!(read(&text).unwrap().settled().panels, values.panels);
+
+        let text = write(&values, "").unwrap();
+        assert!(text.contains("[panels]"), "{text}");
+        assert_eq!(read(&text).unwrap().settled().panels, values.panels);
+
+        values.panels = None;
+        assert!(!write(&values, &text).unwrap().contains("[panels]"));
+    }
+
+    #[test]
+    fn the_background_picture_sits_in_the_window_table() {
+        let flat = serde_json::json!({
+            "appearance": {"background_image": "picture.png", "background_image_transparency": 0.4}
+        });
+        let nested = nest(&flat);
+        assert_eq!(nested["window"]["background_image"], "picture.png");
+        assert_eq!(nested["window"]["background_image_transparency"], 0.4);
+        assert_eq!(flatten(&nested), flat);
+        let text =
+            "[window]\nbackground_image = \"picture.png\"\nbackground_image_transparency = 0.4\n";
+        assert!(unknown(text).is_empty());
+        assert!(read(text).is_ok());
     }
 
     #[test]
