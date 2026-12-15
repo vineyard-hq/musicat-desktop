@@ -457,6 +457,9 @@ impl Render for CoverViewer {
             Footing::lower(cx.entity_id(), cx);
             return div().into_any_element();
         };
+        // the viewer covers the page as a dialog does, so Tab stays in it and page shortcuts
+        // keep away while it shows
+        ui::Modal::hold_keyboard("cover-viewer", &self.focus, window, cx);
         let target = match closing {
             true => 0.,
             false => 1.,
@@ -725,7 +728,13 @@ impl Render for CoverViewer {
             .aria_label(title)
             .absolute()
             .inset_0()
-            .key_context(COVER_VIEWER_CONTEXT)
+            // a dialog over the page, so the page's list keys and shortcuts keep away
+            .key_context({
+                let mut context = gpui::KeyContext::default();
+                context.add(COVER_VIEWER_CONTEXT);
+                context.add(ui::DIALOG_CONTEXT);
+                context
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 cx.stop_propagation();

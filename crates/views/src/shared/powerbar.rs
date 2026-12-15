@@ -20,6 +20,9 @@ use crate::shared::trouble;
 
 /// How many suggestions or recent picks the powerbar lists.
 const MAX_HITS: usize = 7;
+/// The id the quick-search overlay holds the keyboard under, so the window can tell when it is
+/// the dialog on top.
+pub(crate) const OVERLAY_ID: &str = "powerbar-overlay";
 /// Maximum width of the quick-search overlay, in covers.
 const WIDTH: f32 = 3.2;
 /// How tall the results may grow, as a share of the room under the title bar, before they scroll.
@@ -45,6 +48,8 @@ pub(crate) struct Powerbar {
     hits: Vec<Hit>,
     cursor: Option<usize>,
     restore: Option<FocusHandle>,
+    /// What the quick-search overlay tracks, so Tab walks the overlay alone while it is open.
+    scope: FocusHandle,
     scroll: ScrollHandle,
     /// The results' scrollbar, which drives `scroll`.
     scrollbar: Entity<Scrollbar>,
@@ -204,6 +209,7 @@ impl Powerbar {
                 hits: Vec::new(),
                 cursor: None,
                 restore: None,
+                scope: cx.focus_handle(),
                 scroll,
                 scrollbar,
                 cascade: Cascade::default(),
@@ -783,12 +789,15 @@ impl Render for Powerbar {
             return field.into_any_element();
         }
 
+        ui::Modal::hold_keyboard(OVERLAY_ID, &self.scope, window, cx);
         let width = (Chrome::window_width(window) - theme.metrics.inset * 2.)
             .max(Pixels::ZERO)
             .min(theme.metrics.cover * WIDTH);
         deferred(
             div()
                 .id("powerbar-overlay")
+                // a dialog over the page, so the page's list keys and shortcuts keep away
+                .key_context(ui::DIALOG_CONTEXT)
                 .absolute()
                 .inset_0()
                 .flex()
@@ -813,6 +822,7 @@ impl Render for Powerbar {
                 .child(
                     field
                         .id("powerbar-dialog")
+                        .track_focus(&self.scope)
                         .role(Role::Dialog)
                         .aria_label(t!("powerbar-title"))
                         .relative()

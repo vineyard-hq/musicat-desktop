@@ -173,6 +173,8 @@ impl EscapeGuard {
 /// Lives in a modal's element state for as long as the modal is drawn, with the focus handle
 /// whose subtree holds the dialog's controls.
 struct Drawn {
+    /// The id the dialog was drawn under, so a caller can ask whether it is on top.
+    id: ElementId,
     own: FocusHandle,
     /// The caller's focus handle, which stands for the dialog when it has one.
     given: RefCell<Option<FocusHandle>>,
@@ -370,6 +372,40 @@ impl Modal {
         topmost(window, cx).is_none_or(|drawn| drawn.read(cx).scope().contains_focused(window, cx))
     }
 
+    /// Counts an overlay that is not a `Modal` but covers the page as one, such as a viewer or a
+    /// quick search, as a dialog holding the keyboard for the frame being drawn. Call it from
+    /// the overlay's render while it is shown, with the focus handle its root tracks: Tab then
+    /// walks the overlay alone, focus left behind it moves in, page shortcuts that ask
+    /// `any_open` stay away, and a dialog it covers gets the keyboard back when it closes. The
+    /// overlay focuses itself as it opens and hands focus back as it closes, as a dialog with
+    /// its own focus handle does.
+    pub fn hold_keyboard(
+        id: impl Into<ElementId>,
+        scope: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        drawn_as_open(&id.into(), Some(scope.clone()), window, cx);
+    }
+
+    /// Moves the keyboard onto the dialog on top in `window`, returning whether one is open, for
+    /// a key that would otherwise hand focus to the page behind it.
+    pub fn focus_top(window: &mut Window, cx: &mut App) -> bool {
+        let Some(top) = topmost(window, cx) else {
+            return false;
+        };
+        let scope = top.read(cx).scope();
+        window.focus(&scope, cx);
+        true
+    }
+
+    /// Whether the dialog drawn under `id` is the one on top in `window`, so a shortcut that
+    /// belongs to it may act.
+    pub fn is_on_top(id: impl Into<ElementId>, window: &Window, cx: &App) -> bool {
+        let id = id.into();
+        topmost(window, cx).is_some_and(|top| top.read(cx).id == id)
+    }
+
     /// Whether any modal is currently drawn in `window`, with or without a focus handle.
     pub fn any_open(window: &Window, cx: &App) -> bool {
         let window = window.window_handle().window_id();
@@ -413,43 +449,15 @@ impl RenderOnce for Modal {
         let window_inset = window_inset.unwrap_or(theme.metrics.inset);
         let outside = dismiss.clone();
         let window_id = window.window_handle().window_id();
-        let drawn = window.use_keyed_state(
-            ElementId::NamedChild(Arc::new(id.clone()), "open".into()),
-            cx,
-            |window, cx: &mut Context<Drawn>| {
-                cx.on_release_in(window, |drawn, window, cx| {
-                    if drawn.held.get() {
-                        let owned = drawn.given.borrow().is_none();
-                        settle(drawn.opener.take(), owned, window, cx);
-                    }
-                })
-                .detach();
-                Drawn {
-                    own: cx.focus_handle(),
-                    given: RefCell::default(),
-                    opener: RefCell::default(),
-                    held: Cell::new(false),
-                    shown: Cell::new(false),
-                    mark: Cell::new(0),
-                }
-            },
-        );
-        drawn.read(cx).given.replace(focus.clone());
+        let drawn = drawn_as_open(&id, focus.clone(), window, cx);
         let own = drawn.read(cx).own.clone();
-        let held = drawn.read(cx).scope().contains_focused(window, cx);
-        drawn.read(cx).held.set(held);
         // A dialog with no focus of its own takes the keyboard as it opens, so a key never
         // presses the control behind it that held focus.
         let owns = focus.is_none();
         if owns && !drawn.read(cx).shown.replace(true) {
             take_keyboard(drawn.downgrade(), window, cx);
         }
-        track_open(window_id, drawn.downgrade(), cx);
-        let mark = LATEST.with(|latest| {
-            latest.set(latest.get() + 1);
-            latest.get()
-        });
-        drawn.read(cx).mark.set(mark);
+        let mark = drawn.read(cx).mark.get();
         if let Some(dismiss) = dismiss.clone() {
             let guard = window.use_keyed_state(
                 ElementId::NamedChild(Arc::new(id.clone()), "escape".into()),
@@ -864,6 +872,48 @@ fn settle(opener: Option<FocusHandle>, owned: bool, window: &mut Window, cx: &mu
             None => FocusFallback::release(window, cx),
         }
     });
+}
+
+/// Keeps the state of a dialog drawn under `id` for this frame: what holds its focus, whether
+/// focus is inside it, and its place in the stack, and lists it among the open dialogs.
+fn drawn_as_open(
+    id: &ElementId,
+    given: Option<FocusHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Drawn> {
+    let drawn = window.use_keyed_state(
+        ElementId::NamedChild(Arc::new(id.clone()), "open".into()),
+        cx,
+        |window, cx: &mut Context<Drawn>| {
+            cx.on_release_in(window, |drawn, window, cx| {
+                if drawn.held.get() {
+                    let owned = drawn.given.borrow().is_none();
+                    settle(drawn.opener.take(), owned, window, cx);
+                }
+            })
+            .detach();
+            Drawn {
+                id: id.clone(),
+                own: cx.focus_handle(),
+                given: RefCell::default(),
+                opener: RefCell::default(),
+                held: Cell::new(false),
+                shown: Cell::new(false),
+                mark: Cell::new(0),
+            }
+        },
+    );
+    drawn.read(cx).given.replace(given);
+    let held = drawn.read(cx).scope().contains_focused(window, cx);
+    drawn.read(cx).held.set(held);
+    track_open(window.window_handle().window_id(), drawn.downgrade(), cx);
+    let mark = LATEST.with(|latest| {
+        latest.set(latest.get() + 1);
+        latest.get()
+    });
+    drawn.read(cx).mark.set(mark);
+    drawn
 }
 
 /// The open dialog drawn on top in `window`: the one with the latest mark, since each frame
@@ -1392,6 +1442,157 @@ mod tests {
         assert_ne!(cx.update(|window, cx| window.focused(cx)), clear);
         set(cx, false);
         assert_eq!(cx.update(|window, cx| window.focused(cx)), clear);
+    }
+
+    /// A page under an overlay that is not a `Modal`, such as the cover viewer: it tracks its
+    /// own focus, holds the keyboard while drawn, and has two controls.
+    struct Viewer {
+        page: FocusHandle,
+        scope: FocusHandle,
+    }
+
+    impl Render for Viewer {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            Modal::hold_keyboard("viewer", &self.scope, window, cx);
+            div()
+                .size_full()
+                .key_context("Page")
+                .track_focus(&self.page)
+                .on_action(|_: &NextControl, window, cx| Modal::step(true, window, cx))
+                .on_action(|_: &PreviousControl, window, cx| Modal::step(false, window, cx))
+                .child(button("behind"))
+                .child(
+                    div()
+                        .key_context(DIALOG_CONTEXT)
+                        .track_focus(&self.scope)
+                        .child(button("zoom"))
+                        .child(button("close")),
+                )
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_stays_in_an_overlay_that_holds_the_keyboard(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, cx| Viewer {
+            page: cx.focus_handle(),
+            scope: cx.focus_handle(),
+        });
+        cx.run_until_parked();
+        let (page, scope) = host.read_with(cx, |host, _| (host.page.clone(), host.scope.clone()));
+        focus_on(cx, &scope);
+        let zoom = walk(cx, "tab");
+        let close = walk(cx, "tab");
+        assert_ne!(zoom, close);
+        assert_eq!(walk(cx, "tab"), zoom);
+        assert_eq!(walk(cx, "shift-tab"), close);
+        // focus left on the page behind moves into the overlay, either way round
+        for keys in ["tab", "shift-tab"] {
+            focus_on(cx, &page);
+            walk(cx, keys);
+        }
+    }
+
+    /// An editor that answers Tab around the whole dialog from its own field order, as the
+    /// smart playlist and tag editors do, with Cancel and Save outside that order.
+    struct Editor {
+        dialog: FocusHandle,
+        name: Entity<crate::Input>,
+    }
+
+    impl Render for Editor {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let order = vec![gpui::Focusable::focus_handle(self.name.read(cx), cx)];
+            let back = order.clone();
+            div()
+                .size_full()
+                .on_action(move |_: &crate::NextField, window, cx| {
+                    cx.stop_propagation();
+                    crate::step_focus(&order, 1, window, cx);
+                })
+                .on_action(move |_: &crate::PreviousField, window, cx| {
+                    cx.stop_propagation();
+                    crate::step_focus(&back, -1, window, cx);
+                })
+                .child(
+                    Modal::new("editor", "Edit")
+                        .focus(&self.dialog)
+                        .child(self.name.clone())
+                        .action(button("cancel"))
+                        .action(button("save")),
+                )
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_from_an_editor_button_reaches_the_next_button(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, cx| Editor {
+            dialog: cx.focus_handle(),
+            name: cx.new(|cx| crate::Input::new("name", cx)),
+        });
+        cx.run_until_parked();
+        let name = host.read_with(cx, |host, cx| {
+            gpui::Focusable::focus_handle(host.name.read(cx), cx)
+        });
+        focus_on(cx, &name);
+        let cancel = walk(cx, "tab");
+        let save = walk(cx, "tab");
+        assert!(
+            ![&cancel, &save].contains(&&Some(name.clone())),
+            "Tab skipped Save"
+        );
+        assert_ne!(cancel, save);
+        assert_eq!(walk(cx, "tab").as_ref(), Some(&name));
+        assert_eq!(walk(cx, "shift-tab"), save);
+        assert_eq!(walk(cx, "shift-tab"), cancel);
+    }
+
+    /// A form whose field order keeps a field it does not draw, as a filter that hides its gain.
+    struct Hidden {
+        shown: [Entity<crate::Input>; 2],
+        hidden: Entity<crate::Input>,
+    }
+
+    impl Render for Hidden {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let focus =
+                |input: &Entity<crate::Input>| gpui::Focusable::focus_handle(input.read(cx), cx);
+            let order = vec![
+                focus(&self.shown[0]),
+                focus(&self.hidden),
+                focus(&self.shown[1]),
+            ];
+            div()
+                .size_full()
+                .key_context(FORM_CONTEXT)
+                .on_action(move |_: &crate::NextField, window, cx| {
+                    crate::step_focus(&order, 1, window, cx);
+                })
+                .children(self.shown.clone())
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_passes_over_a_field_that_is_not_drawn(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, cx| Hidden {
+            shown: [
+                cx.new(|cx| crate::Input::new("frequency", cx)),
+                cx.new(|cx| crate::Input::new("width", cx)),
+            ],
+            hidden: cx.new(|cx| crate::Input::new("gain", cx)),
+        });
+        cx.run_until_parked();
+        let [frequency, width] = host.read_with(cx, |host, cx| {
+            host.shown
+                .clone()
+                .map(|input| gpui::Focusable::focus_handle(input.read(cx), cx))
+        });
+        focus_on(cx, &frequency);
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| width.is_focused(window)));
     }
 
     /// A settings dialog with one control and a focusless confirmation drawn over it, each
