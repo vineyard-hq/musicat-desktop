@@ -4,10 +4,12 @@
 //! the next one starts, so after a crash, a restart or the same account's next sign-in a job
 //! carries on where it was, and a playlist or a song is never made twice.
 
+mod file;
 mod read;
 mod store;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +35,7 @@ use crate::{
     Toasts, join,
 };
 
+pub use file::{FileFacts, FileFormat};
 pub use read::Problem;
 use read::Reach;
 
@@ -64,6 +67,15 @@ pub struct Found {
     pub earlier: Option<i64>,
     /// The playlist that earlier import made.
     earlier_playlist: Option<String>,
+    /// What the card says of a chosen file, when the list is one.
+    pub file: Option<FileFacts>,
+}
+
+/// A file chosen in the dialog, read: its recordings and how much of it could be read.
+#[derive(Clone)]
+struct ChosenFile {
+    entries: Arc<Vec<SourceRecording>>,
+    completeness: Completeness,
 }
 
 /// Whether an import makes a new playlist or brings an earlier import's playlist up to date.
@@ -231,6 +243,8 @@ pub struct Imports {
     recognition: Option<Recognition>,
     /// The text `recognition` was made from.
     text: String,
+    /// The file `recognition` was made from, when one was chosen rather than a link pasted.
+    file: Option<ChosenFile>,
     /// The stop flag of the job running now.
     stop: Arc<AtomicBool>,
     /// Set while the running job waits for a connection or a retry.
@@ -275,6 +289,7 @@ impl Imports {
             jobs: Vec::new(),
             recognition: None,
             text: String::new(),
+            file: None,
             stop: Arc::new(AtomicBool::new(false)),
             waiting: false,
             attempt: 0,
@@ -328,6 +343,11 @@ impl Imports {
             return;
         }
         self.text = text.to_owned();
+        // a chosen file stands until a link is typed in its place
+        if text.is_empty() && self.file.is_some() {
+            return;
+        }
+        self.file = None;
         self.preview_task = None;
         if text.is_empty() {
             self.recognition = None;
@@ -394,6 +414,7 @@ impl Imports {
                             parts,
                             earlier: earlier.as_ref().map(|(_, at)| *at),
                             earlier_playlist: earlier.map(|(playlist, _)| playlist),
+                            file: None,
                         })
                     }
                     Err(problem) => Recognition::Problem(problem),
@@ -405,9 +426,75 @@ impl Imports {
         cx.notify();
     }
 
-    /// Forgets the link the dialog was showing.
+    /// Reads the playlist file at `path` for the dialog's card, in place of a pasted link.
+    pub fn choose_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let (Some(feature), Some(scope)) = (self.feature(cx), self.scope.clone()) else {
+            self.recognition = Some(Recognition::Problem(Problem::Unavailable));
+            cx.notify();
+            return;
+        };
+        self.text.clear();
+        self.file = None;
+        self.recognition = Some(Recognition::Reading);
+        let limit = feature.limit();
+        let database = self.database.clone();
+        let read = self.io.spawn_blocking(move || {
+            let chosen = match file::read(&path) {
+                Ok(chosen) => chosen,
+                Err(problem) => return Ok(Err(problem)),
+            };
+            let earlier = store::earlier(&database, &scope, chosen.source.kind, &chosen.source.id)
+                .inspect_err(|error| log::warn!("imports: cannot look back: {error:#}"))
+                .ok()
+                .flatten();
+            Ok(Ok((chosen, earlier)))
+        });
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            let read = join(read).await.unwrap_or(Err(Problem::FileUnreadable));
+            this.update(cx, |this, cx| {
+                this.preview_task = None;
+                this.recognition = Some(match read {
+                    Ok((chosen, earlier)) => {
+                        let earlier = earlier.filter(|(playlist, _)| {
+                            this.library
+                                .read(cx)
+                                .playlist(&ItemId::provider(playlist))
+                                .is_some()
+                        });
+                        let rows = chosen.entries.len() as u32;
+                        this.file = Some(ChosenFile {
+                            entries: Arc::new(chosen.entries),
+                            completeness: chosen.completeness,
+                        });
+                        Recognition::Found(Found {
+                            source: chosen.source,
+                            preview: chosen.preview,
+                            parts: plan::parts(rows, limit).len(),
+                            earlier: earlier.as_ref().map(|(_, at)| *at),
+                            earlier_playlist: earlier.map(|(playlist, _)| playlist),
+                            file: Some(chosen.facts),
+                        })
+                    }
+                    Err(problem) => Recognition::Problem(problem),
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Whether the dialog shows a chosen file rather than a pasted link.
+    pub fn file_chosen(&self) -> bool {
+        self.file.is_some()
+            || matches!(&self.recognition, Some(Recognition::Found(found)) if found.file.is_some())
+            || (self.text.is_empty() && self.preview_task.is_some())
+    }
+
+    /// Forgets the link or file the dialog was showing.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.text.clear();
+        self.file = None;
         self.recognition = None;
         self.preview_task = None;
         cx.notify();
@@ -431,6 +518,7 @@ impl Imports {
         }
         let queued = self.busy();
         let started_at = now();
+        let file = self.file.clone();
         let jobs: Vec<Job> = (1..=found.parts.max(1) as u32)
             .map(|part| {
                 let update = match (how, part, &found.earlier_playlist) {
@@ -447,7 +535,11 @@ impl Imports {
                     part,
                     created: update.is_some(),
                     playlist: update.unwrap_or_else(|| feature.mint_id()),
-                    phase: Phase::Retrieving,
+                    // a file was read as it was chosen, so its jobs start at matching
+                    phase: match file {
+                        Some(_) => Phase::Matching,
+                        None => Phase::Retrieving,
+                    },
                     failure: None,
                     started_at: started_at + i64::from(part) - 1,
                     counts: Counts::default(),
@@ -464,18 +556,49 @@ impl Imports {
         };
         Toasts::post(toast, cx);
         let database = self.database.clone();
-        let saved = jobs.clone();
+        let mut saved = jobs.clone();
+        let limit = feature.limit();
         let write = self.io.spawn_blocking(move || {
-            saved
-                .iter()
-                .try_for_each(|job| store::save_job(&database, &scope, job))
+            let parts = file
+                .as_ref()
+                .map(|file| plan::parts(file.entries.len() as u32, limit));
+            for job in &mut saved {
+                let Some((file, parts)) = file.as_ref().zip(parts.as_ref()) else {
+                    store::save_job(&database, &scope, job)?;
+                    continue;
+                };
+                job.completeness = file.completeness;
+                let range = parts
+                    .get(job.part as usize - 1)
+                    .cloned()
+                    .unwrap_or_default();
+                let entries: Vec<Entry> = file
+                    .entries
+                    .iter()
+                    .filter(|recording| range.contains(&recording.position))
+                    .map(|original| Entry {
+                        position: original.position,
+                        original: original.clone(),
+                        outcome: EntryOutcome::Pending,
+                        pick: None,
+                        written: false,
+                        doubts: Vec::new(),
+                        alternatives: Vec::new(),
+                        matcher: None,
+                    })
+                    .collect();
+                // the entries go first, so a job is never kept without them
+                store::replace_entries(&database, &job.id, &entries)?;
+                store::save_job(&database, &scope, job)?;
+            }
+            Ok(saved)
         });
         self.start_task = Some(cx.spawn(async move |this, cx| {
             let written = join(write).await;
             this.update(cx, |this, cx| {
                 this.start_task = None;
                 match written {
-                    Ok(()) => {
+                    Ok(jobs) => {
                         this.jobs.extend(jobs);
                         this.run(cx);
                     }

@@ -40,6 +40,16 @@ pub enum Problem {
     Empty,
     /// The service could not be reached.
     Offline,
+    /// A chosen file is not a kind an import reads.
+    FileKind,
+    /// A chosen file is larger than an import reads.
+    FileTooLarge,
+    /// A chosen file could not be opened or read.
+    FileUnreadable,
+    /// A chosen file has no song titles in it.
+    NoTitles,
+    /// A chosen playlist file names only files on disk, without titles to look for.
+    LocalOnly,
 }
 
 /// What a pasted link names before anything is asked over the network.
