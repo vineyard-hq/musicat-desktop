@@ -258,6 +258,10 @@ pub fn held_back_by_length(
                 return None;
             }
             let mut doubts = doubts(&form, &evidence);
+            // an explicit version proposed for a clean song says so, as any proposal does
+            if form.explicit == Explicit::No && found.explicit == Explicit::Yes {
+                doubts.push(Doubt::NotClean);
+            }
             doubts.sort_by_key(|doubt| !matches!(doubt, Doubt::Length { .. }));
             Some((candidate.clone(), doubts))
         })
@@ -545,6 +549,15 @@ mod tests {
         let other = [song("other", "Perfect", "Ed Sheeran", "", 234)];
         assert!(held_back_by_length(&wrong_length, &other, &Policy::default()).is_none());
         assert!(held_back_by_length(&wrong_length, &nearest[..1], &Policy::default()).is_none());
+
+        // a clean song offered only an explicit version says so too
+        let mut clean = wrong_length.clone();
+        clean.explicit = Explicit::No;
+        let mut explicit = nearest.clone();
+        explicit[1].track.explicit = true;
+        let (_, doubts) = held_back_by_length(&clean, &explicit, &Policy::default()).unwrap();
+        assert!(matches!(doubts.first(), Some(Doubt::Length { .. })));
+        assert!(doubts.contains(&Doubt::NotClean));
     }
 
     #[test]
