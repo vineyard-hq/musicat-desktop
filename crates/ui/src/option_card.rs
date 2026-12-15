@@ -89,6 +89,11 @@ impl OptionCard {
         }
     }
 
+    /// Space outside the thumbnail that a layout should reserve for the selection ring.
+    pub fn ring_reach() -> Pixels {
+        RING + RING_GAP
+    }
+
     /// What the thumbnail shows. It fills the thumbnail and is cut to its corners.
     pub fn thumb(mut self, thumb: impl IntoElement) -> Self {
         self.thumb = Some(thumb.into_any_element());
@@ -214,7 +219,7 @@ impl RenderOnce for OptionCard {
         let theme = *cx.theme();
         let height = height.unwrap_or(theme.metrics.list_row * 1.5);
         let interactive = !disabled && on_click.is_some();
-        let reach = RING + RING_GAP;
+        let reach = Self::ring_reach();
         let overrides = std::mem::take(base.style());
         let fade = window.use_keyed_state((id.clone(), "hover"), cx, |_, _| HoverFade::new(LIGHT));
         let lit = match interactive && !selected {

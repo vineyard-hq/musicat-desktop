@@ -46,6 +46,7 @@ pub struct Rail {
     base: Div,
     children: Vec<AnyElement>,
     arrows_at: Option<Pixels>,
+    contained: bool,
 }
 
 impl RailScroll {
@@ -115,7 +116,14 @@ impl Rail {
             base: div(),
             children: Vec::new(),
             arrows_at: None,
+            contained: false,
         }
+    }
+
+    /// Keeps the items and arrows inside the column and fades only the ends with more to see.
+    pub fn contained(mut self) -> Self {
+        self.contained = true;
+        self
     }
 
     /// Centres the arrows `y` below the rail's top edge, such as on the middle of a card's
@@ -146,6 +154,7 @@ impl RenderOnce for Rail {
             mut base,
             children,
             arrows_at,
+            contained,
         } = self;
 
         let rail = RailScroll::open((id.clone(), "rail"), window, cx);
@@ -170,12 +179,24 @@ impl RenderOnce for Rail {
             });
 
         let overrides = std::mem::take(base.style());
+        let inset = match contained {
+            true => cx.theme().metrics.pad,
+            false => -ARROW / 2.,
+        };
         let mut row = rail
             .surface(base, id.clone(), FADE)
             .flex()
             .gap_3()
-            .mx(-FADE)
-            .px(FADE)
+            .map(|row| match contained {
+                true => {
+                    let [left, right] = wanted.map(|show| match show {
+                        true => FADE,
+                        false => Pixels::ZERO,
+                    });
+                    row.fade_sides(left, right)
+                }
+                false => row.mx(-FADE).px(FADE),
+            })
             .children(
                 children
                     .into_iter()
@@ -191,6 +212,7 @@ impl RenderOnce for Rail {
                 forward,
                 wanted: wanted[usize::from(forward)],
                 at: arrows_at,
+                inset,
                 scroll: rail.clone(),
             });
 
@@ -212,7 +234,7 @@ impl RenderOnce for Rail {
 }
 
 /// The round button over one end of a rail that glides it most of a view further, towards the
-/// end it sits on. It is centred on the column's edge, over the inner half of the fade. While
+/// end it sits on. It sits over the fade, inside the column or centred on its edge. While
 /// not `wanted` it fades out and lets the pointer through to the items under it.
 #[derive(IntoElement)]
 struct Arrow {
@@ -220,6 +242,7 @@ struct Arrow {
     forward: bool,
     wanted: bool,
     at: Option<Pixels>,
+    inset: Pixels,
     scroll: RailScroll,
 }
 
@@ -230,6 +253,7 @@ impl RenderOnce for Arrow {
             forward,
             wanted,
             at,
+            inset,
             scroll,
         } = self;
         let theme = *cx.theme();
@@ -240,8 +264,6 @@ impl RenderOnce for Arrow {
             true => ("forward", "icons/chevron-right.svg"),
             false => ("back", "icons/chevron-left.svg"),
         };
-        let inset = -ARROW / 2.;
-
         let button = div()
             .id((rail.clone(), side))
             .absolute()

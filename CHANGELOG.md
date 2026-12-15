@@ -28,7 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Remove songs you already played from the queue history.
 - Use Musicat in Traditional Chinese, picked automatically on matching systems.
 - Close a running Musicat from the command line with `quit`, which saves your queue and settings just like Quit in the app.
-- Settings → About shows the commit an installed Musicat build was made from beside its version, so two builds of the same version can be told apart.
+- Settings → General → About shows the commit an installed Musicat build was made from beside its version, so two builds of the same version can be told apart.
 - Save the current song and upcoming tracks as a playlist. Musicat skips suggestions and duplicates.
 - Each account keeps its own queue on this computer. Sign back in to resume with the songs you can still play.
 - Open Settings → Account → Manage account to change your email, password or sign-in methods in the browser.
@@ -73,6 +73,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat opens its window sooner, loading the Korean font after it appears.
 - YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
 - Settings opens in a slightly wider, shorter dialog.
+- Settings lists its pages under Preferences, Interface, Player and Integrations, with Library, About and Player bar opening from General and Appearance.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
@@ -103,7 +104,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Quick search gives songs and albums by the artist you searched for priority over unrelated results.
 - Find artists like Beyoncé and AC/DC by typing “beyonce” or “acdc”.
 - Search and quick search leave the album name out of song results and recent picks.
-- Manage your Musicat downloads and cached audio in Settings → Playback under Storage.
+- Manage your Musicat downloads and cached audio in Settings → Storage.
 - Logging out asks before deleting this device's downloads, cached audio and saved pages.
 - Search shows a more compact Best match with larger artwork and a three-song preview.
 - Switch Settings categories with Ctrl+Tab or Ctrl+Shift+Tab and read long labels in narrow windows.

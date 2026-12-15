@@ -196,18 +196,18 @@ impl EqualizerView {
         }
     }
 
-    /// Puts the focused field back as it was and leaves it, which is what Escape does.
-    pub(super) fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let curve = self.equalizer.read(cx).curve().clone();
-        let texts: Vec<_> = self
+    /// Restores the focused field before its blur handler can commit an unfinished edit.
+    /// The caller chooses where to return focus when an edit was cancelled.
+    pub(crate) fn revert_focused(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((field, input)) = self
             .fields()
-            .filter(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
-            .map(|(field, input)| (input.clone(), shown(&curve, field)))
-            .collect();
-        for (input, text) in texts {
-            input.update(cx, |input, cx| input.set_text(text, cx));
-        }
-        ui::FocusFallback::release(window, cx);
+            .find(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+        else {
+            return false;
+        };
+        let text = shown(self.equalizer.read(cx).curve(), field);
+        input.update(cx, |input, cx| input.set_text(text, cx));
+        true
     }
 
     /// The playing curve with filter `index` changed by `change`, or unchanged when the filter

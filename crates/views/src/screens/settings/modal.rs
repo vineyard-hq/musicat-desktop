@@ -1,13 +1,13 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, FocusHandle, Pixels, Render, ScrollHandle, Window,
-    div,
+    AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable as _, Pixels, Render,
+    ScrollHandle, Window, div,
 };
 use i18n::t;
 use input::{NextSettingsTab, PreviousSettingsTab, SETTINGS_CONTEXT};
-use router::{Destination, SettingsPage, SettingsTab, navigate};
-use ui::{ActiveTheme as _, Button, Modal, Scrollbar, Scroller};
+use router::{Destination, SettingsGroup, SettingsPage, SettingsTab, navigate};
+use ui::{ActiveTheme as _, Button, Label, Modal, Scrollbar, Scroller};
 
 use super::layout::Nav;
 use super::{Layout, SettingsView};
@@ -16,6 +16,9 @@ use crate::shared::nav::{nav_icon, nav_row};
 
 /// How much stronger the settings scrim is than the standard dialog scrim.
 const SCRIM_STRENGTH: f32 = 1.25;
+/// How far a group's heading in the sidebar stands below the group above, in pads, so each
+/// group reads as its own.
+const HEADING_ROOM: f32 = 2.5;
 
 /// The dialog settings open in, centred over the page they were opened on: the search and the
 /// categories in a sidebar flush beside the page of the category on show, the way the app's
@@ -30,6 +33,8 @@ pub struct SettingsModal {
     /// The category clicked last, kept free of the hover shade until the pointer leaves it, so
     /// the change of selection never flashes.
     calm: Option<SettingsTab>,
+    /// Scroll to a new selection once, then leave the list where the listener scrolls it.
+    revealed: Option<(SettingsTab, Nav)>,
     /// What holds the keyboard while the equalizer is on show, since its page has no focus of
     /// its own to hold it in the dialog.
     focus: FocusHandle,
@@ -51,6 +56,7 @@ impl SettingsModal {
             view,
             equalizer,
             calm: None,
+            revealed: None,
             focus: cx.focus_handle(),
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).passive().watching(me)),
         }
@@ -66,7 +72,9 @@ impl SettingsModal {
     }
 
     /// Returns the category list to its first row each time Settings opens.
-    pub(crate) fn reset_scroll(&self, cx: &mut Context<Self>) {
+    pub(crate) fn reset_scroll(&mut self, cx: &mut Context<Self>) {
+        self.calm = None;
+        self.revealed = None;
         self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
         cx.notify();
     }
@@ -84,22 +92,15 @@ impl SettingsModal {
         let Some(page) = current.settings_page() else {
             return;
         };
-        let tabs = SettingsTab::ALL;
-        let Some(at) = tabs.iter().position(|tab| *tab == page.tab()) else {
-            return;
-        };
-        let next = match forward {
-            true => (at + 1) % tabs.len(),
-            false => (at + tabs.len() - 1) % tabs.len(),
-        };
-        self.scrollbar.read(cx).scroll().scroll_to_item(next);
         self.view.update(cx, |view, cx| view.clear_search(cx));
-        navigate(Destination::Settings(tabs[next].lead()), cx);
+        navigate(Destination::Settings(adjacent(page, forward)), cx);
     }
 
     /// The categories as buttons, the one on show lit as the app's sidebar lights the page that
-    /// is open. A search chooses none, since its results come from all of them.
-    fn categories(&self, nav: Nav, cx: &mut Context<Self>) -> Vec<Button> {
+    /// is open. A search chooses none, since its results come from all of them. A sidebar sets
+    /// each group of categories under its heading, and a rail, too narrow for words, sets the
+    /// groups apart by a gap alone.
+    fn categories(&mut self, nav: Nav, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = *cx.theme();
         let chosen = match self.view.read(cx).searching() {
             true => None,
@@ -114,49 +115,76 @@ impl SettingsModal {
         let count = tabs.len();
         let accent = theme.sidebar_accent;
 
-        tabs.into_iter()
-            .enumerate()
-            .map(|(index, tab)| {
-                let on = chosen == Some(tab);
-                let button = match nav {
-                    Nav::Column => nav_row(tab.id(), tab.key(), theme.muted_foreground, accent)
-                        .icon(tab.icon())
-                        .w_full(),
-                    Nav::Rail => nav_icon(
-                        tab.id(),
-                        tab.key(),
-                        tab.icon(),
-                        theme.muted_foreground,
-                        accent,
-                    ),
-                };
-                // the chosen category is announced as selected but lit, not filled, the way the
-                // sidebar marks where the app is
-                button
-                    .tab()
-                    .selected(on)
-                    .backgroundless()
-                    .lit(on, accent)
-                    .tint(match on {
-                        true => theme.foreground,
-                        false => theme.muted_foreground,
-                    })
-                    .aria_position_in_set(index + 1)
-                    .aria_size_of_set(count)
-                    .when(calm == Some(tab), Button::hoverless)
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if !hovered && this.calm == Some(tab) {
-                            this.calm = None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.calm = Some(tab);
-                        this.view.update(cx, |view, cx| view.clear_search(cx));
-                        navigate(Destination::Settings(tab.lead()), cx);
-                    }))
-            })
-            .collect()
+        let reveal = chosen.map(|tab| (tab, nav));
+        if self.revealed != reveal {
+            self.revealed = reveal;
+            if let Some(index) = tabs.iter().position(|tab| Some(*tab) == chosen) {
+                self.scrollbar.read(cx).scroll().scroll_to_item(index);
+            }
+        }
+
+        let mut shown = Vec::with_capacity(count);
+        for (index, tab) in tabs.into_iter().enumerate() {
+            let on = chosen == Some(tab);
+            let button = match nav {
+                Nav::Column => nav_row(tab.id(), tab.key(), theme.muted_foreground, accent)
+                    .icon(tab.icon())
+                    .w_full(),
+                Nav::Rail => nav_icon(
+                    tab.id(),
+                    tab.key(),
+                    tab.icon(),
+                    theme.muted_foreground,
+                    accent,
+                ),
+            };
+            // the chosen category is announced as selected but lit, not filled, the way the
+            // sidebar marks where the app is
+            let button = button
+                .tab()
+                .selected(on)
+                .backgroundless()
+                .lit(on, accent)
+                .tint(match on {
+                    true => theme.foreground,
+                    false => theme.muted_foreground,
+                })
+                .aria_position_in_set(index + 1)
+                .aria_size_of_set(count)
+                .when(calm == Some(tab), Button::hoverless)
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if !hovered && this.calm == Some(tab) {
+                        this.calm = None;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.calm = Some(tab);
+                    this.view.update(cx, |view, cx| view.clear_search(cx));
+                    navigate(Destination::Settings(tab.lead()), cx);
+                }));
+
+            // One scroll child per tab. A heading and its first button must come into view
+            // together, even when only the heading currently fits at the bottom.
+            let group = tab.group();
+            let leads = group.tabs().first() == Some(&tab);
+            shown.push(match (nav, leads) {
+                (Nav::Column, true) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w_full()
+                    .gap_px()
+                    .child(heading(group, cx))
+                    .child(button)
+                    .into_any_element(),
+                (Nav::Rail, true) if group != SettingsGroup::ALL[0] => {
+                    button.mt(theme.metrics.pad).into_any_element()
+                }
+                _ => button.into_any_element(),
+            });
+        }
+        shown
     }
 }
 
@@ -270,8 +298,6 @@ impl Render for SettingsModal {
                 .into_any_element(),
         };
 
-        let view = self.view.clone();
-        let equalizer = self.equalizer.clone();
         Modal::new("settings-dialog", t!("nav-settings"))
             .bg(theme.sidebar)
             .window_inset(Layout::window_inset(&metrics))
@@ -290,7 +316,36 @@ impl Render for SettingsModal {
                     )
                     .child(body),
             )
-            .on_dismiss(move |_, _, cx| dismiss(&view, &equalizer, cx))
+            .on_dismiss(cx.listener(|this, _, _, cx| dismiss(&this.view, &this.equalizer, cx)))
+            .on_escape(cx.listener(|this, _, window, cx| {
+                // The modal intercepts Escape before the field's own form can handle it.
+                // Leave the keyboard in Settings when cancelling a numeric or address edit.
+                match router::trail(cx).read(cx).current() {
+                    Destination::Equalizer if !this.equalizer.read(cx).holds_keyboard() => {
+                        if this
+                            .equalizer
+                            .update(cx, |view, cx| view.revert_focused(window, cx))
+                        {
+                            window.focus(&this.focus, cx);
+                            return;
+                        }
+                    }
+                    Destination::Settings(SettingsPage::Discord) => {
+                        let view = this.view.read(cx);
+                        if view
+                            .cover_server
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                        {
+                            window.focus(&view.dialog_focus(), cx);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                dismiss(&this.view, &this.equalizer, cx);
+            }))
             .w(layout.dialog.width)
             .h(layout.dialog.height)
     }
@@ -313,5 +368,71 @@ fn dismiss(view: &Entity<SettingsView>, equalizer: &Entity<EqualizerView>, cx: &
     let stepped = equalized || view.update(cx, |view, cx| view.escape(cx));
     if !stepped {
         router::close_settings(cx);
+    }
+}
+
+/// The heading over a group of categories in the sidebar: its name, small and muted, standing
+/// clear of the group above. The first heading stands close under the search. It stays out of
+/// the accessibility tree, since the tab list holds tabs alone and each tab is counted across
+/// every group.
+fn heading(group: SettingsGroup, cx: &App) -> gpui::Div {
+    let metrics = cx.theme().metrics;
+    let first = group == SettingsGroup::ALL[0];
+    div()
+        .flex()
+        .flex_none()
+        .items_end()
+        .px(metrics.pad)
+        .pb(metrics.pad * 0.75)
+        .when(!first, |heading| heading.pt(metrics.pad * HEADING_ROOM))
+        .when(first, |heading| heading.pt(metrics.pad * 0.5))
+        .child(
+            Label::new(i18n::lookup(group.key(), None))
+                .eyebrow()
+                .truncate(),
+        )
+}
+
+/// Follows the visible tab order even when the current page is nested inside a tab.
+fn adjacent(page: SettingsPage, forward: bool) -> SettingsPage {
+    let tabs = SettingsTab::ALL;
+    let Some(at) = tabs.iter().position(|tab| *tab == page.tab()) else {
+        return page;
+    };
+    let next = match forward {
+        true => (at + 1) % tabs.len(),
+        false => (at + tabs.len() - 1) % tabs.len(),
+    };
+    tabs[next].lead()
+}
+
+#[cfg(test)]
+mod tests {
+    use router::SettingsPage;
+
+    use super::adjacent;
+
+    #[test]
+    fn stepping_wraps_across_the_first_and_last_groups() {
+        assert_eq!(
+            adjacent(SettingsPage::Account, false),
+            SettingsPage::Scrobbling
+        );
+        assert_eq!(
+            adjacent(SettingsPage::Scrobbling, true),
+            SettingsPage::Account
+        );
+    }
+
+    #[test]
+    fn stepping_from_a_drill_in_starts_at_its_sidebar_tab() {
+        assert_eq!(
+            adjacent(SettingsPage::MusicFolders, true),
+            SettingsPage::Keybinds
+        );
+        assert_eq!(
+            adjacent(SettingsPage::PlayerBar, false),
+            SettingsPage::Keybinds
+        );
     }
 }

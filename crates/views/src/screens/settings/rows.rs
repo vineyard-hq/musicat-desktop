@@ -371,7 +371,11 @@ pub(super) fn grid(count: u16, window: &Window, cx: &App) -> Div {
         Room::Roomy => 4,
         Room::Wide | Room::Vast | Room::Grand => count,
     };
-    div().grid().grid_cols(balanced(count, most)).gap_3()
+    div()
+        .grid()
+        .grid_cols(balanced(count, most))
+        .px(OptionCard::ring_reach())
+        .gap_3()
 }
 
 /// How many of `count` cards stand across when at most `most` fit: as many as fit, less as

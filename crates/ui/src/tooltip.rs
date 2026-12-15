@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ops::Range;
 use std::panic::Location;
 use std::rc::Rc;
@@ -39,12 +39,10 @@ pub enum Perch {
     Follow,
 }
 
-/// The bubble a hovered element shows. It is placed against the element's bounds as they were
-/// when the pointer arrived, so it lands in the same spot wherever the pointer entered.
+/// The bubble a hovered element shows, placed against the element or following the pointer.
 pub struct Tooltip {
     text: SharedString,
-    /// The text its element asks for this frame, read in place of `text` so a tooltip already up
-    /// or about to show follows an element whose label changed under a resting pointer.
+    /// The current text and position of a control that can change under a resting pointer.
     live: Option<Live>,
     raw: bool,
     perch: Perch,
@@ -82,9 +80,8 @@ pub struct ClippedTip {
     hitbox: Hitbox,
 }
 
-/// The text a perched tooltip's element asked for on its latest frame. It is kept in the
-/// element's state, so every tooltip the element ever built reads the same, current one.
-type Live = Rc<RefCell<SharedString>>;
+/// Shared across frames so a delayed tooltip can still find its control after a layout change.
+type Live = Rc<RefCell<(SharedString, Bounds<Pixels>)>>;
 
 /// Places a tooltip bubble centred against its host, on the preferred side when the window has
 /// room there and on the other side otherwise, and keeps it inside the window margin.
@@ -252,10 +249,16 @@ impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let follow = self.perch == Perch::Follow;
-        let text = self
-            .live
-            .as_ref()
-            .map_or_else(|| self.text.clone(), |live| live.borrow().clone());
+        let (text, host) = match &self.live {
+            Some(live) => {
+                let (text, bounds) = &*live.borrow();
+                if !bounds.contains(&window.mouse_position()) {
+                    return div().into_any_element();
+                }
+                (text.clone(), *bounds)
+            }
+            None => (self.text.clone(), self.host),
+        };
         let bubble = div()
             .max_w(MAX_WIDTH)
             .px_2()
@@ -280,7 +283,7 @@ impl Render for Tooltip {
                 .child(bubble)
                 .into_any_element(),
             false => Beside {
-                host: self.host,
+                host,
                 perch: self.perch,
                 child: bubble.into_any_element(),
             }
@@ -402,23 +405,19 @@ where
                 .into()
             }),
         Perch::Below | Perch::Above | Perch::Trailing => {
-            let host = Rc::new(Cell::new(None));
             let live = Rc::new(RefCell::new(None));
             element
-                .child(recorder(host.clone(), live.clone(), text.clone()))
+                .child(recorder(live.clone(), text.clone()))
                 .tooltip_show_delay(DELAY)
                 .tooltip(move |window, cx| {
                     let text = text.clone();
                     let live = live.borrow().clone();
-                    let host = host.get().unwrap_or_else(|| {
-                        Bounds::new(window.mouse_position(), Default::default())
-                    });
                     cx.new(|_| Tooltip {
                         text,
                         live,
                         raw,
                         perch,
-                        host,
+                        host: Bounds::new(window.mouse_position(), Default::default()),
                     })
                     .into()
                 })
@@ -426,22 +425,14 @@ where
     }
 }
 
-/// Covers its parent without painting anything and stores the parent's bounds each frame. It
-/// also writes this frame's `text` into the parent's lasting `Live` and hands that to `live`, so
-/// a tooltip built from an earlier frame's builder, or shown before the text changed, says what
-/// the element says now.
-fn recorder(
-    host: Rc<Cell<Option<Bounds<Pixels>>>>,
-    live: Rc<RefCell<Option<Live>>>,
-    text: SharedString,
-) -> impl IntoElement {
+/// Records the control's bounds and label together, including for a tooltip already on screen.
+fn recorder(live: Rc<RefCell<Option<Live>>>, text: SharedString) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
-            host.set(Some(bounds));
             let shared = window.with_global_id("tooltip-text".into(), |global_id, window| {
                 window.with_element_state(global_id, |state: Option<Live>, _| {
                     let shared = state.unwrap_or_default();
-                    *shared.borrow_mut() = text;
+                    *shared.borrow_mut() = (text, bounds);
                     (shared.clone(), shared)
                 })
             });

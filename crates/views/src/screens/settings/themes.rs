@@ -116,6 +116,8 @@ impl SettingsView {
         // the ring around the chosen card stands outside it, so the rail leaves it room
         let room = theme.metrics.pad;
         Rail::new("theme-cards")
+            .contained()
+            .px(OptionCard::ring_reach())
             .py(room)
             .arrows_at(room + THUMB / 2.)
             .children(cards)

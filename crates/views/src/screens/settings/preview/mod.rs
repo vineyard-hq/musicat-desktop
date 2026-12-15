@@ -104,7 +104,7 @@ impl Previews {
 
     /// The tab on show changed, so the previews of the others stop what they keep running.
     pub(super) fn shown(&mut self, tab: router::SettingsTab) {
-        if tab != router::SettingsTab::Playback {
+        if tab != router::SettingsTab::Sound {
             self.sound.hide();
         }
     }

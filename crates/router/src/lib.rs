@@ -167,9 +167,8 @@ impl Screen {
     }
 }
 
-/// One page of settings. The first ones are sections of the tabs, each tab showing its sections
-/// one after another on one scrolling page, and the last ones are drill-ins that open from a row
-/// on their parent page.
+/// One page of settings. Every tab opens on a page of its own, and the drill-ins open from a row
+/// on their parent page, which may itself be a drill-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPage {
     /// The Musicat account itself: who is signed in, its email, password and log out.
@@ -191,13 +190,12 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    /// Every page, the sections first and the drill-ins after them.
+    /// Every page, the tabs' own pages first and the drill-ins after them.
     pub const ALL: [Self; 15] = [
         Self::Account,
-        Self::Library,
         Self::General,
+        Self::Keybinds,
         Self::Appearance,
-        Self::PlayerBar,
         Self::NowPlaying,
         Self::Lyrics,
         Self::Playback,
@@ -205,8 +203,9 @@ impl SettingsPage {
         Self::Storage,
         Self::Discord,
         Self::Scrobbling,
+        Self::Library,
         Self::About,
-        Self::Keybinds,
+        Self::PlayerBar,
         Self::MusicFolders,
     ];
 
@@ -251,9 +250,11 @@ impl SettingsPage {
         }
     }
 
-    /// The page a drill-in returns to, or `None` for a section of a tab.
+    /// The page a drill-in returns to, or `None` for a tab's own page.
     pub fn parent(self) -> Option<Self> {
         match self {
+            Self::Library | Self::About => Some(Self::General),
+            Self::PlayerBar => Some(Self::Appearance),
             Self::MusicFolders => Some(Self::Library),
             _ => None,
         }
@@ -267,70 +268,126 @@ impl SettingsPage {
         }
     }
 
-    /// The tab the page shows in. A drill-in belongs to its parent's tab.
+    /// The tab the page shows in. A drill-in belongs to the tab its parents lead back to.
     pub fn tab(self) -> SettingsTab {
         match self {
             Self::Account => SettingsTab::Account,
-            Self::Library | Self::MusicFolders | Self::General | Self::About => {
+            Self::General | Self::Library | Self::MusicFolders | Self::About => {
                 SettingsTab::General
             }
-            Self::Appearance | Self::PlayerBar | Self::NowPlaying => SettingsTab::Appearance,
-            Self::Lyrics => SettingsTab::Lyrics,
-            Self::Playback | Self::Sound | Self::Storage => SettingsTab::Playback,
-            Self::Discord | Self::Scrobbling => SettingsTab::Integrations,
             Self::Keybinds => SettingsTab::Keybinds,
+            Self::Appearance | Self::PlayerBar => SettingsTab::Appearance,
+            Self::NowPlaying => SettingsTab::NowPlaying,
+            Self::Lyrics => SettingsTab::Lyrics,
+            Self::Playback => SettingsTab::Playback,
+            Self::Sound => SettingsTab::Sound,
+            Self::Storage => SettingsTab::Storage,
+            Self::Discord => SettingsTab::Discord,
+            Self::Scrobbling => SettingsTab::Scrobbling,
         }
     }
 }
 
-/// One category of the settings dialog's navigation. A tab is one scrolling page of its sections, each a former
-/// page under its own title.
+/// A heading over a run of tabs in the settings dialog's navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsGroup {
+    Preferences,
+    Interface,
+    Player,
+    Integrations,
+}
+
+impl SettingsGroup {
+    /// Every group, in the order the navigation shows them.
+    pub const ALL: [Self; 4] = [
+        Self::Preferences,
+        Self::Interface,
+        Self::Player,
+        Self::Integrations,
+    ];
+
+    /// The Fluent key of the group's heading.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Preferences => "settings-category-preferences",
+            Self::Interface => "settings-category-interface",
+            Self::Player => "settings-category-player",
+            Self::Integrations => "settings-category-integrations",
+        }
+    }
+
+    /// The tabs under the group's heading, top to bottom.
+    pub fn tabs(self) -> &'static [SettingsTab] {
+        match self {
+            Self::Preferences => &[
+                SettingsTab::Account,
+                SettingsTab::General,
+                SettingsTab::Keybinds,
+            ],
+            Self::Interface => &[
+                SettingsTab::Appearance,
+                SettingsTab::NowPlaying,
+                SettingsTab::Lyrics,
+            ],
+            Self::Player => &[
+                SettingsTab::Playback,
+                SettingsTab::Sound,
+                SettingsTab::Storage,
+            ],
+            Self::Integrations => &[SettingsTab::Discord, SettingsTab::Scrobbling],
+        }
+    }
+}
+
+/// One entry of the settings dialog's navigation, which opens a page of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     /// The signed-in Musicat account and its preferences.
     Account,
     General,
+    Keybinds,
     Appearance,
+    NowPlaying,
     Lyrics,
     Playback,
-    Integrations,
-    Keybinds,
+    Sound,
+    Storage,
+    Discord,
+    Scrobbling,
 }
 
 impl SettingsTab {
-    /// Every tab, in the order the navigation shows them.
-    pub const ALL: [Self; 7] = [
+    /// Every tab, in the order the navigation shows them, group by group.
+    pub const ALL: [Self; 11] = [
         Self::Account,
         Self::General,
+        Self::Keybinds,
         Self::Appearance,
+        Self::NowPlaying,
         Self::Lyrics,
         Self::Playback,
-        Self::Integrations,
-        Self::Keybinds,
+        Self::Sound,
+        Self::Storage,
+        Self::Discord,
+        Self::Scrobbling,
     ];
 
     pub fn id(self) -> &'static str {
-        match self {
-            Self::Account => "account",
-            Self::General => "general",
-            Self::Appearance => "appearance",
-            Self::Lyrics => "lyrics",
-            Self::Playback => "playback",
-            Self::Integrations => "integrations",
-            Self::Keybinds => "keybinds",
-        }
+        self.lead().id()
     }
 
     /// The Fluent key of the tab's name.
     pub fn key(self) -> &'static str {
+        self.lead().key()
+    }
+
+    /// The heading the tab stands under.
+    pub fn group(self) -> SettingsGroup {
         match self {
-            Self::Account => "settings-page-account",
-            Self::General => "settings-page-general",
-            Self::Appearance => "settings-page-appearance",
-            Self::Lyrics => "settings-page-lyrics",
-            Self::Playback => "settings-page-playback",
-            Self::Integrations => "settings-tab-integrations",
-            Self::Keybinds => "settings-page-keybinds",
+            Self::Account | Self::General | Self::Keybinds => SettingsGroup::Preferences,
+            Self::Appearance | Self::NowPlaying | Self::Lyrics => SettingsGroup::Interface,
+            Self::Playback | Self::Sound | Self::Storage => SettingsGroup::Player,
+            Self::Discord | Self::Scrobbling => SettingsGroup::Integrations,
         }
     }
 
@@ -339,42 +396,33 @@ impl SettingsTab {
         match self {
             Self::Account => "icons/circle-user-round.svg",
             Self::General => "icons/settings.svg",
+            Self::Keybinds => "icons/keyboard.svg",
             Self::Appearance => "icons/palette.svg",
+            Self::NowPlaying => "icons/disc-3.svg",
             Self::Lyrics => "icons/mic-vocal.svg",
             Self::Playback => "icons/play.svg",
-            Self::Integrations => "icons/link.svg",
-            Self::Keybinds => "icons/keyboard.svg",
+            Self::Sound => "icons/volume-2.svg",
+            Self::Storage => "icons/download.svg",
+            Self::Discord => "icons/discord.svg",
+            Self::Scrobbling => "icons/audio-lines.svg",
         }
     }
 
-    /// The pages the tab shows, top to bottom. The first is the one the tab opens on.
-    pub fn sections(self) -> &'static [SettingsPage] {
-        match self {
-            Self::Account => &[SettingsPage::Account],
-            Self::General => &[
-                SettingsPage::General,
-                SettingsPage::Library,
-                SettingsPage::About,
-            ],
-            Self::Appearance => &[
-                SettingsPage::Appearance,
-                SettingsPage::PlayerBar,
-                SettingsPage::NowPlaying,
-            ],
-            Self::Lyrics => &[SettingsPage::Lyrics],
-            Self::Playback => &[
-                SettingsPage::Playback,
-                SettingsPage::Sound,
-                SettingsPage::Storage,
-            ],
-            Self::Integrations => &[SettingsPage::Discord, SettingsPage::Scrobbling],
-            Self::Keybinds => &[SettingsPage::Keybinds],
-        }
-    }
-
-    /// The page the tab opens on, at its top.
+    /// The page the tab opens on.
     pub fn lead(self) -> SettingsPage {
-        self.sections()[0]
+        match self {
+            Self::Account => SettingsPage::Account,
+            Self::General => SettingsPage::General,
+            Self::Keybinds => SettingsPage::Keybinds,
+            Self::Appearance => SettingsPage::Appearance,
+            Self::NowPlaying => SettingsPage::NowPlaying,
+            Self::Lyrics => SettingsPage::Lyrics,
+            Self::Playback => SettingsPage::Playback,
+            Self::Sound => SettingsPage::Sound,
+            Self::Storage => SettingsPage::Storage,
+            Self::Discord => SettingsPage::Discord,
+            Self::Scrobbling => SettingsPage::Scrobbling,
+        }
     }
 }
 
@@ -446,11 +494,12 @@ impl Destination {
         }
     }
 
-    /// The tabbed page this destination belongs to: the page itself, or a drill-in's parent.
+    /// The page of the settings tab this destination belongs to: the page itself, or the tab's
+    /// own page for a drill-in, however deep.
     pub fn settings_page(&self) -> Option<SettingsPage> {
         match self {
             Destination::Equalizer => Some(SettingsPage::Sound),
-            Destination::Settings(page) => Some(page.parent().unwrap_or(*page)),
+            Destination::Settings(page) => Some(page.tab().lead()),
             _ => None,
         }
     }
@@ -515,4 +564,71 @@ pub fn open_settings(cx: &mut App) {
 /// page visited since, so the history before settings is left as it was.
 pub fn close_settings(cx: &mut App) {
     trail(cx).update(cx, |navigation, cx| navigation.close_settings(cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Destination, SettingsGroup, SettingsPage, SettingsTab};
+
+    #[test]
+    fn the_groups_list_every_tab_once_in_order() {
+        let listed = SettingsGroup::ALL
+            .into_iter()
+            .flat_map(|group| group.tabs().iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(listed, SettingsTab::ALL);
+        for group in SettingsGroup::ALL {
+            assert!(group.tabs().iter().all(|tab| tab.group() == group));
+        }
+    }
+
+    #[test]
+    fn every_tab_opens_on_a_page_of_its_own() {
+        for tab in SettingsTab::ALL {
+            let page = tab.lead();
+            assert_eq!(page.parent(), None, "{tab:?}");
+            assert_eq!(page.tab(), tab);
+        }
+    }
+
+    #[test]
+    fn drill_ins_lead_back_to_the_tab_that_lists_them() {
+        for page in SettingsPage::ALL {
+            let mut root = page;
+            while let Some(parent) = root.parent() {
+                assert_eq!(parent.tab(), page.tab(), "{page:?}");
+                root = parent;
+            }
+            assert_eq!(root, page.tab().lead(), "{page:?}");
+            assert_eq!(
+                Destination::Settings(page).settings_page(),
+                Some(page.tab().lead())
+            );
+        }
+        assert_eq!(
+            SettingsPage::MusicFolders.parent(),
+            Some(SettingsPage::Library)
+        );
+        assert_eq!(
+            Destination::Equalizer
+                .settings_page()
+                .map(SettingsPage::tab),
+            Some(SettingsTab::Sound)
+        );
+    }
+
+    #[test]
+    fn old_links_still_open_their_page() {
+        assert_eq!(
+            SettingsPage::from_id("providers"),
+            Some(SettingsPage::Library)
+        );
+        assert_eq!(
+            SettingsPage::from_id("lyrics-sources"),
+            Some(SettingsPage::Lyrics)
+        );
+        for page in SettingsPage::ALL {
+            assert_eq!(SettingsPage::from_id(page.id()), Some(page));
+        }
+    }
 }

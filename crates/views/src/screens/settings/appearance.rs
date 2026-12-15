@@ -4,7 +4,7 @@ use gpui::{
     AnyElement, App, Context, Div, Hsla, Pixels, SharedString, Window, div, px, relative, svg,
 };
 use i18n::t;
-use router::{Destination, navigate};
+use router::{Destination, SettingsPage, navigate};
 use state::SYSTEM_FONT;
 use ui::{
     ActiveTheme as _, Button, Label, Look, MAX_FONT, MAX_TRANSPARENCY, MIN_FONT, MenuItem,
@@ -40,6 +40,7 @@ impl SettingsView {
                 .rows([Slot::Adaptive]),
             Group::new("settings-icons").cards(Slot::Icons),
             Group::new("settings-corners").cards(Slot::Corners),
+            Group::untitled().rows([Slot::Subpage(SettingsPage::PlayerBar)]),
             Group::new("settings-group-interface").rows([
                 Slot::Font,
                 Slot::RowSize,

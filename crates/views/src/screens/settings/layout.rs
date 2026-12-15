@@ -134,8 +134,8 @@ impl Layout {
 }
 
 /// The top of a page on the line it shares with the search and the close button: the way back
-/// to the tab a drill-in opened from, as an icon named by that tab, and the title, which is
-/// `named` when given and otherwise the tab's name or the drill-in's own.
+/// to the page a drill-in opened from, as an icon named by that page, and the title, which is
+/// `named` when given and otherwise the page's own name.
 fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Div {
     let theme = cx.theme();
     let (parent, key) = match destination {
@@ -146,6 +146,8 @@ fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Di
         },
         _ => (None, "nav-settings"),
     };
+    // Search spans every page. Its header has no link to the previous page's parent.
+    let parent = parent.filter(|_| named.is_none());
     let label = named.unwrap_or_else(|| i18n::lookup(key, None));
 
     div()
@@ -160,7 +162,7 @@ fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Di
                 .ghost()
                 .small()
                 .icon("icons/chevron-left.svg")
-                .tooltip(parent.tab().key())
+                .tooltip(parent.key())
                 .tint(theme.muted_foreground)
                 .ml(-theme.metrics.pad * 0.75)
                 .on_click(move |_, _, cx| router::up(Destination::Settings(parent), cx))
@@ -173,32 +175,6 @@ fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Di
                 .truncate()
                 .heading("settings-title", 1),
         )
-}
-
-/// The title of one section of a tab, a step under the page's title and over the section's
-/// group names, with `trailing` at its end, as the switch that turns the section's feature on.
-pub(crate) fn section_title(page: SettingsPage, trailing: Option<AnyElement>, cx: &App) -> Div {
-    let theme = cx.theme();
-    let label = i18n::lookup(page.key(), None);
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .min_h(theme.metrics.control)
-        .child(
-            Label::new(label)
-                .text_size(theme.text(ui::Text::Large))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .flex_1()
-                .min_w_0()
-                .heading(
-                    SharedString::from(format!("settings-section-{}", page.id())),
-                    2,
-                ),
-        )
-        .children(trailing.map(|trailing| div().flex_none().child(trailing)))
 }
 
 /// A settings page laid out in its pane of the dialog: the title on the line the search and the
@@ -254,12 +230,11 @@ impl RenderOnce for SettingsFrame {
             .px(layout.margin)
             .pt(layout.gutter)
             .pb(theme.metrics.pad)
-            .child(
-                div()
-                    .w(layout.width)
-                    .pr(theme.metrics.control_small)
-                    .child(title(&self.destination, self.named, cx)),
-            );
+            .child(div().w(layout.width).pr(theme.metrics.control).child(title(
+                &self.destination,
+                self.named,
+                cx,
+            )));
 
         div()
             .relative()

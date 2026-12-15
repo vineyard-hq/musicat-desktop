@@ -203,6 +203,7 @@ pub struct Modal {
     aside: Option<AnyElement>,
     focus: Option<FocusHandle>,
     dismiss: Option<Dismiss>,
+    escape: Option<Dismiss>,
     submit: Option<Dismiss>,
     close_button: bool,
     pane: Option<AnyElement>,
@@ -223,6 +224,7 @@ impl Modal {
             aside: None,
             focus: None,
             dismiss: None,
+            escape: None,
             submit: None,
             close_button: false,
             pane: None,
@@ -291,6 +293,13 @@ impl Modal {
         self
     }
 
+    /// Overrides the Escape key for dialogs where it can cancel an edit. Clicks outside the
+    /// dialog and the close button still use `on_dismiss`.
+    pub fn on_escape(mut self, handler: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
+        self.escape = Some(Rc::new(handler));
+        self
+    }
+
     pub fn on_dismiss(mut self, handler: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
         self.dismiss = Some(Rc::new(handler));
         self
@@ -347,6 +356,7 @@ impl RenderOnce for Modal {
             aside,
             focus,
             dismiss,
+            escape,
             submit,
             close_button,
             pane,
@@ -367,7 +377,7 @@ impl RenderOnce for Modal {
             latest.set(latest.get() + 1);
             latest.get()
         });
-        if let Some(dismiss) = dismiss.clone() {
+        if let Some(dismiss) = escape.or_else(|| dismiss.clone()) {
             let guard = window.use_keyed_state(
                 ElementId::NamedChild(Arc::new(id.clone()), "escape".into()),
                 cx,
@@ -702,6 +712,42 @@ mod tests {
                     this.child(Modal::new("second-modal", "Second"))
                 })
         }
+    }
+
+    #[gpui::test]
+    fn escape_override_leaves_scrim_clicks_to_dismiss(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Editor {
+            cancelled: bool,
+            dismissed: bool,
+        }
+
+        impl Render for Editor {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                Modal::new("editor", "Edit")
+                    .on_escape(cx.listener(|this, _, _, _| this.cancelled = true))
+                    .on_dismiss(cx.listener(|this, _, _, _| this.dismissed = true))
+            }
+        }
+
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (editor, cx) = cx.add_window_view(|_, _| Editor::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.cancelled);
+            assert!(!editor.dismissed);
+        });
+
+        let outside = cx.update(|window, cx| {
+            point(
+                cx.theme().metrics.inset / 2.,
+                window.viewport_size().height / 2.,
+            )
+        });
+        cx.simulate_click(outside, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, _| editor.dismissed));
     }
 
     #[gpui::test]
