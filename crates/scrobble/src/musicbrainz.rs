@@ -256,12 +256,7 @@ fn answers() -> &'static Mutex<VecDeque<(Key, Option<Identity>)>> {
 async fn lookup(play: &Play) -> Result<Option<Identity>> {
     if let Some(isrc) = play.isrc.as_deref().filter(|isrc| !isrc.is_empty()) {
         let found = recordings(&format!("isrc:\"{}\"", quoted(isrc))).await?;
-        let titles = titles(&play.title);
-        let chosen = found
-            .iter()
-            .find(|recording| titles.contains(&fold(&recording.title)))
-            .or_else(|| found.first());
-        if let Some(recording) = chosen {
+        if let Some(recording) = by_isrc(&play.title, &found) {
             return Ok(Some(identity(recording, play).await));
         }
     }
@@ -275,6 +270,19 @@ async fn lookup(play: &Play) -> Result<Option<Identity>> {
         return Ok(None);
     };
     Ok(Some(identity(recording, play).await))
+}
+
+/// An ISRC may cover several entries. Prefer the supplied title and its direct forms
+/// over an alternate spelling, then audio. Keep search order if no title matches.
+fn by_isrc<'a>(title: &str, found: &'a [Recording]) -> Option<&'a Recording> {
+    let titles = titles(title);
+    found.iter().min_by_key(|recording| {
+        let name = fold(&recording.title);
+        match titles.iter().position(|title| title == &name) {
+            Some(rank) => (rank, recording.video),
+            None => (usize::MAX, false),
+        }
+    })
 }
 
 /// The recordings a search finds, best scored first.
@@ -578,8 +586,9 @@ fn best_release<'a>(releases: &'a [Release], play: &Play) -> Option<&'a Release>
 /// name is added too, since MusicBrainz tells a live take or an edit apart in its disambiguation
 /// rather than its title, and the versions are compared on their own.
 fn titles(title: &str) -> Vec<String> {
-    let bare = unfeatured(title);
-    let mut titles = vec![fold(title), fold(&bare)];
+    let title = title.nfkc().collect::<String>();
+    let bare = unfeatured(&title);
+    let mut titles = vec![fold(&title), fold(&bare)];
     if let Some((before, _)) = bare.split_once(" - ") {
         titles.push(fold(before));
     }
@@ -587,10 +596,18 @@ fn titles(title: &str) -> Vec<String> {
     let notes = notes(&bare);
     let mut plain = true;
     for note in &notes {
-        match (
-            in_other_script(note, &name),
-            music::version::versioned_release(note),
-        ) {
+        // These cuts can be credited in the title alone. Keep karaoke and speed
+        // variants out of the bare-title search.
+        let version = music::version::versioned_release(note)
+            || music::version::named_by(&note.to_lowercase())
+                .iter()
+                .any(|kind| {
+                    matches!(
+                        kind,
+                        Version::Edit | Version::Extended | Version::Instrumental
+                    )
+                });
+        match (in_other_script(note, &name), version) {
             (true, false) => titles.push(fold(note)),
             (_, true) => {}
             _ => plain = false,
@@ -666,7 +683,9 @@ fn latin(text: &str) -> Option<bool> {
 /// The versions `title` and its `album` name, leaving out the ones that are the same
 /// performance, since MusicBrainz keeps one recording for every remaster and video cut of it.
 fn versions(title: &str, album: &str) -> Vec<Version> {
-    let mut versions = music::version::versions(title, album);
+    let title = title.nfkc().collect::<String>();
+    let album = album.nfkc().collect::<String>();
+    let mut versions = music::version::versions(&title, &album);
     versions
         .retain(|version| !matches!(version, Version::Remaster | Version::Video | Version::Album));
     versions
@@ -1025,6 +1044,47 @@ mod tests {
         let played = play("A", "夜に駆ける (Live)", "", 180);
         let live = recording("夜に駆ける", "live", 180, &[("A", "", "A")]);
         assert!(found(&played, &live));
+    }
+
+    #[test]
+    fn an_isrc_match_keeps_the_full_title_ahead_of_an_alias() {
+        let title = "강남스타일 (Gangnam Style)";
+        let mut alias = recording("Gangnam Style", "", 219, &[("PSY", "", "PSY")]);
+        alias.video = true;
+        let audio = recording(title, "", 219, &[("PSY", "", "PSY")]);
+        let results = [alias, audio];
+        assert_eq!(by_isrc(title, &results).unwrap().title, title);
+        assert!(by_isrc(title, &results[..1]).unwrap().video);
+        assert!(by_isrc("unrelated", &results).unwrap().video);
+        let [mut video, audio] = results;
+        video.title = title.into();
+        assert!(!by_isrc(title, &[video, audio]).unwrap().video);
+    }
+
+    #[test]
+    fn title_only_versions_match_their_recording_notes_but_not_the_studio_cut() {
+        let studio = recording("Song", "", 180, &[("A", "", "A")]);
+        for (note, description) in [
+            ("Radio Version", "radio edit"),
+            ("Extended Mix", "extended mix"),
+            ("Off Vocal", "instrumental"),
+        ] {
+            let played = play("A", &format!("Song ({note})"), "", 180);
+            let edited = recording("Song", description, 180, &[("A", "", "A")]);
+            assert!(found(&played, &edited), "{note}");
+            assert!(!found(&played, &studio), "{note}");
+        }
+    }
+
+    #[test]
+    fn full_width_version_notes_distinguish_the_performance_on_both_sides() {
+        let played = play("A", "Song (Ｌｉｖｅ)", "", 180);
+        let studio = recording("Song", "", 180, &[("A", "", "A")]);
+        assert!(!found(&played, &studio));
+        let live = recording("Song", "Ｌｉｖｅ", 180, &[("A", "", "A")]);
+        assert!(found(&played, &live));
+        assert!(!found(&play("A", "Song", "", 180), &live));
+        assert!(found(&play("A", "Song", "Ｌｉｖｅ", 180), &live));
     }
 
     #[test]
