@@ -82,6 +82,45 @@ pub enum Doubt {
     OtherIsrc,
 }
 
+impl Outcome {
+    /// Whether a fuller description of the source could still make this outcome confident: a
+    /// no-match, which another name of the artist may find, or a proposal whose every doubt is
+    /// about something the source's own details or a catalog can add, its length, album, ISRC,
+    /// guests or the artist's other names. A proposal held back by anything else, such as a
+    /// version, a video or a song another entry took, stays as it is.
+    pub fn wants_evidence(&self) -> bool {
+        match self {
+            Self::Confident { .. } => false,
+            Self::NoMatch { .. } => true,
+            Self::Ambiguous { doubts, .. } => doubts.iter().all(|doubt| doubt.lifted_by_evidence()),
+        }
+    }
+}
+
+impl Doubt {
+    /// Whether more of what the source or a catalog knows can lift this doubt.
+    fn lifted_by_evidence(self) -> bool {
+        match self {
+            Self::UnknownLength
+            | Self::NoArtist
+            | Self::Credits
+            | Self::ExtraArtists
+            | Self::NearTitle
+            | Self::SoundCloudOnly
+            | Self::CrossScript => true,
+            Self::Version(_)
+            | Self::Length { .. }
+            | Self::CleanOnly
+            | Self::NotClean
+            | Self::Qualifier
+            | Self::VideoOnly
+            | Self::CloseSecond
+            | Self::SameSongTaken
+            | Self::OtherIsrc => false,
+        }
+    }
+}
+
 /// One candidate with what was observed about it.
 struct Judged<'a> {
     candidate: &'a Candidate,
@@ -481,6 +520,33 @@ mod tests {
         let other = [song("other", "Perfect", "Ed Sheeran", "", 234)];
         assert!(held_back_by_length(&wrong_length, &other, &Policy::default()).is_none());
         assert!(held_back_by_length(&wrong_length, &nearest[..1], &Policy::default()).is_none());
+    }
+
+    #[test]
+    fn only_doubts_more_evidence_can_lift_ask_for_a_second_look() {
+        let candidate = Candidate::song(Track::default());
+        let proposal = |doubts: Vec<Doubt>| Outcome::Ambiguous {
+            best: candidate.clone(),
+            others: Vec::new(),
+            doubts,
+        };
+        assert!(
+            !Outcome::Confident {
+                pick: candidate.clone()
+            }
+            .wants_evidence()
+        );
+        assert!(
+            Outcome::NoMatch {
+                nearest: Vec::new()
+            }
+            .wants_evidence()
+        );
+        assert!(proposal(vec![Doubt::UnknownLength, Doubt::NearTitle]).wants_evidence());
+        assert!(proposal(vec![Doubt::CrossScript]).wants_evidence());
+        assert!(!proposal(vec![Doubt::UnknownLength, Doubt::VideoOnly]).wants_evidence());
+        assert!(!proposal(vec![Doubt::SameSongTaken]).wants_evidence());
+        assert!(!proposal(vec![Doubt::CloseSecond]).wants_evidence());
     }
 
     #[test]

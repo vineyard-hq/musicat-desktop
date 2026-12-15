@@ -195,6 +195,12 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
         false => match artists::agree(&source.artists, &found.artists, &listed) {
             Agreement::Native => ArtistMatch::Equal,
             Agreement::Romanised => ArtistMatch::Romanised,
+            // another name a catalog knows the main artist by needs the proof a romanised one does
+            Agreement::None
+                if artists::agree(&source.aliases, &found.artists, &listed) != Agreement::None =>
+            {
+                ArtistMatch::Romanised
+            }
             Agreement::None => ArtistMatch::Differ,
         },
     };
@@ -371,8 +377,19 @@ pub(crate) fn featured(source: &Form, found: &Form) -> Featured {
         artists::reunite(&source_all, &found_all),
         artists::reunite(&found_all, &source_all),
     );
-    let source_extra = lacking(&source_all, &found_all);
-    let found_extra = lacking(&found_all, &source_all);
+    // the main artist credited under another name a catalog knows it by is no extra artist
+    let aliased = source
+        .aliases
+        .iter()
+        .any(|(_, alias)| artists::covered(alias, &found_all, &listed));
+    let main = source.artists.first().map(|(_, name)| name);
+    let source_extra: Vec<Name> = lacking(&source_all, &found_all)
+        .into_iter()
+        .filter(|name| !(aliased && main.is_some_and(|main| main.same(name))))
+        .collect();
+    let source_named: Vec<(String, Name)> =
+        source_all.iter().chain(&source.aliases).cloned().collect();
+    let found_extra = lacking(&found_all, &source_named);
     let guest = |name: &Name, guests: &[(String, Name)]| {
         guests.iter().any(|(_, guest)| name.joins(guest, &listed))
     };

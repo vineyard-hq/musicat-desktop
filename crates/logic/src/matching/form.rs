@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use music::import::enrich::{AliasKind, Enriched, Origin};
 use music::import::{Explicit, Isrc, Role, SourceRecording};
 use music::{Version, text, version};
 
@@ -50,6 +51,9 @@ const UNNAMED_CONCERT: &[&str] = &[
     "現場",
 ];
 
+/// The most other names of a source's main artist a form keeps, for the searches they add.
+const ALIASES: usize = 4;
+
 /// Word runs that mark a compilation rather than an artist's own release.
 const COMPILATIONS: &[&[&str]] = &[
     &["greatest", "hits"],
@@ -91,6 +95,10 @@ pub(crate) struct Form {
     pub album_text: Option<String>,
     /// Who the album is credited to, as written, for a query.
     pub album_artist: Option<String>,
+    /// For a source a catalog was asked about, the other names its main artist goes by, as
+    /// written and in comparison form. An artist agreeing only by one of these is held to the
+    /// same proof as one agreeing only once romanised. Empty for a candidate.
+    pub aliases: Vec<(String, Name)>,
 }
 
 impl Form {
@@ -151,8 +159,68 @@ impl Form {
             compilation: album.is_some_and(compilation),
             album_text: album.map(str::to_owned),
             album_artist: source.album_artist.clone(),
+            aliases: Vec::new(),
             title,
         }
+    }
+
+    /// Reads a source recording with what the catalogs added in `enriched`. The source's own
+    /// length, album and year stay; a catalog's fills only a gap. An ISRC only a catalog gave is
+    /// left out, since it was found by a text search and proves nothing on its own. The main
+    /// artist's other names become [`Form::aliases`].
+    pub fn enriched(source: &SourceRecording, enriched: &Enriched) -> Self {
+        let mut form = Self::source(source);
+        if form.duration.is_none() {
+            form.duration = enriched
+                .duration
+                .as_ref()
+                .map(|fact| fact.value)
+                .filter(|length| !length.is_zero());
+        }
+        if form.album.is_none()
+            && let Some(album) = &enriched.album
+            && !album.value.trim().is_empty()
+        {
+            form.album = Some(album_key(&album.value));
+            form.compilation = compilation(&album.value);
+            form.album_text = Some(album.value.clone());
+        }
+        form.year = form.year.or(enriched.year.as_ref().map(|fact| fact.value));
+        if form.isrc.is_none() {
+            form.isrc = enriched
+                .isrc
+                .as_ref()
+                .filter(|fact| fact.from == Origin::Source)
+                .map(|fact| fact.value.clone());
+        }
+        let main = form.artists.first().map(|(_, name)| name.clone());
+        for alias in enriched
+            .names
+            .iter()
+            .filter(|fact| {
+                main.as_ref()
+                    .is_some_and(|main| main.same(&Name::new(&fact.value.of)))
+            })
+            .flat_map(|fact| &fact.value.names)
+        {
+            let text = match alias.kind {
+                AliasKind::Name | AliasKind::Alias => alias.name.clone(),
+                // a sort name is written family name first
+                AliasKind::Sort => unsorted(&alias.name),
+                AliasKind::Legal | AliasKind::Hint => continue,
+            };
+            let name = Name::new(&text);
+            let known = form
+                .artists
+                .iter()
+                .chain(&form.aliases)
+                .any(|(_, held)| held.same(&name));
+            if name.is_empty() || known || form.aliases.len() >= ALIASES {
+                continue;
+            }
+            form.aliases.push((text, name));
+        }
+        form
     }
 
     /// Reads a candidate. A video or upload titled `Artist - Title` whose artist is the
@@ -221,6 +289,7 @@ impl Form {
             album_artist: Some(&*track.album_artist)
                 .filter(|artist| !artist.is_empty())
                 .map(str::to_owned),
+            aliases: Vec::new(),
             title,
         }
     }
@@ -266,6 +335,17 @@ impl Form {
             .flat_map(|form| form.artists.iter().chain(&form.guests))
             .map(|(_, name)| name.clone())
             .collect()
+    }
+}
+
+/// A sort name such as `Yonezu, Kenshi` written the way it is spoken, `Kenshi Yonezu`. A name
+/// with no comma, or with more than one, is kept as it is.
+fn unsorted(name: &str) -> String {
+    match name.split_once(", ") {
+        Some((last, first)) if !first.contains(',') && !first.trim().is_empty() => {
+            format!("{} {}", first.trim(), last.trim())
+        }
+        _ => name.to_owned(),
     }
 }
 

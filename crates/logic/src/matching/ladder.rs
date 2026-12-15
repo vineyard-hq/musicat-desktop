@@ -16,6 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use futures::channel::mpsc;
 use futures::future::{self, BoxFuture, FutureExt as _, Shared};
 use futures::{Stream, StreamExt as _, stream};
+use music::import::enrich::Enriched;
 use music::import::{Availability, SourceKey, SourceKind, SourceRecording};
 use music::{SOUNDCLOUD, Track, TrackId};
 
@@ -89,9 +90,9 @@ pub enum Verdict {
     Deferred(Lookup),
 }
 
-/// A rung of the ladder, in the order they are tried. Identifier search, between
-/// [`Tier::Romanised`] and [`Tier::AlbumLookup`], arrives with enrichment, which also adds
-/// aliases to [`Tier::Romanised`].
+/// A rung of the ladder, in the order they are tried. YouTube Music cannot be searched by ISRC,
+/// so there is no identifier rung; enrichment adds the main artist's other names to
+/// [`Tier::Romanised`] instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tier {
     /// The title and main artist as the source wrote them.
@@ -102,7 +103,8 @@ enum Tier {
     WithAlbum,
     /// The core title with every artist.
     Featured,
-    /// The title and artist romanised, when either is not in the Latin script.
+    /// The title and artist romanised, when either is not in the Latin script, and the title
+    /// with each other name a catalog knows the main artist by.
     Romanised,
     /// An album search, then the track lists of its first hits.
     AlbumLookup,
@@ -163,7 +165,7 @@ impl<'a> Import<'a> {
         let (looked, ready) = mpsc::channel::<SourceRecording>(0);
         let looks = stream::iter(sources)
             .map(move |source| async move {
-                self.climb(&source, Pass::Look).await;
+                self.climb(&source, Form::source(&source), Pass::Look).await;
                 Ok(source)
             })
             .buffered(in_flight.max(1))
@@ -171,7 +173,9 @@ impl<'a> Import<'a> {
             .map(|_| None)
             .into_stream();
         let decisions = ready.then(move |source| async move {
-            let matched = self.climb(&source, Pass::Decide).await;
+            let matched = self
+                .climb(&source, Form::source(&source), Pass::Decide)
+                .await;
             Some((source, matched))
         });
         stream::select(looks, decisions).filter_map(future::ready)
@@ -180,12 +184,23 @@ impl<'a> Import<'a> {
     /// Matches one recording, after every recording matched before it. A recording the source
     /// plays itself is decided without a search, as is one the listener confirmed before.
     pub async fn recording(&self, source: &SourceRecording) -> Matched {
-        self.climb(source, Pass::Decide).await
+        self.climb(source, Form::source(source), Pass::Decide).await
+    }
+
+    /// Matches once more a recording this import already matched without deciding it, now with
+    /// what `enriched` adds: the gaps in its length, album and year filled, and its main
+    /// artist's other names searched for and compared. The rules are the ones every recording
+    /// is held to, an artist agreeing only by another name needs the proof a romanised one
+    /// does, and an ISRC only a catalog gave counts for nothing. Answers it already has cost
+    /// nothing again; new searches count against a budget of their own.
+    pub async fn again(&self, source: &SourceRecording, enriched: &Enriched) -> Matched {
+        self.climb(source, Form::enriched(source, enriched), Pass::Decide)
+            .await
     }
 
     /// Climbs the ladder for `source` once. A look's result is thrown away: only the answers it
     /// gathered count.
-    async fn climb(&self, source: &SourceRecording, pass: Pass) -> Matched {
+    async fn climb(&self, source: &SourceRecording, form: Form, pass: Pass) -> Matched {
         let decide = pass == Pass::Decide;
         let mut climb = Climb {
             pass,
@@ -221,7 +236,6 @@ impl<'a> Import<'a> {
                 requests: climb.requests,
             };
         }
-        let form = Form::source(source);
         let mut found: Vec<Candidate> = Vec::new();
         let mut outcome = Outcome::NoMatch {
             nearest: Vec::new(),
@@ -408,11 +422,15 @@ fn queries(tier: Tier, source: &SourceRecording, form: &Form) -> Vec<Request> {
         }
         Tier::Romanised => {
             let foreign = script::non_latin(&core) || primary.is_some_and(script::non_latin);
-            if !foreign {
-                return Vec::new();
-            }
-            let artist = primary.map(script::latin);
-            Request::Songs(joined(&[Some(&script::latin(&core)), artist.as_deref()]))
+            let romanised = foreign.then(|| {
+                let artist = primary.map(script::latin);
+                Request::Songs(joined(&[Some(&script::latin(&core)), artist.as_deref()]))
+            });
+            let aliases = form
+                .aliases
+                .iter()
+                .map(|(alias, _)| Request::Songs(joined(&[Some(&core), Some(alias)])));
+            return romanised.into_iter().chain(aliases).collect();
         }
         Tier::AlbumLookup => match &form.album_text {
             Some(album) => {
@@ -1017,5 +1035,108 @@ mod tests {
             panic!("a different recording on a song the source plays is ambiguous");
         };
         assert_eq!(doubts, &[Doubt::SameSongTaken]);
+    }
+
+    /// What a catalog knows of an artist named `of`: one other name.
+    fn known_as(of: &str, alias: &str) -> Enriched {
+        use music::import::enrich::{Alias, AliasKind, Catalog, Fact, How, Names, Origin};
+        Enriched {
+            names: vec![Fact {
+                value: Names {
+                    of: of.to_owned(),
+                    id: "mbid".to_owned(),
+                    names: vec![Alias {
+                        name: alias.to_owned(),
+                        kind: AliasKind::Alias,
+                        locale: None,
+                    }],
+                },
+                from: Origin::Catalog {
+                    catalog: Catalog::MusicBrainz,
+                    how: How::Name,
+                },
+            }],
+            ..Enriched::default()
+        }
+    }
+
+    fn by(mut candidate: Candidate, artist: &str, album: &str) -> Candidate {
+        candidate.track.artists = artist.into();
+        candidate.track.artist_refs = vec![ArtistRef {
+            name: artist.to_owned(),
+            ..ArtistRef::default()
+        }]
+        .into();
+        candidate.track.album = album.into();
+        candidate
+    }
+
+    #[test]
+    fn another_name_of_the_artist_is_searched_and_held_to_the_proof_of_a_romanised_one() {
+        let mut source = recording("Song", "s1");
+        source.artists = vec![Credit::primary("Ye")];
+        source.album = Some("Album".to_owned());
+        let catalog = Scripted::default()
+            .with(
+                Request::Songs("Song Kanye West".to_owned()),
+                Ok(vec![by(song("same", "Song"), "Kanye West", "Album")]),
+            )
+            .with(
+                Request::Songs("Other Kanye West".to_owned()),
+                Ok(vec![by(song("elsewhere", "Other"), "Kanye West", "Single")]),
+            );
+        let import = import(&catalog, Memory::default());
+        let first = block_on(import.recording(&source));
+        assert!(matches!(first.outcome(), Some(Outcome::NoMatch { .. })));
+        assert!(first.outcome().unwrap().wants_evidence());
+        let again = block_on(import.again(&source, &known_as("Ye", "Kanye West")));
+        assert_eq!(picked(&again), Some("same"), "{again:?}");
+
+        // without the album to back it, another name alone proposes but does not decide
+        let mut other = recording("Other", "s2");
+        other.artists = vec![Credit::primary("Ye")];
+        other.album = Some("Album".to_owned());
+        let again = block_on(import.again(&other, &known_as("Ye", "Kanye West")));
+        match again.outcome() {
+            Some(Outcome::Ambiguous { doubts, .. }) => {
+                assert!(doubts.contains(&Doubt::CrossScript))
+            }
+            other => panic!("expected a proposal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enrichment_never_replaces_what_the_source_said_nor_trusts_a_found_isrc() {
+        use music::import::Isrc;
+        use music::import::enrich::{Catalog, Fact, How, Origin};
+        let derived = Origin::Catalog {
+            catalog: Catalog::Deezer,
+            how: How::Search,
+        };
+        let mut source = recording("Song", "s1");
+        source.album = Some("Album".to_owned());
+        let enriched = Enriched {
+            duration: Some(Fact {
+                value: Duration::from_secs(260),
+                from: derived,
+            }),
+            isrc: Some(Fact {
+                value: Isrc::new("USUM71703861").unwrap(),
+                from: derived,
+            }),
+            album: Some(Fact {
+                value: "Another".to_owned(),
+                from: derived,
+            }),
+            ..Enriched::default()
+        };
+        let form = Form::enriched(&source, &enriched);
+        assert_eq!(form.duration, Some(Duration::from_secs(200)));
+        assert_eq!(form.album_text.as_deref(), Some("Album"));
+        assert_eq!(form.isrc, None);
+        // a gap is filled
+        source.duration = None;
+        let form = Form::enriched(&source, &enriched);
+        assert_eq!(form.duration, Some(Duration::from_secs(260)));
     }
 }
