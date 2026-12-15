@@ -5924,6 +5924,7 @@ impl Playback {
         let Some(track) = revived else {
             return;
         };
+        self.take_up_occurrence(&track, cx);
         self.track = Some(track);
         self.state = PlaybackState::Paused;
         self.position = at;
@@ -6036,6 +6037,7 @@ impl Playback {
             self.leave_station();
             return self.finish_queue(cx);
         };
+        self.take_up_occurrence(&track, cx);
         self.track = Some(track);
         self.resume_at = Some(Duration::ZERO);
         self.remember(true, cx);
@@ -6261,18 +6263,15 @@ impl Playback {
         self.loaded.as_deref()
     }
 
-    /// Notes the occurrence `track` is taken up to play as, before it replaces the current track:
-    /// the queue's current one when that is `track`. A reload of the song playing while the
-    /// queue's cursor sits on another song, as after a refused skip, keeps the one it had.
-    fn take_up_occurrence(&mut self, track: &Track, cx: &App) {
+    /// Notes the occurrence `track` is taken up to play or held as, before it replaces the
+    /// current track. Every path that takes up a queue entry calls it, a load or a hold alike;
+    /// one that only refreshes the track it has keeps the occurrence as it is.
+    pub(super) fn take_up_occurrence(&mut self, track: &Track, cx: &App) {
         let queue = self.queue.read(cx);
-        let id = |track: Option<&Track>| track.and_then(|track| track.id.clone());
-        let reloaded = id(self.track.as_ref()) == track.id;
-        self.loaded = match id(queue.current()) == track.id {
-            true => queue.current_uid().map(str::to_owned),
-            false if reloaded => self.loaded.take(),
-            false => None,
-        };
+        let cursor = queue.current().and_then(|current| current.id.as_ref());
+        let cursor = cursor.zip(queue.current_uid());
+        let had = self.track.as_ref().and_then(|track| track.id.as_ref());
+        self.loaded = taken_up(cursor, had, track.id.as_ref(), self.loaded.take());
     }
 
     /// How many seeks the listener asked for since launch.
@@ -8494,6 +8493,22 @@ fn preserve_cast_queue(
     true
 }
 
+/// The occurrence a track `taking` is taken up as: the queue cursor's, a song and its
+/// occurrence, when the cursor is on it. A reload of the song already held, `had`, while the
+/// cursor sits on another song, as after a refused skip, keeps the occurrence it `kept`.
+fn taken_up(
+    cursor: Option<(&TrackId, &str)>,
+    had: Option<&TrackId>,
+    taking: Option<&TrackId>,
+    kept: Option<String>,
+) -> Option<String> {
+    match cursor {
+        Some((song, uid)) if Some(song) == taking => Some(uid.to_owned()),
+        _ if had.is_some() && had == taking => kept,
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -8502,6 +8517,7 @@ mod tests {
     use logic::queue::Order;
     use music::{ItemId, Track, TrackId};
 
+    use super::taken_up;
     use super::{
         AdvanceStep, AfterFailure, BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME,
         DeferredAdvance, DeletionOwner, Intent, Lane, LibraryEvent, LiveClock, LoadRejection,
@@ -10282,5 +10298,31 @@ mod tests {
             automatic_advance_step(&order, Repeat::All, &pending, &owner),
             AdvanceStep::Stop
         );
+    }
+
+    #[test]
+    fn a_track_is_taken_up_as_the_occurrence_it_plays_as() {
+        let (a, b) = (TrackId::from("a"), TrackId::from("b"));
+        let kept = || Some("first".to_owned());
+        // a load or a hold of the cursor's entry, another copy of the song included
+        assert_eq!(
+            taken_up(Some((&a, "second")), Some(&a), Some(&a), kept()).as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            taken_up(Some((&b, "next")), None, Some(&b), None).as_deref(),
+            Some("next")
+        );
+        // a reload of the song playing while a refused skip left the cursor on another one
+        assert_eq!(
+            taken_up(Some((&b, "next")), Some(&a), Some(&a), kept()),
+            kept()
+        );
+        // a song the cursor is not on, with nothing held of it, has no occurrence to name
+        assert_eq!(
+            taken_up(Some((&b, "next")), Some(&b), Some(&a), kept()),
+            None
+        );
+        assert_eq!(taken_up(None, None, Some(&a), kept()), None);
     }
 }

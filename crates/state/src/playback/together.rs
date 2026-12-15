@@ -131,6 +131,7 @@ impl Playback {
         let Some(track) = revived else {
             return;
         };
+        self.take_up_occurrence(&track, cx);
         self.track = Some(track);
         self.state = PlaybackState::Paused;
         self.position = at;
