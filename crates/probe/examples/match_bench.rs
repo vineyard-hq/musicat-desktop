@@ -2,14 +2,14 @@
 //! offline matching benchmark in `logic`, and measures a live import.
 //!
 //! `MODE=record` (the default) asks every tier's search for every dataset entry, whatever the
-//! budget and however early the ladder would stop, plus the track lists of the first album hits,
-//! and appends each answer to the answers file as metadata only. An answer already there is not
-//! asked again, so an interrupted run resumes. `MODE=measure` runs the real ladder with the
+//! budget and however early the ladder would stop, then the track lists of the first album hits
+//! of every album search in the file, and appends each answer to the answers file as metadata
+//! only. An answer already there is not asked again, so an interrupted run resumes. `MODE=measure` runs the real ladder with the
 //! default policy against the live catalogs, in a shuffled order, and prints the requests each
 //! recording took and the wall time after 50 and after 250 recordings. `MODE=albums` asks every
 //! album track list already in the answers file again, appending each new answer to
-//! `<ANSWERS>.albums` so an interrupted run resumes, then rewrites the answers file with them in
-//! their places. `MODE=trim` reads the
+//! `<ANSWERS>.albums` so an interrupted run resumes, then replaces the answers file with them in
+//! their places and removes the progress file. One run at a time writes an answers file. `MODE=trim` reads the
 //! answers file named by `RAW` and writes the committed fixtures to `ANSWERS`, keeping every
 //! answer but leaving out the candidates whose title no entry asking for them could accept, as
 //! judged with a far looser title test than the matcher's, and the fields nothing reads.
@@ -34,7 +34,7 @@
 //! (the answers file, `answers.jsonl` in `DATA`), `ONLY` (one entry key), `LIMIT` (the first n
 //! entries), `ALBUM_HITS` (album track lists per album search, 3), `SOUNDCLOUD=0` to leave it out.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -137,9 +137,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Asks every search of every entry not yet in `answers`, and appends each answer.
+/// Asks every search of every entry not yet in `answers`, and appends each answer. The album
+/// track lists come after every search, so each is read for every entry whose album search opens
+/// it, and so a run stopped between a search and its track lists asks for the missing lists when
+/// it resumes.
 async fn record(live: &Live, entries: &[Entry], answers: &PathBuf) -> Result<()> {
-    let album_hits: usize = number("ALBUM_HITS").unwrap_or(3);
     let mut done: HashSet<RequestKey> = HashSet::new();
     if let Ok(text) = fs::read_to_string(answers) {
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
@@ -160,32 +162,13 @@ async fn record(live: &Live, entries: &[Entry], answers: &PathBuf) -> Result<()>
             if request.endpoint() == Endpoint::SoundCloud && live.soundcloud.is_none() {
                 continue;
             }
-            let albums = match done.contains(&request.key()) {
-                true => Vec::new(),
-                false => {
-                    let recorded = live.ask(&request).await?;
-                    keep(&mut file, &recorded)?;
-                    done.insert(request.key());
-                    fresh += 1;
-                    recorded.albums
-                }
-            };
-            for album in albums.iter().take(album_hits) {
-                let request = Request::AlbumTracks(ItemId::provider(&album.id));
-                if done.contains(&request.key()) {
-                    continue;
-                }
-                live.askers
-                    .lock()
-                    .unwrap()
-                    .entry(album.id.clone())
-                    .or_default()
-                    .push(source.clone());
-                let recorded = live.ask(&request).await?;
-                keep(&mut file, &recorded)?;
-                done.insert(request.key());
-                fresh += 1;
+            if done.contains(&request.key()) {
+                continue;
             }
+            let recorded = live.ask(&request).await?;
+            keep(&mut file, &recorded)?;
+            done.insert(request.key());
+            fresh += 1;
         }
         eprintln!(
             "{:>3}/{} {:<24} {fresh} new answers",
@@ -194,11 +177,28 @@ async fn record(live: &Live, entries: &[Entry], answers: &PathBuf) -> Result<()>
             entry.key
         );
     }
+    let askers = album_askers(entries, answers)?;
+    let ids: BTreeSet<String> = askers.keys().cloned().collect();
+    *live.askers.lock().unwrap() = askers;
+    let mut fresh = 0;
+    for id in ids {
+        let request = Request::AlbumTracks(ItemId::provider(&id));
+        if done.contains(&request.key()) {
+            continue;
+        }
+        let recorded = live.ask(&request).await?;
+        keep(&mut file, &recorded)?;
+        done.insert(request.key());
+        fresh += 1;
+    }
+    eprintln!("{fresh} new album track lists");
     Ok(())
 }
 
 /// Asks every album track list in `answers` again and rewrites the file with the new answers in
-/// their places.
+/// their places. The new answers are kept in `<ANSWERS>.albums` until the rewrite is done, so an
+/// interrupted run resumes, and the file is removed after it, so the next run asks again. The
+/// answers file is replaced whole, never left half written.
 async fn albums(live: &Live, answers: &PathBuf) -> Result<()> {
     let text = fs::read_to_string(answers).context("cannot read the answers")?;
     let progress = answers.with_extension("albums");
@@ -239,7 +239,11 @@ async fn albums(live: &Live, answers: &PathBuf) -> Result<()> {
                 .count()
         );
     }
-    fs::write(answers, lines.join("\n") + "\n").context("cannot write the answers")
+    drop(file);
+    let written = answers.with_extension("jsonl.new");
+    fs::write(&written, lines.join("\n") + "\n").context("cannot write the answers")?;
+    fs::rename(&written, answers).context("cannot replace the answers")?;
+    fs::remove_file(&progress).context("cannot remove the album progress file")
 }
 
 /// For every album id in `answers`, the entries whose album search would open its track list.
