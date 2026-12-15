@@ -28,7 +28,8 @@
 //! handles of a `RangeScrubber`, the window control and rail arrow buttons, and
 //! the sort state and focused row of a `Table`. `InfoCard`, `Fact`, `Notice`,
 //! `Vacancy` and `Kbd` return an `AnyElement` once `spoken` gives them an id,
-//! so they are manual passes too.
+//! so they are manual passes too. The `Announcement` a `Toast` holds sits below the card's own
+//! node, so it is covered through `Announcement` itself.
 //! The Expand and Collapse a `Popover` face answers sit on that nested trigger too, so they are
 //! a manual pass, while a `Button` that opens something is covered below.
 //! `Scrollbar` draws as an entity of its own and returns an `AnyElement` as well, so its
@@ -45,9 +46,9 @@ use gpui::{
     prelude::FluentBuilder as _,
 };
 use ui::{
-    Button, Card, Checkbox, DraggedPin, Field, Form, Glowing as _, Hint, Input, Label, OptionCard,
-    OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber, RangeState, Scrubber,
-    ScrubberState, Spot, Theme, Toast,
+    Announcement, Button, Card, Checkbox, DraggedPin, Field, Form, Glowing as _, Hint, Input,
+    Label, OptionCard, OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber, RangeState,
+    Scrubber, ScrubberState, Spot, Theme, Toast,
 };
 
 /// Formats what the frame builder would put in the tree for `element`.
@@ -121,6 +122,15 @@ fn open_probe(
         println!("{line}");
     }
     lines
+}
+
+/// The snapshots in `lines` one to a line, for a probe that joined several with newlines, so an
+/// assertion on one line cannot be met by another element's snapshot.
+fn each_snapshot(lines: &[String], what: &str) -> Vec<String> {
+    rendered(lines, what)
+        .iter()
+        .flat_map(|line| line.lines().map(str::to_owned))
+        .collect()
 }
 
 fn rendered(lines: &[String], what: &str) -> Vec<String> {
@@ -326,96 +336,120 @@ async fn otp_input_reads_as_a_named_field_with_its_code(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-async fn toast_announces_status_with_message(cx: &mut TestAppContext) {
-    let lines = open_probe(cx, |window, cx| {
-        let element = Toast::new("saved", "Playlist saved")
-            .render(window, cx)
-            .into_element();
-        snapshot("toast", &element)
-    });
-    let lines = rendered(&lines, "toast");
-    assert!(
-        lines.iter().any(|line| line.contains("role=Status")),
-        "toast exposes no Role::Status, screen readers skip it: {lines:?}"
-    );
-    assert!(
-        lines.iter().any(|line| line.contains("Playlist saved")),
-        "toast exposes no accessible name for its message, screen readers announce nothing: {lines:?}"
-    );
-}
-
-#[gpui::test]
-async fn toast_is_announced_politely_and_a_failure_at_once(cx: &mut TestAppContext) {
+async fn toast_is_a_status_that_does_not_repeat_its_announcement(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let saved = Toast::new("saved", "Playlist saved")
             .render(window, cx)
             .into_element();
-        let failed = Toast::new("failed", "Could not save the playlist")
+        let outlined = Toast::new("imported", "Playlist imported")
+            .outlined_cancel()
+            .cancel("Open playlist", |_, _, _| {})
+            .action("Review 9 songs", |_, _, _| {})
             .urgent()
             .render(window, cx)
             .into_element();
         format!(
             "{}\n{}",
-            snapshot("toast-polite", &saved),
-            snapshot("toast-urgent", &failed)
+            snapshot("toast", &saved),
+            snapshot("toast-outlined", &outlined)
         )
     });
-    let lines = rendered(&lines, "toast-live");
-    // Windows raises a live region event only for a node marked live, so without it a toast
-    // appears in silence
+    let lines = each_snapshot(&lines, "toast");
+    // The card holds the announcement and its buttons. A name or a live flag of its own would
+    // have screen readers say the message twice, so the card carries neither, buttons or not.
+    for card in ["toast:", "toast-outlined:"] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(card)
+                && line.contains("role=Status")
+                && line.contains("name=None")
+                && line.contains("live=None")),
+            "{card} the card is no plain status, or repeats what its announcement says: {lines:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn announcement_gives_its_text_as_name_and_value_as_it_appears(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let saved = Announcement::new("saved", "Playlist saved")
+            .render(window, cx)
+            .into_element();
+        let failed = Announcement::new("failed", "Could not save the playlist")
+            .urgent()
+            .render(window, cx)
+            .into_element();
+        format!(
+            "{}\n{}",
+            snapshot("polite", &saved),
+            snapshot("urgent", &failed)
+        )
+    });
+    let lines = each_snapshot(&lines, "announcement");
+    // VoiceOver announces a live region from its value and Windows and Orca from its name, and
+    // a label is named by its value, so one value is heard once on all three
     assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("toast-polite: role=Status")
-                && line.contains("live=Some(Polite)")),
-        "a toast is no live region, screen readers do not announce it: {lines:?}"
+        lines.iter().any(|line| line.starts_with("polite:")
+            && line.contains("role=Label")
+            && line.contains("name=Some(\"Playlist saved\")")
+            && line.contains("text=Some(\"Playlist saved\")")
+            && line.contains("live=Some(Polite)")
+            && !line.contains("Assertive")),
+        "an announcement lacks the name, value or live flag a screen reader announces it by: {lines:?}"
     );
     assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("toast-urgent: role=Status")
-                && line.contains("live=Some(Assertive)")),
-        "an urgent toast waits its turn like any other: {lines:?}"
+        lines.iter().any(|line| line.starts_with("urgent:")
+            && line.contains("name=Some(\"Could not save the playlist\")")
+            && line.contains("text=Some(\"Could not save the playlist\")")
+            && line.contains("live=Some(Assertive)")
+            && !line.contains("Polite")),
+        "an urgent announcement waits its turn like any other: {lines:?}"
     );
 }
 
 #[gpui::test]
-async fn toast_with_an_outlined_cancel_keeps_its_status_and_message(cx: &mut TestAppContext) {
+async fn announcement_changes_its_value_with_the_stage_and_not_with_counts(
+    cx: &mut TestAppContext,
+) {
     let lines = open_probe(cx, |window, cx| {
-        let element = Toast::new("imported", "Playlist imported")
-            .outlined_cancel()
-            .cancel("Open playlist", |_, _, _| {})
-            .action("Review 9 songs", |_, _, _| {})
+        let reading = Announcement::new("import", "Importing · reading the list")
             .render(window, cx)
             .into_element();
-        snapshot("toast-outlined", &element)
+        let first = Announcement::new("import", "Importing songs")
+            .detail("Importing · 45 of 150 songs added")
+            .render(window, cx)
+            .into_element();
+        let next = Announcement::new("import", "Importing songs")
+            .detail("Importing · 46 of 150 songs added")
+            .render(window, cx)
+            .into_element();
+        format!(
+            "{}\n{}\n{}",
+            snapshot("reading", &reading),
+            snapshot("added-45", &first),
+            snapshot("added-46", &next)
+        )
     });
-    let lines = rendered(&lines, "toast-outlined");
-    assert!(
+    let lines = each_snapshot(&lines, "announcement-stage");
+    let value = |prefix: &str| {
         lines
             .iter()
-            .any(|line| line.contains("role=Status") && line.contains("Playlist imported")),
-        "a toast whose buttons are both outlined no longer announces its message: {lines:?}"
+            .find(|line| line.starts_with(prefix))
+            .and_then(|line| line.split(" text=").nth(1))
+            .and_then(|rest| rest.split(" placeholder=").next())
+            .map(str::to_owned)
+    };
+    // the adapters announce a change of name or value, so a stage changes them and a count not
+    assert_ne!(value("reading:"), value("added-45:"), "{lines:?}");
+    assert_eq!(value("added-45:"), value("added-46:"), "{lines:?}");
+    assert_eq!(
+        value("added-46:").as_deref(),
+        Some("Some(\"Importing songs\")"),
+        "{lines:?}"
     );
-}
-
-#[gpui::test]
-async fn toast_names_itself_for_its_detail_too(cx: &mut TestAppContext) {
-    let lines = open_probe(cx, |window, cx| {
-        let element = Toast::new("imported", "Playlist imported")
-            .detail("179 songs added · 3 repeats kept once")
-            .render(window, cx)
-            .into_element();
-        snapshot("toast-detail", &element)
-    });
-    let lines = rendered(&lines, "toast-detail");
-    // UI Automation reads a status by its name alone, so the counts under the title go in it
     assert!(
-        lines.iter().any(|line| line.contains("role=Status")
-            && line.contains(
-                "name=Some(\"Playlist imported, 179 songs added · 3 repeats kept once\")"
-            )),
-        "a toast's detail is left out of its name, screen readers miss the counts: {lines:?}"
+        lines.iter().any(|line| line.starts_with("added-46:")
+            && line.contains("description=Some(\"Importing · 46 of 150 songs added\")")),
+        "the counts an announcement leaves out are not read out with it: {lines:?}"
     );
 }
 

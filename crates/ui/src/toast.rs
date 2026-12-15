@@ -9,6 +9,7 @@ use gpui::{
     Window, div, px, svg,
 };
 
+use crate::announcement::Announcement;
 use crate::arrow_ring::ArrowRing;
 use crate::button::Button;
 use crate::metrics::Text;
@@ -266,12 +267,12 @@ impl RenderOnce for Toast {
         let theme = *cx.theme();
         let pad = theme.metrics.pad * 2;
         let overrides = std::mem::take(base.style());
-        // The card reads as one status named for all it says, the message, the detail under it
-        // and the percentage beside a progress ring, since the text runs inside carry no nodes
-        // of their own and UI Automation reads a status by its name alone.
+        // Screen readers announce the message and the detail under it as the card appears and
+        // whenever they change. The percentage beside a progress ring is read out with them but
+        // not announced, so a download does not speak at every step.
         let percent =
             progress.map(|done| i18n::t!("unit-percent", value = (done * 100.).floor() as usize));
-        let name = spoken_name(&message, detail.as_deref(), percent.as_deref());
+        let said = spoken_name(&message, detail.as_deref());
 
         let buttons = cancel.is_some() || action.is_some();
         let contents_key = contents_key(
@@ -333,7 +334,9 @@ impl RenderOnce for Toast {
             (None, false, None) => None,
         };
 
-        let text = div()
+        let text = Announcement::new((id.clone(), "said"), said)
+            .when_some(percent, Announcement::detail)
+            .when(urgent, Announcement::urgent)
             .flex()
             .flex_col()
             .flex_1()
@@ -478,14 +481,10 @@ impl RenderOnce for Toast {
             None => div().w_full().child(body),
         };
 
+        // The card is a status that holds what is announced and the buttons beside it, and has
+        // no name of its own, which would only repeat the message.
         let mut toast = base
             .role(gpui::accesskit::Role::Status)
-            .aria_label(name)
-            // a live region is announced when it appears and whenever its name changes
-            .aria_live(match urgent {
-                true => gpui::Live::Assertive,
-                false => gpui::Live::Polite,
-            })
             .w_full()
             .overflow_hidden()
             .rounded(corners(theme.radius))
@@ -534,10 +533,10 @@ fn with_name_emphasised(
         .into_any_element()
 }
 
-/// What a screen reader hears for a toast: its message, then its detail and percentage when it
-/// has them, joined the way the app's other composite names are.
-fn spoken_name(message: &str, detail: Option<&str>, percent: Option<&str>) -> SharedString {
-    [Some(message), detail, percent]
+/// What a screen reader announces for a toast: its message, then its detail when it has one,
+/// joined the way the app's other composite names are.
+fn spoken_name(message: &str, detail: Option<&str>) -> SharedString {
+    [Some(message), detail]
         .into_iter()
         .flatten()
         .filter(|part| !part.is_empty())
@@ -565,24 +564,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_toast_is_named_for_its_message_and_everything_under_it() {
+    fn a_toast_announces_its_message_and_the_detail_under_it() {
         assert_eq!(
-            spoken_name("Playlist saved", None, None).as_ref(),
+            spoken_name("Playlist saved", None).as_ref(),
             "Playlist saved"
         );
         assert_eq!(
             spoken_name(
                 "Playlist imported",
                 Some("179 songs added · 3 repeats kept once"),
-                None
             )
             .as_ref(),
             "Playlist imported, 179 songs added · 3 repeats kept once"
         );
-        assert_eq!(
-            spoken_name("Downloading", Some("2 songs"), Some("40%")).as_ref(),
-            "Downloading, 2 songs, 40%"
-        );
-        assert_eq!(spoken_name("Saved", Some(""), None).as_ref(), "Saved");
+        assert_eq!(spoken_name("Saved", Some("")).as_ref(), "Saved");
     }
 }

@@ -2,11 +2,11 @@
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{App, Div, Live, SharedString, StyleRefinement, Window, div};
+use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::ItemId;
 use state::{ImportProgress, Musicat};
-use ui::{ActiveTheme as _, ArrowRing, Button, Text};
+use ui::{ActiveTheme as _, Announcement, ArrowRing, Button, Text};
 
 /// The quiet line an importing playlist carries, "Importing · 120 of 250 songs added", with Stop import.
 /// It draws nothing while no import fills `playlist`.
@@ -87,15 +87,8 @@ impl RenderOnce for ImportLine {
         let theme = cx.theme();
         let text = stage.text(compact);
         // a row or a page holds one line, so ids of its own are unique among its siblings
-        // A screen reader announces the line when its name changes, so the name says only where
-        // the import stands and the counts go in the description, heard when it is read out.
         base.id("import-progress")
             .role(Role::Status)
-            .aria_live(Live::Polite)
-            .aria_label(stage.announced())
-            .when(stage.counts(), |line| {
-                line.aria_description(stage.text(false))
-            })
             .flex()
             .items_center()
             .gap_2()
@@ -108,8 +101,12 @@ impl RenderOnce for ImportLine {
                 )
             })
             // a narrow row cuts the line short with an ellipsis rather than wrapping it
+            // A screen reader announces the line as it appears and whenever where the import
+            // stands changes. The counts are read out with it but not announced, so a song added
+            // says nothing.
             .child(
-                div()
+                Announcement::new("import-progress-said", stage.announced())
+                    .when(stage.counts(), |said| said.detail(stage.text(false)))
                     .flex_1()
                     .min_w_0()
                     .truncate()
