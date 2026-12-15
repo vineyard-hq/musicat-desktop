@@ -366,6 +366,7 @@ releases-incomplete = Some artists' releases could not be loaded.
 # playlist import progress
 playlist-importing = Importing · { $count } of { $total } songs added
 playlist-importing-reading = Importing · reading the list
+playlist-importing-adding = Importing songs
 playlist-importing-paused = Import paused · trying again soon
 playlist-importing-short = Importing · { $count } of { $total }
 playlist-importing-reading-short = Importing · reading

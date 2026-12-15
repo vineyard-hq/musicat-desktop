@@ -2,7 +2,7 @@
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
+use gpui::{App, Div, Live, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::ItemId;
 use state::{ImportProgress, Musicat};
@@ -85,12 +85,17 @@ impl RenderOnce for ImportLine {
         };
         let stage = Stage::of(progress, imports.read(cx).queued(&playlist));
         let theme = cx.theme();
-        let spoken = stage.text(false);
         let text = stage.text(compact);
         // a row or a page holds one line, so ids of its own are unique among its siblings
+        // A screen reader announces the line when its name changes, so the name says only where
+        // the import stands and the counts go in the description, heard when it is read out.
         base.id("import-progress")
             .role(Role::Status)
-            .aria_label(spoken)
+            .aria_live(Live::Polite)
+            .aria_label(stage.announced())
+            .when(stage.counts(), |line| {
+                line.aria_description(stage.text(false))
+            })
             .flex()
             .items_center()
             .gap_2()
@@ -163,6 +168,20 @@ impl Stage {
         }
     }
 
+    /// What a screen reader announces as the line changes: where the import stands, with no
+    /// counts, so a song added says nothing new and only a change of stage is heard.
+    fn announced(self) -> SharedString {
+        match self {
+            Self::Adding { .. } => t!("playlist-importing-adding"),
+            stage => stage.text(false),
+        }
+    }
+
+    /// Whether the line gives numbers that `announced` leaves out.
+    fn counts(self) -> bool {
+        matches!(self, Self::Adding { .. })
+    }
+
     /// What the line says, in the short form a tile has room for when `short` is set.
     fn text(self, short: bool) -> SharedString {
         match (self, short) {
@@ -222,6 +241,15 @@ mod tests {
     #[test]
     fn a_list_still_being_read_gives_no_numbers() {
         assert_eq!(Stage::of(progress(0, 0, false), false), Stage::Reading);
+    }
+
+    #[test]
+    fn a_song_added_announces_nothing_new_while_a_change_of_stage_does() {
+        let adding = |added| Stage::Adding { added, total: 150 };
+        assert_eq!(adding(45).announced(), adding(46).announced());
+        assert_ne!(adding(45).announced(), Stage::Paused.announced());
+        assert_ne!(Stage::Reading.announced(), adding(0).announced());
+        assert!(adding(45).counts() && !Stage::Reading.counts());
     }
 
     #[test]

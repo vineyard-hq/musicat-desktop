@@ -72,6 +72,7 @@ pub struct Toast {
     open: Option<Open>,
     measure: Option<Measure>,
     inert: bool,
+    urgent: bool,
 }
 
 impl Toast {
@@ -99,6 +100,7 @@ impl Toast {
             open: None,
             measure: None,
             inert: false,
+            urgent: false,
         }
     }
 
@@ -186,6 +188,13 @@ impl Toast {
         self
     }
 
+    /// Has a screen reader announce the card at once, interrupting what it is saying, rather
+    /// than once the listener pauses. Only for a failure the listener has to hear about.
+    pub fn urgent(mut self) -> Self {
+        self.urgent = true;
+        self
+    }
+
     /// How much of the contents show, from 0 to 1, while the card itself stays. A card stacked
     /// behind another hides its contents.
     pub fn contents(mut self, shown: f32) -> Self {
@@ -251,6 +260,7 @@ impl RenderOnce for Toast {
             open,
             measure,
             inert,
+            urgent,
         } = self;
 
         let theme = *cx.theme();
@@ -471,6 +481,11 @@ impl RenderOnce for Toast {
         let mut toast = base
             .role(gpui::accesskit::Role::Status)
             .aria_label(name)
+            // a live region is announced when it appears and whenever its name changes
+            .aria_live(match urgent {
+                true => gpui::Live::Assertive,
+                false => gpui::Live::Polite,
+            })
             .w_full()
             .overflow_hidden()
             .rounded(corners(theme.radius))

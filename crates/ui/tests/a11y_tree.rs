@@ -64,7 +64,7 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 _ => node.label(),
             };
             format!(
-                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={} expand={} collapse={}",
+                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={} expand={} collapse={} live={:?}",
                 node.description(),
                 node.supports_action(Action::Click),
                 node.supports_action(Action::Focus),
@@ -78,6 +78,7 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 node.supports_action(Action::Increment) && node.supports_action(Action::Decrement),
                 node.supports_action(Action::Expand),
                 node.supports_action(Action::Collapse),
+                node.live(),
             )
         }
     }
@@ -340,6 +341,41 @@ async fn toast_announces_status_with_message(cx: &mut TestAppContext) {
     assert!(
         lines.iter().any(|line| line.contains("Playlist saved")),
         "toast exposes no accessible name for its message, screen readers announce nothing: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn toast_is_announced_politely_and_a_failure_at_once(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let saved = Toast::new("saved", "Playlist saved")
+            .render(window, cx)
+            .into_element();
+        let failed = Toast::new("failed", "Could not save the playlist")
+            .urgent()
+            .render(window, cx)
+            .into_element();
+        format!(
+            "{}\n{}",
+            snapshot("toast-polite", &saved),
+            snapshot("toast-urgent", &failed)
+        )
+    });
+    let lines = rendered(&lines, "toast-live");
+    // Windows raises a live region event only for a node marked live, so without it a toast
+    // appears in silence
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("toast-polite: role=Status")
+                && line.contains("live=Some(Polite)")),
+        "a toast is no live region, screen readers do not announce it: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("toast-urgent: role=Status")
+                && line.contains("live=Some(Assertive)")),
+        "an urgent toast waits its turn like any other: {lines:?}"
     );
 }
 
