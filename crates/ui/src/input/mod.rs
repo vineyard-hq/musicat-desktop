@@ -10,6 +10,9 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 mod element;
+mod history;
+
+use history::{History, Snapshot};
 
 actions!(
     input,
@@ -37,6 +40,8 @@ actions!(
         Dismiss,
         Cut,
         Copy,
+        UndoEdit,
+        RedoEdit,
         Space,
         ShowCharacterPalette
     ]
@@ -237,53 +242,89 @@ fn next_boundary(text: &str, offset: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-fn previous_word(text: &str, offset: usize) -> usize {
-    let head = text[..clamp_offset(text, offset)].trim_end();
-    head.char_indices()
-        .rev()
-        .find(|(_, character)| character.is_whitespace())
-        .map(|(index, character)| index + character.len_utf8())
-        .unwrap_or(0)
+/// What a stretch of text between two word boundaries holds, which decides where word motion
+/// stops.
+#[derive(Clone, Copy, PartialEq)]
+enum Piece {
+    Word,
+    Space,
+    Punctuation,
 }
 
+impl Piece {
+    fn of(segment: &str) -> Self {
+        match (
+            segment.chars().any(char::is_alphanumeric),
+            segment.chars().all(char::is_whitespace),
+        ) {
+            (true, _) => Self::Word,
+            (false, true) => Self::Space,
+            (false, false) => Self::Punctuation,
+        }
+    }
+}
+
+/// The stretches of `text` between its Unicode word boundaries, by their byte range.
+fn pieces(text: &str) -> impl DoubleEndedIterator<Item = (Range<usize>, Piece)> + '_ {
+    text.split_word_bound_indices()
+        .map(|(start, segment)| (start..start + segment.len(), Piece::of(segment)))
+}
+
+/// Where word motion towards the start stops: past any spaces, at the start of the word before
+/// the caret, or of the run of punctuation before it.
+fn previous_word(text: &str, offset: usize) -> usize {
+    let offset = clamp_offset(text, offset);
+    let mut stop = offset;
+    let mut kind = None;
+    for (range, piece) in pieces(text).rev().filter(|(range, _)| range.start < offset) {
+        match (kind, piece) {
+            (None, Piece::Space) => {}
+            (None, piece) => kind = Some(piece),
+            (Some(Piece::Punctuation), Piece::Punctuation) => {}
+            (Some(_), _) => break,
+        }
+        stop = range.start;
+    }
+    stop
+}
+
+/// Where word motion towards the end stops: past any spaces, at the end of the word after the
+/// caret, or of the run of punctuation after it.
 fn next_word(text: &str, offset: usize) -> usize {
     let offset = clamp_offset(text, offset);
-    let tail = &text[offset..];
-    let skipped = tail.len() - tail.trim_start().len();
-    let word = &tail[skipped..];
-    let end = word
-        .char_indices()
-        .find(|(_, character)| character.is_whitespace())
-        .map(|(index, _)| index)
-        .unwrap_or(word.len());
-    offset + skipped + end
+    let mut stop = offset;
+    let mut kind = None;
+    for (range, piece) in pieces(text).filter(|(range, _)| range.end > offset) {
+        match (kind, piece) {
+            (None, Piece::Space) => {}
+            (None, piece) => kind = Some(piece),
+            (Some(Piece::Punctuation), Piece::Punctuation) => {}
+            (Some(_), _) => break,
+        }
+        stop = range.end;
+    }
+    stop
 }
 
+/// The word, run of spaces or punctuation mark a double click at `offset` selects. Between a word
+/// and a space the word wins.
 fn word_at(text: &str, offset: usize) -> Range<usize> {
     let offset = clamp_offset(text, offset);
-    let after = text[offset..].chars().next();
-    let before = text[..offset].chars().next_back();
-    let Some(anchor) = after
-        .filter(|character| !character.is_whitespace())
+    let after = pieces(text).find(|(range, _)| range.contains(&offset));
+    let before = pieces(text).find(|(range, _)| range.start < offset && offset <= range.end);
+    after
+        .clone()
+        .filter(|(_, piece)| *piece != Piece::Space)
         .or(before)
         .or(after)
-    else {
-        return offset..offset;
-    };
+        .map_or(offset..offset, |(range, _)| range)
+}
 
-    let space = anchor.is_whitespace();
-    let start = text[..offset]
-        .char_indices()
-        .rev()
-        .find(|(_, character)| character.is_whitespace() != space)
-        .map(|(index, character)| index + character.len_utf8())
-        .unwrap_or(0);
-    let end = text[offset..]
-        .char_indices()
-        .find(|(_, character)| character.is_whitespace() != space)
-        .map(|(index, _)| offset + index)
-        .unwrap_or(text.len());
-    start..end
+/// The text of `range` a copy or cut may put on a clipboard: none for an empty selection or for a
+/// masked field, whose text never leaves it.
+fn shareable(content: &str, range: &Range<usize>, masked: bool) -> Option<String> {
+    let range = clamp_range(content, range);
+    (!masked && !range.is_empty()).then(|| content[range].to_owned())
 }
 
 fn offset_from_utf16(text: &str, offset: usize) -> usize {
@@ -361,6 +402,12 @@ pub struct Input {
     pressed_out: bool,
     /// When the focus ring last came or went, so the render can fade it between the two.
     ring: crate::motion::Movement,
+    /// The edits undo and redo step through.
+    history: History,
+    /// What the field held before the input method began the composition still under way, so the
+    /// whole composition undoes as one edit. A delete that selects what it removes leaves the
+    /// state before that selection here too.
+    composing: Option<Snapshot>,
 }
 
 impl Input {
@@ -392,6 +439,8 @@ impl Input {
             context_menu: None,
             pressed_out: false,
             ring: crate::motion::Movement::new(false),
+            history: History::default(),
+            composing: None,
         }
     }
 
@@ -517,11 +566,15 @@ impl Input {
         }
     }
 
+    /// Replaces the text from outside the field, with the caret at its end. The edit history is
+    /// forgotten, so an undo never brings back text from before the replacement.
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
+        self.composing = None;
+        self.history.clear();
         cx.notify();
     }
 
@@ -529,15 +582,89 @@ impl Input {
         window.focus(&self.focus_handle, cx);
     }
 
+    /// Empties the field from its clear button, as an edit undo can take back.
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_text("", cx);
+        self.marked_range = None;
+        self.edit_from_here();
+        self.selected_range = 0..self.content.len();
+        self.replace_text_in_range(None, "", window, cx);
         self.focus(window, cx);
+    }
+
+    /// Makes the next edit undo to the caret and selection as they stand now, for an edit that
+    /// first selects what it removes.
+    fn edit_from_here(&mut self) {
+        if self.composing.is_none() {
+            self.composing = Some(self.snapshot());
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    fn restore(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        self.content = snapshot.content;
+        self.selected_range = clamp_range(&self.content, &snapshot.selected_range);
+        self.selection_reversed = snapshot.selection_reversed;
+        self.composing = None;
+        // a selection an undo brings back is not offered as the primary selection again
+        cx.notify();
+    }
+
+    /// Takes back the last edit. Nothing happens while the input method is composing.
+    fn undo_edit(&mut self, _: &UndoEdit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
+        if let Some(previous) = self.history.undo(self.snapshot()) {
+            self.restore(previous, cx);
+        }
+    }
+
+    /// Puts back the last edit undo took back.
+    fn redo_edit(&mut self, _: &RedoEdit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
+        if let Some(next) = self.history.redo(self.snapshot()) {
+            self.restore(next, cx);
+        }
     }
 
     fn cursor(&self) -> usize {
         match self.selection_reversed {
             true => self.selected_range.start,
             false => self.selected_range.end,
+        }
+    }
+
+    /// The motion to the word before the caret. A masked field is one word throughout, so where
+    /// its hidden text has spaces or punctuation never shows in where the caret stops.
+    fn word_back(&self) -> Motion {
+        match self.masked {
+            true => |_, _| 0,
+            false => previous_word,
+        }
+    }
+
+    /// The motion past the word after the caret, or to the end of a masked field.
+    fn word_forward(&self) -> Motion {
+        match self.masked {
+            true => |text, _| text.len(),
+            false => next_word,
+        }
+    }
+
+    /// The word a double click at `offset` selects, or everything in a masked field.
+    fn word(&self, offset: usize) -> Range<usize> {
+        match self.masked {
+            true => 0..self.content.len(),
+            false => word_at(&self.content, offset),
         }
     }
 
@@ -556,6 +683,7 @@ impl Input {
 
     fn erase(&mut self, motion: Motion, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
+            self.edit_from_here();
             self.extend(motion, cx);
         }
         self.replace_text_in_range(None, "", window, cx);
@@ -611,15 +739,15 @@ impl Input {
 
     fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
         match self.right_to_left() {
-            true => self.step(next_word, false, cx),
-            false => self.step(previous_word, true, cx),
+            true => self.step(self.word_forward(), false, cx),
+            false => self.step(self.word_back(), true, cx),
         }
     }
 
     fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
         match self.right_to_left() {
-            true => self.step(previous_word, true, cx),
-            false => self.step(next_word, false, cx),
+            true => self.step(self.word_back(), true, cx),
+            false => self.step(self.word_forward(), false, cx),
         }
     }
 
@@ -641,16 +769,16 @@ impl Input {
 
     fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
         let motion: Motion = match self.right_to_left() {
-            true => next_word,
-            false => previous_word,
+            true => self.word_forward(),
+            false => self.word_back(),
         };
         self.extend(motion, cx);
     }
 
     fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
         let motion: Motion = match self.right_to_left() {
-            true => previous_word,
-            false => next_word,
+            true => self.word_back(),
+            false => self.word_forward(),
         };
         self.extend(motion, cx);
     }
@@ -703,11 +831,11 @@ impl Input {
     }
 
     fn backspace_word(&mut self, _: &BackspaceWord, window: &mut Window, cx: &mut Context<Self>) {
-        self.erase(previous_word, window, cx);
+        self.erase(self.word_back(), window, cx);
     }
 
     fn delete_word(&mut self, _: &DeleteWord, window: &mut Window, cx: &mut Context<Self>) {
-        self.erase(next_word, window, cx);
+        self.erase(self.word_forward(), window, cx);
     }
 
     /// Erases from the caret back to the start of the field (`cmd-backspace` on macOS).
@@ -725,12 +853,13 @@ impl Input {
         self.erase(|text, _| text.len(), window, cx);
     }
 
+    /// Puts the selected text on the clipboard, answering whether it did. A masked field never
+    /// gives its text away, so copy and cut do nothing there.
     fn write_selection(&self, cx: &mut Context<Self>) -> bool {
-        let range = clamp_range(&self.content, &self.selected_range);
-        if range.is_empty() {
+        let Some(text) = shareable(&self.content, &self.selected_range, self.masked) else {
             return false;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_owned()));
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
     }
 
@@ -769,7 +898,9 @@ impl Input {
 
     /// Inserts pasted `text` over the selection, on one line.
     fn insert_pasted(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.seal();
         self.replace_text_in_range(None, &single_line(text), window, cx);
+        self.history.seal();
     }
 
     fn show_character_palette(
@@ -782,14 +913,14 @@ impl Input {
     }
 
     fn select_word(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let word = word_at(&self.content, offset);
+        let word = self.word(offset);
         self.selected_word = Some(word.clone());
         self.move_to(word.start, cx);
         self.select_to(word.end, cx);
     }
 
     fn select_words(&mut self, anchor: Range<usize>, offset: usize, cx: &mut Context<Self>) {
-        let hovered = word_at(&self.content, offset);
+        let hovered = self.word(offset);
         self.selected_range = hovered.start.min(anchor.start)..hovered.end.max(anchor.end);
         self.selection_reversed = offset < anchor.start;
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -830,7 +961,7 @@ impl Input {
                 self.selected_word = None;
                 self.move_to(offset, cx);
             }
-            (2, _) => self.select_word(offset, cx),
+            (2, _) => self.select_word(self.character_for(event.position), cx),
             _ => {
                 self.selected_word = None;
                 self.select_all(&SelectAll, window, cx);
@@ -892,10 +1023,9 @@ impl Input {
         if !self.selecting {
             return;
         }
-        let offset = self.offset_for(event.position);
         match self.selected_word.clone() {
-            Some(anchor) => self.select_words(anchor, offset, cx),
-            None => self.select_to(offset, cx),
+            Some(anchor) => self.select_words(anchor, self.character_for(event.position), cx),
+            None => self.select_to(self.offset_for(event.position), cx),
         }
     }
 
@@ -904,14 +1034,29 @@ impl Input {
         self.selected_word = None;
     }
 
+    /// The caret position nearest to `position`.
     fn offset_for(&self, position: Point<Pixels>) -> usize {
+        self.offset_at(position, false)
+    }
+
+    /// Where the character under `position` starts, so a double click picks the word it landed
+    /// on rather than the one past the nearest caret position.
+    fn character_for(&self, position: Point<Pixels>) -> usize {
+        self.offset_at(position, true)
+    }
+
+    fn offset_at(&self, position: Point<Pixels>, under: bool) -> usize {
         let Some((bounds, line)) = self.last_bounds.as_ref().zip(self.last_layout.as_ref()) else {
             return 0;
         };
         if position.x < bounds.left() {
             return 0;
         }
-        let offset = line.closest_index_for_x(position.x - bounds.left());
+        let x = position.x - bounds.left();
+        let offset = under
+            .then(|| line.index_for_x(x))
+            .flatten()
+            .unwrap_or_else(|| line.closest_index_for_x(x));
         match self.masked && !self.content.is_empty() {
             true => content_at(&self.content, offset),
             false => clamp_offset(&self.content, offset),
@@ -919,6 +1064,7 @@ impl Input {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.history.seal();
         let offset = clamp_offset(&self.content, offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
@@ -926,6 +1072,7 @@ impl Input {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.history.seal();
         let offset = clamp_offset(&self.content, offset);
         match self.selection_reversed {
             true => self.selected_range.start = offset,
@@ -944,11 +1091,10 @@ impl Input {
     /// apps. A masked field never offers its text.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn publish_selection(&self, cx: &mut Context<Self>) {
-        let range = clamp_range(&self.content, &self.selected_range);
-        if self.masked || range.is_empty() {
+        let Some(text) = shareable(&self.content, &self.selected_range, self.masked) else {
             return;
-        }
-        cx.write_to_primary(ClipboardItem::new_string(self.content[range].to_owned()));
+        };
+        cx.write_to_primary(ClipboardItem::new_string(text));
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -1014,6 +1160,12 @@ impl EntityInputHandler for Input {
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
         self.marked_range = None;
+        // An input method can end a composition by keeping the marked text as it stands.
+        if let Some(before) = self.composing.take()
+            && before.content != self.content
+        {
+            self.history.record(before, None);
+        }
     }
 
     fn replace_text_in_range(
@@ -1023,6 +1175,7 @@ impl EntityInputHandler for Input {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let before = self.composing.take().unwrap_or_else(|| self.snapshot());
         let range = self.edited_range(range_utf16.as_ref());
         self.splice(&range, text);
 
@@ -1030,6 +1183,10 @@ impl EntityInputHandler for Input {
         self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range.take();
+        if before.content != self.content {
+            let typed = (range.is_empty() && !text.is_empty()).then_some(caret);
+            self.history.record(before, typed);
+        }
         cx.notify();
     }
 
@@ -1041,6 +1198,11 @@ impl EntityInputHandler for Input {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.marked_range.is_none() && self.composing.is_none() {
+            // a composition the input method later drops must not leave the typing run open
+            self.history.seal();
+            self.composing = Some(self.snapshot());
+        }
         let range = self.edited_range(range_utf16.as_ref());
         self.splice(&range, text);
 
@@ -1054,6 +1216,13 @@ impl EntityInputHandler for Input {
             .unwrap_or(caret..caret);
         self.selected_range = clamp_range(&self.content, &selected);
         self.selection_reversed = false;
+        // A composition emptied to nothing is over, so whatever it changed is one edit.
+        if self.marked_range.is_none()
+            && let Some(before) = self.composing.take()
+            && before.content != self.content
+        {
+            self.history.record(before, None);
+        }
         cx.notify();
     }
 
@@ -1164,6 +1333,42 @@ mod tests {
         assert_eq!(next_word("hello   world", 5), 13);
         assert_eq!(next_word("hello world", 99), 11);
         assert_eq!(next_word(MULTI, 0), 6);
+    }
+
+    #[test]
+    fn stops_words_at_punctuation() {
+        let title = "AC/DC - Live";
+        assert_eq!(previous_word(title, 12), 8);
+        assert_eq!(previous_word(title, 8), 6);
+        assert_eq!(previous_word(title, 6), 3);
+        assert_eq!(previous_word(title, 3), 2);
+        assert_eq!(previous_word(title, 2), 0);
+        assert_eq!(next_word(title, 0), 2);
+        assert_eq!(next_word(title, 5), 7);
+        assert_eq!(previous_word("wait...", 7), 4);
+        assert_eq!(previous_word("don't", 5), 0);
+    }
+
+    #[test]
+    fn double_click_selects_one_word() {
+        let title = "AC/DC - Live";
+        assert_eq!(word_at(title, 1), 0..2);
+        assert_eq!(word_at(title, 2), 2..3);
+        assert_eq!(word_at(title, 5), 3..5);
+        assert_eq!(word_at(title, 6), 6..7);
+        assert_eq!(word_at("a  b", 2), 1..3);
+        assert_eq!(word_at("hello world", 5), 0..5);
+        assert_eq!(word_at("", 0), 0..0);
+    }
+
+    #[test]
+    fn masked_text_never_reaches_a_clipboard() {
+        assert_eq!(shareable("secret", &(0..6), true), None);
+        assert_eq!(
+            shareable("secret", &(0..6), false).as_deref(),
+            Some("secret")
+        );
+        assert_eq!(shareable("secret", &(3..3), false), None);
     }
 
     #[test]

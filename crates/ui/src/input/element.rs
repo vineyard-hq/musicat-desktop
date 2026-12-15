@@ -313,6 +313,8 @@ impl Render for Input {
             inset: false,
         });
         let empty = self.selected_range.is_empty();
+        // A masked field never gives its text away, so it offers no cut or copy.
+        let unshareable = empty || self.masked;
         let context_menu = self.context_menu.map(|position| {
             let paste = cx
                 .read_from_clipboard()
@@ -324,7 +326,7 @@ impl Render for Input {
                     .item(
                         MenuItem::new("cut", t!("common-cut"))
                             .icon("icons/scissors.svg")
-                            .when(empty, MenuItem::disabled)
+                            .when(unshareable, MenuItem::disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cut(&Cut, window, cx);
                                 this.context_menu = None;
@@ -334,7 +336,7 @@ impl Render for Input {
                     .item(
                         MenuItem::new("copy", t!("common-copy"))
                             .icon("icons/copy.svg")
-                            .when(empty, MenuItem::disabled)
+                            .when(unshareable, MenuItem::disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.copy(&Copy, window, cx);
                                 this.context_menu = None;
@@ -441,6 +443,8 @@ impl Render for Input {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::undo_edit))
+            .on_action(cx.listener(Self::redo_edit))
             .on_action(cx.listener(Self::show_character_palette))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))

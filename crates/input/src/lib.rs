@@ -4,10 +4,10 @@ use gpui::{App, KeyBinding, actions};
 use ui::{
     Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
     DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left, MENU_CONTEXT,
-    MoveRowDown, MoveRowUp, NextField, PageDown, PageUp, Paste, PreviousField, Remove, Right,
-    SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft,
+    MoveRowDown, MoveRowUp, NextField, PageDown, PageUp, Paste, PreviousField, RedoEdit, Remove,
+    Right, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft,
     SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette,
-    Space, Submit, TABLE_CONTEXT, WordLeft, WordRight,
+    Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
 };
 
 mod shortcuts;
@@ -113,7 +113,7 @@ fn browsing() -> String {
 }
 
 /// The fixed bindings every platform gets: quitting, equalizer undo, lists, menus, search, forms
-/// and text editing. Both `cmd-` and `ctrl-` are registered for each shortcut.
+/// and text editing, undo included. Both `cmd-` and `ctrl-` are registered for each shortcut.
 fn shared() -> Vec<KeyBinding> {
     let editing = Some(INPUT_CONTEXT);
     let away_from_text = format!("{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT}");
@@ -228,6 +228,11 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-c", Copy, editing),
         KeyBinding::new("cmd-x", Cut, editing),
         KeyBinding::new("ctrl-x", Cut, editing),
+        KeyBinding::new("cmd-z", UndoEdit, editing),
+        KeyBinding::new("ctrl-z", UndoEdit, editing),
+        KeyBinding::new("shift-cmd-z", RedoEdit, editing),
+        KeyBinding::new("shift-ctrl-z", RedoEdit, editing),
+        KeyBinding::new("ctrl-y", RedoEdit, editing),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, editing),
         KeyBinding::new("space", Space, editing),
         KeyBinding::new("escape", Dismiss, editing),
