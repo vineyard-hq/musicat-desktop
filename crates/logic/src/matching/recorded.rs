@@ -15,6 +15,9 @@ use super::catalog::{Candidate, Endpoint, Request, Upload};
 const SONG: &str = "MUSIC_VIDEO_TYPE_ATV";
 /// YouTube Music's `musicVideoType` of a music video the artist's label published.
 const OFFICIAL_VIDEO: &str = "MUSIC_VIDEO_TYPE_OMV";
+/// The kind the recorder gives a row of an album's track list that is still a video once the
+/// production read path has swapped every video it could for the song it matches.
+pub const ALBUM_VIDEO: &str = "video";
 
 /// One request and the full first page the catalog answered it with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,6 +53,9 @@ pub struct Song {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
+    /// Whether the catalog said the row cannot be played here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unplayable: bool,
 }
 
 /// An album an album search found.
@@ -170,10 +176,12 @@ impl Recorded {
 
 impl Song {
     /// The candidate this song is when `endpoint` listed it. A songs search or an album's track
-    /// list gives songs unless the listing says otherwise; a video search gives videos.
+    /// list gives songs unless the listing says otherwise; a video search gives videos. A video
+    /// an album lists as one of its tracks is an official video, which is never confident.
     pub fn candidate(&self, endpoint: Endpoint, official: bool) -> Candidate {
         let upload = match (endpoint, self.kind.as_deref()) {
             (Endpoint::SoundCloud, _) => Upload::SoundCloud,
+            (Endpoint::AlbumTracks, Some(ALBUM_VIDEO)) => Upload::OfficialVideo,
             (_, Some(SONG)) => Upload::Song,
             (_, Some(OFFICIAL_VIDEO)) if official => Upload::OfficialVideo,
             (Endpoint::Songs | Endpoint::AlbumTracks, None) => Upload::Song,
@@ -186,7 +194,7 @@ impl Song {
         let mut track = Track {
             id: Some(id),
             name: self.title.clone(),
-            playable: true,
+            playable: !self.unplayable,
             artists: self.artists.join(", ").into(),
             artist_refs: self
                 .artists
@@ -235,6 +243,7 @@ mod tests {
             explicit: false,
             kind: kind.map(str::to_owned),
             isrc: None,
+            unplayable: false,
         }
     }
 
@@ -257,5 +266,10 @@ mod tests {
             Upload::FanVideo
         );
         assert_eq!(upload(Endpoint::Videos, Some(SONG), false), Upload::Song);
+        // an album row still a video after the swap is never taken for the album's song
+        assert_eq!(
+            upload(Endpoint::AlbumTracks, Some(ALBUM_VIDEO), false),
+            Upload::OfficialVideo
+        );
     }
 }

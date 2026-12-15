@@ -6,13 +6,20 @@
 //! and appends each answer to the answers file as metadata only. An answer already there is not
 //! asked again, so an interrupted run resumes. `MODE=measure` runs the real ladder with the
 //! default policy against the live catalogs, in a shuffled order, and prints the requests each
-//! recording took and the wall time after 50 and after 250 recordings. `MODE=trim` reads the
+//! recording took and the wall time after 50 and after 250 recordings. `MODE=albums` asks every
+//! album track list already in the answers file again and rewrites it in place, keeping the
+//! other answers. `MODE=trim` reads the
 //! answers file named by `RAW` and writes the committed fixtures to `ANSWERS`, keeping every
 //! answer but leaving out the candidates whose title no entry asking for them could accept, as
 //! judged with a far looser title test than the matcher's, and the fields nothing reads.
 //!
 //! Both read the YouTube Music catalog as a guest and SoundCloud as a guest, with no account,
 //! at most `RATE` requests a second (4 by default), and back off when throttled.
+//!
+//! An album's track list is read the way the production provider reads it: the album page,
+//! then every video row swapped for the catalog song it matches (`swap_playable`, one row at a
+//! time so the pace holds), keeping that song's id and length. A row still a video after the
+//! swap is recorded with the kind `video`, and every row keeps whether it can be played.
 //!
 //! ```sh
 //! cargo run -p probe --example match_bench
@@ -34,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
-use logic::matching::recorded::{Entry, Recorded, Release, Song};
+use logic::matching::recorded::{ALBUM_VIDEO, Entry, Recorded, Release, Song};
 use logic::matching::{
     Candidate, Catalog, Endpoint, Import, Lookup, Memory, Outcome, Policy, Request, RequestKey,
     TitleMatch, Verdict, every_search, observe,
@@ -57,7 +64,7 @@ const VIDEO_TYPE: &[&str] = &[
 
 /// The live catalogs, asked one request at a time at a polite pace.
 struct Live {
-    youtube: YtMusic,
+    youtube: Arc<YtMusic>,
     soundcloud: Option<Arc<dyn GuestCatalog>>,
     next: Mutex<Instant>,
     gap: Duration,
@@ -93,7 +100,7 @@ async fn main() -> Result<()> {
         entries.truncate(limit);
     }
     let live = Live {
-        youtube: YtMusic::anonymous(),
+        youtube: Arc::new(YtMusic::anonymous()),
         soundcloud: (std::env::var("SOUNDCLOUD").as_deref() != Ok("0")).then(soundcloud::guest),
         next: Mutex::new(Instant::now()),
         gap: Duration::from_secs_f64(1.0 / rate),
@@ -107,6 +114,7 @@ async fn main() -> Result<()> {
     let started = Instant::now();
     match std::env::var("MODE").as_deref() {
         Ok("measure") => measure(&live, entries).await?,
+        Ok("albums") => albums(&live, &answers).await?,
         _ => record(&live, &entries, &answers).await?,
     }
     eprintln!(
@@ -170,6 +178,33 @@ async fn record(live: &Live, entries: &[Entry], answers: &PathBuf) -> Result<()>
         );
     }
     Ok(())
+}
+
+/// Asks every album track list in `answers` again and rewrites the file with the new answers in
+/// their places.
+async fn albums(live: &Live, answers: &PathBuf) -> Result<()> {
+    let text = fs::read_to_string(answers).context("cannot read the answers")?;
+    let mut lines = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let recorded: Recorded = serde_json::from_str(line).context("cannot read an answer")?;
+        if recorded.endpoint != Endpoint::AlbumTracks {
+            lines.push(line.to_owned());
+            continue;
+        }
+        let fresh = live.ask(&recorded.request()).await?;
+        lines.push(serde_json::to_string(&fresh)?);
+        eprintln!(
+            "{:<20} {} rows, {} still videos",
+            recorded.query,
+            fresh.songs.len(),
+            fresh
+                .songs
+                .iter()
+                .filter(|song| song.kind.as_deref() == Some(ALBUM_VIDEO))
+                .count()
+        );
+    }
+    fs::write(answers, lines.join("\n") + "\n").context("cannot write the answers")
 }
 
 /// Runs the ladder live over `entries` in a shuffled order, as one import.
@@ -361,17 +396,29 @@ impl Live {
                 self.youtube_sent.fetch_add(1, Ordering::Relaxed);
                 let detail = self.youtube.album(&query).await?;
                 let name = detail.album.title.clone();
-                recorded.songs = detail
-                    .tracks
-                    .into_iter()
-                    .filter_map(|track| {
-                        let mut song = song(track, None)?;
-                        if song.album.is_empty() {
-                            song.album = name.clone();
+                for track in detail.tracks {
+                    // the production read path: each video swapped for the song it matches
+                    let track = match track.is_video() {
+                        true => {
+                            self.wait().await;
+                            self.youtube_sent.fetch_add(1, Ordering::Relaxed);
+                            let mut swapped = self.youtube.swap_playable(vec![track]).await;
+                            let Some(track) = swapped.pop() else {
+                                continue;
+                            };
+                            track
                         }
-                        Some(song)
-                    })
-                    .collect();
+                        false => track,
+                    };
+                    let kind = track.is_video().then(|| ALBUM_VIDEO.to_owned());
+                    let Some(mut song) = song(track, kind) else {
+                        continue;
+                    };
+                    if song.album.is_empty() {
+                        song.album = name.clone();
+                    }
+                    recorded.songs.push(song);
+                }
             }
             Request::SoundCloud(_) => {
                 let Some(guest) = &self.soundcloud else {
@@ -476,6 +523,7 @@ fn song(track: ytmusic::Track, kind: Option<String>) -> Option<Song> {
         explicit: track.explicit,
         kind,
         isrc: None,
+        unplayable: !track.available,
     })
 }
 
@@ -500,6 +548,7 @@ fn uploaded(track: Track) -> Option<Song> {
         explicit: track.explicit,
         kind: None,
         isrc: track.meta.isrc.clone(),
+        unplayable: !track.playable,
     })
 }
 
