@@ -14,10 +14,10 @@ COPYRIGHT = re.compile(r"^\s*(?:#\s*)?Copyright\b.*$", re.MULTILINE)
 
 PREAMBLE = """# Third-party licenses
 
-Sonora is licensed under the GNU General Public License v3.0 or later; the full
-text is in `COPYING`. The complete corresponding source is the tagged commit of
-<https://github.com/sonorahq/sonora> together with the dependency revisions
-pinned in `Cargo.lock`.
+Musicat, based on Sonora, is licensed under the GNU General Public License v3.0
+or later; the full text is in `COPYING`. The complete corresponding source is
+the tagged commit of <https://github.com/vineyard-hq/musicat-desktop> together
+with the dependency revisions pinned in `Cargo.lock`.
 
 The binary embeds:
 
@@ -34,11 +34,11 @@ The binary embeds:
 
 Several dependencies are covered by the Mozilla Public License 2.0 — notably the
 Symphonia decoders, `option-ext` and `priority-queue`. Symphonia is built from
-<https://github.com/sonorahq/Symphonia>, whose FLAC decoder is modified to read
+<https://github.com/vineyard-hq/symphonia-musicat>, whose FLAC decoder is modified to read
 32-bit stereo streams. The others are used unmodified, and their source is
 available from the upstream repositories linked below and from <https://crates.io>.
 
-Where a dependency offers a choice of licenses, Sonora relies on the permissive
+Where a dependency offers a choice of licenses, Musicat relies on the permissive
 option: Apache-2.0 for `self_cell`, MPL-2.0 for `priority-queue`.
 
 Each section lists the crates covered by that license and the copyright notices

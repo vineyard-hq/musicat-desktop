@@ -1,7 +1,9 @@
 //! Asking every lyrics source at once and putting what comes back in order.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::anyhow;
 use lyrics::romanize::{Romanizer, Scripts};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, TrackKey};
 use tokio::task::JoinSet;
@@ -9,6 +11,10 @@ use tokio::task::JoinSet;
 /// Hits sent to a lookup, with the provider that has now answered. Hits held from an earlier
 /// lookup come with no provider.
 pub type Reply = (Option<&'static str>, Vec<LyricsHit>);
+
+/// How long one source may take to search before the lookup counts it as failed. A failed
+/// source is not a reply, so its silence is never kept as a track with no lyrics.
+const SOURCE_TIME_LIMIT: Duration = Duration::from_secs(10);
 
 /// Where `source` stands in the user's priority. Sources missing from it come last.
 pub fn rank_in(priority: &[String], source: &str) -> usize {
@@ -107,8 +113,8 @@ pub struct Gathered {
 }
 
 /// Asks every provider at once and sends each one's name and hits for the queried track as
-/// they arrive. A provider that fails or is still looking sends its name with no hits, so the
-/// receiver knows it is done.
+/// they arrive. A provider that fails, runs past [`SOURCE_TIME_LIMIT`] or is still looking
+/// sends its name with no hits, so the receiver knows it is done.
 pub async fn gather(
     providers: Vec<Arc<dyn LyricsProvider>>,
     query: LyricsQuery,
@@ -120,9 +126,9 @@ pub async fn gather(
         tasks.spawn(async move {
             let name = provider.name();
             let mut pending = false;
-            let found = provider
-                .search(&query)
+            let found = tokio::time::timeout(SOURCE_TIME_LIMIT, provider.search(&query))
                 .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {SOURCE_TIME_LIMIT:?}")))
                 .inspect_err(|error| {
                     pending = error.downcast_ref::<music::LyricsPending>().is_some();
                     match pending {
@@ -273,6 +279,7 @@ mod tests {
         let only = sole(every, query.track.as_ref());
         let asked = allowed(enabled, only.as_deref(), |provider| provider.name());
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("a runtime");
         runtime.block_on(async {
@@ -351,6 +358,7 @@ mod tests {
         let found = Counted::owning("Found", "musicat", Answer::Sheet);
         let asked: Vec<Arc<dyn LyricsProvider>> = vec![looking, down, empty, found];
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("a runtime");
         let (gathered, sent) = runtime.block_on(async {

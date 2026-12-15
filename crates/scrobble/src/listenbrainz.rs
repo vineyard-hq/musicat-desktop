@@ -98,8 +98,13 @@ impl Service for ListenBrainz {
         for batch in plays.chunks(BATCH) {
             let mut identities = Vec::with_capacity(batch.len());
             for play in batch {
+                // One lookup can wait out several rate-limited turns, so it too stops at the
+                // deadline, and a lookup cut short counts as not identified.
                 let identity = match Instant::now() < deadline {
-                    true => musicbrainz::identify(play).await,
+                    true => tokio::time::timeout_at(deadline.into(), musicbrainz::identify(play))
+                        .await
+                        .ok()
+                        .flatten(),
                     false => musicbrainz::known(play),
                 };
                 identities.push(identity);
