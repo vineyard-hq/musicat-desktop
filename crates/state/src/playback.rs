@@ -2429,7 +2429,8 @@ impl Playback {
     /// Follows the setting that lets songs of outside services be asked for. Turned off, nothing
     /// new reaches the service: whatever the guest engine fetched or is fetching ahead is
     /// dropped, and so is a fetch of the current outside song. Never heard, that song is passed
-    /// over. Heard, it stays paused where it stood. A song already heard and fetched plays on, or
+    /// over. Heard, it stays paused where it stood, unless it is a preview, which ends and gives
+    /// the listener's own track back. A song already heard and fetched plays on, or
     /// stays paused, until it ends or the listener moves on.
     fn allow_outside(&mut self, allowed: bool, cx: &mut Context<Self>) {
         self.outside_allowed = allowed;
@@ -2466,11 +2467,15 @@ impl Playback {
             // The engine goes with its listener, as on an output rebuild, so an event it queued
             // for the fetch just stopped, such as a `Loading`, never lands on the held song.
             // Play loads it afresh through the switch, which turns that down with a toast.
-            (SwitchedOff::Hold, Some(_)) => {
+            (SwitchedOff::Hold, Some(track)) => {
                 self.play_request = None;
                 self.load = None;
                 self.outside_task = None;
                 retire(self.outside_engine.take().map(|engine| engine.player));
+                // a preview is never held: it ends, and the listener's own track comes back
+                if self.fail_preview(&track, "toast-track-outside-off", cx) {
+                    return;
+                }
                 let at = self.live_position();
                 self.hold(at, cx);
             }
