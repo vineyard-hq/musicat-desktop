@@ -44,6 +44,7 @@ pub use file::{FileFacts, FileFormat};
 pub use read::Problem;
 use read::Reach;
 pub use review::{Left, ReviewKey, Searched, Unresolved};
+use second_look::Looked;
 
 /// How many times in a row a job may fail for a reason other than a lost connection before it
 /// gives up.
@@ -220,6 +221,10 @@ struct Entry {
     alternatives: Vec<Candidate>,
     /// The matcher version that decided the entry, when the matcher did.
     matcher: Option<u32>,
+    /// The matcher version under which the entry's second look last ran to its end, when one
+    /// did. `original` then holds the source's fuller description, and a later match under the
+    /// same version does not look again.
+    looked: Option<u32>,
 }
 
 /// What a job's entries add up to.
@@ -1303,6 +1308,7 @@ impl Entry {
             doubts: Vec::new(),
             alternatives: Vec::new(),
             matcher: None,
+            looked: None,
         }
     }
 }
@@ -1626,11 +1632,13 @@ impl Writer {
 /// Decides every pending entry: a song of a service Musicat plays passes straight through, one
 /// its source cannot play has nothing to bring over, and every other goes to the matcher, which
 /// looks a few up at once and hands back their outcomes in source order. An entry it could not
-/// decide from the list alone waits for a second look once the rest are through, with the
-/// source's own details of the song and what the enrichment catalogs add. Each outcome is on
-/// disk before the next is taken, and songs are written as they are decided. A recording whose
-/// lookups failed stays pending and the job goes again later. Answers whether the listener
-/// stopped the job.
+/// decide from the list alone gets a second look in its place, with the source's own details of
+/// the song and what the enrichment catalogs add, so of two copies of a song the first is still
+/// the one kept. A recording looked at under this matcher before, in this import or an earlier
+/// one, is not looked at again. Each outcome is on disk before the next is taken, and songs are
+/// written as they are decided. A recording whose lookups failed stays pending and the job goes
+/// again later; once a source or a catalog of the second look is unreachable or refusing, every
+/// entry still wanting one waits with it. Answers whether the listener stopped the job.
 async fn matching(
     job: &mut Job,
     run: &Run,
@@ -1683,62 +1691,95 @@ async fn matching(
         let (database, scope) = (run.database.clone(), run.scope.clone());
         blocking(run, move || store::memory(&database, &scope)).await?
     };
+    // the recordings a second look under this matcher already reached, in any import
+    let looked_before = {
+        let (database, scope) = (run.database.clone(), run.scope.clone());
+        blocking(run, move || store::looked(&database, &scope, MATCHER)).await?
+    };
+    let looked: HashMap<u32, Option<u32>> = entries
+        .iter()
+        .filter(|entry| entry.outcome == EntryOutcome::Pending)
+        .map(|entry| (entry.position, entry.looked))
+        .collect();
     // the songs already going in, so a later entry landing on one is a repeat
     let mut taken = taken_by(entries, |id| key(run, id));
 
     // the matcher runs on tokio and hands each outcome over in order, at most a few ahead, with
-    // the source's fuller description of the song when a second look read one
+    // the source's fuller description of the song when a second look read one, and whether a
+    // second look ran to its end
     let (mut sender, mut outcomes) =
-        futures::channel::mpsc::channel::<(u32, Verdict, Option<SourceRecording>)>(IN_FLIGHT);
+        futures::channel::mpsc::channel::<(u32, Verdict, Option<SourceRecording>, bool)>(IN_FLIGHT);
     let stop = run.stop.clone();
     let (sources, enrichers) = (run.reach.sources.clone(), run.enrichers.clone());
     let matcher = run.io.spawn(async move {
         let mut memory = memory;
         memory.check_playable(catalog.as_ref()).await?;
         let import = Import::new(catalog.as_ref(), memory, Policy::default());
-        let mut undecided = Vec::new();
-        {
-            let mut matches = std::pin::pin!(import.matches(wanted, IN_FLIGHT));
-            while let Some((source, matched)) = matches.next().await {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let details = second_look::details_of(&sources, &source).is_some();
-                if let Verdict::Decided(outcome) = &matched.verdict
-                    && second_look::wanted(&source, outcome, details, !enrichers.is_empty())
-                {
-                    undecided.push((source, matched.verdict));
-                    continue;
-                }
-                let outcome = (source.position, matched.verdict, None);
-                if sender.send(outcome).await.is_err() {
-                    return Ok(());
-                }
-            }
-        }
-        // each entry is looked at once, one at a time, since the catalogs allow few requests
-        for (source, first) in undecided {
+        let mut matches = std::pin::pin!(import.matches(wanted, IN_FLIGHT));
+        // set once a source or a catalog of the second look is unreachable or refusing
+        let mut cut: Option<Lookup> = None;
+        while let Some((source, matched)) = matches.next().await {
             if stop.load(Ordering::Relaxed) {
-                break;
+                return Ok(());
             }
             let position = source.position;
-            let details = second_look::details_of(&sources, &source);
-            let (described, verdict) =
-                second_look::look(&import, source, first, details, &enrichers).await;
-            if sender.send((position, verdict, described)).await.is_err() {
-                break;
+            let before = looked.get(&position).copied().flatten();
+            let again = before != Some(MATCHER)
+                && !source.keys().iter().any(|key| looked_before.contains(key));
+            // the stored original already holds what the source's details said
+            let details = second_look::details_of(&sources, &source).filter(|_| before.is_none());
+            let outcome = match &matched.verdict {
+                Verdict::Decided(outcome)
+                    if again
+                        && second_look::wanted(
+                            &source,
+                            outcome,
+                            details.is_some(),
+                            !enrichers.is_empty(),
+                        ) =>
+                {
+                    match cut {
+                        Some(why) => (position, Verdict::Deferred(why), None, false),
+                        None => match second_look::look(
+                            &import,
+                            source,
+                            matched.verdict,
+                            details,
+                            &enrichers,
+                            &stop,
+                        )
+                        .await
+                        {
+                            Looked::Done { described, verdict } => {
+                                (position, verdict, described, true)
+                            }
+                            Looked::Cut(why) => {
+                                cut = Some(why);
+                                (position, Verdict::Deferred(why), None, false)
+                            }
+                            Looked::Stopped => return Ok(()),
+                        },
+                    }
+                }
+                _ => (position, matched.verdict, None, false),
+            };
+            if sender.send(outcome).await.is_err() {
+                return Ok(());
             }
         }
         Ok::<(), Lookup>(())
     });
     let mut deferred: Option<Lookup> = None;
-    while let Some((position, verdict, described)) = outcomes.next().await {
+    while let Some((position, verdict, described, looked)) = outcomes.next().await {
         let Some(entry) = entries.iter_mut().find(|entry| entry.position == position) else {
             continue;
         };
         // the source's own fuller word on the song is kept with it for review
         if let Some(described) = described {
             entry.original = described;
+        }
+        if looked {
+            entry.looked = Some(MATCHER);
         }
         let outcome = match verdict {
             Verdict::Decided(outcome) => *outcome,
@@ -2473,6 +2514,7 @@ mod tests {
             doubts: Vec::new(),
             alternatives: Vec::new(),
             matcher: None,
+            looked: None,
         }
     }
 

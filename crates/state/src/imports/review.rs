@@ -899,6 +899,7 @@ mod tests {
             doubts: Vec::new(),
             alternatives: Vec::new(),
             matcher: None,
+            looked: None,
         }
     }
 

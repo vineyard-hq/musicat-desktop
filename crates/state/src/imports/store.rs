@@ -1,7 +1,7 @@
 //! The import tables of `state.sqlite`: each job, and each entry with the recording exactly as
 //! its source gave it. Every function blocks, so callers run them on a blocking thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError, RwLock};
@@ -248,8 +248,8 @@ pub(super) fn save_entries(
 pub(super) fn entries(database: &Database, job: &str) -> Result<Vec<Entry>> {
     let connection = database.open()?;
     let mut statement = connection.prepare(
-        "SELECT position, original, outcome, pick, written, doubts, matcher FROM import_entries
-         WHERE job = ?1 ORDER BY position",
+        "SELECT position, original, outcome, pick, written, doubts, matcher, looked
+         FROM import_entries WHERE job = ?1 ORDER BY position",
     )?;
     let rows = statement
         .query_map([job], |row| {
@@ -260,7 +260,7 @@ pub(super) fn entries(database: &Database, job: &str) -> Result<Vec<Entry>> {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, bool>(4)?,
                 row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<u32>>(6)?,
+                (row.get::<_, Option<u32>>(6)?, row.get::<_, Option<u32>>(7)?),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -268,7 +268,7 @@ pub(super) fn entries(database: &Database, job: &str) -> Result<Vec<Entry>> {
     Ok(rows
         .into_iter()
         .filter_map(
-            |(position, original, outcome, pick, written, doubts, matcher)| {
+            |(position, original, outcome, pick, written, doubts, (matcher, looked))| {
                 let original: SourceRecording = serde_json::from_str(&original)
                     .inspect_err(|error| {
                         log::warn!("imports: a saved entry cannot be read: {error}")
@@ -285,6 +285,7 @@ pub(super) fn entries(database: &Database, job: &str) -> Result<Vec<Entry>> {
                         .unwrap_or_default(),
                     alternatives: alternatives.remove(&position).unwrap_or_default(),
                     matcher,
+                    looked,
                 })
             },
         )
@@ -355,6 +356,25 @@ pub(super) fn memory(database: &Database, scope: &str) -> Result<Memory> {
         }
     }
     Ok(memory)
+}
+
+/// The keys of every recording of `scope`'s imports whose second look ran to its end under
+/// `matcher`, so an update or a later import of the same recording does not look again.
+pub(super) fn looked(database: &Database, scope: &str, matcher: u32) -> Result<HashSet<SourceKey>> {
+    let connection = database.open()?;
+    let mut statement = connection.prepare(
+        "SELECT import_entries.original FROM import_entries
+         JOIN import_jobs ON import_jobs.id = import_entries.job
+         WHERE import_jobs.scope = ?1 AND import_entries.looked = ?2",
+    )?;
+    let originals = statement
+        .query_map(params![scope, matcher], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(originals
+        .iter()
+        .filter_map(|original| serde_json::from_str::<SourceRecording>(original).ok())
+        .flat_map(|original| original.keys())
+        .collect())
 }
 
 /// Sends the entries of `scope`'s finished import into `playlist` that the listener still has
@@ -780,11 +800,11 @@ fn write_entries(transaction: &rusqlite::Transaction, job: &str, entries: &[Entr
         };
         transaction.execute(
             "INSERT INTO import_entries (job, position, original, outcome, pick, doubts, written,
-                 matcher)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 matcher, looked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (job, position) DO UPDATE SET original = excluded.original,
                  outcome = excluded.outcome, pick = excluded.pick, doubts = excluded.doubts,
-                 written = excluded.written, matcher = excluded.matcher",
+                 written = excluded.written, matcher = excluded.matcher, looked = excluded.looked",
             params![
                 job,
                 entry.position,
@@ -793,7 +813,8 @@ fn write_entries(transaction: &rusqlite::Transaction, job: &str, entries: &[Entr
                 pick,
                 doubts,
                 entry.written,
-                entry.matcher
+                entry.matcher,
+                entry.looked
             ],
         )?;
     }
@@ -900,6 +921,7 @@ mod tests {
             doubts: Vec::new(),
             alternatives: Vec::new(),
             matcher: None,
+            looked: None,
         }
     }
 
@@ -1216,6 +1238,8 @@ mod tests {
             candidate("other", Upload::Song),
         ];
         doubted.matcher = Some(1);
+        doubted.looked = Some(1);
+        doubted.original.id = Some(music::import::RecordingId::new(SourceKind::Spotify, "two"));
         save_outcome(&database, &admit(SCOPE), "a", &doubted).unwrap();
 
         let read = entries(&database, "a").unwrap();
@@ -1224,7 +1248,20 @@ mod tests {
         assert_eq!(read[1].doubts, doubted.doubts);
         assert_eq!(read[1].alternatives, doubted.alternatives);
         assert_eq!(read[1].matcher, Some(1));
+        assert_eq!(read[1].looked, Some(1));
         assert!(read[0].alternatives.is_empty());
+        // the recording a second look reached is known by its keys under that matcher alone
+        let reached = looked(&database, SCOPE, 1).unwrap();
+        assert!(
+            doubted
+                .original
+                .keys()
+                .iter()
+                .all(|key| reached.contains(key))
+        );
+        assert!(!reached.is_empty());
+        assert!(looked(&database, SCOPE, 2).unwrap().is_empty());
+        assert!(looked(&database, "someone else", 1).unwrap().is_empty());
 
         // a job still under way is left alone, and so is an entry of the current matcher
         assert!(
@@ -1259,6 +1296,8 @@ mod tests {
         let read = entries(&database, "a").unwrap();
         assert_eq!(read[1].outcome, EntryOutcome::Pending);
         assert!(read[1].alternatives.is_empty() && read[1].doubts.is_empty());
+        // Try again forgets the decision, not that the second look ran
+        assert_eq!(read[1].looked, Some(1));
         assert!(read[0].written);
     }
 

@@ -182,6 +182,7 @@ const SCHEMA: &str = "
         doubts TEXT,
         written INTEGER NOT NULL DEFAULT 0,
         matcher INTEGER,
+        looked INTEGER,
         PRIMARY KEY (job, position)
     );
     CREATE TABLE IF NOT EXISTS import_alternatives (
@@ -413,6 +414,16 @@ fn migrate(connection: &Connection) -> Result<()> {
             ))?;
         }
     }
+    // entries kept by a build from before an entry remembered its second look
+    let (has_entries, has_looked): (bool, bool) = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_entries'),
+                EXISTS(SELECT 1 FROM pragma_table_info('import_entries') WHERE name = 'looked')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if has_entries && !has_looked {
+        connection.execute_batch("ALTER TABLE import_entries ADD COLUMN looked INTEGER;")?;
+    }
     let has_attempted: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('history_sync_pending') WHERE name = 'attempted')",
         [],
@@ -478,11 +489,17 @@ mod tests {
              CREATE TABLE history_sync_pending (seq INTEGER PRIMARY KEY, kind TEXT,
                  attempted INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE import_jobs (id TEXT PRIMARY KEY);
-             INSERT INTO import_jobs (id) VALUES ('kept');",
+             INSERT INTO import_jobs (id) VALUES ('kept');
+             CREATE TABLE import_entries (job TEXT, position INTEGER);
+             INSERT INTO import_entries (job, position) VALUES ('kept', 0);",
         )
         .unwrap();
         migrate(&db).unwrap();
         migrate(&db).unwrap();
+        let looked: Option<u32> = db
+            .query_row("SELECT looked FROM import_entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(looked, None);
         let (batch, refresh, revisit): (Option<String>, bool, bool) = db
             .query_row(
                 "SELECT batch, refresh, revisit FROM import_jobs WHERE id = 'kept'",
