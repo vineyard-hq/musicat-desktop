@@ -343,7 +343,10 @@ impl Root {
         let ambient = cx.new(Ambient::new);
 
         let title_bar = cx.new(TitleBar::new);
+        // A click goes straight to the sidebar rather than through the toggle throttle, which is
+        // there for held keys, so an accessibility client pressing twice in a row is heard.
         cx.subscribe(&title_bar, |this, _, event, cx| match event {
+            TitleBarEvent::ToggleSidebar => this.toggle_sidebar(cx),
             TitleBarEvent::ToggleSidebarRight => this
                 .shells
                 .workspace
