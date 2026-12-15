@@ -439,7 +439,25 @@ mod tests {
             r#"{"key":"a","outcome":"miss","ms":-1}"#.to_owned(),
             hit_row("a", "srt", LRC, ""),
             hit_row("a", "lrc", "no stamps here", ""),
+            hit_row(
+                "a",
+                "lrc",
+                r"[offset:-9223372036854775808]\n[00:01]Example",
+                "",
+            ),
+            hit_row(
+                "a",
+                "lrc",
+                r"[offset:9223372036854775807]\n[offset:1]\n[00:01]Example",
+                "",
+            ),
             hit_row("a", "ttml", "<tt", ""),
+            hit_row(
+                "a",
+                "ttml",
+                "<tt><body><p><span><p>Example</p></span></p></body></tt>",
+                "",
+            ),
             hit_row("a", "lrc", LRC, r#","duration_ms":0"#),
             hit_row("a", "lrc", LRC, r#","trust":5"#),
         ];

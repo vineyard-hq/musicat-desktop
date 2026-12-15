@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use roxmltree::{Document, Node};
 
 use music::{Lyrics, LyricsLane, LyricsLine, LyricsWord, Voice};
@@ -11,6 +11,8 @@ const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const COMPOSER: &str = "https://composer.betterlyrics.org/ttml";
 const BACKGROUND: &str = "x-bg";
 const ASIDES: [&str; 2] = ["x-translation", "x-roman"];
+/// Bound recursion when reading nested vocal spans.
+const MAX_DEPTH: usize = 64;
 
 pub struct Sheet {
     pub lyrics: Lyrics,
@@ -38,6 +40,20 @@ pub fn parse_with_composer(xml: &str) -> Result<Sheet> {
 
 fn decode(xml: &str, composer: bool) -> Result<Sheet> {
     let document = Document::parse(xml).context("cannot read the ttml")?;
+    // Each paragraph owns its descendants. Nested paragraphs would copy the
+    // same text into every enclosing line before the sheet size is known.
+    for node in document.descendants().filter(Node::is_element) {
+        ensure!(
+            node.ancestors().nth(MAX_DEPTH).is_none(),
+            "ttml nesting too deep"
+        );
+        if named(node, "p") {
+            ensure!(
+                !node.ancestors().skip(1).any(|parent| named(parent, "p")),
+                "nested ttml paragraph"
+            );
+        }
+    }
     let singers = singers(&document);
     let lead = lead(&document, &singers);
     let mut lines: Vec<LyricsLine> = paragraphs(&document)
