@@ -22,8 +22,8 @@ use gpui::{
 };
 use i18n::t;
 use logic::profile::{CardKind, Draft, Layout, Range, plays_since};
-use music::{ItemId, UserProfile};
-use state::{Musicat, PlaybackState, Session, SessionState};
+use music::{ItemId, Track, UserProfile};
+use state::{Musicat, Playback, PlaybackState, Session, SessionState};
 use ui::{
     ActiveTheme as _, Button, Input, Label, ModalFocus, Popovers, Room, Scrollbar, Text, Vacancy,
     corners,
@@ -32,6 +32,7 @@ use ui::{
 use crate::chrome::Chrome;
 use crate::shared::hero::{ACTION_GAP, HeroMetaStrip, PageHero};
 use crate::shared::page::Page;
+use crate::shared::tracks::{PlaybackStatus, playback_status};
 
 /// The glyph a profile without a picture shows in its place.
 const FALLBACK: &str = "icons/user.svg";
@@ -44,6 +45,15 @@ const TRAY_ROOM: f32 = 1.5;
 /// The listener's own profile page. What each account arranged stays while Musicat runs, and
 /// every opening starts with nothing open in it.
 pub(crate) struct ProfileView {
+    /// What playback showed when this page last redrew for it, so a notify that changes none
+    /// of it, such as a volume step, leaves the page alone.
+    playback_status: PlaybackStatus,
+    /// Whether the hero last drew the mark for something playing, which follows the player's
+    /// actual state rather than the press the status above tracks.
+    listening: bool,
+    /// The song the Now Playing card last drew. Playback can swap in a newer copy of the same
+    /// song, with its cover or corrected tags, which changes neither of the above.
+    now_playing: Option<Track>,
     session: Entity<Session>,
     /// The menus of the cards.
     popovers: Popovers,
@@ -127,7 +137,23 @@ impl ProfileView {
         .detach();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         cx.observe(&history, |_, _, cx| cx.notify()).detach();
-        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        let current_playback = playback_status(&playback, cx);
+        let listening = playing(&playback, cx);
+        let now_playing = playback.read(cx).track().cloned();
+        cx.observe(&playback, |this, playback, cx| {
+            let listening = playing(&playback, cx);
+            let moved = this.listening != listening;
+            this.listening = listening;
+            let track = playback.read(cx).track();
+            let refreshed = this.now_playing.as_ref() != track;
+            if refreshed {
+                this.now_playing = track.cloned();
+            }
+            if this.playback_status.changed(&playback, cx) || moved || refreshed {
+                cx.notify();
+            }
+        })
+        .detach();
         // the cards take one column or two by the room the sidebars leave
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
@@ -139,6 +165,9 @@ impl ProfileView {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
         Self {
+            playback_status: current_playback,
+            listening,
+            now_playing,
             session,
             popovers: Popovers::default(),
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(me)),
@@ -269,7 +298,7 @@ impl ProfileView {
         };
         let theme = *cx.theme();
         let musicat = Musicat::global(cx);
-        let listening = matches!(musicat.playback.read(cx).state(), PlaybackState::Playing);
+        let listening = playing(&musicat.playback, cx);
         let plays = plays_since(musicat.history.read(cx).tracks(), Range::Month.since(now()));
 
         let mut strip = HeroMetaStrip::new();
@@ -489,4 +518,9 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_secs() as i64)
         .unwrap_or_default()
+}
+
+/// Whether the player is playing now, which the hero marks.
+fn playing(playback: &Entity<Playback>, cx: &App) -> bool {
+    matches!(playback.read(cx).state(), PlaybackState::Playing)
 }

@@ -64,6 +64,9 @@ impl Tool {
 pub(crate) struct Toolbar {
     input: Entity<Input>,
     apply: Option<Apply>,
+    /// The text last handed to the page, so a caret move or a click in the field, which also
+    /// notifies, does not filter the page again.
+    query: String,
     tools: Option<Tools>,
     open: bool,
     /// Where focus was before the field took it, handed back when the field closes.
@@ -81,9 +84,13 @@ impl Toolbar {
         });
 
         cx.observe(&input, |this, input, cx| {
-            let query = input.read(cx).text().to_owned();
+            let query = input.read(cx).text();
+            if query == this.query {
+                return;
+            }
+            this.query = query.to_owned();
             if let Some(apply) = &this.apply {
-                apply(&query, cx);
+                apply(&this.query, cx);
             }
             cx.notify();
         })
@@ -92,6 +99,7 @@ impl Toolbar {
         Self {
             input,
             apply: None,
+            query: String::new(),
             tools: None,
             open: false,
             restore: None,
@@ -169,6 +177,13 @@ impl Toolbar {
         }
         window.focus(&own, cx);
         cx.notify();
+    }
+
+    /// Empties the field for a page that now shows something else and has already cleared its
+    /// own query, so the page is not filtered again.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.input.update(cx, |input, cx| input.set_text("", cx));
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {

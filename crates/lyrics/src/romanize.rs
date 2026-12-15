@@ -129,6 +129,19 @@ impl Romanizer {
     }
 }
 
+/// The romanization of a short text such as a title or a name, in the script the text itself
+/// is written in. `None` when it has no letter outside the Latin script. Chinese reads as pinyin
+/// whether it is written in traditional or simplified characters.
+pub fn short(text: &str) -> Option<String> {
+    let system = detect(std::iter::once(text))?;
+    convert(text, system, &mut Readings::default()).map(|romanized| romanized.text)
+}
+
+/// Whether `text` has a letter outside the Latin script.
+pub fn has_non_latin(text: &str) -> bool {
+    text.chars().any(non_latin_letter)
+}
+
 fn romanized(line: &LyricsLine) -> bool {
     line.romanized.is_some() || line.secondary.iter().any(|lane| lane.romanized.is_some())
 }
@@ -385,6 +398,14 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(detect(std::iter::once(text)), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_short_text_reads_in_its_own_script() {
+        assert_eq!(short("Кино").as_deref(), Some("Kino"));
+        assert_eq!(short("Beyoncé"), None);
+        assert!(has_non_latin("宇多田ヒカル"));
+        assert!(!has_non_latin("Déjà vu"));
     }
 
     #[test]
