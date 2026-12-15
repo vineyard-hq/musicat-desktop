@@ -65,12 +65,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Opening an M3U or M3U8 playlist file plays the music files it lists, and dropping one on the queue queues them all. Sonora shows up in Open With for playlist files as well. Dropping a folder on the queue adds all the music files directly inside it.
 - Keep a file's date when editing its tags, so it holds its place.
 - The local library picks up music other apps add, rename, retag or delete in your music folders without a Refresh.
+- A song's page tells how often you played it, when you liked it, which of your playlists hold it and whether it is downloaded.
+- Song pages list the songs around it on its album, offer more songs like it and start its radio from the header.
 
 ### Changed
 
 - More of Musicat is translated into Persian, Spanish, Turkish, Korean, Indonesian, Russian and Traditional Chinese, including folders, playback plans and launch at login.
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
 - History, and the listening history of the service you play from, now count a song only once it has played as long as a scrobble needs, so skipped songs leave no entry.
+- Song pages are redesigned around the song's album, credits and similar songs, with genres, tempo and other details only where the service gives them.
 - Musicat opens its window sooner, loading the Korean font after it appears.
 - YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
 - Settings opens in a slightly wider, shorter dialog.
