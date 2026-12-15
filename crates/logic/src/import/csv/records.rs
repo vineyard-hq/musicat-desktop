@@ -1,5 +1,5 @@
 //! The records of delimited text: RFC 4180 quoting, any line ending, and the delimiter guessed
-//! from the first line.
+//! from the first line that holds one.
 
 /// The delimiters a spreadsheet export uses: a comma, a semicolon where the comma is the
 /// decimal mark, and a tab.
@@ -9,6 +9,9 @@ const SEPARATOR_LINE: &str = "sep=";
 /// The most lines one record may span. A quoted cell still open past them is a stray quote, so
 /// recovering from one reads at most this many lines again, however many rows are malformed.
 const RECORD_LINES: usize = 100;
+/// How many lines at the top are looked at for the delimiter, as many as a header may follow
+/// details written above it.
+const GUESS_LINES: usize = 20;
 
 /// One record of the file: its cells, and the line it starts on, from 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,21 +25,32 @@ pub(super) struct Record {
 }
 
 /// The records of `text`. The delimiter is the one an Excel `sep=` line names, or else the most
-/// frequent of comma, semicolon and tab outside quotes on the first line. A tab-separated file
-/// whose first line holds no quote is read without quoting, as Apple Music writes it, so a
-/// title such as `"Heroes"` keeps its quotes. Blank lines are no records.
+/// frequent of comma, semicolon and tab outside quotes on the first line that holds any, so a
+/// playlist's name written alone above a semicolon header does not hide it. A tab-separated file
+/// whose header holds no quote is read without quoting, as Apple Music writes it, so a title such
+/// as `"Heroes"` keeps its quotes. Blank lines are no records.
 pub(super) fn records(text: &str) -> Vec<Record> {
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let first = first_line(text);
     let (delimiter, text, skipped) = match first.trim().strip_prefix(SEPARATOR_LINE) {
         Some(named) if named.chars().count() == 1 => {
             let delimiter = named.chars().next().unwrap_or(',');
-            let rest = text[first.len()..].trim_start_matches(['\r', '\n']);
+            // only the directive's own line ending, so the lines after it keep their numbers
+            let rest = &text[first.len()..];
+            let rest = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix(['\r', '\n']))
+                .unwrap_or(rest);
             (delimiter, rest, 1)
         }
-        _ => (delimiter(first), text, 0),
+        _ => {
+            let delimiter = header(text)
+                .and_then(|line| most(&counts(line)))
+                .unwrap_or(DELIMITERS[0]);
+            (delimiter, text, 0)
+        }
     };
-    let header = first_line(text);
+    let header = header(text).unwrap_or_else(|| first_line(text));
     let quoting = delimiter != '\t' || header.contains('"');
     split(text, delimiter, quoting)
         .into_iter()
@@ -52,8 +66,16 @@ fn first_line(text: &str) -> &str {
     text.split(['\r', '\n']).next().unwrap_or_default()
 }
 
-/// The most frequent delimiter outside quotes on `line`, a comma when none appears.
-fn delimiter(line: &str) -> char {
+/// The first of the top lines of `text` that holds a delimiter outside quotes.
+fn header(text: &str) -> Option<&str> {
+    text.split(['\r', '\n'])
+        .filter(|line| !line.trim().is_empty())
+        .take(GUESS_LINES)
+        .find(|line| counts(line).iter().any(|count| *count > 0))
+}
+
+/// How often each of [`DELIMITERS`] appears outside quotes on `line`.
+fn counts(line: &str) -> [usize; DELIMITERS.len()] {
     let mut counts = [0usize; DELIMITERS.len()];
     let mut quoted = false;
     for c in line.chars() {
@@ -67,13 +89,19 @@ fn delimiter(line: &str) -> char {
             }
         }
     }
+    counts
+}
+
+/// The most frequent delimiter of `counts`, the earliest of [`DELIMITERS`] on a tie, `None` when
+/// none appears.
+fn most(counts: &[usize; DELIMITERS.len()]) -> Option<char> {
     let mut best = 0;
     for at in 1..DELIMITERS.len() {
         if counts[at] > counts[best] {
             best = at;
         }
     }
-    DELIMITERS[best]
+    (counts[best] > 0).then_some(DELIMITERS[best])
 }
 
 /// Splits `text` into records. A quoted cell may hold delimiters, line breaks and doubled quotes,
@@ -261,6 +289,30 @@ mod tests {
         assert_eq!(
             cells("Name\tArtist\rSong\tBand\r"),
             [vec!["Name", "Artist"], vec!["Song", "Band"]]
+        );
+    }
+
+    #[test]
+    fn blank_lines_after_a_separator_line_keep_their_numbers() {
+        let read = records("sep=;\r\n\r\nTitle;Artist\r\n;Band\r\n");
+        assert_eq!(read[0].cells, ["Title", "Artist"]);
+        assert_eq!(read[0].line, 3);
+        assert_eq!(read[1].line, 4);
+    }
+
+    #[test]
+    fn the_delimiter_is_guessed_below_a_line_without_one() {
+        assert_eq!(
+            cells("Road Trip\nTitle;Artist\nSong;Band\n"),
+            [
+                vec!["Road Trip"],
+                vec!["Title", "Artist"],
+                vec!["Song", "Band"]
+            ]
+        );
+        assert_eq!(
+            cells("Road Trip\nName\tArtist\n\"Heroes\"\tDavid Bowie\n")[2],
+            ["\"Heroes\"", "David Bowie"]
         );
     }
 
