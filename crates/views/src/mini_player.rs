@@ -24,6 +24,10 @@ use crate::shared::transport::{LikeButton, Transport};
 const SCRIM: f32 = 0.52;
 const WASH: f32 = 0.08;
 const SETTLE: Duration = Duration::from_millis(220);
+/// Leave time for the command to travel before a remote player can repeat.
+const REMOTE_END_GUARD: Duration = Duration::from_secs(1);
+/// Small corrections to a remote clock need not invalidate the gesture.
+const CLOCK_SLOP: Duration = Duration::from_millis(250);
 const STEP: Duration = Duration::from_secs(5);
 const REST: f32 = 0.001;
 
@@ -66,19 +70,54 @@ impl Layout {
 /// A repeat finishes one play even if the track and queue row stay the same.
 #[derive(Debug, PartialEq, Eq)]
 enum Playthrough {
-    Local { starts: u64, ends: u64 },
-    Remote(String),
+    Local {
+        starts: u64,
+        ends: u64,
+    },
+    Remote {
+        device: String,
+        position: Duration,
+        playing: bool,
+    },
 }
 
 impl Playthrough {
     fn current(player: &Playback, cx: &App) -> Self {
         match player.steered(cx) {
-            Some(remote) => Self::Remote(remote.device.id),
+            Some(remote) => Self::Remote {
+                device: remote.device.id,
+                position: remote.state.live_position(),
+                playing: remote.state.playing,
+            },
             None => Self::Local {
                 starts: player.starts(),
                 ends: player.ends(),
             },
         }
+    }
+
+    /// The receiver has no playthrough id. A backward jump can indicate a repeat
+    /// or another controller seeking while our preview was pending.
+    fn continues_as(&self, current: &Self) -> bool {
+        match (self, current) {
+            (
+                Self::Remote {
+                    device, position, ..
+                },
+                Self::Remote {
+                    device: now,
+                    position: at,
+                    ..
+                },
+            ) => device == now && position.saturating_sub(*at) <= CLOCK_SLOP,
+            _ => self == current,
+        }
+    }
+
+    /// Avoid adding the debounce delay when a remote track is about to end.
+    fn seek_immediately(&self, total: Duration) -> bool {
+        matches!(self, Self::Remote { position, playing: true, .. }
+            if total.saturating_sub(*position) <= REMOTE_END_GUARD)
     }
 }
 
@@ -86,14 +125,22 @@ impl Playthrough {
 struct Scrub {
     track: music::TrackId,
     playthrough: Playthrough,
+    seeks: u64,
     target: Duration,
     _commit: Task<()>,
 }
 
 impl Scrub {
-    /// The same track can play locally and on another device at different positions.
-    fn matches(&self, track: Option<&music::TrackId>, playthrough: &Playthrough) -> bool {
-        track == Some(&self.track) && &self.playthrough == playthrough
+    /// A newer explicit seek wins even when playback stays on the same track.
+    fn matches(
+        &self,
+        track: Option<&music::TrackId>,
+        playthrough: &Playthrough,
+        seeks: u64,
+    ) -> bool {
+        self.seeks == seeks
+            && track == Some(&self.track)
+            && self.playthrough.continues_as(playthrough)
     }
 }
 
@@ -189,15 +236,23 @@ impl MiniPlayer {
         }
         let Some(forward) = direction else { return };
         let playthrough = Playthrough::current(player, cx);
+        let seeks = player.seeks();
         let from = self
             .scrub
             .as_ref()
-            .filter(|s| s.matches(Some(&track), &playthrough))
+            .filter(|s| s.matches(Some(&track), &playthrough, seeks))
             .map_or(elapsed, |s| s.target);
         let target = match forward {
             true => from.saturating_add(STEP).min(total),
             false => from.saturating_sub(STEP),
         };
+        if playthrough.seek_immediately(total) {
+            self.scrub = None;
+            self.playback
+                .update(cx, |player, cx| player.seek(target, cx));
+            cx.notify();
+            return;
+        }
         let commit = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             this.update(cx, |this, cx| {
@@ -206,6 +261,7 @@ impl MiniPlayer {
                     && scrub.matches(
                         player.shown_track(cx).and_then(|t| t.id).as_ref(),
                         &Playthrough::current(player, cx),
+                        player.seeks(),
                     )
                 {
                     this.playback
@@ -218,6 +274,7 @@ impl MiniPlayer {
         self.scrub = Some(Scrub {
             track,
             playthrough,
+            seeks,
             target,
             _commit: commit,
         });
@@ -347,12 +404,13 @@ impl Render for MiniPlayer {
         }
         window.set_rem_size(theme.font_size);
         let layout = Layout::new(cx);
-        let track = self.playback.read(cx).shown_track(cx);
+        let player = self.playback.read(cx);
+        let track = player.shown_track(cx);
         let id = track.as_ref().and_then(|track| track.id.as_ref());
         if self
             .scrub
             .as_ref()
-            .is_some_and(|s| !s.matches(id, &Playthrough::current(self.playback.read(cx), cx)))
+            .is_some_and(|s| !s.matches(id, &Playthrough::current(player, cx), player.seeks()))
         {
             self.scrub = None;
         }
@@ -569,12 +627,64 @@ mod tests {
         let pending = Scrub {
             track: track.clone(),
             playthrough: Playthrough::Local { starts: 3, ends: 1 },
+            seeks: 4,
             target: Duration::from_secs(175),
             _commit: Task::ready(()),
         };
-        assert!(pending.matches(Some(&track), &Playthrough::Local { starts: 3, ends: 1 }));
-        assert!(!pending.matches(Some(&track), &Playthrough::Local { starts: 3, ends: 2 }));
-        assert!(!pending.matches(Some(&track), &Playthrough::Remote("speaker".into())));
+        assert!(pending.matches(Some(&track), &pending.playthrough, 4));
+        assert!(!pending.matches(Some(&track), &pending.playthrough, 5));
+        assert!(!pending.matches(Some(&track), &Playthrough::Local { starts: 3, ends: 2 }, 4));
+        assert!(!pending.matches(Some(&track), &remote(15, true), 4));
+    }
+
+    fn remote(seconds: u64, playing: bool) -> Playthrough {
+        Playthrough::Remote {
+            device: "speaker".into(),
+            position: Duration::from_secs(seconds),
+            playing,
+        }
+    }
+
+    #[test]
+    fn remote_scrub_yields_to_restarts_and_newer_seeks_but_tolerates_clock_corrections() {
+        let pending = Scrub {
+            track: music::TrackId::from("song"),
+            playthrough: remote(238, true),
+            seeks: 7,
+            target: Duration::from_secs(233),
+            _commit: Task::ready(()),
+        };
+        let valid =
+            |current: &Playthrough, seeks| pending.matches(Some(&pending.track), current, seeks);
+        assert!(valid(&remote(239, true), 7));
+        assert!(!valid(&remote(1, true), 7));
+        assert!(!valid(&remote(239, true), 8));
+        assert!(valid(
+            &Playthrough::Remote {
+                device: "speaker".into(),
+                position: Duration::from_millis(237_900),
+                playing: true,
+            },
+            7
+        ));
+        assert!(!valid(
+            &Playthrough::Remote {
+                device: "phone".into(),
+                position: Duration::from_secs(238),
+                playing: true,
+            },
+            7
+        ));
+    }
+
+    #[test]
+    fn only_a_playing_remote_near_the_end_skips_the_delay() {
+        let total = Duration::from_secs(240);
+        assert!(!remote(238, true).seek_immediately(total));
+        assert!(remote(239, true).seek_immediately(total));
+        assert!(remote(240, true).seek_immediately(total));
+        assert!(!remote(239, false).seek_immediately(total));
+        assert!(!Playthrough::Local { starts: 1, ends: 0 }.seek_immediately(total));
     }
 
     #[test]
