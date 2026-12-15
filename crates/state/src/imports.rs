@@ -2252,8 +2252,9 @@ async fn look_up_songs(
 }
 
 /// Takes in what a lookup by id found for `entry`, a song of a service Musicat plays: the song
-/// as its service gives it goes in, and one it did not find, or that no longer plays, is
-/// unavailable.
+/// as its service gives it becomes its pick, and one it did not find, or that no longer plays, is
+/// unavailable. A song found stays pending, so an update still asks whether an earlier import
+/// put it in, which keeps a song the listener took out of the playlist out of it.
 fn looked_up(
     entry: &mut Entry,
     found: &HashMap<TrackId, Track>,
@@ -2266,10 +2267,7 @@ fn looked_up(
         .and_then(|id| found.get(&key(id)))
         .filter(|track| track.playable);
     match song {
-        Some(track) => {
-            entry.pick = Some(track.clone());
-            entry.outcome = EntryOutcome::Confident;
-        }
+        Some(track) => entry.pick = Some(track.clone()),
         None => entry.outcome = EntryOutcome::Unavailable,
     }
 }
@@ -3170,10 +3168,24 @@ mod tests {
         )]
         .into();
         looked_up(&mut entries[0], &found, TrackId::clone);
-        assert_eq!(entries[0].outcome, EntryOutcome::Confident);
-        let pick = entries[0].pick.as_ref().unwrap();
+        assert_eq!(entries[0].outcome, EntryOutcome::Pending);
+        let pick = entries[0].pick.clone().unwrap();
         assert_eq!(pick.name.to_string(), "Never Gonna Give You Up");
         assert_eq!(pick.artists.to_string(), "Rick Astley");
+        // updating from the same file after an earlier import put the song in, which the
+        // listener may since have taken out, never puts it in again
+        let before = update::Before::new(
+            vec![update::Kept {
+                original: playlist.entries[0].clone(),
+                pick: pick.clone(),
+                written: true,
+            }],
+            TrackId::clone,
+        );
+        let mut again = entries[0].clone();
+        before.carry(std::slice::from_mut(&mut again), MATCHER);
+        assert_eq!(again.outcome, EntryOutcome::Earlier);
+        assert!(again.written);
         // a song its service no longer has is unavailable, with nothing in its place
         let mut gone = file_entries(&playlist.entries[..1]).remove(0);
         looked_up(&mut gone, &HashMap::new(), TrackId::clone);
