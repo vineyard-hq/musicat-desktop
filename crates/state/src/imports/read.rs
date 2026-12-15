@@ -14,7 +14,7 @@
 //! The look at an earlier import of the same list reads the app's database only.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use music::features::{GuestCatalog, ListCards};
@@ -300,7 +300,9 @@ pub(super) async fn retrieve(
                 .map_err(retrieve_error)?;
             (stated(album.album.track_count), album.tracks, None)
         }
-        (_, ListKind::Playlist | ListKind::Likes) => whole_list(&reach.client, &named.id).await?,
+        (_, ListKind::Playlist | ListKind::Likes) => {
+            whole_list(&reach.client, &named.id, stop).await?
+        }
     };
     let entries = tracks
         .into_iter()
@@ -321,10 +323,12 @@ pub(super) async fn retrieve(
 /// A YouTube list read page by page until its continuation runs out. A page that keeps failing
 /// while the connection is down or the service is pacing fails the read, so the import waits
 /// and reads again; any other page that keeps failing ends the read with what came before it,
-/// and says why, so the import is reported partial whatever the list's stated count.
+/// and says why, so the import is reported partial whatever the list's stated count. No page is
+/// asked for once `stop` is set, which ends the read as `Offline`, read by the job as stopped.
 async fn whole_list(
     client: &Arc<dyn MusicApi>,
     id: &str,
+    stop: &AtomicBool,
 ) -> Result<(Option<u32>, Vec<Track>, Option<Shortfall>), RetrieveError> {
     let detail = client.playlist(id).await.map_err(retrieve_error)?;
     let expected = stated(detail.playlist.track_count);
@@ -341,6 +345,9 @@ async fn whole_list(
         }
         let mut tries = 0;
         let page = loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(RetrieveError::Offline);
+            }
             tries += 1;
             match client.playlist_continuation(&token).await {
                 Ok(page) => break Ok(page),
