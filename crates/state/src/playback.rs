@@ -7284,7 +7284,6 @@ impl Playback {
                 self.load_after(&station, Start::Retry, cx);
             }
             BackendEvent::Ended { .. } => {
-                let lined = self.lined.is_some();
                 let ended = self.track.take();
                 // the load of the track that ended is long done; a load `advance` schedules
                 // takes its place, which says whether anything takes over the engine
@@ -7299,13 +7298,12 @@ impl Playback {
                     true => self.doze(cx),
                     false => {
                         self.advance(ended, cx);
-                        // An unline sent as the track ended can come too late for its engine,
-                        // which then joined the track taken out. With no lineup standing and no
-                        // load taking over, nothing may sound while the app waits for what comes
-                        // next, such as a station's next page or the details of a restored
-                        // track, or finds that nothing does.
-                        if !lined
-                            && self.load.is_none()
+                        // The engine may have joined a track the app no longer plays: one taken
+                        // out as this one ended, too late for the unline, or one that became
+                        // unreachable once lined up. With no load taking over, nothing may sound
+                        // while the app waits for what comes next, such as a station's next page
+                        // or the details of a restored track, or finds that nothing does.
+                        if self.load.is_none()
                             && let Some(engine) = self.engine_of(lane)
                         {
                             engine.stop();
