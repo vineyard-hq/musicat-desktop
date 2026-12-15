@@ -127,11 +127,14 @@ pub fn loudness(tagged: &TaggedFile) -> Option<Loudness> {
 }
 
 /// A timed `SYLT` frame wins over the lyrics text, which is timed when it parses as TTML or LRC.
-pub fn lyrics(path: &Path) -> Result<Option<Lyrics>> {
+pub fn lyrics(path: &Path) -> Result<Option<ttml::Sheet>> {
     if let Some(lines) = synchronized(path) {
-        return Ok(Some(Lyrics::Synced {
-            lines: lines.into(),
-        }));
+        return Ok(Some(
+            Lyrics::Synced {
+                lines: lines.into(),
+            }
+            .into(),
+        ));
     }
     let text = read(path)?.lyrics;
     let text = text.trim();
@@ -142,23 +145,24 @@ pub fn lyrics(path: &Path) -> Result<Option<Lyrics>> {
         return Ok(Some(lyrics));
     }
     let lines = lrc::parse(text);
-    Ok(Some(match lines.is_empty() {
+    let lyrics = match lines.is_empty() {
         true => lyrics::plain(text),
         false => Lyrics::Synced {
             lines: lines.into(),
         },
-    }))
+    };
+    Ok(Some(lyrics.into()))
 }
 
 /// Decodes text that looks like a TTML document, as Apple Music downloaders store in the tags and
 /// beside the track. A document that does not parse or holds no line is logged and gives `None`.
-pub(super) fn ttml_lyrics(origin: &Path, text: &str) -> Option<Lyrics> {
+pub(super) fn ttml_lyrics(origin: &Path, text: &str) -> Option<ttml::Sheet> {
     let text = text.trim_start_matches('\u{feff}').trim_start();
     if !text.starts_with("<tt") && !text.starts_with("<?xml") {
         return None;
     }
-    let lyrics = match ttml::parse(text) {
-        Ok(sheet) => sheet.lyrics,
+    let sheet = match ttml::parse(text) {
+        Ok(sheet) => sheet,
         Err(error) => {
             log::warn!(
                 "lyrics: cannot decode the TTML of {}: {error:#}",
@@ -167,15 +171,11 @@ pub(super) fn ttml_lyrics(origin: &Path, text: &str) -> Option<Lyrics> {
             return None;
         }
     };
-    let empty = match &lyrics {
-        Lyrics::Plain { text, .. } => text.trim().is_empty(),
-        Lyrics::Synced { lines } => lines.is_empty(),
-    };
-    if empty {
+    if sheet.lyrics.is_empty() {
         log::warn!("lyrics: the TTML of {} holds no line", origin.display());
         return None;
     }
-    Some(lyrics)
+    Some(sheet)
 }
 
 /// Only millisecond stamps are read: MPEG frame stamps would need the stream's frame length.

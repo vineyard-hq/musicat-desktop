@@ -5,6 +5,7 @@
 //! cargo run -p probe --example lyrics_replay -- record 50
 //! cargo run -p probe --example lyrics_replay -- replay 50
 //! cargo run -p probe --example lyrics_replay -- replay 50 --core-only
+//! cargo run -p probe --example lyrics_replay -- replay 50 --candidate target/trial.jsonl
 //! cargo run -p probe --example lyrics_replay -- replay 250 --deadline 1500 --verbose
 //! ```
 //!
@@ -35,6 +36,11 @@
 //!
 //! Both replays exclude only missing and interrupted recordings. Failed and timed out streams
 //! keep their earlier arrivals but have no known finish time.
+//! A candidate file estimates an extra source from separate measurements. It never
+//! changes the recording or contacts the network.
+
+#[path = "lyrics_replay/candidate.rs"]
+mod candidate;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -92,6 +98,7 @@ enum Status {
 }
 
 /// What was recorded for one track, read back for replay.
+#[derive(Clone)]
 struct Recorded {
     status: Status,
     done_ms: Option<u64>,
@@ -132,7 +139,33 @@ struct Lock {
     reason: Reason,
 }
 
-type Pick = (&'static str, Tier, Grade);
+/// Only retain the features of a ranked sheet needed for comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pick {
+    source: &'static str,
+    tier: Tier,
+    grade: Grade,
+    counter: bool,
+    background: bool,
+    writers: bool,
+}
+
+impl Pick {
+    fn of(query: &LyricsQuery, hit: &LyricsHit) -> Self {
+        let lines = match &hit.lyrics {
+            Lyrics::Synced { lines } => lines.as_ref(),
+            Lyrics::Plain { .. } => &[],
+        };
+        Self {
+            source: hit.source,
+            tier: Tier::of(query, Some(hit)),
+            grade: lyrics::automatic_grade(query, hit),
+            counter: lines.iter().any(|line| !line.voice.lead()),
+            background: lines.iter().any(|line| !line.secondary.is_empty()),
+            writers: !hit.writers.is_empty(),
+        }
+    }
+}
 
 /// One replayed track.
 struct Forecast {
@@ -159,6 +192,7 @@ struct Args {
     deadline: u64,
     verbose: bool,
     core_only: bool,
+    candidate: Option<PathBuf>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -170,10 +204,23 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(parent).context("cannot create the recording folder")?;
     }
     let _claim = claim(&args.db, args.command == "record")?;
-    let db = open(&args.db)?;
+    let db = match args.command.as_str() {
+        "replay" => {
+            Connection::open_with_flags(&args.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .context("cannot open the existing recording for replay")?
+        }
+        _ => open(&args.db)?,
+    };
     match args.command.as_str() {
         "record" => record(&db, &entries, args.retry).await,
-        "replay" => replay(&db, &entries, args.deadline, args.verbose, args.core_only),
+        "replay" => replay(
+            &db,
+            &entries,
+            args.deadline,
+            args.verbose,
+            args.core_only,
+            args.candidate.as_deref(),
+        ),
         other => bail!("unknown command {other:?}; use record or replay"),
     }
 }
@@ -182,7 +229,7 @@ impl Args {
     fn read() -> Result<Self> {
         let mut raw = std::env::args().skip(1);
         let usage = "usage: lyrics_replay record|replay 10|50|250 [--db PATH] [--retry] \
-                     [--deadline MS] [--verbose] [--core-only]";
+                     [--deadline MS] [--verbose] [--core-only | --candidate PATH]";
         let command = raw.next().context(usage)?;
         let size = raw
             .next()
@@ -197,13 +244,21 @@ impl Args {
             deadline: DEADLINE_MS,
             verbose: false,
             core_only: false,
+            candidate: None,
         };
         while let Some(flag) = raw.next() {
             match flag.as_str() {
                 "--db" => args.db = raw.next().context(usage)?.into(),
                 "--retry" => args.retry = true,
                 "--verbose" => args.verbose = true,
-                "--core-only" if args.command == "replay" => args.core_only = true,
+                "--core-only" if args.command == "replay" && args.candidate.is_none() => {
+                    args.core_only = true
+                }
+                "--candidate"
+                    if args.command == "replay" && !args.core_only && args.candidate.is_none() =>
+                {
+                    args.candidate = Some(raw.next().context(usage)?.into());
+                }
                 "--deadline" => {
                     args.deadline = raw.next().context(usage)?.parse().context(usage)?
                 }
@@ -621,6 +676,7 @@ fn replay(
     deadline: u64,
     verbose: bool,
     core_only: bool,
+    candidate: Option<&Path>,
 ) -> Result<()> {
     // Old recordings could combine runs made against different APIs.
     let count: i64 = db.query_row("SELECT COUNT(DISTINCT api) FROM tracks", [], |row| {
@@ -629,18 +685,36 @@ fn replay(
     if count > 1 {
         bail!("the recording mixes APIs; record again with a separate --db for each API");
     }
+    let mut samples = candidate.map(candidate::read).transpose()?;
+    if let Some(samples) = &samples {
+        ensure!(
+            samples.len() == entries.len() && entries.iter().all(|e| samples.contains_key(&e.key)),
+            "the candidate keys must match the entire selected sample"
+        );
+    }
+    let mut screen = candidate::Screen::default();
     let mut forecasts = Vec::new();
     let mut missing = 0;
     let mut statuses: BTreeMap<&'static str, usize> = BTreeMap::new();
     for entry in entries {
-        let Some(recorded) = load(db, &entry.key, core_only)? else {
+        let Some(mut recorded) = load(db, &entry.key, core_only)? else {
             missing += 1;
             continue;
         };
         *statuses.entry(recorded.status.name()).or_default() += 1;
+        let baseline = if recorded.status != Status::Partial
+            && let Some(sample) = samples.as_mut().and_then(|s| s.remove(&entry.key))
+        {
+            screen.add(entry, &mut recorded, sample, deadline, verbose)
+        } else {
+            None
+        };
         let Some(forecast) = recorded.replay(entry, deadline) else {
             continue;
         };
+        if let Some(before) = baseline {
+            screen.compare(&before, &forecast);
+        }
         if verbose {
             print_track(&forecast);
         }
@@ -648,6 +722,9 @@ fn replay(
     }
     if core_only {
         println!("Core sources only, using the same recorded arrival times.");
+    }
+    if candidate.is_some() {
+        screen.report();
     }
     report(&forecasts, entries.len(), missing, &statuses, deadline);
     Ok(())
@@ -690,13 +767,7 @@ fn forecast(entry: &Entry, recorded: Recorded, deadline: u64) -> Forecast {
     // Desktop settles on instrumental only once the stream is done and nothing can be shown.
     let instrumental =
         recorded.status == Status::Done && ranked.is_empty() && lyrics::instrumental(query, &hits);
-    let describe = |hit: &LyricsHit| {
-        (
-            hit.source,
-            Tier::of(query, Some(hit)),
-            lyrics::automatic_grade(query, hit),
-        )
-    };
+    let describe = |hit: &LyricsHit| Pick::of(query, hit);
     // Showing nothing is not a pick, so a track that failed or found nothing is never the same.
     let same = match (&locked, best) {
         (Some(locked), Some(best)) => locked.source == best.source && locked.lyrics == best.lyrics,
@@ -783,10 +854,11 @@ fn lock(points: &[Point], done: Option<u64>, deadline: u64) -> Option<Lock> {
 
 fn print_track(forecast: &Forecast) {
     let shown = |value: Option<Pick>| match value {
-        Some((source, tier, grade)) => format!(
-            "{source}/{}{}",
-            tier.name(),
-            match grade == Grade::Excellent {
+        Some(pick) => format!(
+            "{}/{}{}",
+            pick.source,
+            pick.tier.name(),
+            match pick.grade == Grade::Excellent {
                 true => "*",
                 false => "",
             }
@@ -882,32 +954,32 @@ fn report(
         let locked = forecasts
             .iter()
             .filter(|f| !f.instrumental)
-            .filter(|f| f.locked.map_or(Tier::None, |(_, tier, _)| tier) == tier)
+            .filter(|f| f.locked.map_or(Tier::None, |pick| pick.tier) == tier)
             .count();
         let best = forecasts
             .iter()
             .filter(|f| !f.instrumental)
-            .filter(|f| f.best.map_or(Tier::None, |(_, tier, _)| tier) == tier)
+            .filter(|f| f.best.map_or(Tier::None, |pick| pick.tier) == tier)
             .count();
         println!("  {:<16} {locked:>7} {best:>7}", tier.name());
     }
-    let excellent = |pick: fn(&Forecast) -> Option<Pick>| {
-        forecasts
+    let detail = |label: &str, has: fn(Pick) -> bool| {
+        let locked = forecasts
             .iter()
-            .filter(|f| pick(f).is_some_and(|(_, _, grade)| grade == Grade::Excellent))
-            .count()
+            .filter(|f| f.locked.is_some_and(has))
+            .count();
+        let best = forecasts.iter().filter(|f| f.best.is_some_and(has)).count();
+        println!("  {label:<16} {locked:>7} {best:>7}");
     };
-    println!(
-        "  {:<16} {:>7} {:>7}",
-        "excellent",
-        excellent(|f| f.locked),
-        excellent(|f| f.best)
-    );
+    detail("excellent", |p| p.grade == Grade::Excellent);
+    detail("counter voice", |p| p.counter);
+    detail("background", |p| p.background);
+    detail("writers", |p| p.writers);
     let same = forecasts.iter().filter(|f| f.same).count();
     let displayed = forecasts.iter().filter(|f| f.locked.is_some()).count();
     let worse = forecasts
         .iter()
-        .filter(|f| f.locked.map(|(_, _, grade)| grade) < f.best.map(|(_, _, grade)| grade))
+        .filter(|f| f.locked.map(|p| p.grade) < f.best.map(|p| p.grade))
         .count();
     println!(
         "locked is the final pick for {same} ({}, {displayed} displayed), a lower grade than \
@@ -921,11 +993,11 @@ fn report(
         for &source in &forecast.sources {
             table.entry(source).or_default()[0] += 1;
         }
-        if let Some((source, _, _)) = forecast.locked {
-            table.entry(source).or_default()[1] += 1;
+        if let Some(pick) = forecast.locked {
+            table.entry(pick.source).or_default()[1] += 1;
         }
-        if let Some((source, _, _)) = forecast.best {
-            table.entry(source).or_default()[2] += 1;
+        if let Some(pick) = forecast.best {
+            table.entry(pick.source).or_default()[2] += 1;
         }
         for &source in &forecast.gains {
             table.entry(source).or_default()[3] += 1;
@@ -1129,7 +1201,7 @@ mod tests {
         same_api(&db, "https://a").unwrap();
         assert!(same_api(&db, "https://b").is_err());
         begin(&db, "another", "https://b").unwrap();
-        assert!(replay(&db, &[], 1000, false, false).is_err());
+        assert!(replay(&db, &[], 1000, false, false, None).is_err());
     }
 
     #[test]
@@ -1223,7 +1295,7 @@ mod tests {
             },
         };
         let shown = all.replay(&entry, DEADLINE_MS).unwrap();
-        assert_eq!(shown.locked.map(|pick| pick.0), Some("QQ Music"));
+        assert_eq!(shown.locked.map(|pick| pick.source), Some("QQ Music"));
         let missed = core.replay(&entry, DEADLINE_MS).unwrap();
         assert!(!missed.same);
         assert_eq!(

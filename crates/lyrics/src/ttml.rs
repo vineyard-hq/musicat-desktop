@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -8,12 +8,22 @@ use music::{Lyrics, LyricsLane, LyricsLine, LyricsWord, Voice};
 
 const META: &str = "http://www.w3.org/ns/ttml#metadata";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
+const COMPOSER: &str = "https://composer.betterlyrics.org/ttml";
 const BACKGROUND: &str = "x-bg";
 const ASIDES: [&str; 2] = ["x-translation", "x-roman"];
 
 pub struct Sheet {
     pub lyrics: Lyrics,
     pub writers: Vec<String>,
+}
+
+impl From<Lyrics> for Sheet {
+    fn from(lyrics: Lyrics) -> Self {
+        Self {
+            lyrics,
+            writers: Vec::new(),
+        }
+    }
 }
 
 pub fn parse(xml: &str) -> Result<Sheet> {
@@ -53,13 +63,32 @@ fn paragraphs<'a>(document: &'a Document<'a>) -> impl Iterator<Item = Node<'a, '
     document.descendants().filter(|node| named(*node, "p"))
 }
 
+/// Keep the original credits first. Better Lyrics Composer stores additional
+/// songwriters alongside unrelated metadata such as the submitter.
 fn writers(document: &Document) -> Vec<String> {
-    document
+    let original = document
         .descendants()
         .filter(|node| named(*node, "songwriter"))
-        .filter_map(|node| node.text())
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
+        .filter_map(|node| node.text());
+    let composed = document
+        .root()
+        .children()
+        .filter(|node| named(*node, "tt"))
+        .flat_map(|tt| tt.children())
+        .filter(|node| named(*node, "head"))
+        .flat_map(|head| head.children())
+        .filter(|node| named(*node, "metadata"))
+        .flat_map(|metadata| metadata.children())
+        .filter(|node| {
+            node.has_tag_name((COMPOSER, "meta")) && node.attribute("key") == Some("songwriter")
+        })
+        .filter_map(|node| node.attribute("value"));
+    let mut seen = HashSet::new();
+    original
+        .chain(composed)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && seen.insert(*name))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -236,4 +265,64 @@ fn stamp(node: Node, name: &str) -> Option<Duration> {
         return None;
     }
     Duration::try_from_secs_f64(seconds.max(0.)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BODY: &str = r#"<body><div><p begin="0s" end="1s">Synthetic line</p></div></body>"#;
+
+    fn sheet(head: &str, body: &str) -> Sheet {
+        let xml = format!(
+            r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:c="https://composer.betterlyrics.org/ttml" xmlns:o="https://example.invalid/other"><head>{head}</head>{body}</tt>"#
+        );
+        parse(&xml).expect("synthetic ttml parses")
+    }
+
+    #[test]
+    fn composer_songwriters_are_read_in_order_and_trimmed() {
+        let head = r#"<metadata>
+            <c:meta key="songwriter" value=" Synthetic Writer "/>
+            <c:meta key="songwriter" value="   "/>
+            <c:meta key="songwriter" value="Second Synthetic"/>
+        </metadata>"#;
+        let parsed = sheet(head, BODY);
+        assert_eq!(parsed.lyrics, sheet("", BODY).lyrics);
+        assert_eq!(parsed.writers, ["Synthetic Writer", "Second Synthetic"]);
+    }
+
+    #[test]
+    fn apple_songwriters_still_come_first_and_are_not_repeated() {
+        let head = r#"<metadata>
+            <c:meta key="songwriter" value="Shared Synthetic"/>
+            <c:meta key="songwriter" value="Composer Only"/>
+            <iTunesMetadata><songwriters>
+                <songwriter> Apple Synthetic </songwriter>
+                <songwriter>Shared Synthetic</songwriter>
+            </songwriters></iTunesMetadata>
+        </metadata>"#;
+        assert_eq!(
+            sheet(head, BODY).writers,
+            ["Apple Synthetic", "Shared Synthetic", "Composer Only"]
+        );
+    }
+
+    #[test]
+    fn other_keys_namespaces_and_places_credit_nobody() {
+        let head = r#"<metadata>
+            <c:meta key="submitter" value="Synthetic Submitter"/>
+            <c:meta key="translator" value="Synthetic Translator"/>
+            <c:meta key="role" value="Synthetic Role"/>
+            <c:meta key="Songwriter" value="Wrong Case"/>
+            <c:meta value="No Key"/>
+            <o:meta key="songwriter" value="Other Namespace"/>
+            <meta key="songwriter" value="Ttml Namespace"/>
+            <c:group><c:meta key="songwriter" value="Nested Deeper"/></c:group>
+        </metadata>
+        <c:meta key="songwriter" value="Outside Metadata"/>"#;
+        let body = r#"<body><metadata><c:meta key="songwriter" value="Body Metadata"/></metadata>
+            <div><p begin="0s" end="1s"><c:meta key="songwriter" value="Body Markup"/>Synthetic line</p></div></body>"#;
+        assert!(sheet(head, body).writers.is_empty());
+    }
 }
