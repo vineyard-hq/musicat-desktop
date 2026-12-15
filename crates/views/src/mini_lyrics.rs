@@ -571,6 +571,27 @@ mod tests {
     }
 
     #[test]
+    fn unordered_verse_stays_visible_until_its_last_sung_word_ends() {
+        let lines = [
+            line(1, 10, &[(8, 10, "alpha"), (1, 2, "beta")]),
+            line(10, 12, &[(10, 12, "next")]),
+        ];
+        assert_eq!(next_change(&lines, secs(1), true), Some(secs(8)));
+        assert_eq!(next_change(&lines, secs(1), false), Some(secs(10)));
+        assert!(matches!(
+            verse(&lines, secs(9), true),
+            Some(Verse::Sung {
+                line: 0,
+                words: Some(2)
+            })
+        ));
+        assert!(matches!(
+            verse(&lines, secs(10), true),
+            Some(Verse::Sung { line: 1, .. })
+        ));
+    }
+
+    #[test]
     fn unordered_words_light_in_time_order_without_reordering_text() {
         let shown = line(1, 3, &[(2, 3, "a"), (1, 2, "b")]);
         let ranges = active_spans(&shown.text, &shown, Duration::from_millis(1500)).unwrap();
