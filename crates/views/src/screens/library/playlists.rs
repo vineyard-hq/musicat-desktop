@@ -15,7 +15,7 @@ use ui::rank::{ESSENTIAL, HANDY, NICE, SPARE};
 use ui::{Cell, ColumnSpec, Menu, Pin, PinKind, Playing, Sort, TableSource, Width};
 
 use crate::shared::blend::{self, Joined, Reach};
-use crate::shared::cards::{folder_pin, holding};
+use crate::shared::cards::{folder_pin, holding, playlist_cover};
 use crate::shared::cells::{ArtworkCell, DATE, IndexCell, LinkCell, NUMBER, TRAILING, TextCell};
 use crate::shared::format;
 use crate::shared::import::ImportLine;
@@ -535,7 +535,7 @@ impl TableSource for PlaylistSource {
 
         match cell.field {
             PlaylistField::Cover => {
-                ArtworkCell::new(&cell, playlist.cover.clone()).into_any_element()
+                ArtworkCell::new(&cell, playlist_cover(playlist, cx)).into_any_element()
             }
             PlaylistField::Name => TextCell::new(&cell, playlist.name.clone())
                 .text_color(theme.foreground)

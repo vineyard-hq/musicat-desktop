@@ -2,7 +2,7 @@ use gpui::prelude::*;
 use gpui::{App, ElementId, Entity, FontWeight, SharedString, div};
 use i18n::t;
 use music::{
-    Album, ArtistRef, Genre, GenreItem, ItemId, Playlist, ReleaseType, SavedArtist, Track, TrackId,
+    Album, ArtistRef, Genre, GenreItem, Playlist, ReleaseType, SavedArtist, Track, TrackId,
 };
 use router::{Destination, navigate};
 use state::{Folder, ImportArriving, Musicat, Origin, Peek, Playback};
@@ -89,12 +89,7 @@ pub(crate) fn playlist_card(
 
     Card::new(id, SharedString::from(playlist.name.clone()))
         .aria_description(SharedString::from(playlist.owner.clone()))
-        .cover(
-            playlist
-                .cover
-                .clone()
-                .or_else(|| library_cover(&playlist.id, cx)),
-        )
+        .cover(playlist_cover(playlist, cx))
         .weight(FontWeight::SEMIBOLD)
         .underline()
         .meta(ui::ClippedText::new("meta", playlist.owner.clone()))
@@ -175,13 +170,29 @@ pub(crate) fn holding(folder: &Folder) -> SharedString {
 
 /// The cover the library has for one of the listener's playlists, such as the mosaic it painted
 /// for one with no picture of its own, which a shelf on Home lists without any.
-fn library_cover(id: &ItemId, cx: &App) -> Option<String> {
-    Musicat::global(cx)
-        .library
-        .read(cx)
-        .playlist(id)?
+/// The cover a playlist's tile or row shows: its own, else the one the library has for it now,
+/// else, for a playlist an import made, the cover the import's card showed, so a new playlist
+/// keeps that cover until its own is ready.
+pub(crate) fn playlist_cover(playlist: &Playlist, cx: &App) -> Option<String> {
+    let musicat = Musicat::global(cx);
+    playlist
         .cover
         .clone()
+        .or_else(|| {
+            musicat
+                .library
+                .read(cx)
+                .playlist(&playlist.id)?
+                .cover
+                .clone()
+        })
+        .or_else(|| {
+            musicat
+                .imports
+                .read(cx)
+                .cover(&playlist.id)
+                .map(str::to_owned)
+        })
 }
 
 /// The card of a track with nothing wired to play it: name, cover, explicit mark, pin and the
