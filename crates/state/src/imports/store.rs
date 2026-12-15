@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Condvar, Mutex, PoisonError, RwLock};
 
 use anyhow::{Context as _, Result, bail};
 use logic::matching::{Candidate, Doubt, Memory};
@@ -35,6 +35,11 @@ static WRITES: RwLock<()> = RwLock::new(());
 static ADMITTED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// The last write generation handed out.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// How many removals of each account's imports were asked for and have not run yet, by account.
+/// A save, and the read of the jobs an account left, waits until none is left for its account.
+static PURGING: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+/// Woken whenever a removal in [`PURGING`] runs or is dropped.
+static PURGED: Condvar = Condvar::new();
 
 /// An account whose imports may be saved, as it was let in by [`admit`]. A save made with it is
 /// refused once the account's imports were removed, also after the account signs in again. It
@@ -53,8 +58,17 @@ pub(super) struct Earlier {
     pub playlists: Vec<(u32, String)>,
 }
 
-/// The jobs of `scope` still under way, oldest first.
+/// A removal of every import of one account, asked for by [`forget`] and run with
+/// [`Purge::run`] on a blocking thread. Until it has run or is dropped, saves of the account and
+/// the read of its jobs wait for it.
+pub(super) struct Purge {
+    database: Database,
+    scope: String,
+}
+
+/// The jobs of `scope` still under way, oldest first, once a removal of them asked for has run.
 pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
+    settled(scope);
     let connection = database.open()?;
     let mut statement = connection.prepare(&format!(
         "SELECT id, source, name, artwork, expected, completeness, part, playlist_id, created,
@@ -618,32 +632,25 @@ pub(super) fn skipped_before(
         .collect())
 }
 
-/// Removes every import of `scope`: its jobs, their entries and alternatives, and the decisions
-/// remembered for it. A save made under the account's admission so far is refused from now on,
-/// and one after it only under a new admission from [`admit`].
-pub(super) fn forget(database: &Database, scope: &str) -> Result<()> {
-    let _writes = WRITES.write().unwrap_or_else(PoisonError::into_inner);
+/// Asks for every import of `scope` to be removed: its jobs, their entries and alternatives, and
+/// the decisions remembered for it. A save made under the account's admission so far is refused
+/// from now on, and one after it only under a new admission from [`admit`], which waits to write
+/// until the returned removal has run.
+pub(super) fn forget(database: Database, scope: String) -> Purge {
     if let Some(admitted) = ADMITTED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_mut()
     {
-        admitted.remove(scope);
+        admitted.remove(&scope);
     }
-    let mut connection = database.open()?;
-    let transaction = connection.transaction()?;
-    for table in ["import_entries", "import_alternatives"] {
-        transaction.execute(
-            &format!(
-                "DELETE FROM {table} WHERE job IN (SELECT id FROM import_jobs WHERE scope = ?1)"
-            ),
-            [scope],
-        )?;
-    }
-    transaction.execute("DELETE FROM import_jobs WHERE scope = ?1", [scope])?;
-    transaction.execute("DELETE FROM import_decisions WHERE scope = ?1", [scope])?;
-    transaction.commit()?;
-    Ok(())
+    *PURGING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .entry(scope.clone())
+        .or_default() += 1;
+    Purge { database, scope }
 }
 
 /// Lets the account `scope` keep imports as it signs in: under the generation it was let in under
@@ -661,8 +668,10 @@ pub(super) fn admit(scope: &str) -> Admitted {
 }
 
 /// Runs `write` while `scope` is still let in under the generation it holds, keeping its imports
-/// from being removed while it runs.
+/// from being removed while it runs. Waits first for a removal of the account's imports that was
+/// asked for and has not run yet.
 fn guarded<T>(scope: &Admitted, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    settled(&scope.scope);
     let _writes = WRITES.read().unwrap_or_else(PoisonError::into_inner);
     let current = ADMITTED
         .lock()
@@ -673,6 +682,45 @@ fn guarded<T>(scope: &Admitted, write: impl FnOnce() -> Result<T>) -> Result<T> 
         bail!("cannot save an import of an account whose imports were removed");
     }
     write()
+}
+
+impl Purge {
+    /// Removes the account's imports, after every save already under way for it has finished.
+    pub(super) fn run(self) -> Result<()> {
+        let _writes = WRITES.write().unwrap_or_else(PoisonError::into_inner);
+        let mut connection = self.database.open()?;
+        let transaction = connection.transaction()?;
+        for table in ["import_entries", "import_alternatives"] {
+            transaction.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE job IN (SELECT id FROM import_jobs WHERE scope = ?1)"
+                ),
+                [&self.scope],
+            )?;
+        }
+        transaction.execute("DELETE FROM import_jobs WHERE scope = ?1", [&self.scope])?;
+        transaction.execute(
+            "DELETE FROM import_decisions WHERE scope = ?1",
+            [&self.scope],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+impl Drop for Purge {
+    fn drop(&mut self) {
+        let mut purging = PURGING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(purging) = purging.as_mut()
+            && let Some(count) = purging.get_mut(&self.scope)
+        {
+            *count -= 1;
+            if *count == 0 {
+                purging.remove(&self.scope);
+            }
+        }
+        PURGED.notify_all();
+    }
 }
 
 impl Deref for Admitted {
@@ -782,6 +830,18 @@ fn list_key(list: ListKind) -> &'static str {
         ListKind::Track => "track",
         ListKind::Likes => "likes",
     }
+}
+
+/// Waits until no removal of `scope`'s imports is waiting to run.
+fn settled(scope: &str) {
+    let purging = PURGING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _purging = PURGED
+        .wait_while(purging, |purging| {
+            purging
+                .as_ref()
+                .is_some_and(|purging| purging.contains_key(scope))
+        })
+        .unwrap_or_else(PoisonError::into_inner);
 }
 
 #[cfg(test)]
@@ -895,7 +955,7 @@ mod tests {
         assert_eq!(before, [TrackId::outside("youtube", "one")]);
 
         let before = admit(LEAVING);
-        forget(&database, LEAVING).unwrap();
+        forget(database.clone(), LEAVING.to_owned()).run().unwrap();
         // a save still on its way when the account was removed leaves nothing behind
         assert!(save_job(&database, &before, &job("late", Phase::Matching, false)).is_err());
         assert!(save_entries(&database, &before, "a", &[entry(0, "one", true)]).is_err());
@@ -919,6 +979,37 @@ mod tests {
             .map(|job| job.id)
             .collect();
         assert_eq!(left, ["again"]);
+    }
+
+    #[test]
+    fn signing_back_in_before_the_removal_runs_keeps_the_new_admission() {
+        const REJOINING: &str = "youtube-music:rejoining";
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let before = admit(REJOINING);
+        save_job(&database, &before, &job("old", Phase::Matching, false)).unwrap();
+        let purge = forget(database.clone(), REJOINING.to_owned());
+        // the account signs in again before its removal has run
+        let again = admit(REJOINING);
+        assert_ne!(again, before);
+        let saving = std::thread::spawn({
+            let database = database.clone();
+            let again = again.clone();
+            move || save_job(&database, &again, &job("new", Phase::Matching, false))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // the save waits for the removal, so the removal neither takes it away nor refuses it
+        assert!(!saving.is_finished());
+        purge.run().unwrap();
+        saving.join().unwrap().unwrap();
+        save_job(&database, &again, &job("later", Phase::Matching, false)).unwrap();
+        assert!(save_job(&database, &before, &job("old", Phase::Done, true)).is_err());
+        let left: Vec<String> = jobs(&database, REJOINING)
+            .unwrap()
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(left, ["new", "later"]);
     }
 
     #[test]

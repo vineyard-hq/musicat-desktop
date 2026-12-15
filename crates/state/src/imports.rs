@@ -2053,9 +2053,11 @@ fn fresh_id() -> String {
 }
 
 /// Removes every import `scope` kept, for a sign-out that clears the account's data.
+/// The admission of `scope` ends at once; the rows go when the returned closure runs.
 pub(crate) fn forget(database: Database, scope: String) -> impl FnOnce() + Send + 'static {
+    let purge = store::forget(database, scope);
     move || {
-        if let Err(error) = store::forget(&database, &scope) {
+        if let Err(error) = purge.run() {
             log::warn!("imports: cannot forget an account's imports: {error:#}");
         }
     }
