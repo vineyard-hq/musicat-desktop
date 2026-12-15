@@ -91,6 +91,21 @@ enum DeckRow {
     Cards(Vec<(usize, usize)>),
 }
 
+/// The tile the keys reached in the library's grid.
+#[derive(Clone, Debug)]
+struct GridMark {
+    /// What the tile stands for, which finds it again however the listing changes.
+    item: ItemId,
+    /// Its place in the listing as the deck was last laid out.
+    display: usize,
+    /// Whether it is in view, which it must be for a screen reader to hear it as the focused
+    /// tile and for Enter or Space to open it.
+    shown: bool,
+    /// Whether it has been in view since the keys reached it. One scrolled out of view after
+    /// that is let go, and the next key starts again from the first tile in view.
+    seen: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeckKey {
     Heading(usize),
@@ -282,12 +297,15 @@ pub struct LibraryView {
     album_tiles: Rc<RefCell<AlbumTiles>>,
     /// The focus of the grid of tiles, one stop for Tab however many tiles it holds.
     grid_focus: FocusHandle,
-    /// The tile the keys reached in the grid, by its place in the listing. A grid the keyboard
-    /// enters starts it at the first tile in view.
-    grid_caret: Option<usize>,
+    /// The tile the keys reached in the grid. A grid the keyboard enters starts it at the first
+    /// tile in view.
+    grid_mark: Option<GridMark>,
     /// Whether the pointer focused the grid, which then waits for a key before it marks a tile,
     /// and hands Space on to play and pause.
     grid_clicked: bool,
+    /// Whether the marked tile scrolled out of view while the grid held the focus, so no tile is
+    /// marked until the next key, which starts from the first tile in view.
+    grid_parked: bool,
     card_scrollbar: Entity<Scrollbar>,
     scrollbar: Entity<Scrollbar>,
     songs: Entity<TableState<TrackSource>>,
@@ -604,8 +622,9 @@ impl LibraryView {
             unqueried: [false; 4],
             album_tiles: Rc::new(RefCell::new(AlbumTiles::new("library-album"))),
             grid_focus: cx.focus_handle().tab_stop(true),
-            grid_caret: None,
+            grid_mark: None,
             grid_clicked: false,
+            grid_parked: false,
             card_scrollbar,
             scrollbar,
             songs,
@@ -892,7 +911,7 @@ impl LibraryView {
                 .scroll()
                 .set_offset(Point::default());
             self.cards_dirty = true;
-            self.grid_caret = None;
+            self.grid_mark = None;
         }
         self.section = section;
         self.freshen(cx);
@@ -1215,6 +1234,7 @@ impl LibraryView {
             self.card_columns = columns;
             self.cards_dirty = true;
         }
+        let rebuilt = self.cards_dirty;
         if self.cards_dirty {
             self.card_rows = match self.section {
                 Section::Songs => deck(&self.songs, columns, cx),
@@ -1230,24 +1250,6 @@ impl LibraryView {
         let lead = deck_lead(&self.card_rows, inset, window);
 
         let heights = deck_heights(&self.card_rows, tile, heading);
-        // The tile the keys reached stays while the grid shows it. A grid the keyboard enters
-        // starts at the first tile in view, and one the pointer focused waits for a key.
-        let focused = self.grid_focus.is_focused(window);
-        if !focused {
-            self.grid_clicked = false;
-        }
-        let held = self
-            .grid_caret
-            .filter(|caret| deck_row(&self.card_rows, DeckKey::Card(*caret)).is_some());
-        self.grid_caret = match held {
-            Some(caret) => Some(caret),
-            None if focused && !self.grid_clicked => {
-                let (top, into) = Deck::at(&heights, gap, depth);
-                grid_walk::entry(&self.card_rows, top, into > Pixels::ZERO)
-            }
-            None => None,
-        };
-        let caret = self.grid_caret.filter(|_| focused);
         if let Some((index, share)) =
             anchor.and_then(|(key, share)| deck_row(&self.card_rows, key).map(|row| (row, share)))
         {
@@ -1258,6 +1260,7 @@ impl LibraryView {
             let into = heights.get(index).copied().unwrap_or(Pixels::ZERO) * share;
             scroll.set_offset(point(Pixels::ZERO, -(top + into + lead)));
         }
+        let caret = self.mark_grid(rebuilt, &heights, gap, lead, window, cx);
 
         let rows = self.card_rows.clone();
         let section = self.section;
@@ -1534,7 +1537,7 @@ impl LibraryView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.grid_clicked = true;
-                    this.grid_caret = None;
+                    this.grid_mark = None;
                     cx.notify();
                 }),
             )
@@ -1579,6 +1582,103 @@ impl LibraryView {
             .into_any_element()
     }
 
+    /// Keeps the keyboard's mark on its tile as the deck is drawn, answering the place of the
+    /// tile a screen reader hears as focused. A deck laid out anew finds the tile again by what
+    /// it stands for. The mark holds while the grid shows its tile, a grid the keyboard enters
+    /// starts it at the first tile in view, and one the pointer focused waits for a key. A
+    /// marked tile scrolled out of view is let go, so nothing unseen is heard or opened, and the
+    /// next key starts again from the first tile in view.
+    fn mark_grid(
+        &mut self,
+        rebuilt: bool,
+        heights: &[Pixels],
+        gap: Pixels,
+        lead: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> Option<usize> {
+        let focused = self.grid_focus.is_focused(window);
+        if !focused {
+            self.grid_clicked = false;
+            self.grid_parked = false;
+        }
+        if rebuilt && let Some(mark) = self.grid_mark.take() {
+            let display = grid_walk::settle(&self.card_rows, &mark.item, mark.display, |at| {
+                self.tile_item(at, cx)
+            });
+            self.grid_mark = display.and_then(|display| {
+                let item = self.tile_item(display, cx)?;
+                Some(GridMark {
+                    item,
+                    display,
+                    ..mark
+                })
+            });
+        }
+        let depth = (scrolled(self.card_scrollbar.read(cx).scroll()) - lead).max(Pixels::ZERO);
+        if self.grid_mark.is_none() && focused && !self.grid_clicked && !self.grid_parked {
+            let (top, into) = Deck::at(heights, gap, depth);
+            self.grid_mark = grid_walk::entry(&self.card_rows, top, into > Pixels::ZERO)
+                .and_then(|display| self.mark_at(display, cx));
+        }
+        let view = self.grid_view(cx);
+        let shown = self.grid_mark.as_ref().map(|mark| {
+            deck_row(&self.card_rows, DeckKey::Card(mark.display))
+                .is_some_and(|index| in_view(heights, gap, index, depth, view))
+        })?;
+        let mark = self.grid_mark.as_mut()?;
+        if mark.seen && !shown {
+            self.grid_mark = None;
+            self.grid_parked = focused;
+            return None;
+        }
+        mark.shown = shown;
+        mark.seen |= shown;
+        (focused && shown).then_some(mark.display)
+    }
+
+    /// A fresh mark on the tile at `display`, not yet in view.
+    fn mark_at(&self, display: usize, cx: &App) -> Option<GridMark> {
+        Some(GridMark {
+            item: self.tile_item(display, cx)?,
+            display,
+            shown: false,
+            seen: false,
+        })
+    }
+
+    /// What the tile at `display` of the shown grid stands for, which keeps the keyboard's mark
+    /// on it however the listing changes. The songs have no grid.
+    fn tile_item(&self, display: usize, cx: &App) -> Option<ItemId> {
+        match self.section {
+            Section::Songs => None,
+            Section::Albums => {
+                let state = self.albums.read(cx);
+                let row = state.delegate().row(display);
+                state.delegate().source().at(row, cx).map(|album| album.id)
+            }
+            Section::Playlists => {
+                let state = self.playlists.read(cx);
+                let row = state.delegate().row(display);
+                let source = state.delegate().source();
+                source
+                    .folder_at(row, cx)
+                    .map(|folder| folder.id)
+                    .or_else(|| source.at(row, cx).map(|playlist| playlist.id))
+                    .or_else(|| source.arriving_at(row, cx).map(|it| it.playlist))
+            }
+            Section::Artists => {
+                let state = self.artists.read(cx);
+                let row = state.delegate().row(display);
+                state
+                    .delegate()
+                    .source()
+                    .at(row, cx)
+                    .map(|artist| artist.id)
+            }
+        }
+    }
+
     /// Takes the keyboard one `walk` through the grid and brings the tile it reaches into view,
     /// gliding there when `glide`. The first key into a grid with no tile marked marks the first
     /// tile in view rather than moving on from it. A grid the pointer focused hands the keys on,
@@ -1588,23 +1688,41 @@ impl LibraryView {
             cx.propagate();
             return;
         }
+        self.grid_parked = false;
         let reached = self
-            .grid_caret
-            .and_then(|caret| grid_walk::walk(&self.card_rows, caret, walk))
+            .grid_mark
+            .as_ref()
+            .and_then(|mark| grid_walk::walk(&self.card_rows, mark.display, walk))
             .or_else(|| self.entry_tile(window, cx));
-        let Some(display) = reached else {
+        let Some(mark) = reached.and_then(|display| self.mark_at(display, cx)) else {
             return;
         };
-        self.grid_caret = Some(display);
+        let display = mark.display;
+        // a key that leaves the mark where it is, at an end of the grid, keeps what it knew
+        let kept = self
+            .grid_mark
+            .take()
+            .filter(|held| held.item == mark.item && held.display == display);
+        self.grid_mark = Some(kept.unwrap_or(mark));
         self.reveal_tile(display, glide, window, cx);
         cx.notify();
     }
 
     /// Opens the tile the keys reached, as a click on it would, answering whether there was one.
+    /// Only a tile in view opens, so a key never opens one the listener cannot see.
     fn open_tile(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(display) = self.grid_caret.filter(|_| !self.grid_clicked) else {
+        let Some(mark) = self
+            .grid_mark
+            .as_ref()
+            .filter(|mark| mark.shown && !self.grid_clicked)
+        else {
             return false;
         };
+        let display = mark.display;
+        // the listing changed since the deck was laid out, and the next frame finds the tile again
+        if self.tile_item(display, cx).as_ref() != Some(&mark.item) {
+            return true;
+        }
         match self.section {
             Section::Songs => self.tracks().play_or_toggle(display, cx),
             Section::Albums => self.open_album(display, cx),
@@ -1768,7 +1886,7 @@ impl Searchable for LibraryView {
     /// filters and sorts one list rather than all four.
     fn search(&mut self, query: &str, cx: &mut Context<Self>) {
         self.cards_dirty = true;
-        self.grid_caret = None;
+        self.grid_mark = None;
         query.clone_into(&mut self.query);
         let shown = self.section;
         for section in Section::ALL {
@@ -1993,6 +2111,16 @@ pub(super) fn playing_row<'a>(
     Playing::One(row)
 }
 
+/// Whether the row at `index` of a deck of rows `heights` tall, `gap` apart, shows in a view
+/// `view` tall that has scrolled `depth` into the deck.
+fn in_view(heights: &[Pixels], gap: Pixels, index: usize, depth: Pixels, view: Pixels) -> bool {
+    let tops = Deck::tops(heights, gap);
+    match (tops.get(index), heights.get(index)) {
+        (Some(top), Some(height)) => *top < depth + view && *top + *height > depth,
+        _ => false,
+    }
+}
+
 /// Whether a playlist pressed while it was still arriving may open on its own at `destination`:
 /// only on the Playlists page it was pressed on.
 fn awaits_on(destination: &Destination) -> bool {
@@ -2045,6 +2173,21 @@ fn deck_heights(rows: &[DeckRow], tile: Pixels, heading: Pixels) -> Vec<Pixels> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_shows_while_any_of_it_is_in_view() {
+        let heights = [px(100.), px(100.), px(100.)];
+        // rows stand at 0, 120 and 240
+        assert!(in_view(&heights, px(20.), 0, px(0.), px(150.)));
+        assert!(in_view(&heights, px(20.), 1, px(0.), px(150.)));
+        assert!(!in_view(&heights, px(20.), 2, px(0.), px(150.)));
+        // scrolled past the first row, it is out of view
+        assert!(!in_view(&heights, px(20.), 0, px(100.), px(150.)));
+        assert!(in_view(&heights, px(20.), 2, px(100.), px(150.)));
+        // a view with no height yet shows nothing, and a row the deck lacks never shows
+        assert!(!in_view(&heights, px(20.), 0, px(0.), px(0.)));
+        assert!(!in_view(&heights, px(20.), 3, px(0.), px(1000.)));
+    }
 
     #[test]
     fn an_awaited_playlist_opens_only_on_the_playlists_page() {

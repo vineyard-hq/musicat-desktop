@@ -67,6 +67,40 @@ pub(super) fn entry(rows: &[DeckRow], top: usize, past: bool) -> Option<usize> {
     first_tile(rows.get(start..).unwrap_or_default()).or_else(|| first_tile(rows))
 }
 
+/// Where the tile the keys marked stands once the deck is laid out anew: its new place when
+/// `item` still finds it, and otherwise the tile nearest the place `was` it stood, which is the
+/// one that moved up into it or, past the end, the last. `item` tells what the tile at a place
+/// stands for. A grid left without tiles answers `None`.
+pub(super) fn settle<K: PartialEq>(
+    rows: &[DeckRow],
+    key: &K,
+    was: usize,
+    item: impl Fn(usize) -> Option<K>,
+) -> Option<usize> {
+    let order: Vec<usize> = tiles(rows).collect();
+    let holds = |display: usize| item(display).as_ref() == Some(key);
+    // the tile seldom moves, so its old place is asked first
+    if order.contains(&was) && holds(was) {
+        return Some(was);
+    }
+    order
+        .iter()
+        .copied()
+        .find(|display| holds(*display))
+        .or_else(|| order.iter().copied().find(|display| *display >= was))
+        .or_else(|| order.last().copied())
+}
+
+/// The places of the tiles of `rows` in reading order, skipping headings.
+fn tiles(rows: &[DeckRow]) -> impl Iterator<Item = usize> + '_ {
+    rows.iter()
+        .flat_map(|row| match row {
+            DeckRow::Cards(cards) => cards.as_slice(),
+            DeckRow::Heading(_) => &[],
+        })
+        .map(|(display, _)| *display)
+}
+
 /// The first tile of `rows`, skipping headings.
 fn first_tile(rows: &[DeckRow]) -> Option<usize> {
     rows.iter().find_map(|row| match row {
@@ -165,5 +199,47 @@ mod tests {
         // past the last row the grid starts from its first tile
         assert_eq!(entry(&rows, 9, false), Some(0));
         assert_eq!(entry(&[], 0, false), None);
+    }
+
+    /// What each place of a listing shows, by a name standing in for a stable id.
+    fn shows<'a>(names: &'a [&'static str]) -> impl Fn(usize) -> Option<&'static str> + 'a {
+        move |display| names.get(display).copied()
+    }
+
+    #[test]
+    fn the_mark_stays_put_while_its_tile_does() {
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        assert_eq!(settle(&grid(), &"e", 4, shows(&names)), Some(4));
+    }
+
+    #[test]
+    fn the_mark_follows_its_tile_when_one_before_it_goes() {
+        // "b" went, so "e" moved up from place 4 to place 3
+        let names = ["a", "c", "d", "e", "f", "g", "h", "i"];
+        let rows = vec![
+            DeckRow::Cards((0..3).map(|d| (d, d)).collect()),
+            DeckRow::Cards((3..6).map(|d| (d, d)).collect()),
+            DeckRow::Cards((6..8).map(|d| (d, d)).collect()),
+        ];
+        assert_eq!(settle(&rows, &"e", 4, shows(&names)), Some(3));
+    }
+
+    #[test]
+    fn the_mark_follows_its_tile_through_a_new_order() {
+        let names = ["i", "h", "g", "f", "e", "d", "c", "b", "a"];
+        assert_eq!(settle(&grid(), &"b", 1, shows(&names)), Some(7));
+    }
+
+    #[test]
+    fn a_mark_whose_tile_went_moves_to_the_one_now_in_its_place() {
+        // "e" went: "f" took its place, and past the end the last tile takes it
+        let names = ["a", "b", "c", "d", "f", "g", "h", "i"];
+        let rows = vec![
+            DeckRow::Cards((0..4).map(|d| (d, d)).collect()),
+            DeckRow::Cards((4..8).map(|d| (d, d)).collect()),
+        ];
+        assert_eq!(settle(&rows, &"e", 4, shows(&names)), Some(4));
+        assert_eq!(settle(&rows, &"z", 12, shows(&names)), Some(7));
+        assert_eq!(settle(&[], &"e", 4, shows(&names)), None);
     }
 }
