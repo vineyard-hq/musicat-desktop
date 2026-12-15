@@ -215,13 +215,13 @@ impl Mirror {
     }
 
     /// The command that moves the room on from the entry it plays to whatever it holds next, as
-    /// a song playing out does, or `None` when it plays nothing.
-    pub fn moving_on(&self) -> Option<Op> {
+    /// a song playing out does, `playing` or not, or `None` when it plays nothing.
+    pub fn moving_on(&self, playing: bool) -> Option<Op> {
         Some(Op::Advance {
             from: Some(self.current.clone()?),
             to: None,
             position: 0,
-            playing: self.playing,
+            playing,
         })
     }
 
@@ -598,7 +598,7 @@ mod tests {
     fn moving_on_names_the_entry_playing_and_lets_the_room_pick_the_next() {
         let mirror = room(&[("e2", "x")], &[("e3", "b")]);
         assert_eq!(
-            mirror.moving_on(),
+            mirror.moving_on(true),
             Some(Op::Advance {
                 from: Some("e1".into()),
                 to: None,
@@ -606,7 +606,11 @@ mod tests {
                 playing: true,
             })
         );
-        assert_eq!(Mirror::default().moving_on(), None);
+        assert!(matches!(
+            mirror.moving_on(false),
+            Some(Op::Advance { playing: false, .. })
+        ));
+        assert_eq!(Mirror::default().moving_on(true), None);
     }
 
     /// The host taking the room off a song held here moves it only with a song the room can
@@ -642,7 +646,7 @@ mod tests {
         let fresh = mirror.plan(&local("n", &["x"], &["b"]), taken, 0, found);
         assert!(fresh.iter().any(Op::moves));
 
-        assert!(mirror.moving_on().is_some_and(|op| op.moves()));
+        assert!(mirror.moving_on(true).is_some_and(|op| op.moves()));
     }
 
     /// A pause names the entry it is meant for, and says nothing of the queue.
