@@ -4633,7 +4633,6 @@ impl Playback {
     /// ahead and line it up: `None` when nothing follows, when it waits on a lookup or a deletion
     /// check, or when it cannot be reached now.
     fn following(&self, cx: &App) -> Option<Track> {
-        let has_pending = self.has_pending_deletions();
         let queue = self.queue.read(cx);
         let next = match self.repeat {
             // nothing plays after the track a sleep request ends on
@@ -4644,11 +4643,11 @@ impl Playback {
                 .rewind_tracks()
                 .find(|track| track.playable)
                 .filter(|track| !self.is_track_pending(track)),
-            _ if has_pending => queue
+            // the first playable one, which `advance` skips to, unless a deletion check holds it
+            _ => queue
                 .upcoming()
                 .find(|track| track.playable)
                 .filter(|track| !self.is_track_pending(track)),
-            _ => queue.upcoming().next(),
         }?;
         if next.id.as_ref().is_some_and(|id| {
             self.reason(id, cx).is_some() || queue.is_bare(id) || queue.heard_bare(id)
@@ -7287,6 +7286,9 @@ impl Playback {
             BackendEvent::Ended { .. } => {
                 let lined = self.lined.is_some();
                 let ended = self.track.take();
+                // the load of the track that ended is long done; a load `advance` schedules
+                // takes its place, which says whether anything takes over the engine
+                self.load = None;
                 self.ends += 1;
                 self.state = PlaybackState::Idle;
                 self.position = Duration::ZERO;
@@ -7300,9 +7302,10 @@ impl Playback {
                         // An unline sent as the track ended can come too late for its engine,
                         // which then joined the track taken out. With no lineup standing and no
                         // load taking over, nothing may sound while the app waits for what comes
-                        // next, such as a station's next page, or finds that nothing does.
+                        // next, such as a station's next page or the details of a restored
+                        // track, or finds that nothing does.
                         if !lined
-                            && self.track.is_none()
+                            && self.load.is_none()
                             && let Some(engine) = self.engine_of(lane)
                         {
                             engine.stop();
