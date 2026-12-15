@@ -14,6 +14,31 @@ const REDIRECTS: usize = 10;
 const PAGE_LIMIT: usize = 2 * 1024 * 1024;
 /// What ends an address written into a page.
 const ADDRESS_END: [char; 7] = ['"', '\'', '<', '>', '\\', ' ', '`'];
+/// Hosts of music services a link is recognised on even when pasted without its scheme.
+const KNOWN_HOSTS: [&str; 18] = [
+    "open.spotify.com",
+    "play.spotify.com",
+    "spotify.link",
+    "spotify.app.link",
+    "music.apple.com",
+    "itunes.apple.com",
+    "apple.co",
+    "music.youtube.com",
+    "youtube.com",
+    "youtu.be",
+    "soundcloud.com",
+    "on.soundcloud.com",
+    "deezer.com",
+    "link.deezer.com",
+    "deezer.page.link",
+    "tidal.com",
+    "listen.tidal.com",
+    "tidal.link",
+];
+/// What may close a sentence or wrap a link in pasted text without being part of the link.
+const WRAPPING: [char; 14] = [
+    '.', ',', ';', ':', '!', '?', ')', '(', ']', '[', '"', '\'', '<', '>',
+];
 
 /// What a link points at, in the ids its provider's client takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +95,39 @@ pub struct Followed {
 /// parse is no link at all.
 pub fn address(link: &str) -> Option<Url> {
     Url::parse(link.trim()).ok()
+}
+
+/// The first link in pasted text, such as the address in "Check out this playlist!
+/// https://…". A link may be a web address or a `spotify:` address. Punctuation that ends the
+/// sentence around it is left off, and a known music service's address pasted without its
+/// scheme is read as https.
+pub fn pasted(text: &str) -> Option<Url> {
+    text.split_whitespace().find_map(|word| {
+        let lowered = word.to_ascii_lowercase();
+        let start = ["https://", "http://", "spotify:"]
+            .iter()
+            .filter_map(|scheme| lowered.find(scheme))
+            .min();
+        let link = match start {
+            Some(start) => word[start..].trim_end_matches(WRAPPING).to_owned(),
+            None => {
+                let bare = word.trim_matches(WRAPPING);
+                let host = bare.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+                let host = host
+                    .strip_prefix("www.")
+                    .or_else(|| host.strip_prefix("m."))
+                    .unwrap_or(&host);
+                if !KNOWN_HOSTS.contains(&host) {
+                    return None;
+                }
+                format!("https://{bare}")
+            }
+        };
+        address(&link).filter(|url| match url.scheme() {
+            "http" | "https" => url.host_str().is_some(),
+            scheme => scheme == "spotify" && url.path().contains(':'),
+        })
+    })
 }
 
 /// A pasted SoundCloud address belongs exclusively to its public catalogue.
@@ -170,5 +228,55 @@ fn https_only(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action 
         attempt.error("too many redirects")
     } else {
         attempt.follow()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(text: &str) -> Option<String> {
+        pasted(text).map(String::from)
+    }
+
+    #[test]
+    fn the_first_link_is_taken_from_share_text() {
+        assert_eq!(
+            link(
+                "Check out this playlist! https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc."
+            ),
+            Some("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc".to_owned())
+        );
+        assert_eq!(
+            link("(https://soundcloud.com/artist/sets/mix), and https://youtu.be/x"),
+            Some("https://soundcloud.com/artist/sets/mix".to_owned())
+        );
+        assert_eq!(
+            link("listen:https://music.youtube.com/playlist?list=PL1"),
+            Some("https://music.youtube.com/playlist?list=PL1".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_spotify_address_is_a_link() {
+        assert_eq!(
+            link("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            Some("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M".to_owned())
+        );
+        assert_eq!(link("spotify: is great"), None);
+    }
+
+    #[test]
+    fn a_known_host_without_its_scheme_is_read_as_https() {
+        assert_eq!(
+            link("open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"),
+            Some("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy".to_owned())
+        );
+        assert_eq!(
+            link("www.deezer.com/en/playlist/908622995!"),
+            Some("https://www.deezer.com/en/playlist/908622995".to_owned())
+        );
+        assert_eq!(link("example.com/playlist/1"), None);
+        assert_eq!(link("just some words."), None);
     }
 }
