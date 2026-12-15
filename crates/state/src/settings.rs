@@ -1150,6 +1150,10 @@ struct StateValues {
     sidebar_right_width: f32,
     sidebar_right_open: bool,
     sidebar_right_tab: SideTab,
+    /// Older builds reject the whole runtime record for an unknown tab. They read the queue
+    /// instead and ignore this flag, keeping the listener's saved queues and device identity.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sidebar_right_comments: bool,
     fullscreen_tab: Option<SideTab>,
     shuffle: bool,
     repeat: Repeat,
@@ -1193,6 +1197,7 @@ impl Default for StateValues {
             sidebar_right_width: DEFAULT_SIDEBAR_RIGHT_WIDTH,
             sidebar_right_open: false,
             sidebar_right_tab: SideTab::Queue,
+            sidebar_right_comments: false,
             fullscreen_tab: None,
             shuffle: false,
             repeat: Repeat::Off,
@@ -1217,6 +1222,24 @@ impl Default for StateValues {
             sync_device_id: None,
             keep_tag_dates: false,
         }
+    }
+}
+
+impl StateValues {
+    fn sidebar_tab(&self) -> SideTab {
+        match self.sidebar_right_comments {
+            true => SideTab::Comments,
+            false => self.sidebar_right_tab,
+        }
+    }
+
+    /// Keeps the tab field readable by versions that predate comments.
+    fn set_sidebar_tab(&mut self, tab: SideTab) {
+        self.sidebar_right_comments = tab == SideTab::Comments;
+        self.sidebar_right_tab = match tab {
+            SideTab::Comments => SideTab::Queue,
+            other => other,
+        };
     }
 }
 
@@ -1898,7 +1921,7 @@ impl AppSettings {
 
     /// The queue stands in for the lyrics while they are turned off.
     pub fn sidebar_right_tab(&self) -> SideTab {
-        match self.state.sidebar_right_tab {
+        match self.state.sidebar_tab() {
             SideTab::Lyrics if !self.lyrics_enabled() => SideTab::Queue,
             tab => tab,
         }
@@ -2910,10 +2933,10 @@ impl AppSettings {
     }
 
     pub fn set_sidebar_right_tab(&mut self, tab: SideTab, cx: &mut Context<Self>) {
-        if self.state.sidebar_right_tab == tab {
+        if self.state.sidebar_tab() == tab {
             return;
         }
-        self.state.sidebar_right_tab = tab;
+        self.state.set_sidebar_tab(tab);
         self.schedule_state_save(cx);
     }
 
@@ -5769,6 +5792,48 @@ server_side_decorations = true
         assert_eq!(loaded.provider, "youtube");
         assert!(loaded.sidebar_right_open);
         assert_eq!(loaded.pinned.len(), 1);
+    }
+
+    #[test]
+    fn comments_round_trip_without_breaking_the_previous_runtime_reader() {
+        #[derive(Deserialize, PartialEq, Debug)]
+        #[serde(rename_all = "lowercase")]
+        enum PreviousTab {
+            Queue,
+            Lyrics,
+            Members,
+        }
+
+        #[derive(Deserialize)]
+        struct PreviousState {
+            sidebar_right_tab: PreviousTab,
+            sync_device_id: String,
+            volume: f32,
+        }
+
+        let mut state = StateValues {
+            sync_device_id: Some("test-device".to_owned()),
+            volume: 0.2,
+            ..StateValues::default()
+        };
+        state.set_sidebar_tab(SideTab::Comments);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let old: PreviousState = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(old.sidebar_right_tab, PreviousTab::Queue);
+        assert_eq!(old.sync_device_id, "test-device");
+        assert_eq!(old.volume, 0.2);
+
+        let mut restored: StateValues = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored.sidebar_tab(), SideTab::Comments);
+        restored.set_sidebar_tab(SideTab::Queue);
+        let saved = serde_json::to_value(&restored).unwrap();
+        assert!(saved.get("sidebar_right_comments").is_none());
+        assert_eq!(
+            serde_json::from_value::<StateValues>(saved)
+                .unwrap()
+                .sidebar_tab(),
+            SideTab::Queue
+        );
     }
 
     #[test]
