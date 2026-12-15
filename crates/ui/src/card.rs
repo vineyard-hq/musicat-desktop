@@ -423,7 +423,8 @@ impl Card {
 
     /// Marks the card as the one the arrow keys reached in a grid that holds the keyboard focus:
     /// a screen reader reports it as the focused item, and while the keys drive the app it wears
-    /// the accent ring a focused button wears, drawn inside its edge so a clipped row keeps it.
+    /// the accent ring a focused button wears around its cover, drawn inside the cover's edge so
+    /// it keeps clear of the title and a clipped row keeps it.
     /// Pass true only while the grid around the card holds the focus.
     pub fn caret(mut self, caret: bool) -> Self {
         self.caret = caret;
@@ -759,6 +760,25 @@ impl RenderOnce for Card {
             }
             (CoverOverlay::None, _) | (CoverOverlay::PlayControl, None) => leading,
         };
+        // the keyboard's card is ringed while the keys drive the app, around its cover and inside
+        // the cover's edge, so the ring keeps clear of the title and a clipped row keeps it
+        let ringed = caret && window.last_input_was_keyboard();
+        let leading = match ringed {
+            true => div()
+                .relative()
+                .flex_none()
+                .child(leading)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(corner)
+                        .border(FOCUS_RING)
+                        .border_color(theme.primary),
+                )
+                .into_any_element(),
+            false => leading,
+        };
 
         // The meta line is an element no reader can reach, so the description or the eyebrow
         // stands in for it, followed by any badges and—in glance mode, where no cover play
@@ -978,21 +998,9 @@ impl RenderOnce for Card {
             false => card,
         };
         card.style().refine(&overrides);
-        // the keyboard's card claims the focus a screen reader reports, and is ringed while the
-        // keys drive the app
+        // the keyboard's card claims the focus a screen reader reports
         let card = match caret {
-            true => card
-                .aria_active_descendant()
-                .when(window.last_input_was_keyboard(), |this| {
-                    this.relative().child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(theme.radius)
-                            .border(FOCUS_RING)
-                            .border_color(theme.primary),
-                    )
-                }),
+            true => card.aria_active_descendant(),
             false => card,
         };
         let heard = ahead.map(|ahead| {

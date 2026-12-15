@@ -1,5 +1,7 @@
 //! Where the keys take the keyboard in the library's grid of tiles.
 
+use gpui::Pixels;
+
 use super::DeckRow;
 
 /// One step the keys take through the grid.
@@ -35,6 +37,17 @@ pub(super) enum Reach {
     Nowhere,
 }
 
+/// What Enter or Space does in the grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Press<'a, K> {
+    /// Opens the tile standing for this item at this place.
+    Open(&'a K, usize),
+    /// The keyboard holds the grid but no tile in view is marked, so the key does nothing.
+    Hold,
+    /// The pointer focused the grid, so the key keeps the meaning it has on the page.
+    Pass,
+}
+
 /// The tile the keys reached in a grid, and how the grid came to hold the focus. One rule holds
 /// throughout: a screen reader hears the marked tile as focused, and Enter or Space open it,
 /// only while it is in view, and a keyboard that comes into a grid with no tile marked starts
@@ -61,6 +74,9 @@ struct Mark<K> {
     shown: bool,
     /// Whether it has been in view since the keys reached it.
     seen: bool,
+    /// How many times the reader had scrolled the grid themselves when the keys reached it. A
+    /// scroll of theirs while it is still on its way into view calls it off.
+    nudges: u64,
 }
 
 impl<K> Default for Keys<K> {
@@ -104,11 +120,13 @@ impl<K: PartialEq> Keys<K> {
     /// reader hears as focused: the marked one, while the grid holds the focus and the tile is in
     /// view. A grid the keyboard holds with no tile marked marks `entry`, the first tile in view,
     /// while one the pointer focused, or whose marked tile scrolled away, waits for a key. A
-    /// marked tile that was in view and is no longer is let go. `shown` tells whether the tile at
-    /// a place is in view.
+    /// marked tile that was in view and is no longer is let go, and so is one still on its way
+    /// into view once the reader scrolled the grid themselves, `nudges` counting their scrolls.
+    /// `shown` tells whether the tile at a place is in view.
     pub(super) fn draw(
         &mut self,
         focused: bool,
+        nudges: u64,
         entry: impl FnOnce() -> Option<(K, usize)>,
         shown: impl Fn(usize) -> bool,
     ) -> Option<usize> {
@@ -117,11 +135,12 @@ impl<K: PartialEq> Keys<K> {
             self.parked = false;
         }
         if self.mark.is_none() && focused && !self.clicked && !self.parked {
-            self.mark = entry().map(|(item, display)| Mark::new(item, display));
+            self.mark = entry().map(|(item, display)| Mark::new(item, display, nudges));
         }
         let mark = self.mark.as_mut()?;
         let now = shown(mark.display);
-        if mark.seen && !now {
+        let interrupted = !mark.seen && !now && mark.nudges != nudges;
+        if (mark.seen && !now) || interrupted {
             self.mark = None;
             self.parked = focused;
             return None;
@@ -158,37 +177,152 @@ impl<K: PartialEq> Keys<K> {
         }
     }
 
-    /// Marks the tile at `display`, standing for `item`, that a key reached. A key that leaves
-    /// the mark where it was, at an end of the grid, keeps what it knew of it.
-    pub(super) fn mark(&mut self, item: K, display: usize) {
+    /// Marks the tile at `display`, standing for `item`, that a key reached once the reader had
+    /// scrolled `nudges` times. A key that leaves the mark where it was, at an end of the grid,
+    /// keeps what it knew of it.
+    pub(super) fn mark(&mut self, item: K, display: usize, nudges: u64) {
         let kept = self
             .mark
             .as_ref()
             .is_some_and(|mark| mark.item == item && mark.display == display);
         if !kept {
-            self.mark = Some(Mark::new(item, display));
+            self.mark = Some(Mark::new(item, display, nudges));
         }
     }
 
-    /// The tile Enter or Space opens, by what it stands for and its place: the marked one while
-    /// it is in view, and none in a grid the pointer focused.
-    pub(super) fn opens(&self) -> Option<(&K, usize)> {
-        self.mark
-            .as_ref()
-            .filter(|mark| mark.shown && !self.clicked)
-            .map(|mark| (&mark.item, mark.display))
+    /// What Enter or Space does: opens the marked tile while it is in view, does nothing while
+    /// the keyboard holds the grid with no tile in view marked, such as one a key is still
+    /// gliding toward, and passes on in a grid the pointer focused.
+    pub(super) fn press(&self) -> Press<'_, K> {
+        if self.clicked {
+            return Press::Pass;
+        }
+        match self.mark.as_ref().filter(|mark| mark.shown) {
+            Some(mark) => Press::Open(&mark.item, mark.display),
+            None => Press::Hold,
+        }
     }
 }
 
 impl<K> Mark<K> {
-    /// A mark on a tile not yet seen in view.
-    fn new(item: K, display: usize) -> Self {
+    /// A mark on a tile not yet seen in view, reached once the reader had scrolled `nudges` times.
+    fn new(item: K, display: usize, nudges: u64) -> Self {
         Self {
             item,
             display,
             shown: false,
             seen: false,
+            nudges,
         }
+    }
+}
+
+/// Where each row of the deck stands, worked out once whenever the deck is laid out anew or its
+/// rows change height, so a frame asks it what is in view without walking the whole library.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Layout {
+    tops: Vec<Pixels>,
+    heights: Vec<Pixels>,
+    /// The first and last tile of each row of tiles, by place, with the row's index in the deck.
+    /// Places rise down the deck, so a tile's row is found by a binary search.
+    spans: Vec<(usize, usize, usize)>,
+    /// What the layout was worked out for: the tile and heading heights and the gap.
+    measure: (Pixels, Pixels, Pixels),
+}
+
+impl Layout {
+    /// The layout of `rows`, `heights` tall and `gap` apart, for tiles `tile` and headings
+    /// `heading` tall.
+    pub(super) fn new(
+        rows: &[DeckRow],
+        heights: Vec<Pixels>,
+        gap: Pixels,
+        tile: Pixels,
+        heading: Pixels,
+    ) -> Self {
+        let mut tops = Vec::with_capacity(heights.len());
+        let mut top = Pixels::ZERO;
+        for height in &heights {
+            tops.push(top);
+            top += *height + gap;
+        }
+        let spans = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| match row {
+                DeckRow::Cards(cards) => Some((cards.first()?.0, cards.last()?.0, index)),
+                DeckRow::Heading(_) => None,
+            })
+            .collect();
+        Self {
+            tops,
+            heights,
+            spans,
+            measure: (tile, heading, gap),
+        }
+    }
+
+    /// Whether this layout was worked out for tiles `tile` and headings `heading` tall, `gap`
+    /// apart.
+    pub(super) fn fits(&self, tile: Pixels, heading: Pixels, gap: Pixels) -> bool {
+        self.measure == (tile, heading, gap)
+    }
+
+    pub(super) fn heights(&self) -> &[Pixels] {
+        &self.heights
+    }
+
+    /// Where the row at `index` stands and how tall it is.
+    pub(super) fn row(&self, index: usize) -> Option<(Pixels, Pixels)> {
+        Some((*self.tops.get(index)?, *self.heights.get(index)?))
+    }
+
+    /// The index in the deck of the row holding the tile at `display`.
+    pub(super) fn row_of(&self, display: usize) -> Option<usize> {
+        let after = self
+            .spans
+            .partition_point(|(first, _, _)| *first <= display);
+        let (_, last, index) = *self.spans.get(after.checked_sub(1)?)?;
+        (display <= last).then_some(index)
+    }
+
+    /// Whether any of the row holding the tile at `display` shows in a view `view` tall that has
+    /// scrolled `depth` into the deck. A tile taller than the view is in view while it shows.
+    pub(super) fn shows(&self, display: usize, depth: Pixels, view: Pixels) -> bool {
+        self.row_of(display)
+            .and_then(|index| self.row(index))
+            .is_some_and(|(top, height)| top < depth + view && top + height > depth)
+    }
+
+    /// The tile the keyboard starts from as it comes into the grid, the first tile in view: that
+    /// of the first row of tiles wholly in a view `view` tall scrolled `depth` into the deck, or,
+    /// when none fits, of the row that shows the most of itself. With no row in view, the first
+    /// tile of the grid.
+    pub(super) fn entry(&self, depth: Pixels, view: Pixels) -> Option<usize> {
+        let bottom = depth + view;
+        // the rows of tiles from the first whose foot is below the top of the view
+        let start = self.spans.partition_point(|(_, _, index)| {
+            self.row(*index)
+                .is_some_and(|(top, height)| top + height <= depth)
+        });
+        let mut best: Option<(Pixels, usize)> = None;
+        for &(first, _, index) in &self.spans[start..] {
+            let Some((top, height)) = self.row(index) else {
+                break;
+            };
+            if top >= bottom {
+                break;
+            }
+            if top >= depth && top + height <= bottom {
+                return Some(first);
+            }
+            let shown = (top + height).min(bottom) - top.max(depth);
+            if best.is_none_or(|(most, _)| shown > most) {
+                best = Some((shown, first));
+            }
+        }
+        best.map(|(_, first)| first)
+            .or_else(|| self.spans.first().map(|(first, ..)| *first))
     }
 }
 
@@ -234,14 +368,6 @@ pub(super) fn walk(rows: &[DeckRow], from: usize, walk: Walk) -> Option<usize> {
     })
 }
 
-/// The tile the keyboard starts from when it comes into the grid: the first one at or after the
-/// row of the deck at `top`, which is the row at the top of the view, or the row after it when
-/// `past` says the top one is partly scrolled away. Failing those, the first tile of the grid.
-pub(super) fn entry(rows: &[DeckRow], top: usize, past: bool) -> Option<usize> {
-    let start = top + usize::from(past);
-    first_tile(rows.get(start..).unwrap_or_default()).or_else(|| first_tile(rows))
-}
-
 /// Where the tile the keys marked stands once the deck is laid out anew: its new place when
 /// `item` still finds it, and otherwise the tile nearest the place `was` it stood, which is the
 /// one that moved up into it or, past the end, the last. `item` tells what the tile at a place
@@ -252,12 +378,12 @@ pub(super) fn settle<K: PartialEq>(
     was: usize,
     item: impl Fn(usize) -> Option<K>,
 ) -> Option<usize> {
-    let order: Vec<usize> = tiles(rows).collect();
     let holds = |display: usize| item(display).as_ref() == Some(key);
-    // the tile seldom moves, so its old place is asked first
-    if order.contains(&was) && holds(was) {
+    // the tile seldom moves, so its old place is asked first, before anything is gathered
+    if holds(was) {
         return Some(was);
     }
+    let order: Vec<usize> = tiles(rows).collect();
     order
         .iter()
         .copied()
@@ -276,16 +402,10 @@ fn tiles(rows: &[DeckRow]) -> impl Iterator<Item = usize> + '_ {
         .map(|(display, _)| *display)
 }
 
-/// The first tile of `rows`, skipping headings.
-fn first_tile(rows: &[DeckRow]) -> Option<usize> {
-    rows.iter().find_map(|row| match row {
-        DeckRow::Cards(cards) => cards.first().map(|(display, _)| *display),
-        DeckRow::Heading(_) => None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use gpui::px;
+
     use super::*;
 
     /// Tiles shown by display place: a heading, a full row of three, a full row, a row of one
@@ -363,17 +483,55 @@ mod tests {
         assert_eq!(walk(&[], 0, Walk::Right), None);
     }
 
-    #[test]
-    fn the_keyboard_enters_at_the_first_tile_in_view() {
+    /// The layout of `grid()`: headings 20 tall, rows of tiles 100 tall, 10 apart, so the rows
+    /// stand at 0 (heading), 30, 140, 250, 360 (heading) and 390.
+    fn layout() -> Layout {
         let rows = grid();
+        let heights = rows
+            .iter()
+            .map(|row| match row {
+                DeckRow::Heading(_) => px(20.),
+                DeckRow::Cards(_) => px(100.),
+            })
+            .collect();
+        Layout::new(&rows, heights, px(10.), px(100.), px(20.))
+    }
+
+    #[test]
+    fn the_keyboard_enters_at_the_first_row_wholly_in_view() {
+        let layout = layout();
         // the heading at the top of the view yields to the row under it
-        assert_eq!(entry(&rows, 0, false), Some(0));
-        assert_eq!(entry(&rows, 2, false), Some(3));
-        // a row partly scrolled away gives way to the next
-        assert_eq!(entry(&rows, 2, true), Some(6));
+        assert_eq!(layout.entry(px(0.), px(300.)), Some(0));
+        // a row partly scrolled away gives way to the next whole one
+        assert_eq!(layout.entry(px(40.), px(300.)), Some(3));
         // past the last row the grid starts from its first tile
-        assert_eq!(entry(&rows, 9, false), Some(0));
-        assert_eq!(entry(&[], 0, false), None);
+        assert_eq!(layout.entry(px(900.), px(300.)), Some(0));
+        assert_eq!(Layout::default().entry(px(0.), px(300.)), None);
+    }
+
+    #[test]
+    fn a_view_shorter_than_a_row_enters_at_the_row_that_shows_the_most() {
+        let layout = layout();
+        // the row at 140 fills a view 60 tall from 160, though none fits whole
+        assert_eq!(layout.entry(px(160.), px(60.)), Some(3));
+        // the row at 30 shows 80 of itself and the one at 140 only 30
+        assert_eq!(layout.entry(px(50.), px(120.)), Some(0));
+        // a tile that can never be whole still counts as in view while it shows
+        assert!(layout.shows(3, px(160.), px(60.)));
+        assert!(!layout.shows(0, px(160.), px(60.)));
+    }
+
+    #[test]
+    fn a_tile_finds_its_row_through_the_headings() {
+        let layout = layout();
+        assert_eq!(layout.row_of(0), Some(1));
+        assert_eq!(layout.row_of(5), Some(2));
+        assert_eq!(layout.row_of(6), Some(3));
+        assert_eq!(layout.row_of(8), Some(5));
+        assert_eq!(layout.row_of(9), None);
+        assert_eq!(layout.row(5), Some((px(390.), px(100.))));
+        assert!(layout.fits(px(100.), px(20.), px(10.)));
+        assert!(!layout.fits(px(90.), px(20.), px(10.)));
     }
 
     /// What each place of a listing shows, by a name standing in for a stable id.
@@ -431,45 +589,45 @@ mod tests {
     #[test]
     fn the_keyboard_entering_a_grid_marks_the_first_tile_in_view() {
         let mut keys = Keys::default();
-        assert_eq!(keys.draw(true, first, in_view(3)), Some(0));
-        assert_eq!(keys.opens(), Some((&"a", 0)));
+        assert_eq!(keys.draw(true, 0, first, in_view(3)), Some(0));
+        assert_eq!(keys.press(), Press::Open(&"a", 0));
     }
 
     #[test]
     fn a_return_to_the_top_of_the_page_starts_the_grid_from_its_first_tile() {
         // End reached the last tile, which was then opened
         let mut keys = Keys::default();
-        keys.draw(true, first, in_view(3));
+        keys.draw(true, 0, first, in_view(3));
         assert_eq!(keys.reach(&grid(), Walk::Last, Some(0)), Reach::To(8));
-        keys.mark("i", 8);
-        assert_eq!(keys.draw(true, first, |display| display >= 7), Some(8));
+        keys.mark("i", 8, 0);
+        assert_eq!(keys.draw(true, 0, first, |display| display >= 7), Some(8));
         // coming back put the page at its top, and Tab brings the keyboard in again
         keys.reset();
-        assert_eq!(keys.draw(false, first, in_view(3)), None);
-        assert_eq!(keys.opens(), None);
-        assert_eq!(keys.draw(true, first, in_view(3)), Some(0));
-        assert_eq!(keys.opens(), Some((&"a", 0)));
+        assert_eq!(keys.draw(false, 0, first, in_view(3)), None);
+        assert_eq!(keys.press(), Press::Hold);
+        assert_eq!(keys.draw(true, 0, first, in_view(3)), Some(0));
+        assert_eq!(keys.press(), Press::Open(&"a", 0));
     }
 
     #[test]
     fn a_marked_tile_out_of_view_while_the_grid_was_away_is_let_go() {
         let mut keys = Keys::default();
-        keys.mark("i", 8);
-        assert_eq!(keys.draw(true, first, |display| display >= 7), Some(8));
+        keys.mark("i", 8, 0);
+        assert_eq!(keys.draw(true, 0, first, |display| display >= 7), Some(8));
         // the page went back to its top without the grid being told
-        assert_eq!(keys.draw(false, first, in_view(3)), None);
-        assert_eq!(keys.draw(true, first, in_view(3)), Some(0));
+        assert_eq!(keys.draw(false, 0, first, in_view(3)), None);
+        assert_eq!(keys.draw(true, 0, first, in_view(3)), Some(0));
     }
 
     #[test]
     fn a_marked_tile_scrolled_away_is_neither_heard_nor_opened_until_a_key() {
         let mut keys = Keys::default();
-        keys.draw(true, first, in_view(3));
+        keys.draw(true, 0, first, in_view(3));
         // the wheel took the marked tile out of view
-        assert_eq!(keys.draw(true, first, |display| display >= 6), None);
-        assert_eq!(keys.opens(), None);
+        assert_eq!(keys.draw(true, 0, first, |display| display >= 6), None);
+        assert_eq!(keys.press(), Press::Hold);
         // nothing is marked behind the listener's back
-        assert_eq!(keys.draw(true, first, |display| display >= 6), None);
+        assert_eq!(keys.draw(true, 0, first, |display| display >= 6), None);
         // the next arrow starts from the first tile in view rather than moving on from it
         assert_eq!(keys.reach(&grid(), Walk::Right, Some(6)), Reach::To(6));
     }
@@ -477,11 +635,11 @@ mod tests {
     #[test]
     fn a_tile_a_key_is_gliding_toward_stays_marked_until_it_arrives() {
         let mut keys = Keys::default();
-        keys.mark("i", 8);
-        assert_eq!(keys.draw(true, first, in_view(3)), None);
-        assert_eq!(keys.opens(), None);
-        assert_eq!(keys.draw(true, first, |display| display >= 7), Some(8));
-        assert_eq!(keys.opens(), Some((&"i", 8)));
+        keys.mark("i", 8, 0);
+        assert_eq!(keys.draw(true, 0, first, in_view(3)), None);
+        assert_eq!(keys.press(), Press::Hold);
+        assert_eq!(keys.draw(true, 0, first, |display| display >= 7), Some(8));
+        assert_eq!(keys.press(), Press::Open(&"i", 8));
     }
 
     #[test]
@@ -489,15 +647,16 @@ mod tests {
         let rows = grid();
         let mut keys = Keys::default();
         keys.click();
-        assert_eq!(keys.draw(true, first, in_view(3)), None);
+        assert_eq!(keys.draw(true, 0, first, in_view(3)), None);
         for arrow in [Walk::Up, Walk::Down, Walk::Left, Walk::Right] {
             assert_eq!(keys.reach(&rows, arrow, Some(0)), Reach::Pass);
         }
-        assert_eq!(keys.opens(), None);
+        // Enter and Space keep their meaning on the page
+        assert_eq!(keys.press(), Press::Pass);
         // a page key moves on from the first tile in view, and the grid is the keyboard's now
         assert_eq!(keys.reach(&rows, Walk::PageDown(1), Some(0)), Reach::To(3));
-        keys.mark("d", 3);
-        assert_eq!(keys.draw(true, first, in_view(6)), Some(3));
+        keys.mark("d", 3, 0);
+        assert_eq!(keys.draw(true, 0, first, in_view(6)), Some(3));
         assert_eq!(keys.reach(&rows, Walk::Down, Some(0)), Reach::To(6));
 
         let mut keys = Keys::<&str>::default();
@@ -511,14 +670,46 @@ mod tests {
     #[test]
     fn the_mark_follows_its_tile_when_the_deck_is_laid_out_anew() {
         let mut keys = Keys::default();
-        keys.mark("e", 4);
-        keys.draw(true, first, in_view(9));
+        keys.mark("e", 4, 0);
+        keys.draw(true, 0, first, in_view(9));
         keys.relocate(|item, was| {
             assert_eq!((*item, was), ("e", 4));
             Some(("e", 3))
         });
-        assert_eq!(keys.opens(), Some((&"e", 3)));
+        assert_eq!(keys.press(), Press::Open(&"e", 3));
         keys.relocate(|_, _| None);
-        assert_eq!(keys.opens(), None);
+        assert_eq!(keys.press(), Press::Hold);
+    }
+
+    #[test]
+    fn a_scroll_of_the_readers_calls_off_a_tile_still_on_its_way() {
+        let mut keys = Keys::default();
+        keys.draw(true, 0, first, in_view(3));
+        // End aims at the last tile, then the wheel stops the glide before it arrives
+        assert_eq!(keys.reach(&grid(), Walk::Last, Some(0)), Reach::To(8));
+        keys.mark("i", 8, 0);
+        assert_eq!(keys.draw(true, 0, first, in_view(6)), None);
+        assert_eq!(keys.draw(true, 1, first, in_view(6)), None);
+        // nothing is marked or opened, and the next arrow starts from the first tile in view
+        assert_eq!(keys.press(), Press::Hold);
+        assert_eq!(keys.draw(true, 1, first, in_view(6)), None);
+        assert_eq!(keys.reach(&grid(), Walk::Left, Some(3)), Reach::To(3));
+    }
+
+    #[test]
+    fn enter_and_space_do_nothing_while_the_keyboards_tile_is_on_its_way_or_gone() {
+        let mut keys = Keys::default();
+        keys.draw(true, 0, first, in_view(3));
+        keys.mark("i", 8, 0);
+        keys.draw(true, 0, first, in_view(3));
+        assert_eq!(keys.press(), Press::Hold);
+        // the marked tile scrolled out of view under the wheel
+        let mut keys = Keys::default();
+        keys.draw(true, 0, first, in_view(3));
+        keys.draw(true, 1, first, |display| display >= 6);
+        assert_eq!(keys.press(), Press::Hold);
+        // only a grid the pointer focused hands them on
+        keys.click();
+        assert_eq!(keys.press(), Press::Pass);
     }
 }

@@ -49,7 +49,7 @@ use crate::shared::tracks::{
 use crate::shared::{cards, local, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
-use grid_walk::{Reach, Walk};
+use grid_walk::{Press, Reach, Walk};
 use playlists::{Awaited, PlaylistField, PlaylistSource};
 
 impl From<LibraryTab> for Section {
@@ -294,6 +294,8 @@ pub struct LibraryView {
     grid_focus: FocusHandle,
     /// The tile the keys reached in the grid, by the item it stands for.
     grid_keys: grid_walk::Keys<ItemId>,
+    /// Where each row of the deck stands, kept with the deck so a frame does not work it out.
+    card_layout: grid_walk::Layout,
     card_scrollbar: Entity<Scrollbar>,
     scrollbar: Entity<Scrollbar>,
     songs: Entity<TableState<TrackSource>>,
@@ -355,7 +357,13 @@ impl LibraryView {
                 cx.defer(move |cx| {
                     let now = me.upgrade().map(|me| me.read(cx).moves);
                     let at = router::trail(cx).read(cx).current();
-                    if opens_awaited(moves, now, &at) {
+                    // a dialog opened meanwhile is no move between pages, but it is somewhere else
+                    let modal = cx.windows().into_iter().any(|window| {
+                        window
+                            .update(cx, |_, window, cx| ui::Modal::any_open(window, cx))
+                            .unwrap_or(false)
+                    });
+                    if opens_awaited(moves, now, &at, modal) {
                         navigate(Destination::Playlist(opened), cx);
                     }
                 });
@@ -622,6 +630,7 @@ impl LibraryView {
             album_tiles: Rc::new(RefCell::new(AlbumTiles::new("library-album"))),
             grid_focus: cx.focus_handle().tab_stop(true),
             grid_keys: grid_walk::Keys::default(),
+            card_layout: grid_walk::Layout::default(),
             card_scrollbar,
             scrollbar,
             songs,
@@ -1247,18 +1256,18 @@ impl LibraryView {
         self.card_heading = heading;
         let lead = deck_lead(&self.card_rows, inset, window);
 
-        let heights = deck_heights(&self.card_rows, tile, heading);
-        if let Some((index, share)) =
-            anchor.and_then(|(key, share)| deck_row(&self.card_rows, key).map(|row| (row, share)))
-        {
-            let top = Deck::tops(&heights, gap)
-                .get(index)
-                .copied()
-                .unwrap_or(Pixels::ZERO);
-            let into = heights.get(index).copied().unwrap_or(Pixels::ZERO) * share;
-            scroll.set_offset(point(Pixels::ZERO, -(top + into + lead)));
+        if rebuilt || !self.card_layout.fits(tile, heading, gap) {
+            let heights = deck_heights(&self.card_rows, tile, heading);
+            self.card_layout = grid_walk::Layout::new(&self.card_rows, heights, gap, tile, heading);
         }
-        let caret = self.mark_grid(rebuilt, &heights, gap, lead, window, cx);
+        let heights = self.card_layout.heights().to_vec();
+        if let Some((top, height, share)) = anchor.and_then(|(key, share)| {
+            let (top, height) = self.card_layout.row(deck_row(&self.card_rows, key)?)?;
+            Some((top, height, share))
+        }) {
+            scroll.set_offset(point(Pixels::ZERO, -(top + height * share + lead)));
+        }
+        let caret = self.mark_grid(rebuilt, lead, window, cx);
 
         let rows = self.card_rows.clone();
         let section = self.section;
@@ -1570,7 +1579,7 @@ impl LibraryView {
                 }
             }))
             .on_action(cx.listener(|this, _: &Space, window, cx| {
-                // a grid the pointer focused leaves Space to play and pause, as the page does
+                // only a grid the pointer focused leaves Space to play and pause, as the page does
                 if !this.open_tile(cx) {
                     window.dispatch_action(Box::new(input::TogglePlayback), cx);
                 }
@@ -1585,34 +1594,34 @@ impl LibraryView {
     fn mark_grid(
         &mut self,
         rebuilt: bool,
-        heights: &[Pixels],
-        gap: Pixels,
         lead: Pixels,
         window: &Window,
         cx: &App,
     ) -> Option<usize> {
         let focused = self.grid_focus.is_focused(window);
         let mut keys = std::mem::take(&mut self.grid_keys);
-        let rows = self.card_rows.clone();
         if rebuilt {
+            let rows = self.card_rows.clone();
             keys.relocate(|item, was| {
                 let display = grid_walk::settle(&rows, item, was, |at| self.tile_item(at, cx))?;
                 Some((self.tile_item(display, cx)?, display))
             });
         }
-        let depth = (scrolled(self.card_scrollbar.read(cx).scroll()) - lead).max(Pixels::ZERO);
+        let bar = self.card_scrollbar.read(cx);
+        let (depth, nudges) = (
+            (scrolled(bar.scroll()) - lead).max(Pixels::ZERO),
+            bar.nudges(),
+        );
         let view = self.grid_view(cx);
+        let layout = &self.card_layout;
         let caret = keys.draw(
             focused,
+            nudges,
             || {
-                let (top, into) = Deck::at(heights, gap, depth);
-                let display = grid_walk::entry(&rows, top, into > Pixels::ZERO)?;
+                let display = layout.entry(depth, view)?;
                 Some((self.tile_item(display, cx)?, display))
             },
-            |display| {
-                deck_row(&rows, DeckKey::Card(display))
-                    .is_some_and(|index| in_view(heights, gap, index, depth, view))
-            },
+            |display| layout.shows(display, depth, view),
         );
         self.grid_keys = keys;
         caret
@@ -1667,20 +1676,21 @@ impl LibraryView {
         let Some(item) = self.tile_item(display, cx) else {
             return;
         };
-        self.grid_keys.mark(item, display);
+        let nudges = self.card_scrollbar.read(cx).nudges();
+        self.grid_keys.mark(item, display, nudges);
         self.reveal_tile(display, glide, window, cx);
         cx.notify();
     }
 
-    /// Opens the tile the keys reached, as a click on it would, answering whether there was one.
-    /// Only a tile in view opens, so a key never opens one the listener cannot see.
+    /// Opens the tile the keys reached, as a click on it would, answering false when the key
+    /// should keep the meaning it has on the page, in a grid the pointer focused. Only a tile in
+    /// view opens, so a key never opens one the listener cannot see, and with none the key does
+    /// nothing.
     fn open_tile(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((item, display)) = self
-            .grid_keys
-            .opens()
-            .map(|(item, display)| (item.clone(), display))
-        else {
-            return false;
+        let (item, display) = match self.grid_keys.press() {
+            Press::Pass => return false,
+            Press::Hold => return true,
+            Press::Open(item, display) => (item.clone(), display),
         };
         // the listing changed since the deck was laid out, and the next frame finds the tile again
         if self.tile_item(display, cx).as_ref() != Some(&item) {
@@ -1698,12 +1708,9 @@ impl LibraryView {
     /// The tile the keyboard starts from as it comes into the grid: the first one in view.
     fn entry_tile(&self, window: &Window, cx: &App) -> Option<usize> {
         let inset = cx.theme().metrics.inset;
-        let heights = deck_heights(&self.card_rows, self.card_tile, self.card_heading);
         let lead = deck_lead(&self.card_rows, inset, window);
-        let scroll = self.card_scrollbar.read(cx).scroll().clone();
-        let depth = (scrolled(&scroll) - lead).max(Pixels::ZERO);
-        let (top, into) = Deck::at(&heights, deck_gap(window), depth);
-        grid_walk::entry(&self.card_rows, top, into > Pixels::ZERO)
+        let depth = (scrolled(self.card_scrollbar.read(cx).scroll()) - lead).max(Pixels::ZERO);
+        self.card_layout.entry(depth, self.grid_view(cx))
     }
 
     /// How many rows of tiles a page key walks: those the view shows whole, and at least one.
@@ -1722,24 +1729,26 @@ impl LibraryView {
         (height - Chrome::bottom(cx)).max(Pixels::ZERO)
     }
 
-    /// Scrolls the grid just far enough to show the row holding the tile at `display`, gliding
-    /// there when `glide`.
+    /// Scrolls the grid just far enough to show the row holding the tile at `display`, with the
+    /// page's inset clear around it so its ring is not cut, gliding there when `glide`. A glide
+    /// an earlier key set off stops when this tile needs no scroll, so it cannot carry the tile
+    /// away.
     fn reveal_tile(&self, display: usize, glide: bool, window: &mut Window, cx: &mut App) {
-        let Some(index) = deck_row(&self.card_rows, DeckKey::Card(display)) else {
+        let layout = &self.card_layout;
+        let Some((top, height)) = layout.row_of(display).and_then(|index| layout.row(index)) else {
             return;
         };
         let inset = cx.theme().metrics.inset;
-        let heights = deck_heights(&self.card_rows, self.card_tile, self.card_heading);
-        let tops = Deck::tops(&heights, deck_gap(window));
-        let (Some(top), Some(height)) = (tops.get(index), heights.get(index)) else {
-            return;
-        };
-        let top = deck_lead(&self.card_rows, inset, window) + *top;
+        let top = deck_lead(&self.card_rows, inset, window) + top - inset;
+        let height = height + inset * 2.;
         let view = self.grid_view(cx);
         self.card_scrollbar.update(cx, |bar, _| {
             let shown = scrolled(bar.scroll());
-            let goal = revealed(shown, top, *height, view);
+            let goal = revealed(shown, top, height, view);
             if goal == shown {
+                if bar.gliding() {
+                    bar.place(-shown);
+                }
                 return;
             }
             match glide {
@@ -2074,21 +2083,12 @@ pub(super) fn playing_row<'a>(
     Playing::One(row)
 }
 
-/// Whether the row at `index` of a deck of rows `heights` tall, `gap` apart, shows in a view
-/// `view` tall that has scrolled `depth` into the deck.
-fn in_view(heights: &[Pixels], gap: Pixels, index: usize, depth: Pixels, view: Pixels) -> bool {
-    let tops = Deck::tops(heights, gap);
-    match (tops.get(index), heights.get(index)) {
-        (Some(top), Some(height)) => *top < depth + view && *top + *height > depth,
-        _ => false,
-    }
-}
-
 /// Whether a playlist pressed while it was still arriving opens on its own now: only on the
 /// Playlists page, at `destination`, during the visit it was pressed on, when the listener had
-/// moved `pressed` times and has moved `now` times. A page let go answers `None`.
-fn opens_awaited(pressed: u64, now: Option<u64>, destination: &Destination) -> bool {
-    now == Some(pressed) && *destination == Destination::Library(LibraryTab::Playlists)
+/// moved `pressed` times and has moved `now` times, and never behind a dialog, `modal`. A page
+/// let go answers `None`. One that does not open now is let go.
+fn opens_awaited(pressed: u64, now: Option<u64>, destination: &Destination, modal: bool) -> bool {
+    !modal && now == Some(pressed) && *destination == Destination::Library(LibraryTab::Playlists)
 }
 
 /// Where the scroll stands once a band `height` tall at `top` is in a view `view` tall that
@@ -2139,33 +2139,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_row_shows_while_any_of_it_is_in_view() {
-        let heights = [px(100.), px(100.), px(100.)];
-        // rows stand at 0, 120 and 240
-        assert!(in_view(&heights, px(20.), 0, px(0.), px(150.)));
-        assert!(in_view(&heights, px(20.), 1, px(0.), px(150.)));
-        assert!(!in_view(&heights, px(20.), 2, px(0.), px(150.)));
-        // scrolled past the first row, it is out of view
-        assert!(!in_view(&heights, px(20.), 0, px(100.), px(150.)));
-        assert!(in_view(&heights, px(20.), 2, px(100.), px(150.)));
-        // a view with no height yet shows nothing, and a row the deck lacks never shows
-        assert!(!in_view(&heights, px(20.), 0, px(0.), px(0.)));
-        assert!(!in_view(&heights, px(20.), 3, px(0.), px(1000.)));
-    }
-
-    #[test]
     fn an_awaited_playlist_opens_only_on_the_visit_to_the_playlists_page_that_pressed_it() {
         let playlists = Destination::Library(LibraryTab::Playlists);
-        assert!(opens_awaited(3, Some(3), &playlists));
-        assert!(!opens_awaited(
-            3,
-            Some(3),
-            &Destination::Library(LibraryTab::Albums)
-        ));
-        assert!(!opens_awaited(3, Some(3), &Destination::Search));
+        assert!(opens_awaited(3, Some(3), &playlists, false));
+        let albums = Destination::Library(LibraryTab::Albums);
+        assert!(!opens_awaited(3, Some(3), &albums, false));
+        assert!(!opens_awaited(3, Some(3), &Destination::Search, false));
         // the listener went elsewhere and came back to the page since
-        assert!(!opens_awaited(3, Some(5), &playlists));
-        assert!(!opens_awaited(3, None, &playlists));
+        assert!(!opens_awaited(3, Some(5), &playlists, false));
+        assert!(!opens_awaited(3, None, &playlists, false));
+        // a dialog opened over the page since, such as New playlist
+        assert!(!opens_awaited(3, Some(3), &playlists, true));
     }
 
     #[test]
