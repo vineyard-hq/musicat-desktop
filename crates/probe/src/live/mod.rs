@@ -1,6 +1,7 @@
 mod add_album;
 mod follow_artist;
 mod guest_catalog;
+mod import_enrich;
 mod import_sources;
 mod playlist_cover;
 mod playlist_ownership;
