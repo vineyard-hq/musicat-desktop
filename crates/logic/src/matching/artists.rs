@@ -214,6 +214,8 @@ pub(crate) fn agree(
     others: &[(String, Name)],
     listed: &[Name],
 ) -> Agreement {
+    let (names, others) = (reunite(names, others), reunite(others, names));
+    let (names, others) = (&names[..], &others[..]);
     let natively = names.iter().any(|(_, name)| covered(name, others, listed));
     if natively {
         return Agreement::Native;
@@ -232,6 +234,41 @@ pub(crate) fn agree(
 pub(crate) fn covered(name: &Name, others: &[(String, Name)], listed: &[Name]) -> bool {
     let parts: Vec<Name> = others.iter().map(|(_, other)| other.clone()).collect();
     others.iter().any(|(_, other)| name.joins(other, listed)) || name.made_of(&parts)
+}
+
+/// `names` with every run of two or more consecutive names joined into one where `others` credits
+/// the joined text as one act, as `Tyler` and `The Creator` are joined when `others` credits
+/// `Tyler, The Creator`. An export that splits artists at every comma splits such an act, and
+/// this reads it whole again at comparison time. One name alone is never joined, so "Earth"
+/// stays apart from "Earth, Wind & Fire", and two acts the other side credits apart stay apart.
+pub(crate) fn reunite(names: &[(String, Name)], others: &[(String, Name)]) -> Vec<(String, Name)> {
+    let mut out = Vec::with_capacity(names.len());
+    let mut at = 0;
+    while at < names.len() {
+        let joined = (at + 2..=names.len()).rev().find_map(|end| {
+            let text = names[at..end]
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let name = Name::new(&text);
+            others
+                .iter()
+                .any(|(_, other)| other.same(&name))
+                .then_some((end, (text, name)))
+        });
+        match joined {
+            Some((end, name)) => {
+                out.push(name);
+                at = end;
+            }
+            None => {
+                out.push(names[at].clone());
+                at += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Whether `text` and `other` are written in different scripts and agree once romanised.
@@ -358,6 +395,20 @@ mod tests {
                 "{act}"
             );
         }
+    }
+
+    #[test]
+    fn consecutive_credits_spelling_one_act_are_read_whole() {
+        let tyler = names(&["Tyler, The Creator"]);
+        assert_eq!(
+            agree(&names(&["Tyler", "The Creator"]), &tyler, &[]),
+            Agreement::Native
+        );
+        let earth = names(&["Earth, Wind & Fire"]);
+        assert_eq!(reunite(&names(&["Earth", "Wind & Fire"]), &earth).len(), 1);
+        let apart = names(&["Taylor Swift", "The National"]);
+        assert_eq!(reunite(&apart, &apart).len(), 2);
+        assert_eq!(agree(&names(&["Earth"]), &earth, &[]), Agreement::None);
     }
 
     #[test]

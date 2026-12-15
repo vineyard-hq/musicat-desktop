@@ -190,8 +190,10 @@ fn spotify_id(id: &str) -> bool {
     id.len() == SPOTIFY_ID && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-/// Names joined by commas, where `\,` is a comma inside a name. A comma before `The`, as in
-/// `Tyler, The Creator`, and the commas of an act in [`COMMA_NAMES`] stay inside the name.
+/// Names joined by commas, where `\,` is a comma inside a name. The commas of an act in
+/// [`COMMA_NAMES`] stay inside the name. Any other comma separates, so `Tyler, The Creator`
+/// unescaped reads as two names, which the matcher reads whole again where a catalog credits
+/// the act.
 fn escaped_commas(cell: &str) -> Vec<String> {
     let mut names = vec![String::new()];
     let mut chars = cell.chars().peekable();
@@ -217,22 +219,16 @@ fn escaped_commas(cell: &str) -> Vec<String> {
     names
 }
 
-/// Whether the comma at byte `at` of `cell` belongs to a name: one followed by a space and
-/// `The`, as in `Tyler, The Creator`, or one of an act in [`COMMA_NAMES`].
+/// Whether the comma at byte `at` of `cell` belongs to an act in [`COMMA_NAMES`].
 fn inside_name(cell: &str, at: usize) -> bool {
-    let article = cell[at + 1..]
-        .strip_prefix(' ')
-        .and_then(|after| after.get(..4))
-        .is_some_and(|word| word.eq_ignore_ascii_case("the "));
     // ASCII lowercasing keeps every byte where it was
     let lower = cell.to_ascii_lowercase();
-    article
-        || COMMA_NAMES.iter().any(|name| {
-            let name = name.to_ascii_lowercase();
-            lower
-                .match_indices(&name)
-                .any(|(start, _)| (start..start + name.len()).contains(&at))
-        })
+    COMMA_NAMES.iter().any(|name| {
+        let name = name.to_ascii_lowercase();
+        lower
+            .match_indices(&name)
+            .any(|(start, _)| (start..start + name.len()).contains(&at))
+    })
 }
 
 fn positive_seconds(seconds: f64) -> Option<Duration> {
@@ -304,9 +300,14 @@ mod tests {
             names("Daft Punk, Pharrell Williams", Join::Exportify),
             ["Daft Punk", "Pharrell Williams"]
         );
+        // an unescaped comma separates; the matcher reads the act whole again
         assert_eq!(
             names("Tyler, The Creator,Kali Uchis", Join::Exportify),
-            ["Tyler, The Creator", "Kali Uchis"]
+            ["Tyler", "The Creator", "Kali Uchis"]
+        );
+        assert_eq!(
+            names("Taylor Swift, The National", Join::Exportify),
+            ["Taylor Swift", "The National"]
         );
         assert_eq!(
             names("Earth, Wind & Fire,The Emotions", Join::Exportify),

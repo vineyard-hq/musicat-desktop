@@ -325,6 +325,11 @@ pub(crate) fn featured(source: &Form, found: &Form) -> Featured {
             .map(|(_, name)| name.clone())
             .collect()
     };
+    // an act an export split at its comma is read whole where the other side credits it so
+    let (source_all, found_all) = (
+        artists::reunite(&source_all, &found_all),
+        artists::reunite(&found_all, &source_all),
+    );
     let source_extra = lacking(&source_all, &found_all);
     let found_extra = lacking(&found_all, &source_all);
     let guest = |name: &Name, guests: &[(String, Name)]| {

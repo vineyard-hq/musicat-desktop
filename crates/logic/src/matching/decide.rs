@@ -845,6 +845,30 @@ mod tests {
     }
 
     #[test]
+    fn credits_split_at_a_comma_agree_with_the_act_they_spell() {
+        for (credits, theirs) in [
+            (&["Tyler", "The Creator"][..], &["Tyler, The Creator"][..]),
+            (&["Earth", "Wind & Fire"], &["Earth, Wind & Fire"]),
+            (
+                &["Taylor Swift", "The National"],
+                &["Taylor Swift", "The National"],
+            ),
+        ] {
+            let source = credited("Song", credits, &[], 200);
+            let candidate = Candidate::song(track("act", "Song", theirs, "", 200));
+            assert_eq!(
+                picked(&decided(&source, &[candidate])),
+                Some("act"),
+                "{credits:?} for {theirs:?}"
+            );
+        }
+        // a short name alone is still another act
+        let earth = credited("Song", &["Earth"], &[], 200);
+        let act = Candidate::song(track("act", "Song", &["Earth, Wind & Fire"], "", 200));
+        assert!(!confident(&decided(&earth, &[act])));
+    }
+
+    #[test]
     fn an_imitation_is_vetoed_unless_the_source_is_one_too() {
         let mut starboy = source("Starboy", "The Weeknd", 230);
         let tribute = song(
