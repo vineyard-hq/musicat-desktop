@@ -364,6 +364,48 @@ async fn toast_with_an_outlined_cancel_keeps_its_status_and_message(cx: &mut Tes
 }
 
 #[gpui::test]
+async fn toast_names_itself_for_its_detail_too(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Toast::new("imported", "Playlist imported")
+            .detail("179 songs added · 3 repeats kept once")
+            .render(window, cx)
+            .into_element();
+        snapshot("toast-detail", &element)
+    });
+    let lines = rendered(&lines, "toast-detail");
+    // UI Automation reads a status by its name alone, so the counts under the title go in it
+    assert!(
+        lines.iter().any(|line| line.contains("role=Status")
+            && line.contains(
+                "name=Some(\"Playlist imported, 179 songs added · 3 repeats kept once\")"
+            )),
+        "a toast's detail is left out of its name, screen readers miss the counts: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn pointerless_button_still_answers_a_screen_reader(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Button::new("dismiss")
+            .icon("icons/x.svg")
+            .tooltip("common-dismiss")
+            .pointerless(true)
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("pointerless", &element)
+    });
+    let lines = rendered(&lines, "pointerless");
+    // a covered toast lets the pointer through its buttons, yet a screen reader can press them
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("role=Button") && line.contains("click=true")),
+        "a button the pointer passes through offers no click to a screen reader: {lines:?}"
+    );
+}
+
+#[gpui::test]
 async fn form_reads_as_a_named_form(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let field = cx.new(|cx| Input::new("common-search", cx));

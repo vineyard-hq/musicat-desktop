@@ -586,9 +586,9 @@ impl ToastStack {
                 }
             });
 
-        // A leaving or covered toast keeps every button so its text does not reflow, but lets
-        // every press through to the toast in front.
-        if slot.leaving || !slot.active {
+        // A leaving toast keeps every button so its text does not reflow, but lets every press
+        // through to the toast in front and answers nothing.
+        if slot.leaving {
             return card
                 .inert()
                 .on_dismiss(|_, _, _| {})
@@ -600,19 +600,30 @@ impl ToastStack {
                 });
         }
 
+        // A covered toast lets every press through to the toast in front too, but a screen
+        // reader, which hears the whole stack, can still press its buttons.
         let toasts = self.toasts.clone();
-        let card = card
-            .on_mouse_down(
+        let card = match slot.active {
+            true => card.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.grab(id, event, cx)
                 }),
-            )
+            ),
+            false => card.inert(),
+        };
+        let card = card
             .on_dismiss(move |_, _, cx| Toasts::discard(id, cx))
-            .when_some(toast.target.clone().map(destination), |card, dest| {
-                card.on_open(move |_, cx| navigate(dest.clone(), cx))
-            });
+            // the name in a covered toast's message is a link no pointer should reach
+            .when_some(
+                toast
+                    .target
+                    .clone()
+                    .filter(|_| slot.active)
+                    .map(destination),
+                |card, dest| card.on_open(move |_, cx| navigate(dest.clone(), cx)),
+            );
         let card = match cancel {
             Some(cancel) => {
                 let toasts = toasts.clone();

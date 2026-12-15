@@ -164,6 +164,8 @@ pub struct Button {
     reachable: bool,
     /// The focus handle a reachable button holds, see [`Button::focus`].
     focus: Option<gpui::FocusHandle>,
+    /// Whether a pointer press passes through, see [`Button::pointerless`].
+    pointerless: bool,
 }
 
 impl Button {
@@ -212,6 +214,7 @@ impl Button {
             hidden_until_hover: None,
             reachable: false,
             focus: None,
+            pointerless: false,
         }
     }
 
@@ -530,6 +533,13 @@ impl Button {
         self.on_click = Some(Box::new(handler));
         self
     }
+
+    /// Lets a pointer press pass through the button to whatever lies under it while a screen
+    /// reader can still press it, for a button on a card stacked behind another.
+    pub fn pointerless(mut self, pointerless: bool) -> Self {
+        self.pointerless = pointerless;
+        self
+    }
 }
 
 impl Styled for Button {
@@ -613,6 +623,7 @@ impl RenderOnce for Button {
             hidden_until_hover,
             reachable,
             focus,
+            pointerless,
         } = self;
         // a button with a tooltip of its own keeps a cut-short label from raising a second one
         let tipped = tooltip.is_some() || reason.is_some();
@@ -1227,7 +1238,7 @@ impl RenderOnce for Button {
                 .focus_visible(move |style| style.shadow(rings))
             })
             .when(interactive, |this| {
-                this.when_some(on_click, |this, handler| {
+                this.when_some(on_click.filter(|_| !pointerless), |this, handler| {
                     this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |event, window, cx| handler(event, window, cx))
                 })
