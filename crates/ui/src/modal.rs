@@ -184,6 +184,13 @@ struct Bars(HashMap<ElementId, Entity<Scrollbar>>);
 
 impl Global for Bars {}
 
+/// How much of the window's foot a bar standing along it covers, such as the player bar, which
+/// a growing modal stops above.
+#[derive(Default)]
+struct Floor(Pixels);
+
+impl Global for Floor {}
+
 fn bar(id: &ElementId, cx: &mut App) -> Entity<Scrollbar> {
     if let Some(known) = cx.try_global::<Bars>().and_then(|bars| bars.0.get(id)) {
         return known.clone();
@@ -261,9 +268,20 @@ impl Modal {
     /// Keeps the dialog's top in one place, a little way under the title bar, rather than
     /// centring it, so a dialog whose body grows or shrinks as the listener types, such as one
     /// that shows what a pasted link names, grows downwards instead of jumping.
+    /// It grows no further than the room above the bar along the window's foot that
+    /// [`Modal::set_floor`] gives, and its body scrolls past that with the answers kept in view.
     pub fn grows(mut self) -> Self {
         self.grows = true;
         self
+    }
+
+    /// Tells growing modals how much of the window's foot a bar along it covers, such as the
+    /// player bar, so they stop above it. The app calls it whenever that bar's height changes.
+    pub fn set_floor(floor: Pixels, cx: &mut App) {
+        let floor = floor.max(Pixels::ZERO);
+        if cx.try_global::<Floor>().map(|held| held.0) != Some(floor) {
+            cx.set_global(Floor(floor));
+        }
     }
 
     pub fn child(mut self, body: impl IntoElement) -> Self {
@@ -392,6 +410,9 @@ impl RenderOnce for Modal {
         } = self;
         let scrim = scrim.unwrap_or(theme.overlay);
         let window_inset = window_inset.unwrap_or(theme.metrics.inset);
+        let floor = cx
+            .try_global::<Floor>()
+            .map_or(Pixels::ZERO, |floor| floor.0);
         let outside = dismiss.clone();
         let window_id = window.window_handle().window_id();
         let drawn = window.use_keyed_state(
@@ -447,7 +468,8 @@ impl RenderOnce for Modal {
             .map(|frame| match grows {
                 true => frame
                     .items_start()
-                    .pt(chrome + window_inset + (viewport.height - chrome) * GROWING_TOP),
+                    .pt(chrome + window_inset + (viewport.height - chrome) * GROWING_TOP)
+                    .pb(window_inset + floor),
                 false => frame.items_center(),
             })
             .justify_center()
