@@ -277,7 +277,8 @@ struct Applied {
 }
 
 /// The session's song that cannot play here, and playback here as it was held for it, so the
-/// listener changing it is told apart from the hold.
+/// listener playing or moving on is told apart from the hold. A queue edit is not such a change:
+/// it waits, unsent, until the session moves on.
 #[derive(Clone, Debug)]
 struct Held {
     song: TrackId,
@@ -1726,21 +1727,33 @@ impl Listening {
     }
 
     /// Holds playback here while the session plays `song`, which cannot play here. Playback is
-    /// paused where it stands, which after a failure is the song the queue moved on to, and taken
-    /// as shared, so nothing of it goes to the session. The hold lasts until the session moves on.
+    /// paused where it stands, which after a failure is the song the queue moved on to, so nothing
+    /// of it goes to the session. The hold lasts until the session moves on. Where playback here
+    /// stands is taken as shared when the hold begins or playback here moved on, since the queue
+    /// moving with it is no edit, but not when only play was pressed, so a song queued meanwhile
+    /// still waits to go out.
     fn stay_on(&mut self, song: TrackId, cx: &mut Context<Self>) {
-        if self.held.as_ref().is_none_or(|held| held.song != song) {
-            log::info!(
-                "listening: {song} cannot play here, holding playback until the session moves on"
-            );
-        }
+        let mark = self.mark(cx);
+        let moved = match &self.held {
+            Some(held) if held.song == song => {
+                held.mark.track != mark.track || held.mark.row != mark.row
+            }
+            _ => {
+                log::info!(
+                    "listening: {song} cannot play here, holding playback until the session moves on"
+                );
+                true
+            }
+        };
         if self.playback.read(cx).wants_playing() {
             self.playback.update(cx, |playback, cx| {
                 playback.locally(cx, |playback, cx| playback.pause(cx))
             });
         }
         self.deferred = None;
-        self.settle_baseline(cx);
+        if moved {
+            self.settle_baseline(cx);
+        }
         self.held = Some(Held {
             song,
             mark: self.mark(cx),
@@ -1750,7 +1763,8 @@ impl Listening {
     /// Keeps playback here held while the session plays a song that cannot play here, and
     /// answers whether what the listener changed may go to the session. Only the host may move
     /// the session off such a song, by playing or picking anything here, which then plays for
-    /// everyone. Anyone else is held again, so no member takes the others off a song they have.
+    /// everyone, with any song queued meanwhile. Anyone else is held again, so no member takes
+    /// the others off a song they have. A queue edit alone waits for the session to move on.
     fn keep_hold(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(held) = &self.held else {
             return true;
@@ -2291,7 +2305,7 @@ fn held_for(
 /// What a look at playback here calls for while it is held for a song that cannot play here.
 #[derive(Debug, PartialEq, Eq)]
 enum OnHold {
-    /// Nothing changed since the hold.
+    /// Nothing played or moved on since the hold, though the queue may have been edited.
     Unchanged,
     /// A member changed something, which is undone, since only the host moves the session off.
     Again,
@@ -2300,7 +2314,8 @@ enum OnHold {
 }
 
 fn on_hold(held: &Mark, now: &Mark, hosting: bool) -> OnHold {
-    match (held == now, hosting) {
+    let still = held.track == now.track && held.row == now.row && held.playing == now.playing;
+    match (still, hosting) {
         (true, _) => OnHold::Unchanged,
         (false, false) => OnHold::Again,
         (false, true) => OnHold::TakenOver,
@@ -2742,6 +2757,19 @@ mod tests {
         assert_eq!(on_hold(&held, &held, true), OnHold::Unchanged);
         assert_eq!(on_hold(&held, &played, false), OnHold::Again);
         assert_eq!(on_hold(&held, &played, true), OnHold::TakenOver);
+        let skipped = mark("c", false, &[]);
+        assert_eq!(on_hold(&held, &skipped, false), OnHold::Again);
+        assert_eq!(on_hold(&held, &skipped, true), OnHold::TakenOver);
+    }
+
+    /// A song queued while held is no move: the host keeps the session on the held song, and
+    /// the edit waits, unsent, for the session to move on.
+    #[test]
+    fn a_queue_edit_while_held_neither_takes_over_nor_counts_as_shared() {
+        let held = mark("b", false, &[("c", false)]);
+        let queued = mark("b", false, &[("x", true), ("c", false)]);
+        assert_eq!(on_hold(&held, &queued, true), OnHold::Unchanged);
+        assert_eq!(on_hold(&held, &queued, false), OnHold::Unchanged);
     }
 
     /// The host taking over plays what is here for everyone: the song the queue moved on to
