@@ -34,6 +34,9 @@ const CLOSE_FADE: f32 = 0.7;
 /// the radius a button uses, and scaling it keeps a dialog square when corners are set to square.
 /// The scaled radius never passes what Rounded gives, since Round doubled bulges a dialog.
 const ROUNDING: f32 = 2.;
+/// How far down the room under the title bar a dialog that grows keeps its top, as a share of
+/// that room's height.
+const GROWING_TOP: f32 = 0.15;
 
 type Dismiss = Rc<dyn Fn(&(), &mut Window, &mut App)>;
 
@@ -211,6 +214,7 @@ pub struct Modal {
     pane: Option<AnyElement>,
     scrim: Option<gpui::Hsla>,
     window_inset: Option<Pixels>,
+    grows: bool,
 }
 
 impl Modal {
@@ -233,6 +237,7 @@ impl Modal {
             pane: None,
             scrim: None,
             window_inset: None,
+            grows: false,
         }
     }
 
@@ -250,6 +255,14 @@ impl Modal {
     /// Sets the space between the window edges and the dialog's frame.
     pub fn window_inset(mut self, inset: Pixels) -> Self {
         self.window_inset = Some(inset);
+        self
+    }
+
+    /// Keeps the dialog's top in one place, a little way under the title bar, rather than
+    /// centring it, so a dialog whose body grows or shrinks as the listener types, such as one
+    /// that shows what a pasted link names, grows downwards instead of jumping.
+    pub fn grows(mut self) -> Self {
+        self.grows = true;
         self
     }
 
@@ -375,6 +388,7 @@ impl RenderOnce for Modal {
             pane,
             scrim,
             window_inset,
+            grows,
         } = self;
         let scrim = scrim.unwrap_or(theme.overlay);
         let window_inset = window_inset.unwrap_or(theme.metrics.inset);
@@ -430,7 +444,12 @@ impl RenderOnce for Modal {
             .p(window_inset)
             .pt(chrome + window_inset)
             .flex()
-            .items_center()
+            .map(|frame| match grows {
+                true => frame
+                    .items_start()
+                    .pt(chrome + window_inset + (viewport.height - chrome) * GROWING_TOP),
+                false => frame.items_center(),
+            })
             .justify_center()
             // The scrim and the panel leave separately. The panel shrinks a little as it fades,
             // and a scrim shrinking with it would bare the window's edges.

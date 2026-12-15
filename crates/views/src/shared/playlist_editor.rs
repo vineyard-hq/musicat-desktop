@@ -131,6 +131,9 @@ pub(crate) struct PlaylistEditor {
     buttons: Buttons,
     /// Set when a link moved over from the name field, so the next frame moves the focus with it.
     focus_link: bool,
+    /// The name field's text as the dialog last saw it, which tells a link pasted in one edit
+    /// from one typed a character at a time.
+    name_seen: String,
 }
 
 /// The focus of each button of the dialog, so Tab walks from the fields on to them in order.
@@ -222,6 +225,7 @@ impl PlaylistEditor {
                         apply: cx.focus_handle(),
                     },
                     focus_link: false,
+                    name_seen: String::new(),
                 }
             });
             cx.set_global(Installed(editor));
@@ -391,17 +395,16 @@ impl PlaylistEditor {
                 || Musicat::global(cx).imports.read(cx).file_chosen())
     }
 
-    /// Moves a link typed or pasted into the name field over to the link field, which looks the
-    /// list up and fills the name in from it, so pasting a link and pressing Import works from
-    /// the field the dialog starts in.
+    /// Moves a link pasted into the name field over to the link field, which looks the list up
+    /// and fills the name in from it, so pasting a link and pressing Import works from the field
+    /// the dialog starts in. A link typed there a character at a time stays where it is typed.
     fn link_from_name(&mut self, name: &Entity<Input>, cx: &mut Context<Self>) {
-        if !self.links(cx) {
+        let text = name.read(cx).text().to_owned();
+        let before = std::mem::replace(&mut self.name_seen, text.clone());
+        if !self.links(cx) || !link_arrived(&before, &text) {
             return;
         }
-        let text = name.read(cx).text().trim().to_owned();
-        if !link_in_name(&text) {
-            return;
-        }
+        let text = text.trim().to_owned();
         self.filled_name = None;
         name.update(cx, |input, cx| input.set_text("", cx));
         self.link.update(cx, |input, cx| input.set_text(text, cx));
@@ -994,7 +997,10 @@ impl Render for PlaylistEditor {
         };
         let order = fields.into_iter().chain(buttons.clone());
 
+        // the card of a pasted link comes and goes under the field, so the dialog grows down
+        let grows = self.links(cx);
         Modal::new("playlist-editor", edit.title())
+            .when(grows, Modal::grows)
             .focus(self.focus.handle())
             .tab_order(order)
             .w(width)
@@ -1201,6 +1207,14 @@ fn link_in_name(text: &str) -> bool {
         && music::link::pasted(text).is_some_and(|url| music::import::links::read(&url).is_some())
 }
 
+/// Whether one edit of the name field, from `before` to `after`, brought in a whole link to
+/// import, as a paste does: the field holds nothing but the link, and nothing it held before is
+/// part of it. A link typed a character at a time grows from what was there, so it never counts.
+fn link_arrived(before: &str, after: &str) -> bool {
+    let before = before.trim();
+    link_in_name(after) && (before.is_empty() || !after.contains(before))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1375,6 +1389,30 @@ mod tests {
         assert!(!filled_by_dialog("Mine", None));
         assert!(!filled_by_dialog("Road trip 2", Some("Road trip")));
         assert!(!filled_by_dialog("", Some("Road trip")));
+    }
+
+    #[test]
+    fn only_a_link_pasted_whole_moves_over() {
+        let link = "https://music.youtube.com/playlist?list=PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i";
+        // pasted into an empty field, or over a name that was selected
+        assert!(link_arrived("", link));
+        assert!(link_arrived("  ", link));
+        assert!(link_arrived("Road trip", link));
+        // typed a character at a time, every step grows from the one before and stays put,
+        // even once the text reads as a link
+        let mut before = String::new();
+        for (end, _) in link.char_indices().skip(1).chain([(link.len(), ' ')]) {
+            let after = &link[..end];
+            assert!(!link_arrived(&before, after), "{after} moved while typed");
+            before = after.to_owned();
+        }
+        // typed in chunks, as a fast typist or a key repeat delivers it
+        assert!(!link_arrived(
+            "https://music.youtube.com/playlist?list=PL4f",
+            "https://music.youtube.com/playlist?list=PL4fGSI1pDJn6"
+        ));
+        // a name stays a name
+        assert!(!link_arrived("", "Road trip"));
     }
 
     #[test]
