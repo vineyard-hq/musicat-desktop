@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use futures::{SinkExt as _, StreamExt as _};
+use futures::StreamExt as _;
 use gpui::{App, AsyncApp, Context, Entity, Task, WeakEntity};
 use logic::matching::{
     Candidate, Catalog as _, Doubt, Import, Lookup, MATCHER, Outcome as Match, Policy, Verdict,
@@ -36,15 +36,14 @@ use storage::Database;
 use crate::history::RETRY_BACKOFF;
 use crate::match_catalog::MatchCatalog;
 use crate::{
-    Io, Library, Network, Outcome, Reconnected, Session, SessionEvent, Shelf, Target, Toast,
-    Toasts, join,
+    Io, Library, LibraryEvent, Network, Outcome, Reconnected, Session, SessionEvent, Shelf, Target,
+    Toast, Toasts, join,
 };
 
 pub use file::{FileFacts, FileFormat};
 pub use read::Problem;
 use read::Reach;
 pub use review::{Left, ReviewKey, Searched, Unresolved};
-use second_look::Looked;
 
 /// How many times in a row a job may fail for a reason other than a lost connection before it
 /// gives up.
@@ -52,6 +51,15 @@ const TRIES: usize = 6;
 /// How many recordings the matcher looks up at once. Their requests still queue on each host's
 /// pace, so this bounds the work under way, not the rate.
 const IN_FLIGHT: usize = 4;
+
+/// How often a job waiting on its matcher checks whether Stop was pressed.
+const TICK: Duration = Duration::from_millis(250);
+/// How long a running job has to end once Stop is pressed before it is ended without it.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How long a job's matcher may go without deciding a song before the job is put aside, its
+/// undecided songs left for review, so one import can never hold the queue for good. Longer
+/// than any wait a throttling service can ask for.
+const STALL: Duration = Duration::from_secs(10 * 60);
 
 /// How long typing in the link field has to pause before a whole link's card is asked for.
 const PAUSE: Duration = Duration::from_millis(400);
@@ -358,6 +366,8 @@ pub struct Imports {
     load_task: Option<Task<()>>,
     run_task: Option<Task<()>>,
     retry_task: Option<Task<()>>,
+    /// Ends the running job as stopped should its run not hear Stop in time.
+    stop_task: Option<Task<()>>,
     revisit_task: Option<Task<()>>,
     /// The saves of jobs nothing waits on, one after another in the order they were asked for.
     /// It outlives a sign-out, so a stop is never lost to one.
@@ -389,6 +399,12 @@ impl Imports {
         .detach();
         cx.subscribe(network, |this, _, _: &Reconnected, cx| this.retry_now(cx))
             .detach();
+        cx.subscribe(&library, |this, _, event: &LibraryEvent, cx| {
+            if let LibraryEvent::PlaylistGone(playlist) = event {
+                this.gone(playlist, cx);
+            }
+        })
+        .detach();
         let mut imports = Self {
             session,
             library,
@@ -410,6 +426,7 @@ impl Imports {
             load_task: None,
             run_task: None,
             retry_task: None,
+            stop_task: None,
             revisit_task: None,
             keep_task: None,
             review: review::Review::default(),
@@ -822,9 +839,64 @@ impl Imports {
         };
         if index == 0 && self.run_task.is_some() {
             self.stop.store(true, Ordering::Relaxed);
+            // a run that has not heard the stop by the end of its grace is dropped, and the job
+            // ends as stopped with what it reported written
+            let (stop, playlist) = (self.stop.clone(), playlist.clone());
+            self.stop_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STOP_GRACE).await;
+                this.update(cx, |this, cx| {
+                    this.stop_task = None;
+                    if !Arc::ptr_eq(&this.stop, &stop) || this.run_task.is_none() {
+                        return;
+                    }
+                    log::warn!(
+                        "imports: the import did not stop within {STOP_GRACE:?}, so it ends"
+                    );
+                    this.run_task = None;
+                    if let Some(index) = this
+                        .jobs
+                        .iter()
+                        .position(|job| ItemId::provider(&job.playlist) == playlist)
+                    {
+                        this.end_stopped(index, cx);
+                    }
+                })
+                .ok();
+            }));
             return;
         }
         self.end_stopped(index, cx);
+    }
+
+    /// Ends the import into `playlist` at once as the listener deleted the playlist, with the
+    /// failure that says so, and goes on with the next. A playlist not made yet is not theirs
+    /// to delete, so its job goes on.
+    fn gone(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .jobs
+            .iter()
+            .position(|job| job.created && ItemId::provider(&job.playlist) == *playlist)
+        else {
+            return;
+        };
+        if index == 0 {
+            self.stop.store(true, Ordering::Relaxed);
+            self.run_task = None;
+            self.retry_task = None;
+            self.stop_task = None;
+            self.waiting = false;
+            self.retries = Retries::default();
+        }
+        let mut job = self.jobs.remove(index);
+        log::info!("imports: the playlist of an import was deleted, so the import ends");
+        job.phase = Phase::Failed;
+        job.failure = Some(Failure::Gone);
+        self.keep(&job, cx);
+        if !job.revisit {
+            self.say_ended(&job, ended_toast(&job), cx);
+        }
+        self.run(cx);
+        cx.notify();
     }
 
     /// Ends the job at `index` as the listener stopped it, keeps it so and goes on with the next.
@@ -1012,6 +1084,7 @@ impl Imports {
         self.load_task = None;
         self.run_task = None;
         self.retry_task = None;
+        self.stop_task = None;
         self.revisit_task = None;
         self.review = review::Review::default();
         self.toasts.clear();
@@ -1697,7 +1770,7 @@ async fn matching(
         let (database, scope) = (run.database.clone(), run.scope.clone());
         blocking(run, move || store::looked(&database, &scope, MATCHER)).await?
     };
-    let mut reached = second_look::Reached::new(looked_before);
+    let reached = second_look::Reached::new(looked_before);
     let looked: HashMap<u32, Option<u32>> = entries
         .iter()
         .filter(|entry| entry.outcome == EntryOutcome::Pending)
@@ -1709,93 +1782,50 @@ async fn matching(
     // the matcher runs on tokio and hands each outcome over in order, at most a few ahead, with
     // the source's fuller description of the song when a second look read one, and whether a
     // second look ran to its end
-    let (mut sender, mut outcomes) =
-        futures::channel::mpsc::channel::<(u32, Verdict, Option<Box<SourceRecording>>, bool)>(
-            IN_FLIGHT,
-        );
-    let stop = run.stop.clone();
-    let (sources, enrichers) = (run.reach.sources.clone(), run.enrichers.clone());
+    let (sender, mut outcomes) =
+        futures::channel::mpsc::channel::<second_look::Decision>(IN_FLIGHT);
+    let decider = second_look::Decider {
+        looked,
+        reached,
+        sources: run.reach.sources.clone(),
+        enrichers: run.enrichers.clone(),
+        stop: run.stop.clone(),
+    };
     let matcher = run.io.spawn(async move {
         let mut memory = memory;
         memory.check_playable(catalog.as_ref()).await?;
         let import = Import::new(catalog.as_ref(), memory, Policy::default());
-        let mut matches = std::pin::pin!(import.matches(wanted, IN_FLIGHT));
-        // set once a source or a catalog of the second look is unreachable or refusing
-        let mut cut: Option<Lookup> = None;
-        while let Some((source, matched)) = matches.next().await {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let position = source.position;
-            let before = looked.get(&position).copied().flatten();
-            let again = before != Some(MATCHER) && !reached.contains(&source);
-            // the stored original already holds what the source's details said
-            let details = second_look::details_of(&sources, &source).filter(|_| before.is_none());
-            // another copy of a recording this run looked at takes what that look found
-            let copied = match &matched.verdict {
-                Verdict::Decided(outcome)
-                    if before != Some(MATCHER)
-                        && second_look::wanted(
-                            &source,
-                            outcome,
-                            details.is_some(),
-                            !enrichers.is_empty(),
-                        ) =>
-                {
-                    reached.found(&source)
-                }
-                _ => None,
-            };
-            let outcome = match &matched.verdict {
-                _ if let Some(found) = copied => (
-                    position,
-                    found.verdict.clone(),
-                    found.described.clone(),
-                    true,
-                ),
-                Verdict::Decided(outcome)
-                    if again
-                        && second_look::wanted(
-                            &source,
-                            outcome,
-                            details.is_some(),
-                            !enrichers.is_empty(),
-                        ) =>
-                {
-                    match cut {
-                        Some(why) => (position, Verdict::Deferred(why), None, false),
-                        None => match second_look::look(
-                            &import,
-                            source.clone(),
-                            matched.verdict,
-                            details,
-                            &enrichers,
-                            &stop,
-                        )
-                        .await
-                        {
-                            Looked::Done { described, verdict } => {
-                                reached.insert(&source, &verdict, &described);
-                                (position, verdict, described, true)
-                            }
-                            Looked::Cut(why) => {
-                                cut = Some(why);
-                                (position, Verdict::Deferred(why), None, false)
-                            }
-                            Looked::Stopped => return Ok(()),
-                        },
-                    }
-                }
-                _ => (position, matched.verdict, None, false),
-            };
-            if sender.send(outcome).await.is_err() {
-                return Ok(());
-            }
-        }
-        Ok::<(), Lookup>(())
+        decider.decide(&import, wanted, IN_FLIGHT, sender).await
     });
+    // dropping the run, as a stop that outlasts its grace does, ends the matcher with it
+    let _matcher = Aborting(matcher.abort_handle());
     let mut deferred: Option<Lookup> = None;
-    while let Some((position, verdict, described, looked)) = outcomes.next().await {
+    // when the matcher last handed a song over
+    let mut heard = Instant::now();
+    let mut stalled = false;
+    loop {
+        let tick = cx.background_executor().timer(TICK);
+        let next = match futures::future::select(outcomes.next(), tick).await {
+            futures::future::Either::Left((next, _)) => next,
+            futures::future::Either::Right(_) => {
+                // Stop ends the job now, whatever the matcher is waiting for
+                if run.stop.load(Ordering::Relaxed) {
+                    matcher.abort();
+                    return Ok(true);
+                }
+                if heard.elapsed() >= STALL {
+                    matcher.abort();
+                    stalled = true;
+                    put_aside(job, run, entries).await?;
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some((position, verdict, described, looked)) = next else {
+            break;
+        };
+        heard = Instant::now();
         let Some(entry) = entries.iter_mut().find(|entry| entry.position == position) else {
             continue;
         };
@@ -1827,13 +1857,16 @@ async fn matching(
             return Ok(true);
         }
     }
-    match matcher.await {
-        Ok(Ok(())) => {}
-        Ok(Err(why)) => deferred = Some(worse(deferred, why)),
-        Err(error) => {
-            log::warn!("imports: the matcher stopped: {error}");
-            return Err(Halt::Retry);
-        }
+    match stalled {
+        true => publish(job, entries, this, cx)?,
+        false => match matcher.await {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => deferred = Some(worse(deferred, why)),
+            Err(error) => {
+                log::warn!("imports: the matcher stopped: {error}");
+                return Err(Halt::Retry);
+            }
+        },
     }
     if run.stop.load(Ordering::Relaxed) {
         return Ok(true);
@@ -1852,6 +1885,27 @@ async fn matching(
             })
         }
     }
+}
+
+/// Leaves every entry still undecided for the listener, as a job whose matcher decided nothing
+/// for [`STALL`] is put aside: each keeps its place for review, and the job ends so the next
+/// import can start.
+async fn put_aside(job: &Job, run: &Run, entries: &mut [Entry]) -> std::result::Result<(), Halt> {
+    let mut changed = Vec::new();
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.outcome == EntryOutcome::Pending)
+    {
+        entry.outcome = EntryOutcome::Unresolved;
+        entry.matcher = Some(MATCHER);
+        changed.push(entry.clone());
+    }
+    log::warn!(
+        "imports: the matcher decided nothing for {STALL:?}, so the {} songs still waiting are \
+         left for review and the import ends",
+        changed.len()
+    );
+    save_entries(run, job, &changed).await
 }
 
 /// Looks up by id every entry of a file that names a song of a service Musicat plays, so it goes

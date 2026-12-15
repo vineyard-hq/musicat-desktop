@@ -8,12 +8,36 @@
 //! the entry waits with the job for the next try.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
-use logic::matching::{Import, Lookup, Outcome, Verdict};
+use futures::channel::mpsc;
+use futures::future::{self, Either};
+use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
+use logic::matching::{Import, Lookup, MATCHER, Matched, Outcome, Verdict};
 use music::import::enrich::{EnrichError, Enriched, Enricher};
 use music::import::{Details, RetrieveError, Source, SourceKey, SourceRecording};
+
+/// The longest one song's second look may take, all its requests and waits together. A look
+/// still going then is given up, and the song keeps the verdict the list alone gave it.
+pub(super) const LOOK_LIMIT: Duration = Duration::from_secs(60);
+
+/// What the matcher hands the app for one entry, in source order: its position, its verdict,
+/// the source's fuller description of the song when a second look read one, and whether a
+/// second look ran to its end.
+pub(super) type Decision = (u32, Verdict, Option<Box<SourceRecording>>, bool);
+
+/// What deciding a job's pending entries needs beside the matcher: the matcher version each
+/// entry was last looked at under, the recordings looked at before, where to ask for more of a
+/// song, and the job's Stop.
+pub(super) struct Decider {
+    pub looked: HashMap<u32, Option<u32>>,
+    pub reached: Reached,
+    pub sources: Arc<[Arc<dyn Source>]>,
+    pub enrichers: Arc<[Arc<dyn Enricher>]>,
+    pub stop: Arc<AtomicBool>,
+}
 
 /// How far a second look got.
 #[derive(Debug, PartialEq)]
@@ -29,6 +53,143 @@ pub(super) enum Looked {
     Cut(Lookup),
     /// The listener stopped the job.
     Stopped,
+}
+
+impl Decider {
+    /// Matches `pending` with `import`, `in_flight` at once, gives an entry it could not decide
+    /// from the list alone its second look, and hands each verdict over to `sender` in source
+    /// order. Ends early, with what it sent so far, once Stop is pressed or nobody listens. A
+    /// source or catalog of the second look that is unreachable or refusing defers every entry
+    /// still wanting one.
+    pub async fn decide(
+        mut self,
+        import: &Import<'_>,
+        pending: Vec<SourceRecording>,
+        in_flight: usize,
+        mut sender: mpsc::Sender<Decision>,
+    ) -> Result<(), Lookup> {
+        let (looks, decisions) = import.ahead(pending, in_flight);
+        // the looks are polled the whole time, a second look's wait included, since a look left
+        // waiting holds one of its host's request slots that the second look's search may need
+        let looks = std::pin::pin!(looks.then(|()| future::pending::<std::convert::Infallible>()));
+        let work = std::pin::pin!(async move {
+            let mut decisions = std::pin::pin!(decisions);
+            // set once a source or a catalog of the second look is unreachable or refusing
+            let mut cut: Option<Lookup> = None;
+            while let Some((source, matched)) = decisions.next().await {
+                if self.stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let Some(outcome) = self.decided(import, source, matched, &mut cut).await else {
+                    return Ok(());
+                };
+                if sender.send(outcome).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        });
+        match future::select(work, looks).await {
+            Either::Left((ended, _)) => ended,
+            Either::Right((never, _)) => match never {},
+        }
+    }
+
+    /// The decision for `source`, which the matcher took to `matched`, after its second look
+    /// when it gets one, or `None` once Stop was pressed during that look. A look that takes
+    /// longer than [`LOOK_LIMIT`] is given up: the song keeps its first verdict, and the import
+    /// goes on.
+    async fn decided(
+        &mut self,
+        import: &Import<'_>,
+        source: SourceRecording,
+        matched: Matched,
+        cut: &mut Option<Lookup>,
+    ) -> Option<Decision> {
+        let position = source.position;
+        let before = self.looked.get(&position).copied().flatten();
+        let again = before != Some(MATCHER) && !self.reached.contains(&source);
+        // the stored original already holds what the source's details said
+        let details = details_of(&self.sources, &source).filter(|_| before.is_none());
+        let enrichers = !self.enrichers.is_empty();
+        let Verdict::Decided(outcome) = &matched.verdict else {
+            return Some((position, matched.verdict, None, false));
+        };
+        if before == Some(MATCHER) || !wanted(&source, outcome, details.is_some(), enrichers) {
+            return Some((position, matched.verdict, None, false));
+        }
+        // another copy of a recording this run looked at takes what that look found
+        if let Some(found) = self.reached.found(&source) {
+            return Some((
+                position,
+                found.verdict.clone(),
+                found.described.clone(),
+                true,
+            ));
+        }
+        if !again {
+            return Some((position, matched.verdict, None, false));
+        }
+        if let Some(why) = *cut {
+            return Some((position, Verdict::Deferred(why), None, false));
+        }
+        let waiting = Waiting::default();
+        let looked = tokio::time::timeout(
+            LOOK_LIMIT,
+            look(
+                import,
+                source.clone(),
+                matched.verdict.clone(),
+                details,
+                &self.enrichers,
+                &self.stop,
+                &waiting,
+            ),
+        )
+        .await;
+        Some(match looked {
+            Ok(Looked::Done { described, verdict }) => {
+                self.reached.insert(&source, &verdict, &described);
+                (position, verdict, described, true)
+            }
+            Ok(Looked::Cut(why)) => {
+                log::info!(
+                    "imports: {} is not answering for now ({why}), so the songs still wanting \
+                     a second look wait for the next try",
+                    waiting.now()
+                );
+                *cut = Some(why);
+                (position, Verdict::Deferred(why), None, false)
+            }
+            Ok(Looked::Stopped) => return None,
+            Err(_) => {
+                log::warn!(
+                    "imports: a second look at the song at {position} waited more than \
+                     {LOOK_LIMIT:?} for {}; it keeps its first verdict",
+                    waiting.now()
+                );
+                (position, matched.verdict, None, false)
+            }
+        })
+    }
+}
+
+/// What a second look is waiting for, named in the log when it takes too long: the service
+/// and the kind of request, never the song.
+#[derive(Default)]
+pub(super) struct Waiting(std::sync::Mutex<&'static str>);
+
+impl Waiting {
+    fn on(&self, what: &'static str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = what;
+    }
+
+    fn now(&self) -> &'static str {
+        match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            "" => "nothing yet",
+            what => what,
+        }
+    }
 }
 
 /// The recordings a second look under this matcher already reached, by their keys: those an
@@ -145,6 +306,7 @@ pub(super) async fn look(
     details: Option<&dyn Details>,
     enrichers: &[Arc<dyn Enricher>],
     stop: &AtomicBool,
+    waiting: &Waiting,
 ) -> Looked {
     let stopped = || stop.load(Ordering::Relaxed);
     let mut verdict = first;
@@ -155,12 +317,14 @@ pub(super) async fn look(
             return Looked::Stopped;
         }
         let mut fuller = source.clone();
+        waiting.on(details_name(&source));
         let answer = details.detail(&mut fuller, stop).await;
         if stopped() {
             return Looked::Stopped;
         }
         match answer {
             Ok(true) => {
+                waiting.on("the catalog search");
                 let again = import.again(&fuller, &Enriched::new(&fuller)).await;
                 if stopped() {
                     return Looked::Stopped;
@@ -191,6 +355,7 @@ pub(super) async fn look(
         if stopped() {
             return Looked::Stopped;
         }
+        waiting.on(enricher.catalog().key());
         let answer = enricher.enrich(&source, names, stop).await;
         if stopped() {
             return Looked::Stopped;
@@ -212,6 +377,7 @@ pub(super) async fn look(
         }
     }
     if learned {
+        waiting.on("the catalog search");
         let again = import.again(&source, &enriched).await;
         if stopped() {
             return Looked::Stopped;
@@ -221,6 +387,17 @@ pub(super) async fn look(
         }
     }
     Looked::Done { described, verdict }
+}
+
+/// The name the log gives the details request of `source`'s own service.
+fn details_name(source: &SourceRecording) -> &'static str {
+    match source.id.as_ref().map(|id| id.kind) {
+        Some(music::import::SourceKind::Spotify) => "spotify's song details",
+        Some(music::import::SourceKind::AppleMusic) => "apple music's song details",
+        Some(music::import::SourceKind::Deezer) => "deezer's song details",
+        Some(music::import::SourceKind::Tidal) => "tidal's song details",
+        _ => "the source's song details",
+    }
 }
 
 /// Takes `again` in place of `verdict` when it is better: confident, or anything at all where
@@ -450,6 +627,7 @@ mod tests {
             details,
             enrichers,
             stop,
+            &Waiting::default(),
         ))
     }
 
@@ -735,5 +913,204 @@ mod tests {
         assert_eq!(fuller.duration, Some(Duration::from_secs(200)));
         assert_eq!(verdict, decided(nothing()));
         assert_eq!(*catalog.asked.lock().unwrap(), [true]);
+    }
+
+    /// A catalog that knows no song and answers each request after `latency`, holding one of
+    /// its host's request slots meanwhile, as a YouTube Music search does on [`Pace`].
+    struct Paced {
+        pace: music::pace::Pace,
+        latency: Duration,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Paced {
+        async fn answer<T>(&self, query: &str) -> Result<Vec<T>, Lookup> {
+            let turn = self.pace.turn().await;
+            self.asked.lock().unwrap().push(query.to_owned());
+            tokio::time::sleep(self.latency).await;
+            turn.succeeded();
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl Catalog for Paced {
+        fn has_soundcloud(&self) -> bool {
+            false
+        }
+        async fn songs(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+            self.answer(query).await
+        }
+        async fn videos(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+            self.answer(query).await
+        }
+        async fn albums(&self, query: &str) -> Result<Vec<Album>, Lookup> {
+            self.answer(query).await
+        }
+        async fn album_tracks(&self, _: &ItemId) -> Result<Vec<Candidate>, Lookup> {
+            self.answer("album").await
+        }
+        async fn soundcloud(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+            self.answer(query).await
+        }
+        async fn tracks(&self, _: &[TrackId]) -> Result<Vec<Track>, Lookup> {
+            self.answer("tracks").await
+        }
+    }
+
+    /// MusicBrainz as the import met it: every request waits its turn on the process's shared
+    /// MusicBrainz pace, the first two answers of each lookup are 503 with `Retry-After: 1`,
+    /// which hold the pace, and the third gives the main artist another name.
+    struct Busy {
+        sent: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl Enricher for Busy {
+        fn catalog(&self) -> Named {
+            Named::MusicBrainz
+        }
+        async fn enrich(
+            &self,
+            recording: &SourceRecording,
+            _: bool,
+            stop: &AtomicBool,
+        ) -> Result<Enrichment, EnrichError> {
+            for attempt in 1..=3 {
+                music::musicbrainz::turn().await;
+                if stop.load(Ordering::Relaxed) {
+                    return Err(EnrichError::Offline);
+                }
+                *self.sent.lock().unwrap() += 1;
+                if attempt < 3 {
+                    // 503, Retry-After: 1
+                    music::musicbrainz::hold(Duration::from_secs(1)).await;
+                    continue;
+                }
+            }
+            let name = recording.primary().unwrap_or_default().to_owned();
+            Ok(Enrichment {
+                catalog: Named::MusicBrainz,
+                recording: None,
+                artist: Some(music::import::enrich::Names {
+                    of: name.clone(),
+                    id: format!("mbid-{name}"),
+                    names: vec![music::import::enrich::Alias {
+                        name: format!("{name} Alias"),
+                        kind: music::import::enrich::AliasKind::Alias,
+                        locale: None,
+                    }],
+                }),
+            })
+        }
+    }
+
+    /// The freeze of the third VM run: several songs of a list in a row get a second look,
+    /// MusicBrainz answers each busy twice before it answers, and each second look then searches
+    /// by the name it learned. Every song must come back, and soon.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_look_after_busy_answers_never_stalls_the_import() {
+        let catalog = Paced {
+            pace: music::pace::Pace::new(music::pace::Host::YouTubeMusic.limits()),
+            latency: Duration::from_secs(2),
+            asked: Mutex::new(Vec::new()),
+        };
+        let busy = Arc::new(Busy {
+            sent: Mutex::new(0),
+        });
+        let songs: Vec<SourceRecording> = (0..8)
+            .map(|position| {
+                let mut source = SourceRecording::new(position, format!("Song {position}"));
+                source.artists = vec![Credit::primary(format!("Artist {position}"))];
+                source
+            })
+            .collect();
+        let decider = Decider {
+            looked: HashMap::new(),
+            reached: Reached::new(HashSet::new()),
+            sources: Arc::from(Vec::<Arc<dyn Source>>::new()),
+            enrichers: Arc::from(vec![busy.clone() as Arc<dyn Enricher>]),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let import = Import::new(&catalog, Memory::default(), Policy::default());
+        let (sender, outcomes) = mpsc::channel::<Decision>(4);
+        let decided = tokio::time::timeout(
+            Duration::from_secs(600),
+            futures::future::join(
+                decider.decide(&import, songs, 4, sender),
+                outcomes.collect::<Vec<_>>(),
+            ),
+        )
+        .await;
+        let Ok((ended, outcomes)) = decided else {
+            panic!(
+                "the import stalled after {} musicbrainz requests and {} searches",
+                busy.sent.lock().unwrap(),
+                catalog.asked.lock().unwrap().len()
+            );
+        };
+        assert_eq!(ended, Ok(()));
+        let positions: Vec<u32> = outcomes.iter().map(|outcome| outcome.0).collect();
+        assert_eq!(positions, (0..8).collect::<Vec<_>>());
+        assert!(outcomes.iter().all(|outcome| outcome.3), "every look ran");
+        assert_eq!(*busy.sent.lock().unwrap(), 24);
+        // the name MusicBrainz gave was searched for
+        assert!(
+            catalog
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|query| query.contains("Artist 0 Alias"))
+        );
+    }
+
+    /// A catalog that never answers, as a request whose wait never ends would.
+    struct Silent;
+
+    #[async_trait]
+    impl Enricher for Silent {
+        fn catalog(&self) -> Named {
+            Named::MusicBrainz
+        }
+        async fn enrich(
+            &self,
+            _: &SourceRecording,
+            _: bool,
+            _: &AtomicBool,
+        ) -> Result<Enrichment, EnrichError> {
+            futures::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_look_that_never_ends_is_given_up_and_the_song_keeps_its_first_verdict() {
+        let catalog = Paced {
+            pace: music::pace::Pace::new(music::pace::Host::YouTubeMusic.limits()),
+            latency: Duration::from_millis(100),
+            asked: Mutex::new(Vec::new()),
+        };
+        let decider = Decider {
+            looked: HashMap::new(),
+            reached: Reached::new(HashSet::new()),
+            sources: Arc::from(Vec::<Arc<dyn Source>>::new()),
+            enrichers: Arc::from(vec![Arc::new(Silent) as Arc<dyn Enricher>]),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let import = Import::new(&catalog, Memory::default(), Policy::default());
+        let (sender, outcomes) = mpsc::channel::<Decision>(4);
+        let start = tokio::time::Instant::now();
+        let (ended, outcomes) = futures::future::join(
+            decider.decide(&import, vec![song()], 4, sender),
+            outcomes.collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(ended, Ok(()));
+        assert_eq!(outcomes.len(), 1);
+        let (position, verdict, described, looked) = &outcomes[0];
+        assert_eq!((*position, described, *looked), (0, &None, false));
+        assert_eq!(verdict, &decided(nothing()));
+        assert!(start.elapsed() >= LOOK_LIMIT);
+        assert!(start.elapsed() < LOOK_LIMIT * 2);
     }
 }
