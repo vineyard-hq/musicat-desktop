@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, Pixels, Render, StyleRefinement, Window, div, px};
+use gpui::{App, Context, Entity, Pixels, Render, StyleRefinement, Subscription, Window, div, px};
 use state::{AppSettings, Musicat, Playback, Queue, SideTab};
 use ui::{ActiveTheme as _, Entrance, MIN_CONTENT, Panel, Room, Side, Veiled as _};
 
@@ -27,6 +27,10 @@ pub(crate) struct SidebarRight {
     fits: bool,
     /// Whether the fullscreen player stands over the workspace this sidebar belongs to.
     covered: bool,
+    /// Whether the window is presented, neither minimized nor hidden into the tray.
+    visible: bool,
+    /// Hears the window minimize, hide and come back, once the workspace first draws.
+    visibility: Option<Subscription>,
     /// The entrance of the tab the open sidebar just switched to, the one a page makes as the
     /// listener moves to it, while it plays.
     entrance: Option<Entrance>,
@@ -79,9 +83,13 @@ impl SidebarRight {
             // the workspace tells the room the window has as it first lays it out
             fits: false,
             covered: false,
+            visible: false,
+            visibility: None,
             entrance: None,
         };
         sidebar.attend(cx);
+        // a window closed into the tray takes the sidebar with it, and the comments stop
+        cx.on_release(|_, cx| want_comments(false, cx)).detach();
         sidebar
     }
 
@@ -110,6 +118,26 @@ impl SidebarRight {
     pub(crate) fn cover(&mut self, covered: bool, cx: &mut Context<Self>) {
         if self.covered != covered {
             self.covered = covered;
+            self.attend(cx);
+        }
+    }
+
+    /// Follows whether the window is presented, so the comments stop while it is minimized or
+    /// hidden into the tray and read again once it shows. The workspace calls it as it draws.
+    pub(crate) fn watch(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.visibility.is_none() {
+            let this = cx.weak_entity();
+            self.visibility = Some(window.observe_window_visibility(move |visibility, _, cx| {
+                this.update(cx, |sidebar, cx| sidebar.see(visibility.is_visible(), cx))
+                    .ok();
+            }));
+        }
+        self.see(window.is_visible(), cx);
+    }
+
+    fn see(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible != visible {
+            self.visible = visible;
             self.attend(cx);
         }
     }
@@ -248,13 +276,15 @@ impl SidebarRight {
     }
 
     /// Tells the comments whether their panel shows, so they load only while it does: open on
-    /// their tab, in a window wide enough for it and not under the fullscreen player.
+    /// their tab, in a window that shows, is wide enough for it and is not under the fullscreen
+    /// player.
     fn attend(&self, cx: &mut App) {
-        let shown = self.open && self.fits && !self.covered && self.tab == SideTab::Comments;
-        Musicat::global(cx)
-            .comments
-            .clone()
-            .update(cx, |comments, cx| comments.want(shown, cx));
+        let shown = self.open
+            && self.visible
+            && self.fits
+            && !self.covered
+            && self.tab == SideTab::Comments;
+        want_comments(shown, cx);
     }
 
     fn persist(&self, cx: &mut Context<Self>) {
@@ -336,4 +366,15 @@ impl Render for SidebarRight {
             )
             .into_any_element()
     }
+}
+
+/// Tells the comments whether their panel shows.
+fn want_comments(shown: bool, cx: &mut App) {
+    let Some(comments) = cx
+        .try_global::<Musicat>()
+        .map(|musicat| musicat.comments.clone())
+    else {
+        return;
+    };
+    comments.update(cx, |comments, cx| comments.want(shown, cx));
 }

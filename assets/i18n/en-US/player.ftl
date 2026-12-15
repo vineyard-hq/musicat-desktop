@@ -86,6 +86,7 @@ comments-replies = { $count ->
     [one] { $count } reply
    *[other] { $count } replies
 }
+comments-replies-show = Show replies
 comments-replies-hide = Hide replies
 comments-replies-more = More replies
 comments-read-more = Read more

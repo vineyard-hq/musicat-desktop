@@ -276,7 +276,9 @@ impl YouTubeProvider {
                 display_name: "YouTube Music".to_string(),
                 avatar: None,
             },
-            features: features(&client),
+            // a guest has no cookies, so the comments are read as anyone would read them
+            features: features(&client)
+                .with::<dyn Comments>(Arc::new(comments::GuestComments(api.clone()))),
             api: client,
             playback: playback::factory(api),
             shape: Shape::Saved,

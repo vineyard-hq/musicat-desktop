@@ -99,6 +99,9 @@ pub struct Comments {
     /// Whether the network went away while something was on its way, so what shows is short of
     /// what was asked and is read again once the network is back.
     stale: bool,
+    /// The threads that showed when the network's return read the song afresh, opened again as
+    /// their comments come back.
+    reopen: Vec<String>,
     load: Option<Read>,
     more: Option<Read>,
     pin: Option<Read>,
@@ -161,6 +164,7 @@ impl Comments {
             edition: 0,
             pinning: false,
             stale: false,
+            reopen: Vec::new(),
             load: None,
             more: None,
             pin: None,
@@ -219,11 +223,13 @@ impl Comments {
             .is_some_and(|thread| thread.reading)
     }
 
-    /// Whether `comment` has replies its service has not answered yet.
+    /// Whether `comment` has replies its service has not answered yet: the service offers
+    /// another page, whatever count it gave, or a read of them broke and can be asked again.
     pub fn thread_has_more(&self, comment: &Comment) -> bool {
-        self.listing.threads.get(&comment.id).is_some_and(|thread| {
-            thread.pages.is_some() && thread.replies.len() < comment.reply_count
-        })
+        self.listing
+            .threads
+            .get(&comment.id)
+            .is_some_and(|thread| thread.has_more(comment))
     }
 
     /// The comments left at a moment of the song, in the song's order: the ones the service
@@ -289,12 +295,14 @@ impl Comments {
                             _ => 0,
                         };
                         this.pages = pages.filter(|_| this.barren < BARREN);
+                        this.reopen_threads(cx);
                     }
-                    // the listing broke on a page; what was read stays up
+                    // the listing broke on a page; what was read stays up, and a lost
+                    // connection reads the song again once it is back
                     Ok(Err(error)) => {
-                        if let Err(reason) = crate::settled::<()>(Err(error), cx) {
-                            log::warn!("comments: cannot read more: {reason}");
-                        }
+                        let reason = crate::blamed(&error, cx);
+                        this.stale |= music::trouble::offline(&reason);
+                        log::warn!("comments: cannot read more: {reason}");
                     }
                     Err(error) => log::warn!("comments: the read stopped: {error}"),
                 }
@@ -308,23 +316,70 @@ impl Comments {
     /// Shows or hides the replies to `comment`. Showing them the first time asks a service that
     /// reads replies apart for them.
     pub fn toggle_thread(&mut self, comment: &Comment, cx: &mut Context<Self>) {
-        let cut_off = self.cut_off(cx);
         let thread = self.listing.threads.entry(comment.id.clone()).or_default();
         thread.open = !thread.open;
-        let first = thread.open && !thread.asked && !cut_off;
-        if let (true, Some(from)) = (first, comment.thread.clone()) {
-            thread.asked = true;
-            self.read_replies(comment.id.clone(), Some(from), cx);
+        // a thread opened while the network is out of reach is read once it is back
+        if !self.cut_off(cx) {
+            self.ask_open(cx);
         }
         cx.notify();
     }
 
-    /// Reads the next page of the replies to `comment`.
-    pub fn more_replies(&mut self, comment: &str, cx: &mut Context<Self>) {
-        if self.thread_reading(comment) || self.cut_off(cx) {
+    /// Reads the next page of the replies to `comment`, or reads them again from the first
+    /// where a read of them broke.
+    pub fn more_replies(&mut self, comment: &Comment, cx: &mut Context<Self>) {
+        if self.thread_reading(&comment.id) || self.cut_off(cx) {
             return;
         }
-        self.read_replies(comment.to_owned(), None, cx);
+        let Some(thread) = self.listing.threads.get_mut(&comment.id) else {
+            return;
+        };
+        let from = match (thread.pages.is_some(), thread.asked, &comment.thread) {
+            (true, _, _) => None,
+            (false, false, Some(from)) => Some(from.clone()),
+            _ => return,
+        };
+        thread.asked = true;
+        self.read_replies(comment.id.clone(), from, cx);
+    }
+
+    /// Asks for the first page of replies of every thread that shows and was not read yet.
+    fn ask_open(&mut self, cx: &mut Context<Self>) {
+        let unread: Vec<(String, String)> = self
+            .listing
+            .comments
+            .iter()
+            .filter(|comment| {
+                self.listing
+                    .threads
+                    .get(&comment.id)
+                    .is_some_and(|thread| thread.open && !thread.asked && !thread.reading)
+            })
+            .filter_map(|comment| Some((comment.id.clone(), comment.thread.clone()?)))
+            .collect();
+        for (comment, from) in unread {
+            if let Some(thread) = self.listing.threads.get_mut(&comment) {
+                thread.asked = true;
+            }
+            self.read_replies(comment, Some(from), cx);
+        }
+    }
+
+    /// Opens again the threads that showed before the song was read afresh, as their comments
+    /// come back, and reads their replies.
+    fn reopen_threads(&mut self, cx: &mut Context<Self>) {
+        if self.reopen.is_empty() {
+            return;
+        }
+        let listing = &mut self.listing;
+        self.reopen.retain(|id| {
+            if !listing.comments.iter().any(|comment| comment.id == *id) {
+                return true;
+            }
+            listing.threads.entry(id.clone()).or_default().open = true;
+            false
+        });
+        self.ask_open(cx);
     }
 
     /// Follows the song playing: a new one drops the comments of the last, and the panel showing
@@ -386,6 +441,7 @@ impl Comments {
                         this.state = CommentsState::Ready;
                         this.listing.take(first);
                         this.pages = pages;
+                        this.reopen_threads(cx);
                     }
                     Err(reason) => {
                         log::warn!("comments: cannot load: {reason}");
@@ -416,9 +472,12 @@ impl Comments {
                 match pinned {
                     Ok(Ok(Some(pinned))) => this.listing.pin(pinned),
                     Ok(Ok(None)) => {}
-                    // the timed comments of the listing stand in
+                    // the timed comments of the listing stand in, and a lost connection reads
+                    // the song again once it is back
                     Ok(Err(error)) => {
-                        log::warn!("comments: cannot read the pinned comments: {error:#}")
+                        let reason = crate::blamed(&error, cx);
+                        this.stale |= music::trouble::offline(&reason);
+                        log::warn!("comments: cannot read the pinned comments: {reason}");
                     }
                     Err(error) => log::warn!("comments: the pinned read stopped: {error}"),
                 }
@@ -459,15 +518,25 @@ impl Comments {
                 match read.map_err(anyhow::Error::from).and_then(|read| read) {
                     // the replies end where no more pages are left
                     Ok((pages, items)) => {
-                        thread.replies.extend(items);
+                        let read = items.len();
+                        let added = thread.take(items);
                         thread.pages = pages;
-                    }
-                    Err(error) => {
-                        log::warn!("comments: cannot read replies: {error:#}");
-                        // a thread that never opened asks again the next time it opens
-                        if thread.replies.is_empty() {
-                            thread.asked = false;
+                        // a thread read again from its first page after a break passes over
+                        // the replies it holds already on its own, once this read has landed
+                        if read > 0 && added == 0 && thread.pages.is_some() {
+                            let me = cx.entity();
+                            cx.defer(move |cx| {
+                                me.update(cx, |this, cx| this.read_replies(comment, None, cx));
+                            });
                         }
+                    }
+                    // the replies read stay, and the thread offers to read on from its first
+                    // page, which a lost connection does on its own once it is back
+                    Err(error) => {
+                        thread.asked = false;
+                        let reason = crate::blamed(&error, cx);
+                        this.stale |= music::trouble::offline(&reason);
+                        log::warn!("comments: cannot read replies: {reason}");
                     }
                 }
                 cx.notify();
@@ -516,7 +585,7 @@ impl Comments {
             if thread.reading {
                 thread.read = None;
                 thread.reading = false;
-                thread.asked = !thread.replies.is_empty();
+                thread.asked = false;
             }
         }
         if self.state == CommentsState::Loading {
@@ -531,10 +600,20 @@ impl Comments {
         if !self.wanted || self.cut_off(cx) {
             return;
         }
+        // a thread opened while the network was away is read now
         if !(self.stale || matches!(self.state, CommentsState::Failed(_))) {
+            self.ask_open(cx);
             return;
         }
+        let open: Vec<String> = self
+            .listing
+            .threads
+            .iter()
+            .filter(|(_, thread)| thread.open)
+            .map(|(id, _)| id.clone())
+            .collect();
         self.forget();
+        self.reopen = open;
         self.follow(cx);
         cx.notify();
     }
@@ -549,9 +628,30 @@ impl Comments {
         self.edition += 1;
         self.pinning = false;
         self.stale = false;
+        self.reopen.clear();
         self.load = None;
         self.more = None;
         self.pin = None;
+    }
+}
+
+impl Thread {
+    /// Whether the replies to `comment`, which this thread holds, go on: the service offers
+    /// another page, or a read of them broke and its thread can be read again from the first.
+    fn has_more(&self, comment: &Comment) -> bool {
+        self.pages.is_some()
+            || (self.open && !self.asked && !self.reading && comment.thread.is_some())
+    }
+
+    /// Adds a page of replies, keeping once any read already, and answers how many were new.
+    fn take(&mut self, page: Vec<Comment>) -> usize {
+        let before = self.replies.len();
+        for reply in page {
+            if self.replies.iter().all(|held| held.id != reply.id) {
+                self.replies.push(reply);
+            }
+        }
+        self.replies.len() - before
     }
 }
 
@@ -919,6 +1019,62 @@ mod tests {
         assert_eq!(listing.comments.len(), 1);
         assert_eq!(listing.timed().len(), 1);
         assert_eq!(listing.replies("a").len(), 1);
+    }
+
+    #[test]
+    fn a_reply_read_again_from_the_first_page_is_kept_once() {
+        let mut thread = Thread::default();
+        assert_eq!(thread.take(vec![said("r1", None, Some("a"))]), 1);
+        assert_eq!(
+            thread.take(vec![
+                said("r1", None, Some("a")),
+                said("r2", None, Some("a"))
+            ]),
+            1
+        );
+        assert_eq!(thread.replies.len(), 2);
+    }
+
+    #[test]
+    fn a_thread_with_a_way_on_has_more_whatever_count_it_gave() {
+        let mut comment = said("a", None, None);
+        comment.thread = Some("token".into());
+        comment.reply_count = 1;
+        let mut thread = Thread {
+            open: true,
+            asked: true,
+            ..Thread::default()
+        };
+        thread.take(vec![said("r1", None, Some("a"))]);
+        assert!(!thread.has_more(&comment), "the service offered no page on");
+        thread.pages = Some(scripted(Vec::new(), false, Arc::default()));
+        assert!(thread.has_more(&comment), "a page on outweighs the count");
+        comment.reply_count = 0;
+        assert!(thread.has_more(&comment), "a count left out hides no page");
+    }
+
+    #[test]
+    fn a_broken_reply_read_can_be_asked_again() {
+        let mut comment = said("a", None, None);
+        let mut thread = Thread {
+            open: true,
+            ..Thread::default()
+        };
+        thread.take(vec![said("r1", None, Some("a"))]);
+        assert!(
+            !thread.has_more(&comment),
+            "replies listed inline have no thread to read"
+        );
+        comment.thread = Some("token".into());
+        assert!(thread.has_more(&comment));
+        thread.reading = true;
+        assert!(
+            !thread.has_more(&comment),
+            "nothing is offered while a read is on its way"
+        );
+        thread.reading = false;
+        thread.open = false;
+        assert!(!thread.has_more(&comment), "a closed thread offers nothing");
     }
 
     /// A listing that answers `pages` in turn and then, when `endless`, empty pages for ever,

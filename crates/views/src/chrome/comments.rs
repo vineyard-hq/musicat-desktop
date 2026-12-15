@@ -222,6 +222,8 @@ struct CommentList {
     /// The comments that ran past `FOLD` lines when they were last laid out folded, by id, which
     /// offer to show the rest. Their text tells as it is laid out.
     long: Rc<RefCell<HashSet<String>>>,
+    /// The reading and length of the list the foot was last looked for once more, a frame on.
+    looked: Option<(usize, usize)>,
 }
 
 impl EventEmitter<ListEvent> for CommentList {}
@@ -250,6 +252,7 @@ impl CommentList {
             under: Pixels::ZERO,
             unfolded: HashSet::new(),
             long: Rc::default(),
+            looked: None,
         };
         list.sync(cx);
         list
@@ -344,14 +347,24 @@ impl CommentList {
     /// Asks for the next page once the listener scrolled within `AHEAD` comments of the end, or
     /// once the foot of the list shows, as it does when every comment read fits in a tall panel
     /// without scrolling. The state reads one page at a time and stops at the listing's end.
-    fn read_ahead(&self, cx: &mut Context<Self>) {
-        let near = reads_ahead(self.rows.logical_scroll_top().item_ix, self.ids.len());
-        let foot = self.rows.bounds_for_item(self.ids.len());
-        if !(near || in_sight(foot, self.rows.viewport_bounds())) {
-            return;
-        }
+    fn read_ahead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let thread = Musicat::global(cx).comments.clone();
         if !thread.read(cx).has_more() {
+            return;
+        }
+        let near = reads_ahead(self.rows.logical_scroll_top().item_ix, self.ids.len());
+        let foot = self.rows.bounds_for_item(self.ids.len());
+        // the foot is measured only as the list lays it out, after this, so a page too short to
+        // scroll looks once more in the next frame, and once only for each length of the list
+        let looked = (self.edition, self.ids.len());
+        if foot.is_none() && !near && self.looked != Some(looked) {
+            self.looked = Some(looked);
+            let me = cx.entity();
+            window.on_next_frame(move |_, cx| {
+                me.update(cx, |_, cx| cx.notify());
+            });
+        }
+        if !(near || in_sight(foot, self.rows.viewport_bounds())) {
             return;
         }
         cx.defer(move |cx| thread.update(cx, |thread, cx| thread.more(cx)));
@@ -404,7 +417,7 @@ impl CommentList {
 
 impl Render for CommentList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.read_ahead(cx);
+        self.read_ahead(window, cx);
         self.scroll_to_revealed(window, cx);
         // the lit comment dims frame by frame, and is let go once it is dark
         if let Some((_, since)) = self.lit {
@@ -624,7 +637,8 @@ impl CommentList {
     ) -> AnyElement {
         let thread = Musicat::global(cx).comments.read(cx);
         let total = thread.reply_count(comment);
-        if total == 0 {
+        // a service can hand out a thread without saying how many replies it holds
+        if total == 0 && comment.thread.is_none() {
             return row;
         }
         let open = thread.thread_open(&comment.id);
@@ -641,6 +655,7 @@ impl CommentList {
             Button::new(SharedString::from(format!("comment-thread-{key}")))
                 .label(match open {
                     true => t!("comments-replies-hide"),
+                    false if total == 0 => t!("comments-replies-show"),
                     false => t!("comments-replies", count = total),
                 })
                 .trailing(match open {
@@ -655,13 +670,13 @@ impl CommentList {
             cx,
         );
         let further = (open && more && !reading).then(|| {
-            let id = comment.id.clone();
+            let asked = comment.clone();
             inline(
                 Button::new(SharedString::from(format!("comment-more-{key}")))
                     .label(t!("comments-replies-more"))
                     .on_click(move |_, _, cx| {
                         let thread = Musicat::global(cx).comments.clone();
-                        thread.update(cx, |thread, cx| thread.more_replies(&id, cx));
+                        thread.update(cx, |thread, cx| thread.more_replies(&asked, cx));
                     }),
                 cx,
             )
@@ -1065,6 +1080,9 @@ struct Pops {
     /// How tall the panel under the title stood in the last frame, whose lowest `REACH` the
     /// pops keep to.
     tall: Rc<Cell<Pixels>>,
+    /// The reading of the song's comments the pops come from. Another one, as for another
+    /// account, lets them go, since what they point at is not in it.
+    edition: usize,
     _beat: gpui::Task<()>,
 }
 
@@ -1088,6 +1106,7 @@ impl Pops {
             below: Pixels::ZERO,
             zone: Pixels::ZERO,
             tall: Rc::default(),
+            edition: Musicat::global(cx).comments.read(cx).edition(),
             _beat: beat,
         }
     }
@@ -1099,6 +1118,7 @@ impl Pops {
         if comment.at.is_none() {
             return;
         }
+        self.renew(cx);
         let now = Instant::now();
         let thread = Musicat::global(cx).comments.read(cx);
         let seeks = Musicat::global(cx).playback.read(cx).seeks();
@@ -1114,6 +1134,9 @@ impl Pops {
 
     /// Finds the comment of the pop `key` in the list, and lets the pop go.
     fn reveal(&mut self, key: usize, cx: &mut Context<Self>) {
+        if self.renew(cx) {
+            return;
+        }
         let now = Instant::now();
         let Some(pop) = self.stack.pops.iter_mut().find(|pop| pop.key == key) else {
             return;
@@ -1182,9 +1205,24 @@ impl Pops {
         self.over(shapes.iter().map(|(_, _, tall)| *tall).sum())
     }
 
+    /// Lets every pop and the cue go when the song's comments were read afresh since they came
+    /// up, and answers whether they did. Pages read on keep them.
+    fn renew(&mut self, cx: &mut Context<Self>) -> bool {
+        let edition = Musicat::global(cx).comments.read(cx).edition();
+        if edition == self.edition {
+            return false;
+        }
+        self.edition = edition;
+        self.cue.reset();
+        self.stack.pops.clear();
+        cx.notify();
+        true
+    }
+
     /// Puts up the timed comments playback passed since the last check, and lets the ones that
     /// have been up long enough go.
     fn check(&mut self, cx: &mut Context<Self>) {
+        self.renew(cx);
         let musicat = Musicat::global(cx);
         let thread = musicat.comments.read(cx);
         // the comments pop up only while the panel shows them
@@ -1246,6 +1284,7 @@ impl Pops {
 
 impl Render for Pops {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renew(cx);
         let theme = *cx.theme();
         let still = cx.reduce_motion();
         let now = Instant::now();

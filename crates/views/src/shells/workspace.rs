@@ -299,8 +299,10 @@ impl Render for Workspace {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.adapt(reserved, window, cx));
         let fits = SidebarRight::available(window);
-        self.sidebar_right
-            .update(cx, |sidebar, cx| sidebar.fit(fits, cx));
+        self.sidebar_right.update(cx, |sidebar, cx| {
+            sidebar.fit(fits, cx);
+            sidebar.watch(window, cx);
+        });
         // Each sidebar beside the page slides out and back, and the page gives way as it goes.
         let left_target = self.sidebar.read(cx).occupied_width();
         let right_target = self.sidebar_right.read(cx).occupied_width(window);
