@@ -1037,6 +1037,10 @@ impl Imports {
         }
         self.keep(&job, cx);
         self.lend(&job);
+        // the playlist's page, when open, shows what the stopped import left for review
+        if job.created {
+            self.review_again(&job.playlist, cx);
+        }
         self.say_ended_now(&job, ended_toast(&job), cx);
         self.run(cx);
         cx.notify();
