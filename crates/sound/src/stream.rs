@@ -35,9 +35,10 @@ use sealed::Sealed;
 /// lead only grows from here.
 pub const PREROLL: usize = 256 * 1024;
 
-/// How long a read waits for bytes that have not arrived. rodio pulls the decoder on the audio
-/// thread, so a wait there is silence: bounded, because a dead connection must not hold the
-/// output for the rest of the session.
+/// How long a read waits for bytes that have not arrived, unless its [`Source`] says otherwise.
+/// A wait on the audio thread is silence, so it is bounded, because a connection that never
+/// answers must not hold the output for the rest of the session. Stop, seek and load interrupt
+/// the wait at once.
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The most one track may spool unless its body allows more. A long album side is tens of
@@ -142,6 +143,13 @@ impl Body for Plain {}
 pub trait Source: Send + 'static {
     /// The next part of the body, or `None` once it has all arrived.
     fn chunk(&mut self) -> impl Future<Output = Result<Option<Bytes>>> + Send;
+
+    /// How long a reader waits for the next byte before it gives up on the track. A source that
+    /// keeps asking again after a failure answers more than the longest it can go without a byte,
+    /// so it is the source that decides a track is lost.
+    fn patience(&self) -> Duration {
+        PATIENCE
+    }
 }
 
 /// A failed read drops the url from its error, since a media url is often signed and the error
@@ -407,6 +415,8 @@ struct Buffered<B> {
 struct Shared<B> {
     state: Mutex<Buffered<B>>,
     filled: Condvar,
+    /// How long a read waits for bytes that have not arrived, as the source asked.
+    patience: Duration,
     /// Dropping the last strong handle closes this channel so [`pump`] aborts any pending
     /// `Source::chunk` read or retry immediately.
     _stop: Option<oneshot::Sender<()>>,
@@ -556,6 +566,7 @@ impl<B: Body> Stream<B> {
                 body,
             }),
             filled: Condvar::new(),
+            patience: source.patience(),
             _stop: stop,
         });
         let (progress, arrived) = watch::channel(head.len());
@@ -665,7 +676,7 @@ impl<B: Body> Stream<B> {
         mut read: impl FnMut(&mut B, &mut Spool, bool) -> Option<T>,
     ) -> Option<T> {
         let mut state = self.shared.state.lock().ok()?;
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + self.shared.patience;
         loop {
             let Buffered {
                 spool,
@@ -733,6 +744,7 @@ impl<B: Body> Stream<B> {
                 body,
             }),
             filled: Condvar::new(),
+            patience: PATIENCE,
             _stop: None,
         });
         let (_, arrived) = watch::channel(0usize);
@@ -902,7 +914,9 @@ impl<B: Body> Reader<B> {
             {
                 return self.presented(state.spool.len());
             }
-            let Ok((held, timed_out)) = self.shared.filled.wait_timeout(state, PATIENCE) else {
+            let Ok((held, timed_out)) =
+                self.shared.filled.wait_timeout(state, self.shared.patience)
+            else {
                 return 0;
             };
             if timed_out.timed_out() {
@@ -978,7 +992,7 @@ impl<B: Body> Read for Reader<B> {
             let (held, timed_out) = self
                 .shared
                 .filled
-                .wait_timeout(state, PATIENCE)
+                .wait_timeout(state, self.shared.patience)
                 .map_err(|_| io::Error::other("the track buffer is poisoned"))?;
             if self.cancel.as_ref().is_some_and(|c| c.cancelled()) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
@@ -1337,6 +1351,78 @@ mod tests {
             error.is_none(),
             "interrupted read must not report an error: {error:?}"
         );
+    }
+
+    /// A decoder a provider places itself drains what arrived before a failure and then reports
+    /// it, takes its error from the reader it kept rather than a probe it threw away, and a
+    /// blocked read gives way to an interrupt without reporting one.
+    #[test]
+    fn a_placed_decoder_reports_its_read_failure_and_gives_way_to_an_interrupt() {
+        use crate::decode::{Interrupter, Placed};
+
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
+        frame.resize(417, 0);
+        let placed = |stream: Stream| {
+            Interrupter::Placed(Arc::new(Placed::new("test", stream, |stream, open, at| {
+                // a probe that is thrown away, as a reach does before the reader it keeps
+                drop(open(stream.spliced(0, 4096)));
+                open(stream.reader()).map(|decoder| (decoder, at, None))
+            })))
+        };
+
+        let download = stream(Plain, Some(200_000));
+        feed(&download, &frame.repeat(100));
+        let handle = placed(download.clone());
+        let mut decoder = handle.prepare_seek().open(Duration::ZERO).unwrap();
+        assert_eq!(decoder.take(4096, 1.0, Vec::new()).len(), 4096);
+        finish(&download, Some("connection reset by peer".to_owned()));
+        let mut drained = 4096;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        assert!(drained > 180_000, "what arrived must drain: {drained}");
+        assert!(!decoder.is_interrupted());
+        assert!(
+            decoder
+                .error()
+                .is_some_and(|reason| reason.contains("connection reset by peer")),
+            "a failed read must not end like the track did: {:?}",
+            decoder.error()
+        );
+
+        let clean = stream(Plain, None);
+        feed(&clean, &frame.repeat(40));
+        finish(&clean, None);
+        let mut decoder = placed(clean).prepare_seek().open(Duration::ZERO).unwrap();
+        while !decoder.take(4096, 1.0, Vec::new()).is_empty() {}
+        assert!(decoder.error().is_none());
+        assert!(!decoder.is_interrupted());
+
+        let stalled = stream(Plain, None);
+        feed(&stalled, &frame.repeat(100));
+        let handle = placed(stalled);
+        let mut decoder = handle.prepare_seek().open(Duration::ZERO).unwrap();
+        let reader = std::thread::spawn(move || {
+            loop {
+                let batch = decoder.take(4096, 1.0, Vec::new());
+                if batch.is_empty() || decoder.is_interrupted() {
+                    return (decoder.is_interrupted(), decoder.error().map(str::to_owned));
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        handle.interrupt();
+        let (interrupted, error) = reader.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(interrupted);
+        assert!(error.is_none(), "an interrupt is no failure: {error:?}");
+        // the next open reads through a cancellation of its own
+        assert!(handle.prepare_seek().open(Duration::ZERO).is_ok());
     }
 
     #[test]

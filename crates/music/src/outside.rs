@@ -127,6 +127,10 @@ impl Player for RoutedPlayer {
         self.inner.takes_device_at_start()
     }
 
+    fn interrupts_seeks(&self) -> bool {
+        self.inner.interrupts_seeks()
+    }
+
     fn spectrum(&self) -> Option<Spectrum> {
         self.inner.spectrum()
     }

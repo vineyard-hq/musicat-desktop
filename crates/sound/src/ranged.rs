@@ -23,7 +23,7 @@ pub mod ogg;
 use std::io::{Read, Seek};
 use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
@@ -48,6 +48,22 @@ const LONGEST_WAIT: Duration = Duration::from_secs(8);
 /// request is asked again while that reader still waits.
 const MEDIA_CONNECT: Duration = Duration::from_secs(5);
 const MEDIA_STALL: Duration = Duration::from_secs(8);
+
+/// The longest a download goes without a new byte before it fails the stream. The window opens
+/// at the last byte: the ask that is still allowed just before it closes may wait `LONGEST_WAIT`,
+/// connect for `MEDIA_CONNECT` and wait `MEDIA_STALL` for its headers, and a response that then
+/// stalls takes another `MEDIA_STALL` to notice. Whatever a download is waiting on by then, a url
+/// renewal included, it fails once this has passed.
+const GIVE_UP: Duration = RETRY_WINDOW
+    .saturating_add(LONGEST_WAIT)
+    .saturating_add(MEDIA_CONNECT)
+    .saturating_add(MEDIA_STALL)
+    .saturating_add(MEDIA_STALL);
+
+/// How long a reader waits on a download that keeps asking. It outlasts `GIVE_UP`, so a
+/// connection that drops for a while comes back to the same track, and a download that gives up
+/// fails the read with its own error first.
+const PATIENT: Duration = GIVE_UP.saturating_add(Duration::from_secs(15));
 
 /// How many fresh urls one download asks for once the one it holds is refused. A refusal that
 /// outlasts them is not an expired url.
@@ -177,7 +193,7 @@ pub struct Span {
 pub struct Backoff {
     /// The subsystem the waits log as.
     name: &'static str,
-    since: Instant,
+    since: tokio::time::Instant,
     wait: Duration,
 }
 
@@ -246,7 +262,7 @@ impl Resuming {
     pub async fn open(address: Address) -> Result<Self> {
         let name = address.name;
         let mut file = Self::new(address, 0);
-        file.connect()
+        file.connect(&mut Backoff::new(name))
             .await
             .with_context(|| format!("cannot stream the {name} track"))?;
         Ok(file)
@@ -258,11 +274,10 @@ impl Resuming {
     }
 
     /// Opens a response from the first byte not yet received. A failed connection or server is
-    /// asked again with a growing wait, and a refused url is renewed first. The first response
-    /// says how long the download and the file are.
-    async fn connect(&mut self) -> Result<()> {
+    /// asked again with a growing wait under `backoff`, and a refused url is renewed first. The
+    /// first response says how long the download and the file are.
+    async fn connect(&mut self, backoff: &mut Backoff) -> Result<()> {
         let name = self.address.name;
-        let mut backoff = Backoff::new(name);
         loop {
             match self.request().await {
                 Ok((response, ranged, until)) => {
@@ -352,10 +367,61 @@ impl Resuming {
 impl stream::Source for Resuming {
     async fn chunk(&mut self) -> Result<Option<Bytes>> {
         let name = self.address.name;
+        within(name, self.next()).await
+    }
+
+    fn patience(&self) -> Duration {
+        PATIENT
+    }
+}
+
+/// A source asked again whenever a read fails, with the waits of a ranged download, until
+/// `RETRY_WINDOW` has passed without a byte. It never goes longer than `GIVE_UP` without one, and
+/// its reader waits as long as a ranged download's does. For a download that gives up too soon on
+/// its own, such as one that stops at a few failures in a row however quickly they come.
+pub struct Patient<S> {
+    /// The subsystem the waits log as.
+    name: &'static str,
+    source: S,
+}
+
+impl<S> Patient<S> {
+    pub fn new(name: &'static str, source: S) -> Self {
+        Self { name, source }
+    }
+}
+
+impl<S: stream::Source> stream::Source for Patient<S> {
+    async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        let (name, source) = (self.name, &mut self.source);
+        within(name, async move {
+            let mut backoff = Backoff::new(name);
+            loop {
+                match source.chunk().await {
+                    Ok(chunk) => return Ok(chunk),
+                    Err(error) => backoff.wait(error).await?,
+                }
+            }
+        })
+        .await
+    }
+
+    fn patience(&self) -> Duration {
+        PATIENT
+    }
+}
+
+impl Resuming {
+    /// The next part of the file, asking again from the first missing byte when the connection
+    /// drops, until the window that opened at the last byte closes.
+    async fn next(&mut self) -> Result<Option<Bytes>> {
+        let name = self.address.name;
         let mut backoff = Backoff::new(name);
         loop {
+            // A reconnect counts against the window that opened at the last byte, so a dead
+            // connection gives up within `GIVE_UP` of it rather than a window later.
             let Some(response) = &mut self.response else {
-                self.connect()
+                self.connect(&mut backoff)
                     .await
                     .with_context(|| format!("cannot resume the {name} track"))?;
                 continue;
@@ -637,7 +703,7 @@ impl Backoff {
     pub fn new(name: &'static str) -> Self {
         Self {
             name,
-            since: Instant::now(),
+            since: tokio::time::Instant::now(),
             wait: FIRST_WAIT,
         }
     }
@@ -789,6 +855,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Runs `next`, the ask for one part of a download, and fails it once `GIVE_UP` has passed
+/// without an answer, whatever it is waiting on.
+async fn within<T>(name: &str, next: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(GIVE_UP, next)
+        .await
+        .map_err(|_| anyhow!("the {name} download brought nothing for {GIVE_UP:?}"))?
+}
+
 /// A spool in memory holding `bytes`, for the format tests.
 #[cfg(test)]
 fn spool(bytes: &[u8]) -> Spool {
@@ -799,6 +873,8 @@ fn spool(bytes: &[u8]) -> Spool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     /// A FLAC header with one 34-byte STREAMINFO block and a last 4-byte padding block.
@@ -1555,5 +1631,62 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+    /// Fails at once until `until`, then yields a byte, as a host that refuses every connection
+    /// for a while and then comes back.
+    struct Outage {
+        until: tokio::time::Instant,
+    }
+
+    impl stream::Source for Outage {
+        async fn chunk(&mut self) -> Result<Option<Bytes>> {
+            match tokio::time::Instant::now() >= self.until {
+                true => Ok(Some(Bytes::from_static(b"back"))),
+                false => Err(anyhow!("connection refused")),
+            }
+        }
+    }
+
+    /// Never answers, as a url renewal or a request that hangs.
+    struct Hung;
+
+    impl stream::Source for Hung {
+        async fn chunk(&mut self) -> Result<Option<Bytes>> {
+            std::future::pending().await
+        }
+    }
+
+    /// A 40-second outage, far past a download's few failures in a row, comes back to the same
+    /// track. One that never ends fails within `GIVE_UP`, and so does an ask that never answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_patient_source_outlasts_an_outage_but_not_a_dead_host() {
+        use stream::Source as _;
+
+        let began = tokio::time::Instant::now();
+        let mut back = Patient::new(
+            "test",
+            Outage {
+                until: began + Duration::from_secs(40),
+            },
+        );
+        assert_eq!(
+            back.chunk().await.unwrap(),
+            Some(Bytes::from_static(b"back"))
+        );
+
+        let began = tokio::time::Instant::now();
+        let mut dead = Patient::new(
+            "test",
+            Outage {
+                until: began + Duration::from_secs(3600),
+            },
+        );
+        assert!(dead.chunk().await.is_err());
+        assert!(began.elapsed() <= GIVE_UP);
+
+        let began = tokio::time::Instant::now();
+        assert!(Patient::new("test", Hung).chunk().await.is_err());
+        assert_eq!(began.elapsed(), GIVE_UP);
+        assert!(Patient::new("test", Hung).patience() > GIVE_UP);
     }
 }

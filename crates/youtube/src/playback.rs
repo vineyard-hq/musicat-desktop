@@ -19,9 +19,9 @@ use music::vault::{Recording, Shelf};
 use music::{Ask, Encoding, Offer, PlaybackFactory, Quality, TrackId};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use sound::decode::Decoded;
+use sound::decode::{self, Decoded, Interrupter, Placed, Placement};
 use sound::ranged::{self, Address, Reach};
-use sound::stream::{PREROLL, Plain, Source, Stream};
+use sound::stream::{PREROLL, Plain, Reader, Source, Stream};
 use sound::trim::{self, Trim};
 use ytmusic::{AudioStream, Locator, YtMusic};
 
@@ -320,40 +320,30 @@ impl Fetch for YouTube {
         true
     }
 
-    /// Builds a decoder over the stream, trimmed to what the edit list says is heard, and
-    /// places it at `at`.
-    ///
-    /// The decoder is told neither the length nor that it may seek. Told either, symphonia walks
-    /// every top-level box of the file before the first packet, which waits for the whole
-    /// download. Starting anywhere but the beginning splices the header onto the segment that
-    /// covers the position, and the part of that segment before it is trimmed off the front. A
-    /// segment well past the download is read from a download of its own started at its first
-    /// byte.
+    /// Every decoder opens through [`Placed`], so a stop, seek or load interrupts a read blocked
+    /// on the network, and a read that fails ends the track with its error.
+    fn interrupts(&self) -> bool {
+        true
+    }
+
+    fn interrupter(&self, loaded: &Loaded) -> Option<Interrupter> {
+        let (segments, reach, edit) = (loaded.segments.clone(), loaded.reach.clone(), loaded.edit);
+        let placed = Placed::new("youtube", loaded.stream.clone(), move |stream, open, at| {
+            place(
+                stream,
+                segments.as_deref(),
+                reach.as_deref(),
+                edit,
+                open,
+                at,
+            )
+        });
+        Some(Interrupter::Placed(Arc::new(placed)))
+    }
+
     fn open(&self, track: &TrackId, loaded: &Loaded, at: Duration) -> Option<Decoded> {
         track.provider()?;
-        let priming = loaded.edit.map(|edit| edit.skip).unwrap_or_default();
-        let entry = match at.is_zero() {
-            true => None,
-            false => loaded
-                .segments
-                .as_ref()
-                .and_then(|segments| segments.entry(at + priming)),
-        };
-        let open = |reader| ranged::forward("youtube", reader);
-        let decoder = match (entry, &loaded.reach) {
-            (Some(entry), Some(reach)) => {
-                reach.exact(&loaded.stream, entry.head, entry.graft as u64, open)
-            }
-            (Some(entry), None) => open(loaded.stream.spliced(entry.head, entry.graft)),
-            (None, _) => open(loaded.stream.reader()),
-        }?;
-        let take = loaded.edit.and_then(|edit| edit.take);
-        // Without an index the only way to a position is through every sample before it.
-        let (skip, take) = match entry {
-            Some(entry) => (entry.into, None),
-            None => (priming + at, take.map(|take| take.saturating_sub(at))),
-        };
-        Some(Decoded::trimmed(decoder, skip, take))
+        self.interrupter(loaded)?.prepare_seek().open(at).ok()
     }
 }
 
@@ -404,6 +394,41 @@ impl YouTube {
     }
 }
 
+/// Builds a decoder over `stream` through `open`, trimmed to what the edit list says is heard,
+/// and places it at `at`.
+///
+/// The decoder is told neither the length nor that it may seek. Told either, symphonia walks
+/// every top-level box of the file before the first packet, which waits for the whole download.
+/// Starting anywhere but the beginning splices the header onto the segment that covers the
+/// position, and the part of that segment before it is trimmed off the front. A segment well
+/// past the download is read from a download of its own started at its first byte.
+fn place(
+    stream: &Stream,
+    segments: Option<&Segments>,
+    reach: Option<&Reach<Plain>>,
+    edit: Option<Trim>,
+    open: &mut dyn FnMut(Reader) -> Option<decode::Decoder>,
+    at: Duration,
+) -> Option<Placement> {
+    let priming = edit.map(|edit| edit.skip).unwrap_or_default();
+    let entry = match at.is_zero() {
+        true => None,
+        false => segments.and_then(|segments| segments.entry(at + priming)),
+    };
+    let decoder = match (entry, reach) {
+        (Some(entry), Some(reach)) => reach.exact(stream, entry.head, entry.graft as u64, open),
+        (Some(entry), None) => open(stream.spliced(entry.head, entry.graft)),
+        (None, _) => open(stream.reader()),
+    }?;
+    let take = edit.and_then(|edit| edit.take);
+    // Without an index the only way to a position is through every sample before it.
+    let (skip, take) = match entry {
+        Some(entry) => (entry.into, None),
+        None => (priming + at, take.map(|take| take.saturating_sub(at))),
+    };
+    Some((decoder, skip, take))
+}
+
 /// Opens the stream and waits for the preroll, each under its own deadline. With a shelf, the
 /// track is kept in the vault once all of it has arrived. A file with a segment index gets a
 /// reach, whose downloads ask the stream host through `media`.
@@ -445,6 +470,9 @@ async fn attempt_open(
         }
         None => Recording::through(audio),
     };
+    // The stream host's own download stops at a few failures in a row, however quickly they
+    // come, so it is asked again the way a ranged download is, and a reader waits as long.
+    let audio = ranged::Patient::new("yt", audio);
     let stream = tokio::time::timeout(PATIENCE, Stream::pulling(audio, total, Plain).primed())
         .await
         .context("stream preroll timed out")??;
@@ -674,6 +702,87 @@ mod tests {
             .read_to_end(&mut bytes)
             .expect("read loaded stream");
         bytes
+    }
+
+    /// A download that hands over `body` and then fails, or waits for ever.
+    struct Broken {
+        body: Option<Bytes>,
+        fails: bool,
+    }
+
+    impl Source for Broken {
+        async fn chunk(&mut self) -> Result<Option<Bytes>> {
+            if let Some(body) = self.body.take() {
+                return Ok(Some(body));
+            }
+            match self.fails {
+                true => anyhow::bail!("connection reset by peer"),
+                false => std::future::pending().await,
+            }
+        }
+    }
+
+    fn bare(stream: Stream) -> Loaded {
+        Loaded {
+            stream,
+            segments: None,
+            reach: None,
+            edit: None,
+            loudness_db: None,
+            duration: None,
+            encoding: None,
+        }
+    }
+
+    /// A download that breaks fails the open with its own error rather than reading as a track
+    /// that has nothing in it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broken_download_fails_the_open_with_its_error() {
+        let source = Broken {
+            body: Some(Bytes::from_static(b"\0\0\0\x18ftypdash")),
+            fails: true,
+        };
+        let loaded = bare(Stream::pulling(source, Some(1 << 20), Plain));
+        let scratch = Scratch::new();
+        let fetch = offline(scratch.vault().shelf(PROVIDER), false, None);
+        let prepared = fetch
+            .interrupter(&loaded)
+            .expect("interrupter")
+            .prepare_seek();
+        let error = tokio::task::spawn_blocking(move || prepared.open(Duration::ZERO))
+            .await
+            .unwrap()
+            .err()
+            .expect("a broken download must not open");
+        assert!(
+            format!("{error:#}").contains("connection reset by peer"),
+            "{error:#}"
+        );
+    }
+
+    /// A stop, seek or load interrupts an open blocked on a download that went quiet, rather than
+    /// waiting out the download's patience.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_blocked_on_a_quiet_download_gives_way_to_an_interrupt() {
+        let source = Broken {
+            body: None,
+            fails: false,
+        };
+        let loaded = bare(Stream::pulling(source, Some(1 << 20), Plain));
+        let scratch = Scratch::new();
+        let fetch = offline(scratch.vault().shelf(PROVIDER), false, None);
+        let handle = fetch.interrupter(&loaded).expect("interrupter");
+        let prepared = handle.prepare_seek();
+        let opening = tokio::task::spawn_blocking(move || prepared.open(Duration::ZERO));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
+        handle.interrupt();
+        let opened = tokio::time::timeout(Duration::from_secs(2), opening)
+            .await
+            .expect("the interrupt must end the open")
+            .unwrap();
+        assert!(opened.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

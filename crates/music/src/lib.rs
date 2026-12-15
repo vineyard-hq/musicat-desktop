@@ -992,6 +992,12 @@ pub trait Player: Send + Sync {
         false
     }
 
+    /// Whether a seek interrupts an older one still waiting on the network, so the caller sends
+    /// each seek at once rather than holding it behind the one in flight.
+    fn interrupts_seeks(&self) -> bool {
+        false
+    }
+
     fn spectrum(&self) -> Option<Spectrum> {
         None
     }

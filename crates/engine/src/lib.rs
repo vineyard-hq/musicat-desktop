@@ -16,7 +16,7 @@
 use std::marker::PhantomData;
 use std::mem::DropGuard;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -29,7 +29,7 @@ use music::{
 };
 use sound::audio::{Chain, Volume};
 use sound::decode::{Decoded, Interrupter, PreparedSeek};
-use sound::sink::{Cue, Paced, packet, watch_for_output};
+use sound::sink::{Cue, Hush, Paced, packet, watch_for_output};
 use sound::spectrum::Spectrum;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -189,6 +189,12 @@ pub trait Fetch: Send + Sync + 'static {
         None
     }
 
+    /// Whether [`interrupter`](Self::interrupter) hands back a handle for this fetch's tracks,
+    /// which lets a newer seek interrupt an older one. A fetch that gives one answers true.
+    fn interrupts(&self) -> bool {
+        false
+    }
+
     /// Opens a decoder placed at `at`. `None` means the track cannot be played, which the
     /// engine reports as unavailable.
     fn open(&self, id: &TrackId, loaded: &Self::Loaded, at: Duration) -> Option<Decoded>;
@@ -246,6 +252,7 @@ pub fn start<F: Fetch>(
     };
     let variants = fetch.variants();
     let any_cached_quality = fetch.any_cached_quality();
+    let interrupts = fetch.interrupts();
     let spawned = std::thread::Builder::new()
         .name(format!("{name}-playback"))
         .spawn(move || run(fetch, config, command_rx, events, engine_spectrum));
@@ -263,6 +270,7 @@ pub fn start<F: Fetch>(
             kept_variant,
             variants,
             any_cached_quality,
+            interrupts,
         }),
         Box::new(Events(event_rx)),
     )
@@ -343,10 +351,16 @@ enum Job<F: Fetch> {
     /// on the fetch, so the track being replaced cannot be heard again whatever happens next.
     Stop,
     /// Resume playback, optionally adopting a newly issued request for an already-loaded track.
+    /// `transport` numbers a play the listener asked for, which a later pause or play
+    /// supersedes; a resume without one is the engine's own.
     Resume {
         adopt: Option<(LoadId, PlayRequest)>,
+        transport: Option<u64>,
     },
-    Pause,
+    /// Pause playback. `transport` numbers it, so a later play or pause supersedes it.
+    Pause {
+        transport: Option<u64>,
+    },
     /// Move within the track being decoded. The bytes are already arriving, so this is local.
     Seek {
         position: Duration,
@@ -373,6 +387,8 @@ struct Handle {
     /// Every variant a cached copy may be kept under, as [`Fetch::variants`] named them.
     variants: Vec<String>,
     any_cached_quality: bool,
+    /// Whether a seek interrupts an older one, as [`Fetch::interrupts`] said.
+    interrupts: bool,
 }
 
 impl Player for Handle {
@@ -439,6 +455,10 @@ impl Player for Handle {
 
     fn set_gain(&self, gain: f32) {
         self.commands.send(Command::Gain(gain)).ok();
+    }
+
+    fn interrupts_seeks(&self) -> bool {
+        self.interrupts
     }
 
     fn retune(&self, tuning: Tuning) -> bool {
@@ -1024,6 +1044,8 @@ async fn engine_loop<F: Fetch>(
     let heard_audio = heard.clone();
     let seek_gate = SeekGate::default();
     let audio_seek_gate = seek_gate.clone();
+    let hush = Arc::new(OnceLock::new());
+    let audio_hush = hush.clone();
     let chain = Chain {
         volume: Volume::new(config.gain),
         equalizer: config.equalizer.clone(),
@@ -1055,6 +1077,7 @@ async fn engine_loop<F: Fetch>(
                 normalisation,
                 heard_audio,
                 audio_seek_gate,
+                audio_hush,
             )
         });
     if let Err(error) = spawned {
@@ -1068,6 +1091,7 @@ async fn engine_loop<F: Fetch>(
         gone,
         heard,
         seek_gate,
+        hush,
         jobs,
         joined,
     };
@@ -1082,6 +1106,8 @@ struct AudioLink<F: Fetch> {
     gone: UnboundedReceiver<()>,
     heard: Heard,
     seek_gate: SeekGate,
+    /// Pauses the output at once, set by the audio thread once its output is open.
+    hush: Arc<OnceLock<Hush>>,
     jobs: std::sync::mpsc::Sender<Job<F>>,
     joined: UnboundedReceiver<Joined>,
 }
@@ -1099,6 +1125,7 @@ async fn dispatch<F: Fetch>(
         mut gone,
         heard,
         seek_gate,
+        hush,
         jobs,
         mut joined,
     } = audio;
@@ -1217,6 +1244,7 @@ async fn dispatch<F: Fetch>(
                                 }
                                 jobs.send(Job::Resume {
                                     adopt: Some((active.load, issued)),
+                                    transport: None,
                                 })
                                 .ok();
                             }
@@ -1230,7 +1258,11 @@ async fn dispatch<F: Fetch>(
                         // The audio thread is still decoding the track this replaces. Clearing
                         // the queue only silences what is in it; without this the old decoder
                         // keeps running, and anything that arms the cue before the fetch lands
-                        // puts it back on the output.
+                        // puts it back on the output. A pause or play still queued was for that
+                        // track, and the new one starts as the load says.
+                        if let Some(hush) = hush.get() {
+                            hush.forget();
+                        }
                         seek_gate.issue(&cue, &jobs, |_| Job::Stop);
                         watching = None;
                         let active = Active {
@@ -1349,12 +1381,20 @@ async fn dispatch<F: Fetch>(
                     Command::Play => {
                         wanted = true;
                         announcing = announcing.map(playing_now);
-                        jobs.send(Job::Resume { adopt: None }).ok();
+                        // A pause the audio thread has not taken yet is undone here too, so
+                        // what is queued plays even while the decoder waits on the network.
+                        let transport = hush.get().map(Hush::lift);
+                        jobs.send(Job::Resume { adopt: None, transport }).ok();
                     }
                     Command::Pause => {
                         wanted = false;
                         announcing = announcing.map(paused_now);
-                        jobs.send(Job::Pause).ok();
+                        // The output stops now rather than when the audio thread takes the job,
+                        // which may be blocked in a read for as long as the network is down.
+                        // That thread still announces the pause, from where the output stopped,
+                        // unless a later play or pause has superseded it by then.
+                        let transport = hush.get().map(Hush::hush);
+                        jobs.send(Job::Pause { transport }).ok();
                     }
                     Command::Stop => {
                         sought = None;
@@ -1367,6 +1407,9 @@ async fn dispatch<F: Fetch>(
                         ahead = None;
                         wanted = false;
                         announcing = None;
+                        if let Some(hush) = hush.get() {
+                            hush.forget();
+                        }
                         seek_gate.issue(&cue, &jobs, |_| Job::Stop);
                         watching = None;
                         current = None;
@@ -1941,6 +1984,7 @@ fn audio_loop<F: Fetch>(
     mut normalise: bool,
     heard: Heard,
     seek_gate: SeekGate,
+    hush: Arc<OnceLock<Hush>>,
 ) {
     let mut paced = match Paced::open(cue.clone(), chain, changed.clone()) {
         Ok(paced) => paced,
@@ -1955,6 +1999,8 @@ fn audio_loop<F: Fetch>(
             return;
         }
     };
+
+    hush.set(paced.hush()).ok();
 
     let mut current: Option<Playing<F>> = None;
     // An interrupted first open has no decoder to seek yet. Keep its load until the
@@ -2023,7 +2069,19 @@ fn audio_loop<F: Fetch>(
             other => other,
         });
 
-        if settle_failed_join(&mut joining, cue.played(), &cue, &seek_gate, &heard, &joins) {
+        // held under the transport's lock, so a pause cannot slip in before the failure is out
+        let failed = paced.unless_held(|| {
+            settle_failed_join(
+                &mut joining,
+                cue.played(),
+                false,
+                &cue,
+                &seek_gate,
+                &heard,
+                &joins,
+            )
+        });
+        if failed == Some(true) {
             pending_control = None;
             queued = None;
             written = 0;
@@ -2207,7 +2265,7 @@ fn audio_loop<F: Fetch>(
                     playing = false;
                     paced.pause();
                 }
-                Job::Resume { adopt } => {
+                Job::Resume { adopt, transport } => {
                     if let Some(target) = adopt
                         && !adopt_request(
                             target,
@@ -2222,48 +2280,59 @@ fn audio_loop<F: Fetch>(
                     }
                     let has_track = current.is_some() || joining.is_some();
                     if defer_control(pending_start.is_some(), has_track, &cue) {
-                        pending_control = Some(Job::Resume { adopt });
+                        pending_control = Some(Job::Resume { adopt, transport });
                         continue;
                     }
                     // A track whose decoder is done still has its end queued, which a pause in
-                    // its last seconds holds, so it plays on until the join is heard.
-                    if has_track && paced.play().is_err() {
-                        return;
-                    }
-                    if has_track && !acknowledge_resume(adopt, &heard, &cue, &seek_gate, &events) {
-                        if !playing {
-                            paced.pause();
+                    // its last seconds holds, so it plays on until the join is heard. A play the
+                    // listener has since paused or played again is left to that command.
+                    if has_track {
+                        let played = paced.play_for(transport, playing, || {
+                            acknowledge_resume(adopt, &heard, &cue, &seek_gate, &events)
+                        });
+                        match played {
+                            Err(_) => return,
+                            Ok(None) => continue,
+                            Ok(Some(false)) => {
+                                pending_control = Some(Job::Resume { adopt, transport });
+                                continue;
+                            }
+                            Ok(Some(true)) => {}
                         }
-                        pending_control = Some(Job::Resume { adopt });
-                        continue;
                     }
                     playing = has_track;
                 }
-                Job::Pause => {
+                Job::Pause { transport } => {
                     let has_track = current.is_some() || joining.is_some();
                     if defer_control(pending_start.is_some(), has_track, &cue) {
-                        pending_control = Some(Job::Pause);
+                        pending_control = Some(Job::Pause { transport });
                         continue;
                     }
-                    if has_track
-                        && !seek_gate.acknowledge_if_ready(&cue, |_| {
-                            if let Some(mark) = heard.get() {
-                                events
-                                    .send(PlaybackEvent::Paused {
-                                        id: Some(mark.id.clone()),
-                                        request: mark.request,
-                                        at: mark.at(&cue),
-                                    })
-                                    .ok();
-                                cue.ready_while_paused();
-                            }
-                        })
-                    {
-                        pending_control = Some(Job::Pause);
-                        continue;
+                    // The position is read under the same lock a newer play or pause takes, so
+                    // a pause that is still current announces where the output stopped.
+                    let paused = paced.pause_for(transport, || {
+                        !has_track
+                            || seek_gate.acknowledge_if_ready(&cue, |_| {
+                                if let Some(mark) = heard.get() {
+                                    events
+                                        .send(PlaybackEvent::Paused {
+                                            id: Some(mark.id.clone()),
+                                            request: mark.request,
+                                            at: mark.at(&cue),
+                                        })
+                                        .ok();
+                                    cue.ready_while_paused();
+                                }
+                            })
+                    });
+                    match paused {
+                        None => continue,
+                        Some(false) => {
+                            pending_control = Some(Job::Pause { transport });
+                            continue;
+                        }
+                        Some(true) => playing = false,
                     }
-                    playing = false;
-                    paced.pause();
                 }
                 Job::Seek { position, seq } if joining.is_some() => {
                     // The decoder has run past the end of the track still being heard, onto the
@@ -2548,10 +2617,13 @@ fn take_clean_join<F: Fetch>(
 }
 
 /// Settles a failed [`Join`] once `played` reaches its sample mark, serialized with `seek_gate`.
-/// Returns `true` when the terminal failure was reported and `joining` cleared.
+/// While `held`, because the listener's latest command was a pause, the failure waits for them to
+/// play again, so a pause never turns into a skip. Returns `true` when the terminal failure was
+/// reported and `joining` cleared.
 fn settle_failed_join<F: Fetch>(
     joining: &mut Option<Join<F>>,
     played: u64,
+    held: bool,
     cue: &Cue,
     seek_gate: &SeekGate,
     heard: &Heard,
@@ -2563,7 +2635,7 @@ fn settle_failed_join<F: Fetch>(
     let Some(timed_out) = join.failure else {
         return false;
     };
-    if cue.cleared() || played < join.at {
+    if held || cue.cleared() || played < join.at {
         return false;
     }
     let ended = join.ended.clone();
@@ -3429,18 +3501,25 @@ mod tests {
         };
 
         // Play arrives while the seek is in flight, followed by a seek back to 0:00.
-        jobs.send(Job::Resume { adopt: None }).unwrap();
+        jobs.send(Job::Resume {
+            adopt: None,
+            transport: None,
+        })
+        .unwrap();
         gate.issue(&cue, &jobs, |seq| Job::Seek {
             position: Duration::ZERO,
             seq,
         });
 
-        assert!(matches!(rx.try_recv(), Ok(Job::Resume { adopt: None })));
+        assert!(matches!(rx.try_recv(), Ok(Job::Resume { adopt: None, .. })));
         assert!(defer_control(false, true, &cue));
         let mut emitted = false;
         assert!(!gate.acknowledge_if_ready(&cue, |_| emitted = true));
         assert!(!emitted);
-        let mut pending_control = Some(Job::<Clips>::Resume { adopt: None });
+        let mut pending_control = Some(Job::<Clips>::Resume {
+            adopt: None,
+            transport: None,
+        });
 
         // Neither the superseded seek nor an unarmed cue may release the deferred resume.
         gate.arm(first_seq, &cue, false);
@@ -3459,7 +3538,7 @@ mod tests {
 
         assert!(matches!(
             ready_control(&mut pending_control, true, &cue),
-            Some(Job::Resume { adopt: None })
+            Some(Job::Resume { adopt: None, .. })
         ));
         assert!(gate.acknowledge_if_ready(&cue, |_| emitted = true));
         assert!(emitted);
@@ -3585,6 +3664,7 @@ mod tests {
         assert!(!settle_failed_join(
             &mut joining,
             4095,
+            false,
             &cue,
             &gate,
             &heard,
@@ -3595,9 +3675,23 @@ mod tests {
         assert!(heard.get().is_some());
         assert!(join_rx.try_recv().is_err());
 
+        // a listener who paused hears the failure only once they play again
+        assert!(!settle_failed_join(
+            &mut joining,
+            4096,
+            true,
+            &cue,
+            &gate,
+            &heard,
+            &joins
+        ));
+        assert!(joining.is_some());
+        assert!(join_rx.try_recv().is_err());
+
         assert!(settle_failed_join(
             &mut joining,
             4096,
+            false,
             &cue,
             &gate,
             &heard,
@@ -3695,6 +3789,7 @@ mod tests {
         assert!(!settle_failed_join(
             &mut joining,
             4096,
+            false,
             &cue,
             &gate,
             &heard,
@@ -3709,6 +3804,7 @@ mod tests {
         assert!(!settle_failed_join(
             &mut joining,
             4096,
+            false,
             &cue,
             &gate,
             &heard,
@@ -4025,6 +4121,7 @@ mod tests {
             gone,
             heard: Heard::default(),
             seek_gate: seek_gate.clone(),
+            hush: Arc::default(),
             jobs,
             joined,
         };
@@ -4166,6 +4263,7 @@ mod tests {
             gone,
             heard: Heard::default(),
             seek_gate: seek_gate.clone(),
+            hush: Arc::default(),
             jobs,
             joined,
         };
@@ -4269,6 +4367,7 @@ mod tests {
             gone,
             heard: Heard::default(),
             seek_gate: seek_gate.clone(),
+            hush: Arc::default(),
             jobs,
             joined,
         };
@@ -4327,7 +4426,7 @@ mod tests {
         };
         if paused {
             commands.send(Command::Pause).unwrap();
-            job(|job| matches!(job, Job::Pause)).await.unwrap();
+            job(|job| matches!(job, Job::Pause { .. })).await.unwrap();
         }
         let following = Active {
             load: LoadId(99),
@@ -4446,5 +4545,60 @@ mod tests {
             .expect("the follower's open was never interrupted");
         assert!(!opened);
         assert_eq!(queued, Some(TrackId::from("next")));
+    }
+    /// A pause while the audio thread is blocked in a read, so it never takes the job, still
+    /// stops the output at once, and the engine announces nothing of its own: the audio thread
+    /// announces the pause once it is free, from where the output stopped. A play before then
+    /// lets what is queued play on.
+    #[tokio::test]
+    async fn a_pause_stops_the_output_while_the_audio_thread_is_blocked() {
+        let (commands, command_rx) = unbounded_channel();
+        let (events_tx, mut event_rx) = unbounded_channel();
+        let (cue, written) = Cue::new();
+        let (jobs, job_rx) = channel::<Job<GatedFetch>>();
+        let (_joins, joined) = unbounded_channel();
+        let (_changed, gone) = unbounded_channel();
+        let hush = Hush::detached();
+        let audio = AudioLink {
+            cue,
+            written,
+            gone,
+            heard: Heard::default(),
+            seek_gate: SeekGate::default(),
+            hush: Arc::new(OnceLock::from(hush.clone())),
+            jobs,
+            joined,
+        };
+        tokio::spawn(dispatch(
+            Arc::new(GatedFetch::default()),
+            config().tuning,
+            command_rx,
+            events_tx,
+            audio,
+        ));
+        let job_rx = &job_rx;
+        let next_job = || {
+            tokio::time::timeout(PATIENCE, async move {
+                loop {
+                    match job_rx.try_recv() {
+                        Ok(job) => break job,
+                        Err(TryRecvError::Disconnected) => panic!("engine stopped"),
+                        Err(TryRecvError::Empty) => tokio::task::yield_now().await,
+                    }
+                }
+            })
+        };
+
+        commands.send(Command::Pause).unwrap();
+        assert!(matches!(next_job().await.unwrap(), Job::Pause { .. }));
+        assert!(hush.paused());
+        assert!(event_rx.try_recv().is_err());
+
+        commands.send(Command::Play).unwrap();
+        assert!(matches!(
+            next_job().await.unwrap(),
+            Job::Resume { adopt: None, .. }
+        ));
+        assert!(!hush.paused());
     }
 }

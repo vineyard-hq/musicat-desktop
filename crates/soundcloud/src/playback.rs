@@ -324,6 +324,10 @@ impl Fetch for Client {
         true
     }
 
+    fn interrupts(&self) -> bool {
+        true
+    }
+
     fn interrupter(&self, loaded: &Loaded) -> Option<Interrupter> {
         Some(match &loaded.audio {
             Audio::Segmented(stream) => Interrupter::Hls(stream.interrupter()),
