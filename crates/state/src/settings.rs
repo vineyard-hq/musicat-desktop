@@ -1708,11 +1708,6 @@ impl AppSettings {
             .collect()
     }
 
-    /// Whether lyrics timed word by word are shown ahead of any others, whatever their source.
-    pub fn lyrics_word_synced_first(&self) -> bool {
-        self.values.lyrics_prefer_word_synced
-    }
-
     pub fn lyrics_provider_enabled(&self, provider: &str) -> bool {
         self.values
             .lyrics_providers
@@ -2438,11 +2433,6 @@ impl AppSettings {
 
     pub fn set_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
         self.values.stream_quality = quality.id().to_owned();
-        self.schedule_save(cx);
-    }
-
-    pub fn set_lyrics_word_synced_first(&mut self, first: bool, cx: &mut Context<Self>) {
-        self.values.lyrics_prefer_word_synced = first;
         self.schedule_save(cx);
     }
 

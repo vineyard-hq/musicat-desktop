@@ -24,7 +24,7 @@ pub fn rank_in(priority: &[String], source: &str) -> usize {
         .unwrap_or(priority.len())
 }
 
-/// Ranks and shapes matching sheets, with romanization in every supported script.
+/// Ranks matching sheets, with romanization in every supported script.
 pub fn ordered(
     query: &LyricsQuery,
     hits: Vec<LyricsHit>,
@@ -40,7 +40,7 @@ pub fn ordered(
     )
 }
 
-/// Ranks matching sheets by source priority, then shapes and romanizes the sheets that survive.
+/// Ranks matching sheets by source priority, then romanizes the sheets that survive.
 pub fn ordered_with_romanizer(
     query: &LyricsQuery,
     hits: Vec<LyricsHit>,
@@ -49,7 +49,7 @@ pub fn ordered_with_romanizer(
     romanizer: &mut Romanizer,
 ) -> Vec<LyricsHit> {
     let mut ranked = lyrics::rank_with_priority(query, hits, priority, worded_first);
-    lyrics::reshape(&mut ranked);
+    // Keep native timing intact. Reshaping can interpolate words from an unrelated guide.
     romanizer.hits(&mut ranked);
     ranked
 }
@@ -64,7 +64,7 @@ pub fn awaits_better(
     priority: &[String],
     worded_first: bool,
 ) -> bool {
-    let place = match lyrics::best_kind(query, &shown.lyrics, worded_first) {
+    let place = match lyrics::best_hit(query, shown, worded_first) {
         true => rank_in(priority, shown.source),
         false => usize::MAX,
     };
@@ -121,43 +121,54 @@ pub async fn gather(
     sender: tokio::sync::mpsc::UnboundedSender<Reply>,
 ) -> anyhow::Result<Gathered> {
     let mut tasks = JoinSet::new();
+    let (replies, mut sources) = tokio::sync::mpsc::unbounded_channel();
     for provider in providers {
         let query = query.clone();
+        let updates = replies.clone();
         tasks.spawn(async move {
             let name = provider.name();
             let mut pending = false;
-            let found = tokio::time::timeout(SOURCE_TIME_LIMIT, provider.search(&query))
-                .await
-                .unwrap_or_else(|_| Err(anyhow!("timed out after {SOURCE_TIME_LIMIT:?}")))
-                .inspect_err(|error| {
-                    pending = error.downcast_ref::<music::LyricsPending>().is_some();
-                    match pending {
-                        true => log::debug!("lyrics: {name} is still looking"),
-                        false => log::warn!("lyrics: {name} did not answer: {error:#}"),
-                    }
-                })
-                .ok()
-                .map(|mut found| {
-                    // Hits for another track are dropped here, before the lookup holds and
-                    // copies them.
-                    found.retain(|hit| lyrics::matched(&query, hit));
-                    log::debug!(
-                        "lyrics: {name} returned {} matching answer(s) for {}",
-                        found.len(),
-                        query.title
-                    );
-                    found
-                });
+            let found =
+                tokio::time::timeout(SOURCE_TIME_LIMIT, provider.search_stream(&query, updates))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("timed out after {SOURCE_TIME_LIMIT:?}")))
+                    .inspect_err(|error| {
+                        pending = error.downcast_ref::<music::LyricsPending>().is_some();
+                        match pending {
+                            true => log::debug!("lyrics: {name} is still looking"),
+                            false => log::warn!("lyrics: {name} did not answer: {error:#}"),
+                        }
+                    })
+                    .ok()
+                    .map(|mut found| {
+                        // Hits for another track are dropped here, before the lookup holds and
+                        // copies them.
+                        found.retain(|hit| lyrics::matched(&query, hit));
+                        log::debug!(
+                            "lyrics: {name} returned {} matching answer(s) for {}",
+                            found.len(),
+                            query.title
+                        );
+                        found
+                    });
             (name, found, pending)
         });
     }
+    drop(replies);
     let mut gathered = Gathered::default();
-    while !tasks.is_empty() {
+    while !tasks.is_empty() || !sources.is_empty() {
         tokio::select! {
             // Dropping the foreground lookup (including on a provider change) must also
             // stop its network requests. Dropping this JoinSet aborts the remaining tasks.
             _ = sender.closed() => break,
-            found = tasks.join_next() => {
+            // A stream can deliver several source batches before finishing. An upstream that
+            // returned nothing still answered, while a missing batch must remain retryable.
+            Some((name, mut hits)) = sources.recv() => {
+                hits.retain(|hit| lyrics::matched(&query, hit));
+                gathered.answered.push(name);
+                sender.send((Some(name), hits)).ok();
+            }
+            found = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Ok((name, found, pending))) = found {
                     match (&found, pending) {
                         (Some(_), _) => gathered.answered.push(name),
@@ -168,6 +179,15 @@ pub async fn gather(
                 }
             }
         }
+    }
+    // The transport finishing does not mean that every remote source replied.
+    if !music::lyrics_wire::SOURCES
+        .iter()
+        .all(|s| gathered.answered.contains(s))
+    {
+        gathered
+            .answered
+            .retain(|s| *s != music::lyrics_wire::ONLINE);
     }
     Ok(gathered)
 }
@@ -379,5 +399,45 @@ mod tests {
         // every source still reports that it is done, the ones without hits with none
         assert_eq!(sent.len(), 4);
         assert!(sent.contains(&(Some("Musicat"), 0)) && sent.contains(&(Some("Down"), 0)));
+    }
+
+    /// A failed stream must preserve completed batches and leave missing sources retryable.
+    struct Interrupted;
+
+    #[async_trait]
+    impl LyricsProvider for Interrupted {
+        fn name(&self) -> &'static str {
+            music::lyrics_wire::ONLINE
+        }
+        async fn search(&self, _: &LyricsQuery) -> anyhow::Result<Vec<LyricsHit>> {
+            unreachable!()
+        }
+        async fn search_stream(
+            &self,
+            query: &LyricsQuery,
+            replies: tokio::sync::mpsc::UnboundedSender<(&'static str, Vec<LyricsHit>)>,
+        ) -> anyhow::Result<Vec<LyricsHit>> {
+            let good = lyrics::catalog::hit("Kugou", query, lyrics::plain("test"));
+            let mut wrong = good.clone();
+            wrong.title = "Another".to_owned();
+            replies.send(("Kugou", vec![good, wrong])).unwrap();
+            replies.send(("NetEase", vec![])).unwrap();
+            anyhow::bail!("disconnected")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_stream_keeps_only_completed_answers_for_the_recording() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = gather(vec![Arc::new(Interrupted)], query("youtube"), tx)
+            .await
+            .unwrap();
+        assert_eq!(result.answered, ["Kugou", "NetEase"]);
+        let mut hits = vec![];
+        while let Some((_, batch)) = rx.recv().await {
+            hits.extend(batch);
+        }
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Song");
     }
 }

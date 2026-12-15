@@ -10,6 +10,9 @@ use music::{LyricsHit, LyricsProvider, LyricsQuery};
 const SOURCE: &str = lyrics::LRC_RED;
 const SEARCH: &str = "https://lrc.red/api/v1";
 const TRUST: u32 = 180;
+/// The most matching sheets one lookup opens, so an unusable or cut-short first sheet falls back
+/// to the next match without walking the whole catalogue answer.
+const TRIES: usize = 3;
 /// lrc.red asks every client to name itself with a link and a contact email.
 const AGENT: &str = concat!(
     "musicat/",
@@ -114,6 +117,33 @@ impl Match {
     fn worded(&self) -> bool {
         self.timing_type == "word" || self.timing_type == "syllable"
     }
+
+    /// Whether this is the queried track, judged as the lookup judges the hit built from it.
+    fn is(&self, query: &LyricsQuery) -> bool {
+        lyrics::matches(query, &self.track_name, &self.artist_name, self.length())
+    }
+
+    fn length(&self) -> Option<Duration> {
+        (self.duration > 0).then(|| Duration::from_secs(self.duration))
+    }
+
+    /// The hit this match's parsed sheet makes, or `None` when the sheet holds no lyrics.
+    fn hit(&self, sheet: ttml::Sheet) -> Option<LyricsHit> {
+        if sheet.lyrics.is_empty() {
+            return None;
+        }
+        Some(LyricsHit {
+            source: SOURCE,
+            trust: TRUST,
+            lyrics: sheet.lyrics,
+            instrumental: false,
+            title: self.track_name.clone(),
+            artist: self.artist_name.clone(),
+            album: (!self.album_name.is_empty()).then(|| self.album_name.clone()),
+            duration: self.length(),
+            writers: sheet.writers,
+        })
+    }
 }
 
 #[async_trait]
@@ -124,37 +154,133 @@ impl LyricsProvider for LrcRed {
 
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
         let album = query.album.as_deref().filter(|album| !album.is_empty());
-        let mut found = self.find(query, album).await?;
+        let mut found = openable(query, self.find(query, album).await?);
         if found.is_empty() && album.is_some() {
             log::debug!(
                 "lyrics: apple catalogue found no album match for {}, retrying without the album",
                 query.title
             );
-            found = self.find(query, None).await?;
-        }
-        found.sort_by_key(|found| !found.worded());
-        let Some((best, url)) = found
-            .iter()
-            .find_map(|found| Some((found, found.lyrics_url.as_deref()?)))
-        else {
-            return Ok(Vec::new());
-        };
-
-        let sheet = ttml::parse(&self.sheet(url).await?)?;
-        if sheet.lyrics.is_empty() {
-            return Ok(Vec::new());
+            found = openable(query, self.find(query, None).await?);
         }
 
-        Ok(vec![LyricsHit {
-            source: SOURCE,
-            trust: TRUST,
-            lyrics: sheet.lyrics,
-            instrumental: false,
-            title: best.track_name.clone(),
-            artist: best.artist_name.clone(),
-            album: (!best.album_name.is_empty()).then(|| best.album_name.clone()),
-            duration: (best.duration > 0).then(|| Duration::from_secs(best.duration)),
-            writers: sheet.writers,
-        }])
+        // Keep the fallbacks, but stop downloading as soon as an excellent sheet is in hand.
+        let mut hits = Vec::new();
+        let mut failure = None;
+        for (found, url) in &found {
+            let sheet = match self.sheet(url).await.and_then(|xml| ttml::parse(&xml)) {
+                Ok(sheet) => sheet,
+                Err(error) => {
+                    log::warn!(
+                        "lyrics: apple catalogue sheet for {} failed: {error:#}",
+                        found.track_name
+                    );
+                    failure = Some(error);
+                    continue;
+                }
+            };
+            let Some(hit) = found.hit(sheet) else {
+                continue;
+            };
+            let complete = lyrics::excellent(query, &hit);
+            hits.push(hit);
+            if complete {
+                break;
+            }
+        }
+        match (hits.is_empty(), failure) {
+            (true, Some(error)) => Err(error),
+            _ => Ok(hits),
+        }
+    }
+}
+
+/// The catalogue matches that are the queried track and carry a sheet, worded ones first and at
+/// most [`TRIES`] of them. Mismatches are dropped before the cap so they never take a place.
+fn openable(query: &LyricsQuery, found: Vec<Match>) -> Vec<(Match, String)> {
+    let mut found: Vec<(Match, String)> = found
+        .into_iter()
+        .filter(|found| found.is(query))
+        .filter_map(|found| {
+            let url = found.lyrics_url.clone()?;
+            Some((found, url))
+        })
+        .collect();
+    found.sort_by_key(|(found, _)| !found.worded());
+    found.truncate(TRIES);
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(track: &str, artist: &str, timing: &str, url: Option<&str>) -> Match {
+        Match {
+            track_name: track.to_owned(),
+            artist_name: artist.to_owned(),
+            album_name: String::new(),
+            duration: 200,
+            timing_type: timing.to_owned(),
+            lyrics_url: url.map(str::to_owned),
+        }
+    }
+
+    fn query() -> LyricsQuery {
+        LyricsQuery {
+            title: "Blinding Lights".to_owned(),
+            artist: "The Weeknd".to_owned(),
+            duration: Duration::from_secs(200),
+            ..LyricsQuery::default()
+        }
+    }
+
+    #[test]
+    fn only_matching_sheets_are_opened_worded_first() {
+        let picked = openable(
+            &query(),
+            vec![
+                found("Other Song", "Someone", "word", Some("https://a")),
+                found("Blinding Lights", "The Weeknd", "line", Some("https://b")),
+                found("Blinding Lights", "The Weeknd", "word", None),
+                found(
+                    "Blinding Lights",
+                    "The Weeknd",
+                    "syllable",
+                    Some("https://c"),
+                ),
+            ],
+        );
+        let urls: Vec<&str> = picked.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(urls, vec!["https://c", "https://b"]);
+    }
+
+    #[test]
+    fn the_fallback_is_bounded() {
+        let many = (0..TRIES + 2)
+            .map(|index| {
+                found(
+                    "Blinding Lights",
+                    "The Weeknd",
+                    "line",
+                    Some(&format!("https://{index}")),
+                )
+            })
+            .collect();
+        assert_eq!(openable(&query(), many).len(), TRIES);
+    }
+
+    #[test]
+    fn a_native_ttml_sheet_keeps_its_timing_and_credits() {
+        let xml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal"><head><metadata><iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal"><songwriters><songwriter>Abel Tesfaye</songwriter></songwriters></iTunesMetadata></metadata></head><body><div><p begin="10.000" end="12.000"><span begin="10.000" end="10.500">I</span> <span begin="10.500" end="12.000">said</span></p></div></body></tt>"#;
+        let sheet = ttml::parse(xml).expect("the sheet parses");
+        let hit = found("Blinding Lights", "The Weeknd", "word", Some("https://a"))
+            .hit(sheet)
+            .expect("the sheet holds lyrics");
+
+        assert_eq!(hit.source, SOURCE);
+        assert_eq!(hit.trust, TRUST);
+        assert!(hit.lyrics.worded());
+        assert_eq!(hit.writers, vec!["Abel Tesfaye".to_owned()]);
+        assert!(!lyrics::excellent(&query(), &hit));
     }
 }

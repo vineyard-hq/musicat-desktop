@@ -1,0 +1,189 @@
+//! Shared wire format between the player and the private lyrics worker.
+//! The public Musicat API forwards one JSON object per line, ending with Done.
+
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{Lyrics, LyricsHit, LyricsQuery, TrackKey};
+
+/// Cache identity of the lookup itself. Each sheet keeps its original source for credits.
+pub const ONLINE: &str = "Musicat Online";
+pub const SOURCES: &[&str] = &["Apple Music", "Kugou", "NetEase", "LrcLib", "YouTube Music"];
+
+/// Only recording metadata crosses the network. Local paths and account identifiers stay local.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    title: String,
+    artist: String,
+    album: Option<String>,
+    duration_ms: u64,
+    youtube_id: Option<String>,
+}
+
+impl From<&LyricsQuery> for Request {
+    fn from(query: &LyricsQuery) -> Self {
+        Self {
+            title: query.title.chars().take(512).collect(),
+            artist: query.artist.chars().take(512).collect(),
+            album: query
+                .album
+                .as_ref()
+                .map(|album| album.chars().take(512).collect()),
+            duration_ms: u64::try_from(query.duration.as_millis())
+                .ok()
+                .filter(|ms| *ms <= 86_400_000)
+                .unwrap_or_default(),
+            youtube_id: query
+                .id_for("youtube")
+                .filter(|id| valid_id(id))
+                .map(str::to_owned),
+        }
+    }
+}
+
+impl Request {
+    /// Validate again inside the worker, even when called without the public API.
+    pub fn into_query(self) -> Result<LyricsQuery> {
+        ensure!(
+            !self.title.trim().is_empty() && self.duration_ms <= 86_400_000,
+            "invalid recording"
+        );
+        for text in [Some(&self.title), Some(&self.artist), self.album.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                text.chars().count() <= 512 && !text.contains('\0'),
+                "invalid metadata"
+            );
+        }
+        if let Some(id) = &self.youtube_id {
+            ensure!(valid_id(id), "invalid youtube id");
+        }
+        Ok(LyricsQuery {
+            title: self.title,
+            artist: self.artist,
+            album: self.album,
+            duration: Duration::from_millis(self.duration_ms),
+            track: self.youtube_id.map(|id| TrackKey {
+                provider: "youtube",
+                kind: "youtube",
+                id,
+            }),
+        })
+    }
+}
+
+/// One completed source, possibly with no matches, or the end of a lookup.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Reply { source: String, hits: Vec<Sheet> },
+    Done,
+}
+
+/// The response groups sheets by source, so individual sheets cannot override attribution.
+#[derive(Serialize, Deserialize)]
+pub struct Sheet {
+    trust: u32,
+    lyrics: Lyrics,
+    instrumental: bool,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    duration: Option<Duration>,
+    writers: Vec<String>,
+}
+
+impl Event {
+    pub fn reply(source: &'static str, hits: Vec<LyricsHit>) -> Self {
+        Self::Reply {
+            source: source.to_owned(),
+            hits: hits
+                .into_iter()
+                .map(|hit| Sheet {
+                    trust: hit.trust,
+                    lyrics: hit.lyrics,
+                    instrumental: hit.instrumental,
+                    title: hit.title,
+                    artist: hit.artist,
+                    album: hit.album,
+                    duration: hit.duration,
+                    writers: hit.writers,
+                })
+                .collect(),
+        }
+    }
+
+    /// Resolve names against the finite set of online sources, never a local or exclusive source.
+    pub fn into_reply(self) -> Result<Option<(&'static str, Vec<LyricsHit>)>> {
+        let Self::Reply { source, hits } = self else {
+            return Ok(None);
+        };
+        let source = SOURCES
+            .iter()
+            .copied()
+            .find(|name| *name == source)
+            .ok_or_else(|| anyhow::anyhow!("unknown online lyrics source"))?;
+        Ok(Some((
+            source,
+            hits.into_iter()
+                .map(|hit| LyricsHit {
+                    source,
+                    trust: hit.trust,
+                    lyrics: hit.lyrics,
+                    instrumental: hit.instrumental,
+                    title: hit.title,
+                    artist: hit.artist,
+                    album: hit.album,
+                    duration: hit.duration,
+                    writers: hit.writers,
+                })
+                .collect(),
+        )))
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_ids_and_account_names_stay_on_device() {
+        let query = LyricsQuery {
+            title: "Synthetic".to_string(),
+            track: Some(TrackKey {
+                provider: "private-account",
+                kind: "local",
+                id: "file-path".to_string(),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&Request::from(&query)).unwrap();
+        assert!(!json.contains("private-account"));
+        assert!(!json.contains("file-path"));
+        assert!(
+            serde_json::from_str::<Request>(&json)
+                .unwrap()
+                .into_query()
+                .unwrap()
+                .track
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn network_cannot_claim_local_attribution() {
+        assert!(Event::reply("Local", vec![]).into_reply().is_err());
+    }
+}

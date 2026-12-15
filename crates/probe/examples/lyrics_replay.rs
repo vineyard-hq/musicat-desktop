@@ -1,0 +1,899 @@
+//! Records the Musicat `/lyrics` stream for a sample of the matching dataset, then replays the
+//! recording offline to forecast what a listener would see.
+//!
+//! ```sh
+//! cargo run -p probe --example lyrics_replay -- record 50
+//! cargo run -p probe --example lyrics_replay -- replay 50
+//! cargo run -p probe --example lyrics_replay -- replay 250 --deadline 1500 --verbose
+//! ```
+//!
+//! The sample is the first 10, 50 or 250 tracks of the dataset ordered by a hash of their keys,
+//! so a smaller sample is always part of a larger one and recording a larger one resumes the
+//! smaller. `record` asks only the API that `identity::Config::configured` names
+//! (`MUSICAT_API_URL` overrides it), sends no credentials and follows no redirect. Each event is
+//! written as it arrives, so an interrupted run keeps what it saw and the next run redoes only
+//! the unfinished track. `--retry` also redoes tracks that failed or timed out.
+//!
+//! The recording lives in `target/lyrics-replay/replay.sqlite` (or `--db`), which holds the
+//! lyrics the server sent and must stay out of the repository. Nothing printed carries lyrics or
+//! credentials: only keys, titles, sources, timings and grades.
+//!
+//! `replay` ranks every arrival with `lyrics::rank_with_priority(query, hits, &[], true)`. A
+//! sheet is shown at once when `lyrics::excellent` holds for one, otherwise the best one at the
+//! deadline (1 s), or when the stream ends before it, or the first usable one after it. That
+//! shown sheet is locked, and compared with the best of the whole stream.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use music::lyrics_wire::{Event, Request};
+use music::{Lyrics, LyricsHit, LyricsQuery};
+use rusqlite::{Connection, OptionalExtension as _, params};
+use serde_json::Value;
+
+const DATASET: &str = include_str!("../../logic/src/matching/tests/dataset.jsonl");
+/// How long one track's stream may take before it is given up as timed out.
+const TRACK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the player waits for an excellent sheet before it shows the best one it has.
+const DEADLINE_MS: u64 = 1_000;
+const SCHEMA: &str = "
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    CREATE TABLE IF NOT EXISTS tracks (
+        key TEXT PRIMARY KEY,
+        api TEXT NOT NULL,
+        status TEXT NOT NULL,
+        done_ms INTEGER,
+        error TEXT
+    );
+    CREATE TABLE IF NOT EXISTS events (
+        key TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        ms INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        line TEXT NOT NULL,
+        PRIMARY KEY (key, seq)
+    );
+";
+
+/// One dataset recording, as the lyrics endpoint is asked about it.
+struct Entry {
+    key: String,
+    query: LyricsQuery,
+}
+
+/// How a track's recording ended. `Partial` is one a run was interrupted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Partial,
+    Done,
+    Timeout,
+    Failed,
+}
+
+/// What was recorded for one track, read back for replay.
+struct Recorded {
+    status: Status,
+    done_ms: Option<u64>,
+    events: Vec<(u64, String)>,
+}
+
+/// The kind of sheet a hit carries, worst first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tier {
+    None,
+    Plain,
+    Synced,
+    Worded,
+}
+
+/// What the ranking of every hit so far says, after one arrival.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Point {
+    ms: u64,
+    usable: bool,
+    excellent: bool,
+}
+
+/// Why the player showed what it showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reason {
+    Excellent,
+    Deadline,
+    Done,
+    Late,
+}
+
+/// The moment a sheet is shown, and the arrival whose ranking it comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lock {
+    ms: u64,
+    point: usize,
+    reason: Reason,
+}
+
+type Pick = (&'static str, Tier, bool);
+
+/// One replayed track.
+struct Forecast {
+    key: String,
+    title: String,
+    complete: bool,
+    first_ms: Option<u64>,
+    done_ms: Option<u64>,
+    lock: Option<Lock>,
+    locked: Option<Pick>,
+    best: Option<Pick>,
+    same: bool,
+    sources: BTreeSet<&'static str>,
+    gains: Vec<&'static str>,
+}
+
+/// The command line, read by hand.
+struct Args {
+    command: String,
+    size: usize,
+    db: PathBuf,
+    retry: bool,
+    deadline: u64,
+    verbose: bool,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args = Args::read()?;
+    let dataset = dataset()?;
+    let entries = sample(&dataset, args.size);
+    if let Some(parent) = args.db.parent() {
+        std::fs::create_dir_all(parent).context("cannot create the recording folder")?;
+    }
+    let db = open(&args.db)?;
+    match args.command.as_str() {
+        "record" => record(&db, &entries, args.retry).await,
+        "replay" => replay(&db, &entries, args.deadline, args.verbose),
+        other => bail!("unknown command {other:?}; use record or replay"),
+    }
+}
+
+impl Args {
+    fn read() -> Result<Self> {
+        let mut raw = std::env::args().skip(1);
+        let usage = "usage: lyrics_replay record|replay 10|50|250 [--db PATH] [--retry] \
+                     [--deadline MS] [--verbose]";
+        let command = raw.next().context(usage)?;
+        let size = raw
+            .next()
+            .context(usage)?
+            .parse()
+            .context("the sample size is not a number")?;
+        let mut args = Self {
+            command,
+            size,
+            db: default_db(),
+            retry: false,
+            deadline: DEADLINE_MS,
+            verbose: false,
+        };
+        while let Some(flag) = raw.next() {
+            match flag.as_str() {
+                "--db" => args.db = raw.next().context(usage)?.into(),
+                "--retry" => args.retry = true,
+                "--verbose" => args.verbose = true,
+                "--deadline" => {
+                    args.deadline = raw.next().context(usage)?.parse().context(usage)?
+                }
+                _ => bail!("{usage}"),
+            }
+        }
+        if !matches!(args.size, 10 | 50 | 250) {
+            bail!("the sample size is 10, 50 or 250");
+        }
+        Ok(args)
+    }
+}
+
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Partial => "partial",
+            Self::Done => "done",
+            Self::Timeout => "timeout",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn read(name: &str) -> Self {
+        match name {
+            "done" => Self::Done,
+            "timeout" => Self::Timeout,
+            "failed" => Self::Failed,
+            _ => Self::Partial,
+        }
+    }
+}
+
+impl Tier {
+    fn of(query: &LyricsQuery, hit: Option<&LyricsHit>) -> Self {
+        match hit.map(|hit| &hit.lyrics) {
+            None => Self::None,
+            Some(lyrics) if lyrics::best_kind(query, lyrics, true) => Self::Worded,
+            Some(Lyrics::Synced { .. }) => Self::Synced,
+            Some(_) => Self::Plain,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Plain => "plain",
+            Self::Synced => "synced",
+            Self::Worded => "worded",
+        }
+    }
+}
+
+/// The ignored folder every run shares unless `--db` names another file.
+fn default_db() -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")));
+    target.join("lyrics-replay").join("replay.sqlite")
+}
+
+fn open(path: &std::path::Path) -> Result<Connection> {
+    let db = Connection::open(path).context("cannot open the recording")?;
+    db.execute_batch(SCHEMA)
+        .context("cannot set up the recording")?;
+    Ok(db)
+}
+
+/// Every dataset recording with its source metadata as a lyrics query.
+fn dataset() -> Result<Vec<Entry>> {
+    DATASET
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let row: Value = serde_json::from_str(line).context("cannot read the dataset")?;
+            let key = row["key"].as_str().context("a dataset row has no key")?;
+            let source = &row["source"];
+            let artist = source["artists"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|artist| artist["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(Entry {
+                key: key.to_owned(),
+                query: LyricsQuery {
+                    title: source["title"].as_str().unwrap_or_default().to_owned(),
+                    artist,
+                    album: source["album"].as_str().map(str::to_owned),
+                    duration: Duration::from_secs(source["duration"].as_u64().unwrap_or(0)),
+                    track: None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// The first `size` entries in the order of a hash of their keys, so samples nest.
+fn sample(entries: &[Entry], size: usize) -> Vec<&Entry> {
+    let mut ordered: Vec<&Entry> = entries.iter().collect();
+    ordered.sort_by_key(|entry| (fnv(&entry.key), entry.key.clone()));
+    ordered.truncate(size);
+    ordered
+}
+
+async fn record(db: &Connection, entries: &[&Entry], retry: bool) -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let api = identity::Config::configured()?.api;
+    let url = format!("{api}/lyrics");
+    let http = music::tls::preconfigure(reqwest::Client::builder())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("cannot build the HTTP client")?;
+
+    let total = entries.len();
+    for (index, entry) in entries.iter().enumerate() {
+        let status: Option<String> = db
+            .query_row(
+                "SELECT status FROM tracks WHERE key = ?1",
+                [&entry.key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let skip = match status.as_deref().map(Status::read) {
+            Some(Status::Done) => true,
+            Some(Status::Timeout | Status::Failed) => !retry,
+            Some(Status::Partial) | None => false,
+        };
+        if skip {
+            continue;
+        }
+        let (status, events, done_ms) = stream(db, &http, &url, &api, entry).await?;
+        eprintln!(
+            "{:>3}/{total} {:<12} {:<8} {events} events{}",
+            index + 1,
+            entry.key,
+            status.name(),
+            done_ms
+                .map(|ms| format!(", done in {ms} ms"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// Records one track's stream, writing each successful event as it arrives.
+async fn stream(
+    db: &Connection,
+    http: &reqwest::Client,
+    url: &str,
+    api: &str,
+    entry: &Entry,
+) -> Result<(Status, usize, Option<u64>)> {
+    db.execute("DELETE FROM events WHERE key = ?1", [&entry.key])?;
+    db.execute(
+        "INSERT INTO tracks (key, api, status) VALUES (?1, ?2, 'partial')
+         ON CONFLICT(key) DO UPDATE SET api = ?2, status = 'partial', done_ms = NULL, error = NULL",
+        params![entry.key, api],
+    )?;
+    let body = serde_json::to_vec(&Request::from(&entry.query))?;
+    let started = Instant::now();
+    let finish = |status: Status, done: Option<u64>, error: Option<String>| {
+        db.execute(
+            "UPDATE tracks SET status = ?2, done_ms = ?3, error = ?4 WHERE key = ?1",
+            params![entry.key, status.name(), done.map(|ms| ms as i64), error],
+        )
+    };
+
+    let outcome = tokio::time::timeout(TRACK_TIMEOUT, async {
+        let mut response = http
+            .post(url)
+            .header("content-type", "application/json")
+            .header("accept", "application/x-ndjson")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| failure(&error))?;
+        if !response.status().is_success() {
+            return Err(format!("http {}", response.status().as_u16()));
+        }
+        let mut buffer = Vec::new();
+        let mut seq = 0usize;
+        loop {
+            let chunk = response.chunk().await.map_err(|error| failure(&error))?;
+            let ended = chunk.is_none();
+            if let Some(chunk) = chunk {
+                buffer.extend_from_slice(&chunk);
+            }
+            while let Some(at) = buffer.iter().position(|&byte| byte == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=at).collect();
+                let ms = started.elapsed().as_millis() as u64;
+                match take(&line).map_err(|error| format!("bad event: {error:#}"))? {
+                    Taken::Skip => {}
+                    Taken::Done => return Ok((seq, Some(ms))),
+                    Taken::Reply(source, text) => {
+                        db.execute(
+                            "INSERT INTO events (key, seq, ms, source, line)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![entry.key, seq as i64, ms as i64, source, text],
+                        )
+                        .map_err(|error| format!("cannot store an event: {error}"))?;
+                        seq += 1;
+                    }
+                }
+            }
+            if ended {
+                return Err("the stream ended without done".to_owned());
+            }
+        }
+    })
+    .await;
+
+    Ok(match outcome {
+        Ok(Ok((events, done))) => {
+            finish(Status::Done, done, None)?;
+            (Status::Done, events, done)
+        }
+        Ok(Err(error)) => {
+            finish(Status::Failed, None, Some(error))?;
+            (Status::Failed, events_of(db, &entry.key)?, None)
+        }
+        Err(_) => {
+            finish(Status::Timeout, None, None)?;
+            (Status::Timeout, events_of(db, &entry.key)?, None)
+        }
+    })
+}
+
+/// What one NDJSON line of the stream means for the recording.
+enum Taken {
+    Skip,
+    Done,
+    Reply(&'static str, String),
+}
+
+fn take(line: &[u8]) -> Result<Taken> {
+    let text = std::str::from_utf8(line)?.trim();
+    if text.is_empty() {
+        return Ok(Taken::Skip);
+    }
+    let event: Event = serde_json::from_str(text)?;
+    Ok(match event.into_reply() {
+        Ok(Some((source, _))) => Taken::Reply(source, text.to_owned()),
+        Ok(None) => Taken::Done,
+        Err(_) => Taken::Skip,
+    })
+}
+
+/// A request error by kind only, so no address or header reaches the recording.
+fn failure(error: &reqwest::Error) -> String {
+    let kind = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_redirect() {
+        "redirect"
+    } else if error.is_body() || error.is_decode() {
+        "body"
+    } else {
+        "request"
+    };
+    kind.to_owned()
+}
+
+fn events_of(db: &Connection, key: &str) -> Result<usize> {
+    let count: i64 = db.query_row("SELECT COUNT(*) FROM events WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })?;
+    Ok(count as usize)
+}
+
+fn load(db: &Connection, key: &str) -> Result<Option<Recorded>> {
+    let Some((status, done_ms)) = db
+        .query_row(
+            "SELECT status, done_ms FROM tracks WHERE key = ?1",
+            [key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut statement = db.prepare("SELECT ms, line FROM events WHERE key = ?1 ORDER BY seq")?;
+    let events = statement
+        .query_map([key], |row| {
+            Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(Recorded {
+        status: Status::read(&status),
+        done_ms: done_ms.map(|ms| ms as u64),
+        events,
+    }))
+}
+
+fn replay(db: &Connection, entries: &[&Entry], deadline: u64, verbose: bool) -> Result<()> {
+    let mut forecasts = Vec::new();
+    let mut missing = 0;
+    let mut statuses: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for entry in entries {
+        let Some(recorded) = load(db, &entry.key)? else {
+            missing += 1;
+            continue;
+        };
+        *statuses.entry(recorded.status.name()).or_default() += 1;
+        if matches!(recorded.status, Status::Partial | Status::Failed) {
+            continue;
+        }
+        let forecast = forecast(entry, &recorded, deadline)?;
+        if verbose {
+            print_track(&forecast);
+        }
+        forecasts.push(forecast);
+    }
+    report(&forecasts, entries.len(), missing, &statuses, deadline);
+    Ok(())
+}
+
+/// Replays one track's arrivals as the player would see them.
+fn forecast(entry: &Entry, recorded: &Recorded, deadline: u64) -> Result<Forecast> {
+    let query = &entry.query;
+    let mut hits: Vec<LyricsHit> = Vec::new();
+    let mut points = Vec::new();
+    let mut shown: Vec<Option<LyricsHit>> = Vec::new();
+    let mut sources = BTreeSet::new();
+    for (ms, line) in &recorded.events {
+        let event: Event = serde_json::from_str(line).context("cannot read a recorded event")?;
+        let Some((source, arrived)) = event.into_reply()? else {
+            continue;
+        };
+        sources.insert(source);
+        hits.extend(arrived);
+        let ranked = lyrics::rank_with_priority(query, hits.clone(), &[], true);
+        let excellent = ranked
+            .first()
+            .is_some_and(|hit| lyrics::excellent(query, hit));
+        points.push(Point {
+            ms: *ms,
+            usable: !ranked.is_empty(),
+            excellent,
+        });
+        shown.push(ranked.first().cloned());
+    }
+
+    let lock = lock(&points, recorded.done_ms, deadline);
+    let locked = lock.and_then(|lock| shown[lock.point].clone());
+    let ranked = lyrics::rank_with_priority(query, hits.clone(), &[], true);
+    let best = ranked.first();
+    let describe = |hit: &LyricsHit| {
+        (
+            hit.source,
+            Tier::of(query, Some(hit)),
+            lyrics::excellent(query, hit),
+        )
+    };
+    let same = match (&locked, best) {
+        (Some(locked), Some(best)) => locked.source == best.source && locked.lyrics == best.lyrics,
+        (None, None) => true,
+        _ => false,
+    };
+    let full = Tier::of(query, best);
+    let gains = sources
+        .iter()
+        .copied()
+        .filter(|source| {
+            let without: Vec<LyricsHit> = hits
+                .iter()
+                .filter(|hit| hit.source != *source)
+                .cloned()
+                .collect();
+            Tier::of(
+                query,
+                lyrics::rank_with_priority(query, without, &[], true).first(),
+            ) < full
+        })
+        .collect();
+
+    Ok(Forecast {
+        key: entry.key.clone(),
+        title: format!("{} — {}", query.title, query.artist),
+        complete: recorded.status == Status::Done,
+        first_ms: points.first().map(|point| point.ms),
+        done_ms: recorded.done_ms,
+        lock,
+        locked: locked.as_ref().map(describe),
+        best: best.map(describe),
+        same,
+        sources,
+        gains,
+    })
+}
+
+/// When the player shows a sheet: at once for an excellent one, else the best at the deadline,
+/// or when the stream ends before it, or the first usable arrival after it. `done` is `None`
+/// for a stream that never finished.
+fn lock(points: &[Point], done: Option<u64>, deadline: u64) -> Option<Lock> {
+    let mut last: Option<usize> = None;
+    for (index, point) in points.iter().enumerate() {
+        if point.ms > deadline
+            && let Some(before) = last.filter(|&before| points[before].usable)
+        {
+            return Some(Lock {
+                ms: deadline,
+                point: before,
+                reason: Reason::Deadline,
+            });
+        }
+        if point.excellent {
+            return Some(Lock {
+                ms: point.ms,
+                point: index,
+                reason: Reason::Excellent,
+            });
+        }
+        if point.ms > deadline && point.usable {
+            return Some(Lock {
+                ms: point.ms,
+                point: index,
+                reason: Reason::Late,
+            });
+        }
+        last = Some(index);
+    }
+    let last = last.filter(|&last| points[last].usable)?;
+    Some(match done {
+        Some(done) if done < deadline => Lock {
+            ms: done.max(points[last].ms),
+            point: last,
+            reason: Reason::Done,
+        },
+        _ => Lock {
+            ms: deadline,
+            point: last,
+            reason: Reason::Deadline,
+        },
+    })
+}
+
+fn print_track(forecast: &Forecast) {
+    let shown = |value: Option<(&str, Tier, bool)>| match value {
+        Some((source, tier, excellent)) => format!(
+            "{source}/{}{}",
+            tier.name(),
+            match excellent {
+                true => "*",
+                false => "",
+            }
+        ),
+        None => "-".to_owned(),
+    };
+    println!(
+        "{:<12} {:>6} {:<9} locked {:<24} best {:<24} {}",
+        forecast.key,
+        forecast
+            .lock
+            .map(|lock| format!("{}ms", lock.ms))
+            .unwrap_or_else(|| "-".to_owned()),
+        forecast
+            .lock
+            .map(|lock| format!("{:?}", lock.reason).to_lowercase())
+            .unwrap_or_default(),
+        shown(forecast.locked),
+        shown(forecast.best),
+        clip(&forecast.title, 48),
+    );
+}
+
+fn report(
+    forecasts: &[Forecast],
+    sampled: usize,
+    missing: usize,
+    statuses: &BTreeMap<&'static str, usize>,
+    deadline: u64,
+) {
+    let replayed = forecasts.len();
+    println!(
+        "\nsample {sampled}, replayed {replayed}, unrecorded {missing}, deadline {deadline} ms"
+    );
+    println!(
+        "recorded: {}",
+        statuses
+            .iter()
+            .map(|(status, count)| format!("{status} {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if replayed == 0 {
+        return;
+    }
+    let incomplete = forecasts.iter().filter(|f| !f.complete).count();
+    if incomplete > 0 {
+        println!("{incomplete} timed out before done; their done time is unknown");
+    }
+
+    let times = |pick: &dyn Fn(&Forecast) -> Option<u64>| {
+        let mut values: Vec<u64> = forecasts.iter().filter_map(pick).collect();
+        values.sort_unstable();
+        values
+    };
+    println!("\ntimings (ms)          n    p50    p90    p95    max");
+    for (name, values) in [
+        ("first arrival", times(&|f: &Forecast| f.first_ms)),
+        (
+            "first displayed",
+            times(&|f: &Forecast| f.lock.map(|lock| lock.ms)),
+        ),
+        ("done", times(&|f: &Forecast| f.done_ms)),
+    ] {
+        println!(
+            "  {name:<17} {:>4} {:>6} {:>6} {:>6} {:>6}",
+            values.len(),
+            quantile(&values, 0.5),
+            quantile(&values, 0.9),
+            quantile(&values, 0.95),
+            values.last().map(u64::to_string).unwrap_or_default(),
+        );
+    }
+
+    let mut reasons: BTreeMap<Reason, usize> = BTreeMap::new();
+    for lock in forecasts.iter().filter_map(|f| f.lock) {
+        *reasons.entry(lock.reason).or_default() += 1;
+    }
+    println!(
+        "\ndisplayed {} of {replayed} ({}): {}",
+        reasons.values().sum::<usize>(),
+        percent(reasons.values().sum(), replayed),
+        reasons
+            .iter()
+            .map(|(reason, count)| format!("{} {count}", format!("{reason:?}").to_lowercase()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    println!("\nquality             locked   final");
+    for tier in [Tier::Worded, Tier::Synced, Tier::Plain, Tier::None] {
+        let locked = forecasts
+            .iter()
+            .filter(|f| f.locked.map_or(Tier::None, |(_, tier, _)| tier) == tier)
+            .count();
+        let best = forecasts
+            .iter()
+            .filter(|f| f.best.map_or(Tier::None, |(_, tier, _)| tier) == tier)
+            .count();
+        println!("  {:<16} {locked:>7} {best:>7}", tier.name());
+    }
+    let excellent = |pick: fn(&Forecast) -> Option<Pick>| {
+        forecasts
+            .iter()
+            .filter(|f| pick(f).is_some_and(|(_, _, excellent)| excellent))
+            .count()
+    };
+    println!(
+        "  {:<16} {:>7} {:>7}",
+        "excellent",
+        excellent(|f| f.locked),
+        excellent(|f| f.best)
+    );
+    let same = forecasts.iter().filter(|f| f.same).count();
+    let worse = forecasts
+        .iter()
+        .filter(|f| {
+            f.locked.map(|(_, tier, excellent)| (tier, excellent))
+                < f.best.map(|(_, tier, excellent)| (tier, excellent))
+        })
+        .count();
+    println!(
+        "locked is the final pick for {same} ({}), a lower grade than final for {worse} ({})",
+        percent(same, replayed),
+        percent(worse, replayed)
+    );
+
+    let mut table: BTreeMap<&'static str, [usize; 4]> = BTreeMap::new();
+    for forecast in forecasts {
+        for &source in &forecast.sources {
+            table.entry(source).or_default()[0] += 1;
+        }
+        if let Some((source, _, _)) = forecast.locked {
+            table.entry(source).or_default()[1] += 1;
+        }
+        if let Some((source, _, _)) = forecast.best {
+            table.entry(source).or_default()[2] += 1;
+        }
+        for &source in &forecast.gains {
+            table.entry(source).or_default()[3] += 1;
+        }
+    }
+    println!("\nsource           answered  locked   final  unique gain");
+    for (source, [answered, locked, best, gains]) in table {
+        println!("  {source:<14} {answered:>8} {locked:>7} {best:>7} {gains:>12}");
+    }
+    println!("(unique gain: tracks whose final grade drops without that source)");
+}
+
+fn quantile(sorted: &[u64], part: f64) -> String {
+    if sorted.is_empty() {
+        return String::new();
+    }
+    let index = ((sorted.len() - 1) as f64 * part).round() as usize;
+    sorted[index].to_string()
+}
+
+fn percent(part: usize, whole: usize) -> String {
+    match whole {
+        0 => "-".to_owned(),
+        _ => format!("{:.0}%", part as f64 * 100.0 / whole as f64),
+    }
+}
+
+fn clip(text: &str, width: usize) -> String {
+    match text.chars().count() > width {
+        true => format!("{}…", text.chars().take(width - 1).collect::<String>()),
+        false => text.to_owned(),
+    }
+}
+
+/// FNV-1a, stable across runs and platforms unlike the standard hasher.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(ms: u64, usable: bool, excellent: bool) -> Point {
+        Point {
+            ms,
+            usable,
+            excellent,
+        }
+    }
+
+    #[test]
+    fn samples_nest_and_cover_the_dataset() {
+        let entries = dataset().unwrap();
+        assert!(entries.len() >= 250);
+        let small: Vec<_> = sample(&entries, 10).iter().map(|e| &e.key).collect();
+        let large: Vec<_> = sample(&entries, 50).iter().map(|e| &e.key).collect();
+        assert_eq!(small, large[..10]);
+        assert_eq!(sample(&entries, 250).len(), 250);
+    }
+
+    #[test]
+    fn excellent_arrival_is_shown_at_once() {
+        let points = [point(200, true, false), point(400, true, true)];
+        let lock = lock(&points, Some(900), DEADLINE_MS).unwrap();
+        assert_eq!(
+            (lock.ms, lock.point, lock.reason),
+            (400, 1, Reason::Excellent)
+        );
+    }
+
+    #[test]
+    fn best_so_far_is_shown_at_the_deadline() {
+        let points = [point(300, true, false), point(1500, true, true)];
+        let lock = lock(&points, Some(1600), DEADLINE_MS).unwrap();
+        assert_eq!(
+            (lock.ms, lock.point, lock.reason),
+            (1000, 0, Reason::Deadline)
+        );
+    }
+
+    #[test]
+    fn an_early_done_shows_the_best_at_once() {
+        let points = [point(300, true, false)];
+        let lock = lock(&points, Some(450), DEADLINE_MS).unwrap();
+        assert_eq!((lock.ms, lock.reason), (450, Reason::Done));
+    }
+
+    #[test]
+    fn the_first_usable_arrival_after_the_deadline_is_shown() {
+        let points = [point(200, false, false), point(1800, true, false)];
+        let lock = lock(&points, Some(2000), DEADLINE_MS).unwrap();
+        assert_eq!((lock.ms, lock.point, lock.reason), (1800, 1, Reason::Late));
+    }
+
+    #[test]
+    fn nothing_usable_shows_nothing() {
+        assert_eq!(
+            lock(&[point(200, false, false)], Some(300), DEADLINE_MS),
+            None
+        );
+        assert_eq!(lock(&[], Some(300), DEADLINE_MS), None);
+    }
+
+    #[test]
+    fn an_unfinished_stream_waits_for_the_deadline() {
+        let lock = lock(&[point(100, true, false)], None, DEADLINE_MS).unwrap();
+        assert_eq!((lock.ms, lock.reason), (1000, Reason::Deadline));
+    }
+
+    #[test]
+    fn the_recording_survives_an_interrupted_track() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute(
+            "INSERT INTO tracks (key, api, status) VALUES ('a', 'x', 'partial')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events (key, seq, ms, source, line) VALUES ('a', 0, 12, 's', '{}')",
+            [],
+        )
+        .unwrap();
+        let recorded = load(&db, "a").unwrap().unwrap();
+        assert_eq!(recorded.status, Status::Partial);
+        assert_eq!(recorded.events, vec![(12, "{}".to_owned())]);
+        assert!(load(&db, "b").unwrap().is_none());
+    }
+}

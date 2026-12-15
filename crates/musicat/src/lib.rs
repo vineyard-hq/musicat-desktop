@@ -6,7 +6,7 @@ mod browser;
 mod lyrics;
 
 pub use browser::BrowserProvider;
-pub use lyrics::MusicatLyrics;
+pub use lyrics::{MusicatLyrics, OnlineLyrics};
 
 /// The name the provider and its lyrics source go by. It is saved in settings and in the lyrics
 /// cache, so it must not change.

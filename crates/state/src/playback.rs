@@ -1386,6 +1386,10 @@ pub struct Playback {
     /// Whether the next `load_from` reloads the track already taken up, set by [`Self::reload`]
     /// and read once as that load begins, so a load it passes over to keeps its own occurrence.
     reloading: bool,
+    /// Counts the plays taken up since launch, so lyrics can tell one hearing of a song from the
+    /// next. Only [`Self::take_up_occurrence`] moves it, which a reload, a seek or a pause never
+    /// reaches.
+    plays: u64,
     /// Whether playback stopped on a stale session and continues once it reconnects.
     awaiting_reconnect: bool,
     /// The position last written to settings for resuming.
@@ -1784,6 +1788,7 @@ impl Playback {
             heard: None,
             loaded: None,
             reloading: false,
+            plays: 0,
             awaiting_reconnect: false,
             stored: Duration::ZERO,
             vetting: None,
@@ -6309,6 +6314,15 @@ impl Playback {
         let cursor = cursor.zip(queue.current_uid());
         let had = self.track.as_ref().and_then(|track| track.id.as_ref());
         self.loaded = taken_up(cursor, had, track.id.as_ref(), self.loaded.take());
+        self.plays = self.plays.wrapping_add(1);
+    }
+
+    /// Names the play being heard. It holds through seeks, pauses, a length the engine corrects
+    /// and a reload that recovers the same play, and changes on every play taken up afresh: a
+    /// pick, a skip, an advance, repeat-one or repeat-all coming round to the same song, and a
+    /// restored or held track. A restart from the previous button seeks, so it keeps the play.
+    pub(crate) fn lyrics_play_id(&self) -> u64 {
+        self.plays
     }
 
     /// How many seeks the listener asked for since launch.

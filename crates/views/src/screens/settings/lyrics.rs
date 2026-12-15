@@ -25,10 +25,7 @@ impl SettingsView {
             Slot::PanelLyricsSize,
             Slot::FullscreenLyricsSize,
         ]));
-        groups.push(
-            Group::new("settings-group-sources")
-                .rows([Slot::WordSyncedFirst, Slot::LyricsForLocal]),
-        );
+        groups.push(Group::new("settings-group-sources").rows([Slot::LyricsForLocal]));
         groups
     }
 
@@ -41,22 +38,6 @@ impl SettingsView {
                 this.settings
                     .update(cx, |settings, cx| settings.set_lyrics_enabled(!on, cx));
             })),
-        )
-        .into_any_element()
-    }
-
-    pub(super) fn word_synced_first_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.settings.read(cx).lyrics_word_synced_first();
-
-        Row::switch(
-            t!("settings-lyrics-word-synced-first"),
-            Switch::new("lyrics-word-synced-first", on).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.settings.update(cx, |settings, cx| {
-                        settings.set_lyrics_word_synced_first(!on, cx)
-                    });
-                },
-            )),
         )
         .into_any_element()
     }

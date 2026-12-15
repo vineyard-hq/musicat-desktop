@@ -8,12 +8,15 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 fastrand.workspace = true
+identity.workspace = true
 image.workspace = true
 local.workspace = true
 logic = { workspace = true, features = ["bench"] }
 lyric-sources.workspace = true
 lyrics.workspace = true
 music.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 soundcloud.workspace = true
