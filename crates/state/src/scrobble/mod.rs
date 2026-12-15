@@ -63,6 +63,15 @@ struct Verdict {
     refused: bool,
 }
 
+/// Which play the scrobbler follows: the track and the queue occurrence it plays as, the way
+/// History tells plays apart, so another copy of the same song queued next is a play of its own
+/// while a resume of this one carries on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlayKey {
+    track: TrackId,
+    occurrence: Option<String>,
+}
+
 /// One service's link as the settings screen sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScrobbleState {
@@ -214,7 +223,7 @@ pub struct Scrobbling {
     io: Io,
     rows: Vec<ScrobbleRow>,
     play: Option<Play>,
-    current: Option<TrackId>,
+    current: Option<PlayKey>,
     started: SystemTime,
     /// How long the current play has played in the stretches that already ended. Seeks add
     /// nothing, so skipping ahead never earns a listen.
@@ -523,10 +532,12 @@ impl Scrobbling {
             }
             return;
         }
-        let Some(track) = self.playback.read(cx).track().cloned() else {
+        let playback = self.playback.read(cx);
+        let Some(track) = playback.track().cloned() else {
             return;
         };
-        let resumed = track.id.is_some() && self.current == track.id;
+        let key = PlayKey::of(&track, playback.occurrence(cx));
+        let resumed = key.is_some() && self.current == key;
         if !resumed {
             if self.current.is_some() {
                 self.stream(Cause::Skipped, cx);
@@ -536,7 +547,7 @@ impl Scrobbling {
             self.shuffle = playback.shown_shuffle(cx);
             self.began = self.left;
             self.length = track.duration;
-            self.current = track.id.clone();
+            self.current = key;
             self.started = SystemTime::now();
             self.listened = Duration::ZERO;
             self.since = None;
@@ -572,7 +583,7 @@ impl Scrobbling {
     fn moved(&mut self, cx: &mut Context<Self>) {
         let playback = self.playback.read(cx);
         let id = playback.track().and_then(|track| track.id.as_ref());
-        if self.current.is_none() || id != self.current.as_ref() {
+        if self.current.is_none() || id != self.current_track() {
             return;
         }
         let playing = *playback.state() == PlaybackState::Playing;
@@ -693,12 +704,27 @@ impl Scrobbling {
             return;
         }
         let playback = self.playback.read(cx);
-        let current = playback.track().and_then(|track| track.id.as_ref()) == self.current.as_ref();
+        let current = playback.track().and_then(|track| track.id.as_ref()) == self.current_track();
         let playing = current && *playback.state() == PlaybackState::Playing;
+        let submits = submits(current, playback.state());
         if current {
             self.position = playback.position();
         }
+        // a track that began with no name, restored bare, gains one while it plays, and only then
+        // has a listen to give, timed from when it really began
+        let named = match (current, &self.play, playback.track()) {
+            (true, None, Some(track)) => {
+                played(track, self.started, source(track, self.session.read(cx)))
+            }
+            _ => None,
+        };
         self.listening(playing);
+        if let Some(play) = named {
+            self.play = Some(play);
+            if playing {
+                self.show(cx);
+            }
+        }
         if playing && self.told.elapsed() >= BEAT {
             self.report(Report::Progress, cx);
         }
@@ -707,7 +733,7 @@ impl Scrobbling {
         let Some(play) = self.play.as_ref() else {
             return;
         };
-        if !playing || !play.earned(played, threshold) {
+        if !submits || !play.earned(played, threshold) {
             return;
         }
 
@@ -739,13 +765,18 @@ impl Scrobbling {
     /// provider's plays out of the linked services, usually because it scrobbles them on its own.
     /// Local files always go through, and the provider itself still hears the play.
     fn muted(&self, cx: &App) -> bool {
-        let Some(id) = self.current.as_ref() else {
+        let Some(id) = self.current_track() else {
             return false;
         };
         let Some(provider) = self.session.read(cx).provider_slug() else {
             return false;
         };
         !id.is_local() && !self.settings.read(cx).scrobbles(provider)
+    }
+
+    /// The track of the play `begin` saw start.
+    fn current_track(&self) -> Option<&TrackId> {
+        self.current.as_ref().map(|key| &key.track)
     }
 
     /// Sends the provider the current track's state at the last position heard.
@@ -765,7 +796,7 @@ impl Scrobbling {
     /// to no provider, so none hears of it, and nor does an outside song: the signed-in account
     /// never hears of a song of a service it is not.
     fn provider(&self, cx: &App) -> Option<(Arc<dyn MusicApi>, String)> {
-        let id = self.current.as_ref()?;
+        let id = self.current_track()?;
         let session = self.session.read(cx);
         let client = match id {
             TrackId::Local(_) => session.local_client(),
@@ -774,6 +805,24 @@ impl Scrobbling {
         }?;
         Some((client, id.to_string()))
     }
+}
+
+impl PlayKey {
+    /// The play `track` makes as queue occurrence `occurrence`. A track with no id is no play
+    /// that can resume.
+    fn of(track: &Track, occurrence: Option<&str>) -> Option<Self> {
+        Some(Self {
+            track: track.id.clone()?,
+            occurrence: occurrence.map(str::to_owned),
+        })
+    }
+}
+
+/// Whether the current play may be submitted in `state`: while it plays, and on a confirmed
+/// pause too, since the pause can close the stretch that earned it and no tick follows until it
+/// plays again.
+fn submits(current: bool, state: &PlaybackState) -> bool {
+    current && matches!(state, PlaybackState::Playing | PlaybackState::Paused)
 }
 
 /// Tells the entity whether a service took the key, from the answer to one submission. Any other
@@ -966,6 +1015,51 @@ mod tests {
         assert!(matches!(source.ids, SourceIds::None));
         assert!(outside_source(&id, |_| None).is_none());
         assert!(outside_source(&TrackId::outside("other", "42"), |_| Some(page.into())).is_none());
+    }
+
+    #[test]
+    fn another_occurrence_of_the_same_song_is_a_new_play() {
+        let track = Track {
+            id: Some(TrackId::from("song")),
+            ..Track::default()
+        };
+        let first = PlayKey::of(&track, Some("first"));
+        assert!(first.is_some());
+        assert_eq!(first, PlayKey::of(&track, Some("first")));
+        assert_ne!(first, PlayKey::of(&track, Some("second")));
+        assert_eq!(PlayKey::of(&Track::default(), Some("first")), None);
+    }
+
+    #[test]
+    fn a_confirmed_pause_may_submit_the_current_play() {
+        assert!(submits(true, &PlaybackState::Playing));
+        assert!(submits(true, &PlaybackState::Paused));
+        assert!(!submits(true, &PlaybackState::Loading));
+        assert!(!submits(true, &PlaybackState::Idle));
+        assert!(!submits(false, &PlaybackState::Paused));
+    }
+
+    #[test]
+    fn a_bare_track_gives_a_listen_once_named_timed_from_its_start() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let bare = Track {
+            id: Some(TrackId::from("song")),
+            duration: Duration::from_secs(120),
+            ..Track::default()
+        };
+        assert!(played(&bare, started, None).is_none());
+
+        let named = Track {
+            name: "Song".to_owned(),
+            artists: "Artist".into(),
+            ..bare
+        };
+        let play = played(&named, started, None).unwrap();
+        assert_eq!(play.at, started);
+        assert_eq!(
+            (play.title.as_str(), play.artist.as_str()),
+            ("Song", "Artist")
+        );
     }
 
     #[test]
