@@ -2044,7 +2044,12 @@ async fn matching(
     let wanted: Vec<SourceRecording> = entries
         .iter()
         .filter(|entry| entry.outcome == EntryOutcome::Pending)
-        .map(|entry| entry.original.clone())
+        // the matcher's outcome goes back to the row it names, so a description another copy of
+        // the song lent this row is read in this row's place
+        .map(|entry| SourceRecording {
+            position: entry.position,
+            ..entry.original.clone()
+        })
         .collect();
     publish(job, entries, this, cx)?;
     if wanted.is_empty() {

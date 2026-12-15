@@ -118,14 +118,14 @@ impl Decider {
         if before == Some(MATCHER) || !wanted(&source, outcome, details.is_some(), enrichers) {
             return Some((position, matched.verdict, None, false));
         }
-        // another copy of a recording this run looked at takes what that look found
+        // another copy of a recording this run looked at takes what that look found, in its own
+        // place, since the description is kept as this row's
         if let Some(found) = self.reached.found(&source) {
-            return Some((
-                position,
-                found.verdict.clone(),
-                found.described.clone(),
-                true,
-            ));
+            let described = found.described.clone().map(|mut described| {
+                described.position = position;
+                described
+            });
+            return Some((position, found.verdict.clone(), described, true));
         }
         if !again {
             return Some((position, matched.verdict, None, false));
