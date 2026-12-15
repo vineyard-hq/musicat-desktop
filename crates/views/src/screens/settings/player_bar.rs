@@ -41,14 +41,9 @@ impl SettingsView {
             }),
         )
         .flex_none();
-        Row::new(
-            t!("settings-player-bar-island"),
-            choices
-                .name(t!("settings-player-bar-island"))
-                .into_any_element(),
-        )
-        .detail(t!("settings-player-bar-island-detail"))
-        .into_any_element()
+        Row::tabs(t!("settings-player-bar-island"), choices)
+            .detail(t!("settings-player-bar-island-detail"))
+            .into_any_element()
     }
 
     /// Whether the island stands in the middle of the page or of the window. The switch stands
@@ -67,6 +62,7 @@ impl SettingsView {
                     });
                 })),
         )
+        .disabled(!island)
         .detail(match island {
             true => t!("settings-player-bar-island-page-detail"),
             false => t!("settings-player-bar-island-page-needs-island"),
@@ -144,6 +140,7 @@ impl SettingsView {
                     });
                 })),
         )
+        .disabled(!blur)
         .detail(match blur {
             true => t!("settings-player-bar-transparent-detail"),
             false => t!("settings-player-bar-transparent-needs-blur"),

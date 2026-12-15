@@ -85,6 +85,8 @@ pub(crate) struct EqualizerView {
     spectrum: Entity<EqualizerSpectrum>,
     /// The rest of the page in parts drawn as views of their own, made on the first render.
     parts: Option<Parts>,
+    /// Width, text size and corner radius at which the page's parts were measured.
+    geometry: Option<(gpui::Pixels, gpui::Pixels, gpui::Pixels)>,
     /// The level meter and clip warning under the graph, which redraw on their own.
     meter: Entity<OutputMeter>,
     /// What the screen last drew from the equalizer and the output, so a notify
@@ -212,6 +214,7 @@ impl EqualizerView {
             graph,
             spectrum,
             parts: None,
+            geometry: None,
             meter,
             drawn: None,
             watch: None,
@@ -759,10 +762,17 @@ impl EqualizerView {
 
 impl Render for EqualizerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let room = settings::Layout::of(window, cx).room();
+        let layout = settings::Layout::of(window, cx);
+        let room = layout.room();
         let advanced = self.settings.read(cx).equalizer_advanced();
         let parts = self.parts(cx);
         let theme = *cx.theme();
+        let geometry = (layout.width, theme.font_size, theme.radius);
+        if self.geometry.replace(geometry) != Some(geometry) {
+            for part in [&parts.controls, &parts.below, &parts.advanced] {
+                part.update(cx, |part, _| part.unsettle());
+            }
+        }
         let layer = || {
             StyleRefinement::default()
                 .absolute()
@@ -853,7 +863,11 @@ fn form(
         .placed(fields)
         .child(content)
         .on_submit(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-        .on_dismiss(cx.listener(|this, _, window, cx| this.revert(window, cx)))
+        .on_dismiss(cx.listener(|this, _, window, cx| {
+            if this.revert_focused(window, cx) {
+                ui::FocusFallback::release(window, cx);
+            }
+        }))
 }
 
 /// An advanced group that is built and laid out only while it is on screen, so scrolling the

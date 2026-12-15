@@ -230,6 +230,7 @@ impl SettingsView {
     /// a chevron. The row opens the equalizer page, while the picker and the switch work in place.
     pub(super) fn equalizer_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
+        let gutter = theme.metrics.pad * super::GUTTER;
         let on = self.equalizer.read(cx).enabled();
         let sound = sound_picker(SOUND, &self.popovers, &self.equalizer, &self.settings, cx)
             .width(Picker::REGULAR)
@@ -243,8 +244,8 @@ impl SettingsView {
             .items_center()
             .gap_3()
             .min_h(theme.metrics.row)
-            .mx_neg_3()
-            .px_3()
+            .mx(-gutter)
+            .px(gutter)
             .rounded(theme.radius)
             .cursor_pointer()
             .on_click(|_, _, cx| navigate(Destination::Equalizer, cx))

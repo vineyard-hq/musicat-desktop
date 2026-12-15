@@ -1,8 +1,8 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, FocusHandle, Pixels, Render, ScrollHandle, Window,
-    div,
+    AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable as _, Pixels, Render,
+    ScrollHandle, Window, div,
 };
 use i18n::t;
 use input::{NextSettingsTab, PreviousSettingsTab, SETTINGS_CONTEXT};
@@ -73,6 +73,7 @@ impl SettingsModal {
 
     /// Returns the category list to its first row each time Settings opens.
     pub(crate) fn reset_scroll(&mut self, cx: &mut Context<Self>) {
+        self.calm = None;
         self.revealed = None;
         self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
         cx.notify();
@@ -297,8 +298,6 @@ impl Render for SettingsModal {
                 .into_any_element(),
         };
 
-        let view = self.view.clone();
-        let equalizer = self.equalizer.clone();
         Modal::new("settings-dialog", t!("nav-settings"))
             .bg(theme.sidebar)
             .window_inset(Layout::window_inset(&metrics))
@@ -317,7 +316,35 @@ impl Render for SettingsModal {
                     )
                     .child(body),
             )
-            .on_dismiss(move |_, _, cx| dismiss(&view, &equalizer, cx))
+            .on_dismiss(cx.listener(|this, _, window, cx| {
+                // The modal intercepts Escape before the field's own form can handle it.
+                // Leave the keyboard in Settings when cancelling a numeric or address edit.
+                match router::trail(cx).read(cx).current() {
+                    Destination::Equalizer if !this.equalizer.read(cx).holds_keyboard() => {
+                        if this
+                            .equalizer
+                            .update(cx, |view, cx| view.revert_focused(window, cx))
+                        {
+                            window.focus(&this.focus, cx);
+                            return;
+                        }
+                    }
+                    Destination::Settings(SettingsPage::Discord) => {
+                        let view = this.view.read(cx);
+                        if view
+                            .cover_server
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                        {
+                            window.focus(&view.dialog_focus(), cx);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                dismiss(&this.view, &this.equalizer, cx);
+            }))
             .w(layout.dialog.width)
             .h(layout.dialog.height)
     }

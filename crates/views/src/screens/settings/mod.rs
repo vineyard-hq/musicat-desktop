@@ -26,7 +26,7 @@ use ui::{
 use crate::chrome::{Chrome, OutputPicker};
 use crate::shared::part::Part;
 use crate::shared::popups::SearchPopup;
-use crate::shared::row_button::RowButton as _;
+use crate::shared::row_button::{GUTTER, RowButton as _};
 use crate::shared::text;
 
 mod about;
@@ -57,8 +57,6 @@ pub(crate) use rows::Row;
 const SURFACE: f32 = 0.45;
 /// The space between the parts of a page: its preview, its groups and what stands under them.
 pub(super) const GROUPS: Pixels = px(28.);
-/// Space inside the dialog and its groups, in units of the theme's padding.
-const GUTTER: f32 = 1.5;
 /// Minimum width of the suggestions panel in covers, bounded by the dialog.
 const SUGGESTION_WIDTH: f32 = 2.5;
 /// How much a query found in a setting's title counts over one found in its detail.
@@ -1310,7 +1308,7 @@ impl SettingsView {
             Slot::KeepTracks => self.keep_tracks_row(cx),
             Slot::CacheSize => self.cache_size_row(window, cx),
             Slot::CacheUsage => self.cache_usage_row(cx),
-            Slot::RetiredPlayer => self.retired_player_row(cx),
+            Slot::RetiredPlayer => self.retired_player_row(),
             Slot::DownloadsUsage => self.downloads_usage_row(cx),
             Slot::OfflineMode => self.offline_mode_row(cx),
             Slot::OpenDownloads => self.open_downloads_row(cx),
@@ -1440,7 +1438,7 @@ impl SettingsView {
                 div()
                     .absolute()
                     .inset_0()
-                    .mx_neg_3()
+                    .mx(-(theme.metrics.pad * GUTTER))
                     .rounded(theme.radius)
                     .bg(theme.table_active.opacity(level)),
             )
@@ -1698,11 +1696,16 @@ impl SettingsView {
             .map(|(title, _)| title)
             .unwrap_or_default();
         let tab = page.tab();
-        let place = match page.parent() {
-            Some(_) => t!(
+        let section = match slot {
+            Slot::CacheUsage => Some("settings-group-cache"),
+            Slot::DownloadsUsage => Some("settings-group-downloads"),
+            _ => page.parent().map(|_| page.key()),
+        };
+        let place = match section {
+            Some(key) => t!(
                 "settings-result-place",
                 parent = i18n::lookup(tab.key(), None).to_string(),
-                page = i18n::lookup(page.key(), None).to_string()
+                page = i18n::lookup(key, None).to_string()
             ),
             None => i18n::lookup(tab.key(), None),
         };

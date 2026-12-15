@@ -2,6 +2,9 @@ use gpui::prelude::*;
 use gpui::{App, SharedString, div};
 use ui::{ActiveTheme as _, Button, Label, Text};
 
+/// Space from a settings row's content to the edge of its card, in theme pads.
+pub(crate) const GUTTER: f32 = 1.5;
+
 /// How strongly a chip that is on fills with the accent, under the pointer and at rest, and
 /// how strongly its border takes it.
 const CHIP_FILL: f32 = 0.12;
@@ -91,11 +94,13 @@ impl RowButton for Button {
 /// A row that is one button from edge to edge, ending in `trailing`. Its hover reaches a little
 /// past the column on both sides, so the label still lines up with the rows around it.
 fn whole(button: Button, trailing: &'static str, cx: &App) -> Button {
+    let metrics = cx.theme().metrics;
+    let gutter = metrics.pad * GUTTER;
     button
         .ghost()
         .trailing(trailing)
-        .h(cx.theme().metrics.row)
-        .mx_neg_3()
-        .px_3()
+        .h(metrics.row)
+        .mx(-gutter)
+        .px(gutter)
         .gap_3()
 }

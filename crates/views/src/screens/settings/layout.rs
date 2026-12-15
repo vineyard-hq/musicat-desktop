@@ -146,6 +146,8 @@ fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Di
         },
         _ => (None, "nav-settings"),
     };
+    // Search spans every page. Its header has no link to the previous page's parent.
+    let parent = parent.filter(|_| named.is_none());
     let label = named.unwrap_or_else(|| i18n::lookup(key, None));
 
     div()
@@ -228,12 +230,11 @@ impl RenderOnce for SettingsFrame {
             .px(layout.margin)
             .pt(layout.gutter)
             .pb(theme.metrics.pad)
-            .child(
-                div()
-                    .w(layout.width)
-                    .pr(theme.metrics.control_small)
-                    .child(title(&self.destination, self.named, cx)),
-            );
+            .child(div().w(layout.width).pr(theme.metrics.control).child(title(
+                &self.destination,
+                self.named,
+                cx,
+            )));
 
         div()
             .relative()
