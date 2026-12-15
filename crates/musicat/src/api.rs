@@ -19,8 +19,8 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
     CollectionRadio, DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps,
-    ManagedPlaylistCovers, OutsideInPlaylists, PlaybackSync, PlaylistManagement, PlaylistOrder,
-    PlaylistPatch, Radio, ServerShares, SongFavorites, TrackClassification,
+    ManagedPlaylistCovers, OutsideInPlaylists, Placed, PlaybackSync, PlaylistManagement,
+    PlaylistOrder, PlaylistPatch, Radio, ServerShares, SongFavorites, TrackClassification,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
@@ -61,6 +61,8 @@ const ARTISTS: usize = 50;
 const SONGS: usize = 5000;
 /// The most removed rows a session keeps for an Undo, the oldest going first.
 const REMOVED: usize = SONGS;
+/// How many times an import write is read and made again after the listener's own edit beat it.
+const PLACE_TRIES: usize = 3;
 /// How many songs added by id the catalogue is asked about at once.
 const LOOKUPS: usize = 8;
 /// Initial interval between guest-backed downloads, keeping them one at a time and paced.
@@ -143,6 +145,7 @@ pub(crate) fn session(
                     })
                     .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
                     .with::<dyn OutsideInPlaylists>(api.clone())
+                    .with::<dyn music::features::PlaylistImport>(api.clone())
                     .with::<dyn PlaylistOrder>(api.clone())
                     .with::<dyn music::features::SongIdentity>(api.clone())
                     .with::<dyn SongFavorites>(api.clone())
@@ -1461,6 +1464,78 @@ impl OutsideInPlaylists for AccountApi {
 }
 
 #[async_trait]
+impl music::features::PlaylistImport for AccountApi {
+    fn mint_id(&self) -> String {
+        Uuid::new_v4().to_string()
+    }
+
+    /// The API answers a repeated create with the playlist it already made, so a resent
+    /// request is a success. An id another account holds answers 404, which stays an error.
+    async fn create_with_id(&self, id: &str, name: &str) -> Result<()> {
+        let uuid = playlist_uuid(id)?;
+        let name = fit(name, NAME_LENGTH);
+        anyhow::ensure!(!name.is_empty(), "the playlist needs a name");
+        let sheet: Sheet = self
+            .write(
+                Method::POST,
+                "/playlists",
+                &serde_json::json!({ "id": uuid.to_string(), "name": name }),
+            )
+            .await
+            .context("musicat did not make the playlist")?;
+        anyhow::ensure!(
+            playlist_uuid(&sheet.id)? == uuid,
+            "the musicat api made a different playlist"
+        );
+        Ok(())
+    }
+
+    async fn held(&self, playlist_id: &str) -> Result<Vec<TrackId>> {
+        let sheet = self.sheet(playlist_uuid(playlist_id)?).await?;
+        Ok(sheet.tracks.iter().filter_map(Row::track_id).collect())
+    }
+
+    /// A write the listener's own edit beat to the playlist is read and made again, a few
+    /// times, before the conflict is handed back.
+    async fn place(&self, playlist_id: &str, songs: &[Placed]) -> Result<Vec<TrackId>> {
+        let id = playlist_uuid(playlist_id)?;
+        let wanted: Vec<(Row, &Placed)> = songs
+            .iter()
+            .filter_map(|song| match Row::of(&song.track) {
+                Ok(row) => Some((row, song)),
+                Err(error) => {
+                    log::warn!("playlists: an imported song cannot go in: {error:#}");
+                    None
+                }
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let sheet = self.sheet(id).await?;
+            let (updated, held) = placed(sheet.tracks, &wanted);
+            let Some(updated) = updated else {
+                return Ok(held);
+            };
+            match self.replace_tracks(id, sheet.revision, &updated).await {
+                Ok(_) => return Ok(held),
+                Err(error) if Conflict::of(&error) && tries < PLACE_TRIES => {
+                    log::info!("playlists: the playlist changed under an import write, again");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn limit(&self) -> usize {
+        SONGS
+    }
+}
+
+#[async_trait]
 impl PlaylistOrder for AccountApi {
     async fn reorder_playlist(
         &self,
@@ -2012,6 +2087,43 @@ fn distinct_songs(ids: impl Iterator<Item = TrackId>) -> Result<Vec<TrackId>> {
     Ok(songs)
 }
 
+/// `rows` with each of `wanted` put after the nearest of its `after` songs still there, else
+/// before the nearest of its `before` songs, else at the end, and the songs of `wanted` the
+/// list holds afterwards. A song the list holds already keeps its place. `None` when nothing
+/// is new.
+fn placed(mut rows: Vec<Row>, wanted: &[(Row, &Placed)]) -> (Option<Vec<Row>>, Vec<TrackId>) {
+    let place_of = |rows: &[Row], song: &TrackId| {
+        let key = native(song.clone()).membership_key().into_owned();
+        rows.iter().position(|row| {
+            row.track_id()
+                .is_some_and(|id| *native(id).membership_key() == key)
+        })
+    };
+    let mut changed = false;
+    let mut held = Vec::with_capacity(wanted.len());
+    for (row, song) in wanted {
+        if let Some(id) = row.track_id() {
+            held.push(id);
+        }
+        if rows.iter().any(|kept| kept.same(row)) {
+            continue;
+        }
+        let at = song
+            .after
+            .iter()
+            .find_map(|after| place_of(&rows, after).map(|at| at + 1))
+            .or_else(|| {
+                song.before
+                    .iter()
+                    .find_map(|before| place_of(&rows, before))
+            })
+            .unwrap_or(rows.len());
+        rows.insert(at, row.clone());
+        changed = true;
+    }
+    (changed.then_some(rows), held)
+}
+
 /// Derive the acknowledgement from the same revision and normalized rows as the write.
 fn append_change(held: Vec<Row>, rows: Vec<Row>) -> (Option<Vec<Row>>, Vec<Row>) {
     let start = held.len();
@@ -2274,6 +2386,39 @@ mod tests {
 
     fn ids(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|row| row.provider_id.as_str()).collect()
+    }
+
+    #[test]
+    fn an_imported_song_lands_beside_its_nearest_remaining_neighbour() {
+        const A: &str = "aaaaaaaaaaa";
+        const B: &str = "bbbbbbbbbbb";
+        const C: &str = "ccccccccccc";
+        const D: &str = "ddddddddddd";
+        const E: &str = "eeeeeeeeeee";
+        let song = |id: &str| TrackId::Provider(id.to_owned());
+        let placed_song = |after: &[&str], before: &[&str]| Placed {
+            track: Track::default(),
+            after: after.iter().map(|id| song(id)).collect(),
+            before: before.iter().map(|id| song(id)).collect(),
+        };
+        let held = vec![row(YOUTUBE_MUSIC, A), row(YOUTUBE_MUSIC, C)];
+        // B's earlier neighbour E was removed by the listener, so it goes after A
+        let b = placed_song(&[E, A], &[C]);
+        // D's earlier neighbours are gone, so it goes before C
+        let d = placed_song(&[E], &[C]);
+        // an outside YouTube spelling of a held song is that song
+        let again = placed_song(&[], &[]);
+        let wanted = [
+            (row(YOUTUBE_MUSIC, B), &b),
+            (row(YOUTUBE_MUSIC, D), &d),
+            (row(YOUTUBE_MUSIC, A), &again),
+        ];
+        let (rows, held) = placed(held, &wanted);
+        assert_eq!(ids(&rows.unwrap()), [A, B, D, C]);
+        assert_eq!(held, [song(B), song(D), song(A)]);
+
+        let (rows, _) = placed(vec![row(YOUTUBE_MUSIC, A)], &wanted[2..]);
+        assert!(rows.is_none());
     }
 
     #[test]
