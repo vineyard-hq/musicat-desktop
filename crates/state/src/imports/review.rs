@@ -873,7 +873,12 @@ impl Imports {
             let kept = kept.clone();
             this.update(cx, |this, cx| this.unskip(kept, cx)).ok();
         });
-        Toasts::post(toast, cx);
+        // posted once the toast whose Undo led here is gone: a failure merges into the same
+        // failure still shown, which the view dismisses as its Undo returns, so a second
+        // blocked Undo would otherwise take the offer with it
+        cx.defer(move |cx| {
+            Toasts::post(toast, cx);
+        });
     }
 
     /// Undo of a skip: puts the entry back as it was, on disk first and then in the section.
