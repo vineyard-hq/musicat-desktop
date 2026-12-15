@@ -33,7 +33,7 @@ pub use policy::{Policy, Weights};
 /// while the version is equal. Bump it whenever a change could decide a recording differently,
 /// above all one that could turn a no-match into a match: a new tier, a new band or weight in
 /// [`Policy::default`], or a new way to read a title or an artist.
-pub const MATCHER: u32 = 4;
+pub const MATCHER: u32 = 5;
 
 #[cfg(test)]
 mod tests {
