@@ -337,40 +337,56 @@ struct Held {
     rows: Vec<String>,
     /// Whether the room is meant to play the song though it shows it paused.
     launch: Launch,
+    /// Whether this app already asked the room once to play the song it started here, which
+    /// failed before it played, so the members who can play it are never kept waiting for it.
+    resumed: bool,
 }
 
 /// Whether the room is meant to play a held song it shows paused: one this app moved it to,
 /// heard as paused only while it loaded here, which failed before it played. The room's clock
 /// then runs from that pause, so the song is still moved on from once it would have played out.
 /// A pause anyone made on purpose stays a pause.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Launch {
     /// The room's pause is its own: its clock is taken as it is.
     No,
     /// Meant to play, and the room has not shown the song since.
     Meant,
-    /// Meant to play from `position` in milliseconds, stamped `at` on the server's clock, where
-    /// the room first showed it paused.
-    From { position: u64, at: u64 },
+    /// Meant to play the room's `entry` from `position` in milliseconds, stamped `at` on the
+    /// server's clock, where the room first showed it paused.
+    From {
+        entry: String,
+        position: u64,
+        at: u64,
+    },
 }
 
 impl Launch {
-    /// Follows a state of the room on the held song, answering where its clock runs from, as
-    /// `(position, at)`, or `None` while it stands paused. The room playing, or paused anywhere
-    /// else, as after a play and a pause, is the room's own clock from then on.
-    fn follow(&mut self, playing: bool, position: u64, at: u64) -> Option<(u64, u64)> {
+    /// Follows a state of the room on the held song, its entry `entry`, answering where its
+    /// clock runs from, as `(position, at)`, or `None` while it stands paused. The room playing,
+    /// paused anywhere else, as after a play and a pause, or on another entry of the same song,
+    /// is the room's own clock from then on.
+    fn follow(&mut self, entry: &str, playing: bool, position: u64, at: u64) -> Option<(u64, u64)> {
         if playing {
             *self = Launch::No;
             return Some((position, at));
         }
-        match *self {
+        match self {
             Launch::No => None,
             Launch::Meant => {
-                *self = Launch::From { position, at };
+                *self = Launch::From {
+                    entry: entry.to_owned(),
+                    position,
+                    at,
+                };
                 Some((position, at))
             }
             // a later state stamped anew at the same spot, such as a queue edit, keeps the start
-            Launch::From { position: from, at } if from == position => Some((from, at)),
+            Launch::From {
+                entry: from_entry,
+                position: from,
+                at,
+            } if from_entry == entry && *from == position => Some((*from, *at)),
             Launch::From { .. } => {
                 *self = Launch::No;
                 None
@@ -1914,17 +1930,18 @@ impl Listening {
     /// still waits to go out.
     fn stay_on(&mut self, song: TrackId, cx: &mut Context<Self>) {
         let mark = self.mark(cx);
-        let (moved, rows, launch) = match &self.held {
+        let (moved, rows, launch, resumed) = match &self.held {
             Some(held) if held.song == song => (
                 held.mark.track != mark.track || held.mark.row != mark.row,
                 Some(held.rows.clone()),
-                held.launch,
+                held.launch.clone(),
+                held.resumed,
             ),
             _ => {
                 log::info!(
                     "listening: {song} cannot play here, holding playback until the session moves on"
                 );
-                (true, None, Launch::No)
+                (true, None, Launch::No, false)
             }
         };
         if self.playback.read(cx).wants_playing() {
@@ -1946,6 +1963,7 @@ impl Listening {
             mark: self.mark(cx),
             rows,
             launch,
+            resumed,
         });
     }
 
@@ -2024,12 +2042,10 @@ impl Listening {
         if self.held.is_none() {
             return;
         }
-        if self.asking
-            || self.resyncing.is_some()
-            || !self.pending.is_empty()
-            || !self.room.as_ref().is_some_and(Room::announces)
-            || !self.ready(cx)
-        {
+        if self.asking || self.resyncing.is_some() || !self.pending.is_empty() || !self.ready(cx) {
+            return;
+        }
+        if self.resume_launch(cx) || !self.room.as_ref().is_some_and(Room::announces) {
             return;
         }
         let state = self.mirror.shared();
@@ -2039,9 +2055,12 @@ impl Listening {
         // a song this app started that failed before it played runs on the room's clock from
         // where the room showed it paused, and moves on playing, as it was meant to
         let song = held.song.clone();
-        let clock = match state.track_id() == Some(&song) {
-            true => held.launch.follow(state.playing, state.position, state.at),
-            false => None,
+        let clock = match &state.current {
+            Some((entry, track)) if track.id.as_ref() == Some(&song) => {
+                held.launch
+                    .follow(entry, state.playing, state.position, state.at)
+            }
+            _ => None,
         };
         let over = clock.is_some_and(|(position, at)| {
             self.past_end(&Shared {
@@ -2061,6 +2080,25 @@ impl Listening {
         if self.send(vec![op], cx) {
             self.behind = true;
         }
+    }
+
+    /// Asks the room, once, to play the song this app started that failed here before it played,
+    /// which the room shows paused only because it loaded here. Whoever started it, host or not,
+    /// the members who can play it then do, and the one that says a song ended moves the room on
+    /// as usual. The ask names the exact entry, and is never made once anyone played, paused
+    /// elsewhere, sought or moved the room on, nor made again. Answers whether it went out.
+    fn resume_launch(&mut self, cx: &mut Context<Self>) -> bool {
+        let state = self.mirror.shared();
+        let Some(held) = self.held.as_mut().filter(|held| !held.resumed) else {
+            return false;
+        };
+        let Some(op) = resumed(&mut held.launch, &held.song, &state) else {
+            return false;
+        };
+        let song = held.song.clone();
+        held.resumed = true;
+        log::info!("listening: {song} failed here before it played, playing it for the others");
+        self.send(vec![op], cx)
     }
 
     /// Takes out the songs queued here that the room's full hand queue has no place for, and
@@ -2617,6 +2655,24 @@ fn taken_over(
     (queued, capped)
 }
 
+/// The one command that plays the held `song` for everyone who can, when this app started it and
+/// it failed here before it played: the room still shows it paused where it was started, on the
+/// entry it was started as, so the pause is only that load's. `None` once the launch is no
+/// longer meant to play, as after anyone played, paused elsewhere or sought, or when the room
+/// shows another entry or song.
+fn resumed(launch: &mut Launch, song: &TrackId, state: &Shared) -> Option<Op> {
+    let (entry, track) = state.current.as_ref()?;
+    if track.id.as_ref() != Some(song) || state.playing {
+        return None;
+    }
+    launch.follow(entry, false, state.position, state.at)?;
+    Some(Op::Set {
+        from: entry.clone(),
+        playing: true,
+        position: state.position,
+    })
+}
+
 /// Whether the session is moved on from the song `held` that cannot play here: it is still the
 /// one the session plays, `running` as it plays on or was meant to, and would have played out by
 /// now.
@@ -2632,7 +2688,7 @@ fn apart(a: Duration, b: Duration) -> Duration {
 mod tests {
     use std::collections::HashSet;
 
-    use music::TrackId;
+    use music::{Track, TrackId};
 
     use std::time::{Duration, Instant};
 
@@ -2640,9 +2696,9 @@ mod tests {
         ANSWER, Applied, Changed, END_TRIES, GiveUp, Intent, Launch, Look, Mark, OnHold, Overdue,
         PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING, Waits,
         apply_track_switch, capped, end_due, end_spent, give_up, held_for, moves_on, on_hold,
-        overdue, overflow, own_echo, passed, seat_request, signed, switches, taken_over,
+        overdue, overflow, own_echo, passed, resumed, seat_request, signed, switches, taken_over,
     };
-    use crate::listening::mirror::{Local, Mirror, Now};
+    use crate::listening::mirror::{Local, Mirror, Now, Shared};
     use crate::listening::wire::{Op, State, WireEntry, WireTrack};
 
     fn mark(track: &str, playing: bool, upcoming: &[(&str, bool)]) -> Mark {
@@ -3230,36 +3286,133 @@ mod tests {
     #[test]
     fn a_failed_start_runs_from_where_the_room_paused() {
         let mut launch = Launch::Meant;
-        assert_eq!(launch.follow(false, 0, 1_000), Some((0, 1_000)));
+        assert_eq!(launch.follow("e1", false, 0, 1_000), Some((0, 1_000)));
         assert_eq!(
             launch,
             Launch::From {
+                entry: "e1".into(),
                 position: 0,
                 at: 1_000
             }
         );
-        assert_eq!(launch.follow(false, 0, 5_000), Some((0, 1_000)));
+        assert_eq!(launch.follow("e1", false, 0, 5_000), Some((0, 1_000)));
         // a room that plays runs on its own clock, and a pause after that is a pause
-        assert_eq!(launch.follow(true, 2_000, 6_000), Some((2_000, 6_000)));
+        assert_eq!(
+            launch.follow("e1", true, 2_000, 6_000),
+            Some((2_000, 6_000))
+        );
         assert_eq!(launch, Launch::No);
-        assert_eq!(launch.follow(false, 4_000, 8_000), None);
+        assert_eq!(launch.follow("e1", false, 4_000, 8_000), None);
     }
 
     /// A pause made on purpose is never taken for a failed start: a room paused by someone holds
-    /// the song, and a room that moved off the start's spot while paused stays paused too.
+    /// the song, and a room that moved off the start's spot while paused stays paused too, as
+    /// does another entry of the same song.
     #[test]
     fn a_deliberate_pause_stays_paused() {
         let a = song("a");
         let mut launch = Launch::No;
-        assert_eq!(launch.follow(false, 30_000, 1_000), None);
+        assert_eq!(launch.follow("e1", false, 30_000, 1_000), None);
         assert!(!moves_on(&a, Some(&a), false, true));
-        let mut launch = Launch::From {
+        let from = Launch::From {
+            entry: "e1".into(),
             position: 0,
             at: 1_000,
         };
-        assert_eq!(launch.follow(false, 12_000, 9_000), None);
+        let mut launch = from.clone();
+        assert_eq!(launch.follow("e1", false, 12_000, 9_000), None);
         assert_eq!(launch, Launch::No);
-        assert_eq!(launch.follow(false, 0, 10_000), None);
+        assert_eq!(launch.follow("e1", false, 0, 10_000), None);
+        let mut launch = from;
+        assert_eq!(launch.follow("e2", false, 0, 10_000), None);
+        assert_eq!(launch, Launch::No);
+    }
+
+    /// The room on entry `entry` of song `id`, paused or playing at `position`, stamped `at`.
+    fn shown(entry: &str, id: &str, playing: bool, position: u64, at: u64) -> Shared {
+        Shared {
+            current: Some((
+                entry.to_owned(),
+                Track {
+                    id: Some(song(id)),
+                    ..Track::default()
+                },
+            )),
+            upcoming: Vec::new(),
+            playing,
+            position,
+            at,
+        }
+    }
+
+    /// A song this app started that failed before it played, which the room shows paused only
+    /// for that load, is played for the others by one command naming that exact entry, whether
+    /// the failure came before or after the room answered, and whoever started it. A queue
+    /// edit stamped anew at the same spot keeps it meant to play.
+    #[test]
+    fn a_failed_start_is_played_for_the_others_on_its_own_entry() {
+        let a = song("a");
+        let mut launch = Launch::Meant;
+        let played = Some(Op::Set {
+            from: "e1".into(),
+            playing: true,
+            position: 0,
+        });
+        assert_eq!(
+            resumed(&mut launch, &a, &shown("e1", "a", false, 0, 1_000)),
+            played
+        );
+        let mut edited = launch.clone();
+        assert_eq!(
+            resumed(&mut edited, &a, &shown("e1", "a", false, 0, 4_000)),
+            played
+        );
+        // the room playing already needs nothing, and runs on its own clock
+        let mut playing = launch.clone();
+        assert_eq!(
+            resumed(&mut playing, &a, &shown("e1", "a", true, 0, 4_000)),
+            None
+        );
+        // nor does another song, which leaves the launch as it was
+        let mut other = launch.clone();
+        assert_eq!(
+            resumed(&mut other, &a, &shown("e9", "b", false, 0, 4_000)),
+            None
+        );
+        assert_eq!(other, launch);
+    }
+
+    /// A pause, seek or start made since is never undone: the room paused elsewhere on the song,
+    /// another entry of the same song started anew, or a pause of the room's own, stays paused.
+    #[test]
+    fn a_failed_start_is_never_played_over_a_pause_seek_or_repeat() {
+        let a = song("a");
+        let from = Launch::From {
+            entry: "e1".into(),
+            position: 0,
+            at: 1_000,
+        };
+        let mut sought = from.clone();
+        assert_eq!(
+            resumed(&mut sought, &a, &shown("e1", "a", false, 42_000, 9_000)),
+            None
+        );
+        assert_eq!(sought, Launch::No);
+        assert_eq!(
+            resumed(&mut sought, &a, &shown("e1", "a", false, 0, 9_000)),
+            None
+        );
+        let mut repeated = from;
+        assert_eq!(
+            resumed(&mut repeated, &a, &shown("e2", "a", false, 0, 9_000)),
+            None
+        );
+        assert_eq!(repeated, Launch::No);
+        let mut own = Launch::No;
+        assert_eq!(
+            resumed(&mut own, &a, &shown("e1", "a", false, 0, 9_000)),
+            None
+        );
     }
 
     /// A room playing `a`, held here, after member `m2` queued `x` while the host's last
