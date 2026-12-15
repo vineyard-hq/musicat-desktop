@@ -4528,6 +4528,7 @@ dependencies = [
  "sound",
  "tempfile",
  "tokio",
+ "unicode-normalization",
  "uuid 1.29.3",
 ]
 
@@ -5792,12 +5793,16 @@ name = "probe"
 version = "0.52.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "fastrand",
  "image",
  "local",
+ "logic",
  "lyric-sources",
  "lyrics",
  "music",
  "rustls",
+ "serde_json",
  "soundcloud",
  "storage",
  "tempfile",
@@ -7417,7 +7422,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ui",
- "unicode-normalization",
  "uuid 1.29.3",
  "webview",
  "windows 0.62.2",
