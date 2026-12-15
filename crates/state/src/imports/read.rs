@@ -204,9 +204,13 @@ pub(super) async fn preview(named: Named, reach: &Reach) -> Result<(SourceRef, P
             Ok((named, card))
         }
         Named::Follow { source, link } => {
-            // a link that could not be fetched at all says nothing about where it leads; one that
-            // lands on a page naming no list of the source leads nowhere
-            let followed = link::follow(&link).await.ok_or(Problem::Offline)?;
+            // a host that could not be reached says nothing about where the link leads; a link
+            // that redirects off https or in circles, or lands on a page naming no list of the
+            // source, leads nowhere
+            let followed = link::follow_to(&link).await.map_err(|why| match why {
+                link::Unfollowed::Unreachable => Problem::Offline,
+                link::Unfollowed::Dead => Problem::LinkDead,
+            })?;
             let named = std::iter::once(followed.address.as_str())
                 .chain(link::addresses(&followed.page))
                 .filter_map(link::address)
