@@ -191,14 +191,11 @@ impl SongDetail {
             let rules = SimilarRules::of(settings);
             // An on-demand lookup owns a separate task from playback. Drop it too if
             // permission is withdrawn while it is reading the cache or streaming.
-            let revoked = !settings.lyrics_enabled()
-                || (!offline && settings.offline_mode())
-                || (local_online
-                    && !settings.lyrics_for_local_files()
-                    && this.id.as_ref().is_some_and(TrackId::is_local));
+            let local = this.id.as_ref().is_some_and(TrackId::is_local);
+            let was_online = !offline && (!local || local_online);
             local_online = settings.lyrics_for_local_files();
             offline = settings.offline_mode();
-            if revoked {
+            if !settings.lyrics_enabled() || (was_online && (offline || (local && !local_online))) {
                 this.cancel_lyrics(cx);
             }
             if this.page.is_some() && this.similar_rules.is_some_and(|read| read != rules) {

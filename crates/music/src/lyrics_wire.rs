@@ -36,7 +36,7 @@ pub fn answers(source: &str, found: bool) -> bool {
 }
 
 /// Only recording metadata crosses the network. Local paths and account identifiers stay local.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     title: String,

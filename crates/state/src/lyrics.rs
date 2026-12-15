@@ -8,7 +8,7 @@ use gpui::{App, Context, Entity, Task};
 use logic::lyrics::{Gathered, PATIENCE, allowed, gather, ordered_with_romanizer, sole};
 use lyrics::romanize::{Romanizer, Scripts};
 use lyrics::{LOCAL, Selection};
-use music::lyrics_wire::{ONLINE, SOURCES};
+use music::lyrics_wire::{ONLINE, Request, SOURCES};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey, WritingSystem};
 
 use crate::sheets::{self, Sheets, Unsaved};
@@ -335,7 +335,7 @@ impl Lyrics {
             let (enabled, asked) = this
                 .update(cx, |this, cx| this.sources(&id, cx))
                 .map_err(|_| LyricsState::Idle)?;
-            let providers = cached.pending(asked, &query, &enabled, false, 0);
+            let providers = cached.pending(asked, &query, &enabled, false, sheets::now());
             let lookup = (!providers.is_empty()).then(|| {
                 let (sender, incoming) = tokio::sync::mpsc::unbounded_channel();
                 let search = query.clone();
@@ -1355,15 +1355,23 @@ impl Lyrics {
                             let looking = !gathered.pending.is_empty();
                             let empty = done.ranked.is_empty() && !done.instrumental;
                             let mut saved = cached.clone();
-                            saved.prefetched = (!current
-                                && !gathered.stale
-                                && gathered.answered.contains(&ONLINE))
-                            .then(|| query.clone());
-                            let stamp =
-                                this.keep(id.clone(), key.clone(), saved, &hits, gathered, cx);
+                            if this.online(&id, cx)
+                                && saved.collect(&query, &hits, gathered, current)
+                            {
+                                this.unsaved.push(Sheets::unsaved(
+                                    key.clone(),
+                                    &saved.hits,
+                                    &saved.answered,
+                                    saved.checked,
+                                    saved.stale.clone(),
+                                ));
+                                this.schedule_save(cx);
+                            }
+                            // Remember even a private file's cache miss to avoid a tag read per tick.
+                            this.hold(id.clone(), saved);
                             // everything held now, later answers included, is ranked for the next
                             // play
-                            if stamp.is_some() && !this.reads_file(&id) {
+                            if !this.reads_file(&id) {
                                 this.prepare(&id, &ranking.query, cx);
                             }
                             if current {
@@ -1420,57 +1428,6 @@ impl Lyrics {
         )
     }
 
-    /// Stores the same merged batches used for display, preserving unasked and failed sources.
-    /// Returns the cache stamp when the lookup can be held in memory.
-    fn keep(
-        &mut self,
-        id: TrackId,
-        key: String,
-        mut found: Found,
-        hits: &[LyricsHit],
-        gathered: Gathered,
-        cx: &mut Context<Self>,
-    ) -> Option<u64> {
-        // A file's own lyrics are read again on every play, so they are never kept.
-        if !self.online(&id, cx) {
-            // Remember the cache read, even a miss, so a private file does not start
-            // another tag read on every tick. Only an in-flight read transfers to play.
-            self.hold(id, found);
-            return None;
-        }
-        let answered: Vec<_> = gathered
-            .answered
-            .into_iter()
-            .filter(|name| *name != LOCAL)
-            .collect();
-        if !answered.is_empty() {
-            found.record_delivery(&answered, gathered.stale, sheets::now());
-            found.shown = None;
-            found.hits.retain(|hit| !answered.contains(&hit.source));
-            found.hits.extend(
-                hits.iter()
-                    .filter(|hit| answered.contains(&hit.source))
-                    .cloned(),
-            );
-            for name in answered {
-                if !found.answered.contains(&name) {
-                    found.answered.push(name);
-                }
-            }
-            if !found.hits.is_empty() {
-                self.unsaved.push(Sheets::unsaved(
-                    key,
-                    &found.hits,
-                    &found.answered,
-                    found.checked,
-                    found.stale,
-                ));
-                self.schedule_save(cx);
-            }
-        }
-        Some(self.hold(id, found))
-    }
-
     /// Writes the unsaved answers once lookups have gone quiet for `SAVE_DELAY`. A write that
     /// has begun always finishes, even when another answer reschedules the save.
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1519,14 +1476,52 @@ struct Found {
 }
 
 impl Found {
+    /// Keep merged replies, excluding file lyrics. Persist a stale retry even when
+    /// the only sheet came from an unknown trial, and clear it on the next answer.
+    fn collect(
+        &mut self,
+        query: &LyricsQuery,
+        hits: &[LyricsHit],
+        gathered: Gathered,
+        current: bool,
+    ) -> bool {
+        let mut answered = gathered.answered;
+        answered.retain(|name| *name != LOCAL);
+        if answered.is_empty() {
+            return false;
+        }
+        let had_retry = self.stale.is_some();
+        self.prefetched =
+            (!current && !gathered.stale && answered.contains(&ONLINE)).then(|| query.clone());
+        self.record_delivery(&answered, gathered.stale.then_some(query), sheets::now());
+        self.shown = None;
+        self.hits.retain(|hit| !answered.contains(&hit.source));
+        self.hits.extend(
+            hits.iter()
+                .filter(|hit| answered.contains(&hit.source))
+                .cloned(),
+        );
+        for name in answered {
+            if !self.answered.contains(&name) {
+                self.answered.push(name);
+            }
+        }
+        !self.hits.is_empty() || self.stale.is_some() || had_retry
+    }
+
     /// Only a whole stream can establish freshness. A partial one invalidates earlier
     /// coverage so the next play can retry without giving up its usable sheets.
-    fn record_delivery(&mut self, answered: &[&str], stale: bool, now: u64) {
+    fn record_delivery(&mut self, answered: &[&str], stale: Option<&LyricsQuery>, now: u64) {
         if answered.contains(&ONLINE) {
-            if stale {
+            if let Some(query) = stale {
+                let recording = Request::from(query);
                 self.stale = Some(sheets::Stale {
+                    repeated: self
+                        .stale
+                        .as_ref()
+                        .is_some_and(|last| last.recording == recording),
+                    recording,
                     at: now,
-                    repeated: self.stale.is_some(),
                 });
             } else {
                 self.checked = now;
@@ -1551,6 +1546,12 @@ impl Found {
         refresh: bool,
         now: u64,
     ) -> Vec<Arc<dyn LyricsProvider>> {
+        // A catalog can correct the take or its length without changing the track id.
+        if let Some(last) = &self.stale
+            && last.recording != Request::from(query)
+        {
+            return asked;
+        }
         if self
             .prefetched
             .as_ref()
@@ -1573,7 +1574,7 @@ impl Found {
                 false => self.usable(query, enabled),
             };
         if enough {
-            let (since, interval) = match self.stale {
+            let (since, interval) = match &self.stale {
                 Some(replay) if replay.repeated => (replay.at, STALE_BACKOFF),
                 Some(replay) => (replay.at, STALE_RETRY),
                 None if excellent => (self.checked, EXCELLENT_RECHECK),
@@ -2257,15 +2258,45 @@ mod tests {
             };
             let first = pending(&found, &query, NOW + 180);
             assert!(first.contains(&LOCAL) && !first.contains(&ONLINE));
+            let copy = names(found.pending(asked(), &query, &enabled(), false, NOW + 1));
+            assert!(!copy.contains(&ONLINE));
             assert!(pending(&found, &query, NOW + 300).contains(&ONLINE));
             let other = LyricsQuery {
                 title: "other take".into(),
                 ..query.clone()
             };
             assert!(pending(&found, &other, NOW + 1).contains(&ONLINE));
-            found.record_delivery(&["Kugou"], false, NOW + 1);
+            found.record_delivery(&["Kugou"], None, NOW + 1);
             assert!(pending(&found, &query, NOW + 2).contains(&ONLINE));
         }
+    }
+
+    #[test]
+    fn a_stale_retry_belongs_to_the_recording_even_without_a_known_sheet() {
+        let query = timed_query();
+        let corrected = LyricsQuery {
+            duration: query.duration + Duration::from_secs(60),
+            ..query.clone()
+        };
+        let reply = |stale| logic::lyrics::Gathered {
+            answered: vec![ONLINE],
+            stale,
+            ..Default::default()
+        };
+        let mut found = Found::default();
+        assert!(found.collect(&query, &[], reply(true), true));
+        let now = found.stale.as_ref().unwrap().at;
+        for refresh in [false, true] {
+            let due = |query| {
+                names(found.pending(asked(), query, &enabled(), refresh, now)).contains(&ONLINE)
+            };
+            assert!(!due(&query));
+            assert!(due(&corrected));
+        }
+        assert!(found.collect(&corrected, &[], reply(true), true));
+        assert!(!found.stale.as_ref().unwrap().repeated);
+        assert!(found.collect(&corrected, &[], reply(false), true));
+        assert!(found.stale.is_none());
     }
 
     #[test]
@@ -2280,20 +2311,21 @@ mod tests {
                 names(found.pending(asked(), &timed_query(), &enabled(), refresh, now))
                     .contains(&ONLINE)
             };
-            found.record_delivery(&[ONLINE], true, NOW);
+            found.record_delivery(&[ONLINE], Some(&timed_query()), NOW);
             assert_eq!(found.checked, NOW - 7 * HOUR);
             assert!(!due(&found, true, NOW + 74));
             assert!(!due(&found, false, NOW + 75));
             assert!(due(&found, true, NOW + 75));
             assert!(due(&found, true, NOW - 1));
-            found.record_delivery(&[ONLINE], true, NOW + 75);
+            found.record_delivery(&[ONLINE], Some(&timed_query()), NOW + 75);
             assert!(!due(&found, true, NOW + 150));
             assert!(due(&found, true, NOW + 75 + 15 * 60));
             assert_eq!(found.checked, NOW - 7 * HOUR);
-            found.record_delivery(&[ONLINE], false, NOW + HOUR);
-            assert_eq!((found.checked, found.stale), (NOW + HOUR, None));
+            found.record_delivery(&[ONLINE], None, NOW + HOUR);
+            assert_eq!(found.checked, NOW + HOUR);
+            assert!(found.stale.is_none());
             // A trial result can arrive even if every core source fails.
-            found.record_delivery(&["Kuwo"], false, NOW + HOUR + 1);
+            found.record_delivery(&["Kuwo"], None, NOW + HOUR + 1);
             assert!(due(&found, true, NOW + HOUR + 1));
         }
     }

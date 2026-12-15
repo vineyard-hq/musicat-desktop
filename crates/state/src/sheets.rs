@@ -51,8 +51,9 @@ struct Held {
 
 /// When the worker last replayed an overdue answer, in epoch seconds. Repeated stale
 /// responses back off even across app restarts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stale {
+    pub(crate) recording: music::lyrics_wire::Request,
     pub(crate) at: u64,
     pub(crate) repeated: bool,
 }
@@ -255,10 +256,11 @@ mod tests {
     #[test]
     fn the_online_check_is_kept_apart_from_the_store_time() {
         let stale = Some(Stale {
+            recording: music::lyrics_wire::Request::from(&music::LyricsQuery::default()),
             at: 45,
             repeated: true,
         });
-        let unsaved = Sheets::unsaved("key".to_owned(), &[], &["Musicat Online"], 7, stale);
+        let unsaved = Sheets::unsaved("key".to_owned(), &[], &["Musicat Online"], 7, stale.clone());
         assert_eq!(unsaved.kept.checked, 7);
         assert!(unsaved.kept.stored > 7);
         let value = serde_json::to_string(&unsaved.kept).unwrap();

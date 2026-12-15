@@ -68,9 +68,9 @@ async fn lyrics(State(worker): State<Worker>, Json(request): Json<Request>) -> R
     ndjson(worker.cache.stream(query), slot)
 }
 
-/// Keep room for either closing event, including on a later stale replay.
+/// Live replies need only the ordinary close. Snapshot publication checks its own budget.
 pub fn replies<S: Stream<Item = Answer>>(answers: S) -> impl Stream<Item = Bytes> + use<S> {
-    let mut remaining = RESPONSE_LIMIT - crate::snapshot::reserve();
+    let mut remaining = RESPONSE_LIMIT - crate::snapshot::done().len();
     answers.filter_map(move |answer| {
         let limit = match OPTIONAL_SOURCES.contains(&answer.source) {
             true => remaining.min(TRIAL_REPLY_LIMIT),
@@ -199,6 +199,24 @@ mod tests {
             assert_eq!(line(&done, size).unwrap().len(), size);
             assert!(line(&done, size - 1).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_live_core_reply_can_use_the_entire_budget_before_done() {
+        let source = "Kugou";
+        let mut hit = LyricsHit {
+            source,
+            ..Default::default()
+        };
+        let overhead = text(&Event::reply(source, vec![hit.clone()])).len();
+        let available = RESPONSE_LIMIT - crate::snapshot::done().len();
+        hit.title = "x".repeat(available - overhead);
+        let replies = replies(stream::iter([Answer {
+            source,
+            hits: vec![hit],
+        }]));
+        tokio::pin!(replies);
+        assert_eq!(replies.next().await.unwrap().len(), available);
     }
 
     #[tokio::test]

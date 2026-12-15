@@ -4789,6 +4789,7 @@ impl Playback {
         }
         // a shielded track no longer follows, so the engine lets go of it if it lined it up
         self.reline(cx);
+        cx.notify();
     }
 
     /// Releases `checked` from the pending deletion shield for `owner` and removes confirmed
@@ -4815,6 +4816,10 @@ impl Playback {
         }
         if *owner != self.current_owner {
             return;
+        }
+        // A released song can be prefetched even when paused with no queue edit or tick.
+        if !checked.is_empty() {
+            cx.notify();
         }
         let waiting = self.track.is_none()
             && self.intent.sounds()

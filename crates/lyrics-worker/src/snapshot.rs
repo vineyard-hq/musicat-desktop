@@ -177,8 +177,8 @@ pub fn stale() -> Bytes {
     server::line(&Event::Done { stale: true }, RESPONSE_LIMIT).expect("the closing event fits")
 }
 
-/// The bytes every response keeps free for its closing line, whichever one it ends with.
-pub fn reserve() -> usize {
+/// Leave room for a later stale replay when publishing a new snapshot.
+fn reserve() -> usize {
     stale().len()
 }
 

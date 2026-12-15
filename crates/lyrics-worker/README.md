@@ -59,7 +59,8 @@ When the worker serves an expired sheet, the closing line is
 `{"type":"done","stale":true}`, even if a background search cannot start.
 Live and fresh responses keep the original `{"type":"done"}` ending. Older clients
 ignore the extra field and newer clients accept both endings. New snapshots reserve
-space for the longer line. A legacy expired response with no room for the marker
+space for the longer line. A live response that fits only with the ordinary ending
+still streams in full and skips publication. A legacy expired response with no room for the marker
 uses a live lookup. The guest POST has no HTTP validator or extra round trip.
 
 On use, the worker checks excellent word timing again after a day and other usable
@@ -75,15 +76,15 @@ A cache read that takes over 50 ms falls back to the live search.
 
 Desktop checks a complete excellent answer on play after six hours, an instrumental
 after fifteen minutes and a partial answer on the next play. A complete stale
-delivery keeps the previous check time and allows a retry on a play at least 75
+delivery keeps the previous check time and allows a retry for the same recording on a play at least 75
 seconds later. Consecutive stale replies extend the delay to fifteen minutes until a
 fresh answer arrives. This requires a worker that marks stale deliveries. There is no
 polling.
 
 Desktop looks one playable track ahead once the current song has a sheet or its
 1,300 ms cold budget expires. Playback takes over a matching lookup with its
-elapsed time and best result so far. A complete, fresh prefetch covers the same
-recording for up to five minutes in memory, even for a fallback or confirmed miss.
+elapsed time and best result so far. A complete, fresh prefetch can cover the next
+play of the same recording within five minutes, even for a fallback or confirmed miss.
 Only playback rechecks an overdue answer.
 File lyrics still get the first chance to display, and offline and local metadata
 permissions still apply. The first automatic sheet stays locked through pauses
