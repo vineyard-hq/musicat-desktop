@@ -315,7 +315,11 @@ impl Spotify {
                 )
             }
             failed => {
-                let mut limited = None;
+                // a throttled public page is waited out as a throttled query is
+                let mut limited = match &page {
+                    Err(error @ RetrieveError::RateLimited { .. }) => Some(*error),
+                    _ => None,
+                };
                 let (got, total, why, cut) = match failed {
                     Some(Err(stopped)) => {
                         log::warn!("import: spotify's full route stopped: {}", stopped.error);
@@ -346,17 +350,17 @@ impl Spotify {
                 // the query's rows, cut where it stopped, stay partial however many they are, none
                 // included, unless a fallback read more
                 let stopped = (cut && rows.len() == queried).then_some(why);
+                // a refusal to go on is waited out rather than taken as the list's end, unless a
+                // fallback read all the list states it holds
+                if let Some(limited) = limited
+                    && total.is_none_or(|total| rows.len() < total as usize)
+                {
+                    return Err(limited);
+                }
                 // only a count the list states shows a fallback read holds all of it: an embed
                 // shorter than its limit may be a list cut short, or one the query had begun
                 if total.is_none() {
                     return Err(RetrieveError::Changed);
-                }
-                // a refusal to go on is waited out rather than taken as the list's end, unless a
-                // fallback read all of it anyway
-                if let Some(limited) = limited
-                    && total.is_some_and(|total| rows.len() < total as usize)
-                {
-                    return Err(limited);
                 }
                 (
                     embed.name,
@@ -793,6 +797,44 @@ mod tests {
             0 => query(6, true, Some(3)),
             _ => reply(429, ""),
         });
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .err();
+        assert!(
+            matches!(read, Some(RetrieveError::RateLimited { .. })),
+            "{read:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_throttle_is_waited_out_when_no_count_shows_the_list_whole() {
+        // a later page is throttled and nothing states how many songs the list holds
+        let spotify = reading_page(3, Some(page_counting(None)), |offset| match offset {
+            0 => query_counting(None, true, Some(3)),
+            _ => reply(429, ""),
+        });
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .err();
+        assert!(
+            matches!(read, Some(RetrieveError::RateLimited { .. })),
+            "{read:?}"
+        );
+
+        // the public page itself is throttled, so only the embed's rows are in hand
+        let spotify = Spotify {
+            http: Http::fake(|asked| {
+                let url = asked.url.as_str();
+                if url.contains("/embed/") {
+                    return reply(200, &embed(3));
+                }
+                reply(429, "")
+            }),
+            queries: Mutex::new(None),
+            token: Mutex::new(None),
+        };
         let read = spotify
             .retrieve(&playlist(), &AtomicBool::new(false))
             .await
