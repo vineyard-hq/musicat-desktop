@@ -136,6 +136,12 @@ fn browsing() -> String {
     )
 }
 
+/// Where a review row's own keys apply: in the row, but not in a text field or on a button
+/// inside it, which keep the arrows, Enter and Space for themselves.
+fn review_row() -> String {
+    format!("{REVIEW_ROW_CONTEXT} && !{INPUT_CONTEXT} && !{PRESSABLE_CONTEXT}")
+}
+
 /// Where Tab and Shift-Tab hand the focus on from a page's song list to the import review under
 /// it: in the list's table, on a page that shows a review.
 fn review_hand_off() -> String {
@@ -155,6 +161,7 @@ fn shared() -> Vec<KeyBinding> {
     let browsing = browsing();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
+    let review_row = review_row();
 
     vec![
         KeyBinding::new("down", SelectNext, table),
@@ -296,10 +303,10 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("shift-tab", PreviousField, Some(REVIEW_CONTEXT)),
         KeyBinding::new("tab", NextField, Some(&review_hand_off())),
         KeyBinding::new("shift-tab", PreviousField, Some(&review_hand_off())),
-        KeyBinding::new("enter", Activate, Some(REVIEW_ROW_CONTEXT)),
-        KeyBinding::new("space", NoAction, Some(REVIEW_ROW_CONTEXT)),
-        KeyBinding::new("down", SelectNext, Some(REVIEW_ROW_CONTEXT)),
-        KeyBinding::new("up", SelectPrevious, Some(REVIEW_ROW_CONTEXT)),
+        KeyBinding::new("enter", Activate, Some(&review_row)),
+        KeyBinding::new("space", NoAction, Some(&review_row)),
+        KeyBinding::new("down", SelectNext, Some(&review_row)),
+        KeyBinding::new("up", SelectPrevious, Some(&review_row)),
         KeyBinding::new("space", Activate, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("+", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
@@ -432,6 +439,19 @@ mod tests {
         ];
         assert_eq!(runs("enter", &button), None);
         assert_eq!(runs("space", &button), None);
+        // a text field in the row keeps the arrows, Enter and Space from the row
+        let field = [
+            WORKSPACE_CONTEXT,
+            REVIEW_PAGE_CONTEXT,
+            REVIEW_CONTEXT,
+            REVIEW_ROW_CONTEXT,
+            FORM_CONTEXT,
+            INPUT_CONTEXT,
+        ];
+        assert_eq!(runs("up", &field), None);
+        assert_eq!(runs("down", &field), None);
+        assert_eq!(runs("enter", &field), Some(gpui::Action::name(&Submit)));
+        assert_eq!(runs("space", &field), Some(gpui::Action::name(&Space)));
     }
 
     /// The action Tab or Shift-Tab runs with `contexts` focused, as the keymap resolves it.

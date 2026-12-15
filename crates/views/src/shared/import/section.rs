@@ -393,13 +393,18 @@ impl RenderOnce for ImportReview {
         };
         let walk_back = walk.clone();
         // Up and Down on a row holding the focus itself go to the row above or below, and past
-        // either end on to whatever the page does with them
+        // either end on to whatever the page does with them. A text field or a button in a row
+        // never sees them, since the row's keys leave those alone.
         let step_row = |down: bool, rows: Vec<FocusHandle>| {
             move |window: &mut Window, cx: &mut App| {
                 let at = rows.iter().position(|row| row.is_focused(window));
-                match neighbour(at, rows.len(), down) {
-                    Some(next) => window.focus(&rows[next], cx),
-                    None => cx.propagate(),
+                match (at, neighbour(at, rows.len(), down)) {
+                    (_, Some(next)) => window.focus(&rows[next], cx),
+                    // past either end the keys go on to the page
+                    (Some(_), None) => cx.propagate(),
+                    // the focus is on something inside a row, which keeps the keys from the
+                    // song list above
+                    (None, None) => {}
                 }
             }
         };
@@ -536,7 +541,7 @@ mod tests {
         // past either end the keys go on to the page
         assert_eq!(neighbour(Some(0), 3, false), None);
         assert_eq!(neighbour(Some(2), 3, true), None);
-        // with a control inside a row focused rather than the row, the keys go on as before
+        // with no row itself focused there is no row to step from
         assert_eq!(neighbour(None, 3, true), None);
     }
 

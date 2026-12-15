@@ -826,6 +826,33 @@ mod tests {
             bound("down", &row).first().map(String::as_str),
             Some(ui::SelectNext.name())
         );
+        // in the Find another field of a row the arrows, Enter and Space stay with the field
+        let field = [
+            WORKSPACE_CONTEXT,
+            crate::REVIEW_PAGE_CONTEXT,
+            crate::REVIEW_CONTEXT,
+            crate::REVIEW_ROW_CONTEXT,
+            ui::FORM_CONTEXT,
+            INPUT_CONTEXT,
+        ];
+        assert!(bound("up", &field).is_empty(), "{:?}", bound("up", &field));
+        assert!(
+            bound("down", &field).is_empty(),
+            "{:?}",
+            bound("down", &field)
+        );
+        assert_eq!(bound("enter", &field), [ui::Submit.name()]);
+        assert_eq!(bound("space", &field), [ui::Space.name()]);
+        // and a button in the row is pressed by Enter and Space, not stepped past
+        let button = [
+            WORKSPACE_CONTEXT,
+            crate::REVIEW_PAGE_CONTEXT,
+            crate::REVIEW_CONTEXT,
+            crate::REVIEW_ROW_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert!(bound("enter", &button).is_empty());
+        assert!(bound("space", &button).is_empty());
         // a text field in a dialog still submits it with Enter, and Escape on a button still
         // dismisses the dialog
         let field = [WORKSPACE_CONTEXT, ui::FORM_CONTEXT, INPUT_CONTEXT];
