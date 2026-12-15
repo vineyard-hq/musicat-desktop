@@ -54,7 +54,11 @@ impl RenderOnce for ImportCard {
             ),
         };
         let line = match &preview.owner {
-            Some(owner) => SharedString::from(format!("{line} · {owner}")),
+            Some(owner) => t!(
+                "playlist-import-card-owner",
+                line = line.as_ref(),
+                owner = owner.as_str()
+            ),
             None => line,
         };
         let parts = (found.parts > 1).then(|| t!("playlist-import-parts", count = found.parts));

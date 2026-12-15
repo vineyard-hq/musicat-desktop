@@ -203,6 +203,7 @@ playlist-import-card-uncounted = { $list ->
     [likes] Liked on { $service }
    *[playlist] { $service } playlist
 }
+playlist-import-card-owner = { $line } · { $owner }
 playlist-import-parts = Playlists here hold up to 5,000 songs, so this one goes into { $count } playlists
 playlist-import-earlier = You imported this list before. Updating adds only what's new since, and leaves the songs you removed out.
 playlist-import-unrecognised = Musicat can't import this link
