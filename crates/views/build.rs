@@ -1,13 +1,13 @@
 use std::env;
 use std::process::Command;
 
-/// Compiles the checkout's branch into a debug build as `SONORA_BRANCH`, where the title bar's dev
-/// badge shows it. The branch comes from `SONORA_BRANCH` set for the build, else from
+/// Compiles the checkout's branch into a debug build as `MUSICAT_BRANCH`, where the title bar's dev
+/// badge shows it. The branch comes from `MUSICAT_BRANCH` set for the build, else from
 /// `RBUILD_BRANCH`, which rbuild sets on the buildbox where the copy has no `.git`, else from git.
 /// Empty values are skipped. A release build, a detached head or a missing git leave it unset.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=SONORA_BRANCH");
+    println!("cargo:rerun-if-env-changed=MUSICAT_BRANCH");
     println!("cargo:rerun-if-env-changed=RBUILD_BRANCH");
     if env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
         return;
@@ -17,11 +17,11 @@ fn main() {
     if let Some(head) = git(&["rev-parse", "--path-format=absolute", "--git-path", "HEAD"]) {
         println!("cargo:rerun-if-changed={head}");
     }
-    let branch = variable("SONORA_BRANCH")
+    let branch = variable("MUSICAT_BRANCH")
         .or_else(|| variable("RBUILD_BRANCH"))
         .or_else(|| git(&["symbolic-ref", "--quiet", "--short", "HEAD"]));
     if let Some(branch) = branch {
-        println!("cargo:rustc-env=SONORA_BRANCH={branch}");
+        println!("cargo:rustc-env=MUSICAT_BRANCH={branch}");
     }
 }
 

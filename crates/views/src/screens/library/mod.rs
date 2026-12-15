@@ -23,8 +23,8 @@ use music::features::SongArrival;
 use music::{Arrival, ItemId, Shape, Track, TrackId};
 use router::{Destination, LibraryTab, navigate};
 use state::{
-    Addition, AppSettings, DownloadsChanged, Library, LibraryPart, LibraryState, Network, Origin,
-    Playback, Scan, Shelf, Sonora,
+    Addition, AppSettings, DownloadsChanged, Library, LibraryPart, LibraryState, Musicat, Network,
+    Origin, Playback, Scan, Shelf,
 };
 use ui::{
     ActiveTheme as _, Button, Card, Deck, FilterChange, LEADING, Label, Mode, Pin, Pinnable,
@@ -173,8 +173,9 @@ fn origin(library: &Library, has_downloads: bool) -> Origin {
 
 /// Whether the active Musicat account has persisted completed downloads.
 fn has_musicat_downloads(cx: &App) -> bool {
-    let sonora = Sonora::global(cx);
-    sonora.session.read(cx).on_musicat() && !sonora.downloads.read(cx).completed_tracks().is_empty()
+    let musicat = Musicat::global(cx);
+    musicat.session.read(cx).on_musicat()
+        && !musicat.downloads.read(cx).completed_tracks().is_empty()
 }
 
 /// Whether persisted Musicat downloads currently supply streaming rows on Library Songs.
@@ -204,7 +205,7 @@ impl Tracks for ShelfTracks {
         if !library.state(Shelf::Local).tracks().is_empty() {
             return None;
         }
-        Sonora::global(cx)
+        Musicat::global(cx)
             .session
             .read(cx)
             .features_of(Shelf::Streaming)
@@ -220,7 +221,7 @@ impl Tracks for ShelfTracks {
             .as_ref()
             .is_some_and(|id| Shelf::of_track(id) == Some(Shelf::Streaming));
         let undated = streaming
-            && Sonora::global(cx)
+            && Musicat::global(cx)
                 .session
                 .read(cx)
                 .features_of(Shelf::Streaming)
@@ -301,7 +302,7 @@ impl LibraryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let width = Page::table_width(window, cx);
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         let viewed =
             |section: Section, cx: &App| settings.read(cx).view_or(section.key(), section.mode());
         let views = Section::ALL.map(|section| viewed(section, cx));
@@ -377,7 +378,7 @@ impl LibraryView {
         .detach();
         // The Downloaded filter follows downloads as they land, and not each redraw of their
         // progress, which would drop the open menu and the selection every time.
-        let downloads = Sonora::global(cx).downloads.clone();
+        let downloads = Musicat::global(cx).downloads.clone();
         cx.subscribe(&downloads, |this, _, _: &DownloadsChanged, cx| {
             let kept = Network::offline(cx);
             let stale = Section::ALL.map(|section| {
@@ -563,8 +564,8 @@ impl LibraryView {
     /// The shelf a new playlist goes to and whose words an empty page uses: the streaming
     /// account once there is one, and the local files before that.
     fn lead(&self, cx: &App) -> Shelf {
-        let sonora = Sonora::global(cx);
-        match sonora.session.read(cx).authenticated()
+        let musicat = Musicat::global(cx);
+        match musicat.session.read(cx).authenticated()
             || self.library.read(cx).stocked(Shelf::Streaming)
             || has_musicat_downloads(cx)
         {
@@ -635,7 +636,11 @@ impl LibraryView {
     /// would otherwise cover the whole of the first import, which is the longest one there is.
     fn unconfigured(&self, cx: &App) -> bool {
         self.lead(cx).local()
-            && Sonora::global(cx).session.read(cx).local_paths().is_empty()
+            && Musicat::global(cx)
+                .session
+                .read(cx)
+                .local_paths()
+                .is_empty()
             && Scan::global(cx).read(cx).progress().is_none()
     }
 
@@ -933,7 +938,7 @@ impl LibraryView {
 
     fn drop_artists(&mut self, cx: &mut Context<Self>) {
         let rows = self.artists.read(cx).delegate().picked();
-        let session = Sonora::global(cx).session.read(cx);
+        let session = Musicat::global(cx).session.read(cx);
         // Nothing to unfollow where following is not a thing the provider has.
         let artists: Vec<_> = {
             let state = self.artists.read(cx);

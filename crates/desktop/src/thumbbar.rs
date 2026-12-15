@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Subscription, Task, WindowId};
 use i18n::t;
-use state::{PlaybackState, Sonora};
+use state::{Musicat, PlaybackState};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -190,7 +190,7 @@ impl ThumbBar {
                     break;
                 }
                 cx.update(|cx| {
-                    let playback = Sonora::global(cx).playback.clone();
+                    let playback = Musicat::global(cx).playback.clone();
                     playback.update(cx, |playback, cx| match event {
                         Event::Previous => playback.previous(cx),
                         Event::Toggle => playback.toggle_play(cx),
@@ -200,13 +200,13 @@ impl ThumbBar {
             }
         });
 
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         cx.observe(&playback, |this, _, cx| this.publish(cx))
             .detach();
-        let devices = Sonora::global(cx).devices.clone();
+        let devices = Musicat::global(cx).devices.clone();
         cx.observe(&devices, |this, _, cx| this.publish(cx))
             .detach();
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         cx.observe(&settings, |this, _, cx| this.publish(cx))
             .detach();
 
@@ -655,7 +655,7 @@ fn icon(rgba: &[u8], size: u32) -> Option<HICON> {
 
 /// Reads what the toolbar should be showing right now.
 fn shown(cx: &App, hwnd: HWND) -> Shown {
-    let playback = Sonora::global(cx).playback.read(cx);
+    let playback = Musicat::global(cx).playback.read(cx);
     let playing = match playback.steered(cx) {
         Some(remote) => remote.state.playing,
         None => matches!(
@@ -681,7 +681,7 @@ fn shown(cx: &App, hwnd: HWND) -> Shown {
 /// while the listener has the bar turned off. Hiding it returns `Mode::Hidden`, which clears the
 /// bar on the button rather than leaving it on its last value.
 fn progress(cx: &App) -> Progress {
-    let enabled = Sonora::global(cx).settings.read(cx).taskbar_progress();
+    let enabled = Musicat::global(cx).settings.read(cx).taskbar_progress();
     visible(enabled, played(cx))
 }
 
@@ -704,7 +704,7 @@ fn played(cx: &App) -> Progress {
         mode: Mode::Hidden,
         done: 0,
     };
-    let playback = Sonora::global(cx).playback.read(cx);
+    let playback = Musicat::global(cx).playback.read(cx);
     if !playback.has_shown_track(cx) {
         return hidden;
     }

@@ -18,10 +18,10 @@ jobs:
     steps:
       - uses: actions/create-github-app-token@v3
         id: buddy
-        if: vars.SONORA_BUDDY_APP_ID != ''
+        if: vars.MUSICAT_BUDDY_APP_ID != ''
         with:
-          app-id: ${{ vars.SONORA_BUDDY_APP_ID }}
-          private-key: ${{ secrets.SONORA_BUDDY_KEY }}
+          app-id: ${{ vars.MUSICAT_BUDDY_APP_ID }}
+          private-key: ${{ secrets.MUSICAT_BUDDY_KEY }}
 
       - uses: actions/labeler@v7
         with:

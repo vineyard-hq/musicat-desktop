@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Musicat
+GenericName=Music Player
+Comment=A native, familiar music streaming client
+Icon=musicat
+Exec=musicat %U
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;youtube;soundcloud;audio;player;
+MimeType=x-scheme-handler/musicat;audio/mpeg;audio/flac;audio/mp4;audio/aac;audio/ogg;audio/opus;audio/x-wav;audio/x-aiff;audio/webm;audio/x-matroska;audio/x-wavpack;audio/x-ape;audio/x-mpegurl;application/vnd.apple.mpegurl;
+StartupWMClass=musicat
+StartupNotify=true

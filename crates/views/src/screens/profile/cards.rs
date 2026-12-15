@@ -14,7 +14,7 @@ use i18n::t;
 use logic::profile::{CardKind, Move, Range, top_artists, top_tracks};
 use music::{ItemId, Track, TrackId};
 use router::{Destination, LibraryTab, navigate};
-use state::{HistoryState, LibraryState, PlaybackState, Sonora};
+use state::{HistoryState, LibraryState, Musicat, PlaybackState};
 use ui::{
     ActiveTheme as _, Button, Card, Checkbox, InfoCard, Label, MenuItem, Picker, Skeleton, Text,
     Vacancy,
@@ -158,14 +158,14 @@ impl ProfileView {
     /// or show in full. A top list keeps its range picker even when the range is empty, since
     /// another range may not be.
     fn lists_anything(&self, kind: CardKind, cx: &App) -> bool {
-        let sonora = Sonora::global(cx);
+        let musicat = Musicat::global(cx);
         let shelf = self.session.read(cx).primary_shelf();
         match kind {
             CardKind::PinnedPlaylists => {
-                !sonora.library.read(cx).state(shelf).playlists().is_empty()
+                !musicat.library.read(cx).state(shelf).playlists().is_empty()
             }
-            CardKind::SavedAlbums => !sonora.library.read(cx).state(shelf).albums().is_empty(),
-            CardKind::Recent => !sonora.history.read(cx).tracks().is_empty(),
+            CardKind::SavedAlbums => !musicat.library.read(cx).state(shelf).albums().is_empty(),
+            CardKind::Recent => !musicat.history.read(cx).tracks().is_empty(),
             _ => true,
         }
     }
@@ -239,7 +239,7 @@ impl ProfileView {
 
     /// The song in the player, marked while it plays.
     fn now_playing(&self, open: bool, cx: &mut Context<Self>) -> AnyElement {
-        let playback = Sonora::global(cx).playback.read(cx);
+        let playback = Musicat::global(cx).playback.read(cx);
         let Some(track) = playback.track().cloned() else {
             return Vacancy::new(t!("profile-nothing-playing"))
                 .spoken("profile-idle")
@@ -256,7 +256,7 @@ impl ProfileView {
     /// its place and how often it was played.
     fn top_tracks(&self, range: Range, open: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
-        let history = Sonora::global(cx).history.read(cx);
+        let history = Musicat::global(cx).history.read(cx);
         let tops = top_tracks(history.tracks(), range.since(now()), LISTED);
         if tops.is_empty() {
             return loading_or(history.state(), "profile-top-none", cx);
@@ -289,7 +289,7 @@ impl ProfileView {
     /// circles artists are everywhere else.
     fn top_artists(&self, range: Range, inner: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let (most, tile) = tiles(inner, cx);
-        let history = Sonora::global(cx).history.read(cx);
+        let history = Musicat::global(cx).history.read(cx);
         let tops = top_artists(history.tracks(), range.since(now()), most.min(LISTED));
         if tops.is_empty() {
             return loading_or(history.state(), "profile-top-none", cx);
@@ -321,7 +321,7 @@ impl ProfileView {
 
     /// The last plays, newest first, a song played twice listed at each play.
     fn recent(&self, open: bool, cx: &mut Context<Self>) -> AnyElement {
-        let history = Sonora::global(cx).history.read(cx);
+        let history = Musicat::global(cx).history.read(cx);
         let tracks: Vec<Track> = history.tracks().iter().take(LISTED).cloned().collect();
         if tracks.is_empty() {
             return loading_or(history.state(), "profile-recent-none", cx);
@@ -349,10 +349,10 @@ impl ProfileView {
     ) -> AnyElement {
         let theme = *cx.theme();
         let (_, tile) = tiles(inner, cx);
-        let sonora = Sonora::global(cx);
-        let playback = sonora.playback.clone();
+        let musicat = Musicat::global(cx);
+        let playback = musicat.playback.clone();
         let shelf = self.session.read(cx).primary_shelf();
-        let state = sonora.library.read(cx).state(shelf);
+        let state = musicat.library.read(cx).state(shelf);
         if let Some(waiting) = unready(state, cx) {
             return waiting;
         }
@@ -479,10 +479,10 @@ impl ProfileView {
     /// The first albums the listener saved, as the covers albums are everywhere else.
     fn albums(&self, inner: Pixels, open: bool, cx: &mut Context<Self>) -> AnyElement {
         let (most, tile) = tiles(inner, cx);
-        let sonora = Sonora::global(cx);
-        let playback = sonora.playback.clone();
+        let musicat = Musicat::global(cx);
+        let playback = musicat.playback.clone();
         let shelf = self.session.read(cx).primary_shelf();
-        let state = sonora.library.read(cx).state(shelf);
+        let state = musicat.library.read(cx).state(shelf);
         if let Some(waiting) = unready(state, cx) {
             return waiting;
         }
@@ -681,7 +681,7 @@ fn track_row(
     let id = SharedString::from(format!("{kind}-{key}"));
     let card = match open {
         true => {
-            let playback = Sonora::global(cx).playback.clone();
+            let playback = Musicat::global(cx).playback.clone();
             cards::track_card(id, track, &playback, cx)
         }
         false => Card::new(id, track.name.clone()).cover(track.cover.as_deref().map(str::to_owned)),

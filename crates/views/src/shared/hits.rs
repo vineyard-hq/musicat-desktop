@@ -6,7 +6,7 @@ use gpui::{AnyElement, App, Entity, SharedString, div};
 use i18n::t;
 use music::TrackId;
 use router::{Destination, navigate};
-use state::{Hit, Kind, Origin, Playback, Sonora};
+use state::{Hit, Kind, Musicat, Origin, Playback};
 use ui::{ActiveTheme as _, Card, InlineLinks, Pinnable, Text, Theme, clock, tabular};
 
 use crate::shared::ahead::CardAhead as _;
@@ -160,7 +160,7 @@ impl HitCard for Hit {
     }
 
     fn marks_local(&self, cx: &App) -> bool {
-        !Sonora::global(cx).session.read(cx).local_only() && self.is_local()
+        !Musicat::global(cx).session.read(cx).local_only() && self.is_local()
     }
 }
 

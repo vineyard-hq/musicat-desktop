@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Entity, Pixels, StyleRefinement, Window, canvas, div, point};
 
-use state::Sonora;
+use state::Musicat;
 use ui::{ActiveTheme as _, Scrollbar, snapped};
 
 use crate::chrome::Chrome;
@@ -62,7 +62,7 @@ impl Stage {
     /// Whether a stage given something to lay behind its hero draws it, which is when the hero
     /// should take `PageHero::shadowed`.
     pub(crate) fn shown(cx: &App) -> bool {
-        Sonora::global(cx).settings.read(cx).backdrops() && ui::effects()
+        Musicat::global(cx).settings.read(cx).backdrops() && ui::effects()
     }
 }
 

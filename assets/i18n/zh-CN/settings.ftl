@@ -221,7 +221,6 @@ settings-discord-preview-hint = 点击名称、徽章或按钮即可更改
 
 # the Discord status when the track is left out of it
 discord-listening = 正在听音乐
-get-sonora = 获取 Sonora
 settings-fullscreen-controls-autohide-automatic = 自动
 settings-fullscreen-controls-autohide-always-hidden = 始终隐藏
 settings-fullscreen-controls-autohide-always-shown = 始终显示

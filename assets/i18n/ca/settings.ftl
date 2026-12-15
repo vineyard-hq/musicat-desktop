@@ -221,7 +221,6 @@ settings-discord-preview-hint = Fes clic al nom, a la insígnia o a un botó per
 
 # the Discord status when the track is left out of it
 discord-listening = Escoltant música
-get-sonora = Aconsegueix Sonora
 settings-fullscreen-controls-autohide-automatic = Automàtic
 settings-fullscreen-controls-autohide-always-hidden = Sempre amagats
 settings-fullscreen-controls-autohide-always-shown = Sempre visibles

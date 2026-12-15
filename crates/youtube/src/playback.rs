@@ -576,7 +576,7 @@ mod tests {
     impl Scratch {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "sonora-yt-playback-{}-{:016x}",
+                "musicat-yt-playback-{}-{:016x}",
                 std::process::id(),
                 fastrand::u64(..)
             ));

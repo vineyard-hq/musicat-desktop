@@ -221,7 +221,6 @@ settings-discord-preview-hint = Kliko emrin, emblemën ose një buton për ta nd
 
 # the Discord status when the track is left out of it
 discord-listening = Duke dëgjuar muzikë
-get-sonora = Merr Sonora
 settings-fullscreen-controls-autohide-automatic = Automatike
 settings-fullscreen-controls-autohide-always-hidden = Gjithmonë e fshehur
 settings-fullscreen-controls-autohide-always-shown = Gjithmonë e shfaqur
