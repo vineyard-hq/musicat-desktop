@@ -47,8 +47,6 @@ pub enum RetrieveError {
     RateLimited { retry_after: Option<Duration> },
     /// The source could not be reached.
     Offline,
-    /// The list holds more recordings than one import takes.
-    TooLarge { songs: u32 },
 }
 
 /// A service Musicat has no provider for, read through its public pages or API. Every answer
@@ -80,8 +78,10 @@ pub trait Source: Send + Sync {
 /// it only for the few recordings the matcher could not decide from the list alone.
 #[async_trait]
 pub trait Details: Send + Sync {
-    /// Adds what the source says of `recording` beyond its list row, with one request at most,
-    /// keeping every field the source gave in `raw`. Answers whether anything was added.
+    /// Adds what the source says of `recording` beyond its list row, keeping every field the
+    /// source gave in `raw`. Answers whether anything the matcher reads was added. Usually one
+    /// request; a source whose song lookup needs a token may first fetch one, and fetch it again
+    /// once when it ran out.
     async fn detail(&self, recording: &mut SourceRecording) -> Result<bool, RetrieveError>;
 }
 
@@ -113,7 +113,6 @@ impl fmt::Display for RetrieveError {
             Self::Changed => f.write_str("the source answered in an unknown shape"),
             Self::RateLimited { .. } => f.write_str("the source is refusing for now"),
             Self::Offline => f.write_str("the source cannot be reached"),
-            Self::TooLarge { songs } => write!(f, "the list holds {songs} songs, too many"),
         }
     }
 }

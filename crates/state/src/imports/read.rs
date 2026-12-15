@@ -53,8 +53,6 @@ pub enum Problem {
     Offline,
     /// The service is turning requests away for now. Trying again in a few minutes works.
     Busy,
-    /// The list holds more songs than one import takes.
-    TooLarge,
     /// A chosen file is not a kind an import reads.
     FileKind,
     /// A chosen file is larger than an import reads.
@@ -510,7 +508,6 @@ fn problem(error: RetrieveError) -> Problem {
         RetrieveError::Changed => Problem::Changed,
         RetrieveError::RateLimited { .. } => Problem::Busy,
         RetrieveError::Offline => Problem::Offline,
-        RetrieveError::TooLarge { .. } => Problem::TooLarge,
     }
 }
 
@@ -714,7 +711,6 @@ mod tests {
                 Problem::Busy,
             ),
             (RetrieveError::Offline, Problem::Offline),
-            (RetrieveError::TooLarge { songs: 30_000 }, Problem::TooLarge),
         ];
         for (error, expected) in cases {
             assert_eq!(problem(error), expected, "{error}");

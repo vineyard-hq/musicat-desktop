@@ -155,9 +155,7 @@ fn failure(error: RetrieveError) -> EnrichError {
         RetrieveError::RateLimited { retry_after } => EnrichError::RateLimited { retry_after },
         RetrieveError::Offline => EnrichError::Offline,
         RetrieveError::Changed => EnrichError::Changed,
-        RetrieveError::Private | RetrieveError::LinkDead | RetrieveError::TooLarge { .. } => {
-            EnrichError::Refused
-        }
+        RetrieveError::Private | RetrieveError::LinkDead => EnrichError::Refused,
     }
 }
 
