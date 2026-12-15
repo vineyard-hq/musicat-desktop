@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::actions;
 use gpui::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable, Global,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine,
-    SharedString, UTF16Selection, Window, point, px,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString,
+    UTF16Selection, Window, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1019,13 +1019,16 @@ impl Input {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Extends a drag selection to the text under `position`, which may lie outside the field.
+    /// Past either edge it reaches into the text scrolled out of sight there, and the caret then
+    /// scrolls that text into view, so every move beyond the edge reveals more of it.
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.selecting {
             return;
         }
         match self.selected_word.clone() {
-            Some(anchor) => self.select_words(anchor, self.character_for(event.position), cx),
-            None => self.select_to(self.offset_for(event.position), cx),
+            Some(anchor) => self.select_words(anchor, self.character_for(position), cx),
+            None => self.select_to(self.offset_for(position), cx),
         }
     }
 
@@ -1045,13 +1048,12 @@ impl Input {
         self.offset_at(position, true)
     }
 
+    /// The text offset at `position`. A point left of the line takes its visual start, which is
+    /// the logical end of right-to-left text.
     fn offset_at(&self, position: Point<Pixels>, under: bool) -> usize {
         let Some((bounds, line)) = self.last_bounds.as_ref().zip(self.last_layout.as_ref()) else {
             return 0;
         };
-        if position.x < bounds.left() {
-            return 0;
-        }
         let x = position.x - bounds.left();
         let offset = under
             .then(|| line.index_for_x(x))
@@ -1269,6 +1271,31 @@ mod tests {
     use super::*;
 
     const MULTI: &str = "héllo wörld";
+
+    #[gpui::test]
+    async fn dragging_outside_extends_selection_until_release(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::Theme::dark()));
+        let (field, cx) = cx.add_window_view(|_, cx| {
+            let mut input = Input::new("common-search", cx);
+            input.set_text(MULTI, cx);
+            input
+        });
+        let bounds = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            field.read(cx).last_bounds.expect("field laid out")
+        });
+        let start = point(bounds.left(), bounds.center().y);
+        let outside = point(bounds.right(), bounds.bottom() + bounds.size.height);
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(outside, MouseButton::Left, Default::default());
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| field.read(cx).selected_range.clone())
+        };
+        assert_eq!(selected(cx), 0..MULTI.len());
+        cx.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(start, MouseButton::Left, Default::default());
+        assert_eq!(selected(cx), 0..MULTI.len());
+    }
 
     #[test]
     fn flattens_every_line_break() {
