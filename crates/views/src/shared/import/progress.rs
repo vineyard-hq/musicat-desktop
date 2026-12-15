@@ -6,7 +6,7 @@ use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::ItemId;
 use state::{ImportProgress, Musicat};
-use ui::{ActiveTheme as _, ArrowRing, Button, Label, Text};
+use ui::{ActiveTheme as _, ArrowRing, Button, Text};
 
 /// The quiet line an importing playlist carries, "Importing · 120 of 250", with Stop import.
 /// It draws nothing while no import fills `playlist`.
@@ -60,17 +60,27 @@ impl RenderOnce for ImportLine {
             .items_center()
             .gap_2()
             .min_w_0()
-            .child(ArrowRing::new("import-ring", None).color(theme.muted_foreground))
             .child(
-                Label::new(text)
+                div()
+                    .flex_none()
+                    .child(ArrowRing::new("import-ring", None).color(theme.muted_foreground)),
+            )
+            // a narrow row cuts the line short with an ellipsis rather than wrapping it
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(theme.text(Text::Small))
-                    .text_color(theme.muted_foreground),
+                    .text_color(theme.muted_foreground)
+                    .child(ui::ClippedText::new("import-progress-text", text)),
             )
             .when(stop, |line| {
                 line.child(
                     Button::new("stop-import")
                         .ghost()
                         .small()
+                        .flex_none()
                         .label(t!("playlist-import-stop"))
                         .on_click(move |_, _, cx| {
                             imports.update(cx, |imports, cx| imports.stop(&playlist, cx))
