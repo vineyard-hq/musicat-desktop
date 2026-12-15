@@ -37,6 +37,17 @@ pub enum Version {
     Nightcore,
     /// A longer cut, such as an extended or club mix.
     Extended,
+    /// The voices alone, without the backing.
+    Acappella,
+    /// The song sung in another language, such as a "Japanese Ver.".
+    Language,
+    /// Another arrangement or line-up of the song, such as a piano, orchestral, stripped or duet
+    /// version.
+    Arranged,
+    /// A shorter return to the song later on a record.
+    Reprise,
+    /// The recording with an effect laid over it, such as 8D audio, added reverb or boosted bass.
+    Altered,
 }
 
 impl Version {
@@ -62,7 +73,12 @@ impl Version {
             | Self::SpedUp
             | Self::Slowed
             | Self::Nightcore
-            | Self::Extended => false,
+            | Self::Extended
+            | Self::Acappella
+            | Self::Language
+            | Self::Arranged
+            | Self::Reprise
+            | Self::Altered => false,
         }
     }
 }
@@ -117,18 +133,132 @@ pub fn qualifiers(title: &str) -> Vec<String> {
     found
 }
 
+/// Languages a "<language> Ver." qualifier names, in English and in short forms.
+const LANGUAGES: &[&str] = &[
+    "english",
+    "eng",
+    "en",
+    "japanese",
+    "jp",
+    "jpn",
+    "korean",
+    "kor",
+    "kr",
+    "chinese",
+    "mandarin",
+    "cantonese",
+    "cn",
+    "spanish",
+    "español",
+    "espanol",
+    "french",
+    "german",
+    "italian",
+    "portuguese",
+    "russian",
+    "thai",
+    "vietnamese",
+    "tagalog",
+    "hindi",
+    "turkish",
+    "日本語",
+    "韓国語",
+    "中文",
+    "한국어",
+];
+
+/// Words that say a qualifier names a version, after the language it is sung in.
+const VERSION_WORDS: &[&str] = &["ver", "version", "versión", "versao", "versão"];
+
+/// Words for a live recording in the languages titles and albums most often use beside
+/// "live", one word long.
+const LIVE: &[&str] = &[
+    "live",
+    "unplugged",
+    "ライブ",
+    "ライヴ",
+    "라이브",
+    "现场",
+    "現場",
+];
+
+/// Word pairs for a live recording, such as "en vivo" or "ao vivo".
+const LIVE_PAIRS: &[[&str; 2]] = &[
+    ["en", "vivo"],
+    ["ao", "vivo"],
+    ["al", "vivo"],
+    ["dal", "vivo"],
+    ["en", "directo"],
+    ["en", "concierto"],
+];
+
+/// Words for an acoustic recording, in English and other languages.
+const ACOUSTIC: &[&str] = &[
+    "acoustic",
+    "unplugged",
+    "acústica",
+    "acustica",
+    "acústico",
+    "acustico",
+    "acoustique",
+    "akustik",
+    "akustisch",
+    "어쿠스틱",
+    "アコースティック",
+];
+
+/// Short and translated words for an instrumental, read only in a track's title.
+const INSTRUMENTAL: &[&str] = &[
+    "inst",
+    "instr",
+    "instrumentals",
+    "offvocal",
+    "インスト",
+    "伴奏",
+    "반주",
+];
+
+/// Words for another mix of the recording, beside "remix".
+const REWORKED: &[&str] = &[
+    "remezcla", "remixed", "rework", "reworked", "bootleg", "vip", "dub", "flip", "mashup",
+];
+
+/// Words for the voices alone.
+const A_CAPPELLA: &[&str] = &["acapella", "acappella", "acapela"];
+
+/// Words for another arrangement or line-up of the song.
+const ARRANGED: &[&str] = &[
+    "piano",
+    "orchestral",
+    "orchestra",
+    "symphonic",
+    "strings",
+    "stripped",
+    "duet",
+    "choir",
+];
+
+/// Where a qualifier was read: a track's title, or the name of the album it is on. An album name
+/// is read with the vocabulary releases were always told apart by, plus live and acoustic records
+/// in other languages, so an album such as "Cover Me" or "Club Mix" names no version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Title,
+    Album,
+}
+
 /// The versions one lowercased qualifier of [`qualifiers`] names, in a fixed order, so a caller
 /// can tell which qualifier named which version. A credit such as `feat. …` names none.
 pub fn named_by(qualifier: &str) -> Vec<Version> {
     let mut found = Vec::new();
-    named(qualifier, &mut found);
+    named(qualifier, Scope::Title, &mut found);
     found.sort();
     found
 }
 
 /// The versions one qualifier names, such as `live in london` or `alternate edit`. A credit
 /// such as `feat. …` names people, not a version.
-fn named(qualifier: &str, into: &mut Vec<Version>) {
+fn named(qualifier: &str, scope: Scope, into: &mut Vec<Version>) {
     if ["feat", "ft", "with", "prod"]
         .iter()
         .any(|credit| qualifier.split([' ', '.']).next() == Some(*credit))
@@ -140,18 +270,24 @@ fn named(qualifier: &str, into: &mut Vec<Version>) {
         .filter(|word| !word.is_empty())
         .collect();
     let has = |wanted: &str| words.contains(&wanted);
+    let any = |wanted: &[&str]| wanted.iter().any(|word| words.contains(word));
+    let pair = |first: &str, second: &str| {
+        words
+            .windows(2)
+            .any(|window| window[0] == first && window[1] == second)
+    };
     let mut add = |version| {
         if !into.contains(&version) {
             into.push(version);
         }
     };
-    if has("live") || has("unplugged") {
+    if any(LIVE) || LIVE_PAIRS.iter().any(|[first, second]| pair(first, second)) {
         add(Version::Live);
     }
     if has("session") || has("sessions") {
         add(Version::Session);
     }
-    if has("acoustic") || has("unplugged") {
+    if any(ACOUSTIC) {
         add(Version::Acoustic);
     }
     if has("alternate") || has("alt") || has("take") {
@@ -186,8 +322,21 @@ fn named(qualifier: &str, into: &mut Vec<Version>) {
         pair[1] == "version"
             && (pair[0] == "s" || pair[0].len() == 4 && pair[0].chars().all(|c| c.is_ascii_digit()))
     });
-    if rerecorded {
+    let recorded_again = has("rerecorded")
+        || has("rerecording")
+        || pair("re", "recorded")
+        || pair("re", "recording");
+    if rerecorded || recorded_again {
         add(Version::Rerecorded);
+    }
+    if scope == Scope::Album {
+        return;
+    }
+    if any(INSTRUMENTAL) || pair("off", "vocal") {
+        add(Version::Instrumental);
+    }
+    if pair("radio", "version") {
+        add(Version::Edit);
     }
     if has("cover") {
         add(Version::Cover);
@@ -195,30 +344,73 @@ fn named(qualifier: &str, into: &mut Vec<Version>) {
     if has("karaoke") {
         add(Version::Karaoke);
     }
-    let sped_up = has("spedup")
-        || words
-            .windows(2)
-            .any(|pair| matches!(pair, ["sped" | "speed", "up"]));
-    if sped_up {
+    if has("spedup") || pair("sped", "up") || pair("speed", "up") {
         add(Version::SpedUp);
     }
-    if has("slowed") {
+    // chopped and screwed, and daycore, are slowed too
+    if has("slowed") || has("screwed") || has("chopped") || has("daycore") {
         add(Version::Slowed);
     }
     if has("nightcore") {
         add(Version::Nightcore);
     }
     // "Extended Mix" is a longer cut, "Extended Play" an EP
-    if has("extended") && !has("play") {
+    let extended = has("extended") && !has("play");
+    if extended {
         add(Version::Extended);
+    }
+    // "Club Mix", "2019 Mix": another mix, but a mono, stereo or original mix is the recording
+    let plain_mix = has("mono") || has("stereo") || has("original");
+    let mix = (has("mix") || has("mixed")) && !extended && !plain_mix;
+    if mix || any(REWORKED) || pair("mash", "up") {
+        add(Version::Remix);
+    }
+    let a_cappella = any(A_CAPPELLA)
+        || pair("a", "cappella")
+        || pair("a", "capella")
+        || pair("vocals", "only")
+        || pair("vocal", "only");
+    if a_cappella {
+        add(Version::Acappella);
+    }
+    // "Japanese Ver.", "Korean Version", "日本語ver"
+    let language = words
+        .windows(2)
+        .any(|pair| LANGUAGES.contains(&pair[0]) && VERSION_WORDS.contains(&pair[1]))
+        || words.iter().any(|word| {
+            VERSION_WORDS.iter().any(|ver| {
+                word.strip_suffix(ver)
+                    .is_some_and(|rest| LANGUAGES.contains(&rest))
+            })
+        });
+    if language {
+        add(Version::Language);
+    }
+    if any(ARRANGED) {
+        add(Version::Arranged);
+    }
+    if has("reprise") {
+        add(Version::Reprise);
+    }
+    let effect = has("8d")
+        || has("reverb") && !has("slowed")
+        || pair("bass", "boosted")
+        || has("bassboosted")
+        || has("lofi")
+        || pair("lo", "fi")
+        || has("pitched");
+    if effect {
+        add(Version::Altered);
     }
 }
 
 /// Whether an album name suggests a different recording. Use this conservative check when
-/// comparing releases without recording ids, since a label may apply to only some tracks.
+/// comparing releases without recording ids, since a label may apply to only some tracks. An
+/// album is read with the album vocabulary, so a name such as "Cover Me" or "Extended" names no
+/// version.
 pub fn versioned_release(album: &str) -> bool {
     let mut versions = Vec::new();
-    named(&album.to_lowercase(), &mut versions);
+    named(&album.to_lowercase(), Scope::Album, &mut versions);
     !versions.is_empty()
 }
 
@@ -249,7 +441,7 @@ pub fn plain(title: &str) -> String {
 pub fn versions(title: &str, album: &str) -> Vec<Version> {
     let mut found = Vec::new();
     for qualifier in qualifiers(title) {
-        named(&qualifier, &mut found);
+        named(&qualifier, Scope::Title, &mut found);
     }
     // an album such as "Live in London" or "Loveworm (Bedroom Sessions)" says so for every song
     // on it, even one whose title names no version
@@ -258,7 +450,7 @@ pub fn versions(title: &str, album: &str) -> Vec<Version> {
         .chain(std::iter::once(album.to_lowercase()))
     {
         let mut from_album = Vec::new();
-        named(&qualifier, &mut from_album);
+        named(&qualifier, Scope::Album, &mut from_album);
         for version in from_album {
             if matches!(
                 version,
@@ -385,6 +577,48 @@ mod tests {
             versions("Hallelujah - Acoustic Cover", ""),
             [Version::Acoustic, Version::Cover]
         );
+    }
+
+    #[test]
+    fn versions_named_in_other_words_and_languages() {
+        for (title, version) in [
+            ("Song (Inst.)", Version::Instrumental),
+            ("Song (Off Vocal)", Version::Instrumental),
+            ("Song (A Cappella)", Version::Acappella),
+            ("Song (Acapella)", Version::Acappella),
+            ("Song (Japanese Ver.)", Version::Language),
+            ("Song (日本語ver)", Version::Language),
+            ("Song (En Vivo)", Version::Live),
+            ("Song - Ao Vivo", Version::Live),
+            ("Song (ライブ)", Version::Live),
+            ("Song (Versión Acústica)", Version::Acoustic),
+            ("Song (Piano Version)", Version::Arranged),
+            ("Song (Duet Version)", Version::Arranged),
+            ("Song (Reprise)", Version::Reprise),
+            ("Song (Club Mix)", Version::Remix),
+            ("Song (2019 Mix)", Version::Remix),
+            ("Song (VIP)", Version::Remix),
+            ("Song (Remezcla)", Version::Remix),
+            ("Song (Chopped & Screwed)", Version::Slowed),
+            ("Song (8D Audio)", Version::Altered),
+            ("Song (Bass Boosted)", Version::Altered),
+            ("Song (Re-Recorded)", Version::Rerecorded),
+        ] {
+            assert_eq!(versions(title, ""), [version], "{title}");
+        }
+        for title in ["Song (Original Mix)", "Song (Stereo Mix)", "Song (Mono)"] {
+            assert!(versions(title, "").is_empty(), "{title}");
+        }
+    }
+
+    #[test]
+    fn an_album_names_only_what_marks_every_song_on_it() {
+        assert_eq!(versions("Song", "En Vivo Desde Mexico"), [Version::Live]);
+        for album in ["Cover Me", "Extended", "Club Mix", "Piano Man", "Reprise"] {
+            assert!(!versioned_release(album), "{album}");
+        }
+        assert!(versioned_release("Live at Wembley"));
+        assert!(versioned_release("Ao Vivo"));
     }
 
     #[test]
