@@ -12,11 +12,13 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
-use futures::{Stream, StreamExt as _, stream};
+use futures::{Stream, StreamExt as _};
 use music::lyrics_wire::{Event, OPTIONAL_SOURCES, Request};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::cache::Cache;
 use crate::lookup::{Answer, Sources};
+use crate::store::Store;
 
 /// How many lookups the worker runs at once. A request past it is turned away at once rather
 /// than queued, so the proxy can fall back instead of waiting.
@@ -24,7 +26,7 @@ pub const MAX_LOOKUPS: usize = 64;
 /// The largest request body taken. A song's description is a few hundred bytes.
 const BODY_LIMIT: usize = 16 * 1024;
 /// The public relay caps the entire response, including newlines and the closing event.
-const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+pub const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 /// Leave at least three quarters of the response for core replies and the closing event.
 const TRIAL_REPLY_LIMIT: usize = RESPONSE_LIMIT / 4 / OPTIONAL_SOURCES.len();
 /// The media type of the answer stream.
@@ -33,14 +35,14 @@ const NDJSON: &str = "application/x-ndjson";
 /// What every request handler shares: the sources and the lookup slots.
 #[derive(Clone)]
 pub struct Worker {
-    sources: Sources,
+    cache: Cache,
     lookups: Arc<Semaphore>,
 }
 
 impl Worker {
-    pub fn new(sources: Sources, max_lookups: usize) -> Self {
+    pub fn new(sources: Sources, max_lookups: usize, store: Option<Store>) -> Self {
         Self {
-            sources,
+            cache: Cache::new(sources, store),
             lookups: Arc::new(Semaphore::new(max_lookups)),
         }
     }
@@ -64,37 +66,37 @@ async fn lyrics(State(worker): State<Worker>, Json(request): Json<Request>) -> R
         log::warn!("lyrics-worker: turned a lookup away, every slot is busy");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    ndjson(worker.sources.lookup(query), slot)
+    ndjson(worker.cache.stream(query), slot)
 }
 
-/// One line for each answer and a closing `Done`, holding `slot` until the body is finished or
-/// dropped. Dropping the body, as the server does when the client goes, drops `answers` and so
-/// stops every source still being asked.
+/// Encode only replies that fit on the wire, reserving the terminal event throughout.
+pub fn replies<S: Stream<Item = Answer>>(
+    answers: S,
+    done: &Bytes,
+) -> impl Stream<Item = Bytes> + use<S> {
+    let mut remaining = RESPONSE_LIMIT - done.len();
+    answers.filter_map(move |answer| {
+        let limit = match OPTIONAL_SOURCES.contains(&answer.source) {
+            true => remaining.min(TRIAL_REPLY_LIMIT),
+            false => remaining,
+        };
+        let bytes = line(&Event::reply(answer.source, answer.hits), limit);
+        if let Some(bytes) = &bytes {
+            remaining -= bytes.len();
+        }
+        std::future::ready(bytes)
+    })
+}
+
+/// Keep the request slot until the subscriber finishes reading or disconnects.
 fn ndjson(
-    answers: impl Stream<Item = Answer> + Send + 'static,
+    lines: impl Stream<Item = Bytes> + Send + 'static,
     slot: OwnedSemaphorePermit,
 ) -> Response {
-    let Some(done) = line(&Event::Done, RESPONSE_LIMIT) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let mut remaining = RESPONSE_LIMIT - done.len();
-    let lines = answers
-        .filter_map(move |answer| {
-            let limit = match OPTIONAL_SOURCES.contains(&answer.source) {
-                true => remaining.min(TRIAL_REPLY_LIMIT),
-                false => remaining,
-            };
-            let bytes = line(&Event::reply(answer.source, answer.hits), limit);
-            if let Some(bytes) = &bytes {
-                remaining -= bytes.len();
-            }
-            std::future::ready(bytes)
-        })
-        .chain(stream::once(async move {
-            let _slot = slot;
-            done
-        }))
-        .map(Ok::<_, Infallible>);
+    let lines = lines.map(move |line| {
+        let _slot = &slot;
+        Ok::<_, Infallible>(line)
+    });
     Response::builder()
         .header(header::CONTENT_TYPE, NDJSON)
         .header(header::CACHE_CONTROL, "no-store")
@@ -105,7 +107,7 @@ fn ndjson(
 
 /// Serialize into a bounded buffer so expansion of word timestamps cannot exhaust the
 /// relay budget. An oversized reply counts as a failed source and consumes no bytes.
-fn line(event: &Event, limit: usize) -> Option<Bytes> {
+pub fn line(event: &Event, limit: usize) -> Option<Bytes> {
     let mut frame = Frame {
         bytes: Vec::new(),
         limit,
@@ -141,9 +143,21 @@ impl Write for Frame {
 
 #[cfg(test)]
 mod tests {
+    use futures::stream;
     use music::LyricsHit;
 
     use super::*;
+
+    fn response_for(
+        answers: impl Stream<Item = Answer> + Send + 'static,
+        slot: OwnedSemaphorePermit,
+    ) -> Response {
+        let done = line(&Event::Done, RESPONSE_LIMIT).unwrap();
+        ndjson(
+            replies(answers, &done).chain(stream::once(async move { done })),
+            slot,
+        )
+    }
 
     fn text(event: &Event) -> String {
         serde_json::to_string(event).unwrap() + "\n"
@@ -167,7 +181,7 @@ mod tests {
                 hits: Vec::new(),
             },
         ]);
-        let response = ndjson(answers, slot);
+        let response = response_for(answers, slot);
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], NDJSON);
         assert_eq!(slots.available_permits(), 0);
@@ -207,7 +221,7 @@ mod tests {
                 hits: Vec::new(),
             },
         ]);
-        let body = axum::body::to_bytes(ndjson(answers, slot).into_body(), RESPONSE_LIMIT)
+        let body = axum::body::to_bytes(response_for(answers, slot).into_body(), RESPONSE_LIMIT)
             .await
             .unwrap();
         assert_eq!(
@@ -220,7 +234,7 @@ mod tests {
     async fn a_lookup_without_answers_sends_only_done() {
         let slots = Arc::new(Semaphore::new(1));
         let slot = slots.clone().try_acquire_owned().unwrap();
-        let response = ndjson(stream::empty(), slot);
+        let response = response_for(stream::empty(), slot);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -234,7 +248,7 @@ mod tests {
     async fn dropping_the_body_frees_the_lookup_slot() {
         let slots = Arc::new(Semaphore::new(1));
         let slot = slots.clone().try_acquire_owned().unwrap();
-        let response = ndjson(stream::pending(), slot);
+        let response = response_for(stream::pending(), slot);
         assert_eq!(slots.available_permits(), 0);
         drop(response);
         assert_eq!(slots.available_permits(), 1);

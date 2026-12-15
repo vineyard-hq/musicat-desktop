@@ -1,0 +1,416 @@
+//! Serve a complete answer immediately while a single lookup prepares the next one.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use futures::{Stream, StreamExt as _};
+use music::LyricsQuery;
+use music::lyrics_wire::Request;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+
+use crate::flights::{Flights, Output};
+use crate::lookup::Sources;
+use crate::server;
+use crate::snapshot::{SHORTEST, Snapshot};
+use crate::store::{Key, Store};
+
+/// A busy cache must leave the player's cold lookup budget to the sources.
+const READ_LIMIT: Duration = Duration::from_millis(50);
+/// Leave provider slots for new songs, including the four-slot trial sources.
+const REFRESHES: usize = 2;
+/// Avoid hammering a missing source when many guests replay the same stale song.
+const RETRY: Duration = Duration::from_secs(60);
+const RECENT_ATTEMPTS: usize = 256;
+/// Bound the CPU and memory kept after a cold stream is closed.
+const PUBLICATIONS: usize = 8;
+
+/// Concurrent readers share a lookup even when persistence is disabled.
+#[derive(Clone)]
+pub struct Cache {
+    sources: Sources,
+    store: Option<Store>,
+    flights: Flights,
+    refreshes: Arc<Semaphore>,
+    publications: Arc<Semaphore>,
+    attempts: Arc<Mutex<VecDeque<(Key, Instant)>>>,
+}
+
+impl Cache {
+    pub fn new(sources: Sources, store: Option<Store>) -> Self {
+        Self {
+            sources,
+            store,
+            flights: Flights::default(),
+            refreshes: Arc::new(Semaphore::new(REFRESHES)),
+            publications: Arc::new(Semaphore::new(PUBLICATIONS)),
+            attempts: Arc::default(),
+        }
+    }
+
+    pub fn stream(&self, query: LyricsQuery) -> impl Stream<Item = Bytes> + Send + 'static + use<> {
+        let key = key(&query, &self.sources.names());
+        let cache = self.clone();
+        self.flights
+            .subscribe(key, move |out| cache.answer(key, query, out))
+    }
+
+    /// Track attempts separately from complete checks. Losing this short cooldown on
+    /// restart only lets a guest retry a failed lookup sooner.
+    fn begin_refresh(&self, key: Key) -> bool {
+        let Ok(mut attempts) = self.attempts.lock() else {
+            return false;
+        };
+        if attempts
+            .iter()
+            .any(|(id, at)| *id == key && at.elapsed() < RETRY)
+        {
+            return false;
+        }
+        attempts.push_front((key, Instant::now()));
+        attempts.truncate(RECENT_ATTEMPTS);
+        true
+    }
+
+    /// A stale miss cannot help this play. Stream the new search just as for a cold lookup.
+    /// For a stale sheet, close the response before starting any background work.
+    async fn answer(self, key: Key, query: LyricsQuery, out: Output) {
+        let held = match &self.store {
+            Some(store) => match tokio::time::timeout(READ_LIMIT, store.get(key)).await {
+                Ok(Ok(entry)) => entry,
+                _ => {
+                    log::debug!("lyrics-worker: cache read unavailable");
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut refresh = None;
+        if let Some(entry) = &held {
+            let fresh = now().checked_sub(entry.checked as u64).is_some_and(|age| {
+                age < entry.fresh_for.map(u64::from).unwrap_or(SHORTEST.as_secs())
+            });
+            if fresh || entry.fresh_for.is_some() {
+                out.finish(entry.body.clone());
+                if fresh {
+                    return;
+                }
+                let Ok(slot) = self.refreshes.try_acquire() else {
+                    return;
+                };
+                if !self.begin_refresh(key) {
+                    return;
+                }
+                refresh = Some(slot);
+            }
+        }
+
+        let done = crate::snapshot::done();
+        let replies = server::replies(self.sources.lookup(query.clone()), &done);
+        tokio::pin!(replies);
+        let mut lines = Vec::new();
+        while let Some(line) = replies.next().await {
+            if refresh.is_none() {
+                out.send(line.clone());
+            }
+            lines.push(line);
+        }
+        if refresh.is_none() {
+            out.finish(done);
+        }
+
+        let Some(store) = self.store else { return };
+        let Ok(_slot) = self.publications.try_acquire() else {
+            return;
+        };
+        let expected = held.as_ref().map(|entry| (entry.revision, entry.checked));
+        let Ok(Some((body, lifetime))) = tokio::task::spawn_blocking(move || {
+            let old = held
+                .as_ref()
+                .and_then(|entry| Snapshot::read(&query, entry.body.clone()));
+            let new = Snapshot::refresh(&query, &lines, old.as_ref())?;
+            if let (Some(entry), Some(old)) = (held, old)
+                && !new.replaces(&old)
+            {
+                // All core sources answered. Record the check without giving up the better copy.
+                return Some((entry.body, entry.fresh_for));
+            }
+            let lifetime = (!new.missing()).then(|| new.lifetime().as_secs() as u32);
+            Some((new.body, lifetime))
+        })
+        .await
+        else {
+            return;
+        };
+        if store
+            .put(key, expected, body, now(), lifetime)
+            .await
+            .is_err()
+        {
+            log::warn!("lyrics-worker: cannot save a lyrics lookup");
+        }
+    }
+}
+
+/// The request is evidence, not a recording id. Keep every validated field exactly, even
+/// alongside a YouTube id, and isolate changes to the catalogues and ranking policy.
+fn key(query: &LyricsQuery, sources: &[&str]) -> Key {
+    let bytes = serde_json::to_vec(&("lyrics-v1", sources, Request::from(query)))
+        .expect("lyrics requests contain only JSON metadata");
+    Sha256::digest(bytes).into()
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::server::RESPONSE_LIMIT;
+    use async_trait::async_trait;
+    use music::lyrics_wire::{Event, SOURCES};
+    use music::{LyricsHit, LyricsProvider, TrackKey};
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::lookup::{Schedule, Source};
+
+    fn query() -> LyricsQuery {
+        LyricsQuery {
+            title: "Example (Live in London)".into(),
+            artist: "Band".into(),
+            album: Some("Concert".into()),
+            duration: Duration::from_secs(180),
+            track: Some(TrackKey {
+                provider: "youtube",
+                kind: "youtube",
+                id: "one".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_key_keeps_takes_and_catalogues_separate() {
+        let original = query();
+        let id = key(&original, SOURCES);
+        let mut other = original.clone();
+        other.track.as_mut().unwrap().id = "two".into();
+        for distinct in [
+            other,
+            LyricsQuery {
+                title: "Example (Live in Paris)".into(),
+                ..query()
+            },
+            LyricsQuery {
+                album: Some("Concert (Spanish)".into()),
+                ..query()
+            },
+            LyricsQuery {
+                artist: "Other".into(),
+                ..query()
+            },
+            LyricsQuery {
+                duration: original.duration + Duration::from_millis(1),
+                ..query()
+            },
+        ] {
+            assert_ne!(id, key(&distinct, SOURCES));
+        }
+        assert_ne!(id, key(&original, &[SOURCES, &["Kuwo"]].concat()));
+    }
+
+    /// One source supplies lyrics, one holds the lookup open, the others return empty.
+    struct Fake {
+        name: &'static str,
+        gate: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl LyricsProvider for Fake {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        async fn search(&self, query: &LyricsQuery) -> anyhow::Result<Vec<LyricsHit>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.name == SOURCES[1] {
+                self.gate.notified().await;
+                anyhow::ensure!(!self.fail, "unavailable");
+            }
+            if self.name != SOURCES[0] {
+                return Ok(Vec::new());
+            }
+            Ok(vec![LyricsHit {
+                source: self.name,
+                title: query.title.clone(),
+                artist: query.artist.clone(),
+                lyrics: lyrics::plain("synthetic"),
+                ..Default::default()
+            }])
+        }
+    }
+
+    fn worker(store: &Store, fail: bool) -> (Cache, Arc<Notify>, Arc<AtomicUsize>) {
+        let gate = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sources = SOURCES
+            .iter()
+            .map(|name| {
+                Source::new(Arc::new(Fake {
+                    name,
+                    gate: gate.clone(),
+                    calls: calls.clone(),
+                    fail,
+                }))
+            })
+            .collect();
+        (
+            Cache::new(
+                Sources::new(sources, vec![], Schedule::default()),
+                Some(store.clone()),
+            ),
+            gate,
+            calls,
+        )
+    }
+
+    /// Await publication without keeping a subscriber alive.
+    async fn settled(cache: &Cache) {
+        timeout(Duration::from_secs(5), async {
+            while !cache.flights.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_misses_stream_once_and_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite");
+        let (cache, gate, calls) = worker(&Store::open(&path).unwrap(), false);
+        let mut first = Box::pin(cache.stream(query()));
+        let early = first.next().await.unwrap();
+        let second = cache.stream(query());
+        gate.notify_one();
+        let mut live = vec![early];
+        live.extend(first.collect::<Vec<_>>().await);
+        assert_eq!(live.len(), SOURCES.len() + 1);
+        assert_eq!(second.collect::<Vec<_>>().await, live);
+        settled(&cache).await;
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+        drop(cache);
+
+        let (cache, _, calls) = worker(&Store::open(&path).unwrap(), false);
+        let warm = cache.stream(query()).collect::<Vec<_>>().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            warm,
+            [Snapshot::build(&query(), &live[..SOURCES.len()])
+                .unwrap()
+                .body]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_background_lookup_cannot_overwrite_a_correction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let id = key(&query(), SOURCES);
+        let sheet = |text| {
+            let lines: Vec<_> = SOURCES
+                .iter()
+                .map(|&name| {
+                    let hits = match name == SOURCES[0] {
+                        true => vec![LyricsHit {
+                            source: name,
+                            title: query().title,
+                            artist: query().artist,
+                            lyrics: lyrics::plain(text),
+                            ..Default::default()
+                        }],
+                        false => vec![],
+                    };
+                    server::line(&Event::reply(name, hits), RESPONSE_LIMIT).unwrap()
+                })
+                .collect();
+            Snapshot::build(&query(), &lines).unwrap().body
+        };
+        let before = sheet("earlier");
+        store
+            .put(id, None, before.clone(), 1, Some(60))
+            .await
+            .unwrap();
+        let (cache, gate, _) = worker(&store, false);
+        assert_eq!(cache.stream(query()).collect::<Vec<_>>().await, [before]);
+        let seen = store.get(id).await.unwrap().unwrap();
+        let correction = sheet("corrected");
+        let expected = Some((seen.revision, seen.checked));
+        assert!(
+            store
+                .put(id, expected, correction.clone(), now(), Some(60))
+                .await
+                .unwrap()
+        );
+        gate.notify_one();
+        settled(&cache).await;
+        assert_eq!(
+            cache.stream(query()).collect::<Vec<_>>().await,
+            [correction]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_miss_streams_live_but_a_stale_sheet_survives_a_failed_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let id = key(&query(), SOURCES);
+        let empty: Vec<_> = SOURCES
+            .iter()
+            .map(|name| server::line(&Event::reply(name, vec![]), RESPONSE_LIMIT).unwrap())
+            .collect();
+        let miss = Snapshot::build(&query(), &empty).unwrap();
+        store.put(id, None, miss.body, 1, None).await.unwrap();
+        let (cache, gate, _) = worker(&store, false);
+        gate.notify_one();
+        let live = cache.stream(query()).collect::<Vec<_>>().await;
+        assert_eq!(live.len(), SOURCES.len() + 1);
+        settled(&cache).await;
+        let held = store.get(id).await.unwrap().unwrap();
+        assert!(held.fresh_for.is_some());
+
+        let stale = Store::open(&dir.path().join("stale.sqlite")).unwrap();
+        stale
+            .put(id, None, held.body.clone(), 1, held.fresh_for)
+            .await
+            .unwrap();
+        let (cache, gate, calls) = worker(&stale, true);
+        let replay = timeout(
+            Duration::from_secs(2),
+            cache.stream(query()).collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.as_slice(), std::slice::from_ref(&held.body));
+        gate.notify_one();
+        settled(&cache).await;
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+        let _ = cache.stream(query()).collect::<Vec<_>>().await;
+        settled(&cache).await;
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+        let still = stale.get(id).await.unwrap().unwrap();
+        assert_eq!((still.body, still.checked), (held.body, 1));
+    }
+}

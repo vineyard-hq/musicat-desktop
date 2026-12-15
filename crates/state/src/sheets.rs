@@ -14,10 +14,14 @@ const CAPACITY: usize = 500;
 
 /// Everything the services said about one track. A service in `answered` replied, even if it had
 /// nothing, so a lookup asks it again only while nothing usable is stored. One that failed is
-/// left out and gets asked next time.
+/// left out and gets asked next time. `checked` is when Musicat Online last replied for every
+/// core source, which only such a complete reply moves, and zero for a sheet stored before it
+/// was kept.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     stored: u64,
+    #[serde(default)]
+    checked: u64,
     #[serde(default)]
     answered: Vec<String>,
     #[serde(default)]
@@ -44,6 +48,14 @@ struct Held {
     writers: Vec<String>,
 }
 
+/// One track's answer read back from the database: the hits, the services that answered and
+/// when Musicat Online last answered in full, in seconds since the epoch.
+pub(crate) struct Stored {
+    pub(crate) hits: Vec<LyricsHit>,
+    pub(crate) answered: Vec<&'static str>,
+    pub(crate) checked: u64,
+}
+
 /// One track's answer on its way to the database.
 pub(crate) struct Unsaved {
     key: String,
@@ -62,13 +74,9 @@ impl Sheets {
         Self { cache }
     }
 
-    /// The hits stored for `key` and the services that answered, limited to the sources in
-    /// `known`. `None` when nothing is stored.
-    pub(crate) fn get(
-        &self,
-        key: &str,
-        known: &[&'static str],
-    ) -> Option<(Vec<LyricsHit>, Vec<&'static str>)> {
+    /// The answer stored for `key`, limited to the sources in `known`. `None` when nothing is
+    /// stored.
+    pub(crate) fn get(&self, key: &str, known: &[&'static str]) -> Option<Stored> {
         if PASSING {
             return None;
         }
@@ -77,28 +85,22 @@ impl Sheets {
             .lyrics(key, VERSION)
             .inspect_err(|error| log::warn!("lyrics: cannot read the cached sheet: {error:#}"))
             .ok()??;
-        let kept: Kept = serde_json::from_str(&value)
-            .inspect_err(|error| log::warn!("lyrics: cannot read the cached sheet: {error}"))
-            .ok()?;
-        let answered = kept
-            .answered
-            .iter()
-            .filter_map(|source| known.iter().copied().find(|name| name == source))
-            .collect();
-        let hits = kept
-            .hits
-            .into_iter()
-            .filter_map(|held| held.hit(known))
-            .collect();
-        Some((hits, answered))
+        read(&value, known)
     }
 
-    /// An answer to store under `key`, stamped with the time it was found.
-    pub(crate) fn unsaved(key: String, hits: &[LyricsHit], answered: &[&'static str]) -> Unsaved {
+    /// An answer to store under `key`, stamped with the time it was found and the time Musicat
+    /// Online last answered for every core source.
+    pub(crate) fn unsaved(
+        key: String,
+        hits: &[LyricsHit],
+        answered: &[&'static str],
+        checked: u64,
+    ) -> Unsaved {
         Unsaved {
             key,
             kept: Kept {
                 stored: now(),
+                checked,
                 answered: answered.iter().map(|name| (*name).to_owned()).collect(),
                 hits: hits.iter().map(Held::of).collect(),
             },
@@ -171,6 +173,28 @@ impl Held {
     }
 }
 
+/// One stored answer read from its json, limited to the sources in `known`.
+fn read(value: &str, known: &[&'static str]) -> Option<Stored> {
+    let kept: Kept = serde_json::from_str(value)
+        .inspect_err(|error| log::warn!("lyrics: cannot read the cached sheet: {error}"))
+        .ok()?;
+    let answered = kept
+        .answered
+        .iter()
+        .filter_map(|source| known.iter().copied().find(|name| name == source))
+        .collect();
+    let hits = kept
+        .hits
+        .into_iter()
+        .filter_map(|held| held.hit(known))
+        .collect();
+    Some(Stored {
+        hits,
+        answered,
+        checked: kept.checked,
+    })
+}
+
 fn legacy_path() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -195,9 +219,34 @@ fn remove(path: &Path) {
     }
 }
 
-fn now() -> u64 {
+/// Seconds since the epoch by the wall clock, which can step back, so a caller comparing two
+/// readings treats a later one as possibly earlier.
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sheets, read};
+
+    #[test]
+    fn a_sheet_stored_before_online_checks_were_kept_reads_as_never_checked() {
+        let value = r#"{"stored":42,"answered":["Musicat Online"],"hits":[]}"#;
+        let stored = read(value, &["Musicat Online"]).unwrap();
+        assert_eq!(stored.checked, 0);
+        assert_eq!(stored.answered, ["Musicat Online"]);
+    }
+
+    #[test]
+    fn the_online_check_is_kept_apart_from_the_store_time() {
+        let unsaved = Sheets::unsaved("key".to_owned(), &[], &["Musicat Online"], 7);
+        assert_eq!(unsaved.kept.checked, 7);
+        assert!(unsaved.kept.stored > 7);
+        let value = serde_json::to_string(&unsaved.kept).unwrap();
+        let stored = read(&value, &["Musicat Online"]).unwrap();
+        assert_eq!(stored.checked, 7);
+    }
 }

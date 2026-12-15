@@ -34,6 +34,46 @@ Desktop considers the core lookup complete. An empty trial answer alone cannot
 turn a core outage into a confirmed miss. Late results can improve the next play.
 The sheet already on screen stays in place.
 
+## Reusing complete lookups
+
+Set `MUSICAT_LYRICS_CACHE` to a SQLite file in a private directory on a persistent
+volume to reuse answers across worker restarts. Leave it unset for timing experiments
+or to disable disk storage. The database and its sidecars contain lyrics, credits
+and matched recording metadata. Keep them out of logs, source control and public
+backups. Restrict the directory to the worker. Stop the worker before clearing the
+database and its sidecars. Desktop keeps its own offline copy.
+
+The key hashes the exact validated request, catalogue list and cache version. Bump
+the version when changing matching, ranking or wire semantics. A title variant, a
+different album, a duration change of even one millisecond or another YouTube id
+gets its own lookup. Identical metadata without a recording id cannot distinguish
+two otherwise indistinguishable takes. No account or file identifier is needed.
+
+Concurrent requests in one process share live replies, including those that arrived
+before a caller joined. The last disconnect cancels an unfinished search. Only a
+lookup with every core reply inside the relay budget can publish a revision.
+It keeps original timestamps, voices, credits and alternatives, with the winning
+source first. If a trial fails to answer, its previous reply stays when it fits
+the relay budget. The revision and
+check time stay private to the worker. The guest POST always uses the existing
+stream format. There is no HTTP validator or extra round trip.
+
+On use, the worker checks excellent word timing again after a day and other usable
+answers and instrumentals after an hour. It serves the saved answer immediately
+and allows two background searches at a time. A short retry guard remembers the
+last 256 background searches for up to a minute. A confirmed miss lasts five minutes,
+then the next caller gets live replies. A failed, partial or inferior refresh leaves
+the last good answer in place. A complete identical result advances the check time
+without changing the content time. A late write cannot overwrite a newer revision.
+The worker keeps at most 4,096 answers and 512 MiB of response data, evicting misses
+first and then the least recently checked. SQLite indexes, free space and journals are extra.
+A cache read that takes over 50 ms falls back to the live search.
+
+Desktop checks a complete excellent answer on play after six hours, an instrumental
+after fifteen minutes and a partial answer on the next play. The existing permission
+and offline checks still apply. The current sheet stays locked and an improvement
+can appear on a later play. These intervals are starting points for the private trial.
+
 ## Timing experiment
 
 Run these from the repository root with the development API selected.
