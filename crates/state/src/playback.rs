@@ -1362,6 +1362,9 @@ pub struct Playback {
     /// same song apart by the sound rather than the queue's cursor: a skip refused before it
     /// loads leaves it as it was, and a queue edit never changes it.
     loaded: Option<String>,
+    /// Whether the next `load_from` reloads the track already taken up, set by [`Self::reload`]
+    /// and read once as that load begins, so a load it passes over to keeps its own occurrence.
+    reloading: bool,
     /// Whether playback stopped on a stale session and continues once it reconnects.
     awaiting_reconnect: bool,
     /// The position last written to settings for resuming.
@@ -1759,6 +1762,7 @@ impl Playback {
             resume_ready: false,
             heard: None,
             loaded: None,
+            reloading: false,
             awaiting_reconnect: false,
             stored: Duration::ZERO,
             vetting: None,
@@ -2438,6 +2442,7 @@ impl Playback {
         start: Start,
         cx: &mut Context<Self>,
     ) -> bool {
+        let reloading = std::mem::take(&mut self.reloading);
         let id = match self.check_load(track, cx) {
             Ok(id) => id,
             Err(rejection) => {
@@ -2472,7 +2477,9 @@ impl Playback {
         if self.awaits_details(track, cx) {
             // what played before stops, so the one picked is the one paused or played
             self.halt();
-            self.take_up_occurrence(track, cx);
+            if !reloading {
+                self.take_up_occurrence(track, cx);
+            }
             self.track = Some(track.clone());
             self.load = None;
             // the load was asked to play, so the answer plays it whatever played before
@@ -2502,7 +2509,9 @@ impl Playback {
         self.deferred_advance = None;
         self.deferred_open = None;
         self.play_request = None;
-        self.take_up_occurrence(track, cx);
+        if !reloading {
+            self.take_up_occurrence(track, cx);
+        }
         self.track = Some(track.clone());
         self.state = PlaybackState::Loading;
         self.position = at;
@@ -5549,15 +5558,11 @@ impl Playback {
     /// Loads the track already taken up again, as `load_from` does, keeping the occurrence it
     /// plays as: the queue's cursor may since sit on another copy of it, after a skip refused
     /// before it loaded, or on the same entry renamed by a queue edit. That holds for a reload
-    /// that waits on a lookup too, while one turned down that passed over to another song keeps
-    /// the occurrence that song was taken up as.
+    /// that waits on a lookup too, while a reload turned down that passes over to another queue
+    /// entry, another copy of the same song included, takes up that entry's own occurrence.
     fn reload(&mut self, track: &Track, at: Duration, start: Start, cx: &mut Context<Self>) {
-        let kept = self.loaded.clone();
+        self.reloading = true;
         self.load_from(track, at, start, cx);
-        let id = |track: Option<&Track>| track.and_then(|track| track.id.clone());
-        if id(self.track.as_ref()) == track.id {
-            self.loaded = kept;
-        }
     }
 
     /// Has the engine fetch the restored track and hold it paused at `resume_at`, so the first
