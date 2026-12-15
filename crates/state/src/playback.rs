@@ -2348,6 +2348,23 @@ impl Playback {
         true
     }
 
+    /// Ends the preview of `track`, if one is under way, because it cannot be loaded or played:
+    /// the listener hears why under the song's name with the Fluent `key`, and their own track
+    /// comes back before anything of normal playback changes. Returns whether a preview ended.
+    fn fail_preview(&mut self, track: &Track, key: &'static str, cx: &mut Context<Self>) -> bool {
+        if self.preview.is_none() {
+            return false;
+        }
+        log::warn!("playback: the previewed song cannot play ({key})");
+        let toast = Toast::new(Outcome::Failed, key)
+            .name(track.name.clone())
+            .target(song_target(track));
+        Toasts::post(toast, cx);
+        self.play_request = None;
+        self.end_preview(End::Failed, cx);
+        true
+    }
+
     /// The engine a track id belongs to: local files have their own, and so do the songs of an
     /// outside service, whose engine takes only that service's songs.
     fn engine_for(&self, id: &TrackId) -> Option<&dyn Player> {
@@ -2636,6 +2653,12 @@ impl Playback {
         start: Start,
         cx: &mut Context<Self>,
     ) {
+        // a preview turned down says why as a pick turned down would, and the listener's own
+        // track comes back before anything of the queue's playback is touched
+        if self.preview.is_some() {
+            self.reject_start_load(track, rejection, cx);
+            return self.end_preview(End::Failed, cx);
+        }
         match rejection {
             LoadRejection::NoId => self.failed(format!("{} has no track id", track.name), cx),
             LoadRejection::Refused(refusal) => self.apply_refusal(refusal, cx),
@@ -2840,6 +2863,8 @@ impl Playback {
                     return this.hold(at, cx);
                 }
                 let Some(engine) = this.engine_for(&id) else {
+                    // nothing can play a preview whose engine went while it waited
+                    this.fail_preview(&track, "toast-track-unplayable", cx);
                     return;
                 };
                 // a preview plays alone, so nothing of the queue is lined up behind it
@@ -2855,6 +2880,11 @@ impl Playback {
                 }
                 match engine.load(&id, at, seamless) {
                     Ok(request) => this.play_request = Some(request),
+                    // no request was taken, so no later event ends the preview
+                    Err(error) if this.preview.is_some() => {
+                        log::warn!("playback: cannot load the previewed song: {error:#}");
+                        this.fail_preview(&track, "toast-track-unplayable", cx);
+                    }
                     Err(error) => {
                         // counted as given up on, as a failure the engine reports later is, so a
                         // listen together session holds for the song rather than follow it
@@ -7906,6 +7936,11 @@ impl Playback {
         start: Start,
         cx: &mut Context<Self>,
     ) {
+        // a preview is never the queue's to move on from: it ends, and the listener's own track
+        // comes back
+        if self.fail_preview(track, key, cx) {
+            return;
+        }
         log::warn!("playback: passing over a track ({key})");
         if let Some(id) = self.failed_toast.take() {
             Toasts::close(id, cx);
