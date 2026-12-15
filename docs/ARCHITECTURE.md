@@ -26,7 +26,9 @@ these checks. Songs you choose yourself always bypass the filter.
 ## Playlists and library
 
 Musicat playlists can mix YouTube Music and SoundCloud songs. Saving the queue keeps
-the current song and upcoming choices in order, skipping suggestions and duplicates.
+the current song and upcoming choices in order, skipping local files, stations and
+upcoming suggestions. Musicat playlists keep the first copy of each song.
+YouTube Music playlists allow repeats.
 If edits conflict, Desktop refreshes the playlist so you can review it and retry.
 
 You can like songs, save albums and follow artists from YouTube Music. Saving a song sends Musicat

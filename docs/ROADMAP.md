@@ -7,8 +7,9 @@ profile and an installed build. Record the build and any failures.
 
 - **Sign-in.** Sign in through the browser. Restart and check that your account reopens.
 - **Search.** Search for an artist, filter by song and play a result without a Google account.
-- **Playlists.** Import a public SoundCloud set and check the song order. Save your queue
-  and check on a second device that suggestions and duplicates were skipped.
+- **Playlists.** Import a public SoundCloud set and check the song order. Save a queue
+  with a repeated song. Check that a Musicat playlist keeps one copy and a YouTube
+  Music playlist keeps both. Neither should include upcoming suggestions.
 - **Library.** Like a song, save an album and follow an artist. Check all three on another device.
 - **Offline playback.** Download a playlist, edit it and let downloads finish. Clear the
   playback cache and play the updated playlist offline.

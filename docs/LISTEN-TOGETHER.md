@@ -42,8 +42,8 @@ and check that both devices keep the other. Disconnect one device briefly, recon
 then leave and check that its own queue returns.
 
 For a [local test](ARCHITECTURE.md#local-development), use a debug build and a test
-account. Only debug builds honor `MUSICAT_LISTEN_TOGETHER_URL`. Use it only with the
-trusted destination for that test environment.
+account. Leave `MUSICAT_LISTEN_TOGETHER_URL` unset so Desktop connects to the
+session service for that account.
 
 See the [session controls](../crates/state/src/listening/mod.rs) and
 [queue reconciliation](../crates/state/src/listening/mirror.rs).

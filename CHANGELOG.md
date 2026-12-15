@@ -29,7 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Use Musicat in Traditional Chinese, picked automatically on matching systems.
 - Close a running Musicat from the command line with `quit`, which saves your queue and settings just like Quit in the app.
 - Settings → General → About shows the commit an installed Musicat build was made from beside its version, so two builds of the same version can be told apart.
-- Save the current song and upcoming tracks as a playlist. Musicat skips suggestions and duplicates.
+- Save the current song and upcoming choices as a Musicat playlist, skipping local files, stations and duplicates.
 - Each account keeps its own queue on this computer. Sign back in to resume with the songs you can still play.
 - Open Settings → Account → Manage account to change your email, password or sign-in methods in the browser.
 - When a song cannot be played, the message offers Find another version, which searches for the song so you can pick another recording.
@@ -118,7 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - For local music, choose whether Discord status can look up covers online or upload them for public display.
 - The window, taskbar, tray and system media controls say Musicat, and so do the app's messages.
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
-- Musicat retired invite codes, song uploads and the old shared library.
+- Musicat retired account invitation codes, song uploads and the old shared library.
 - Accounts, playlists, history and downloads from earlier previews do not carry over.
 - Throttle inactive window moved out of Settings into settings.json, where `battery_saver` now takes a frame rate, such as `"battery_saver": 30`.
 - Clearing the search in a song list scrolls back to the song you picked.
