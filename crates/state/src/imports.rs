@@ -2460,6 +2460,15 @@ fn ended_outcome(job: &Job) -> Outcome {
     match (job.phase, job.completeness) {
         (Phase::Failed, _) => Outcome::Failed,
         (Phase::Stopped, _) => Outcome::Info,
+        // a file's rows that could not be brought in are no part of the list left unread: the
+        // card named them before the import began
+        (
+            _,
+            Completeness::Partial {
+                why: Shortfall::Rows { .. },
+                ..
+            },
+        ) if counts.full == 0 => Outcome::Info,
         (_, Completeness::Partial { .. }) => Outcome::Warning,
         _ if counts.full > 0 => Outcome::Warning,
         _ if review::left_out(&counts) > 0 => Outcome::Info,
@@ -2489,6 +2498,28 @@ fn ended_toast(job: &Job) -> Toast {
         (Phase::Stopped, _) => Toast::new(outcome, "toast-import-stopped")
             .count(counts.written as usize)
             .note("toast-import-stopped-note"),
+        // a file read whole but for rows that could not be brought in is imported as its card
+        // said: the count is of the file's songs, and its rows that could not be read and those
+        // that point to a file on the computer are named apart, as the card names them
+        (
+            _,
+            Completeness::Partial {
+                why: Shortfall::Rows { unreadable, local },
+                ..
+            },
+        ) => {
+            let title = match job.refresh {
+                true => "toast-import-updated",
+                false => "toast-import-done",
+            };
+            Toast::new(outcome, title)
+                .count(added as usize)
+                .number("total", songs.saturating_sub(carried) as usize)
+                .number("unreadable", unreadable as usize)
+                .number("local", local as usize)
+                .number("full", counts.full as usize)
+                .note("toast-import-rows-note")
+        }
         // a partial read is never presented as complete, even when the playlist also filled
         // rows of a file that could not be read are no songs, so the count stays the file's
         // songs, and the rows are named apart
@@ -2566,6 +2597,9 @@ fn ended_toast(job: &Job) -> Toast {
                 .note(note)
         }
     };
+    // every ending names the list's repeats, kept once, so no difference from the list's
+    // length goes unexplained
+    let toast = toast.number("repeats", counts.repeats as usize);
     // anything short of done stays on screen until the listener has seen it
     let toast = match outcome {
         Outcome::Done => toast,
@@ -2970,6 +3004,75 @@ mod tests {
         // a whole read that filled the playlist still says it is full
         update.completeness = Completeness::Whole;
         assert_eq!(ended_toast(&update).key.as_ref(), "toast-import-full");
+    }
+
+    /// The note of `toast` in English, as the toast strip would draw it.
+    fn note_text(toast: &Toast) -> String {
+        let mut args = i18n::FluentArgs::new();
+        if let Some(count) = toast.count {
+            args.set("count", count);
+        }
+        for (name, value) in &toast.numbers {
+            args.set(*name, *value);
+        }
+        i18n::lookup(toast.note.as_deref().unwrap_or_default(), Some(&args)).to_string()
+    }
+
+    #[test]
+    fn a_file_whose_every_readable_song_went_in_is_imported_as_its_card_said() {
+        let mut ended = job(1, "one");
+        ended.created = true;
+        ended.phase = Phase::NeedsAttention;
+        ended.completeness = Completeness::Partial {
+            read: 1,
+            expected: Some(3),
+            why: music::import::Shortfall::Rows {
+                unreadable: 1,
+                local: 1,
+            },
+        };
+        ended.counts.entries = 1;
+        ended.counts.wanted = 1;
+        ended.counts.written = 1;
+        let toast = ended_toast(&ended);
+        assert_eq!(toast.outcome, Outcome::Info);
+        assert_eq!(toast.key.as_ref(), "toast-import-done");
+        assert_eq!(
+            note_text(&toast),
+            "1 of 1 song added · 1 row couldn't be read · 1 points to a file on this computer"
+        );
+    }
+
+    #[test]
+    fn every_ending_names_the_repeats_kept_once() {
+        let mut ended = job(1, "one");
+        ended.created = true;
+        ended.phase = Phase::Done;
+        ended.completeness = Completeness::Whole;
+        ended.counts.entries = 182;
+        ended.counts.repeats = 3;
+        ended.counts.wanted = 179;
+        ended.counts.written = 179;
+        assert_eq!(
+            note_text(&ended_toast(&ended)),
+            "179 songs added · 3 repeats kept once"
+        );
+        // an update that found nothing new still says why the playlist is shorter than the list
+        ended.refresh = true;
+        ended.counts.carried = 179;
+        assert_eq!(
+            note_text(&ended_toast(&ended)),
+            "No new songs to add · 3 repeats kept once"
+        );
+        // and a read cut short says it too
+        ended.refresh = false;
+        ended.counts.carried = 0;
+        ended.completeness =
+            plan::completeness(None, 182, Some(music::import::Shortfall::PageFailed));
+        assert_eq!(
+            note_text(&ended_toast(&ended)),
+            "179 songs added · 3 repeats kept once · Musicat reached only part of the list"
+        );
     }
 
     #[test]

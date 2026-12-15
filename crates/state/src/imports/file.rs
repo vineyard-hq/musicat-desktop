@@ -144,7 +144,7 @@ pub(super) fn read(path: &Path) -> Result<Chosen, Problem> {
         _ => Completeness::Partial {
             read: rows,
             expected: Some(rows + left_out),
-            why: Shortfall::Unreadable,
+            why: Shortfall::Rows { unreadable, local },
         },
     };
     Ok(Chosen {

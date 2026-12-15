@@ -180,8 +180,12 @@ pub enum Shortfall {
     PageFailed,
     /// A page came back in a shape the reader does not know.
     Changed,
-    /// Some rows of a file could not be read.
+    /// Some rows of a file could not be read. Imports recorded before [`Shortfall::Rows`] say
+    /// this.
     Unreadable,
+    /// Some rows of a file could not be brought in: `unreadable` rows could not be read, and
+    /// `local` ones point to a file on the computer. Every other row was read.
+    Rows { unreadable: u32, local: u32 },
 }
 
 impl SourceKind {

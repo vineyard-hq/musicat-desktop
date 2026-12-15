@@ -300,7 +300,7 @@ toast-playback-sync-continue = Continue on this device
 
 toast-import-started = Importing { $name }
 toast-import-keep-listening = You can keep listening
-toast-import-queued = { $name } will import after the one under way
+toast-import-queued = { $name } is waiting for another import to finish
 toast-import-not-started = Couldn't start the import
 toast-import-done = Playlist imported
 toast-import-added = { $count ->
@@ -310,36 +310,93 @@ toast-import-added = { $count ->
 toast-import-added-repeats = { $count ->
     [one] { $count } song added
    *[other] { $count } songs added
-} · { $repeats ->
-    [one] { $repeats } repeat kept once
-   *[other] { $repeats } repeats kept once
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
 }
-toast-import-some = { $count } of { $total } songs added
-toast-import-some-repeats = { $count } of { $total } songs added · { $repeats ->
-    [one] { $repeats } repeat kept once
-   *[other] { $repeats } repeats kept once
+toast-import-some = { $count } of { $total ->
+    [one] { $total } song added
+   *[other] { $total } songs added
+}
+toast-import-some-repeats = { $count } of { $total ->
+    [one] { $total } song added
+   *[other] { $total } songs added
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
 }
 toast-import-partial = Playlist partly imported
-toast-import-partial-note = { $count } of { $total } songs added
-toast-import-partial-repeats-note = { $count } of { $total } songs added · { $repeats ->
-    [one] { $repeats } repeat kept once
-   *[other] { $repeats } repeats kept once
+toast-import-partial-note = { $count } of { $total ->
+    [one] { $total } song added
+   *[other] { $total } songs added
 }
-toast-import-unreadable-note = { $count } of { $total } songs added · { $unreadable ->
+toast-import-partial-repeats-note = { $count } of { $total ->
+    [one] { $total } song added
+   *[other] { $total } songs added
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
+}
+toast-import-unreadable-note = { $count } of { $total ->
+    [one] { $total } song added
+   *[other] { $total } songs added
+} · { $unreadable ->
     [one] 1 row couldn't be read
    *[other] { $unreadable } rows couldn't be read
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
+}
+toast-import-rows-note = { $count } of { $total ->
+    [one] { $total } song added
+   *[other] { $total } songs added
+}{ $unreadable ->
+    [0] {""}
+    [one] { " · " }1 row couldn't be read
+   *[other] { " · " }{ $unreadable } rows couldn't be read
+}{ $local ->
+    [0] {""}
+    [one] { " · " }1 points to a file on this computer
+   *[other] { " · " }{ $local } point to files on this computer
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
+}{ $full ->
+    [0] {""}
+    [one] { " · " }1 didn't fit
+   *[other] { " · " }{ $full } didn't fit
 }
 toast-import-partial-cut = { $count ->
     [one] 1 song added
    *[other] { $count } songs added
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
 } · Musicat reached only part of the list
-toast-import-partial-full-note = { $count } of { $total } songs added · { $full ->
+toast-import-partial-full-note = { $count } of { $total ->
+    [one] { $total } song added
+   *[other] { $total } songs added
+} · { $full ->
     [one] 1 didn't fit
    *[other] { $full } didn't fit
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
 }
 toast-import-partial-full-cut = { $count ->
     [one] 1 song added
    *[other] { $count } songs added
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
 } · Musicat reached only part of the list. { $full ->
     [one] 1 song didn't fit. Make room, then add it under Not added yet
    *[other] { $full } songs didn't fit. Make room, then add them under Not added yet
@@ -349,10 +406,18 @@ toast-import-updated-added = { $count ->
     [0] No new songs to add
     [one] { $count } new song added
    *[other] { $count } new songs added
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
 }
-toast-import-updated-some = { $total ->
-    [one] { $count } of { $total } new song added
-   *[other] { $count } of { $total } new songs added
+toast-import-updated-some = { $count } of { $total ->
+    [one] { $total } new song added
+   *[other] { $total } new songs added
+}{ $repeats ->
+    [0] {""}
+    [one] { " · " }1 repeat kept once
+   *[other] { " · " }{ $repeats } repeats kept once
 }
 toast-import-stopped = Import stopped
 toast-import-stopped-note = { $count ->
