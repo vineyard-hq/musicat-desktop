@@ -247,13 +247,16 @@ impl AppleMusic {
                 None
             }
         };
+        // a refusal to hand out the replacement token is waited out like any other
+        let mut renewal = None;
         if let Some(Err((rows, RetrieveError::Changed))) = &full
             && rows.is_empty()
         {
             // the token may have been withdrawn before it ran out, so it is read once more
             self.forget_token();
-            if let Ok(token) = self.token(script.as_deref(), stop).await {
-                full = Some(self.full(source, &token, stop).await);
+            match self.token(script.as_deref(), stop).await {
+                Ok(token) => full = Some(self.full(source, &token, stop).await),
+                Err(error) => renewal = Some(error),
             }
         }
         let expected_from_page = page.as_ref().and_then(|page| page.total);
@@ -286,8 +289,9 @@ impl AppleMusic {
             (full, Some(page)) => {
                 // a throttled catalog, or its throttled token, is waited out unless the page
                 // holds the whole list anyway
-                let refused = match &full {
-                    Some(Err((_, error))) => Some(*error),
+                let refused = match (&full, renewal) {
+                    (_, Some(limited @ RetrieveError::RateLimited { .. })) => Some(limited),
+                    (Some(Err((_, error))), _) => Some(*error),
                     _ => token.as_ref().err().copied(),
                 };
                 let (read, why) = match full {
@@ -589,6 +593,39 @@ mod tests {
 
         // a later page that is throttled, while the public page lists 3 of 4: waited out
         let apple = reading(|| head(NEXT), |_| reply(429, ""), asked());
+        let read = apple
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .err();
+        assert!(
+            matches!(read, Some(RetrieveError::RateLimited { .. })),
+            "{read:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_replacement_token_is_waited_out() {
+        // the cached token is turned away, and the request for another is throttled, while the
+        // public page lists 3 of 4
+        let scripts = Arc::new(Mutex::new(0));
+        let apple = AppleMusic {
+            http: Http::fake(move |request| {
+                let url = request.url.as_str();
+                if url.starts_with(SITE) && url.ends_with(".js") {
+                    let mut asked = scripts.lock().unwrap();
+                    *asked += 1;
+                    return match *asked {
+                        1 => reply(200, &fixture("script.js")),
+                        _ => reply(429, ""),
+                    };
+                }
+                if url.starts_with(SITE) {
+                    return reply(200, &fixture("page_playlist.html"));
+                }
+                reply(401, "")
+            }),
+            token: Mutex::new(None),
+        };
         let read = apple
             .retrieve(&playlist(), &AtomicBool::new(false))
             .await
