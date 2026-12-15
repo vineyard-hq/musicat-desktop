@@ -179,9 +179,6 @@ impl RenderOnce for ImportReview {
             exit,
             end,
         } = self;
-        if entries.is_empty() && unavailable == 0 && repeats == 0 {
-            return div().into_any_element();
-        }
         let theme = *cx.theme();
         let overrides = std::mem::take(base.style());
         let named = |child: &'static str| ElementId::NamedChild(Arc::new(id.clone()), child.into());
@@ -229,7 +226,19 @@ impl RenderOnce for ImportReview {
                     .clone()
             })
             .collect();
-        hand_on(&named("held"), &entries, &finds, &rows_held, window, cx);
+        hand_on(
+            &named("held"),
+            &entries,
+            &finds,
+            &rows_held,
+            exit.as_ref(),
+            window,
+            cx,
+        );
+        // with nothing to say the section draws nothing, once it has handed the focus on
+        if entries.is_empty() && unavailable == 0 && repeats == 0 {
+            return div().into_any_element();
+        }
         let heading_focus = window
             .use_keyed_state(named("heading-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -438,13 +447,15 @@ fn around(back: bool, on_list: bool) -> Around {
 }
 
 /// Moves the focus on to the row that took the place of the row holding it, once that row was
-/// accepted or skipped and left, so the keyboard carries on from where it was. Notes which row
-/// holds the focus now for the next frame.
+/// accepted or skipped and left, so the keyboard carries on from where it was. With no row left
+/// to take its place, only notes, the focus goes to the page's `exit`, its song list. Notes which
+/// row holds the focus now for the next frame.
 fn hand_on(
     key: &ElementId,
     entries: &[ReviewEntry],
     finds: &[FocusHandle],
     rows: &[FocusHandle],
+    exit: Option<&FocusHandle>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -456,16 +467,39 @@ fn hand_on(
         .map(|place| (entries[place].id, place));
     if let Some((gone, place)) = was
         && entries.iter().all(|entry| entry.id != gone)
-        && let Some(next) = finds.get(place.min(finds.len().saturating_sub(1))).cloned()
     {
-        window.on_next_frame(move |window, cx| window.focus(&next, cx));
+        let next = match successor(place, finds.len()) {
+            Some(next) => finds.get(next).cloned(),
+            None => exit.cloned(),
+        };
+        if let Some(next) = next {
+            window.on_next_frame(move |window, cx| window.focus(&next, cx));
+        }
     }
     held.update(cx, |held, _| held.0 = now);
+}
+
+/// The row, by its place among the `left` rows still there, that takes the focus from the row at
+/// `place` once that one left: the row now standing there, or the last row when it was the last.
+/// None once no row is left.
+fn successor(place: usize, left: usize) -> Option<usize> {
+    left.checked_sub(1).map(|last| place.min(last))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_focus_moves_to_the_row_taking_the_place_of_the_one_that_left() {
+        assert_eq!(successor(0, 2), Some(0));
+        assert_eq!(successor(2, 2), Some(1));
+    }
+
+    #[test]
+    fn with_no_row_left_the_focus_leaves_the_section() {
+        assert_eq!(successor(0, 0), None);
+    }
 
     #[test]
     fn a_step_between_controls_stays_in_the_section() {
