@@ -337,8 +337,13 @@ impl LibraryView {
             Awaited::Open => {
                 self.awaited = None;
                 let opened = SharedString::from(playlist.text());
-                // the router may ask this page to redraw, so it moves after this update
-                cx.defer(move |cx| navigate(Destination::Playlist(opened), cx));
+                // the router may ask this page to redraw, so it moves after this update, and
+                // only while the listener is still on the page that asked for the playlist
+                cx.defer(move |cx| {
+                    if awaits_on(&router::trail(cx).read(cx).current()) {
+                        navigate(Destination::Playlist(opened), cx);
+                    }
+                });
             }
         }
     }
@@ -435,6 +440,15 @@ impl LibraryView {
             this.rebuild(cx);
             this.open_awaited(cx);
             cx.notify();
+        })
+        .detach();
+        // a playlist awaited from the Playlists page is let go once the listener goes elsewhere,
+        // so its arrival never pulls them back
+        cx.subscribe(&router::trail(cx), |this, _, event, _| {
+            let router::NavigationEvent::Moved(destination) = event;
+            if !awaits_on(destination) {
+                this.awaited = None;
+            }
         })
         .detach();
         // The Downloaded filter follows downloads as they land, and not each redraw of their
@@ -1979,6 +1993,12 @@ pub(super) fn playing_row<'a>(
     Playing::One(row)
 }
 
+/// Whether a playlist pressed while it was still arriving may open on its own at `destination`:
+/// only on the Playlists page it was pressed on.
+fn awaits_on(destination: &Destination) -> bool {
+    *destination == Destination::Library(LibraryTab::Playlists)
+}
+
 /// Where the scroll stands once a band `height` tall at `top` is in a view `view` tall that
 /// stands at `shown`: where it was while the band is in view already, and otherwise just far
 /// enough, with the band's top winning in a view too short for all of it.
@@ -2025,6 +2045,14 @@ fn deck_heights(rows: &[DeckRow], tile: Pixels, heading: Pixels) -> Vec<Pixels> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_awaited_playlist_opens_only_on_the_playlists_page() {
+        assert!(awaits_on(&Destination::Library(LibraryTab::Playlists)));
+        assert!(!awaits_on(&Destination::Library(LibraryTab::Albums)));
+        assert!(!awaits_on(&Destination::Search));
+        assert!(!awaits_on(&Destination::Home));
+    }
 
     #[test]
     fn a_tile_in_view_keeps_the_scroll_where_it_is() {
