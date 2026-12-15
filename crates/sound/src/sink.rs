@@ -390,20 +390,14 @@ impl Paced {
     }
 
     pub fn play(&mut self) -> Result<(), Gone> {
-        self.play_quietly().map_err(|_| self.disconnected())
-    }
-
-    /// `play`, leaving the engine untold when the output is gone, for a caller that has to
-    /// settle what was heard before it reports the loss.
-    pub fn play_quietly(&mut self) -> Result<(), Gone> {
         if self.output.failed() {
-            return Err(Gone);
+            return Err(self.disconnected());
         }
         self.queue.draining = false;
         self.output.play();
         // a stream that paused on a device the system no longer plays on retires as it wakes
         if self.output.failed() {
-            return Err(Gone);
+            return Err(self.disconnected());
         }
         Ok(())
     }
@@ -441,14 +435,8 @@ impl Paced {
     /// some audio back until more is written or `flush` lets it out, so that is not always the
     /// packet's length.
     pub fn write(&mut self, packet: Packet) -> Result<usize, Gone> {
-        self.write_quietly(packet).map_err(|_| self.disconnected())
-    }
-
-    /// `write`, leaving the engine untold when the output is gone, for a caller that has to
-    /// settle what was heard before it reports the loss.
-    pub fn write_quietly(&mut self, packet: Packet) -> Result<usize, Gone> {
         if self.output.failed() {
-            return Err(Gone);
+            return Err(self.disconnected());
         }
         Ok(self.queue.write(packet))
     }
@@ -501,9 +489,9 @@ impl Paced {
     /// opened again in place on the same device with the same cue, volume, equalizer and
     /// analysers, playing when `play` is set and paused otherwise, and every other stream follows
     /// as `follow_rate` has it. When the same device will not open exclusively again, or the new
-    /// stream fails as it starts, this fails without telling the engine, so the caller can settle
-    /// what was heard first and then report the output gone, whose rebuild picks whatever plays
-    /// instead. The engine hears the new stream only once it has started.
+    /// stream is already lost once it is asked to play, this fails without telling the engine,
+    /// and the caller reports the output gone, whose rebuild picks whatever plays instead. It
+    /// never waits for the device to start: a start that fails later is an ordinary loss.
     pub fn reopen_at(self, rate: u32, play: bool) -> Result<Self, Gone> {
         if !self.output.retire_for_rate(rate, &self.changed) {
             self.follow_rate(rate);
@@ -523,13 +511,12 @@ impl Paced {
         })?;
         log::info!("sink: reopened the output at {} Hz", output.rate());
         let mut reopened = Self::on(output, cue, changed);
-        // an exclusive device starts on its own thread, which reports a start that fails only
-        // after `play` has returned, so the start is waited for while the caller still owns it
-        if play && (reopened.play_quietly().is_err() || !reopened.output.await_start()) {
-            return Err(Gone);
+        if play {
+            reopened.queue.draining = false;
+            reopened.output.play();
         }
-        // A stream lost before this is the caller's to report, after what was heard is settled.
-        // Once the engine listens, a loss reaches it the ordinary way.
+        // a stream lost before the engine listens is the caller's to report, one lost after it
+        // reaches the engine the ordinary way, and never both
         match reopened.output.listen_if_live(reopened.changed.clone()) {
             true => Ok(reopened),
             false => Err(Gone),

@@ -2795,10 +2795,15 @@ impl Playback {
     }
 
     /// Drops everything queued after the current track, and takes back the track the engine
-    /// lined up to join behind it, so a cleared queue never starts it.
+    /// lined up to join behind it when that is no longer the one that comes next, so a cleared
+    /// queue never starts it. A suggestion the queue keeps stays lined up.
     pub fn clear_upcoming(&mut self, cx: &mut Context<Self>) {
+        let next = |queue: &Queue| queue.upcoming().next().and_then(|track| track.id.clone());
+        let before = next(self.queue.read(cx));
         self.queue.update(cx, |queue, cx| queue.clear_upcoming(cx));
-        self.unline();
+        if next(self.queue.read(cx)) != before {
+            self.unline();
+        }
     }
 
     /// Puts tracks into the queue at `placement` without a word, or starts playing them when
