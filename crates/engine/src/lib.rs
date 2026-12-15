@@ -189,6 +189,12 @@ pub trait Fetch: Send + Sync + 'static {
         None
     }
 
+    /// Whether [`interrupter`](Self::interrupter) hands back a handle for this fetch's tracks,
+    /// which lets a newer seek interrupt an older one. A fetch that gives one answers true.
+    fn interrupts(&self) -> bool {
+        false
+    }
+
     /// Opens a decoder placed at `at`. `None` means the track cannot be played, which the
     /// engine reports as unavailable.
     fn open(&self, id: &TrackId, loaded: &Self::Loaded, at: Duration) -> Option<Decoded>;
@@ -246,6 +252,7 @@ pub fn start<F: Fetch>(
     };
     let variants = fetch.variants();
     let any_cached_quality = fetch.any_cached_quality();
+    let interrupts = fetch.interrupts();
     let spawned = std::thread::Builder::new()
         .name(format!("{name}-playback"))
         .spawn(move || run(fetch, config, command_rx, events, engine_spectrum));
@@ -263,6 +270,7 @@ pub fn start<F: Fetch>(
             kept_variant,
             variants,
             any_cached_quality,
+            interrupts,
         }),
         Box::new(Events(event_rx)),
     )
@@ -379,6 +387,8 @@ struct Handle {
     /// Every variant a cached copy may be kept under, as [`Fetch::variants`] named them.
     variants: Vec<String>,
     any_cached_quality: bool,
+    /// Whether a seek interrupts an older one, as [`Fetch::interrupts`] said.
+    interrupts: bool,
 }
 
 impl Player for Handle {
@@ -445,6 +455,10 @@ impl Player for Handle {
 
     fn set_gain(&self, gain: f32) {
         self.commands.send(Command::Gain(gain)).ok();
+    }
+
+    fn interrupts_seeks(&self) -> bool {
+        self.interrupts
     }
 
     fn retune(&self, tuning: Tuning) -> bool {

@@ -322,6 +322,10 @@ impl Fetch for YouTube {
 
     /// Every decoder opens through [`Placed`], so a stop, seek or load interrupts a read blocked
     /// on the network, and a read that fails ends the track with its error.
+    fn interrupts(&self) -> bool {
+        true
+    }
+
     fn interrupter(&self, loaded: &Loaded) -> Option<Interrupter> {
         let (segments, reach, edit) = (loaded.segments.clone(), loaded.reach.clone(), loaded.edit);
         let placed = Placed::new("youtube", loaded.stream.clone(), move |stream, open, at| {
