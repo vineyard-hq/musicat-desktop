@@ -230,9 +230,8 @@ impl DetailView {
                 this.table
                     .update(cx, |table, cx| table.delegate_mut().set_query("", cx));
                 this.toolbar.update(cx, |toolbar, cx| toolbar.clear(cx));
-                this.filters_pending = true;
-            }
-            if this.filters_pending && !detail.read(cx).tracks().is_empty() {
+                this.restore_filters(cx);
+            } else if this.filters_pending && !detail.read(cx).tracks().is_empty() {
                 this.restore_filters(cx);
             }
             this.retune(cx);
@@ -364,10 +363,7 @@ impl DetailView {
             sliders: Sliders::default(),
             me: me.downgrade(),
         };
-        view.filters_pending = view.detail.read(cx).tracks().is_empty();
-        if !view.filters_pending {
-            view.restore_filters(cx);
-        }
+        view.restore_filters(cx);
         view
     }
 
@@ -480,6 +476,14 @@ impl DetailView {
     }
 
     fn sift(&mut self, change: FilterChange, cx: &mut Context<Self>) {
+        if matches!(change, FilterChange::Reset) && self.filters_pending {
+            // A reset includes saved axes the table cannot offer until its songs arrive.
+            self.filters_pending = false;
+            let key = self.sort_key(cx);
+            self.settings.update(cx, |settings, cx| {
+                settings.set_filters(&key, Default::default(), cx);
+            });
+        }
         self.table.filter(change, cx);
         self.persist(cx);
         cx.notify();
@@ -487,7 +491,8 @@ impl DetailView {
 
     /// Fills filter axes the storage names for the detail on show. See `LibraryView::restore`.
     fn restore_filters(&mut self, cx: &mut Context<Self>) {
-        self.filters_pending = false;
+        // Apply available filters now and look up the latest saved choices again once loaded.
+        self.filters_pending = self.detail.read(cx).tracks().is_empty();
         let key = self.sort_key(cx);
         TableMemory::of(&key).restore(&self.settings, &self.table, cx);
     }
