@@ -496,17 +496,23 @@ impl Imports {
             return;
         }
         let (database, id) = (self.database.clone(), playlist.as_str().to_owned());
-        let read = self.io.spawn_blocking(move || {
+        // a Stop the run before left unsaved would settle the new run at quit, and one on its
+        // way is let reach the disk first, so the reopening clears it
+        self.reopening(&id);
+        let saved = self.after_saves(cx);
+        let io = self.io.clone();
+        let read = move || {
             // every entry counts as decided by an older matcher, so all of them go again
             let reopened = store::reopen(&database, &scope, u32::MAX, &id)?;
             Ok(store::jobs(&database, &scope)?
                 .into_iter()
                 .filter(|job| reopened.contains(&job.id))
                 .collect())
-        });
+        };
         let scope = self.scope.clone();
         self.review.retry_task = Some(cx.spawn(async move |this, cx| {
-            let reopened = join(read).await;
+            saved.await.ok();
+            let reopened = join(io.spawn_blocking(read)).await;
             this.update(cx, |this, cx| {
                 this.review.retry_task = None;
                 this.taken_in(reopened, scope.as_deref(), cx);
