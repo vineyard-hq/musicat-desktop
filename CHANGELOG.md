@@ -69,8 +69,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
+- History, and the listening history of the service you play from, now count a song only once it has played as long as a scrobble needs, so skipped songs leave no entry.
 - Musicat opens its window sooner, loading the Korean font after it appears.
 - YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
+- Settings opens in a slightly wider, shorter dialog.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
@@ -141,6 +143,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Password fields no longer copy or cut their text to the clipboard.
 - History offers Try again when it cannot load.
 - Opening another album or playlist no longer keeps the filter text from the last one.
+- A restored queue shows right away when Musicat starts signed in, and comes back even if the first check of its songs fails.
+- Restarting partway through a long playlist keeps the whole queue, and turning shuffle off afterwards returns to the playlist's own order.
 - Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
 - `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.
 - A local scan tells you when playlist or favorite songs point to music files that are missing.
