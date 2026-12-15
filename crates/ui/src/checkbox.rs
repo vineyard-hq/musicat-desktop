@@ -197,6 +197,7 @@ impl RenderOnce for Checkbox {
                     inset: false,
                 };
                 this.track_focus(&focus)
+                    .key_context(crate::button::PRESSABLE_CONTEXT)
                     .rounded(radius)
                     .focus_visible(move |style| style.shadow(vec![ring]))
             })

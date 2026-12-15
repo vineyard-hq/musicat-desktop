@@ -29,6 +29,10 @@ const STATUS: f32 = 0.75;
 const STATUS_INSET: f32 = 0.4;
 /// How far a small button's label sits from its edge, which text set beside one lines up with.
 pub const SMALL_INSET: Pixels = px(8.);
+/// The key context of a focused control that Enter and Space press, a reachable button or a
+/// checkbox. The keymap leaves both keys unbound there, so they press the control rather than
+/// reach a shortcut such as play and pause, or the Submit of a form round it.
+pub const PRESSABLE_CONTEXT: &str = "Pressable";
 /// A regular button's side padding.
 const INSET: Pixels = px(12.);
 /// A large button's side padding.
@@ -1234,6 +1238,7 @@ impl RenderOnce for Button {
                     Some(handle) => this.track_focus(&handle),
                     None => this.focusable(),
                 }
+                .key_context(PRESSABLE_CONTEXT)
                 .tab_stop(true)
                 .focus_visible(move |style| style.shadow(rings))
             })

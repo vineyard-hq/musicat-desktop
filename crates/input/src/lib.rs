@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
     Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
     DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left, MENU_CONTEXT,
-    MoveRowDown, MoveRowUp, NextField, PageDown, PageUp, Paste, PreviousField, RedoEdit, Remove,
-    Right, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft,
-    SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette,
-    Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
+    MoveRowDown, MoveRowUp, NextField, PRESSABLE_CONTEXT, PageDown, PageUp, Paste, PreviousField,
+    RedoEdit, Remove, Right, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome,
+    SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft,
+    SelectWordRight, ShowCharacterPalette, Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft,
+    WordRight,
 };
 
 mod shortcuts;
@@ -257,6 +258,11 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, editing),
         KeyBinding::new("space", Space, editing),
         KeyBinding::new("escape", Dismiss, editing),
+        // a focused button or checkbox takes Enter and Space for itself: unbound there, the
+        // keys go on to gpui, which presses the control, and never to play and pause or to the
+        // Submit of a form round it
+        KeyBinding::new("enter", NoAction, Some(PRESSABLE_CONTEXT)),
+        KeyBinding::new("space", NoAction, Some(PRESSABLE_CONTEXT)),
         KeyBinding::new("enter", Submit, form),
         KeyBinding::new("escape", Dismiss, form),
         KeyBinding::new("tab", NextField, form),

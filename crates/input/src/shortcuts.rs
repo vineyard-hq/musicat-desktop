@@ -750,6 +750,53 @@ mod tests {
         assert!(backspace > repeat);
     }
 
+    #[gpui::test]
+    fn a_focused_button_takes_enter_and_space_from_shortcuts_and_forms(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let bound = |key: &'static str, contexts: &[&str]| {
+            let keystroke = gpui::Keystroke::parse(key).expect("a valid keystroke");
+            keymap
+                .bindings_for_input(&[keystroke], &stack(contexts))
+                .0
+                .into_iter()
+                .map(|binding| binding.action().name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        // away from any control Space plays and pauses
+        assert_eq!(
+            bound("space", &[WORKSPACE_CONTEXT]),
+            [TogglePlayback.name()]
+        );
+        // a focused button or checkbox leaves both keys unbound, for gpui to press it with, on a
+        // page, in a dialog's form and in the review of an import
+        for contexts in [
+            &[WORKSPACE_CONTEXT, ui::PRESSABLE_CONTEXT][..],
+            &[WORKSPACE_CONTEXT, ui::FORM_CONTEXT, ui::PRESSABLE_CONTEXT],
+            &[
+                WORKSPACE_CONTEXT,
+                crate::REVIEW_PAGE_CONTEXT,
+                crate::REVIEW_CONTEXT,
+                ui::PRESSABLE_CONTEXT,
+            ],
+        ] {
+            assert!(bound("space", contexts).is_empty(), "{contexts:?}");
+            assert!(bound("enter", contexts).is_empty(), "{contexts:?}");
+        }
+        // a text field in a dialog still submits it with Enter, and Escape on a button still
+        // dismisses the dialog
+        let field = [WORKSPACE_CONTEXT, ui::FORM_CONTEXT, INPUT_CONTEXT];
+        assert_eq!(bound("enter", &field), [ui::Submit.name()]);
+        assert_eq!(
+            bound(
+                "escape",
+                &[WORKSPACE_CONTEXT, ui::FORM_CONTEXT, ui::PRESSABLE_CONTEXT]
+            )
+            .first()
+            .map(String::as_str),
+            Some(ui::Dismiss.name())
+        );
+    }
+
     #[test]
     fn reassigning_saved_key_releases_other_default_unless_still_claimed() {
         let mut overrides =
