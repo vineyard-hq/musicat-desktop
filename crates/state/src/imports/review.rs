@@ -58,6 +58,32 @@ pub struct Unresolved {
     busy: bool,
 }
 
+/// Why a song is not in the playlist, which the review row says in plain words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    /// A likely song was found but not surely enough: it is the proposal.
+    Unsure,
+    /// Nothing close enough was found.
+    NoMatch,
+    /// The service it came from cannot play it anymore ("This song isn't available anymore").
+    /// Nothing is proposed for it; Find another searches by its own title and artist.
+    Unavailable,
+    /// The account would not take the song ("This song couldn't be added to the playlist").
+    Refused,
+    /// The playlist was full: the proposal is the song that did not fit.
+    Full,
+}
+
+/// How a song left out of a playlist reaches the review: as a row of its own, as one of the
+/// songs no longer available that the source named in no way a search could use, which the
+/// section only counts, or not at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Row,
+    Counted,
+    Hidden,
+}
+
 /// How putting a chosen song into the playlist went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Chosen {
@@ -83,6 +109,8 @@ pub(super) struct Review {
     /// The playlist whose page asked for its section.
     playlist: Option<ItemId>,
     entries: Vec<Unresolved>,
+    /// The songs of the playlist no longer available whose source gave no artist to look for.
+    nameless: usize,
     load_task: Option<Task<()>>,
     /// Accepts, choices and skips being saved, by entry. Dropping one stops it.
     writes: Vec<(ReviewKey, Task<()>)>,
@@ -118,8 +146,34 @@ impl Unresolved {
         &self.entry.original
     }
 
-    /// The likeliest song, or `None` when nothing came close. A song a full playlist left out
-    /// is proposed again as it was matched.
+    /// Why the song is not in the playlist.
+    pub fn left(&self) -> Left {
+        match self.entry.outcome {
+            EntryOutcome::Ambiguous => Left::Unsure,
+            EntryOutcome::Unavailable => Left::Unavailable,
+            EntryOutcome::Refused => Left::Refused,
+            EntryOutcome::Full => Left::Full,
+            _ => Left::NoMatch,
+        }
+    }
+
+    /// What Find another searches for first: the title and main artist the source gave, or
+    /// `None` when it gave no title. No request is made until the listener searches.
+    pub fn query(&self) -> Option<String> {
+        let original = &self.entry.original;
+        let title = original.title.trim();
+        if title.is_empty() {
+            return None;
+        }
+        Some(match original.primary().map(str::trim) {
+            Some(artist) if !artist.is_empty() => format!("{title} {artist}"),
+            _ => title.to_owned(),
+        })
+    }
+
+    /// The likeliest song, or `None` when nothing came close, or when the song is no longer
+    /// available or the account refused it. A song a full playlist left out is proposed again
+    /// as it was matched.
     pub fn proposal(&self) -> Option<Candidate> {
         if !matches!(
             self.entry.outcome,
@@ -174,13 +228,23 @@ impl Unresolved {
             })
     }
 
-    /// Whether an entry is one the listener still has to look at.
-    fn wanted(entry: &Entry) -> bool {
-        !entry.written
-            && matches!(
-                entry.outcome,
-                EntryOutcome::Ambiguous | EntryOutcome::Unresolved | EntryOutcome::Full
-            )
+    /// Whether an entry is one the listener still has to look at, and how. Every song that
+    /// did not land in the playlist is explained: an uncertain or unmatched one, one a full
+    /// playlist or the account turned away, and one no longer available. A song no longer
+    /// available whose source named no artist cannot be searched for, so it is only counted.
+    fn shown(entry: &Entry) -> Shown {
+        if entry.written {
+            return Shown::Hidden;
+        }
+        match entry.outcome {
+            EntryOutcome::Ambiguous
+            | EntryOutcome::Unresolved
+            | EntryOutcome::Full
+            | EntryOutcome::Refused => Shown::Row,
+            EntryOutcome::Unavailable if entry.original.primary().is_some() => Shown::Row,
+            EntryOutcome::Unavailable => Shown::Counted,
+            _ => Shown::Hidden,
+        }
     }
 
     /// The song's title, for a toast about it.
@@ -201,6 +265,7 @@ impl Imports {
         // playlist's write and the database's
         self.review.playlist = Some(playlist.clone());
         self.review.entries.clear();
+        self.review.nameless = 0;
         self.review.searches.clear();
         self.read_review(cx);
         cx.notify();
@@ -216,6 +281,20 @@ impl Imports {
         match running || self.review.playlist.as_ref() != Some(playlist) {
             true => &[],
             false => &self.review.entries,
+        }
+    }
+
+    /// How many songs of `playlist` are no longer available and were named in no way a search
+    /// could use, which the section says in one line rather than a row each. `0` whenever
+    /// [`Imports::unresolved`] is empty for the same reason.
+    pub fn unavailable_unnamed(&self, playlist: &ItemId) -> usize {
+        let running = self
+            .jobs
+            .iter()
+            .any(|job| ItemId::provider(&job.playlist) == *playlist);
+        match running || self.review.playlist.as_ref() != Some(playlist) {
+            true => 0,
+            false => self.review.nameless,
         }
     }
 
@@ -390,7 +469,7 @@ impl Imports {
     /// the quieter button beside it just opens the playlist. The toast then stays until it is
     /// dismissed.
     pub(super) fn offer_review(&self, toast: Toast, job: &Job, cx: &mut Context<Self>) -> Toast {
-        let unresolved = job.counts.unresolved + job.counts.full;
+        let unresolved = left_out(&job.counts);
         if !job.created || unresolved == 0 || matches!(job.phase, Phase::Failed | Phase::Stopped) {
             return toast;
         }
@@ -426,13 +505,17 @@ impl Imports {
         let id = playlist.as_str().to_owned();
         let read = self.io.spawn_blocking(move || {
             let Some((job, source)) = store::latest(&database, &scope, &id)? else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), 0));
             };
             let entries = store::entries(&database, &job)?;
             let job: Arc<str> = job.into();
-            Ok(entries
+            let nameless = entries
+                .iter()
+                .filter(|entry| Unresolved::shown(entry) == Shown::Counted)
+                .count();
+            let rows = entries
                 .into_iter()
-                .filter(Unresolved::wanted)
+                .filter(|entry| Unresolved::shown(entry) == Shown::Row)
                 .map(|entry| Unresolved {
                     key: ReviewKey {
                         job: job.clone(),
@@ -444,7 +527,8 @@ impl Imports {
                     search: Searched::Idle,
                     busy: false,
                 })
-                .collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            Ok((rows, nameless))
         });
         self.review.load_task = Some(cx.spawn(async move |this, cx| {
             let read = join(read).await;
@@ -454,7 +538,8 @@ impl Imports {
                     return;
                 }
                 match read {
-                    Ok(mut entries) => {
+                    Ok((mut entries, nameless)) => {
+                        this.review.nameless = nameless;
                         // a search the listener ran, and a choice on its way, stay with
                         // their entry
                         for entry in &mut entries {
@@ -502,7 +587,10 @@ impl Imports {
         entry.pick = Some(chosen.track.clone());
         entry.written = true;
         entry.doubts.clear();
-        let name = held.name();
+        // the toast names the song that went in, as the catalog titles it
+        let name = Some(chosen.track.name.to_string())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| held.name());
         let (job, playlist) = (held.key.job.to_string(), held.playlist.clone());
         let shown = playlist.clone();
         let (database, io) = (self.database.clone(), self.io.clone());
@@ -682,6 +770,13 @@ impl Imports {
     }
 }
 
+/// How many songs of a job did not land in its playlist and are the listener's to look at:
+/// uncertain or unmatched ones, ones a full playlist or the account turned away, and ones no
+/// longer available. Review is offered whenever this is more than none.
+pub(super) fn left_out(counts: &super::Counts) -> u32 {
+    counts.unresolved + counts.full + counts.refused + counts.unavailable
+}
+
 /// Marks skipped every pending entry of `job` whose recording the listener skipped in an earlier
 /// import into the same playlist, so an update of a list leaves it out again.
 pub(super) async fn keep_skips(
@@ -804,6 +899,86 @@ mod tests {
             alternatives: Vec::new(),
             matcher: None,
         }
+    }
+
+    fn left_with(outcome: EntryOutcome, artist: Option<&str>) -> Entry {
+        let mut held = entry(0, outcome, "s0");
+        held.original.title = "Yesterday".to_owned();
+        held.original.artists = artist
+            .map(music::import::Credit::primary)
+            .into_iter()
+            .collect();
+        held
+    }
+
+    fn unresolved(entry: Entry) -> Unresolved {
+        Unresolved {
+            key: ReviewKey {
+                job: "a".into(),
+                position: entry.position,
+            },
+            playlist: "playlist".to_owned(),
+            source: SourceKind::Spotify,
+            entry,
+            search: Searched::Idle,
+            busy: false,
+        }
+    }
+
+    #[test]
+    fn every_song_left_out_of_the_playlist_reaches_review_with_its_reason() {
+        let cases = [
+            (EntryOutcome::Ambiguous, Shown::Row, Left::Unsure),
+            (EntryOutcome::Unresolved, Shown::Row, Left::NoMatch),
+            (EntryOutcome::Full, Shown::Row, Left::Full),
+            (EntryOutcome::Refused, Shown::Row, Left::Refused),
+            (EntryOutcome::Unavailable, Shown::Row, Left::Unavailable),
+        ];
+        for (outcome, shown, left) in cases {
+            let held = left_with(outcome, Some("The Beatles"));
+            assert_eq!(Unresolved::shown(&held), shown, "{outcome:?}");
+            assert_eq!(unresolved(held).left(), left, "{outcome:?}");
+        }
+        // an unavailable song its source named no artist for is only counted
+        let nameless = left_with(EntryOutcome::Unavailable, None);
+        assert_eq!(Unresolved::shown(&nameless), Shown::Counted);
+        // what went in, repeats, skips and earlier songs are not the listener's to look at
+        for outcome in [
+            EntryOutcome::Confident,
+            EntryOutcome::Repeat { of: 0 },
+            EntryOutcome::Skipped,
+            EntryOutcome::Earlier,
+            EntryOutcome::Pending,
+        ] {
+            assert_eq!(
+                Unresolved::shown(&left_with(outcome, Some("A"))),
+                Shown::Hidden
+            );
+        }
+        let mut written = left_with(EntryOutcome::Refused, Some("A"));
+        written.written = true;
+        assert_eq!(Unresolved::shown(&written), Shown::Hidden);
+    }
+
+    #[test]
+    fn find_another_starts_from_the_songs_own_title_and_artist() {
+        let unavailable = unresolved(left_with(EntryOutcome::Unavailable, Some("The Beatles")));
+        assert_eq!(
+            unavailable.query().as_deref(),
+            Some("Yesterday The Beatles")
+        );
+        assert!(unavailable.proposal().is_none());
+        let untitled = unresolved(left_with(EntryOutcome::Unresolved, None));
+        assert_eq!(untitled.query().as_deref(), Some("Yesterday"));
+        let counts = super::super::Counts {
+            unresolved: 1,
+            full: 1,
+            refused: 1,
+            unavailable: 1,
+            repeats: 5,
+            ..Default::default()
+        };
+        assert_eq!(left_out(&counts), 4);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use futures::{SinkExt as _, StreamExt as _};
 use gpui::{App, AsyncApp, Context, Entity, Task, WeakEntity};
 use logic::matching::{
     Candidate, Doubt, Import, Lookup, MATCHER, Outcome as Match, Policy, Verdict,
+    held_back_by_length,
 };
 use music::features::{GuestCatalog, ListCards, Placed, PlaylistImport, SongIdentity};
 use music::import::{
@@ -39,7 +40,7 @@ use crate::{
 pub use file::{FileFacts, FileFormat};
 pub use read::Problem;
 use read::Reach;
-pub use review::{ReviewKey, Searched, Unresolved};
+pub use review::{Left, ReviewKey, Searched, Unresolved};
 
 /// How many times in a row a job may fail for a reason other than a lost connection before it
 /// gives up.
@@ -1307,11 +1308,10 @@ async fn carry(
         return stopped(job, run, &entries, this, cx).await;
     }
     let counts = Counts::of(&entries);
-    job.phase =
-        match job.completeness.is_short() || counts.refused + counts.unresolved + counts.full > 0 {
-            true => Phase::NeedsAttention,
-            false => Phase::Done,
-        };
+    job.phase = match job.completeness.is_short() || review::left_out(&counts) > 0 {
+        true => Phase::NeedsAttention,
+        false => Phase::Done,
+    };
     save_job(run, job).await?;
     publish(job, &entries, this, cx)
 }
@@ -1699,9 +1699,22 @@ fn settle(
             entry.alternatives = std::iter::once(best).chain(others).collect();
         }
         Match::NoMatch { nearest } => {
-            entry.outcome = EntryOutcome::Unresolved;
-            entry.pick = None;
-            entry.alternatives = nearest;
+            // the right song held back only for its length is proposed for review, never added
+            match held_back_by_length(&entry.original, &nearest, &Policy::default()) {
+                Some((best, doubts)) => {
+                    entry.outcome = EntryOutcome::Ambiguous;
+                    entry.pick = Some(best.track.clone());
+                    entry.doubts = doubts;
+                    entry.alternatives = std::iter::once(best.clone())
+                        .chain(nearest.into_iter().filter(|other| *other != best))
+                        .collect();
+                }
+                None => {
+                    entry.outcome = EntryOutcome::Unresolved;
+                    entry.pick = None;
+                    entry.alternatives = nearest;
+                }
+            }
         }
     }
 }
