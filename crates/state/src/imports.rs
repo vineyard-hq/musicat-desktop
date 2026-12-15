@@ -1192,7 +1192,11 @@ impl Imports {
                         this.jobs = jobs;
                         this.run(cx);
                     }
-                    Err(error) => log::warn!("imports: cannot read the saved imports: {error:#}"),
+                    Err(error) => {
+                        log::warn!("imports: cannot read the saved imports: {error:#}");
+                        // an import accepted while the read went on still runs
+                        this.run(cx);
+                    }
                 }
                 cx.notify();
             })
