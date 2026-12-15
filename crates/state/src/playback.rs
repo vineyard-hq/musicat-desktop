@@ -1319,6 +1319,10 @@ pub struct Playback {
     suggest: Option<Task<()>>,
     /// The track the engine was asked to fetch ahead, so it is asked once.
     preloaded: Option<Preloaded>,
+    /// The track the engine was last asked to line up behind the current one, until it is taken
+    /// back or a load replaces the lineup. Kept apart from `preloaded`, which a preload on hover
+    /// overwrites while the engine still holds the join.
+    lined: Option<TrackId>,
     /// When the user last skipped, for telling a burst of skips from one.
     skipped: Option<Instant>,
     /// No load goes out before this after a track failed, so a bad key cannot be hammered.
@@ -1739,6 +1743,7 @@ impl Playback {
             enqueue: None,
             suggest: None,
             preloaded: None,
+            lined: None,
             skipped: None,
             blocked_until: None,
             failures: 0,
@@ -2307,12 +2312,16 @@ impl Playback {
         let Some(engine) = self.engine_for(id) else {
             return;
         };
-        if let Err(error) = engine.preload(id, segue) {
-            self.preloaded = None;
-            log::warn!(
-                "playback: cannot preload a track: {}",
-                music::trouble::log_category(&error)
-            );
+        match engine.preload(id, segue) {
+            Ok(()) if segue => self.lined = Some(id.clone()),
+            Ok(()) => {}
+            Err(error) => {
+                self.preloaded = None;
+                log::warn!(
+                    "playback: cannot preload a track: {}",
+                    music::trouble::log_category(&error)
+                );
+            }
         }
     }
 
@@ -2502,6 +2511,7 @@ impl Playback {
         self.position = at;
         self.clock.reset(at, false);
         self.preloaded = None;
+        self.lined = None;
         self.resume_at = None;
         self.seek_in_flight = None;
         self.seek_next = None;
@@ -4693,11 +4703,11 @@ impl Playback {
     /// a change of repeat. Near the end of the current track the one that follows now is lined up
     /// in its place. A lineup that still holds is left alone, so its join stays gapless.
     fn reline(&mut self, cx: &mut Context<Self>) {
-        let Some(lined) = self.preloaded.as_ref().filter(|held| held.segue) else {
+        let Some(lined) = self.lined.as_ref() else {
             return;
         };
         let following = self.following(cx);
-        if following.as_ref().and_then(|track| track.id.as_ref()) == Some(&lined.id) {
+        if following.as_ref().and_then(|track| track.id.as_ref()) == Some(lined) {
             return;
         }
         self.unline();
@@ -5019,6 +5029,7 @@ impl Playback {
     /// follows it.
     fn unline(&mut self) {
         self.preloaded = None;
+        self.lined = None;
         if let Some(engine) = self.active_engine() {
             engine.unline();
         }
@@ -6786,6 +6797,7 @@ impl Playback {
         // both engines drop what they fetched or lined up ahead at the old ask
         if refetch {
             self.preloaded = None;
+            self.lined = None;
         }
         // the song playing is reloaded by its own engine alone
         let reload = reloads_after_retune(
@@ -6928,6 +6940,7 @@ impl Playback {
             self.play_request = None;
             self.load = None;
             self.preloaded = None;
+            self.lined = None;
             self.resume_at = (playing == Some(false)).then_some(at);
             self.resume_ready = false;
         }
@@ -6987,6 +7000,7 @@ impl Playback {
         self.task = None;
         self.engine = None;
         self.preloaded = None;
+        self.lined = None;
         self.blocked_until = None;
         // a file or an outside song playing now goes on as it was; only the account's own moves
         let ours = self.on_account();
