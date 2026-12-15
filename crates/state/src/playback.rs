@@ -2260,7 +2260,8 @@ impl Playback {
     /// Loads `track` again at `at` after a preview, held paused the way a restored session is,
     /// and plays it on when `resume` says so. The play it was is carried on, never begun again:
     /// it plays as the occurrence and play number it was `taken` up as, which the preview's own
-    /// load replaced. A track that cannot be held stays paused there until play loads it.
+    /// load replaced. A track that cannot be held stays paused there until play loads it, as
+    /// does an outside song while outside playback is off, which resuming would only pass over.
     fn put_back(
         &mut self,
         track: Track,
@@ -2269,6 +2270,11 @@ impl Playback {
         taken: Taken,
         cx: &mut Context<Self>,
     ) {
+        let resume = resume
+            && track
+                .id
+                .as_ref()
+                .is_none_or(|id| may_request(id, self.outside_allowed));
         self.halt();
         self.loaded = taken.occurrence;
         self.plays = taken.play;
