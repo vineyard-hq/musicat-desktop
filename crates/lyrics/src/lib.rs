@@ -8,6 +8,8 @@ mod japanese;
 pub mod lrc;
 mod quality;
 mod recording;
+mod selection;
+pub use selection::Selection;
 pub mod romanize;
 mod shape;
 pub mod sheet;
@@ -221,9 +223,11 @@ fn trusted_length(query: &LyricsQuery, hit: &LyricsHit) -> bool {
     (hit.duration.is_some() && !query.duration.is_zero()) || hit.trust >= TRUSTED
 }
 
+/// Only a sheet playback can actually show can displace a confirmed instrumental.
 pub fn instrumental(query: &LyricsQuery, hits: &[LyricsHit]) -> bool {
-    let matching = || hits.iter().filter(|hit| matched(query, hit));
-    matching().any(|hit| hit.instrumental) && !matching().any(|hit| !hit.lyrics.is_empty())
+    hits.iter()
+        .any(|hit| hit.instrumental && matched(query, hit))
+        && !hits.iter().any(|hit| eligible(query, hit))
 }
 
 /// Whether a hit is for the queried track at all: the same title and artist, no version label

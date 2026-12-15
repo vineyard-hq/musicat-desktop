@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Entity, Task};
 use logic::lyrics::{Gathered, PATIENCE, allowed, gather, ordered_with_romanizer, sole};
-use lyrics::LOCAL;
 use lyrics::romanize::{Romanizer, Scripts};
-use music::lyrics_wire::SOURCES;
+use lyrics::{LOCAL, Selection};
+use music::lyrics_wire::{ONLINE, SOURCES};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey, WritingSystem};
 
-use crate::sheets::{Sheets, Unsaved};
+use crate::sheets::{self, Sheets, Unsaved};
 use crate::{AppSettings, Io, Playback, Queue, QueuePosition, Session, SessionEvent, join};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +25,11 @@ pub enum LyricsState {
 }
 
 const SAVE_DELAY: Duration = Duration::from_millis(800);
+
+/// Recheck even excellent sheets on a later play so new timing and credits can reach guests.
+const EXCELLENT_RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
+/// Revisit an instrumental sooner. Any newly found lyrics wait until the next play.
+const INSTRUMENTAL_RECHECK: Duration = Duration::from_secs(15 * 60);
 
 /// How long to wait before each recheck of a track whose sole source is still looking, while
 /// its lyrics are on screen. Musicat's queue runs every five minutes, so the waits reach a
@@ -288,7 +293,7 @@ impl Lyrics {
 
         cx.background_executor().spawn(async move {
             let cached = cached.await.unwrap_or_default();
-            let providers = cached.pending(asked, &query, &enabled, false);
+            let providers = cached.pending(asked, &query, &enabled, false, 0);
             let mut hits = cached.held(&enabled);
             let all_failed = match providers.is_empty() {
                 true => false,
@@ -508,7 +513,7 @@ impl Lyrics {
             // A source that has not answered, such as one that failed last time, or an answer
             // short of the best kind, is asked again behind the held answer.
             let refresh = !found
-                .pending(self.sources(&id, cx).1, query, &shown, true)
+                .pending(self.sources(&id, cx).1, query, &shown, true, sheets::now())
                 .is_empty();
             // A refresh publishes the held answer first. Only a prepared ranking can
             // be shown separately without competing with the refresh for the same task.
@@ -847,9 +852,10 @@ impl Lyrics {
         let known = self.known();
         let store = self.store.clone();
         cx.background_executor().spawn(async move {
-            store.get(&key, &known).map(|(hits, answered)| Found {
-                hits,
-                answered,
+            store.get(&key, &known).map(|stored| Found {
+                hits: stored.hits,
+                answered: stored.answered,
+                checked: stored.checked,
                 stamp: 0,
                 shown: None,
             })
@@ -1102,6 +1108,7 @@ impl Lyrics {
         let only = sole(&self.providers, query.track.as_ref()).is_some();
         let ranking = Arc::new(self.ranking(query.clone()));
         let io = self.io.clone();
+        let now = sheets::now();
         cx.spawn(async move |this, cx| {
             let cached = match stored {
                 Some(stored) => stored.await,
@@ -1125,7 +1132,7 @@ impl Lyrics {
                 }
             }
             let cached = cached.unwrap_or_default();
-            let providers = cached.pending(asked, &query, &enabled, refresh);
+            let providers = cached.pending(asked, &query, &enabled, refresh, now);
             if providers.is_empty() {
                 this.update(cx, |this, cx| match this.finished(&id) {
                     true => {
@@ -1265,6 +1272,11 @@ impl Lyrics {
         let answered: Vec<&'static str> =
             answered.into_iter().filter(|name| *name != LOCAL).collect();
         if !answered.is_empty() {
+            // Only a reply from every core source counts as a check, so a partial one is asked
+            // again on the next play.
+            if answered.contains(&ONLINE) {
+                found.checked = sheets::now();
+            }
             found.shown = None;
             found.hits.retain(|hit| !answered.contains(&hit.source));
             if answered.iter().any(|source| SOURCES.contains(source)) {
@@ -1283,8 +1295,12 @@ impl Lyrics {
                 }
             }
             if !found.hits.is_empty() {
-                self.unsaved
-                    .push(Sheets::unsaved(key, &found.hits, &found.answered));
+                self.unsaved.push(Sheets::unsaved(
+                    key,
+                    &found.hits,
+                    &found.answered,
+                    found.checked,
+                ));
                 self.schedule_save(cx);
             }
         }
@@ -1324,6 +1340,9 @@ fn same(left: &LyricsHit, right: &LyricsHit) -> bool {
 struct Found {
     hits: Vec<LyricsHit>,
     answered: Vec<&'static str>,
+    /// When Musicat Online last answered for every core source, in seconds since the epoch, or
+    /// zero when it never has.
+    checked: u64,
     /// Given when the answer is held in memory, so a ranking made ahead is only kept with the
     /// answer it was made from.
     stamp: u64,
@@ -1333,28 +1352,39 @@ struct Found {
 }
 
 impl Found {
-    /// Sources that still need asking. Every source is asked again while nothing usable is
-    /// held, and with `refresh` also while nothing held is of the best kind, so an answer short
-    /// of it is looked for again on a later play.
+    /// Only playback rechecks complete excellent sheets and instrumentals. Other callers
+    /// can use them immediately. Never add a provider that permissions excluded.
     fn pending(
         &self,
         mut asked: Vec<Arc<dyn LyricsProvider>>,
         query: &LyricsQuery,
         enabled: &[&str],
         refresh: bool,
+        now: u64,
     ) -> Vec<Arc<dyn LyricsProvider>> {
         let held = self.held(enabled);
-        if held.iter().any(|hit| lyrics::excellent(query, hit)) {
-            // Even a partial stream can hold the best grade. Always reread the file itself.
-            asked.retain(|provider| provider.name() == LOCAL);
-            return asked;
-        }
-        let enough = match refresh {
-            true => lyrics::instrumental(query, &held),
-            false => self.usable(query, enabled),
-        };
+        let excellent = held.iter().any(|hit| lyrics::excellent(query, hit));
+        let enough = excellent
+            || match refresh {
+                true => lyrics::instrumental(query, &held),
+                false => self.usable(query, enabled),
+            };
         if enough {
-            asked.retain(|provider| !self.covers(provider));
+            let interval = match excellent {
+                true => EXCELLENT_RECHECK,
+                false => INSTRUMENTAL_RECHECK,
+            };
+            let recheck = refresh
+                && (!self.answered.contains(&ONLINE)
+                    || self.checked == 0
+                    || now
+                        .checked_sub(self.checked)
+                        .is_none_or(|age| age >= interval.as_secs()));
+            asked.retain(|provider| match provider.name() {
+                LOCAL => true,
+                ONLINE if recheck => true,
+                _ => !excellent && !self.covers(provider),
+            });
         }
         asked
     }
@@ -1507,16 +1537,32 @@ fn asks(query: &LyricsQuery, track: &Track, provider: Option<&'static str>, id: 
         }
 }
 
-/// Replace usable lyrics only with another usable sheet. In particular, an instrumental
-/// marker from a refresh must not erase words available on the next offline play.
+/// A refresh replaces only its own source, and only if it keeps the earlier sheet's quality.
+/// The initial batch of held answers has nothing to displace.
 fn merge(query: &LyricsQuery, hits: &mut Vec<LyricsHit>, mut found: Vec<LyricsHit>) {
-    found.retain(|new| {
-        !hits
-            .iter()
-            .any(|old| old.source == new.source && lyrics::eligible(query, old))
-            || lyrics::eligible(query, new)
-    });
-    hits.retain(|hit| !found.iter().any(|fresh| fresh.source == hit.source));
+    if !hits.is_empty() {
+        let sources: std::collections::HashSet<_> = found.iter().map(|hit| hit.source).collect();
+        for source in sources {
+            if !hits.iter().any(|hit| hit.source == source) {
+                continue;
+            }
+            let selection = |batch: &[LyricsHit]| {
+                Selection::of(
+                    query,
+                    batch
+                        .iter()
+                        .filter(|hit| hit.source == source)
+                        .cloned()
+                        .collect(),
+                )
+            };
+            if selection(&found).replaces(selection(hits)) {
+                hits.retain(|hit| hit.source != source);
+            } else {
+                found.retain(|hit| hit.source != source);
+            }
+        }
+    }
     hits.extend(found);
 }
 
@@ -1577,10 +1623,17 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use lyrics::LOCAL;
     use lyrics::romanize::Scripts;
-    use music::{Lyrics as Sheet, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery};
+    use music::lyrics_wire::{ONLINE, SOURCES};
+    use music::{
+        Lyrics as Sheet, LyricsHit, LyricsLane, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord,
+    };
 
     use super::{Found, Offer, Verdict, merge, reuses, same_song};
+
+    const NOW: u64 = 2_000_000_000;
+    const HOUR: u64 = 60 * 60;
 
     fn hit(source: &'static str, lyrics: Sheet) -> LyricsHit {
         LyricsHit {
@@ -1713,10 +1766,10 @@ mod tests {
         let enabled = ["Kugou"];
         assert!(
             found
-                .pending(asked.clone(), &query(), &enabled, false)
+                .pending(asked.clone(), &query(), &enabled, false, NOW)
                 .is_empty()
         );
-        assert_eq!(found.pending(asked, &query(), &enabled, true).len(), 1);
+        assert_eq!(found.pending(asked, &query(), &enabled, true, NOW).len(), 1);
     }
 
     #[test]
@@ -1727,7 +1780,10 @@ mod tests {
             ..Found::default()
         };
         let asked: Vec<Arc<dyn LyricsProvider>> = vec![Arc::new(Named("Musicat Online"))];
-        assert_eq!(found.pending(asked, &query(), &["Kugou"], false).len(), 1);
+        assert_eq!(
+            found.pending(asked, &query(), &["Kugou"], false, NOW).len(),
+            1
+        );
     }
 
     #[test]
@@ -1751,5 +1807,232 @@ mod tests {
     fn a_repeated_file_reads_its_tags_and_sidecar_again() {
         assert!(!reuses(Some(&query()), &query(), true));
         assert!(reuses(Some(&query()), &query(), false));
+    }
+
+    /// A synthetic recording of 263 seconds, so sheets can be graded against its length.
+    fn timed_query() -> LyricsQuery {
+        LyricsQuery {
+            duration: Duration::from_secs(263),
+            ..query()
+        }
+    }
+
+    /// Twelve lines of placeholder words, each word timed as a source measured it.
+    fn worded() -> Sheet {
+        let phrase = [
+            (0, 310, "alpha "),
+            (370, 820, "bravo "),
+            (910, 1430, "charlie "),
+            (1520, 2300, "delta"),
+        ];
+        let lines: Vec<LyricsLine> = (0..12)
+            .map(|index| {
+                let base = Duration::from_secs(5 + index * 20);
+                let words: Vec<LyricsWord> = phrase
+                    .iter()
+                    .map(|(start, end, text)| LyricsWord {
+                        start: base + Duration::from_millis(*start),
+                        end: base + Duration::from_millis(*end),
+                        text: (*text).to_owned(),
+                    })
+                    .collect();
+                LyricsLine {
+                    start: base,
+                    end: words.last().map(|word| word.end),
+                    text: words.iter().map(|word| word.text.as_str()).collect(),
+                    words: Some(words),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Sheet::Synced {
+            lines: lines.into(),
+        }
+    }
+
+    fn lined() -> Sheet {
+        let Sheet::Synced { lines } = worded() else {
+            unreachable!()
+        };
+        let mut lines = lines.to_vec();
+        for line in &mut lines {
+            line.words = None;
+        }
+        Sheet::Synced {
+            lines: lines.into(),
+        }
+    }
+
+    fn timed_hit(source: &'static str, lyrics: Sheet) -> LyricsHit {
+        LyricsHit {
+            duration: Some(Duration::from_secs(263)),
+            ..hit(source, lyrics)
+        }
+    }
+
+    fn marker(source: &'static str) -> LyricsHit {
+        LyricsHit {
+            instrumental: true,
+            ..timed_hit(source, lyrics::plain(""))
+        }
+    }
+
+    /// Musicat Online's answer after every core source replied, last checked at `checked`.
+    fn complete(hits: Vec<LyricsHit>, checked: u64) -> Found {
+        let mut answered = vec![ONLINE];
+        answered.extend(SOURCES.iter().copied());
+        Found {
+            hits,
+            answered,
+            checked,
+            ..Found::default()
+        }
+    }
+
+    fn asked() -> Vec<Arc<dyn LyricsProvider>> {
+        vec![
+            Arc::new(Named(LOCAL)),
+            Arc::new(Named(ONLINE)),
+            Arc::new(Named("Other")),
+        ]
+    }
+
+    fn names(providers: Vec<Arc<dyn LyricsProvider>>) -> Vec<&'static str> {
+        providers.iter().map(|provider| provider.name()).collect()
+    }
+
+    fn enabled() -> Vec<&'static str> {
+        let mut enabled = SOURCES.to_vec();
+        enabled.push("Other");
+        enabled
+    }
+
+    #[test]
+    fn a_sheet_of_the_best_kind_asks_musicat_online_again_once_stale_and_only_on_play() {
+        let best = timed_hit("Apple Music", worded());
+        assert!(lyrics::excellent(&timed_query(), &best));
+        let pending = |found: &Found, refresh| {
+            names(found.pending(asked(), &timed_query(), &enabled(), refresh, NOW))
+        };
+        let fresh = complete(vec![best.clone()], NOW - HOUR);
+        assert_eq!(pending(&fresh, true), [LOCAL]);
+        let stale = complete(vec![best.clone()], NOW - 7 * HOUR);
+        assert_eq!(pending(&stale, true), [LOCAL, ONLINE]);
+        // a lookup ahead or for another caller never rechecks
+        assert_eq!(pending(&stale, false), [LOCAL]);
+        // a stream that did not reach every core source is asked again on the next play
+        let partial = Found {
+            answered: vec!["Apple Music"],
+            ..complete(vec![best.clone()], NOW - HOUR)
+        };
+        assert_eq!(pending(&partial, true), [LOCAL, ONLINE]);
+        // a sheet stored before checks were kept, and a clock that stepped back
+        assert_eq!(
+            pending(&complete(vec![best.clone()], 0), true),
+            [LOCAL, ONLINE]
+        );
+        assert_eq!(
+            pending(&complete(vec![best], NOW + HOUR), true),
+            [LOCAL, ONLINE]
+        );
+    }
+
+    #[test]
+    fn an_instrumental_asks_musicat_online_again_after_a_quarter_hour() {
+        let pending = |checked| {
+            names(complete(vec![marker("Apple Music")], checked).pending(
+                asked(),
+                &timed_query(),
+                &enabled(),
+                true,
+                NOW,
+            ))
+        };
+        assert_eq!(pending(NOW - 5 * 60), [LOCAL, "Other"]);
+        assert_eq!(pending(NOW - 20 * 60), [LOCAL, ONLINE, "Other"]);
+        assert_eq!(pending(NOW + 60), [LOCAL, ONLINE, "Other"]);
+    }
+
+    #[test]
+    fn a_reply_cannot_replace_a_timed_sheet_with_a_lower_grade() {
+        let query = timed_query();
+        let best = timed_hit("Apple Music", worded());
+        let mut hits = vec![best.clone()];
+        merge(&query, &mut hits, vec![timed_hit("Apple Music", lined())]);
+        assert_eq!(hits, [best]);
+        let synced = timed_hit("Kugou", lined());
+        let mut hits = vec![synced.clone()];
+        merge(
+            &query,
+            &mut hits,
+            vec![timed_hit("Kugou", lyrics::plain("line"))],
+        );
+        assert_eq!(hits, [synced]);
+        // a better grade still takes its place
+        merge(&query, &mut hits, vec![timed_hit("Kugou", worded())]);
+        assert!(lyrics::excellent(&query, &hits[0]));
+    }
+
+    #[test]
+    fn a_reply_of_the_same_grade_keeps_earlier_credits_and_vocal_parts() {
+        let query = timed_query();
+        let credited = LyricsHit {
+            writers: vec!["Writer".to_owned()],
+            ..timed_hit("Kugou", lined())
+        };
+        let mut hits = vec![credited.clone()];
+        merge(&query, &mut hits, vec![timed_hit("Kugou", lined())]);
+        assert_eq!(hits, [credited]);
+
+        let Sheet::Synced { lines } = lined() else {
+            unreachable!()
+        };
+        let mut lines = lines.to_vec();
+        let start = lines[0].start;
+        lines[0].secondary.push(LyricsLane {
+            start,
+            text: "echo".to_owned(),
+            ..Default::default()
+        });
+        let layered = timed_hit(
+            "Kugou",
+            Sheet::Synced {
+                lines: lines.into(),
+            },
+        );
+        let mut hits = vec![layered.clone()];
+        merge(&query, &mut hits, vec![timed_hit("Kugou", lined())]);
+        assert_eq!(hits, [layered]);
+    }
+
+    #[test]
+    fn a_reply_cannot_drop_an_instrumental_marker_without_a_usable_sheet() {
+        let query = timed_query();
+        let mut hits = vec![marker("Kugou")];
+        let noise = timed_hit(
+            "NetEase",
+            Sheet::Synced {
+                lines: vec![
+                    LyricsLine {
+                        text: "AAAA".into(),
+                        ..Default::default()
+                    };
+                    3
+                ]
+                .into(),
+            },
+        );
+        assert!(!lyrics::eligible(&query, &noise));
+        merge(&query, &mut hits, vec![noise]);
+        assert!(lyrics::instrumental(&query, &hits));
+        merge(
+            &query,
+            &mut hits,
+            vec![timed_hit("Kugou", lyrics::plain(""))],
+        );
+        assert!(lyrics::instrumental(&query, &hits));
+        merge(&query, &mut hits, vec![timed_hit("Kugou", lined())]);
+        assert!(!lyrics::instrumental(&query, &hits));
+        assert!(hits[0].lyrics.synced());
     }
 }

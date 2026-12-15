@@ -19,14 +19,17 @@ lyric-sources.workspace = true
 lyrics.workspace = true
 music.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-stream.workspace = true
 youtube.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["signal", "test-util"] }
 
 [lints]
