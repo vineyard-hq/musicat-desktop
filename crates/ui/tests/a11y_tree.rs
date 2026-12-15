@@ -25,7 +25,8 @@
 //! The same goes for the nodes nested below a primitive's own: the named
 //! trigger of a `Popover` face, the Tab buttons of a `TabBar`, the positions of
 //! menu items, the Link and Label items of `InlineLinks`, the two Slider
-//! handles of a `RangeScrubber`, the window control and rail arrow buttons, and
+//! handles of a `RangeScrubber`, the message Label of a `Modal`, the window control and rail
+//! arrow buttons, and
 //! the sort state and focused row of a `Table`. `InfoCard`, `Fact`, `Notice`,
 //! `Vacancy` and `Kbd` return an `AnyElement` once `spoken` gives them an id,
 //! so they are manual passes too.

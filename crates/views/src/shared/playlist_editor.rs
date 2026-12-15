@@ -141,6 +141,14 @@ struct Buttons {
     cancel: FocusHandle,
     other: FocusHandle,
     apply: FocusHandle,
+    /// The import card's button that puts a chosen file away.
+    clear: FocusHandle,
+    /// The two sides of the choice of shelf, the streaming account and the local files.
+    shelves: [FocusHandle; 2],
+    /// Import a playlist file, a playlist from a folder, and a new folder.
+    offers: [FocusHandle; 3],
+    /// Choose a cover and remove it.
+    covers: [FocusHandle; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +242,10 @@ impl PlaylistEditor {
                         cancel: cx.focus_handle(),
                         other: cx.focus_handle(),
                         apply: cx.focus_handle(),
+                        clear: cx.focus_handle(),
+                        shelves: [cx.focus_handle(), cx.focus_handle()],
+                        offers: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+                        covers: [cx.focus_handle(), cx.focus_handle()],
                     },
                     focus_link: false,
                 }
@@ -652,14 +664,16 @@ impl PlaylistEditor {
     /// the name under its label, a rule, and the link field with Choose file beside it, so Tab
     /// walks from one to the next and on to the dialog's buttons in `buttons`. Enter and Escape
     /// go on to the dialog around it.
-    fn name_form(&self, buttons: Vec<FocusHandle>, cx: &App) -> Form {
+    fn name_form(&self, leading: Vec<FocusHandle>, buttons: Vec<FocusHandle>, cx: &App) -> Form {
         match self.links(cx) {
             true => Form::new("playlist-create-form")
+                .leading(leading)
                 .field(Field::new(&self.name, cx).label(t!("playlist-name-label")))
                 .child(Separator::horizontal())
                 .field(self.link_field(cx))
                 .placed(buttons),
             false => Form::new("playlist-name-form")
+                .leading(leading)
                 .field(Field::new(&self.name, cx))
                 .placed(buttons),
         }
@@ -703,7 +717,9 @@ impl PlaylistEditor {
     /// What goes under the link field of a blank streaming playlist: the card of the list the
     /// link or file names, its stand-in while it is looked up, or the reason it cannot be
     /// imported. A guest is told to sign in instead.
-    fn link_section(&self, edit: &Edit, cx: &mut Context<Self>) -> Option<Div> {
+    /// The card of what the link or the chosen file holds, and whether it offers to put a chosen
+    /// file away, a stop for Tab.
+    fn link_section(&self, edit: &Edit, cx: &mut Context<Self>) -> Option<(Div, bool)> {
         let Edit::Create { addition, shelf } = edit else {
             return None;
         };
@@ -713,13 +729,14 @@ impl PlaylistEditor {
         let theme = cx.theme();
         let session = Musicat::global(cx).session.read(cx);
         if session.guest() {
-            return Some(
+            return Some((
                 div().child(
                     Label::new(t!("playlist-import-sign-in"))
                         .text_size(theme.text(Text::Small))
                         .text_color(theme.muted_foreground),
                 ),
-            );
+                false,
+            ));
         }
         if !self.importing(cx) || Network::lost(cx) {
             return None;
@@ -732,26 +749,28 @@ impl PlaylistEditor {
         };
         let chosen = imports.read(cx).file_chosen();
         let editor = cx.entity().downgrade();
+        let clear = self.buttons.clear.clone();
+        let clears = chosen && !matches!(shown, Recognition::Reading);
         let card = match shown {
             Recognition::Reading => ImportCardLoading::new().into_any_element(),
             Recognition::Found(found) => ImportCard::new(*found)
                 // titles and artists of a list searched for may go to the enrichment catalogs
                 .when(looks_up, |card| card.looks_up())
                 .when(chosen, |card| {
-                    card.on_clear(move |_, cx| {
+                    card.on_clear(&clear, move |_, cx| {
                         editor.update(cx, |this, cx| this.clear_file(cx)).ok();
                     })
                 })
                 .into_any_element(),
             Recognition::Problem(problem) => ImportTrouble::new(problem)
                 .when(chosen, |trouble| {
-                    trouble.on_clear(move |_, cx| {
+                    trouble.on_clear(&clear, move |_, cx| {
                         editor.update(cx, |this, cx| this.clear_file(cx)).ok();
                     })
                 })
                 .into_any_element(),
         };
-        Some(div().child(card))
+        Some((div().child(card), clears))
     }
 
     /// Puts a chosen file away, which leaves the dialog making a blank playlist again.
@@ -782,14 +801,25 @@ impl PlaylistEditor {
             (SharedString::from(provider), Shelf::Streaming),
             (t!("common-local-files"), Shelf::Local),
         ];
-        let bar = TabBar::segmented(
-            "playlist-shelf",
-            options.map(|(label, option)| (option, label)),
-            chosen,
-            cx.listener(|this, option: &Shelf, _, cx| this.choose_shelf(*option, cx)),
-        )
-        .name(t!("playlist-create-shelf"))
-        .flex_none();
+        // each side is a stop for Tab, ahead of the name, as a segmented bar draws it
+        let sides = options
+            .into_iter()
+            .zip(&self.buttons.shelves)
+            .enumerate()
+            .map(|(index, ((label, option), focus))| {
+                Button::new(("playlist-shelf", index))
+                    .label(label)
+                    .small()
+                    .ghost()
+                    .reachable()
+                    .focus(focus)
+                    .selected(option == chosen)
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_shelf(option, cx)))
+            });
+        let bar = TabBar::new("playlist-shelf")
+            .items(sides)
+            .name(t!("playlist-create-shelf"))
+            .flex_none();
         // The modal sets each child in a block that would stretch the bar to its full width.
         Some(div().flex().child(bar))
     }
@@ -799,7 +829,12 @@ impl PlaylistEditor {
     /// dialog offers a choice of shelf, only while the local one is chosen. A streaming shelf
     /// whose provider files playlists into folders takes a new folder instead. The buttons take a
     /// row of their own that wraps, so a long translation never squeezes the title.
-    fn imports(&self, edit: &Edit, choosing: bool, cx: &mut Context<Self>) -> Option<Div> {
+    fn imports(
+        &self,
+        edit: &Edit,
+        choosing: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(Div, Vec<FocusHandle>)> {
         let Edit::Create { addition, shelf } = edit else {
             return None;
         };
@@ -810,46 +845,98 @@ impl PlaylistEditor {
         let session = Musicat::global(cx).session.read(cx);
         let importable = !session.local_paths().is_empty() && (!choosing || shelf.local());
         let filing = session.features_of(shelf).has::<dyn FolderEdits>();
-        let button = |id, icon, label| Button::new(id).outline().small().icon(icon).label(label);
-        let import = |id, icon, label, run: fn(&mut App)| {
-            button(id, icon, label).on_click(cx.listener(move |this, _, window, cx| {
+        let [import_file, from_folder, new_folder] = &self.buttons.offers;
+        let button = |id, icon, label, focus: &FocusHandle| {
+            Button::new(id)
+                .outline()
+                .small()
+                .reachable()
+                .focus(focus)
+                .icon(icon)
+                .label(label)
+        };
+        let import = |id, icon, label, focus: &FocusHandle, run: fn(&mut App)| {
+            button(id, icon, label, focus).on_click(cx.listener(move |this, _, window, cx| {
                 this.close(window, cx);
                 run(cx);
             }))
         };
-        let offered = match (importable, filing) {
-            (true, _) => vec![
-                import(
-                    "import-playlist",
-                    "icons/file-music.svg",
-                    t!("menu-import-playlist"),
-                    crate::shared::local::import_playlist,
-                ),
-                import(
-                    "playlist-from-folder",
-                    "icons/folder-open.svg",
-                    t!("menu-playlist-from-folder"),
-                    crate::shared::local::playlist_from_folder,
-                ),
-            ],
-            (false, true) => vec![
-                button(
-                    "create-folder",
-                    "icons/folder-plus.svg",
-                    t!("menu-new-folder"),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let edit = Edit::CreateFolder {
-                        shelf,
-                        parent: None,
-                        filing: None,
-                    };
-                    this.show(edit, window, cx);
-                })),
-            ],
+        let (offered, stops) = match (importable, filing) {
+            (true, _) => (
+                vec![
+                    import(
+                        "import-playlist",
+                        "icons/file-music.svg",
+                        t!("menu-import-playlist"),
+                        import_file,
+                        crate::shared::local::import_playlist,
+                    ),
+                    import(
+                        "playlist-from-folder",
+                        "icons/folder-open.svg",
+                        t!("menu-playlist-from-folder"),
+                        from_folder,
+                        crate::shared::local::playlist_from_folder,
+                    ),
+                ],
+                vec![import_file.clone(), from_folder.clone()],
+            ),
+            (false, true) => (
+                vec![
+                    button(
+                        "create-folder",
+                        "icons/folder-plus.svg",
+                        t!("menu-new-folder"),
+                        new_folder,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let edit = Edit::CreateFolder {
+                            shelf,
+                            parent: None,
+                            filing: None,
+                        };
+                        this.show(edit, window, cx);
+                    })),
+                ],
+                vec![new_folder.clone()],
+            ),
             (false, false) => return None,
         };
-        Some(div().flex().flex_wrap().gap_2().children(offered))
+        Some((div().flex().flex_wrap().gap_2().children(offered), stops))
+    }
+
+    /// Whether the details of `playlist` offer to choose a cover, and to remove the one it has,
+    /// when its fields are `validated`.
+    fn cover_offers(&self, playlist: &Playlist, validated: bool, cx: &App) -> (bool, bool) {
+        let session = Musicat::global(cx).session.read(cx);
+        let features = session.features_of(Shelf::of(&playlist.id));
+        let covers = offers_cover_controls(
+            playlist.owned,
+            validated,
+            features.has::<dyn ManagedPlaylistCovers>(),
+            features.has::<dyn PlaylistCovers>(),
+        );
+        let library = Musicat::global(cx).library.read(cx);
+        let current = library.playlist(&playlist.id).unwrap_or(playlist);
+        (
+            covers,
+            covers && cover_removable(&self.cover, &current.cover_origin),
+        )
+    }
+
+    /// The cover buttons of `playlist` that Tab stops on, in the order they stand.
+    fn cover_stops(&self, playlist: &Playlist, validated: bool, cx: &App) -> Vec<FocusHandle> {
+        let (covers, removable) = self.cover_offers(playlist, validated, cx);
+        let [choose, remove] = &self.buttons.covers;
+        // a cover being picked holds Choose still, and a still button is no stop
+        let choosable = covers && self.picking.is_none();
+        [
+            choosable.then(|| choose.clone()),
+            removable.then(|| remove.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn details(
@@ -860,21 +947,12 @@ impl PlaylistEditor {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = *cx.theme();
-        let covers = {
-            let session = Musicat::global(cx).session.read(cx);
-            let features = session.features_of(Shelf::of(&playlist.id));
-            offers_cover_controls(
-                playlist.owned,
-                validation.is_some(),
-                features.has::<dyn ManagedPlaylistCovers>(),
-                features.has::<dyn PlaylistCovers>(),
-            )
-        };
+        let (covers, removable) = self.cover_offers(playlist, validation.is_some(), cx);
         let library = Musicat::global(cx).library.read(cx);
         let current = library.playlist(&playlist.id).unwrap_or(playlist);
         let preview = self.preview(current);
         let origin = current.cover_origin.clone();
-        let removable = cover_removable(&self.cover, &origin);
+        let [choose_focus, remove_focus] = &self.buttons.covers;
         let form = match validation {
             Some(validation) => {
                 let name_error = match validation.name_problem {
@@ -918,7 +996,7 @@ impl PlaylistEditor {
                     )
                     .placed(buttons)
             }
-            None => self.name_form(buttons, cx),
+            None => self.name_form(Vec::new(), buttons, cx),
         };
         div()
             .flex()
@@ -949,6 +1027,8 @@ impl PlaylistEditor {
                                     Button::new("choose-playlist-cover")
                                         .outline()
                                         .small()
+                                        .reachable()
+                                        .focus(choose_focus)
                                         .icon("icons/image.svg")
                                         .label(t!("playlist-cover-choose"))
                                         .disabled(self.picking.is_some())
@@ -961,6 +1041,8 @@ impl PlaylistEditor {
                                         Button::new("remove-playlist-cover")
                                             .ghost()
                                             .small()
+                                            .reachable()
+                                            .focus(remove_focus)
                                             .icon("icons/image-off.svg")
                                             .label(t!("playlist-cover-remove"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -992,7 +1074,13 @@ impl Render for PlaylistEditor {
         let theme = *cx.theme();
         let shelves = self.shelves(&edit, cx);
         let imports = self.imports(&edit, shelves.is_some(), cx);
+        let (imports, offers) = match imports {
+            Some((imports, offers)) => (Some(imports), offers),
+            None => (None, Vec::new()),
+        };
         let link = self.link_section(&edit, cx);
+        let clears = link.as_ref().is_some_and(|(_, clears)| *clears);
+        let link = link.map(|(link, _)| link);
         let importing = self.importing(cx);
         let (found, running) = match Musicat::global(cx).imports.read(cx).recognition() {
             Some(Recognition::Found(found)) if importing && !Network::lost(cx) => {
@@ -1037,15 +1125,34 @@ impl Render for PlaylistEditor {
             theme.metrics.pad,
         );
         let blocked = invalid || (importing && found.is_none()) || opens == Some(false);
-        // Tab walks the fields, then the buttons the dialog draws and can press
+        // Tab walks the choice of shelf, the fields, then the buttons the dialog draws and can
+        // press in the order they stand: Choose file, the card's clear, the other ways to make a
+        // playlist or the cover's, and the answers
+        let leading: Vec<FocusHandle> = match shelves.is_some() {
+            true => self.buttons.shelves.to_vec(),
+            false => Vec::new(),
+        };
+        let covers = match &edit {
+            Edit::Details(playlist) => self.cover_stops(playlist, validation.is_some(), cx),
+            _ => Vec::new(),
+        };
         let buttons: Vec<FocusHandle> = [
             (links && !Network::lost(cx)).then(|| self.buttons.choose.clone()),
-            Some(self.buttons.cancel.clone()),
-            other.then(|| self.buttons.other.clone()),
-            (!blocked).then(|| self.buttons.apply.clone()),
+            clears.then(|| self.buttons.clear.clone()),
         ]
         .into_iter()
         .flatten()
+        .chain(covers)
+        .chain(offers)
+        .chain(
+            [
+                Some(self.buttons.cancel.clone()),
+                other.then(|| self.buttons.other.clone()),
+                (!blocked).then(|| self.buttons.apply.clone()),
+            ]
+            .into_iter()
+            .flatten(),
+        )
         .collect();
         let fields: Vec<FocusHandle> = match &edit {
             _ if edit.plain() => Vec::new(),
@@ -1059,7 +1166,7 @@ impl Render for PlaylistEditor {
             ],
             _ => vec![self.name.read(cx).focus_handle(cx)],
         };
-        let order = fields.into_iter().chain(buttons.clone());
+        let order = leading.iter().cloned().chain(fields).chain(buttons.clone());
 
         // the card of a pasted link comes and goes under the field, so the dialog grows down
         let grows = self.links(cx);
@@ -1075,7 +1182,7 @@ impl Render for PlaylistEditor {
                     modal.child(self.details(playlist, validation, buttons.clone(), cx))
                 }
                 _ if edit.plain() => modal,
-                _ => modal.child(self.name_form(buttons.clone(), cx)),
+                _ => modal.child(self.name_form(leading.clone(), buttons.clone(), cx)),
             })
             .when_some(link, Modal::child)
             .when_some(imports, Modal::child)
@@ -1120,12 +1227,17 @@ impl Render for PlaylistEditor {
             .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .on_submit(cx.listener(|this, _, window, cx| {
                 // Enter on another button presses that button instead
+                let buttons = &this.buttons;
                 let elsewhere = [
-                    &this.buttons.choose,
-                    &this.buttons.cancel,
-                    &this.buttons.other,
+                    &buttons.choose,
+                    &buttons.cancel,
+                    &buttons.other,
+                    &buttons.clear,
                 ]
                 .into_iter()
+                .chain(&buttons.shelves)
+                .chain(&buttons.offers)
+                .chain(&buttons.covers)
                 .any(|handle| handle.is_focused(window));
                 if !elsewhere {
                     this.apply(window, cx);

@@ -35,6 +35,8 @@ pub struct Form {
     items: Vec<Item>,
     /// Fields the caller lays out among the children, which Tab visits after the form's own.
     placed: Vec<FocusHandle>,
+    /// Controls above the form that Tab visits before its fields, see [`Form::leading`].
+    leading: Vec<FocusHandle>,
     submit: Option<Handler>,
     dismiss: Option<Handler>,
 }
@@ -54,6 +56,7 @@ impl Form {
             name: None,
             items: Vec::new(),
             placed: Vec::new(),
+            leading: Vec::new(),
             submit: None,
             dismiss: None,
         }
@@ -87,6 +90,13 @@ impl Form {
     /// Adds something that is not a field, such as a note, on a line of its own.
     pub fn child(mut self, child: impl IntoElement) -> Self {
         self.items.push(Item::Other(child.into_any_element()));
+        self
+    }
+
+    /// Adds controls the caller lays out itself above the form to the start of the order Tab
+    /// visits them in, before the fields the form lays out, such as a choice made first.
+    pub fn leading(mut self, fields: impl IntoIterator<Item = FocusHandle>) -> Self {
+        self.leading.extend(fields);
         self
     }
 
@@ -124,19 +134,20 @@ impl RenderOnce for Form {
             name,
             items,
             placed,
+            leading,
             submit,
             dismiss,
         } = self;
         let theme = cx.theme();
         let overrides = std::mem::take(base.style());
         let order: Rc<Vec<FocusHandle>> = Rc::new(
-            items
-                .iter()
-                .flat_map(|item| match item {
+            leading
+                .into_iter()
+                .chain(items.iter().flat_map(|item| match item {
                     Item::Field(field) => vec![field.focus.clone()],
                     Item::Row(fields) => fields.iter().map(|field| field.focus.clone()).collect(),
                     Item::Other(_) => Vec::new(),
-                })
+                }))
                 .chain(placed)
                 .collect(),
         );
