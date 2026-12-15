@@ -21,6 +21,11 @@ const HOME: &str = "https://soundcloud.com/";
 const API: &str = "https://api-v2.soundcloud.com/";
 const DOCUMENT_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+/// How many times in all a read is sent while SoundCloud answers that it is busy (429 or 503),
+/// the first wait when it does not say how long, and the longest wait whatever it asks.
+const BUSY_ATTEMPTS: u32 = 3;
+const BUSY_BACKOFF: Duration = Duration::from_millis(500);
+const BUSY_WAIT_CAP: Duration = Duration::from_secs(4);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// A refusal soon after a discovery is about the resource, such as a region or subscriber
 /// lock, not about the application id, which SoundCloud rotates far less often than this.
@@ -286,6 +291,8 @@ impl Client {
         Ok(String::from_utf8(data.to_vec())?)
     }
 
+    /// Reads `url` once. A media segment is not asked for again while SoundCloud is busy, since
+    /// the stream above has its own deadline and renews the playlist instead.
     async fn bytes(&self, url: Url, limit: usize) -> Result<Bytes> {
         let response = self
             .http
@@ -297,21 +304,60 @@ impl Client {
         body(response, limit).await
     }
 
+    /// Sends a GET to `url`, asking up to `attempts` times in all while SoundCloud answers that
+    /// it is busy. Only reads go through here, since asking twice must change nothing.
+    async fn read(&self, url: Url, attempts: u32) -> Result<Response> {
+        let mut attempt = 1;
+        loop {
+            let response = self
+                .http
+                .get(url.clone())
+                .timeout(REQUEST_TIMEOUT)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            let busy = matches!(
+                response.status(),
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            );
+            if !busy || attempt >= attempts {
+                return Ok(response);
+            }
+            let asked = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok());
+            let jitter = RandomState::new().hash_one(attempt) as f64 / u64::MAX as f64;
+            tokio::time::sleep(busy_wait(asked, attempt, jitter)).await;
+            attempt += 1;
+        }
+    }
+
+    /// Reads from the API, asking again briefly while SoundCloud is busy.
+    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.fetch(path, query, BUSY_ATTEMPTS).await
+    }
+
+    /// Reads from the API once, busy or not. Playback asks this way, since the stream above it
+    /// has a deadline of its own that a wait here would use up.
+    async fn get_once<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.fetch(path, query, 1).await
+    }
+
     /// Pagination and media locators can be absolute URLs. Only the API host receives
     /// application parameters. Never propagate an obsolete client id from a next_href.
-    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+    async fn fetch<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        attempts: u32,
+    ) -> Result<T> {
         let url = api_request_url(path, query)?;
         let mut id = self.application(None).await?;
         for attempt in 0..2 {
             let mut request = url.clone();
             request.query_pairs_mut().append_pair("client_id", &id);
-            let response = self
-                .http
-                .get(request)
-                .timeout(REQUEST_TIMEOUT)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?;
+            let response = self.read(request, attempts).await?;
             let status = response.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 self.application.refused(&id, url.as_str());
@@ -427,6 +473,20 @@ fn identifier(script: &str) -> Option<&str> {
 }
 
 /// Enforce the limit even for chunked bodies. Signed media URLs must stay out of errors.
+/// How long to wait before asking again after the `attempt`th busy answer: the whole seconds
+/// `Retry-After` asks for, or else a doubling backoff stretched by up to half by `jitter`
+/// (0 to 1), never longer than `BUSY_WAIT_CAP`.
+fn busy_wait(retry_after: Option<&str>, attempt: u32, jitter: f64) -> Duration {
+    let asked = retry_after
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    let backoff = || {
+        let base = BUSY_BACKOFF * 2u32.pow(attempt.saturating_sub(1));
+        base + base.mul_f64(jitter.clamp(0.0, 1.0) / 2.0)
+    };
+    asked.unwrap_or_else(backoff).min(BUSY_WAIT_CAP)
+}
+
 async fn body(mut response: Response, limit: usize) -> Result<Bytes> {
     ensure!(
         response.status().is_success(),
@@ -451,6 +511,19 @@ async fn body(mut response: Response, limit: usize) -> Result<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_wait_honours_retry_after_within_the_cap() {
+        assert_eq!(busy_wait(Some("2"), 1, 0.9), Duration::from_secs(2));
+        assert_eq!(busy_wait(Some("120"), 1, 0.0), BUSY_WAIT_CAP);
+        // a date or anything else unreadable falls back to the backoff
+        assert_eq!(
+            busy_wait(Some("Wed, 21 Oct 2026 07:28:00 GMT"), 1, 0.0),
+            BUSY_BACKOFF
+        );
+        assert_eq!(busy_wait(None, 2, 0.0), BUSY_BACKOFF * 2);
+        assert_eq!(busy_wait(None, 2, 1.0), BUSY_BACKOFF * 3);
+    }
 
     #[tokio::test]
     #[ignore = "reads a public SoundCloud profile, uploads and likes"]

@@ -12,8 +12,8 @@ use music::features::{
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Feed, Found, Genre,
-    GenreDetail, HomeFeed, MediaKind, MusicApi, Playlist, PlaylistDetail, RadioSeed, SUGGESTIONS,
-    SavedArtist, SearchPart, SkipSegment, Track, UserProfile, escape,
+    GenreDetail, HomeFeed, MediaKind, MusicApi, Playlist, PlaylistDetail, PlaylistPreview,
+    RadioSeed, SUGGESTIONS, SavedArtist, SearchPart, SkipSegment, Track, UserProfile, escape,
 };
 use tokio::task::JoinSet;
 use ytmusic::YtMusic;
@@ -38,6 +38,11 @@ const EPISODES: &str = "SE";
 /// with an earlier edit, and how long it waits between reads.
 const LISTING_READS: usize = 6;
 const LISTING_RETRY: Duration = Duration::from_secs(1);
+/// How many rows the first early batch of a playlist waits on, one round of song matches. Each
+/// later batch is twice the last, so the match cache is written only a few times a page.
+const FIRST_BATCH: usize = 6;
+/// The most continuation pages read for a whole playlist, matching what `ytmusic` itself reads.
+const MAX_CONTINUATIONS: usize = 50;
 
 pub struct YouTubeClient {
     api: Arc<YtMusic>,
@@ -84,6 +89,28 @@ impl YouTubeClient {
         uploads.merge(self.api.resolve_videos(rest).await)
     }
 
+    /// Every row of a playlist, read a page at a time. YouTube sends about a hundred rows a
+    /// page and the read stops after `MAX_CONTINUATIONS` more, which is logged, since the list
+    /// the caller gets is then cut short.
+    async fn whole_playlist(&self, playlist_id: &str) -> Result<ytmusic::PlaylistDetail> {
+        let mut detail = self.api.playlist_page(playlist_id).await?;
+        for _ in 0..MAX_CONTINUATIONS {
+            let Some(token) = detail.continuation.take() else {
+                return Ok(detail);
+            };
+            let page = self.api.playlist_continuation(&token).await?;
+            detail.tracks.extend(page.tracks);
+            detail.continuation = page.continuation;
+        }
+        if detail.continuation.take().is_some() {
+            log::warn!(
+                "youtube: stopped reading a playlist after {} rows, the rest is left out",
+                detail.tracks.len()
+            );
+        }
+        Ok(detail)
+    }
+
     async fn hydrate_durations(&self, tracks: &mut [ytmusic::Track]) {
         let mut tasks = JoinSet::new();
         for (index, track) in tracks.iter().enumerate() {
@@ -109,7 +136,7 @@ impl YouTubeClient {
     /// so an upload is only ever its own entry and never part of a song's. Falls back to
     /// `track_id` when the likes cannot be read.
     async fn liked_entries(&self, track_id: &str) -> Vec<String> {
-        let liked = match self.api.playlist(LIKED_SONGS).await {
+        let liked = match self.whole_playlist(LIKED_SONGS).await {
             Ok(detail) => detail.tracks,
             Err(error) => {
                 log::warn!(
@@ -294,7 +321,7 @@ impl MusicApi for YouTubeClient {
     async fn saved_tracks(&self) -> Result<Vec<Track>> {
         // read raw, since `YtMusic::liked_songs` already folds an upload into a liked song
         // with its title and artist
-        let liked = self.api.playlist(LIKED_SONGS).await?.tracks;
+        let liked = self.whole_playlist(LIKED_SONGS).await?.tracks;
         let resolved = self.resolve_videos(uploads::collapse(liked)).await;
         Ok(uploads::collapse(resolved)
             .into_iter()
@@ -423,7 +450,7 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
-        let tracks = self.api.playlist(playlist_id).await?.tracks;
+        let tracks = self.whole_playlist(playlist_id).await?.tracks;
         let resolved = self.swap_playable(tracks.clone()).await;
         let entries: Vec<(&str, &str)> = tracks
             .iter()
@@ -530,6 +557,44 @@ impl MusicApi for YouTubeClient {
         Ok(detail)
     }
 
+    /// Sends the first page's rows in batches as their song matches arrive, since a page of
+    /// music videos with no cached matches takes many rounds of searches. Each batch is already
+    /// matched, so a row played before the whole page arrives plays the same song.
+    async fn playlist_with_preview(
+        &self,
+        playlist_id: &str,
+        preview: tokio::sync::mpsc::Sender<PlaylistPreview>,
+    ) -> Result<PlaylistDetail> {
+        let mut detail = self.api.playlist_page(playlist_id).await?;
+        let mut header = wire::playlist(
+            detail.playlist.clone(),
+            detail.playlist.owned,
+            detail.public,
+        );
+        name_owned_playlist(&mut header, &self.account);
+        let mut waiting = std::mem::take(&mut detail.tracks);
+        let mut batch = FIRST_BATCH;
+        while !waiting.is_empty() {
+            let rest = waiting.split_off(batch.min(waiting.len()));
+            let matched = self
+                .swap_playable(std::mem::replace(&mut waiting, rest))
+                .await;
+            let tracks = matched.iter().cloned().map(wire::track).collect();
+            // a page that stopped listening still gets the whole playlist below
+            let _ = preview
+                .send(PlaylistPreview {
+                    playlist: header.clone(),
+                    tracks,
+                })
+                .await;
+            detail.tracks.extend(matched);
+            batch *= 2;
+        }
+        let mut detail = wire::playlist_detail(detail);
+        name_owned_playlist(&mut detail.playlist, &self.account);
+        Ok(detail)
+    }
+
     async fn playlist_continuation(
         &self,
         continuation: &str,
@@ -540,14 +605,14 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
-        let mut detail = self.api.playlist(playlist_id).await?;
+        let mut detail = self.whole_playlist(playlist_id).await?;
         detail.tracks = self.swap_playable(detail.tracks).await;
         Ok(wire::playlist_detail(detail).tracks)
     }
 
     async fn playlist_covers(&self, playlist_id: &str, wanted: usize) -> Result<Vec<String>> {
-        let mut tracks = self.api.playlist_page(playlist_id).await?.tracks;
-        tracks = self.swap_playable(tracks).await;
+        // a cover comes from the row's own thumbnails, which matching a video to its song keeps
+        let tracks = self.api.playlist_page(playlist_id).await?.tracks;
         let tracks: Vec<Track> = tracks.into_iter().map(wire::track).collect();
         Ok(music::distinct_covers(&tracks, wanted))
     }
@@ -715,7 +780,7 @@ impl PlaylistOrder for YouTubeClient {
         .context("cannot put the playlist in its manual order")?;
         let mut reads = 1;
         let tracks = loop {
-            let tracks = self.api.playlist(playlist_id).await?.tracks;
+            let tracks = self.whole_playlist(playlist_id).await?.tracks;
             let tracks = self.swap_playable(tracks).await;
             let caught_up = tracks
                 .iter()

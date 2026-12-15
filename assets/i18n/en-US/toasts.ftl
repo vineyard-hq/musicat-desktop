@@ -244,6 +244,10 @@ toast-scan-issues = { $count ->
     [one] One music file or folder could not be read
    *[other] { $count } music files or folders could not be read
 }
+toast-scan-missing = { $count ->
+    [one] One playlist or favorite song points to a missing file
+   *[other] { $count } playlist or favorite songs point to missing files
+}
 toast-folder-removed = Removed { $name }
 toast-folder-missing = { $name } is no longer on disk
 toast-history-removed = { $count ->
