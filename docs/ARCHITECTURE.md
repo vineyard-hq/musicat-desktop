@@ -134,6 +134,13 @@ same file, Musicat refuses to save rather than replace the only previous copy, a
 once one of them is a file of its own.
 [`file.rs`](../crates/state/src/settings/file.rs) maps each setting to its table.
 
+The Nix module's `programs.musicat.settings` merges into the same file on switch and on each
+launch, editing it in place so comments and settings it leaves out stay. It moves keys spelt the
+`settings.json` way to their tables with a warning, through
+[`legacy-keys.json`](../packaging/nix/legacy-keys.json), which mirrors `PLACES` in `file.rs`.
+Change both together. `python3 packaging/nix/test-settings.py` checks that they match and tests the
+merge.
+
 The first launch that finds an older `settings.json` and no `settings.toml` moves the settings
 over once and keeps the bytes it read as a new file, `settings.json.old`, which on Linux and
 macOS only you can read. If that name is taken, Musicat adds a number. A `settings.json` that is a link, such as one into

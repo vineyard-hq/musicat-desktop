@@ -5,38 +5,65 @@
   settings,
 }:
 let
-  json = pkgs.formats.json { };
-  generated = json.generate "musicat-settings.json" ({ version = 1; } // settings);
-  apply = pkgs.writeShellApplication {
-    name = "musicat-apply-settings";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.jq
-    ];
-    text = ''
-      generated=$1
-      dest="''${XDG_CONFIG_HOME:-$HOME/.config}/musicat/settings.json"
-      # A settings file linked from elsewhere is merged where it points, so the link survives.
-      if [[ -L "$dest" ]]; then
-        dest=$(readlink -m "$dest")
-      fi
-      # Musicat starts on its defaults whatever the file holds, so a merge that cannot run, on a
-      # malformed file or one linked into a read-only folder such as the Nix store, never stops it.
-      merge() {
-        mkdir -p "$(dirname "$dest")" || return 1
-        if [[ ! -f "$dest" ]]; then
-          install -m600 "$generated" "$dest"
-          return
-        fi
-        tmp=$(mktemp "$dest.XXXXXX") || return 1
-        jq --indent 2 -s '.[0] * .[1]' "$dest" "$generated" > "$tmp" && mv "$tmp" "$dest"
-      }
-      tmp=
-      trap 'rm -f "$tmp"' EXIT
-      merge || echo "musicat: kept $dest as it is, since it could not be merged" >&2
-    '';
-  };
-  merge = "${lib.getExe apply} ${generated}";
+  toml = pkgs.formats.toml { };
+
+  # The map from each key of the settings.json an older Musicat kept to its place in
+  # settings.toml, as `PLACES` in crates/state/src/settings/file.rs lays them out.
+  moved = lib.importJSON ./legacy-keys.json;
+  split = lib.splitString ".";
+
+  # A key counts as spelt the old way when it moved and is set, unless its new place is inside
+  # a table of the old name and the value is that table, as with `equalizer`.
+  isOld =
+    from:
+    let
+      path = split from;
+    in
+    moved.${from} != from
+    && lib.hasAttrByPath path settings
+    && !(lib.hasPrefix "${from}." moved.${from} && lib.isAttrs (lib.getAttrFromPath path settings));
+  renamed = lib.filter isOld (lib.attrNames moved);
+  dropped = lib.filter (key: !lib.isAttrs settings.${key} && !(moved ? ${key})) (
+    lib.attrNames settings
+  );
+  warnings =
+    lib.optional (renamed != [ ]) ''
+      programs.musicat.settings uses the key names of the settings.json an older Musicat kept.
+      They are applied under their new names for now, but rename them in your configuration:
+      ${lib.concatMapStringsSep "\n" (from: "  ${from} -> ${moved.${from}}") renamed}''
+    ++ lib.optional (dropped != [ ]) ''
+      programs.musicat.settings holds keys settings.toml no longer has, so they are left out:
+      ${lib.concatStringsSep ", " dropped}'';
+
+  without =
+    path: attrs:
+    if lib.length path == 1 then
+      removeAttrs attrs path
+    else
+      attrs // { ${lib.head path} = without (lib.tail path) attrs.${lib.head path}; };
+  # The values set under old key names, at their new places.
+  fromOld = lib.foldl' (
+    acc: from:
+    lib.recursiveUpdate acc (
+      lib.setAttrByPath (split moved.${from}) (lib.getAttrFromPath (split from) settings)
+    )
+  ) { } renamed;
+  # The rest of the settings, without the old keys and without top-level keys that are not a
+  # table, since settings.toml has nothing else at its top. A table only the move emptied goes,
+  # while one set empty on purpose stays, since an empty `panels` means empty slots.
+  rest = lib.filterAttrs (key: value: lib.isAttrs value && (value != { } || settings.${key} == { })) (
+    lib.foldl' (acc: from: without (split from) acc) settings renamed
+  );
+  # A key already spelt the new way wins over its old spelling.
+  generated = toml.generate "musicat-settings.toml" (lib.recursiveUpdate fromOld rest);
+
+  # Edits settings.toml in place, so comments and the preferences the configuration leaves out
+  # stay. It reports what it could not do and never fails.
+  apply = pkgs.writers.writePython3Bin "musicat-apply-settings" {
+    libraries = [ pkgs.python3Packages.tomlkit ];
+    flakeIgnore = [ "E501" ];
+  } (builtins.readFile ./apply-settings.py);
+  merge = "${apply}/bin/musicat-apply-settings ${generated}";
   alsaPluginDir = pkgs.symlinkJoin {
     name = "musicat-alsa-plugins";
     paths = [
@@ -44,6 +71,7 @@ let
       "${pkgs.alsa-plugins}/lib/alsa-lib"
     ];
   };
+  # The wrapper runs under `bash -e`, so a settings merge that fails still lets Musicat start.
   wrapped = pkgs.symlinkJoin {
     name = "musicat";
     paths = [ package ];
@@ -52,11 +80,11 @@ let
       rm -f $out/bin/musicat
       makeWrapper ${lib.getExe package} $out/bin/musicat \
         ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--set ALSA_PLUGIN_DIR ${alsaPluginDir}"} \
-        ${lib.optionalString (settings != { }) "--run ${lib.escapeShellArg merge}"}
+        ${lib.optionalString (settings != { }) "--run ${lib.escapeShellArg "${merge} || true"}"}
     '';
   };
 in
 {
   package = wrapped;
-  inherit merge;
+  inherit merge warnings;
 }

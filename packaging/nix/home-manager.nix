@@ -18,6 +18,7 @@ in
 
   config = lib.mkIf cfg.enable {
     home.packages = [ settings.package ];
+    warnings = settings.warnings;
 
     home.activation.musicatSettings = lib.mkIf (cfg.settings != { }) (
       lib.hm.dag.entryAfter [ "writeBoundary" ] ''
