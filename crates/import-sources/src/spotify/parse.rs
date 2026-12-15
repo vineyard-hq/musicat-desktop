@@ -119,7 +119,9 @@ pub(super) fn album_query(body: &str) -> Result<Listing, RetrieveError> {
 
 /// Adds what the web player's metadata of one song says to `recording`: the ISRC, the exact
 /// length, the credits with their roles, the album with its artist, year and cover, and the
-/// explicit flag. A body in an unknown shape leaves the recording as it was.
+/// explicit flag. A body in an unknown shape leaves the recording as it was. Answers whether
+/// anything the matcher reads changed, so a song described before is not matched again for
+/// nothing.
 pub(super) fn enrich(recording: &mut SourceRecording, body: &str) -> bool {
     let Ok(meta) = serde_json::from_str::<Value>(body) else {
         return false;
@@ -127,6 +129,18 @@ pub(super) fn enrich(recording: &mut SourceRecording, body: &str) -> bool {
     if text(&meta["name"]).is_none() {
         return false;
     }
+    let read = |recording: &SourceRecording| {
+        (
+            recording.isrc.clone(),
+            recording.duration,
+            recording.explicit,
+            recording.artists.clone(),
+            recording.album.clone(),
+            recording.album_artist.clone(),
+            recording.year,
+        )
+    };
+    let before = read(recording);
     let mut raw = Raw::default();
     let isrc = meta["external_id"]
         .as_array()
@@ -204,7 +218,7 @@ pub(super) fn enrich(recording: &mut SourceRecording, body: &str) -> bool {
         recording.artwork = Some(format!("{IMAGE_HOST}{file}"));
     }
     recording.raw.extend(raw.done());
-    true
+    read(recording) != before
 }
 
 /// The persisted-query id the web player's script gives `operation`, such as `queryPlaylist`.
@@ -713,6 +727,8 @@ mod tests {
         assert_eq!(recording.primary(), Some("Future"));
         assert!(recording.album.is_some());
         assert!(recording.year.is_some());
+        // the same metadata again adds nothing
+        assert!(!enrich(&mut recording, &fixture("metadata_track.json")));
         assert!(!enrich(&mut SourceRecording::new(0, "x"), "{}"));
     }
 
