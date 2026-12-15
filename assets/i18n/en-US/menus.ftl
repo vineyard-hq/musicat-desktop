@@ -191,6 +191,7 @@ playlist-import-reading = Reading the list…
 playlist-import-start = Import
 playlist-import-update = Update playlist
 playlist-import-new = Import as new
+playlist-import-open = Open playlist
 playlist-import-card = { $list ->
     [album] { $service } album · { $count ->
         [one] { $count } song
@@ -214,6 +215,9 @@ playlist-import-card-uncounted = { $list ->
 }
 playlist-import-card-owner = { $line } · { $owner }
 playlist-import-parts = Playlists here hold up to 5,000 songs, so this one goes into { $count } playlists
+playlist-import-running = This list is being imported right now. Open its playlist to follow along, or import it again as a new playlist.
+playlist-import-running-named = This list is being imported into { $name } right now. Open it to follow along, or import it again as a new playlist.
+playlist-import-running-arriving = This list is being imported into { $name } right now. Its playlist opens here once the first songs are in.
 playlist-import-earlier = You imported this before (last import: { $when }). Updating adds new songs and keeps your edits.
 playlist-import-earlier-named = You imported this into { $name } before (last import: { $when }). Updating adds new songs and keeps your edits.
 playlist-import-earlier-counted =

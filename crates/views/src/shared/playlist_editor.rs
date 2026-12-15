@@ -17,6 +17,8 @@ use ui::{
     Separator, TabBar, Text, single_line, tabular,
 };
 
+use router::{Destination, navigate};
+
 use crate::shared::import::{ImportCard, ImportCardLoading, ImportTrouble};
 use crate::shared::overlay::Overlay;
 
@@ -467,8 +469,34 @@ impl PlaylistEditor {
         }
     }
 
+    /// Opens the playlist an import of the same list is filling now, once the library lists
+    /// it, and closes the dialog. Answers whether the list is being imported now, in which case
+    /// nothing else starts.
+    fn open_running(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let running = match Musicat::global(cx).imports.read(cx).recognition() {
+            Some(Recognition::Found(found)) => found.running.clone(),
+            _ => None,
+        };
+        let Some(playlist) = running else {
+            return false;
+        };
+        if Musicat::global(cx)
+            .library
+            .read(cx)
+            .playlist(&playlist)
+            .is_some()
+        {
+            self.close(window, cx);
+            navigate(Destination::Playlist(playlist.text().into()), cx);
+        }
+        true
+    }
+
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.importing(cx) {
+            if self.open_running(window, cx) {
+                return;
+            }
             // an earlier import of the same list is brought up to date unless asked otherwise
             let how = match Musicat::global(cx).imports.read(cx).recognition() {
                 Some(Recognition::Found(found)) if found.earlier.is_some() => ImportStart::Update,
@@ -940,12 +968,22 @@ impl Render for PlaylistEditor {
         let imports = self.imports(&edit, shelves.is_some(), cx);
         let link = self.link_section(&edit, cx);
         let importing = self.importing(cx);
-        let found = match Musicat::global(cx).imports.read(cx).recognition() {
+        let (found, running) = match Musicat::global(cx).imports.read(cx).recognition() {
             Some(Recognition::Found(found)) if importing && !Network::lost(cx) => {
-                Some(found.earlier.is_some())
+                (Some(found.earlier.is_some()), found.running.clone())
             }
-            _ => None,
+            _ => (None, None),
         };
+        // a list being imported now offers its playlist, which opens once the library lists it
+        let opens = running.as_ref().map(|playlist| {
+            Musicat::global(cx)
+                .library
+                .read(cx)
+                .playlist(playlist)
+                .is_some()
+        });
+        // Import as new stays beside Update and beside opening the playlist being filled
+        let other = found == Some(true) || running.is_some();
         let detail = match &edit {
             Edit::SaveQueue(songs) => {
                 let plan = queue_plan(songs, cx);
@@ -972,12 +1010,12 @@ impl Render for PlaylistEditor {
             theme.metrics.cover,
             theme.metrics.pad,
         );
-        let blocked = invalid || (importing && found.is_none());
+        let blocked = invalid || (importing && found.is_none()) || opens == Some(false);
         // Tab walks the fields, then the buttons the dialog draws and can press
         let buttons: Vec<FocusHandle> = [
             (links && !Network::lost(cx)).then(|| self.buttons.choose.clone()),
             Some(self.buttons.cancel.clone()),
-            (found == Some(true)).then(|| self.buttons.other.clone()),
+            other.then(|| self.buttons.other.clone()),
             (!blocked).then(|| self.buttons.apply.clone()),
         ]
         .into_iter()
@@ -1023,7 +1061,7 @@ impl Render for PlaylistEditor {
                     .label(t!("common-cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
-            .when(found == Some(true), |modal| {
+            .when(other, |modal| {
                 modal.action(
                     Button::new("import-as-new")
                         .outline()
@@ -1045,10 +1083,11 @@ impl Render for PlaylistEditor {
                     .reachable()
                     .focus(&self.buttons.apply)
                     .disabled(blocked)
-                    .label(match (importing, found) {
-                        (true, Some(true)) => t!("playlist-import-update"),
-                        (true, _) => t!("playlist-import-start"),
-                        (false, _) => edit.confirm(),
+                    .label(match (importing, opens.is_some(), found) {
+                        (true, true, _) => t!("playlist-import-open"),
+                        (true, false, Some(true)) => t!("playlist-import-update"),
+                        (true, false, _) => t!("playlist-import-start"),
+                        (false, ..) => edit.confirm(),
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             )

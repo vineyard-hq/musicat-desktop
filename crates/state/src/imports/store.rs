@@ -437,8 +437,9 @@ fn reopen_in(
 }
 
 /// The latest import of the same list in `scope` whose first part made a playlist and ended,
-/// with the playlists every import into that first playlist made for each part, so a part an
-/// update did not reach keeps its playlist for the next one.
+/// failed ones included, since a playlist a failed import made holds what it put in, with the
+/// playlists every import into that first playlist made for each part, so a part an update did
+/// not reach keeps its playlist for the next one.
 pub(super) fn earlier(
     database: &Database,
     scope: &str,
@@ -451,7 +452,7 @@ pub(super) fn earlier(
             &format!(
                 "SELECT playlist_id, started_at FROM import_jobs
                  WHERE scope = ?1 AND source_kind = ?2 AND source_id = ?3 AND created = 1
-                     AND part = 1 AND phase IN {ENDED}
+                     AND part = 1 AND phase IN {ENDED_OR_FAILED}
                  ORDER BY started_at DESC, rowid DESC LIMIT 1"
             ),
             params![scope, kind.key(), id],
@@ -465,6 +466,33 @@ pub(super) fn earlier(
         at,
         playlists: lineage(&connection, scope, &first, None)?,
     }))
+}
+
+/// The first playlist of the latest import of the same list in `scope` that is still under way,
+/// made yet or not, so the dialog offers it rather than a second import of the list. A second
+/// look at an import that ended does not count.
+pub(super) fn under_way(
+    database: &Database,
+    scope: &str,
+    kind: SourceKind,
+    id: &str,
+) -> Result<Option<String>> {
+    let connection = database.open()?;
+    Ok(connection
+        .query_row(
+            &format!(
+                "SELECT first.playlist_id FROM import_jobs job
+                 JOIN import_jobs first ON first.scope = job.scope
+                     AND COALESCE(first.batch, first.id) = COALESCE(job.batch, job.id)
+                     AND first.part = 1
+                 WHERE job.scope = ?1 AND job.source_kind = ?2 AND job.source_id = ?3
+                     AND job.phase NOT IN {ENDED_OR_FAILED} AND job.revisit = 0
+                 ORDER BY job.started_at DESC, job.rowid DESC LIMIT 1"
+            ),
+            params![scope, kind.key(), id],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// The playlists, by part and latest first within a part, of the imports an update brings up to
@@ -967,6 +995,59 @@ mod tests {
             .collect();
         assert_eq!(written, [true, false]);
         assert!(jobs(&database, "musicat:someone-else").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_import_under_way_or_failed_after_making_its_playlist_is_not_made_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let scope = admit("account:twice");
+        let find = || {
+            (
+                under_way(&database, &scope, SourceKind::YouTubeMusic, "PLroad").unwrap(),
+                earlier(&database, &scope, SourceKind::YouTubeMusic, "PLroad")
+                    .unwrap()
+                    .map(|earlier| earlier.playlists),
+            )
+        };
+        assert_eq!(find(), (None, None));
+        // an import still reading the list, its playlist not made yet, is the one to open
+        save_job(&database, &scope, &job("a", Phase::Retrieving, false)).unwrap();
+        assert_eq!(find(), (Some("playlist-of-a".to_owned()), None));
+        // stopped before it made anything, it is neither
+        save_job(&database, &scope, &job("a", Phase::Stopped, false)).unwrap();
+        assert_eq!(find(), (None, None));
+        // the first playlist of an import is the one to open while a later part is under way
+        let mut first = job("c", Phase::Done, true);
+        first.batch = "batch".to_owned();
+        let mut second = job("c2", Phase::Matching, true);
+        second.batch = "batch".to_owned();
+        second.part = 2;
+        save_job(&database, &scope, &first).unwrap();
+        save_job(&database, &scope, &second).unwrap();
+        assert_eq!(find().0, Some("playlist-of-c".to_owned()));
+        // once it failed with its playlist made, that playlist is the one to update
+        second.phase = Phase::Failed;
+        save_job(&database, &scope, &second).unwrap();
+        first.phase = Phase::Failed;
+        first.failure = Some(Failure::Changed);
+        save_job(&database, &scope, &first).unwrap();
+        assert_eq!(
+            find(),
+            (
+                None,
+                Some(vec![
+                    (1, "playlist-of-c".to_owned()),
+                    (2, "playlist-of-c2".to_owned())
+                ])
+            )
+        );
+        // a second look at an ended import is not an import under way
+        let mut revisit = job("b", Phase::Matching, true);
+        revisit.revisit = true;
+        revisit.started_at = 2;
+        save_job(&database, &scope, &revisit).unwrap();
+        assert_eq!(find().0, None);
     }
 
     #[test]

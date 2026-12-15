@@ -107,6 +107,9 @@ pub struct Found {
     pub earlier_name: Option<String>,
     /// The playlists that earlier import made, by part, as long as they are still there.
     earlier_playlists: Vec<(u32, String)>,
+    /// The first playlist of an import of the same list under way now, made yet or not, which
+    /// the dialog offers to open rather than import the list a second time.
+    pub running: Option<ItemId>,
     /// What the card says of a chosen file, when the list is one.
     pub file: Option<Box<FileFacts>>,
 }
@@ -610,27 +613,22 @@ impl Imports {
             let previewed = reading.await.unwrap_or(Err(Problem::Offline));
             let found = match previewed {
                 Ok((source, preview)) => {
-                    let earlier = {
-                        let (kind, id) = (source.kind, source.id.clone());
-                        join(
-                            io.spawn_blocking(move || store::earlier(&database, &scope, kind, &id)),
-                        )
-                        .await
-                        .inspect_err(|error| log::warn!("imports: cannot look back: {error:#}"))
-                        .ok()
-                        .flatten()
-                    };
+                    let (kind, id) = (source.kind, source.id.clone());
+                    let (earlier, running) =
+                        join(io.spawn_blocking(move || looked_back(&database, &scope, kind, &id)))
+                            .await
+                            .unwrap_or_default();
                     let parts = preview
                         .expected
                         .map_or(1, |expected| plan::parts(expected, limit).len());
-                    Ok((source, preview, parts, earlier))
+                    Ok((source, preview, parts, earlier, running))
                 }
                 Err(problem) => Err(problem),
             };
             this.update(cx, |this, cx| {
                 this.preview_task = None;
                 this.recognition = Some(match found {
-                    Ok((source, preview, parts, earlier)) => {
+                    Ok((source, preview, parts, earlier, running)) => {
                         let earlier = this.still_there(earlier, cx);
                         Recognition::Found(Box::new(Found {
                             source,
@@ -639,6 +637,7 @@ impl Imports {
                             earlier: earlier.at,
                             earlier_name: earlier.name,
                             earlier_playlists: earlier.playlists,
+                            running: running.map(|playlist| ItemId::provider(&playlist)),
                             file: None,
                         }))
                     }
@@ -707,18 +706,16 @@ impl Imports {
                 Ok(chosen) => chosen,
                 Err(problem) => return Ok(Err(problem)),
             };
-            let earlier = store::earlier(&database, &scope, chosen.source.kind, &chosen.source.id)
-                .inspect_err(|error| log::warn!("imports: cannot look back: {error:#}"))
-                .ok()
-                .flatten();
-            Ok(Ok((chosen, earlier)))
+            let (earlier, running) =
+                looked_back(&database, &scope, chosen.source.kind, &chosen.source.id)?;
+            Ok(Ok((chosen, earlier, running)))
         });
         self.preview_task = Some(cx.spawn(async move |this, cx| {
             let read = join(read).await.unwrap_or(Err(Problem::FileUnreadable));
             this.update(cx, |this, cx| {
                 this.preview_task = None;
                 this.recognition = Some(match read {
-                    Ok((chosen, earlier)) => {
+                    Ok((chosen, earlier, running)) => {
                         let earlier = this.still_there(earlier, cx);
                         let rows = chosen.entries.len() as u32;
                         this.file = Some(ChosenFile {
@@ -732,6 +729,7 @@ impl Imports {
                             earlier: earlier.at,
                             earlier_name: earlier.name,
                             earlier_playlists: earlier.playlists,
+                            running: running.map(|playlist| ItemId::provider(&playlist)),
                             file: Some(Box::new(chosen.facts)),
                         }))
                     }
@@ -2481,6 +2479,21 @@ async fn before(job: &Job, run: &Run) -> std::result::Result<update::Before, Hal
     let (database, playlist, id) = (run.database.clone(), job.playlist.clone(), job.id.clone());
     let kept = blocking(run, move || store::kept_before(&database, &playlist, &id)).await?;
     Ok(update::Before::new(kept, |id| key(run, id)))
+}
+
+/// What `scope` imported of the list `kind` `id` before: the latest import that made a playlist
+/// and ended, and the first playlist of one still under way. Neither when they cannot be read.
+fn looked_back(
+    database: &Database,
+    scope: &str,
+    kind: music::import::SourceKind,
+    id: &str,
+) -> Result<(Option<store::Earlier>, Option<String>)> {
+    let looked = store::earlier(database, scope, kind, id)
+        .and_then(|earlier| Ok((earlier, store::under_way(database, scope, kind, id)?)));
+    Ok(looked
+        .inspect_err(|error| log::warn!("imports: cannot look back: {error:#}"))
+        .unwrap_or_default())
 }
 
 /// Whether the read of a list stopped before its end, as opposed to a whole read or a file some

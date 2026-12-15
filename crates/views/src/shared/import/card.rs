@@ -112,7 +112,33 @@ impl RenderOnce for ImportCard {
             })
             // zero also stands for a count the library does not know
             .filter(|count| *count > 0);
-        let earlier = found.earlier.map(|at| {
+        // a list being imported now is said so in place of any earlier import, by the name its
+        // playlist has in the library, or will have once the library lists it
+        let running = found.running.as_ref().map(|playlist| {
+            let musicat = Musicat::global(cx);
+            let listed = musicat
+                .library
+                .read(cx)
+                .playlist(playlist)
+                .map(|listed| listed.name.clone());
+            let named = listed.clone().or_else(|| {
+                musicat
+                    .imports
+                    .read(cx)
+                    .arriving(cx)
+                    .into_iter()
+                    .find(|arriving| arriving.playlist == *playlist)
+                    .map(|arriving| arriving.name)
+            });
+            match (named, listed.is_some()) {
+                (Some(name), true) => t!("playlist-import-running-named", name = name.as_str()),
+                (Some(name), false) => {
+                    t!("playlist-import-running-arriving", name = name.as_str())
+                }
+                (None, _) => t!("playlist-import-running"),
+            }
+        });
+        let earlier = found.earlier.filter(|_| running.is_none()).map(|at| {
             let when = relative_stamp(Some(at));
             match (&found.earlier_name, songs) {
                 (Some(name), Some(count)) => t!(
@@ -260,6 +286,9 @@ impl RenderOnce for ImportCard {
             )
             .when_some(parts, |column, parts| {
                 column.child(note("import-parts", "icons/info.svg", parts))
+            })
+            .when_some(running, |column, running| {
+                column.child(note("import-running", "icons/info.svg", running))
             })
             .when_some(earlier, |column, earlier| {
                 column.child(note("import-earlier", "icons/info.svg", earlier))
