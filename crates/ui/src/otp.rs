@@ -166,7 +166,8 @@ pub struct OtpInput {
 impl OtpInput {
     pub fn new(length: usize, name: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            // a tab stop, so Tab reaches the field like any other control
+            focus_handle: cx.focus_handle().tab_stop(true),
             length,
             group: 0,
             name: name.into(),

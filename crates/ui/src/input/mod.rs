@@ -413,7 +413,8 @@ pub struct Input {
 impl Input {
     pub fn new(hint: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            // a tab stop, so Tab reaches the field like any other control
+            focus_handle: cx.focus_handle().tab_stop(true),
             hint: hint.into(),
             name: None,
             icon: None,

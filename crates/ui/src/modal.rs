@@ -1020,25 +1020,10 @@ mod tests {
         }
     }
 
-    /// A field the keyboard can reach, standing in for a text input.
-    struct Spot(FocusHandle);
-
-    impl gpui::Focusable for Spot {
-        fn focus_handle(&self, _: &App) -> FocusHandle {
-            self.0.clone()
-        }
-    }
-
-    impl Render for Spot {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().track_focus(&self.0).size_4()
-        }
-    }
-
     /// A naming dialog: a form with one field, and Cancel and Save.
     struct Naming {
         dialog: FocusHandle,
-        name: Entity<Spot>,
+        name: Entity<crate::Input>,
     }
 
     impl Render for Naming {
@@ -1056,18 +1041,23 @@ mod tests {
         bind_tab(cx);
         let (host, cx) = cx.add_window_view(|_, cx| Naming {
             dialog: cx.focus_handle(),
-            name: cx.new(|cx| Spot(cx.focus_handle().tab_stop(true))),
+            name: cx.new(|cx| crate::Input::new("name", cx)),
         });
         cx.run_until_parked();
-        let name = host.read_with(cx, |host, cx| host.name.read(cx).0.clone());
+        let name = host.read_with(cx, |host, cx| {
+            gpui::Focusable::focus_handle(host.name.read(cx), cx)
+        });
         focus_on(cx, &name);
 
+        // Tab leaves the field for the buttons, and wraps back into the field from either side
         let cancel = walk(cx, "tab");
-        assert_ne!(cancel.as_ref(), Some(&name));
+        let save = walk(cx, "tab");
+        assert!(cancel.is_some() && save.is_some() && cancel != save);
+        assert!(![&cancel, &save].contains(&&Some(name.clone())));
+        assert_eq!(walk(cx, "tab").as_ref(), Some(&name));
+        assert_eq!(walk(cx, "shift-tab"), save);
+        assert_eq!(walk(cx, "shift-tab"), cancel);
         assert_eq!(walk(cx, "shift-tab").as_ref(), Some(&name));
-        let save = walk(cx, "shift-tab");
-        assert_ne!(save.as_ref(), Some(&name));
-        assert_ne!(save, cancel);
     }
 
     /// A page with one button behind an open dialog that holds two.
