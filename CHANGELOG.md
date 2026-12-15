@@ -15,6 +15,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
+- Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
+- Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.
 - Drag selected songs together into a playlist or the queue.
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
@@ -150,6 +152,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On a see-through window, the visualizer band no longer darkens and then jumps as the fullscreen player opens.
 - The player bar's controls no longer jump a pixel as the fullscreen player opens in a narrow window.
 - Password fields no longer copy or cut their text to the clipboard.
+- Quick taps of the queue, lyrics, sidebar and fullscreen shortcuts all register; only a held key is slowed.
+- Tooltips that follow the pointer stop at the window edge instead of running past it.
+- Drag past a text field’s edges to keep selecting the text hidden beyond them.
 - History offers Try again when it cannot load.
 - Opening another album or playlist no longer keeps the filter text from the last one.
 - A restored queue shows right away when Musicat starts signed in, and comes back even if the first check of its songs fails.
