@@ -48,6 +48,33 @@ pub fn read(url: &Url) -> Option<Pasted> {
     elsewhere(host).map(Pasted::Elsewhere)
 }
 
+/// Reads `url` as one song of YouTube Music or YouTube, the video of a watch link even when it
+/// also names a list, or `None` when it names no single song. A line of a playlist file is one
+/// song, so it reads its address with this rather than [`read`].
+pub fn song(url: &Url) -> Option<SourceRef> {
+    if !matches!(url.scheme(), "https" | "http") {
+        return None;
+    }
+    let host = link::host(url)?;
+    let kind = match host {
+        "music.youtube.com" => SourceKind::YouTubeMusic,
+        "youtube.com" | "youtu.be" => SourceKind::YouTube,
+        _ => return None,
+    };
+    let segments = link::segments(url);
+    let id = match (host, segments.as_slice()) {
+        ("youtu.be", [id, ..]) => (*id).to_owned(),
+        (_, ["watch", ..]) => link::query(url, "v")?,
+        _ => return None,
+    };
+    Some(SourceRef {
+        kind,
+        list: ListKind::Track,
+        id,
+        region: None,
+    })
+}
+
 /// What a YouTube Music or YouTube address names: its list when it names one, else a browse
 /// page's playlist or album, else one video.
 fn youtube_list(url: &Url, host: &str, kind: SourceKind) -> Option<Pasted> {
@@ -73,7 +100,11 @@ fn youtube_list(url: &Url, host: &str, kind: SourceKind) -> Option<Pasted> {
         ["watch", ..] => link::query(url, "v").map(|id| named(ListKind::Track, &id)),
         ["browse", id, ..] => {
             if let Some(list) = id.strip_prefix("VL") {
-                Some(named(ListKind::Playlist, list))
+                // a mix's browse page is the same mix as its `list=` link
+                Some(match mix(list) {
+                    true => Pasted::Mix,
+                    false => named(ListKind::Playlist, list),
+                })
             } else if id.starts_with("MPREb_") {
                 Some(named(ListKind::Album, id))
             } else {
@@ -230,6 +261,20 @@ mod tests {
         assert_eq!(
             read_text("https://www.youtube.com/playlist?list=RDTMAK5uy_x"),
             Some(Pasted::Mix)
+        );
+        assert_eq!(
+            read_text("https://music.youtube.com/browse/VLRDAMVMdQw4w9WgXcQ"),
+            Some(Pasted::Mix)
+        );
+        assert_eq!(
+            read_text(
+                "https://music.youtube.com/browse/VLRDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"
+            ),
+            native(
+                SourceKind::YouTubeMusic,
+                ListKind::Playlist,
+                "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"
+            )
         );
         assert_eq!(
             read_text(

@@ -7,8 +7,8 @@
 //! `#EXTINF` line no entry follows, and an address that names nothing to look for, are counted
 //! as rows that could not be read, and a second address of the same song as a repeat.
 
-use music::import::links::{self as import_links, Pasted};
-use music::import::{Credit, ListKind, RecordingId, SourceRecording};
+use music::import::links as import_links;
+use music::import::{Credit, RecordingId, SourceRecording};
 use music::{link, playlist_file};
 
 /// The recordings of one M3U file and the entries that could not be brought in.
@@ -106,12 +106,8 @@ fn recording(position: u32, entry: playlist_file::Entry) -> Option<SourceRecordi
 /// its catalogue to say what it names, so it is matched by its text instead.
 fn native_song(address: &str) -> Option<(music::TrackId, RecordingId)> {
     let url = link::address(address)?;
-    let Pasted::Native(named) = import_links::read(&url)? else {
-        return None;
-    };
-    if named.list != ListKind::Track {
-        return None;
-    }
+    // one line is one song, so a watch link that also names its list is still that video
+    let named = import_links::song(&url)?;
     let song = named.kind.native(&named.id)?;
     Some((song, RecordingId::new(named.kind, named.id)))
 }
@@ -138,6 +134,7 @@ mod tests {
             /home/me/Music/untitled.flac\n\
             https://example.com/stream\n\
             https://youtu.be/dQw4w9WgXcQ\n\
+            https://www.youtube.com/watch?v=kJQP7kiw5Fk&list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG\n\
             #EXTINF:180,Nobody - Line With No Entry\n\
             #EXTINF:181,Nobody - Another Line\n";
         let playlist = read(file.as_bytes());
@@ -146,9 +143,9 @@ mod tests {
         // song and two lines no entry followed
         assert_eq!(playlist.local, 1);
         assert_eq!(playlist.unreadable, 3);
-        assert_eq!(playlist.repeats, 1);
-        let [queen, rick, despacito, daft, again] = playlist.entries.as_slice() else {
-            panic!("five entries are kept: {:?}", playlist.entries);
+        assert_eq!(playlist.repeats, 2);
+        let [queen, rick, despacito, daft, again, listed] = playlist.entries.as_slice() else {
+            panic!("six entries are kept: {:?}", playlist.entries);
         };
 
         // a file on disk with an EXTINF line is looked for by its artist, title and length
@@ -173,6 +170,8 @@ mod tests {
         assert_eq!(despacito.position, 2);
         // the second address of the same song is kept in its place and counted as a repeat
         assert_eq!(again.native, rick.native);
+        // a watch link that also names its list is still the one video
+        assert_eq!(listed.native, despacito.native);
 
         // a SoundCloud address is matched by its text and keeps the address
         assert_eq!(daft.native, None);
