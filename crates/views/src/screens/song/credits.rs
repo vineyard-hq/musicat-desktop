@@ -4,7 +4,7 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, ElementId, FontWeight, SharedString, Window, div};
 use i18n::t;
-use music::{Credit, CreditSection, ItemId};
+use music::{ArtistRef, Credit, CreditSection, ItemId};
 use router::Destination;
 use state::{Peek, SongDetail};
 use ui::{ActiveTheme as _, Avatar, Initials, SMALL_INSET, Tails as _, Text};
@@ -101,7 +101,7 @@ impl Credits {
             t!("song-performed-by").to_string(),
             i18n::lookup(section_key(CreditSection::Performance), None).to_string(),
         ];
-        if rows.is_empty() || repeats_hero(&rows, &plain) {
+        if rows.is_empty() || repeats_hero(&rows, &plain, &track.artist_refs, &track.artists) {
             return None;
         }
         let portraits = detail.portraits();
@@ -274,13 +274,23 @@ fn credit_key(id: Option<&ItemId>, name: &str) -> ElementId {
 }
 
 /// Whether `rows` credit only one performer and nothing they did beyond being the artist, each
-/// of their roles one of the `plain` labels, which only repeats the artist the hero names.
-fn repeats_hero(rows: &[CreditRow], plain: &[String]) -> bool {
-    matches!(
-        rows,
-        [row] if row.section == CreditSection::Performance
-            && row.roles.iter().all(|role| plain.contains(role))
-    )
+/// of their roles one of the `plain` labels, and that performer is someone the hero already
+/// names: one of `hero`, or the `artists` line where the track links nobody. A performer the
+/// hero leaves out keeps their row.
+fn repeats_hero(rows: &[CreditRow], plain: &[String], hero: &[ArtistRef], artists: &str) -> bool {
+    let [row] = rows else {
+        return false;
+    };
+    let named = match hero.is_empty() {
+        true => row.name.eq_ignore_ascii_case(artists.trim()),
+        false => hero.iter().any(|artist| match (&row.id, &artist.id) {
+            (Some(row), Some(artist)) => row == artist,
+            _ => row.name.eq_ignore_ascii_case(&artist.name),
+        }),
+    };
+    row.section == CreditSection::Performance
+        && row.roles.iter().all(|role| plain.contains(role))
+        && named
 }
 
 /// One person in the credits, with the roles they hold: in one section as `credit_rows` reads
@@ -419,7 +429,7 @@ fn role_label(role: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use music::{CreditSection, ItemId};
+    use music::{ArtistRef, CreditSection, ItemId};
 
     use super::{CreditRow, credit_key, repeats_hero, whole};
 
@@ -429,6 +439,14 @@ mod tests {
             name: name.to_owned(),
             roles: vec![role.to_owned()],
             id: id.map(ItemId::provider),
+        }
+    }
+
+    fn artist(name: &str, id: Option<ItemId>) -> ArtistRef {
+        ArtistRef {
+            name: name.to_owned(),
+            id,
+            ..ArtistRef::default()
         }
     }
 
@@ -460,12 +478,36 @@ mod tests {
     #[test]
     fn a_solo_artist_keeps_the_instrument_they_played() {
         let plain = ["Main artist".to_owned(), "Performer".to_owned()];
+        let hero = [artist("Ada", None)];
         let artist = [row(CreditSection::Performance, "Ada", "Main artist", None)];
-        assert!(repeats_hero(&artist, &plain));
+        assert!(repeats_hero(&artist, &plain, &hero, "Ada"));
         let guitar = [row(CreditSection::Performance, "Ada", "Guitar", None)];
-        assert!(!repeats_hero(&guitar, &plain));
+        assert!(!repeats_hero(&guitar, &plain, &hero, "Ada"));
         let writer = [row(CreditSection::Writing, "Ada", "Writer", None)];
-        assert!(!repeats_hero(&writer, &plain));
+        assert!(!repeats_hero(&writer, &plain, &hero, "Ada"));
+    }
+
+    #[test]
+    fn a_sole_performer_the_hero_leaves_out_keeps_their_row() {
+        let plain = ["Performer".to_owned()];
+        let ada = [row(CreditSection::Performance, "Ada", "Performer", None)];
+        // the track names no artist at all
+        assert!(!repeats_hero(&ada, &plain, &[], ""));
+        // the hero names someone else
+        assert!(!repeats_hero(&ada, &plain, &[artist("Bo", None)], "Bo"));
+        // an artist line with no links still names Ada
+        assert!(repeats_hero(&ada, &plain, &[], "ada"));
+        // a page of their own decides over a namesake
+        let linked = [row(
+            CreditSection::Performance,
+            "Ada",
+            "Performer",
+            Some("a"),
+        )];
+        let other = [artist("Ada", Some(ItemId::provider("b")))];
+        assert!(!repeats_hero(&linked, &plain, &other, "Ada"));
+        let same = [artist("Ada", Some(ItemId::provider("a")))];
+        assert!(repeats_hero(&linked, &plain, &same, "Ada"));
     }
 
     #[test]

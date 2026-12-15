@@ -34,8 +34,15 @@ pub struct SongDetail {
     similar_task: Option<Reading>,
     /// The listener's choices `similar` was read under, `None` until a read starts.
     similar_rules: Option<SimilarRules>,
-    /// Whether going offline stopped the read of `similar`, so it is read again on the way back.
+    /// Whether going offline or hiding the page stopped the read of `similar`, so it is read
+    /// again on the way back.
     similar_stopped: bool,
+    /// Whether going offline or hiding the page stopped the page's own load before it landed,
+    /// so it loads again once the page shows with the network there.
+    load_stopped: bool,
+    /// Whether the page is on show. A hidden page asks nothing of the network and picks up
+    /// what it stopped when it shows again.
+    shown: bool,
 }
 
 /// A read on tokio and the task that applies its answer. Dropping it aborts the work on tokio as
@@ -71,32 +78,26 @@ impl EventEmitter<SongPageChanged> for SongDetail {}
 
 impl SongDetail {
     pub fn new(session: Entity<Session>, io: Io, cx: &mut Context<Self>) -> Self {
+        // a hidden page lets go of what an account change makes stale and loads it again only
+        // once it shows, as `open` does for a page with nothing loaded
         cx.subscribe(&session, |this, _, event, cx| match event {
             SessionEvent::SignedIn => {
                 if let Some(id) = this.id.clone().filter(|id| !id.is_local()) {
                     this.clear();
-                    this.open(&id, cx);
+                    match this.shown {
+                        true => this.open(&id, cx),
+                        false => Self::page_changed(cx),
+                    }
                 }
             }
             SessionEvent::SignedOut => {
                 this.clear();
                 Self::page_changed(cx);
             }
-            SessionEvent::WentOffline => {
-                if this.id.as_ref().is_some_and(|id| !id.is_local()) {
-                    if this.similar_task.is_some() {
-                        this.stop_similar();
-                        this.similar_stopped = true;
-                        cx.notify();
-                    }
-                    if this.loading {
-                        this.cancel_load();
-                        Self::page_changed(cx);
-                    }
-                }
-            }
+            SessionEvent::WentOffline => this.interrupt(cx),
             SessionEvent::Reconnected => {
-                if let Some(id) = this.id.clone().filter(|id| !id.is_local()) {
+                // the account is back, so a page that gave up loads again once it shows
+                if let Some(id) = this.id.clone().filter(|id| !id.is_local() && this.shown) {
                     this.open(&id, cx);
                     this.resume_similar(cx);
                 }
@@ -104,16 +105,23 @@ impl SongDetail {
             SessionEvent::LocalChanged => {
                 if let Some(id) = this.id.clone().filter(TrackId::is_local) {
                     this.clear();
-                    this.open(&id, cx);
+                    match this.shown {
+                        true => this.open(&id, cx),
+                        false => Self::page_changed(cx),
+                    }
                 }
             }
         })
         .detach();
-        cx.observe(&Network::global(cx), |this: &mut Self, _, cx| {
-            if !Network::lost(cx) {
-                this.resume_similar(cx);
-            }
-        })
+        // the network's own answer stops the page's reads as it goes, offline mode included,
+        // which lets go of no account and so raises no `WentOffline` without a stored one
+        cx.observe(
+            &Network::global(cx),
+            |this: &mut Self, _, cx| match Network::lost(cx) {
+                true => this.interrupt(cx),
+                false => this.restore(cx),
+            },
+        )
         .detach();
         // a change of the radio's choices offers the songs those choices allow, and never lets
         // an answer read under the old ones land
@@ -122,7 +130,14 @@ impl SongDetail {
             let rules = SimilarRules::of(settings.read(cx));
             if this.page.is_some() && this.similar_rules.is_some_and(|read| read != rules) {
                 this.similar = Rc::default();
-                this.read_similar(cx);
+                match this.shown {
+                    true => this.read_similar(cx),
+                    false => {
+                        this.stop_similar();
+                        this.similar_rules = None;
+                        this.similar_stopped = true;
+                    }
+                }
                 cx.notify();
             }
         })
@@ -141,6 +156,8 @@ impl SongDetail {
             similar_task: None,
             similar_rules: None,
             similar_stopped: false,
+            load_stopped: false,
+            shown: false,
         }
     }
 
@@ -230,7 +247,22 @@ impl SongDetail {
         }
     }
 
+    /// Shows or hides the page. Hiding stops its load, its lyrics and the read of the songs like
+    /// it, network work on tokio included, and `open` picks them up again when it shows.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if shown {
+            return;
+        }
+        self.lyrics_task = None;
+        self.stop_reads(cx);
+    }
+
     pub fn open(&mut self, id: &TrackId, cx: &mut Context<Self>) {
+        self.shown = true;
         if self.id.as_ref() == Some(id) && (self.loading || self.page.is_some()) {
             self.resume_similar(cx);
             return;
@@ -325,7 +357,7 @@ impl SongDetail {
         let settings = Musicat::global(cx).settings.read(cx);
         let rules = SimilarRules::of(settings);
         self.similar_rules = Some(rules);
-        if !id.is_local() && Network::lost(cx) {
+        if !self.shown || (!id.is_local() && Network::lost(cx)) {
             self.similar_stopped = true;
             return;
         }
@@ -364,7 +396,16 @@ impl SongDetail {
                 this.similar_task = None;
                 match loaded {
                     Ok(tracks) => this.similar = Rc::new(tracks),
-                    Err(error) => log::warn!("song: cannot read songs like the song: {error:#}"),
+                    Err(error) => {
+                        let reason = format!("{error:#}");
+                        log::warn!("song: cannot read songs like the song: {reason}");
+                        // a lost connection reads them again once it is back, while a refusal
+                        // from the provider stays as it is
+                        if music::trouble::offline(&reason) {
+                            this.similar_stopped = true;
+                            Network::failed(&reason, cx);
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -376,12 +417,50 @@ impl SongDetail {
         });
     }
 
-    /// Reads the songs like the open one again when going offline cut their read short, once
-    /// the page and the network are back. Until a read starts again it stays marked as stopped.
+    /// Reads the songs like the open one again when going offline or hiding the page cut their
+    /// read short, once the page shows and the network is back. Until a read starts again it
+    /// stays marked as stopped.
     fn resume_similar(&mut self, cx: &mut Context<Self>) {
-        if self.page.is_some() && self.similar_stopped && self.similar_task.is_none() {
+        if self.shown && self.page.is_some() && self.similar_stopped && self.similar_task.is_none()
+        {
             self.read_similar(cx);
         }
+    }
+
+    /// Stops what the page asks of the network for a song that needs it, as going offline does.
+    fn interrupt(&mut self, cx: &mut Context<Self>) {
+        if self.id.as_ref().is_some_and(|id| !id.is_local()) {
+            self.stop_reads(cx);
+        }
+    }
+
+    /// Stops the page's load and the read of the songs like it, marking each to run again.
+    fn stop_reads(&mut self, cx: &mut Context<Self>) {
+        if self.similar_task.is_some() {
+            self.stop_similar();
+            self.similar_stopped = true;
+            cx.notify();
+        }
+        if self.loading {
+            self.cancel_load();
+            self.load_stopped = true;
+            Self::page_changed(cx);
+        }
+    }
+
+    /// Picks up what going offline stopped once the network is back, while the page shows. A
+    /// hidden page waits for `open`.
+    fn restore(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || Network::lost(cx) {
+            return;
+        }
+        let Some(id) = self.id.clone().filter(|id| !id.is_local()) else {
+            return;
+        };
+        if self.load_stopped {
+            self.open(&id, cx);
+        }
+        self.resume_similar(cx);
     }
 
     /// Stops the read of the songs like the open one, its work on tokio included.
@@ -409,6 +488,7 @@ impl SongDetail {
         self.stop_similar();
         self.similar_rules = None;
         self.similar_stopped = false;
+        self.load_stopped = false;
         self.id = None;
         self.page = None;
         self.error = None;

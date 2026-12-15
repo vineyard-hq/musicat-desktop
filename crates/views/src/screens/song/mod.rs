@@ -16,7 +16,7 @@ use gpui::{
 };
 use i18n::t;
 use music::features::{ArtistBios, Radio};
-use music::{ArtistProfile, Lyrics, Track};
+use music::{ArtistProfile, Lyrics, Track, TrackId};
 use router::Destination;
 use state::{
     LyricsState, Musicat, Origin, Outcome, Peek, Playback, Shelf, SongDetail, SongPageChanged,
@@ -144,7 +144,15 @@ impl SongView {
             );
         })
         .detach();
-        cx.observe(&detail, |_, _, cx| cx.notify()).detach();
+        cx.observe(&detail, |this, _, cx| {
+            // a menu whose song left its place, as when the songs like this one are read again
+            // under new choices, closes rather than open on the song that took that place
+            if this.context_menu.is_some() && this.menu_track(cx).is_none() {
+                this.context_menu = None;
+            }
+            cx.notify();
+        })
+        .detach();
         let current_playback = playback_status(&playback, cx);
         cx.observe(&playback, |this, playback, cx| {
             if this.playback_status.changed(&playback, cx) {
@@ -453,15 +461,22 @@ impl SongView {
         )
     }
 
-    fn menu(&self, cx: &mut Context<Self>) -> Option<Popup> {
-        let (song, position) = self.context_menu?;
+    /// The song the open menu is for, while it still stands where it was asked for.
+    fn menu_track(&self, cx: &App) -> Option<Track> {
+        let (song, _) = self.context_menu.as_ref()?;
         let detail = self.detail.read(cx);
-        let track = match song {
+        match song {
             Menued::Song => detail.track(),
-            Menued::Album(place) => self.album.get(place),
-            Menued::Similar(place) => detail.similar().get(place),
+            Menued::Album(place) => place.find(&self.album),
+            Menued::Similar(place) => place.find(detail.similar()),
         }
-        .cloned()?;
+        .cloned()
+    }
+
+    fn menu(&self, cx: &mut Context<Self>) -> Option<Popup> {
+        let (_, position) = self.context_menu.as_ref()?;
+        let position = *position;
+        let track = self.menu_track(cx)?;
 
         Some(
             Popup::new(position, self.track_menu.for_track(&track, cx)).on_close(cx.listener(
@@ -497,13 +512,13 @@ impl SongView {
             .iter()
             .position(|listed| listed.id.as_ref() == Some(id))?;
         let view = self.me.clone();
+        let listed = self.album.clone();
         Some(
             Place::new(self.album.clone(), at, album, name, self.playback.clone()).on_context_menu(
                 move |place, event, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.open_menu(Menued::Album(place), event, cx)
-                    })
-                    .ok();
+                    let song = Menued::Album(Bound::at(&listed, place));
+                    view.update(cx, |this, cx| this.open_menu(song, event, cx))
+                        .ok();
                 },
             ),
         )
@@ -524,6 +539,7 @@ impl SongView {
             .as_ref()
             .map(|seed| Origin::radio(seed).named(track.name.clone()));
         let queued = tracks.clone();
+        let listed = tracks.clone();
         let playback = self.playback.clone();
         let view = self.me.clone();
 
@@ -554,10 +570,9 @@ impl SongView {
                 cx.notify();
             }))
             .on_context_menu(move |place, event, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.open_menu(Menued::Similar(place), event, cx)
-                })
-                .ok();
+                let song = Menued::Similar(Bound::at(&listed, place));
+                view.update(cx, |this, cx| this.open_menu(song, event, cx))
+                    .ok();
             })
             .on_start(move |place, cx| {
                 playback.update(cx, |playback, cx| {
@@ -877,14 +892,38 @@ impl Render for SongView {
 }
 
 /// Which of the page's songs a menu is open for.
-#[derive(Clone, Copy)]
 enum Menued {
     /// The open song itself.
     Song,
-    /// The song at this place on its album.
-    Album(usize),
-    /// The song at this place among those like it.
-    Similar(usize),
+    /// A song on its album.
+    Album(Bound),
+    /// A song among those like it.
+    Similar(Bound),
+}
+
+/// A song in one of the page's lists, held by its place and its id together, so a list that
+/// changes under an open menu never hands the menu whichever song took that place.
+struct Bound {
+    place: usize,
+    id: Option<TrackId>,
+}
+
+impl Bound {
+    /// The song at `place` in `listed`, the list the listener clicked in.
+    fn at(listed: &[Track], place: usize) -> Self {
+        Self {
+            place,
+            id: listed.get(place).and_then(|track| track.id.clone()),
+        }
+    }
+
+    /// The song in `listed` this was bound to, while it still stands at its place.
+    fn find<'a>(&self, listed: &'a [Track]) -> Option<&'a Track> {
+        let id = self.id.as_ref()?;
+        listed
+            .get(self.place)
+            .filter(|track| track.id.as_ref() == Some(id))
+    }
 }
 
 /// The page's two columns: `main`, which leads, and the narrower `side` beside it. On a page
@@ -1105,5 +1144,21 @@ mod tests {
         assert_eq!(position(&song(1, 1), &[], false), Some((None, 1)));
         assert_eq!(position(&song(2, 3), &[], false), Some((Some(2), 3)));
         assert_eq!(position(&song(0, 0), &[], false), None);
+    }
+
+    #[test]
+    fn a_menu_stays_with_the_song_it_was_opened_for() {
+        let song = |id: &str| Track {
+            id: Some(TrackId::Provider(id.to_owned())),
+            ..Track::default()
+        };
+        let before = [song("video"), song("ada")];
+        let bound = Bound::at(&before, 0);
+        assert_eq!(bound.find(&before).and_then(|t| t.id.clone()), before[0].id);
+
+        // the list was read again and another song took the place the menu was opened on
+        let after = [song("ada"), song("bo")];
+        assert!(bound.find(&after).is_none());
+        assert!(Bound::at(&after, 5).find(&after).is_none());
     }
 }
