@@ -14,6 +14,9 @@ const OWN_WORD: &str = "default";
 /// The instance a debug build is when [`VARIABLE`] is unset, so a build from a checkout never
 /// lands on the person's own data by accident.
 const DEBUG: &str = "dev";
+/// The name every folder of the person's own Musicat went by before the rename. An instance
+/// named after it would open that data, so names starting with it are refused.
+const RETIRED: &str = "prototype";
 /// The longest instance name, so folder and pipe names stay short.
 const LONGEST: usize = 32;
 
@@ -34,7 +37,7 @@ impl fmt::Display for Refused {
         write!(
             f,
             "{VARIABLE}={:?} is not an instance name: use 1 to {LONGEST} lowercase letters, \
-             digits or dashes, starting with a letter or digit, or \"{OWN_WORD}\"",
+             digits or dashes, starting with a letter or digit and not with \"{RETIRED}\", or \"{OWN_WORD}\"",
             self.0
         )
     }
@@ -81,7 +84,8 @@ impl Instance {
             && suffix
                 .bytes()
                 .next()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric());
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            && !suffix.starts_with(RETIRED);
         match valid {
             true => Ok(Instance {
                 name: format!("{OWN}-{suffix}"),
@@ -155,6 +159,8 @@ mod tests {
             "-dash",
             "a b",
             "x".repeat(33).as_str(),
+            "prototype",
+            "prototype-dev",
         ] {
             assert!(
                 Instance::named(Some(bad), false).is_err(),
