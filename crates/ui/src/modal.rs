@@ -577,9 +577,13 @@ impl RenderOnce for Modal {
                         })
                         .when(!actions.is_empty(), |this| {
                             this.child(
+                                // the answers wrap onto a second line rather than run past the
+                                // dialog's edge when a long translation or a third one leaves
+                                // no room
                                 div()
                                     .flex()
                                     .flex_none()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_end()
                                     .gap_2()
