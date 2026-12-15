@@ -471,9 +471,13 @@ impl Imports {
                 this.database.clone(),
                 std::mem::take(&mut this.unkept_stops),
             );
+            // Each Stop is kept on its own, so one the store refuses (its account's imports were
+            // forgotten) never keeps another account's Stop from being saved.
             let saved = this.io.spawn_blocking(move || {
                 for (scope, id) in &stops {
-                    store::ask_stop(&database, scope, id)?;
+                    if let Err(error) = store::ask_stop(&database, scope, id) {
+                        log::warn!("imports: cannot keep that an import was stopped: {error:#}");
+                    }
                 }
                 Ok(())
             });
