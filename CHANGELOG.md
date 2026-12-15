@@ -154,7 +154,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Resetting the queue while a song plays again no longer counts it as a second play.
 - Restarting partway through a long playlist keeps the whole queue, and turning shuffle off afterwards returns to the playlist's own order.
 - Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
-- `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.
+- `musicat play <files>` starts Musicat with local files when it is not running, as `musicat <files>` does.
 - A local scan tells you when playlist or favorite songs point to music files that are missing.
 - SoundCloud asks again briefly when it is busy instead of failing at once.
 - Hide details on Discord now also keeps the title and artist out of the status name.
