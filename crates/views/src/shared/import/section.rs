@@ -448,8 +448,9 @@ fn around(back: bool, on_list: bool) -> Around {
 
 /// Moves the focus on to the row that took the place of the row holding it, once that row was
 /// accepted or skipped and left, so the keyboard carries on from where it was. With no row left
-/// to take its place, only notes, the focus goes to the page's `exit`, its song list. Notes which
-/// row holds the focus now for the next frame.
+/// to take its place, only notes, the focus goes to the page's `exit`, its song list. A review
+/// left with no notes either is not drawn at all, so the page around it hands the focus on.
+/// Notes which row holds the focus now for the next frame.
 fn hand_on(
     key: &ElementId,
     entries: &[ReviewEntry],

@@ -56,6 +56,28 @@ enum Saveable {
 
 struct DetailTracks(Entity<Detail>);
 
+/// What the song list does as the keyboard leaves the import review that follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftReview {
+    /// The review went away under the focus, its last song accepted or skipped and no note
+    /// left, so the list takes the focus and the keyboard carries on there.
+    Focus,
+    /// Tab or Shift-Tab went from the review to the list, which comes into view with it.
+    Show,
+}
+
+impl LeftReview {
+    /// What the list does, told whether the review held the focus last frame, whether the page
+    /// still draws it, and whether the list holds the focus now.
+    fn of(held: bool, shown: bool, list_focused: bool) -> Option<Self> {
+        match (held, shown, list_focused) {
+            (true, false, _) => Some(Self::Focus),
+            (true, true, true) => Some(Self::Show),
+            _ => None,
+        }
+    }
+}
+
 impl Tracks for DetailTracks {
     fn tracks<'a>(&self, cx: &'a App) -> Joined<'a, Track> {
         self.0.read(cx).tracks().into()
@@ -1102,22 +1124,23 @@ impl Render for DetailView {
         if let Some(id) = &review {
             self.reveal(id, review_place, window, cx);
         }
-        // the section's last song was accepted or skipped from the keyboard: carry on in the list
         let held = review.is_some() && self.review_focus.contains_focused(window, cx);
         let list = self.table.read(cx).focus_handle(cx);
-        if self.review_held && review.is_none() {
-            let (list, table) = (list.clone(), self.table.clone());
-            window.on_next_frame(move |window, cx| {
-                window.focus(&list, cx);
-                table.update(cx, |table, cx| table.show_caret(window, cx));
-            });
-        }
-        // Tab or Shift-Tab left the section for the list: bring the list into view with it
-        if self.review_held && review.is_some() && list.is_focused(window) {
-            let table = self.table.clone();
-            window.on_next_frame(move |window, cx| {
-                table.update(cx, |table, cx| table.show_caret(window, cx))
-            });
+        match LeftReview::of(self.review_held, review.is_some(), list.is_focused(window)) {
+            Some(LeftReview::Focus) => {
+                let (list, table) = (list.clone(), self.table.clone());
+                window.on_next_frame(move |window, cx| {
+                    window.focus(&list, cx);
+                    table.update(cx, |table, cx| table.show_caret(window, cx));
+                });
+            }
+            Some(LeftReview::Show) => {
+                let table = self.table.clone();
+                window.on_next_frame(move |window, cx| {
+                    table.update(cx, |table, cx| table.show_caret(window, cx))
+                });
+            }
+            None => {}
         }
         self.review_held = held;
         // the section emptied, so the preview it started ends
@@ -1365,4 +1388,27 @@ fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Wind
             bar.aim(-goal, window);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_review_emptied_under_the_focus_hands_it_to_the_song_list() {
+        // the last song left with no note behind it, so the review is no longer drawn
+        assert_eq!(LeftReview::of(true, false, false), Some(LeftReview::Focus));
+    }
+
+    #[test]
+    fn tab_from_the_review_to_the_list_brings_the_list_into_view() {
+        assert_eq!(LeftReview::of(true, true, true), Some(LeftReview::Show));
+    }
+
+    #[test]
+    fn the_list_is_left_alone_while_the_review_did_not_hold_the_focus() {
+        assert_eq!(LeftReview::of(false, false, true), None);
+        assert_eq!(LeftReview::of(false, true, true), None);
+        assert_eq!(LeftReview::of(true, true, false), None);
+    }
 }
