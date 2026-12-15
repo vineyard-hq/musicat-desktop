@@ -615,7 +615,7 @@ impl PlaylistEditor {
                 )
                 .when_some(shown, |column, shown| match shown {
                     Recognition::Reading => column.child(ImportCardLoading::new()),
-                    Recognition::Found(found) => column.child(ImportCard::new(found)),
+                    Recognition::Found(found) => column.child(ImportCard::new(*found)),
                     Recognition::Problem(problem) => column.child(ImportTrouble::new(problem)),
                 }),
         )

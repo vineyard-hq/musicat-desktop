@@ -71,7 +71,7 @@ struct Asked {
 pub enum Recognition {
     /// The list is being looked up.
     Reading,
-    Found(Found),
+    Found(Box<Found>),
     Problem(Problem),
 }
 
@@ -540,7 +540,7 @@ impl Imports {
                 this.recognition = Some(match found {
                     Ok((source, preview, parts, earlier)) => {
                         let earlier = this.still_there(earlier, cx);
-                        Recognition::Found(Found {
+                        Recognition::Found(Box::new(Found {
                             source,
                             preview,
                             parts,
@@ -548,7 +548,7 @@ impl Imports {
                             earlier_name: earlier.name,
                             earlier_playlists: earlier.playlists,
                             file: None,
-                        })
+                        }))
                     }
                     Err(problem) => Recognition::Problem(problem),
                 });
@@ -633,7 +633,7 @@ impl Imports {
                             entries: Arc::new(chosen.entries),
                             completeness: chosen.completeness,
                         });
-                        Recognition::Found(Found {
+                        Recognition::Found(Box::new(Found {
                             source: chosen.source,
                             preview: chosen.preview,
                             parts: plan::parts(rows, limit).len(),
@@ -641,7 +641,7 @@ impl Imports {
                             earlier_name: earlier.name,
                             earlier_playlists: earlier.playlists,
                             file: Some(Box::new(chosen.facts)),
-                        })
+                        }))
                     }
                     Err(problem) => Recognition::Problem(problem),
                 });
