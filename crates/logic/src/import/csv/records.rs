@@ -6,6 +6,9 @@
 const DELIMITERS: [char; 3] = [',', ';', '\t'];
 /// The line Excel writes first to name a file's delimiter, such as `sep=;`.
 const SEPARATOR_LINE: &str = "sep=";
+/// The most lines one record may span. A quoted cell still open past them is a stray quote, so
+/// recovering from one reads at most this many lines again, however many rows are malformed.
+const RECORD_LINES: usize = 100;
 
 /// One record of the file: its cells, and the line it starts on, from 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,8 +78,9 @@ fn delimiter(line: &str) -> char {
 
 /// Splits `text` into records. A quoted cell may hold delimiters, line breaks and doubled quotes,
 /// and text after its closing quote is kept rather than refused. A line ends at CR, LF or CRLF.
-/// A quote never closed, or one that spans a line break and is closed by a quote with neither a
-/// delimiter nor a line end after it, spaces and tabs aside, is a stray: the row it opens in is
+/// A quote never closed, one that keeps its record open past [`RECORD_LINES`], or one that spans
+/// a line break and is closed by a quote with neither a delimiter nor a line end after it, spaces
+/// and tabs aside, is a stray: the row it opens in is
 /// kept as an unterminated record of its first line, and the text after that line is split again
 /// the same way, quotes included.
 fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
@@ -134,16 +138,15 @@ fn scan<'a>(
                         return unreadable(&text[record_at..], delimiter, lines, start, records);
                     }
                 }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
+                '\r' | '\n' => {
+                    if c == '\r' && chars.peek() == Some(&'\n') {
                         chars.next();
                         offset += 1;
                     }
                     line += 1;
-                    cell.push('\n');
-                }
-                '\n' => {
-                    line += 1;
+                    if line - start >= RECORD_LINES {
+                        return unreadable(&text[record_at..], delimiter, lines, start, records);
+                    }
                     cell.push('\n');
                 }
                 _ => cell.push(c),
@@ -297,6 +300,35 @@ mod tests {
         assert!(read[1].unterminated);
         assert_eq!(read[2].cells, ["x", "", "y"]);
         assert_eq!(read[2].line, 3);
+    }
+
+    #[test]
+    fn a_run_of_stray_quotes_is_read_in_bounded_work() {
+        // each row closes the quote the row above opened and opens another, so no record ends
+        // before the end of the file
+        let mut text = String::from("title,artist\n");
+        for _ in 0..20_000 {
+            text.push_str("x\",\"open\n");
+        }
+        let read = records(&text);
+        assert_eq!(read.len(), 20_001);
+        assert!(read[1..].iter().all(|record| record.unterminated));
+        assert_eq!(read[20_000].line, 20_001);
+    }
+
+    #[test]
+    fn a_quoted_cell_past_the_line_limit_is_a_stray() {
+        let lines = "line\n".repeat(RECORD_LINES);
+        let text = format!("title,artist\n\"{lines}\",Band\nlast,one");
+        let read = records(&text);
+        assert!(read[1].unterminated);
+        assert_eq!(
+            read.last().map(|record| record.cells.clone()),
+            Some(vec!["last".to_owned(), "one".to_owned()])
+        );
+        let lines = "line\n".repeat(RECORD_LINES - 2);
+        let text = format!("title,artist\n\"{lines}\",Band\nlast,one");
+        assert_eq!(records(&text).len(), 3);
     }
 
     #[test]
