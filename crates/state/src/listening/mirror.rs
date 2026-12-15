@@ -214,6 +214,17 @@ impl Mirror {
         self.entries.get(entry)?.track.id.as_ref()
     }
 
+    /// The command that moves the room on from the entry it plays to whatever it holds next, as
+    /// a song playing out does, or `None` when it plays nothing.
+    pub fn moving_on(&self) -> Option<Op> {
+        Some(Op::Advance {
+            from: Some(self.current.clone()?),
+            to: None,
+            position: 0,
+            playing: self.playing,
+        })
+    }
+
     /// The commands that bring the room to `local`, for the kinds of change `changed` says the
     /// listener made here. `track` finds the songs this app holds, for any the room does not
     /// know yet, and `position` is where the song here is now.
@@ -579,6 +590,23 @@ mod tests {
             context: context.iter().map(|song| id(song)).collect(),
             capped: false,
         }
+    }
+
+    /// Moving the room on names the entry it plays and leaves the next one to the room, as a song
+    /// playing out does. A room that plays nothing has nothing to move on from.
+    #[test]
+    fn moving_on_names_the_entry_playing_and_lets_the_room_pick_the_next() {
+        let mirror = room(&[("e2", "x")], &[("e3", "b")]);
+        assert_eq!(
+            mirror.moving_on(),
+            Some(Op::Advance {
+                from: Some("e1".into()),
+                to: None,
+                position: 0,
+                playing: true,
+            })
+        );
+        assert_eq!(Mirror::default().moving_on(), None);
     }
 
     /// A pause names the entry it is meant for, and says nothing of the queue.

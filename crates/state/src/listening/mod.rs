@@ -29,7 +29,7 @@ use crate::playback::Hold;
 use crate::{Io, Outcome, Playback, Queue, Session, SessionEvent, SessionState, Shelf, Toasts};
 use link::{Heard, Link};
 use mirror::{Changed, Local, Mirror, Now, Shared, common, rebase};
-use wire::{Reason, Reply, Request, Token, WireTrack};
+use wire::{Op, Reason, Reply, Request, Token, WireTrack};
 
 /// How many digits a session code has.
 pub const CODE_LENGTH: usize = 6;
@@ -209,6 +209,15 @@ impl PublishBaseline {
         self.entries = entries;
     }
 
+    /// Takes the song held for as what was last shared, so whatever plays here now goes out as a
+    /// move off it, even the song the queue here moved on to by itself when that one failed.
+    fn moved_off(&mut self, song: TrackId) {
+        if let Some(before) = self.mark.as_mut() {
+            before.track = Some(song);
+            before.row = None;
+        }
+    }
+
     /// Says what of the current local playback should be published, or `None` when nothing
     /// changed worth sharing. A track that played out is said only by the member that
     /// `announces`; anyone else advances its baseline once the next track loaded.
@@ -265,6 +274,14 @@ impl PublishBaseline {
 struct Applied {
     entry: String,
     row: Option<String>,
+}
+
+/// The session's song that cannot play here, and playback here as it was held for it, so the
+/// listener changing it is told apart from the hold.
+#[derive(Clone, Debug)]
+struct Held {
+    song: TrackId,
+    mark: Mark,
 }
 
 /// Hand-queue edits made here and not sent yet: the queue as last published and the room's
@@ -353,6 +370,15 @@ pub struct Listening {
     rebased: Option<Edits>,
     /// The room entry last brought in step with here.
     applied: Option<Applied>,
+    /// `Playback::fails` when last looked at, so a track that failed to load here is noticed
+    /// once.
+    fails: u64,
+    /// The session's songs that failed to load here, or whose copy here is not playable. They
+    /// are not loaded again, so a failure of this app's own, such as a region or a network, never
+    /// takes the song from the others.
+    unplayable: HashSet<TrackId>,
+    /// The song playback here is held for while the session plays it.
+    held: Option<Held>,
 }
 
 impl Listening {
@@ -414,6 +440,9 @@ impl Listening {
             end_sent: None,
             rebased: None,
             applied: None,
+            fails: 0,
+            unplayable: HashSet::new(),
+            held: None,
         }
     }
 
@@ -1018,6 +1047,9 @@ impl Listening {
     /// Forgets the copies of the session's songs read with this account, and any read of them
     /// under way.
     fn forget_own(&mut self) {
+        // what could not play under the account before may play under this one
+        self.unplayable.clear();
+        self.held = None;
         self.own.clear();
         self.reading = None;
         self.asked.clear();
@@ -1150,6 +1182,8 @@ impl Listening {
             self.waiting = None;
             self.waited = None;
             self.deferred = None;
+            // nothing is held for once the room plays nothing
+            self.held = None;
             self.stage_unsent(cx);
             if self.rebased.is_some() {
                 shared.upcoming = self.rebased_upcoming(shared.upcoming, cx);
@@ -1188,6 +1222,7 @@ impl Listening {
     /// Follows playback here: a state waiting for its track to come up, a change to share, and a
     /// track that just loaded, which is brought in step while a seek still costs nothing heard.
     fn on_playback(&mut self, cx: &mut Context<Self>) {
+        self.notice_failure(cx);
         let loading = self.playback.read(cx).is_loading();
         let loaded = std::mem::replace(&mut self.loading, loading) && !loading;
         if self.waiting.is_some() {
@@ -1444,6 +1479,13 @@ impl Listening {
         let Some(entry) = state.current.as_ref().map(|(entry, _)| entry.clone()) else {
             return;
         };
+        // a song that failed here, or that this account's copy says will not play, is not
+        // loaded: the session stays on it for the others, and this app waits for the next one
+        if !track.playable || self.unplayable.contains(&id) {
+            self.unplayable.insert(id.clone());
+            return self.stay_on(id, cx);
+        }
+        self.held = None;
         if state.playing && self.finishing(&id, cx) {
             self.waiting = Some(state);
             return;
@@ -1566,13 +1608,10 @@ impl Listening {
         {
             return;
         }
-        if self.link.is_none() {
+        if self.link.is_none() || self.notice_failure(cx) || !self.keep_hold(cx) {
             return;
         }
         self.trim_overflow(cx);
-        let Some(link) = &self.link else {
-            return;
-        };
         let mark = self.mark(cx);
         let (seeks, ends, loading, position) = {
             let playback = self.playback.read(cx);
@@ -1617,6 +1656,22 @@ impl Listening {
             "listening: {changed:?} here, {} changes for the room",
             ops.len()
         );
+        // a batch the link refused never went out: the baseline stays as it was, so the edits
+        // are still told apart from it and go out on the room once the seat is back
+        if !self.send(ops, cx) {
+            return;
+        }
+        let entries = self.mirror.queued_entries();
+        self.baseline
+            .published(mark, seeks, ends, starting, entries);
+    }
+
+    /// Sends `ops` to the room as commands, each answered on its own. Answers `false` when the
+    /// link refused them, which is then made again.
+    fn send(&mut self, ops: Vec<Op>, cx: &mut Context<Self>) -> bool {
+        let Some(link) = &self.link else {
+            return false;
+        };
         let first = self.next_command + 1;
         let commands: Vec<Request> = ops
             .into_iter()
@@ -1624,19 +1679,123 @@ impl Listening {
             .map(|(op, id)| Request::Command { id, op })
             .collect();
         let count = commands.len() as u64;
-        // a batch the link refused never went out: the baseline stays as it was, so the edits
-        // are still told apart from it and go out on the room once the seat is back
         if !link.send_all(commands) {
-            return self.lost(cx);
+            self.lost(cx);
+            return false;
         }
         self.next_command += count;
         self.pending.extend(first..first + count);
         if !self.pending.is_empty() {
             self.pending_since = Some(Instant::now());
         }
-        let entries = self.mirror.queued_entries();
-        self.baseline
-            .published(mark, seeks, ends, starting, entries);
+        true
+    }
+
+    /// Notices a track that failed to load here. When it is the session's song, the failure is
+    /// this app's own, such as a region or a network, and not the session's: the song is not
+    /// loaded again and playback here is held for it, rather than move on and take everyone
+    /// else off it. A failure while held, as of the song playback here moved on to by itself,
+    /// keeps the hold. Answers whether playback here is held.
+    fn notice_failure(&mut self, cx: &mut Context<Self>) -> bool {
+        let playback = self.playback.read(cx);
+        let fails = playback.fails();
+        if std::mem::replace(&mut self.fails, fails) == fails || self.room.is_none() {
+            return false;
+        }
+        let shared = self.mirror.shared();
+        let Some(song) = held_for(
+            playback.given_up(),
+            shared.track_id(),
+            self.held.as_ref().map(|held| &held.song),
+        ) else {
+            return false;
+        };
+        self.unplayable.insert(song.clone());
+        self.stay_on(song, cx);
+        true
+    }
+
+    /// Holds playback here while the session plays `song`, which cannot play here. Playback is
+    /// paused where it stands, which after a failure is the song the queue moved on to, and taken
+    /// as shared, so nothing of it goes to the session. The hold lasts until the session moves on.
+    fn stay_on(&mut self, song: TrackId, cx: &mut Context<Self>) {
+        if self.held.as_ref().is_none_or(|held| held.song != song) {
+            log::info!(
+                "listening: {song} cannot play here, holding playback until the session moves on"
+            );
+        }
+        if self.playback.read(cx).wants_playing() {
+            self.playback.update(cx, |playback, cx| {
+                playback.locally(cx, |playback, cx| playback.pause(cx))
+            });
+        }
+        self.deferred = None;
+        self.settle_baseline(cx);
+        self.held = Some(Held {
+            song,
+            mark: self.mark(cx),
+        });
+    }
+
+    /// Keeps playback here held while the session plays a song that cannot play here, and
+    /// answers whether what the listener changed may go to the session. Only the host may move
+    /// the session off such a song, by playing or picking anything here, which then plays for
+    /// everyone. Anyone else is held again, so no member takes the others off a song they have.
+    fn keep_hold(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(held) = &self.held else {
+            return true;
+        };
+        let hosting = self.room.as_ref().is_some_and(Room::hosting);
+        let song = held.song.clone();
+        match on_hold(&held.mark, &self.mark(cx), hosting) {
+            OnHold::Unchanged => false,
+            OnHold::Again => {
+                self.stay_on(song, cx);
+                false
+            }
+            OnHold::TakenOver => {
+                log::info!(
+                    "listening: the host moved the session off {song}, which cannot play here"
+                );
+                self.held = None;
+                self.baseline.moved_off(song);
+                true
+            }
+        }
+    }
+
+    /// Moves the session on from a song that cannot play here once it would have played out,
+    /// when this app is the one that says a song ended. Its end is never heard here, and nobody
+    /// else says it, so the session would otherwise stand still on it. Once the room answers,
+    /// playback here is brought in step with where it went.
+    fn carry_on(&mut self, cx: &mut Context<Self>) {
+        let Some(held) = &self.held else {
+            return;
+        };
+        if self.asking
+            || self.resyncing.is_some()
+            || !self.pending.is_empty()
+            || !self.room.as_ref().is_some_and(Room::announces)
+            || !self.ready(cx)
+        {
+            return;
+        }
+        let state = self.mirror.shared();
+        if !moves_on(
+            &held.song,
+            state.track_id(),
+            state.playing,
+            self.past_end(&state),
+        ) {
+            return;
+        }
+        let Some(op) = self.mirror.moving_on() else {
+            return;
+        };
+        log::info!("listening: the session's song played out without playing here, moving it on");
+        if self.send(vec![op], cx) {
+            self.behind = true;
+        }
     }
 
     /// Takes out the songs queued here that the room's full hand queue has no place for, and
@@ -1706,6 +1865,7 @@ impl Listening {
                             }
                         }
                     }
+                    this.carry_on(cx);
                     match this.waiting.is_some() {
                         true => this.catch_up(cx),
                         false => this.realign(DRIFT, cx),
@@ -2103,6 +2263,46 @@ fn give_up(ending: Option<Instant>, end_tries: u32, retries: u32) -> Option<Give
     }
 }
 
+/// The session's song a track that failed to load here holds playback for: the one the session
+/// plays, when that is what failed, or while playback is held already, the song held for,
+/// whatever failed since, as the song the queue here moved on to by itself.
+fn held_for(
+    failed: Option<&TrackId>,
+    playing: Option<&TrackId>,
+    held: Option<&TrackId>,
+) -> Option<TrackId> {
+    match (failed, held) {
+        (Some(failed), _) if playing == Some(failed) => Some(failed.clone()),
+        (_, Some(held)) => Some(held.clone()),
+        _ => None,
+    }
+}
+
+/// What a look at playback here calls for while it is held for a song that cannot play here.
+#[derive(Debug, PartialEq, Eq)]
+enum OnHold {
+    /// Nothing changed since the hold.
+    Unchanged,
+    /// A member changed something, which is undone, since only the host moves the session off.
+    Again,
+    /// The host played or picked something, which the session plays now.
+    TakenOver,
+}
+
+fn on_hold(held: &Mark, now: &Mark, hosting: bool) -> OnHold {
+    match (held == now, hosting) {
+        (true, _) => OnHold::Unchanged,
+        (false, false) => OnHold::Again,
+        (false, true) => OnHold::TakenOver,
+    }
+}
+
+/// Whether the session is moved on from the song `held` that cannot play here: it is still the
+/// one the session plays, plays on, and would have played out by now.
+fn moves_on(held: &TrackId, playing: Option<&TrackId>, running: bool, over: bool) -> bool {
+    playing == Some(held) && running && over
+}
+
 fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
 }
@@ -2116,10 +2316,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ANSWER, Applied, Changed, END_TRIES, GiveUp, Intent, Mark, Overdue, PublishBaseline,
-        RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING, Waits, apply_track_switch,
-        capped, end_due, end_spent, give_up, overdue, overflow, own_echo, seat_request, signed,
-        switches,
+        ANSWER, Applied, Changed, END_TRIES, GiveUp, Intent, Mark, OnHold, Overdue,
+        PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING, Waits,
+        apply_track_switch, capped, end_due, end_spent, give_up, held_for, moves_on, on_hold,
+        overdue, overflow, own_echo, seat_request, signed, switches,
     };
 
     fn mark(track: &str, playing: bool, upcoming: &[(&str, bool)]) -> Mark {
@@ -2510,5 +2710,54 @@ mod tests {
         assert!(!end_due(asked, asked, true, 1), "one is out already");
         assert!(end_due(asked, None, true, END_TRIES - 1));
         assert!(!end_due(asked, None, true, END_TRIES));
+    }
+    /// A song that fails to load here holds playback for it only when it is the session's own,
+    /// and a failure while held, as of the song the queue moved on to, keeps the same hold.
+    #[test]
+    fn a_failure_holds_for_the_sessions_song_only() {
+        let (a, b) = (song("a"), song("b"));
+        assert_eq!(held_for(Some(&a), Some(&a), None), Some(a.clone()));
+        assert_eq!(held_for(Some(&b), Some(&a), None), None);
+        assert_eq!(held_for(None, Some(&a), None), None);
+        assert_eq!(held_for(Some(&b), Some(&a), Some(&a)), Some(a.clone()));
+    }
+
+    /// While held, a member who plays or skips is held again, and the host who does moves the
+    /// session on.
+    #[test]
+    fn only_the_host_moves_the_session_off_a_held_song() {
+        let held = mark("b", false, &[("c", false)]);
+        let played = mark("b", true, &[("c", false)]);
+        assert_eq!(on_hold(&held, &held, false), OnHold::Unchanged);
+        assert_eq!(on_hold(&held, &held, true), OnHold::Unchanged);
+        assert_eq!(on_hold(&held, &played, false), OnHold::Again);
+        assert_eq!(on_hold(&held, &played, true), OnHold::TakenOver);
+    }
+
+    /// The host taking over plays what is here for everyone: the song the queue moved on to
+    /// after the failure goes out as a move off the held song, playing.
+    #[test]
+    fn a_host_taking_over_shares_the_song_here_as_a_move() {
+        let mut baseline = PublishBaseline::default();
+        let held = mark("b", false, &[("c", false)]);
+        baseline.record(held, 0, 0, HashSet::new());
+        baseline.moved_off(song("a"));
+        let changed = baseline
+            .changes(&mark("b", true, &[("c", false)]), 0, 0, false, false)
+            .unwrap();
+        assert!(changed.track && changed.playback);
+        assert!(!changed.queue && !changed.ended);
+    }
+
+    /// The session moves on from a held song only once it would have played out while playing,
+    /// and only while it is still the song the session plays.
+    #[test]
+    fn a_held_song_is_moved_on_from_once_it_played_out() {
+        let (a, b) = (song("a"), song("b"));
+        assert!(moves_on(&a, Some(&a), true, true));
+        assert!(!moves_on(&a, Some(&a), true, false));
+        assert!(!moves_on(&a, Some(&a), false, true));
+        assert!(!moves_on(&a, Some(&b), true, true));
+        assert!(!moves_on(&a, None, true, true));
     }
 }
