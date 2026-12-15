@@ -1365,6 +1365,27 @@ impl std::fmt::Display for Conflict {
 
 impl std::error::Error for Conflict {}
 
+/// A provider refusing a write as malformed or not allowed, such as a song it will not take
+/// into a playlist. Sending the same write again is refused again, so whoever finds this in the
+/// error's chain gives up on it rather than retrying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusedWrite;
+
+impl RefusedWrite {
+    /// Whether `error` is, or was caused by, a provider refusing a write as it stands.
+    pub fn of(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
+
+impl std::fmt::Display for RefusedWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the provider refused the write as it stands")
+    }
+}
+
+impl std::error::Error for RefusedWrite {}
+
 /// A lyrics source that is still looking for a track's lyrics and expects to have an answer
 /// later. Whoever asked finds this in the error's chain, and must not take it for a source that
 /// found nothing: asking again later may find lyrics.

@@ -2022,6 +2022,9 @@ fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
     refusal_with(status, said, |status, said| match status {
         StatusCode::NOT_FOUND => said.context(Gone),
         StatusCode::CONFLICT => said.context(Conflict),
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            said.context(music::RefusedWrite)
+        }
         _ => said,
     })
 }
