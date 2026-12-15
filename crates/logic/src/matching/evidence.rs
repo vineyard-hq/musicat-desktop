@@ -4,11 +4,15 @@
 use std::time::Duration;
 
 use music::Version;
-use music::import::{Explicit, SourceRecording};
+use music::import::Explicit;
+#[cfg(any(test, feature = "bench"))]
+use music::import::SourceRecording;
 use music::version;
 
 use super::artists::{self, Agreement, Name};
-use super::catalog::{Candidate, Upload};
+#[cfg(any(test, feature = "bench"))]
+use super::catalog::Candidate;
+use super::catalog::Upload;
 use super::form::Form;
 use super::normalise::numbers;
 use super::policy::Policy;
