@@ -424,6 +424,11 @@ toast-import-updated-some = { $count } of { $total ->
     [one] { " · " }1 repeat kept once
    *[other] { " · " }{ $repeats } repeats kept once
 }
+toast-import-up-to-date = The playlist is already up to date
+toast-import-up-to-date-repeats = { $repeats ->
+    [one] 1 repeat kept once
+   *[other] { $repeats } repeats kept once
+}
 toast-import-stopped = Import stopped
 toast-import-stopped-note = { $count ->
     [one] The song already added stays in the playlist

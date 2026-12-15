@@ -2821,6 +2821,22 @@ fn ended_outcome(job: &Job) -> Outcome {
     }
 }
 
+/// Whether `job` is an update that put in none of the list's `new` songs because there were
+/// none, left nothing for the listener's review and read the whole list, so the playlist is
+/// already up to date.
+fn up_to_date(job: &Job, added: u32, new: u32) -> bool {
+    let whole = match job.completeness {
+        Completeness::Partial {
+            why: Shortfall::Rows { .. },
+            ..
+        }
+        | Completeness::Whole
+        | Completeness::Unknown => true,
+        Completeness::Partial { .. } => false,
+    };
+    job.refresh && whole && added == 0 && new == 0 && review::left_out(&job.counts) == 0
+}
+
 /// The toast that says how a job ended, counted as "N of M songs added".
 fn ended_toast(job: &Job) -> Toast {
     let counts = job.counts;
@@ -2843,6 +2859,15 @@ fn ended_toast(job: &Job) -> Toast {
         (Phase::Stopped, _) => Toast::new(outcome, "toast-import-stopped")
             .count(counts.written as usize)
             .note("toast-import-stopped-note"),
+        // an update with nothing to add and nothing to look at says so without counting, and
+        // names only the list's repeats, which say why the playlist is shorter than the list
+        _ if up_to_date(job, added, songs.saturating_sub(carried)) => {
+            let toast = Toast::new(outcome, "toast-import-up-to-date");
+            match counts.repeats {
+                0 => toast,
+                _ => toast.note("toast-import-up-to-date-repeats"),
+            }
+        }
         // a file read whole but for rows that could not be brought in is imported as its card
         // said: the count is of the file's songs, and its rows that could not be read and those
         // that point to a file on the computer are named apart, as the card names them
@@ -3517,6 +3542,41 @@ mod tests {
     }
 
     #[test]
+    fn an_update_with_nothing_new_says_the_playlist_is_up_to_date() {
+        let entries = [
+            entry(0, EntryOutcome::Earlier, true),
+            entry(1, EntryOutcome::Earlier, true),
+        ];
+        let mut update = job(1, "one");
+        update.refresh = true;
+        update.created = true;
+        update.phase = Phase::Done;
+        update.counts = Counts::of(&entries);
+        assert_eq!(ended_toast(&update).key.as_ref(), "toast-import-up-to-date");
+        // a file whose unreadable rows the card named is still up to date
+        update.completeness = Completeness::Partial {
+            read: 2,
+            expected: Some(4),
+            why: Shortfall::Rows {
+                unreadable: 1,
+                local: 1,
+            },
+        };
+        assert_eq!(ended_toast(&update).key.as_ref(), "toast-import-up-to-date");
+        // a song left for review keeps the counts
+        let mut doubt = update.clone();
+        doubt.counts = Counts::of(&[
+            entry(0, EntryOutcome::Earlier, true),
+            entry(1, EntryOutcome::Earlier, true),
+            entry(2, EntryOutcome::Unresolved, false),
+        ]);
+        assert_ne!(ended_toast(&doubt).key.as_ref(), "toast-import-up-to-date");
+        // a new import of the same songs says how many it added
+        update.refresh = false;
+        assert_ne!(ended_toast(&update).key.as_ref(), "toast-import-up-to-date");
+    }
+
+    #[test]
     fn only_an_ending_with_something_to_do_stays_until_dismissed() {
         let mut ended = job(1, "one");
         ended.created = true;
@@ -3705,10 +3765,7 @@ mod tests {
         // an update that found nothing new still says why the playlist is shorter than the list
         ended.refresh = true;
         ended.counts.carried = 179;
-        assert_eq!(
-            note_text(&ended_toast(&ended)),
-            "No new songs to add · 3 repeats kept once"
-        );
+        assert_eq!(note_text(&ended_toast(&ended)), "3 repeats kept once");
         // and a read cut short says it too
         ended.refresh = false;
         ended.counts.carried = 0;
