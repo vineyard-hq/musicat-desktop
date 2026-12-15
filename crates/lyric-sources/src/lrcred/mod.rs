@@ -11,6 +11,8 @@ use music::{LyricsHit, LyricsProvider, LyricsQuery};
 const SOURCE: &str = lyrics::LRC_RED;
 const SEARCH: &str = "https://lrc.red/api/v1";
 const TRUST: u32 = 180;
+/// A catalogue page or an individual TTML sheet, after HTTP decompression.
+const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The most matching sheets one lookup opens, so an unusable or cut-short first sheet falls back
 /// to the next match without walking the whole catalogue answer.
 const TRIES: usize = 3;
@@ -64,10 +66,7 @@ impl LrcRed {
         if !status.is_success() {
             anyhow::bail!("the apple lyrics catalogue answered with status {status}");
         }
-        let found: Found = response
-            .json()
-            .await
-            .map_err(reqwest::Error::without_url)
+        let found: Found = serde_json::from_slice(&crate::read_limited(response, MAX_BYTES).await?)
             .context("cannot read the apple lyrics catalogue response")?;
         Ok(found.results)
     }
@@ -85,11 +84,8 @@ impl LrcRed {
         if !status.is_success() {
             anyhow::bail!("the apple lyrics sheet answered with status {status}");
         }
-        response
-            .text()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("cannot read the apple lyrics sheet")
+        let bytes = crate::read_limited(response, MAX_BYTES).await?;
+        String::from_utf8(bytes).context("cannot read the apple lyrics sheet")
     }
 }
 

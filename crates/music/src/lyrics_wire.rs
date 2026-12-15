@@ -10,7 +10,28 @@ use crate::{Lyrics, LyricsHit, LyricsQuery, TrackKey};
 
 /// Cache identity of the lookup itself. Each sheet keeps its original source for credits.
 pub const ONLINE: &str = "Musicat Online";
+/// Core replies required to count a streamed lookup as complete.
 pub const SOURCES: &[&str] = &["Apple Music", "Kugou", "NetEase", "LrcLib", "YouTube Music"];
+
+/// Names the client can display and cache even when the server runs an optional trial.
+/// A worker without these catalogues can still complete every lookup.
+pub const OPTIONAL_SOURCES: &[&str] = &["QQ Music", "Kuwo"];
+
+/// The online source called `name`, core or optional, or `None` for one this build cannot credit.
+pub fn source(name: &str) -> Option<&'static str> {
+    SOURCES
+        .iter()
+        .chain(OPTIONAL_SOURCES)
+        .copied()
+        .find(|known| *known == name)
+}
+
+/// Whether a reply from `source` answers the lookup. A core source answers even with no sheets,
+/// an optional one only with sheets, so a lookup in which every core source failed is a failure
+/// rather than a track with no lyrics.
+pub fn answers(source: &str, found: bool) -> bool {
+    found || SOURCES.contains(&source)
+}
 
 /// Only recording metadata crosses the network. Local paths and account identifiers stay local.
 #[derive(Debug, Serialize, Deserialize)]
@@ -123,11 +144,8 @@ impl Event {
         let Self::Reply { source, hits } = self else {
             return Ok(None);
         };
-        let source = SOURCES
-            .iter()
-            .copied()
-            .find(|name| *name == source)
-            .ok_or_else(|| anyhow::anyhow!("unknown online lyrics source"))?;
+        let source =
+            self::source(&source).ok_or_else(|| anyhow::anyhow!("unknown online lyrics source"))?;
         Ok(Some((
             source,
             hits.into_iter()
@@ -157,6 +175,28 @@ fn valid_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_replies_are_known_but_never_required() {
+        for &source in OPTIONAL_SOURCES {
+            assert!(!SOURCES.contains(&source));
+            let reply = Event::reply(source, Vec::new())
+                .into_reply()
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.0, source);
+        }
+    }
+
+    #[test]
+    fn only_a_core_reply_or_an_optional_sheet_answers_a_lookup() {
+        assert!(answers("Kugou", false));
+        assert!(answers("QQ Music", true));
+        assert!(!answers("QQ Music", false));
+        assert!(!answers("Kuwo", false));
+        assert_eq!(source("Kuwo"), Some("Kuwo"));
+        assert_eq!(source("Local"), None);
+    }
 
     #[test]
     fn file_ids_and_account_names_stay_on_device() {

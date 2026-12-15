@@ -10,7 +10,8 @@ use music::{
     Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice, escape,
 };
 use serde::Deserialize;
-use tokio::task::JoinSet;
+
+use crate::candidates::{Found, Songs};
 
 const SOURCE: &str = "Kugou";
 const SEARCH: &str = "https://mobiles.kugou.com/api/v3/search/song";
@@ -22,6 +23,7 @@ const SHEETS: usize = 2;
 /// The most candidates one song may open, so a sheet that fails to download or parse falls back
 /// to the next candidate rather than leaving the song empty.
 const TRIES: usize = 4;
+const SHEET_BYTES: usize = 1024 * 1024;
 const CIPHER: [u8; 16] = [
     0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
 ];
@@ -93,7 +95,7 @@ impl Kugou {
         Ok(answer.candidates)
     }
 
-    async fn krc(&self, candidate: &Candidate) -> Result<String> {
+    async fn krc(&self, candidate: &Candidate) -> Result<Option<String>> {
         let response = self
             .http
             .get(DOWNLOAD)
@@ -114,16 +116,14 @@ impl Kugou {
         if !status.is_success() {
             anyhow::bail!("the kugou lyric download answered with status {status}");
         }
-        let answer: Download = response
-            .json()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("cannot read the kugou download response")?;
-        let content = answer
+        let answer: Download =
+            serde_json::from_slice(&crate::read_limited(response, SHEET_BYTES).await?)
+                .context("cannot read the kugou download response")?;
+        // A missing or corrupt sheet is a completed miss. Only a failed request needs retrying.
+        Ok(answer
             .content
-            .filter(|content| !content.is_empty())
-            .context("kugou handed over an empty sheet")?;
-        decode(&content)
+            .as_deref()
+            .and_then(|content| decode(content).ok()))
     }
 }
 
@@ -162,6 +162,11 @@ impl Song {
     fn length(&self) -> Option<Duration> {
         (self.duration > 0).then(|| Duration::from_secs(self.duration))
     }
+
+    /// How many whole seconds this song's length lies from `duration`, the shortlist's order.
+    fn gap(&self, duration: Duration) -> u64 {
+        self.duration.abs_diff(duration.as_secs())
+    }
 }
 
 #[derive(Deserialize)]
@@ -199,52 +204,51 @@ impl LyricsProvider for Kugou {
             query.duration,
         );
 
-        let mut tasks = JoinSet::new();
+        let mut asked = Songs::default();
         for song in songs {
             let kugou = Self {
                 http: self.http.clone(),
             };
             let title = query.title.clone();
             let query = query.clone();
-            tasks.spawn(async move {
-                let candidates = kugou
+            asked.spawn(song.gap(query.duration), async move {
+                let Ok(candidates) = kugou
                     .candidates(&song)
                     .await
                     .inspect_err(|_| log::warn!("lyrics: kugou did not list a song's sheets"))
-                    .ok()?;
+                else {
+                    return Found::Failed;
+                };
                 let mut hits: Vec<LyricsHit> = Vec::new();
+                let mut failed = false;
                 for candidate in worded_first(candidates) {
                     let Ok(krc) = kugou
                         .krc(&candidate)
                         .await
                         .inspect_err(|_| log::warn!("lyrics: kugou did not hand over a sheet"))
                     else {
+                        failed = true;
                         continue;
                     };
+                    let Some(krc) = krc else { continue };
                     hits.extend(hit(&song, &krc, &title));
                     if enough(&query, &hits) {
                         break;
                     }
                 }
-                Some(hits)
+                match hits.is_empty() && failed {
+                    true => Found::Failed,
+                    false => Found::Hits(hits),
+                }
             });
         }
-
-        let mut hits = Vec::new();
-        while let Some(found) = tasks.join_next().await {
-            hits.extend(found.ok().flatten().unwrap_or_default());
-        }
-        Ok(hits)
+        asked.gather(query, SOURCE).await
     }
 }
 
 fn shortlist(songs: Vec<Song>, duration: Duration) -> Vec<Song> {
     let mut songs = songs;
-    songs.sort_by_key(|song| {
-        Duration::from_secs(song.duration)
-            .as_secs()
-            .abs_diff(duration.as_secs())
-    });
+    songs.sort_by_key(|song| song.gap(duration));
     songs.truncate(SONGS);
     songs
 }
@@ -278,8 +282,10 @@ fn decode(content: &str) -> Result<String> {
         .collect();
     let mut text = String::new();
     flate2::read::ZlibDecoder::new(unmasked.as_slice())
+        .take(SHEET_BYTES as u64 + 1)
         .read_to_string(&mut text)
         .context("cannot inflate the kugou sheet")?;
+    anyhow::ensure!(text.len() <= SHEET_BYTES, "oversized kugou sheet");
     Ok(text)
 }
 

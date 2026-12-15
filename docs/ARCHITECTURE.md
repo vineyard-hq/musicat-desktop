@@ -46,14 +46,16 @@ of requests to outside lyrics services.
 Desktop sends online lyrics lookups to `POST /lyrics` on the Musicat API, including
 the title, artist, album, duration and YouTube video ID when available. The private
 [lyrics worker](../crates/lyrics-worker) asks lrc.red, KuGou, NetEase, LRCLIB and
-YouTube Music. Selection is automatic, so older source lists and rankings no longer
+YouTube Music. During a private trial the worker can also ask QQ Music and Kuwo.
+Selection is automatic, so older source lists and rankings no longer
 limit which services receive a lookup. Desktop reads embedded lyrics locally. Turn
 off **Look up lyrics for local files** to keep local track metadata out of online
 lyrics requests.
 
-The player gives word timing up to one second to arrive before showing an available
-fallback. Once lyrics appear, they stay in place for that play. Later results can
-improve the cached lyrics for the next play.
+On a cold lookup the player gives word timing up to 1.3 seconds to arrive before
+showing an available fallback. An excellent match appears immediately. Once lyrics
+appear, they stay in place for that play. Later results can improve the cached
+lyrics for the next play.
 
 For local music, **Find covers online** lets Desktop search Deezer, iTunes and
 MusicBrainz by song, artist or album for Discord status. It may fetch artwork from

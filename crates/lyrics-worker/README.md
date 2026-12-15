@@ -17,7 +17,22 @@ Keep response buffering off on the route so early replies reach the player.
 Each request carries recording metadata only. The [wire types](../music/src/lyrics_wire.rs)
 define the JSON request and newline-delimited response. Each successful source
 sends one reply, including empty results. A missing reply indicates failure. The
-final `done` event distinguishes completion from a dropped connection.
+final `done` event distinguishes completion from a dropped connection. The worker
+reserves space for that event inside the API's 4 MiB response limit. It skips
+any reply too large for the remaining space and caps each trial reply at 512 KiB.
+
+Set `MUSICAT_LYRICS_TRIAL=1` on the private worker to include QQ Music and Kuwo.
+Leave it unset or set it to `0` for the five core sources. Only the worker calls
+these unofficial guest endpoints. It sends search terms and recording identifiers
+over HTTPS. The trial requires no accounts or credentials.
+
+Both sources start alongside the core word-timed sources. Each has four concurrent
+slots and three seconds per lookup, including queue time. They never delay the
+start of the line and plain fallbacks. The worker cancels outstanding trials when
+the last core source finishes. Missing trial replies have no effect on whether
+Desktop considers the core lookup complete. An empty trial answer alone cannot
+turn a core outage into a confirmed miss. Late results can improve the next play.
+The sheet already on screen stays in place.
 
 ## Timing experiment
 
@@ -27,7 +42,9 @@ Run these from the repository root with the development API selected.
 cargo run --locked -p probe --example lyrics_replay -- record 10
 cargo run --locked -p probe --example lyrics_replay -- replay 10 --verbose
 cargo run --locked -p probe --example lyrics_replay -- record 50
-cargo run --locked -p probe --example lyrics_replay -- replay 50 --deadline 750
+cargo run --locked -p probe --example lyrics_replay -- replay 50
+cargo run --locked -p probe --example lyrics_replay -- replay 50 --core-only
+cargo run --locked -p probe --example lyrics_replay -- replay 50 --deadline 1000
 ```
 
 The three sample sizes (10, 50 and 250) overlap. Recording resumes completed tracks
@@ -36,8 +53,16 @@ uses a lock file beside the database. Always use the same path to a database, si
 an alias such as a symlink can create a separate lock. Replay stays offline and
 rejects mixed API recordings.
 
-Recordings contain lyrics. Keep them local. Git ignores `lyrics-replay/replay.sqlite`
-and its sidecars under both `target` and a custom `CARGO_TARGET_DIR`. When using
+Compare the same recording with and without `--core-only` to measure the trial.
+The core replay finishes at the last core reply if all five arrived. If any are
+missing it keeps the recorded finish time because the stream gives no failure
+timestamps. Both replays share the same network conditions and resource contention.
+
+Recordings contain lyrics. Keep them local. The trial probe defaults to
+`lyrics-replay/replay.sqlite.v2` to keep the older probe's database separate.
+Older probes cannot replay trial sources. Use a fresh path for trial recordings
+and keep the original database for older builds. Git ignores both defaults and
+their sidecars under `target` and a custom `CARGO_TARGET_DIR`. When using
 `--db`, choose a location outside the checkout or check it with `git check-ignore`.
 Display times are estimates from arrival times, with
 no rendering or romanization cost. An excellent result passes timing and recording

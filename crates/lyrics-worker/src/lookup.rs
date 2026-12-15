@@ -19,6 +19,8 @@ use tokio_stream::wrappers::ReceiverStream;
 const FALLBACK_DELAY: Duration = Duration::from_millis(300);
 /// The longest one source may take over one lookup, its wait for a free slot included.
 const SOURCE_LIMIT: Duration = Duration::from_secs(8);
+/// Optional catalogues can improve the next play without tying up an entire lookup.
+const TRIAL_LIMIT: Duration = Duration::from_secs(3);
 /// How many lookups one source serves at once across every request.
 const SOURCE_CONCURRENCY: usize = 16;
 
@@ -41,6 +43,7 @@ pub struct Source {
 #[derive(Clone)]
 pub struct Sources {
     rich: Vec<Source>,
+    trial: Vec<Source>,
     fallback: Vec<Source>,
     schedule: Schedule,
 }
@@ -53,7 +56,7 @@ pub struct Answer {
     pub hits: Vec<LyricsHit>,
 }
 
-/// The answers to one lookup in the order they land. It ends once every source has answered,
+/// The answers to one lookup in the order they land. It ends once every core source has answered,
 /// failed or run out of time. Dropping it stops every source still being asked.
 pub struct Answers {
     answers: ReceiverStream<Answer>,
@@ -115,14 +118,21 @@ impl Sources {
     pub fn new(rich: Vec<Source>, fallback: Vec<Source>, schedule: Schedule) -> Self {
         Self {
             rich,
+            trial: Vec::new(),
             fallback,
             schedule,
         }
     }
 
+    /// Trial sources race the core timed sources but never hold back their fallbacks.
+    pub fn with_trial(mut self, trial: Vec<Source>) -> Self {
+        self.trial = trial;
+        self
+    }
+
     /// Starts asking every source about `query` and hands back their answers as they land.
     pub fn lookup(&self, query: LyricsQuery) -> Answers {
-        let capacity = self.rich.len() + self.fallback.len() + 1;
+        let capacity = self.rich.len() + self.fallback.len() + self.trial.len() + 1;
         let (sender, receiver) = mpsc::channel(capacity);
         let task = tokio::spawn(self.clone().run(Arc::new(query), sender)).abort_handle();
         Answers {
@@ -142,6 +152,9 @@ impl Sources {
         for source in self.rich {
             rich.insert(asks.spawn(source.ask(query.clone(), limit)).id());
         }
+        // Dropping this set with the last core reply also cancels trials waiting for slots.
+        let mut trials = JoinSet::new();
+        start(&mut trials, self.trial, &query, limit.min(TRIAL_LIMIT));
         let mut fallback = Some(self.fallback).filter(|sources| !sources.is_empty());
         loop {
             if rich.is_empty()
@@ -149,31 +162,34 @@ impl Sources {
             {
                 start(&mut asks, sources, &query, limit);
             }
-            tokio::select! {
+            let joined = tokio::select! {
+                // Forward a ready trial even when the core lookup is about to close.
+                biased;
+                joined = trials.join_next_with_id(), if !trials.is_empty() => joined,
                 () = sleep_until(fallback_at), if fallback.is_some() => {
                     if let Some(sources) = fallback.take() {
                         start(&mut asks, sources, &query, limit);
                     }
+                    continue;
                 }
-                joined = asks.join_next_with_id() => {
-                    let answer = match joined {
-                        None => break,
-                        Some(Ok((id, answer))) => {
-                            rich.remove(&id);
-                            answer
-                        }
-                        Some(Err(error)) => {
-                            rich.remove(&error.id());
-                            log::warn!("lyrics-worker: a source stopped unexpectedly");
-                            None
-                        }
-                    };
-                    if let Some(answer) = answer
-                        && sender.send(answer).await.is_err()
-                    {
-                        return;
-                    }
+                joined = asks.join_next_with_id() => joined,
+            };
+            let answer = match joined {
+                None => break,
+                Some(Ok((id, answer))) => {
+                    rich.remove(&id);
+                    answer
                 }
+                Some(Err(error)) => {
+                    rich.remove(&error.id());
+                    log::warn!("lyrics-worker: a source stopped unexpectedly");
+                    None
+                }
+            };
+            if let Some(answer) = answer
+                && sender.send(answer).await.is_err()
+            {
+                return;
             }
         }
     }
@@ -351,6 +367,43 @@ mod tests {
         );
         assert_eq!(started(&log, "Slow"), Duration::ZERO);
         assert_eq!(started(&log, "Plain"), ms(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_trial_never_holds_back_fallbacks() {
+        let origin = Instant::now();
+        let log = Arc::new(Log::default());
+        let sources = Sources::new(
+            mocks(origin, &log, &[("Core", 60, Reply::Hits(0))]),
+            mocks(origin, &log, &[("Plain", 10, Reply::Hits(1))]),
+            Schedule::default(),
+        )
+        .with_trial(mocks(origin, &log, &[("Trial", 5000, Reply::Hits(1))]));
+        let answers = collect(sources.lookup(query()), origin).await;
+        assert_eq!(started(&log, "Trial"), Duration::ZERO);
+        assert_eq!(answers, [("Core", 0, ms(60)), ("Plain", 1, ms(70))]);
+        assert_eq!(origin.elapsed(), ms(70));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trials_race_the_core_with_a_separate_time_limit() {
+        let origin = Instant::now();
+        let log = Arc::new(Log::default());
+        let sources = Sources::new(
+            mocks(origin, &log, &[("Core", 4000, Reply::Hits(1))]),
+            vec![],
+            Schedule::default(),
+        )
+        .with_trial(mocks(
+            origin,
+            &log,
+            &[
+                ("Quick", 20, Reply::Hits(1)),
+                ("Late", 3500, Reply::Hits(1)),
+            ],
+        ));
+        let answers = collect(sources.lookup(query()), origin).await;
+        assert_eq!(answers, [("Quick", 1, ms(20)), ("Core", 1, ms(4000))]);
     }
 
     #[tokio::test(start_paused = true)]

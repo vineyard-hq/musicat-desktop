@@ -75,6 +75,20 @@ fn sources() -> anyhow::Result<Sources> {
     let http = music::tls::preconfigure(builder)
         .build()
         .unwrap_or_else(|_| music::tls::client());
+    let trial = match std::env::var("MUSICAT_LYRICS_TRIAL").as_deref() {
+        Ok("1") => vec![
+            Source::with_slots(
+                Arc::new(lyric_sources::kuwo::Kuwo::new(catalogue.clone())),
+                4,
+            ),
+            Source::with_slots(
+                Arc::new(lyric_sources::qqmusic::QqMusic::new(catalogue.clone())),
+                4,
+            ),
+        ],
+        Ok("0" | "") | Err(std::env::VarError::NotPresent) => Vec::new(),
+        _ => anyhow::bail!("MUSICAT_LYRICS_TRIAL must be 0 or 1"),
+    };
     let rich: Vec<Arc<dyn LyricsProvider>> = vec![
         Arc::new(lyric_sources::lrcred::LrcRed::new(catalogue)),
         Arc::new(lyric_sources::kugou::Kugou::new(http.clone())),
@@ -88,7 +102,8 @@ fn sources() -> anyhow::Result<Sources> {
         rich.into_iter().map(Source::new).collect(),
         fallback.into_iter().map(Source::new).collect(),
         Schedule::default(),
-    ))
+    )
+    .with_trial(trial))
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM where there is one, so a container stop drains lookups.
