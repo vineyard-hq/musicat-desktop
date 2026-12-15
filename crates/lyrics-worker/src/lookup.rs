@@ -115,6 +115,16 @@ impl Source {
 }
 
 impl Sources {
+    /// A different set of catalogues must never reuse a previous trial's answers.
+    pub fn names(&self) -> Vec<&'static str> {
+        self.rich
+            .iter()
+            .chain(&self.fallback)
+            .chain(&self.trial)
+            .map(|source| source.provider.name())
+            .collect()
+    }
+
     pub fn new(rich: Vec<Source>, fallback: Vec<Source>, schedule: Schedule) -> Self {
         Self {
             rich,
