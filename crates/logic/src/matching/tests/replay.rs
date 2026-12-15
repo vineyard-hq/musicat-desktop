@@ -284,7 +284,7 @@ impl Part {
 }
 
 /// The ceilings on incorrect automatic matches over the whole dataset with the default policy,
-/// per category and overall, as measured with `MATCHER` 5. A change that raises any of them
+/// per category and overall, as measured with `MATCHER` 6. A change that raises any of them
 /// makes matching less safe.
 const CEILINGS: &[(&str, usize)] = &[
     ("bad_metadata", 0),
@@ -306,7 +306,7 @@ const CEILINGS: &[(&str, usize)] = &[
 ];
 
 /// The fewest confident and right picks over the whole dataset with the default policy, per
-/// category and overall, as measured with `MATCHER` 5. A change that lowers any of them slides
+/// category and overall, as measured with `MATCHER` 6. A change that lowers any of them slides
 /// matching toward review or no match.
 const FLOORS: &[(&str, usize)] = &[
     ("bad_metadata", 4),
