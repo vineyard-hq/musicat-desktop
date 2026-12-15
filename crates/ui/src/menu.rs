@@ -1640,6 +1640,19 @@ mod tests {
         assert!(!state.is_open());
     }
 
+    #[test]
+    fn a_collapse_and_expand_inside_the_hover_delay_outlive_the_pointer_leaving() {
+        let state = SubmenuState::default();
+        assert!(state.settle_open(true));
+        // the pointer left, setting off a close that will check this generation after the delay
+        let leaving = state.generation.get();
+        assert!(state.settle_open(false));
+        assert!(state.settle_open(true));
+        // the close finds the generation moved on and leaves the submenu open
+        assert_ne!(state.generation.get(), leaving);
+        assert!(state.is_open());
+    }
+
     /// Draws a shielded menu while `shown`, and nothing once it is not.
     struct Host {
         shown: bool,
