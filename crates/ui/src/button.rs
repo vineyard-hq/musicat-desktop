@@ -943,7 +943,12 @@ impl RenderOnce for Button {
             .when(interactive, |this| this.cursor_pointer())
             .when_some(
                 tooltip.filter(|_| interactive && expanded != Some(true)),
-                |this, (key, perch)| this.tip(key, perch),
+                // A button that can also show a reason hands its tooltip over as text too, so a
+                // tooltip already up reads right when the button turns on or off under it.
+                |this, (key, perch)| match reason.is_some() {
+                    true => this.tip_label(i18n::lookup(&key, None), perch),
+                    false => this.tip(key, perch),
+                },
             )
             .when_some(reason.filter(|_| !interactive), |this, reason| {
                 this.tip_label(reason, perch)
