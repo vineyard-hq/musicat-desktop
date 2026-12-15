@@ -2713,11 +2713,7 @@ async fn network<T: Send + 'static>(
             log::warn!("imports: {text}");
             if Gone::of(&error) {
                 Err(Halt::Fail(Failure::Gone))
-            } else if error
-                .chain()
-                .any(|cause| cause.downcast_ref::<SignInFailure>().is_some())
-                || trouble::offline(&text)
-            {
+            } else if signed_out(&error) || trouble::offline(&text) {
                 Err(Halt::Wait)
             } else if RefusedWrite::of(&error) {
                 Err(Halt::Fail(Failure::Refused))
@@ -2726,6 +2722,15 @@ async fn network<T: Send + 'static>(
             }
         }
     }
+}
+
+/// Whether `error` is the account turning the request down until it signs in again, attached as
+/// context, as a refusal of the API is, or as a cause further down.
+fn signed_out(error: &anyhow::Error) -> bool {
+    error.is::<SignInFailure>()
+        || error
+            .chain()
+            .any(|cause| cause.downcast_ref::<SignInFailure>().is_some())
 }
 
 /// Runs a database step on a blocking thread and waits until it is on disk.
@@ -3191,6 +3196,15 @@ mod tests {
         looked_up(&mut gone, &HashMap::new(), TrackId::clone);
         assert_eq!(gone.outcome, EntryOutcome::Unavailable);
         assert!(gone.pick.is_none());
+    }
+
+    #[test]
+    fn a_refusal_of_the_account_waits_for_sign_in_also_as_context() {
+        let refused = anyhow::anyhow!("401")
+            .context(SignInFailure(music::SignInProblem::Credentials))
+            .context("cannot write the playlist");
+        assert!(signed_out(&refused));
+        assert!(!signed_out(&anyhow::anyhow!("500")));
     }
 
     #[test]
