@@ -1724,7 +1724,10 @@ async fn settle_stopped(
     if !job.created {
         let (feature, id) = (run.feature.clone(), job.playlist.clone());
         if run.io.spawn(send::made(feature, id)).await.ok().flatten() == Some(true) {
+            // kept before the membership read, which may fail, so a later import of the same
+            // source finds this playlist rather than offering to make it again
             job.created = true;
+            save_job(run, job).await?;
         }
     }
     if job.created {
