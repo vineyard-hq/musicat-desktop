@@ -4592,11 +4592,9 @@ impl Playback {
             self.preloaded = None;
             return;
         };
-        if next
-            .id
-            .as_ref()
-            .is_some_and(|id| self.reason(id, cx).is_some() || queue.is_bare(id))
-        {
+        if next.id.as_ref().is_some_and(|id| {
+            self.reason(id, cx).is_some() || queue.is_bare(id) || queue.heard_bare(id)
+        }) {
             self.preloaded = None;
             return;
         }
@@ -5567,8 +5565,10 @@ impl Playback {
         if self.together || self.vetting.is_some() {
             return;
         }
-        // a sign-in or reconnect asks again about the tracks the last lookups missed
+        // a sign-in or reconnect asks again about the tracks the last lookups missed, and a
+        // lookup still out with the client it replaced is asked again of the new one
         self.missed.clear();
+        self.looking_up = None;
         if !self.unvetted {
             return self.look_up_bare(cx);
         }
@@ -5650,9 +5650,9 @@ impl Playback {
                         if !gone.is_empty() {
                             this.remove_from_queue(&gone, cx);
                         }
-                        if !this.resume_ready && this.resume_at.is_some() {
-                            this.prepare_resume(cx);
-                        }
+                        // a pick waiting on a row the check just answered plays now, as nothing
+                        // else is left to look up for it
+                        this.play_bare_current(cx);
                         this.look_up_bare(cx);
                     }
                     answered => {
@@ -5777,6 +5777,7 @@ impl Playback {
             match self.track.as_ref() {
                 Some(track) if track.id == fresh.id && track.duration.is_zero() => {
                     self.track = Some(fresh);
+                    cx.notify();
                 }
                 Some(track) if track.id == fresh.id => self.refresh_track(&fresh, cx),
                 _ => {}

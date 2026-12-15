@@ -4073,6 +4073,15 @@ fn remove_deleted_from_resumes(
         {
             resume.current = Some(resume.upcoming.remove(index));
         }
+        // past the tracks kept whole, the next one saved by id alone plays instead
+        if lost_current
+            && resume.current.is_none()
+            && let Some(index) = resume.later.iter().position(|mark| {
+                !is_filtered_resume_stub(resume, &mark.stub(), include_music_videos)
+            })
+        {
+            resume.current = Some(resume.later.remove(index).stub());
+        }
         resume.ids().next().is_none()
     };
     if active.as_mut().is_some_and(&mut prune) {
@@ -4787,6 +4796,44 @@ mod tests {
                 [&second_upcoming]
             );
         }
+    }
+
+    #[test]
+    fn pruning_saved_current_promotes_a_track_saved_by_id_alone() {
+        let gone = TrackId::Local("/music/gone.mp3".into());
+        let survivor = TrackId::Provider("survivor".into());
+        let mut active = Some(Resume {
+            provider: "musicat".to_owned(),
+            account: Some("first".to_owned()),
+            current: Some(Stub {
+                id: gone.clone(),
+                ..Stub::default()
+            }),
+            upcoming: vec![Stub {
+                id: gone.clone(),
+                ..Stub::default()
+            }],
+            later: vec![logic::queue::Mark {
+                id: survivor.clone(),
+                occurrence: Some(2),
+                ..logic::queue::Mark::default()
+            }],
+            ..Resume::default()
+        });
+        assert!(remove_deleted_from_resumes(
+            &mut active,
+            &mut Vec::new(),
+            "musicat",
+            "first",
+            std::slice::from_ref(&gone),
+            false,
+        ));
+        let resume = active.unwrap();
+        let current = resume.current.unwrap();
+        assert_eq!(current.id, survivor);
+        assert!(current.bare);
+        assert_eq!(current.occurrence, Some(2));
+        assert!(resume.later.is_empty());
     }
 
     #[test]

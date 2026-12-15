@@ -1040,10 +1040,12 @@ impl History {
         if !self.earned(cx) {
             return;
         }
-        if let Some(listen) = self.listen.as_mut() {
+        // a play earned while no account is settled, during a sign-in, is tried again next tick
+        if self.record(cx)
+            && let Some(listen) = self.listen.as_mut()
+        {
             listen.recorded = true;
         }
-        self.record(cx);
     }
 
     /// Ends the play under way, recording it if it played long enough by now.
@@ -1067,13 +1069,14 @@ impl History {
             .is_some_and(|listen| threshold.earned(listen.length, listen.played(Instant::now())))
     }
 
-    /// Adds the play under way to the history and tells its provider.
-    fn record(&mut self, cx: &mut Context<Self>) {
+    /// Adds the play under way to the history and tells its provider, answering whether it was
+    /// taken: not while no account is settled to keep it, as during a sign-in.
+    fn record(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(scope) = self.scope(cx) else {
-            return;
+            return false;
         };
         let Some(listen) = self.listen.as_ref() else {
-            return;
+            return false;
         };
         let PlayKey {
             provider,
@@ -1142,6 +1145,7 @@ impl History {
 
         self.report(&track_id, playlist, cx);
         self.write(edit, cx);
+        true
     }
 
     /// Reports the play to the provider that owns the track, from `playlist` when it played from
