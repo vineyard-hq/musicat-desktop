@@ -414,7 +414,7 @@ jobs:
       # repository's quota. release.yml builds nightlies and releases with the full profile.
       - name: build
         run: >-
-          cargo build --release --locked --package sonora --target ${{ matrix.target }} --timings
+          cargo build --release --locked --package musicat-desktop --target ${{ matrix.target }} --timings
           --config profile.release.lto=false
           --config profile.release.package.music.codegen-units=16
           --config profile.release.package.state.codegen-units=16
@@ -440,8 +440,8 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           case "$RUNNER_OS" in
-            Windows) cp "target/$TARGET/release/sonora.exe" "dist/musicat-native-${GITHUB_SHA:0:7}-$TARGET.exe" ;;
-            *)       cp "target/$TARGET/release/sonora" "dist/musicat-native-${GITHUB_SHA:0:7}-$TARGET" ;;
+            Windows) cp "target/$TARGET/release/musicat.exe" "dist/musicat-native-${GITHUB_SHA:0:7}-$TARGET.exe" ;;
+            *)       cp "target/$TARGET/release/musicat" "dist/musicat-native-${GITHUB_SHA:0:7}-$TARGET" ;;
           esac
 
       # packaging/windows/musicat.iss carries Musicat's own AppId. Packaging stays opt-in through
@@ -460,7 +460,7 @@ jobs:
           SONORA_SETUP: ${{ matrix.setup }}
         run: |
           $env:SONORA_VERSION = "0.0.0"
-          $env:SONORA_EXE = (Resolve-Path "target/$env:TARGET/release/sonora.exe").Path
+          $env:SONORA_EXE = (Resolve-Path "target/$env:TARGET/release/musicat.exe").Path
           $env:SONORA_DIST = (Resolve-Path "dist").Path
           & "packaging/windows/check-executable.ps1" -Executable $env:SONORA_EXE
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/musicat.iss"

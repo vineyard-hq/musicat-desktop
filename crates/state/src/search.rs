@@ -2694,7 +2694,7 @@ fn rank_kept(
 }
 
 /// The hits of `kind` for `asked` in the local library alone, best first and at most `take` of
-/// them. `sonora play -s --local` and its siblings ask this, so they find what the search page
+/// them. `musicat play -s --local` and its siblings ask this, so they find what the search page
 /// finds on the local library, with no provider searched.
 pub(crate) fn matching(
     tracks: &[Track],

@@ -4,21 +4,21 @@ use std::path::PathBuf;
 
 /// The artwork `artwork!` embeds, relative to the workspace's `assets` folder.
 const ARTWORK: &[&str] = &[
-    "linux/sonora.svg",
-    "linux/icons/hicolor/16x16/apps/sonora.png",
-    "linux/icons/hicolor/22x22/apps/sonora.png",
-    "linux/icons/hicolor/24x24/apps/sonora.png",
-    "linux/icons/hicolor/32x32/apps/sonora.png",
-    "linux/icons/hicolor/48x48/apps/sonora.png",
-    "linux/icons/hicolor/64x64/apps/sonora.png",
-    "linux/icons/hicolor/128x128/apps/sonora.png",
-    "linux/icons/hicolor/256x256/apps/sonora.png",
-    "linux/icons/hicolor/512x512/apps/sonora.png",
-    "macos/sonora.svg",
-    "macos/sonora.icns",
+    "linux/musicat.svg",
+    "linux/icons/hicolor/16x16/apps/musicat.png",
+    "linux/icons/hicolor/22x22/apps/musicat.png",
+    "linux/icons/hicolor/24x24/apps/musicat.png",
+    "linux/icons/hicolor/32x32/apps/musicat.png",
+    "linux/icons/hicolor/48x48/apps/musicat.png",
+    "linux/icons/hicolor/64x64/apps/musicat.png",
+    "linux/icons/hicolor/128x128/apps/musicat.png",
+    "linux/icons/hicolor/256x256/apps/musicat.png",
+    "linux/icons/hicolor/512x512/apps/musicat.png",
+    "macos/musicat.svg",
+    "macos/musicat.icns",
     "tray/template-18.png",
     "tray/template-36.png",
-    "windows/sonora.svg",
+    "windows/musicat.svg",
     "musicat/welcome-dark.png",
     "musicat/welcome-light.png",
 ];
@@ -30,7 +30,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let icon = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../assets/windows/sonora.ico"
+            "/../../assets/windows/musicat.ico"
         );
         println!("cargo:rerun-if-changed={icon}");
         let mut resource = winresource::WindowsResource::new();

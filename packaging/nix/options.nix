@@ -1,7 +1,10 @@
 { lib, pkgs, ... }:
 {
-  options.programs.sonora = {
-    enable = lib.mkEnableOption "Sonora, a native, familiar music streaming client";
+  # Configurations written before the rename keep working under the old name.
+  imports = [ (lib.mkAliasOptionModule [ "programs" "sonora" ] [ "programs" "musicat" ]) ];
+
+  options.programs.musicat = {
+    enable = lib.mkEnableOption "Musicat, a desktop music player";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -18,7 +21,7 @@
         };
       };
       description = ''
-        Configuration written to {file}`$XDG_CONFIG_HOME/sonora/settings.json`.
+        Configuration written to {file}`$XDG_CONFIG_HOME/musicat-prototype/settings.json`.
         Same JSON keys as the app. Set keys are merged on switch and each launch;
         omitted keys, including resume and window bounds, are kept.
       '';

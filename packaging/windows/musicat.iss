@@ -24,7 +24,7 @@ DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\{#AppExeName}
 OutputDir={#OutputDir}
 OutputBaseFilename={#SetupName}
-SetupIconFile=..\..\assets\windows\sonora.ico
+SetupIconFile=..\..\assets\windows\musicat.ico
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed={#Arch}
@@ -40,12 +40,14 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 #if BuildMetadata != ""
-Source: "{#BuildMetadata}"; DestDir: "{app}"; DestName: "sonora-build.json"; Flags: ignoreversion
+Source: "{#BuildMetadata}"; DestDir: "{app}"; DestName: "musicat-build.json"; Flags: ignoreversion
 #endif
 Source: "..\..\COPYING"; DestDir: "{app}"; DestName: "LICENSE"; Flags: ignoreversion
 Source: "..\..\docs\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
+Type: files; Name: "{app}\musicat-build.json"
+; Left by installers from before the executable was renamed.
 Type: files; Name: "{app}\sonora-build.json"
 
 [Icons]

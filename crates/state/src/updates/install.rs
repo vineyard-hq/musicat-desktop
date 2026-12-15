@@ -18,14 +18,14 @@ const INSTALLER: &str = match cfg!(target_arch = "aarch64") {
     false => "Musicat-Setup.exe",
 };
 /// Where Homebrew keeps the stable and the nightly cask, on Apple silicon and on Intel. Any of
-/// them existing means Homebrew owns /Applications/Sonora.app, though not a copy installed
+/// them existing means Homebrew owns /Applications/Musicat.app, though not a copy installed
 /// anywhere else.
 #[cfg(target_os = "macos")]
 const CASKROOMS: [&str; 4] = [
-    "/opt/homebrew/Caskroom/sonora",
-    "/opt/homebrew/Caskroom/sonora-nightly",
-    "/usr/local/Caskroom/sonora",
-    "/usr/local/Caskroom/sonora-nightly",
+    "/opt/homebrew/Caskroom/musicat",
+    "/opt/homebrew/Caskroom/musicat-nightly",
+    "/usr/local/Caskroom/musicat",
+    "/usr/local/Caskroom/musicat-nightly",
 ];
 
 /// How this copy of Musicat was installed, which decides whether it may replace itself.
@@ -83,7 +83,7 @@ impl Install {
             Self::Bundle(_) => unpack_bundle(&download, &self.beside().context("no bundle")?),
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             Self::AppImage(_) => stage_image(&download, &self.beside().context("no image")?),
-            Self::Managed => anyhow::bail!("a package manager updates this copy of sonora"),
+            Self::Managed => anyhow::bail!("a package manager updates this copy of musicat"),
         }
     }
 
@@ -98,7 +98,7 @@ impl Install {
             Self::Bundle(bundle) => swap_bundle(prepared, bundle),
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             Self::AppImage(image) => swap_image(prepared, image),
-            Self::Managed => anyhow::bail!("a package manager updates this copy of sonora"),
+            Self::Managed => anyhow::bail!("a package manager updates this copy of musicat"),
         }
     }
 
@@ -108,9 +108,9 @@ impl Install {
     pub(super) fn beside(&self) -> Option<PathBuf> {
         match self {
             #[cfg(target_os = "macos")]
-            Self::Bundle(bundle) => Some(bundle.with_file_name(".Sonora.app.update")),
+            Self::Bundle(bundle) => Some(bundle.with_file_name(".Musicat.app.update")),
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            Self::AppImage(image) => Some(image.with_file_name(".sonora-update.AppImage")),
+            Self::AppImage(image) => Some(image.with_file_name(".musicat-update.AppImage")),
             _ => None,
         }
     }
@@ -300,7 +300,7 @@ fn same_folder(left: &Path, right: &Path) -> bool {
 /// Whether this user can create files in `folder`, found by making and deleting a probe file.
 #[cfg(target_os = "windows")]
 fn writable(folder: &Path) -> bool {
-    let probe = folder.join(format!(".sonora-write-{}", std::process::id()));
+    let probe = folder.join(format!(".musicat-write-{}", std::process::id()));
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -315,7 +315,7 @@ fn writable(folder: &Path) -> bool {
     }
 }
 
-/// Copies Sonora.app off the disk image into `staged`, a hidden bundle beside the running one.
+/// Copies Musicat.app off the disk image into `staged`, a hidden bundle beside the running one.
 /// Returns the hidden bundle.
 #[cfg(target_os = "macos")]
 fn unpack_bundle(image: &Path, staged: &Path) -> Result<PathBuf> {
@@ -347,7 +347,7 @@ fn unpack_bundle(image: &Path, staged: &Path) -> Result<PathBuf> {
         }
     });
     run(Command::new("/usr/bin/ditto")
-        .arg(mount.path().join("Sonora.app"))
+        .arg(mount.path().join("Musicat.app"))
         .arg(*staged))
     .context("cannot copy the new version off the disk image")?;
     let staged = DropGuard::dismiss(staged);
@@ -361,7 +361,7 @@ fn swap_bundle(staged: &Path, bundle: &Path) -> Result<()> {
     if !staged.is_dir() {
         anyhow::bail!("the unpacked update is gone");
     }
-    let retired = bundle.with_file_name(".Sonora.app.old");
+    let retired = bundle.with_file_name(".Musicat.app.old");
     remove(&retired)?;
     std::fs::rename(bundle, &retired).context("cannot move the old version aside")?;
     let retired = DropGuard::new(retired, |retired: PathBuf| {

@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         Err(refusal) => return refusal.exit(),
     };
     logging::init();
-    log::info!("sonora: running as instance {}", instance.folder());
+    log::info!("musicat: running as instance {}", instance.folder());
 
     let (sender, mut links) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     let (asked, mut commands) = tokio::sync::mpsc::unbounded_channel::<single::Asked>();
@@ -111,7 +111,7 @@ fn main() -> ExitCode {
     let io = match state::Io::new() {
         Ok(io) => io,
         Err(error) => {
-            eprintln!("sonora: cannot start runtime: {error:#}");
+            eprintln!("musicat: cannot start runtime: {error:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -120,8 +120,8 @@ fn main() -> ExitCode {
     let browser = match identity::Config::configured() {
         Ok(config) => config,
         Err(error) => {
-            log::error!("sonora: cannot configure the musicat sign-in: {error:#}");
-            eprintln!("sonora: cannot configure the musicat sign-in: {error:#}");
+            log::error!("musicat: cannot configure the musicat sign-in: {error:#}");
+            eprintln!("musicat: cannot configure the musicat sign-in: {error:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -139,7 +139,7 @@ fn main() -> ExitCode {
         #[cfg(target_os = "macos")]
         dock::install_icon();
         if let Err(error) = assets::Assets.load_fonts(cx) {
-            log::error!("sonora: cannot load bundled fonts: {error:#}");
+            log::error!("musicat: cannot load bundled fonts: {error:#}");
         }
 
         let database = storage::Database::standard();
@@ -317,7 +317,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Answers an IPC `sonora quit` once shutdown decides whether pending removals allow exiting.
+/// Answers an IPC `musicat quit` once shutdown decides whether pending removals allow exiting.
 fn answer_quit(reply: single::QuitReply, cx: &mut App) {
     let (reply, flushed) = reply.into_parts();
     state::Sonora::quit_with(
@@ -612,7 +612,7 @@ fn set_toolbar_style(window: &gpui::Window, rounding: ui::Rounding) {
             if native.toolbar().is_none() {
                 let toolbar = NSToolbar::initWithIdentifier(
                     NSToolbar::alloc(mtm),
-                    &NSString::from_str("sonora.corners"),
+                    &NSString::from_str("musicat.corners"),
                 );
                 native.setToolbar(Some(&toolbar));
             }

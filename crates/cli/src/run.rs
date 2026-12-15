@@ -9,7 +9,7 @@ use crate::wire::{self, Failure, LyricsStatus, QueueEntryKind, Reply, Value};
 const FAILED: u8 = 1;
 /// No Musicat runs to send the command to. clap already takes 2 for usage errors.
 const NOT_RUNNING: u8 = 3;
-/// The headers of `sonora providers` and `sonora search`.
+/// The headers of `musicat providers` and `musicat search`.
 const PROVIDERS: [&str; 2] = ["provider", "status"];
 const HITS: [&str; 5] = ["type", "title", "by", "length", "link"];
 const PLAYLISTS: [&str; 3] = ["id", "name", "visibility"];
@@ -41,27 +41,27 @@ pub fn run<S: Read + Write>(stream: &mut S, request: &Request, format: Format) -
             ExitCode::SUCCESS
         }
         Ok(Reply::Failed(failure)) => {
-            eprintln!("sonora: {}", describe(&failure));
+            eprintln!("musicat: {}", describe(&failure));
             ExitCode::from(FAILED)
         }
         Err(wire::Error::Closed) => {
-            eprintln!("sonora: the running Musicat did not answer; it may be older, restart it");
+            eprintln!("musicat: the running Musicat did not answer; it may be older, restart it");
             ExitCode::from(FAILED)
         }
         Err(error) => {
-            eprintln!("sonora: {error}");
+            eprintln!("musicat: {error}");
             ExitCode::from(FAILED)
         }
     }
 }
 
-/// Sends a request answered by a stream, `sonora watch`, and prints each reply as one line of
+/// Sends a request answered by a stream, `musicat watch`, and prints each reply as one line of
 /// JSON as it arrives, whatever the format, since a line per change is what a script reads.
 /// It ends when Musicat closes the stream, by quitting, or at the first line written after
 /// nothing reads them any more, as when they go into `head`.
 fn follow<S: Read + Write>(stream: &mut S, request: &Request) -> ExitCode {
     if let Err(error) = wire::send(stream, request) {
-        eprintln!("sonora: {error}");
+        eprintln!("musicat: {error}");
         return ExitCode::from(FAILED);
     }
     let mut reader = BufReader::new(stream);
@@ -76,12 +76,12 @@ fn follow<S: Read + Write>(stream: &mut S, request: &Request) -> ExitCode {
             }
             Ok(Reply::Done) => {}
             Ok(Reply::Failed(failure)) => {
-                eprintln!("sonora: {}", describe(&failure));
+                eprintln!("musicat: {}", describe(&failure));
                 return ExitCode::from(FAILED);
             }
             Err(wire::Error::Closed) => return ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("sonora: {error}");
+                eprintln!("musicat: {error}");
                 return ExitCode::from(FAILED);
             }
         }
@@ -90,7 +90,7 @@ fn follow<S: Read + Write>(stream: &mut S, request: &Request) -> ExitCode {
 
 /// Says that no Sonora runs, for a command that has nowhere to go.
 pub fn not_running() -> ExitCode {
-    eprintln!("sonora: Musicat is not running");
+    eprintln!("musicat: Musicat is not running");
     ExitCode::from(NOT_RUNNING)
 }
 
@@ -334,7 +334,7 @@ fn describe(failure: &Failure) -> String {
         Failure::Unreadable(path) => format!("cannot read '{path}'"),
         Failure::Unfetched(link) => format!("cannot fetch '{link}'"),
         Failure::UnknownProvider(slug) => {
-            format!("no provider is called '{slug}'; see `sonora providers`")
+            format!("no provider is called '{slug}'; see `musicat providers`")
         }
         Failure::NoAccount(name) => format!("{name} has no account to switch to; sign in first"),
         Failure::SignInFailed(name) => format!("{name} did not sign in"),

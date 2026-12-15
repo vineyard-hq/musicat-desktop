@@ -130,7 +130,7 @@
           );
 
           alsaPluginDirectory = pkgs.symlinkJoin {
-            name = "sonora-alsa-plugins";
+            name = "musicat-alsa-plugins";
             paths = [
               "${pkgs.pipewire}/lib/alsa-lib"
               "${pkgs.alsa-plugins}/lib/alsa-lib"
@@ -148,8 +148,8 @@
             patchelf \
               --set-interpreter "${pkgs.stdenv.cc.bintools.dynamicLinker}" \
               --add-rpath "${lib.makeLibraryPath (runtimeLibraries ++ [ pkgs.stdenv.cc.cc.lib ])}" \
-              "$out/bin/sonora"
-            wrapProgram "$out/bin/sonora" \
+              "$out/bin/musicat"
+            wrapProgram "$out/bin/musicat" \
               --set ALSA_PLUGIN_DIR ${alsaPluginDirectory} \
               --prefix GIO_EXTRA_MODULES : ${pkgs.glib-networking}/lib/gio/modules \
               --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${gstPluginPath} \
@@ -185,14 +185,14 @@
           commonArgs = {
             inherit src;
             inherit cargoVendorDir;
-            pname = "sonora";
+            pname = "musicat";
             version = cargoVersion;
             strictDeps = true;
             doCheck = false;
             # The Nix Apple SDK has no Metal compiler, so on macOS gpui compiles its shaders at launch
             # instead of reaching for Xcode at build time.
             cargoExtraArgs =
-              "--locked --package sonora"
+              "--locked --package musicat-desktop"
               + lib.optionalString pkgs.stdenv.hostPlatform.isDarwin " --features runtime-shaders";
 
             nativeBuildInputs =
@@ -242,7 +242,7 @@
 
           # Compiles the checked-out tree. On the `nightly` branch it takes the nightly's version, commit
           # and update channel, which the app reads at compile time.
-          sonora = craneLib.buildPackage (
+          musicat = craneLib.buildPackage (
             commonArgs
             // {
               inherit cargoArtifacts;
@@ -261,42 +261,44 @@
               installPhase = ''
                 runHook preInstall
 
-                install -Dm755 target/release/sonora "$out/bin/sonora"
+                install -Dm755 target/release/musicat "$out/bin/musicat"
+                # The old command name keeps working for scripts written before the rename.
+                ln -s musicat "$out/bin/sonora"
                 ${
                   if pkgs.stdenv.hostPlatform.isDarwin then
                     ''
-                      install -Dm755 target/release/sonora "$out/Applications/Sonora.app/Contents/MacOS/sonora"
-                      install -Dm444 "$src/assets/macos/sonora.icns" \
-                        "$out/Applications/Sonora.app/Contents/Resources/sonora.icns"
+                      install -Dm755 target/release/musicat "$out/Applications/Musicat.app/Contents/MacOS/musicat"
+                      install -Dm444 "$src/assets/macos/musicat.icns" \
+                        "$out/Applications/Musicat.app/Contents/Resources/musicat.icns"
                       install -Dm444 "$src/assets/macos/Assets.car" \
-                        "$out/Applications/Sonora.app/Contents/Resources/Assets.car"
+                        "$out/Applications/Musicat.app/Contents/Resources/Assets.car"
 
                       sed \
                         "s/@VERSION@/$version/g" \
                         "$src/assets/macos/Info.plist" \
-                        > "$out/Applications/Sonora.app/Contents/Info.plist"
+                        > "$out/Applications/Musicat.app/Contents/Info.plist"
 
-                      LICENSE_DIR="$out/Applications/Sonora.app/Contents/Resources"
+                      LICENSE_DIR="$out/Applications/Musicat.app/Contents/Resources"
                     ''
                   else
                     ''
-                      install -Dm444 "$src/assets/linux/sonora.desktop" \
-                        "$out/share/applications/sonora.desktop"
-                      install -Dm444 "$src/assets/linux/sonora.svg" \
-                        "$out/share/icons/hicolor/scalable/apps/sonora.svg"
-                      for icon in "$src"/assets/linux/icons/hicolor/*/apps/sonora.png; do
+                      install -Dm444 "$src/assets/linux/musicat.desktop" \
+                        "$out/share/applications/musicat.desktop"
+                      install -Dm444 "$src/assets/linux/musicat.svg" \
+                        "$out/share/icons/hicolor/scalable/apps/musicat.svg"
+                      for icon in "$src"/assets/linux/icons/hicolor/*/apps/musicat.png; do
                         size="$(basename "$(dirname "$(dirname "$icon")")")"
                         install -Dm444 "$icon" \
-                          "$out/share/icons/hicolor/$size/apps/sonora.png"
+                          "$out/share/icons/hicolor/$size/apps/musicat.png"
                       done
 
-                      LICENSE_DIR="$out/share/licenses/sonora"
+                      LICENSE_DIR="$out/share/licenses/musicat"
                     ''
                 }
                 install -Dm444 "$src/COPYING" "$LICENSE_DIR/LICENSE"
                 install -Dm444 "$src/docs/THIRD-PARTY.md" "$LICENSE_DIR/THIRD-PARTY.md"
                 install -Dm444 "$src/assets/fonts/LICENSE.txt" \
-                  "$LICENSE_DIR/sonora/LICENSE.Inter"
+                  "$LICENSE_DIR/LICENSE.Inter"
                 for licence in "$src/assets/icons"/*/LICENSE; do
                   pack="$(basename "$(dirname "$licence")")"
                   install -Dm444 "$licence" \
@@ -306,10 +308,10 @@
                   "$LICENSE_DIR/icons/LICENSE"
 
                 ${lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
-                  installShellCompletion --cmd sonora \
-                    --bash <("$out/bin/sonora" completions bash) \
-                    --zsh <("$out/bin/sonora" completions zsh) \
-                    --fish <("$out/bin/sonora" completions fish)
+                  installShellCompletion --cmd musicat \
+                    --bash <("$out/bin/musicat" completions bash) \
+                    --zsh <("$out/bin/musicat" completions zsh) \
+                    --fish <("$out/bin/musicat" completions fish)
                 ''}
                 runHook postInstall
               '';
@@ -322,7 +324,7 @@
 
           meta = {
             description = "A native, familiar music streaming client";
-            mainProgram = "sonora";
+            mainProgram = "musicat";
             license = with lib.licenses; [
               gpl3Plus
               ofl
@@ -336,8 +338,8 @@
         # release, `github:vineyard-hq/musicat-desktop/nightly` the nightly and
         # `github:vineyard-hq/musicat-desktop` main.
         {
-          inherit sonora;
-          default = sonora;
+          inherit musicat;
+          default = musicat;
         }
       );
 
@@ -443,7 +445,7 @@
       );
 
       overlays.default = final: _prev: {
-        sonora = self.packages.${final.stdenv.hostPlatform.system}.default;
+        musicat = self.packages.${final.stdenv.hostPlatform.system}.default;
       };
 
       homeManagerModules = {
@@ -451,9 +453,9 @@
           { pkgs, lib, ... }:
           {
             imports = [ ./packaging/nix/home-manager.nix ];
-            programs.sonora.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            programs.musicat.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
-        sonora = self.homeManagerModules.default;
+        musicat = self.homeManagerModules.default;
       };
 
       homeModules = self.homeManagerModules;
@@ -463,9 +465,9 @@
           { pkgs, lib, ... }:
           {
             imports = [ ./packaging/nix/nixos.nix ];
-            programs.sonora.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            programs.musicat.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
-        sonora = self.nixosModules.default;
+        musicat = self.nixosModules.default;
       };
     };
 }

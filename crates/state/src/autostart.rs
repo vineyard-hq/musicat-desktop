@@ -172,7 +172,7 @@ fn entry(on: bool) -> Result<()> {
         .map_or_else(|| std::env::current_exe().map(launcher), Ok)
         .context("cannot find the running program")?;
     let file = format!(
-        "[Desktop Entry]\nType=Application\nName=Musicat Prototype\nIcon=sonora\nExec={}\n\
+        "[Desktop Entry]\nType=Application\nName=Musicat Prototype\nIcon=musicat\nExec={}\n\
          X-GNOME-Autostart-enabled=true\n{MARKER}\n",
         exec_quoted(&program)
     );

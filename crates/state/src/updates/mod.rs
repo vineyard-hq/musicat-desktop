@@ -855,7 +855,7 @@ fn discard_later(io: &Io, path: PathBuf) {
 
 fn library(cx: &gpui::App) -> Option<Entity<crate::Library>> {
     cx.try_global::<crate::Sonora>()
-        .map(|sonora| sonora.library.clone())
+        .map(|musicat| musicat.library.clone())
 }
 
 /// Downloads `release` and prepares it beside the running copy, unless an earlier run already
@@ -942,7 +942,7 @@ async fn download(
     // The disk and the hash take each chunk on a blocking thread, so a slow disk never holds up
     // an async worker. A few chunks queue between them while the network runs ahead.
     let (chunks, queued) = tokio::sync::mpsc::channel(KEPT_CHUNKS);
-    let prefix = format!("sonora-{version}-");
+    let prefix = format!("musicat-{version}-");
     let suffix = format!("-{}", package.name);
     let keeper = tokio::task::spawn_blocking(move || keep(queued, &prefix, &suffix));
     let total = response.content_length().filter(|total| *total > 0);

@@ -16,7 +16,7 @@ use crate::shared::row_button::RowButton as _;
 /// How large the app icon stands, in covers.
 const MARK_TILE: f32 = 0.5;
 /// The app icon as this platform shows it, registered by the binary's asset source.
-const APP_ICON: &str = "brand/sonora.svg";
+const APP_ICON: &str = "brand/musicat.svg";
 impl SettingsView {
     pub(super) fn about_groups(&self) -> Vec<Group> {
         let itself = state::updates_itself()
