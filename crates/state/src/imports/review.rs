@@ -95,9 +95,10 @@ enum Shown {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Chosen {
     Added,
-    /// The song went into the playlist, but the choice could not be saved, so the entry still
-    /// reads as left out. Only the same song may be chosen for it again, which the playlist
-    /// already holds, until the choice is saved.
+    /// The song went into the playlist, or may have when the write's answer was lost, but the
+    /// choice could not be saved, so the entry still reads as left out. Only the same song may
+    /// be chosen for it again, which a second write keeps in its place, until the choice is
+    /// saved.
     Unsaved(TrackId),
     /// The playlist would not take the song.
     Refused,
@@ -709,18 +710,34 @@ impl Imports {
             let song = placement(&anchors(&written), entry.position, chosen.track.clone());
             // a listener's own choice has no Stop
             let never = std::sync::atomic::AtomicBool::new(false);
-            let answered = feature.place(&playlist, &[song], &never).await?;
             let wanted = song_key(identity.as_ref(), &id);
             let named = |songs: &[TrackId]| {
                 songs
                     .iter()
                     .any(|got| song_key(identity.as_ref(), got) == wanted)
             };
-            if named(&answered.no_room) {
-                return Ok(Chosen::Full);
-            }
-            if !named(&answered.placed) {
-                return Ok(Chosen::Refused);
+            match feature.place(&playlist, &[song], &never).await {
+                Ok(answered) => {
+                    if named(&answered.no_room) {
+                        return Ok(Chosen::Full);
+                    }
+                    if !named(&answered.placed) {
+                        return Ok(Chosen::Refused);
+                    }
+                }
+                // a write whose answer was lost may have put the song in, so the playlist is
+                // read back, and until it shows the song the entry keeps to it alone
+                Err(error) if error.is::<music::UnconfirmedPlaylistWrite>() => {
+                    log::warn!("imports: a reviewed song's write went unconfirmed: {error:#}");
+                    let landed = feature
+                        .held(&playlist)
+                        .await
+                        .is_ok_and(|songs| named(&songs));
+                    if !landed {
+                        return Ok(Chosen::Unsaved(id));
+                    }
+                }
+                Err(error) => return Err(error),
             }
             // the song is in the playlist now, so saving the choice is tried a few times, and a
             // choice still unsaved says so rather than leaving the entry open to a second song
@@ -864,7 +881,11 @@ impl Imports {
         let Some(scope) = self.scope.clone() else {
             return;
         };
+        // another write holds the entry or its playlist for now, so Undo is offered again
+        // rather than lost
         if !self.may_write(&kept.key, &kept.playlist) {
+            let key = "toast-import-review-unskip-failed";
+            self.offer_unskip(kept, Outcome::Failed, key, cx);
             return;
         }
         let (database, job, entry) = (
