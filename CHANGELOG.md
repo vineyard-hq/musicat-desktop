@@ -130,10 +130,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Password fields no longer copy or cut their text to the clipboard.
-- Back and Forward return a page to where you left it instead of the top.
+- Back and Forward return a page to where you left it instead of the top. Customize, the equalizer and settings still open at the top.
 - History offers Try again when it cannot load.
 - Opening another album or playlist no longer keeps the filter text from the last one.
-- The window no longer redraws constantly while an app update downloads.
 - Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
 - `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.
 - A local scan tells you when playlist or favorite songs point to music files that are missing.
