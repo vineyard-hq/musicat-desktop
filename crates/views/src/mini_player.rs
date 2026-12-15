@@ -63,29 +63,51 @@ impl Layout {
     }
 }
 
+/// A repeat finishes one play even if the track and queue row stay the same.
+#[derive(Debug, PartialEq, Eq)]
+enum Playthrough {
+    Local { starts: u64, ends: u64 },
+    Remote(String),
+}
+
+impl Playthrough {
+    fn current(player: &Playback, cx: &App) -> Self {
+        match player.steered(cx) {
+            Some(remote) => Self::Remote(remote.device.id),
+            None => Self::Local {
+                starts: player.starts(),
+                ends: player.ends(),
+            },
+        }
+    }
+}
+
 /// A wheel gesture previews the new position immediately and seeks once it settles.
 struct Scrub {
     track: music::TrackId,
-    device: Option<String>,
+    playthrough: Playthrough,
     target: Duration,
     _commit: Task<()>,
 }
 
 impl Scrub {
     /// The same track can play locally and on another device at different positions.
-    fn matches(&self, track: Option<&music::TrackId>, player: &Playback, cx: &App) -> bool {
-        track == Some(&self.track)
-            && self.device == player.steered(cx).map(|remote| remote.device.id)
+    fn matches(&self, track: Option<&music::TrackId>, playthrough: &Playthrough) -> bool {
+        track == Some(&self.track) && &self.playthrough == playthrough
     }
 }
+
+/// The platform reports failure after releasing the app borrow for native resize calls.
+type Resize = fn(&mut Window, Size<Pixels>, &mut App) -> Task<bool>;
 
 /// The compact playback window. The desktop supplies the platform resize operation
 /// so opening the lyric tray never needs to activate the window.
 pub struct MiniPlayer {
     playback: Entity<Playback>,
     lyrics: Entity<MiniLyrics>,
-    resize: fn(&mut Window, Size<Pixels>, &mut App),
-    requested: Size<Pixels>,
+    resize: Resize,
+    requested: Option<Size<Pixels>>,
+    resizing: Option<Task<()>>,
     hovered: bool,
     focus: gpui::FocusHandle,
     tray: Sprung,
@@ -100,7 +122,7 @@ pub struct MiniPlayer {
 
 impl MiniPlayer {
     /// The platform resizer preserves focus as timed lyrics appear or disappear.
-    pub fn new(resize: fn(&mut Window, Size<Pixels>, &mut App), cx: &mut Context<Self>) -> Self {
+    pub fn new(resize: Resize, cx: &mut Context<Self>) -> Self {
         let musicat = Musicat::global(cx);
         let playback = musicat.playback.clone();
         let (library, session, devices, lines, settings) = (
@@ -131,7 +153,8 @@ impl MiniPlayer {
             playback,
             lyrics,
             resize,
-            requested: Self::size(cx),
+            requested: Some(Self::size(cx)),
+            resizing: None,
             hovered: false,
             focus: cx.focus_handle(),
             tray: Sprung::at(0.),
@@ -165,16 +188,16 @@ impl MiniPlayer {
             self.scrolled = 0.;
         }
         let Some(forward) = direction else { return };
+        let playthrough = Playthrough::current(player, cx);
         let from = self
             .scrub
             .as_ref()
-            .filter(|s| s.matches(Some(&track), player, cx))
+            .filter(|s| s.matches(Some(&track), &playthrough))
             .map_or(elapsed, |s| s.target);
         let target = match forward {
             true => from.saturating_add(STEP).min(total),
             false => from.saturating_sub(STEP),
         };
-        let device = player.steered(cx).map(|remote| remote.device.id);
         let commit = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             this.update(cx, |this, cx| {
@@ -182,8 +205,7 @@ impl MiniPlayer {
                 if let Some(scrub) = this.scrub.take()
                     && scrub.matches(
                         player.shown_track(cx).and_then(|t| t.id).as_ref(),
-                        player,
-                        cx,
+                        &Playthrough::current(player, cx),
                     )
                 {
                     this.playback
@@ -195,7 +217,7 @@ impl MiniPlayer {
         });
         self.scrub = Some(Scrub {
             track,
-            device,
+            playthrough,
             target,
             _commit: commit,
         });
@@ -330,7 +352,7 @@ impl Render for MiniPlayer {
         if self
             .scrub
             .as_ref()
-            .is_some_and(|s| !s.matches(id, self.playback.read(cx), cx))
+            .is_some_and(|s| !s.matches(id, &Playthrough::current(self.playback.read(cx), cx)))
         {
             self.scrub = None;
         }
@@ -375,10 +397,21 @@ impl Render for MiniPlayer {
             cx,
         );
         let size = layout.window_size(open || !self.tray.resting());
-        if size != self.requested {
-            self.requested = size;
-            let resize = self.resize;
-            resize(window, size, cx);
+        if self.requested != Some(size) {
+            self.requested = Some(size);
+            let applied = (self.resize)(window, size, cx);
+            self.resizing = Some(cx.spawn(async move |this, cx| {
+                if !applied.await {
+                    // Back off on persistent platform failures. Superseding requests
+                    // cancel this task, including a retry waiting for the timer.
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    this.update(cx, |this, cx| {
+                        this.requested = None;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }));
         }
         let radius = layout.radius;
         let margin = layout.margin;
@@ -529,6 +562,20 @@ mod tests {
     use gpui::{point, px};
 
     const UNIT: Pixels = px(32.);
+
+    #[test]
+    fn repeat_one_invalidates_a_pending_scrub_even_without_an_explicit_start() {
+        let track = music::TrackId::from("song");
+        let pending = Scrub {
+            track: track.clone(),
+            playthrough: Playthrough::Local { starts: 3, ends: 1 },
+            target: Duration::from_secs(175),
+            _commit: Task::ready(()),
+        };
+        assert!(pending.matches(Some(&track), &Playthrough::Local { starts: 3, ends: 1 }));
+        assert!(!pending.matches(Some(&track), &Playthrough::Local { starts: 3, ends: 2 }));
+        assert!(!pending.matches(Some(&track), &Playthrough::Remote("speaker".into())));
+    }
 
     #[test]
     fn wheel_preferences_cannot_multiply_a_seek() {

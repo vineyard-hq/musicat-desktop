@@ -7,7 +7,8 @@ use gpui::prelude::*;
 
 use gpui::accesskit::Role;
 use gpui::{
-    AnyElement, App, Context, Entity, Pixels, Render, SharedString, Task, TextRun, Window, div,
+    AnyElement, App, Context, Entity, HighlightStyle, Pixels, Render, SharedString, StyledText,
+    Task, TextRun, Window, div,
 };
 use i18n::t;
 use music::LyricsLine;
@@ -43,6 +44,7 @@ pub(crate) struct MiniLyrics {
     visibility: Option<gpui::Subscription>,
     visible: bool,
     playing: bool,
+    paged: bool,
 }
 
 impl MiniLyrics {
@@ -68,6 +70,7 @@ impl MiniLyrics {
             visibility: None,
             visible: false,
             playing: false,
+            paged: false,
         }
     }
 
@@ -83,7 +86,7 @@ impl MiniLyrics {
             return;
         }
         let (verse, at, until) = self.shown(cx);
-        if self.drawn != verse {
+        if self.drawn != verse || self.paged {
             cx.notify();
         }
         self.deadline = None;
@@ -136,7 +139,7 @@ impl MiniLyrics {
         at: Duration,
         window: &Window,
         cx: &App,
-    ) -> AnyElement {
+    ) -> (AnyElement, Option<Duration>) {
         let theme = cx.theme();
         let (index, lit) = match verse {
             Verse::Sung { line, words } => (line, words),
@@ -172,7 +175,17 @@ impl MiniLyrics {
         let overflow = (width - room).max(Pixels::ZERO);
         let moving = !cx.reduce_motion() && self.visible;
         let mut animate = false;
+        // Overlapping voices can start in a different order from their text.
+        // A single sweeping clip would light the wrong prefix in that case.
+        let unordered = lit.is_some_and(|n| n > 0)
+            && line
+                .words
+                .as_ref()
+                .is_some_and(|words| !words.is_sorted_by_key(|word| word.start));
+        let spans = unordered.then(|| active_spans(&text, line, at)).flatten();
         let fill = match lit {
+            _ if spans.is_some() => Pixels::ZERO,
+            _ if unordered => width,
             Some(0) => Pixels::ZERO,
             Some(n) => {
                 let words = line.words.as_deref().unwrap_or_default();
@@ -202,19 +215,27 @@ impl MiniLyrics {
             None => width,
         };
         let mut left = ((room - width) / 2.).max(Pixels::ZERO);
-        if overflow > Pixels::ZERO && moving {
+        let mut next_page = None;
+        if overflow > Pixels::ZERO && room > Pixels::ZERO {
             let end = line
                 .sung_end()
                 .or_else(|| lines.get(index + 1).map(|line| line.start))
                 .unwrap_or(line.start + BREAK);
             let progress = portion(at, line.start, end);
-            let phase = ((progress - 0.1) / 0.8).clamp(0., 1.);
+            let phase = if moving {
+                animate |= (0.1..0.9).contains(&progress);
+                ((progress - 0.1) / 0.8).clamp(0., 1.)
+            } else {
+                let (position, next) = page(width / room, progress);
+                next_page = next
+                    .map(|fraction| line.start + end.saturating_sub(line.start).mul_f32(fraction));
+                position
+            };
             left = -overflow
                 * match rtl {
                     true => 1. - phase,
                     false => phase,
                 };
-            animate |= (0.1..0.9).contains(&progress);
         }
         if animate && self.playing {
             window.request_animation_frame();
@@ -223,7 +244,7 @@ impl MiniLyrics {
             true => width - fill,
             false => Pixels::ZERO,
         };
-        let copy = |ink| {
+        let copy = |ink, content: StyledText| {
             div()
                 .w(width)
                 .h_full()
@@ -231,9 +252,20 @@ impl MiniLyrics {
                 .items_center()
                 .whitespace_nowrap()
                 .text_color(ink)
-                .child(text.clone())
+                .child(content)
         };
-        div()
+        let base = StyledText::new(text.clone()).with_highlights(spans.into_iter().flatten().map(
+            |range| {
+                (
+                    range,
+                    HighlightStyle {
+                        color: Some(theme.foreground),
+                        ..Default::default()
+                    },
+                )
+            },
+        ));
+        let element = div()
             .id("mini-lyrics-verse")
             .role(Role::Label)
             .aria_value(text.clone())
@@ -248,7 +280,7 @@ impl MiniLyrics {
                     .top_0()
                     .h_full()
                     .w(width)
-                    .child(copy(theme.muted_foreground))
+                    .child(copy(theme.muted_foreground, base))
                     .child(
                         div()
                             .absolute()
@@ -257,10 +289,15 @@ impl MiniLyrics {
                             .h_full()
                             .w(fill)
                             .overflow_hidden()
-                            .child(copy(theme.foreground).absolute().left(-edge)),
+                            .child(
+                                copy(theme.foreground, StyledText::new(text))
+                                    .absolute()
+                                    .left(-edge),
+                            ),
                     ),
             )
-            .into_any_element()
+            .into_any_element();
+        (element, next_page)
     }
 }
 
@@ -292,13 +329,14 @@ impl Render for MiniLyrics {
         }
         let (shown, at, until) = self.shown(cx);
         self.drawn = shown;
-        self.arm(at, until, cx);
-
         let lyrics = self.lyrics.read(cx);
-        let body = match (synced(lyrics), shown) {
+        let (body, next_page) = match (synced(lyrics), shown) {
             (Some(lines), Some(verse)) => self.draw_verse(lines, verse, at, window, cx),
-            _ => div().into_any_element(),
+            _ => (div().into_any_element(), None),
         };
+        self.paged = next_page.is_some();
+        let page_wake = next_page.filter(|next| self.playing && self.visible && *next > at);
+        self.arm(at, until.into_iter().chain(page_wake).min(), cx);
         div()
             .id("mini-lyrics")
             .role(Role::Group)
@@ -311,6 +349,39 @@ impl Render for MiniLyrics {
             .px(cx.theme().metrics.pad)
             .child(body)
     }
+}
+
+/// Show stationary, slightly overlapping sections for readers who disable motion.
+/// Return the offset and the next page boundary as fractions of the line.
+fn page(width_in_screens: f32, progress: f32) -> (f32, Option<f32>) {
+    let pages = ((width_in_screens - 1.) / 0.9).ceil().max(1.) + 1.;
+    let index = (progress * pages).floor().min(pages - 1.);
+    (
+        index / (pages - 1.),
+        (index + 1. < pages).then_some((index + 1.) / pages),
+    )
+}
+
+/// Match words in display order and use their individual timestamps for highlighting.
+fn active_spans(
+    text: &str,
+    line: &LyricsLine,
+    at: Duration,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    let mut cursor = 0;
+    let mut spans = Vec::new();
+    for word in line.words.as_ref()? {
+        let wanted = word.text.trim();
+        if wanted.is_empty() {
+            continue;
+        }
+        let start = cursor + text.get(cursor..)?.find(wanted)?;
+        cursor = start + wanted.len();
+        if word.start <= at {
+            spans.push(start..cursor);
+        }
+    }
+    Some(spans)
 }
 
 /// Fraction of a timed word or line that has played, including zero-length tags.
@@ -497,6 +568,27 @@ mod tests {
             verse(&lines, secs(3), true),
             Some(Verse::Sung { line: 0, .. })
         ));
+    }
+
+    #[test]
+    fn unordered_words_light_in_time_order_without_reordering_text() {
+        let shown = line(1, 3, &[(2, 3, "a"), (1, 2, "b")]);
+        let ranges = active_spans(&shown.text, &shown, Duration::from_millis(1500)).unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&shown.text[ranges[0].clone()], "b");
+        assert_eq!(
+            active_spans(&shown.text, &shown, secs(2)).unwrap(),
+            [0..1, 2..3]
+        );
+    }
+
+    #[test]
+    fn reduced_motion_pages_cover_the_line_without_continuous_movement() {
+        let (start, next) = page(2.5, 0.);
+        assert_eq!(start, 0.);
+        assert_eq!(page(2.5, 0.2).0, start);
+        assert_eq!(page(2.5, next.unwrap()).0, 0.5);
+        assert_eq!(page(2.5, 1.), (1., None));
     }
 
     #[test]

@@ -85,7 +85,11 @@ pub(crate) fn toggle(cx: &mut App) {
 
 /// Change the tray height without raising or activating the player over another app.
 #[cfg(windows)]
-fn resize(window: &mut gpui::Window, size: gpui::Size<gpui::Pixels>, cx: &mut App) {
+fn resize(
+    window: &mut gpui::Window,
+    size: gpui::Size<gpui::Pixels>,
+    cx: &mut App,
+) -> gpui::Task<bool> {
     use raw_window_handle::RawWindowHandle;
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{
@@ -108,7 +112,7 @@ fn resize(window: &mut gpui::Window, size: gpui::Size<gpui::Pixels>, cx: &mut Ap
             };
             Some((handle.hwnd, window.scale_factor()))
         }) else {
-            return;
+            return false;
         };
         let hwnd = handle.get() as *mut _;
         let mut frame = RECT::default();
@@ -122,7 +126,7 @@ fn resize(window: &mut gpui::Window, size: gpui::Size<gpui::Pixels>, cx: &mut Ap
                     "mini player: cannot measure window: {}",
                     std::io::Error::last_os_error()
                 );
-                return;
+                return false;
             }
             let width =
                 pixels(size.width) + (frame.right - frame.left) - (client.right - client.left);
@@ -157,13 +161,18 @@ fn resize(window: &mut gpui::Window, size: gpui::Size<gpui::Pixels>, cx: &mut Ap
                 std::io::Error::last_os_error()
             );
         }
+        ok
     })
-    .detach();
 }
 
 #[cfg(not(windows))]
-fn resize(window: &mut gpui::Window, size: gpui::Size<gpui::Pixels>, cx: &mut App) {
+fn resize(
+    window: &mut gpui::Window,
+    size: gpui::Size<gpui::Pixels>,
+    cx: &mut App,
+) -> gpui::Task<bool> {
     window.defer(cx, move |window, _| window.resize(size));
+    gpui::Task::ready(true)
 }
 
 /// Floating panels should remain visible while another application has focus.

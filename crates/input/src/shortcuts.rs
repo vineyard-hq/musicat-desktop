@@ -8,12 +8,12 @@ use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, Opera
 use ui::{FORM_CONTEXT, INPUT_CONTEXT, MENU_CONTEXT, TABLE_CONTEXT};
 
 use crate::{
-    CycleRepeat, DecreaseFontSize, IncreaseFontSize, NavigateBack, NavigateForward, OpenAlbums,
-    OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenSearch, OpenSettings,
-    OpenSongs, POWERBAR_CONTEXT, Refresh, ResetFontSize, SEARCH_CONTEXT, SeekBack, SeekForward,
-    SongNext, SongPrevious, ToggleFullscreen, ToggleLyrics, ToggleMiniPlayer, TogglePlayback,
-    TogglePowerbar, ToggleQueue, ToggleShuffle, ToggleWindowFullscreen, VolumeDown, VolumeUp,
-    WORKSPACE_CONTEXT,
+    CycleRepeat, DecreaseFontSize, IncreaseFontSize, MINI_PLAYER_CONTEXT, NavigateBack,
+    NavigateForward, OpenAlbums, OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists,
+    OpenSearch, OpenSettings, OpenSongs, POWERBAR_CONTEXT, Refresh, ResetFontSize, SEARCH_CONTEXT,
+    SeekBack, SeekForward, SongNext, SongPrevious, ToggleFullscreen, ToggleLyrics,
+    ToggleMiniPlayer, TogglePlayback, TogglePowerbar, ToggleQueue, ToggleShuffle,
+    ToggleWindowFullscreen, VolumeDown, VolumeUp, WORKSPACE_CONTEXT,
 };
 
 /// The modifiers that make a keystroke a command rather than typing. A key pressed without any
@@ -72,6 +72,8 @@ enum Scope {
     Anywhere,
     /// Anywhere in the workspace except a text field, for keys a field would take as typing.
     AwayFromText,
+    /// Available in both player windows, except while editing text.
+    PlayerWindows,
     /// Only where no text field, list, menu, form, search or powerbar has the keys, so the page
     /// keeps its own use of arrow keys. Keys a list takes for moving through rows stay with it.
     Browsing,
@@ -133,6 +135,9 @@ impl Shortcut {
             .any(|part| COMMAND_MODIFIERS.contains(&part));
         match (self.scope, plain) {
             (Scope::Anywhere, false) => None,
+            (Scope::PlayerWindows, _) => Some(format!(
+                "({WORKSPACE_CONTEXT} || {MINI_PLAYER_CONTEXT}) && !{INPUT_CONTEXT}"
+            )),
             (Scope::Browsing, _) => Some(browsing_context()),
             _ => Some(format!("{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT}")),
         }
@@ -342,7 +347,7 @@ const SHORTCUTS: &[Shortcut] = &[
         id: "toggle-mini-player",
         key: "mini-player-toggle",
         section: Section::View,
-        scope: Scope::AwayFromText,
+        scope: Scope::PlayerWindows,
         bind: bind::<ToggleMiniPlayer>,
         defaults: &["alt-shift-o"],
         mac: &[],
@@ -780,6 +785,23 @@ mod tests {
                 Some(Section::Playback)
             );
         }
+    }
+
+    #[gpui::test]
+    fn mini_player_toggle_works_in_either_window_except_while_typing(cx: &mut TestAppContext) {
+        let binding = cx.update(|cx| binding_of::<ToggleMiniPlayer>(cx));
+        let predicate = binding.predicate().unwrap();
+        for window in [WORKSPACE_CONTEXT, MINI_PLAYER_CONTEXT] {
+            assert!(predicate.eval(&stack(&[window])));
+            assert!(!predicate.eval(&stack(&[window, INPUT_CONTEXT])));
+        }
+        let seek = cx.update(|cx| binding_of::<SeekBack>(cx));
+        assert!(
+            !seek
+                .predicate()
+                .unwrap()
+                .eval(&stack(&[MINI_PLAYER_CONTEXT]))
+        );
     }
 
     #[gpui::test]
