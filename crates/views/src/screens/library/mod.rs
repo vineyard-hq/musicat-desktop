@@ -91,7 +91,14 @@ enum DeckRow {
     Cards(Vec<(usize, usize)>),
 }
 
+/// A playlist pressed while it was still arriving from an import, opened once the library
+/// lists it.
 #[derive(Clone, Debug)]
+struct Awaiting {
+    playlist: ItemId,
+    /// How many times the listener had moved between pages when it was pressed. The playlist
+    /// opens only while that is still the count, so it never pulls them back from elsewhere.
+    moves: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,21 +313,27 @@ pub struct LibraryView {
     arriving: Vec<ItemId>,
     /// The playlist arriving from an import whose tile was pressed before the library listed
     /// it, opened as soon as the library does.
-    awaited: Option<ItemId>,
+    awaited: Option<Awaiting>,
+    /// How many times the listener has moved between pages, which ties an awaited playlist to
+    /// the page it was pressed on.
+    moves: u64,
 }
 
 impl LibraryView {
     /// Opens the playlist an arriving tile stands for, at once when the library lists it already
     /// and otherwise as soon as it does.
     fn await_playlist(&mut self, playlist: ItemId, cx: &mut Context<Self>) {
-        self.awaited = Some(playlist);
+        self.awaited = Some(Awaiting {
+            playlist,
+            moves: self.moves,
+        });
         self.open_awaited(cx);
     }
 
     /// Opens the awaited playlist once the library lists it, and lets the wish go when no
     /// import brings the playlist any longer.
     fn open_awaited(&mut self, cx: &mut Context<Self>) {
-        let Some(playlist) = self.awaited.clone() else {
+        let Some(Awaiting { playlist, moves }) = self.awaited.clone() else {
             return;
         };
         let listed = self.library.read(cx).playlist(&playlist).is_some();
@@ -336,10 +349,13 @@ impl LibraryView {
             Awaited::Open => {
                 self.awaited = None;
                 let opened = SharedString::from(playlist.text());
-                // the router may ask this page to redraw, so it moves after this update, and
-                // only while the listener is still on the page that asked for the playlist
+                // the router may ask this page to redraw, so it moves after this update, and only
+                // while the listener is still on the page, and the visit, that asked for it
+                let me = self.me.clone();
                 cx.defer(move |cx| {
-                    if awaits_on(&router::trail(cx).read(cx).current()) {
+                    let now = me.upgrade().map(|me| me.read(cx).moves);
+                    let at = router::trail(cx).read(cx).current();
+                    if opens_awaited(moves, now, &at) {
                         navigate(Destination::Playlist(opened), cx);
                     }
                 });
@@ -442,14 +458,15 @@ impl LibraryView {
             cx.notify();
         })
         .detach();
-        // a playlist awaited from the Playlists page is let go once the listener goes elsewhere,
-        // so its arrival never pulls them back
-        cx.subscribe(&router::trail(cx), |this, _, event, _| {
-            let router::NavigationEvent::Moved(destination) = event;
-            if !awaits_on(destination) {
+        // a playlist awaited from the Playlists page is let go once the listener goes anywhere,
+        // so its arrival never pulls them back or cuts the pages ahead of them from history
+        cx.subscribe(
+            &router::trail(cx),
+            |this, _, _: &router::NavigationEvent, _| {
+                this.moves = this.moves.wrapping_add(1);
                 this.awaited = None;
-            }
-        })
+            },
+        )
         .detach();
         // The Downloaded filter follows downloads as they land, and not each redraw of their
         // progress, which would drop the open menu and the selection every time.
@@ -619,6 +636,7 @@ impl LibraryView {
             me: me.downgrade(),
             arriving: Vec::new(),
             awaited: None,
+            moves: 0,
         };
         view.restore(cx);
         view
@@ -2066,10 +2084,11 @@ fn in_view(heights: &[Pixels], gap: Pixels, index: usize, depth: Pixels, view: P
     }
 }
 
-/// Whether a playlist pressed while it was still arriving may open on its own at `destination`:
-/// only on the Playlists page it was pressed on.
-fn awaits_on(destination: &Destination) -> bool {
-    *destination == Destination::Library(LibraryTab::Playlists)
+/// Whether a playlist pressed while it was still arriving opens on its own now: only on the
+/// Playlists page, at `destination`, during the visit it was pressed on, when the listener had
+/// moved `pressed` times and has moved `now` times. A page let go answers `None`.
+fn opens_awaited(pressed: u64, now: Option<u64>, destination: &Destination) -> bool {
+    now == Some(pressed) && *destination == Destination::Library(LibraryTab::Playlists)
 }
 
 /// Where the scroll stands once a band `height` tall at `top` is in a view `view` tall that
@@ -2135,11 +2154,18 @@ mod tests {
     }
 
     #[test]
-    fn an_awaited_playlist_opens_only_on_the_playlists_page() {
-        assert!(awaits_on(&Destination::Library(LibraryTab::Playlists)));
-        assert!(!awaits_on(&Destination::Library(LibraryTab::Albums)));
-        assert!(!awaits_on(&Destination::Search));
-        assert!(!awaits_on(&Destination::Home));
+    fn an_awaited_playlist_opens_only_on_the_visit_to_the_playlists_page_that_pressed_it() {
+        let playlists = Destination::Library(LibraryTab::Playlists);
+        assert!(opens_awaited(3, Some(3), &playlists));
+        assert!(!opens_awaited(
+            3,
+            Some(3),
+            &Destination::Library(LibraryTab::Albums)
+        ));
+        assert!(!opens_awaited(3, Some(3), &Destination::Search));
+        // the listener went elsewhere and came back to the page since
+        assert!(!opens_awaited(3, Some(5), &playlists));
+        assert!(!opens_awaited(3, None, &playlists));
     }
 
     #[test]
