@@ -182,30 +182,38 @@ impl Listing {
         }
     }
 
-    /// A paused queue from the same album or playlist may predate the favorites filter.
-    /// Compare rows only on a Play press, never on each render.
-    fn should_toggle(&self, playing: Option<bool>, playback: &Playback, cx: &App) -> bool {
-        if playing == Some(true) {
-            return true;
-        }
+    /// A cast can report just the filtered songs, without their album or playlist.
+    /// Use the same decision for the button label and its action.
+    fn control(&self, playback: &Playback, on_press: bool, cx: &App) -> Option<bool> {
+        let Some(origin) = self.whence(cx) else {
+            return playback
+                .track()
+                .and_then(|track| track.id.as_ref())
+                .filter(|current| self.holds(current, cx))
+                .and_then(|_| playback.control());
+        };
+        let playing = playback.playing_from(&origin, cx);
         let Self::Listed(table) = self else {
-            return playing.is_some();
+            return playing;
         };
         let delegate = table.read(cx).delegate();
         let source = delegate.source();
-        if !source.favorites_only() {
-            return playing.is_some();
+        if !source.favorites_only() || playing == Some(true) {
+            return playing;
         }
         let queue = playback.shown_queue(cx);
-        // Cast screens return the handed tracks without their collection identity.
-        if playing.is_none() && (queue.editable() || queue.playing || queue.origin(cx).is_some()) {
-            return false;
+        // A paused queue always shows Play. Only check whether to resume on press.
+        if !on_press && !queue.playing {
+            return playing;
+        }
+        if playing.is_none() && (queue.editable() || queue.origin(cx).is_some()) {
+            return None;
         }
         let tracks = delegate
             .kept()
             .iter()
             .filter_map(|&row| source.peek(row, cx));
-        queue.matches_listing(tracks, cx)
+        queue.matches_listing(tracks, cx).then_some(queue.playing)
     }
 
     /// Loads a collection on demand or starts the tracks already held by the page.
@@ -351,17 +359,7 @@ impl RenderOnce for HeroPlayButton {
         if self.shuffled {
             return div().flex().child(self.shuffle_button(cx));
         }
-        let playing = {
-            let playback = self.playback.read(cx);
-            match self.listing.whence(cx) {
-                Some(origin) => playback.playing_from(&origin, cx),
-                None => playback
-                    .track()
-                    .and_then(|track| track.id.as_ref())
-                    .filter(|current| self.listing.holds(current, cx))
-                    .and_then(|_| playback.control()),
-            }
-        };
+        let playing = self.listing.control(self.playback.read(cx), false, cx);
         let [play, pause] = Self::labels();
         let reserve = [play.clone(), pause.clone()];
         let (label, icon) = match playing {
@@ -381,7 +379,7 @@ impl RenderOnce for HeroPlayButton {
                 .disabled(disabled)
                 .on_click(move |_, _, cx| {
                     playback.update(cx, |playback, cx| {
-                        if listing.should_toggle(playing, playback, cx) {
+                        if listing.control(playback, true, cx).is_some() {
                             playback.toggle_play(cx);
                         } else {
                             listing.start(playback, false, cx);

@@ -2034,9 +2034,16 @@ impl Playback {
             )),
             _ => collection_of(origin),
         });
+        // Without a collection the receiver has no other way to recover the rows
+        // before the opener. Shuffle already put every other song in the tail.
+        let previous = match context.is_none() && !shuffled && tail.is_none() {
+            true => handed_history(&tracks[..index]),
+            false => Vec::new(),
+        };
         self.start_elsewhere(
             connect::Snapshot {
                 context,
+                previous,
                 track: Some(connect::QueuedTrack::new(id, false)),
                 upcoming,
                 playing: true,
@@ -8560,6 +8567,15 @@ fn preserve_cast_queue(
     true
 }
 
+/// The provider rows preceding the chosen song in a handed listing, in display order.
+fn handed_history(before: &[Track]) -> Vec<connect::QueuedTrack> {
+    before
+        .iter()
+        .filter_map(Track::provider_id)
+        .map(|id| connect::QueuedTrack::new(id.to_owned(), false))
+        .collect()
+}
+
 /// The occurrence a track `taking` is taken up as: the queue cursor's, a song and its
 /// occurrence, when the cursor is on it. A reload of the song already held, `had`, while the
 /// cursor sits on another song, as after a refused skip, keeps the occurrence it `kept`.
@@ -8607,6 +8623,19 @@ mod tests {
         seeks.record(true);
         assert_ne!(seeks.revision, preview);
         assert_eq!(seeks.listener, 1);
+    }
+
+    #[test]
+    fn handed_history_keeps_earlier_favorites_including_repeats() {
+        let tracks = ["a", "a", "c"].map(|id| Track {
+            id: Some(TrackId::Provider(id.to_owned())),
+            ..Track::default()
+        });
+        let past = super::handed_history(&tracks[..2]);
+        assert_eq!(
+            past.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["a", "a"]
+        );
     }
 
     #[test]

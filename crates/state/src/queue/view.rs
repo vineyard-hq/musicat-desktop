@@ -54,11 +54,7 @@ impl QueueView {
     }
 
     /// Compare the original local listing or the rows the remote device reports.
-    pub fn matches_listing<'a>(
-        &self,
-        tracks: impl DoubleEndedIterator<Item = &'a Track>,
-        cx: &App,
-    ) -> bool {
+    pub fn matches_listing<'a>(&self, tracks: impl Iterator<Item = &'a Track>, cx: &App) -> bool {
         match &self.source {
             Source::Local(queue) => queue.read(cx).matches_listing(tracks),
             Source::Remote(devices) => devices
@@ -139,7 +135,7 @@ impl QueueView {
 /// Earlier history may include a previous queue, so compare just the required suffix of it.
 fn remote_matches<'a>(
     state: &music::connect::Snapshot,
-    tracks: impl DoubleEndedIterator<Item = &'a Track>,
+    tracks: impl Iterator<Item = &'a Track>,
 ) -> bool {
     let Some(current) = &state.track else {
         return false;
@@ -149,24 +145,45 @@ fn remote_matches<'a>(
     if !context(&current) {
         return false;
     }
-    let mut listed = tracks.rev().map(Track::provider_id);
-    for row in state
-        .upcoming
-        .iter()
-        .rev()
-        .filter(context)
-        .chain(std::iter::once(current))
-    {
-        if listed.next() != Some(Some(row.id.as_str())) {
-            return false;
-        }
+    // A cast can shuffle the handed songs without reporting a shuffle flag. Compare
+    // occurrences, not their positions, and stop at the size of the reported window.
+    let limit = state.previous.len() + state.upcoming.len() + 1;
+    let Some(mut listed) = tracks
+        .take(limit + 1)
+        .map(Track::provider_id)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    if listed.len() > limit {
+        return false;
     }
-    let mut previous = state.previous.iter().rev().filter(context);
-    listed.all(|id| {
-        previous
-            .next()
-            .is_some_and(|row| id == Some(row.id.as_str()))
-    })
+    let mut remote: Vec<_> = state
+        .previous
+        .iter()
+        .filter(context)
+        .map(|row| row.id.as_str())
+        .collect();
+    let past = remote.len();
+    remote.push(&current.id);
+    remote.extend(
+        state
+            .upcoming
+            .iter()
+            .filter(context)
+            .map(|row| row.id.as_str()),
+    );
+    // Only an ordered match can establish where an older queue ends. Sorting a
+    // partial history would let an extra occurrence disappear into that queue.
+    if remote.len() != listed.len() {
+        return remote.len() <= past + listed.len() && remote.ends_with(&listed);
+    }
+    if remote == listed {
+        return true;
+    }
+    listed.sort_unstable();
+    remote.sort_unstable();
+    listed == remote
 }
 
 #[cfg(test)]
@@ -198,6 +215,28 @@ mod tests {
         assert!(remote_matches(&state, favorites.iter()));
         state.upcoming[0].queued = false;
         assert!(!remote_matches(&state, favorites.iter()));
+    }
+
+    #[test]
+    fn a_shuffled_cast_matches_the_same_favorites_with_the_same_counts() {
+        let mut state = Snapshot {
+            track: Some(QueuedTrack::new("c".into(), false)),
+            upcoming: vec![QueuedTrack::new("a".into(), false)],
+            ..Default::default()
+        };
+        for playing in [false, true] {
+            state.playing = playing;
+            assert!(remote_matches(&state, [song("a"), song("c")].iter()));
+        }
+        state.upcoming.push(QueuedTrack::new("c".into(), false));
+        assert!(remote_matches(
+            &state,
+            [song("a"), song("c"), song("c")].iter()
+        ));
+        assert!(!remote_matches(
+            &state,
+            [song("a"), song("a"), song("c")].iter()
+        ));
     }
 
     #[test]
