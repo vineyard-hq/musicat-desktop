@@ -13,6 +13,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use futures::{Stream, StreamExt as _};
+pub use music::lyrics_wire::RESPONSE_LIMIT;
 use music::lyrics_wire::{Event, OPTIONAL_SOURCES, Request};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -25,8 +26,6 @@ use crate::store::Store;
 pub const MAX_LOOKUPS: usize = 64;
 /// The largest request body taken. A song's description is a few hundred bytes.
 const BODY_LIMIT: usize = 16 * 1024;
-/// The public relay caps the entire response, including newlines and the closing event.
-pub const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 /// Leave at least three quarters of the response for core replies and the closing event.
 const TRIAL_REPLY_LIMIT: usize = RESPONSE_LIMIT / 4 / OPTIONAL_SOURCES.len();
 /// The media type of the answer stream.
@@ -69,12 +68,9 @@ async fn lyrics(State(worker): State<Worker>, Json(request): Json<Request>) -> R
     ndjson(worker.cache.stream(query), slot)
 }
 
-/// Encode only replies that fit on the wire, reserving the terminal event throughout.
-pub fn replies<S: Stream<Item = Answer>>(
-    answers: S,
-    done: &Bytes,
-) -> impl Stream<Item = Bytes> + use<S> {
-    let mut remaining = RESPONSE_LIMIT - done.len();
+/// Live replies need only the ordinary close. Snapshot publication checks its own budget.
+pub fn replies<S: Stream<Item = Answer>>(answers: S) -> impl Stream<Item = Bytes> + use<S> {
+    let mut remaining = RESPONSE_LIMIT - crate::snapshot::done().len();
     answers.filter_map(move |answer| {
         let limit = match OPTIONAL_SOURCES.contains(&answer.source) {
             true => remaining.min(TRIAL_REPLY_LIMIT),
@@ -152,9 +148,9 @@ mod tests {
         answers: impl Stream<Item = Answer> + Send + 'static,
         slot: OwnedSemaphorePermit,
     ) -> Response {
-        let done = line(&Event::Done, RESPONSE_LIMIT).unwrap();
+        let done = crate::snapshot::done();
         ndjson(
-            replies(answers, &done).chain(stream::once(async move { done })),
+            replies(answers).chain(stream::once(async move { done })),
             slot,
         )
     }
@@ -190,16 +186,37 @@ mod tests {
             .unwrap();
         let expected = text(&Event::reply("Kugou", vec![hit]))
             + &text(&Event::reply("LrcLib", Vec::new()))
-            + &text(&Event::Done);
+            + &text(&Event::DONE);
         assert_eq!(String::from_utf8(body.to_vec()).unwrap(), expected);
         assert_eq!(slots.available_permits(), 1);
     }
 
     #[test]
     fn a_frame_must_fit_with_its_newline() {
-        let size = text(&Event::Done).len();
-        assert_eq!(line(&Event::Done, size).unwrap().len(), size);
-        assert!(line(&Event::Done, size - 1).is_none());
+        for stale in [false, true] {
+            let done = Event::Done { stale };
+            let size = text(&done).len();
+            assert_eq!(line(&done, size).unwrap().len(), size);
+            assert!(line(&done, size - 1).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_core_reply_can_use_the_entire_budget_before_done() {
+        let source = "Kugou";
+        let mut hit = LyricsHit {
+            source,
+            ..Default::default()
+        };
+        let overhead = text(&Event::reply(source, vec![hit.clone()])).len();
+        let available = RESPONSE_LIMIT - crate::snapshot::done().len();
+        hit.title = "x".repeat(available - overhead);
+        let replies = replies(stream::iter([Answer {
+            source,
+            hits: vec![hit],
+        }]));
+        tokio::pin!(replies);
+        assert_eq!(replies.next().await.unwrap().len(), available);
     }
 
     #[tokio::test]
@@ -226,7 +243,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             body,
-            text(&Event::reply("LrcLib", Vec::new())) + &text(&Event::Done)
+            text(&Event::reply("LrcLib", Vec::new())) + &text(&Event::DONE)
         );
     }
 
@@ -240,7 +257,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8(body.to_vec()).unwrap(),
-            text(&Event::Done)
+            text(&Event::DONE)
         );
     }
 

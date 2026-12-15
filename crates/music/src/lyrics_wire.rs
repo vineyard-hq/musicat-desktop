@@ -10,6 +10,8 @@ use crate::{Lyrics, LyricsHit, LyricsQuery, TrackKey};
 
 /// Cache identity of the lookup itself. Each sheet keeps its original source for credits.
 pub const ONLINE: &str = "Musicat Online";
+/// The public relay caps the entire response, including newlines and the closing event.
+pub const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 /// Core replies required to count a streamed lookup as complete.
 pub const SOURCES: &[&str] = &["Apple Music", "Kugou", "NetEase", "LrcLib", "YouTube Music"];
 
@@ -34,7 +36,7 @@ pub fn answers(source: &str, found: bool) -> bool {
 }
 
 /// Only recording metadata crosses the network. Local paths and account identifiers stay local.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     title: String,
@@ -102,8 +104,17 @@ impl Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Reply { source: String, hits: Vec<Sheet> },
-    Done,
+    Reply {
+        source: String,
+        hits: Vec<Sheet>,
+    },
+    /// The end of a lookup. `stale` says the answer came from a saved lookup that is due to be
+    /// asked again. It is left out of the JSON when false, so a fresh end reads exactly as the
+    /// old unit `{"type":"done"}` did, and an older client ignores it either way.
+    Done {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stale: bool,
+    },
 }
 
 /// The response groups sheets by source, so individual sheets cannot override attribution.
@@ -120,6 +131,9 @@ pub struct Sheet {
 }
 
 impl Event {
+    /// The end of a lookup answered just now.
+    pub const DONE: Self = Self::Done { stale: false };
+
     pub fn reply(source: &'static str, hits: Vec<LyricsHit>) -> Self {
         Self::Reply {
             source: source.to_owned(),
@@ -220,6 +234,41 @@ mod tests {
                 .track
                 .is_none()
         );
+    }
+
+    /// The event as the client before `stale` read it.
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Old {
+        Done,
+    }
+
+    #[test]
+    fn a_fresh_end_is_the_old_end_byte_for_byte() {
+        assert_eq!(
+            serde_json::to_string(&Event::DONE).unwrap(),
+            r#"{"type":"done"}"#
+        );
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"done"}"#).unwrap(),
+            Event::Done { stale: false }
+        ));
+    }
+
+    #[test]
+    fn a_stale_end_is_read_by_new_clients_and_ignored_by_old_ones() {
+        let json = serde_json::to_string(&Event::Done { stale: true }).unwrap();
+        assert_eq!(json, r#"{"type":"done","stale":true}"#);
+        assert!(matches!(
+            serde_json::from_str(&json).unwrap(),
+            Event::Done { stale: true }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Old>(&json).unwrap(),
+            Old::Done
+        ));
+        assert!(serde_json::from_str::<Event>(r#"{"type":"done","stale":"yes"}"#).is_err());
+        assert!(Event::Done { stale: true }.into_reply().unwrap().is_none());
     }
 
     #[test]

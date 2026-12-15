@@ -109,11 +109,14 @@ pub fn allowed<T>(
 
 /// What the providers asked in one lookup said, beyond their hits: the ones that replied, and
 /// the ones still looking for the track's lyrics. A provider in neither failed, and its silence
-/// is not a reply.
+/// is not a reply. `stale` says Musicat Online completed, every core source included, from a
+/// saved answer it wants asked again. It is never set for a partial or failed lookup, which
+/// stays retryable on its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Gathered {
     pub answered: Vec<&'static str>,
     pub pending: Vec<&'static str>,
+    pub stale: bool,
 }
 
 /// Asks every provider at once and sends each one's name and hits for the queried track as
@@ -124,6 +127,10 @@ pub async fn gather(
     query: LyricsQuery,
     sender: tokio::sync::mpsc::UnboundedSender<Reply>,
 ) -> anyhow::Result<Gathered> {
+    // A skip or permission change may drop the consumer before tokio starts this lookup.
+    if sender.is_closed() {
+        return Ok(Gathered::default());
+    }
     let mut tasks = JoinSet::new();
     let (replies, mut sources) = tokio::sync::mpsc::unbounded_channel();
     for provider in providers {
@@ -132,6 +139,7 @@ pub async fn gather(
         tasks.spawn(async move {
             let name = provider.name();
             let mut pending = false;
+            let mut stale = false;
             let found =
                 tokio::time::timeout(SOURCE_TIME_LIMIT, provider.search_stream(&query, updates))
                     .await
@@ -144,7 +152,9 @@ pub async fn gather(
                         }
                     })
                     .ok()
-                    .map(|mut found| {
+                    .map(|streamed| {
+                        stale = streamed.stale;
+                        let mut found = streamed.hits;
                         // Hits for another track are dropped here, before the lookup holds and
                         // copies them.
                         found.retain(|hit| lyrics::matched(&query, hit));
@@ -155,11 +165,12 @@ pub async fn gather(
                         );
                         found
                     });
-            (name, found, pending)
+            (name, found, pending, stale)
         });
     }
     drop(replies);
     let mut gathered = Gathered::default();
+    let mut online_stale = false;
     while !tasks.is_empty() || !sources.is_empty() {
         tokio::select! {
             // Dropping the foreground lookup (including on a provider change) must also
@@ -173,7 +184,8 @@ pub async fn gather(
                 sender.send((Some(name), hits)).ok();
             }
             found = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some(Ok((name, found, pending))) = found {
+                if let Some(Ok((name, found, pending, stale))) = found {
+                    online_stale |= stale && name == music::lyrics_wire::ONLINE;
                     match (&found, pending) {
                         (Some(_), _) => gathered.answered.push(name),
                         (None, true) => gathered.pending.push(name),
@@ -193,6 +205,7 @@ pub async fn gather(
             .answered
             .retain(|s| *s != music::lyrics_wire::ONLINE);
     }
+    gathered.stale = online_stale && gathered.answered.contains(&music::lyrics_wire::ONLINE);
     Ok(gathered)
 }
 
@@ -405,8 +418,21 @@ mod tests {
         assert!(sent.contains(&(Some("Musicat"), 0)) && sent.contains(&(Some("Down"), 0)));
     }
 
+    #[tokio::test]
+    async fn a_cancelled_lookahead_never_starts_a_provider() {
+        let online = Counted::outside(music::lyrics_wire::ONLINE);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        gather(vec![online.clone()], query("local"), tx)
+            .await
+            .unwrap();
+        assert_eq!(online.calls(), 0);
+    }
+
     /// A failed stream must preserve completed batches and leave missing sources retryable.
-    struct Interrupted;
+    struct Interrupted {
+        wait_for_cancellation: bool,
+    }
 
     #[async_trait]
     impl LyricsProvider for Interrupted {
@@ -420,11 +446,14 @@ mod tests {
             &self,
             query: &LyricsQuery,
             replies: tokio::sync::mpsc::UnboundedSender<(&'static str, Vec<LyricsHit>)>,
-        ) -> anyhow::Result<Vec<LyricsHit>> {
+        ) -> anyhow::Result<music::Streamed> {
             let good = lyrics::catalog::hit("Kugou", query, lyrics::plain("test"));
             let mut wrong = good.clone();
             wrong.title = "Another".to_owned();
             replies.send(("Kugou", vec![good, wrong])).unwrap();
+            if self.wait_for_cancellation {
+                return std::future::pending().await;
+            }
             replies.send(("NetEase", vec![])).unwrap();
             anyhow::bail!("disconnected")
         }
@@ -433,15 +462,102 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_stream_keeps_only_completed_answers_for_the_recording() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let result = gather(vec![Arc::new(Interrupted)], query("youtube"), tx)
+        let provider = Interrupted {
+            wait_for_cancellation: false,
+        };
+        let result = gather(vec![Arc::new(provider)], query("youtube"), tx)
             .await
             .unwrap();
         assert_eq!(result.answered, ["Kugou", "NetEase"]);
+        assert!(!result.stale);
         let mut hits = vec![];
         while let Some((_, batch)) = rx.recv().await {
             hits.extend(batch);
         }
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Song");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_lookup_after_a_batch_stops_the_stream() {
+        let provider = Arc::new(Interrupted {
+            wait_for_cancellation: true,
+        });
+        let running = Arc::downgrade(&provider);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let lookup = tokio::spawn(gather(vec![provider], query("local"), tx));
+        assert_eq!(rx.recv().await.unwrap().0, Some("Kugou"));
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            lookup.await.unwrap().unwrap();
+            while running.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the provider must stop before its own timeout");
+    }
+
+    /// A stream that ends with `stale` after replies from `sources`, under the name `name`.
+    struct Ended {
+        name: &'static str,
+        sources: &'static [&'static str],
+    }
+
+    #[async_trait]
+    impl LyricsProvider for Ended {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn search(&self, _: &LyricsQuery) -> anyhow::Result<Vec<LyricsHit>> {
+            unreachable!()
+        }
+        async fn search_stream(
+            &self,
+            _: &LyricsQuery,
+            replies: tokio::sync::mpsc::UnboundedSender<(&'static str, Vec<LyricsHit>)>,
+        ) -> anyhow::Result<music::Streamed> {
+            for source in self.sources {
+                replies.send((source, Vec::new())).unwrap();
+            }
+            Ok(music::Streamed {
+                hits: Vec::new(),
+                stale: true,
+            })
+        }
+    }
+
+    async fn ended(name: &'static str, sources: &'static [&'static str]) -> Gathered {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        gather(
+            vec![Arc::new(Ended { name, sources })],
+            query("youtube"),
+            tx,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_complete_stale_online_answer_is_kept_and_marked_stale() {
+        let gathered = ended(music::lyrics_wire::ONLINE, music::lyrics_wire::SOURCES).await;
+        assert!(gathered.stale);
+        assert!(gathered.answered.contains(&music::lyrics_wire::ONLINE));
+        for source in music::lyrics_wire::SOURCES {
+            assert!(gathered.answered.contains(source));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_stale_online_answer_is_neither_stale_nor_complete() {
+        let gathered = ended(music::lyrics_wire::ONLINE, &["Kugou", "NetEase"]).await;
+        assert!(!gathered.stale);
+        assert_eq!(gathered.answered, ["Kugou", "NetEase"]);
+    }
+
+    #[tokio::test]
+    async fn only_musicat_online_can_mark_a_lookup_stale() {
+        let gathered = ended("Elsewhere", music::lyrics_wire::SOURCES).await;
+        assert!(!gathered.stale);
     }
 }
