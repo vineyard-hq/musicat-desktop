@@ -111,4 +111,42 @@ mod tests {
         listened.hear(true, Some(millis(30_900)), start + millis(1_400));
         assert_eq!(listened.heard(), millis(1_000));
     }
+
+    #[test]
+    fn the_sound_after_a_landed_seek_counts_from_where_it_landed() {
+        let start = Instant::now();
+        let millis = Duration::from_millis;
+        let at = |ms: u64| start + millis(ms);
+        // a 120-second song heard for 20 seconds, reported every half second
+        let mut listened = Listened::starting(true, Some(millis(0)), start);
+        for ms in (500..=20_000).step_by(500) {
+            listened.hear(true, Some(millis(ms)), at(ms));
+        }
+        // a seek to 79.6 s is asked for, then lands, then the sound reports from 80.1 s on
+        listened.hear(true, None, at(20_100));
+        listened.hear(true, Some(millis(79_600)), at(20_300));
+        for (step, ms) in (80_100..=119_600).step_by(500).enumerate() {
+            listened.hear(true, Some(millis(ms)), at(20_800 + 500 * step as u64));
+        }
+        listened.hear(true, Some(millis(119_700)), at(60_500));
+
+        assert_eq!(listened.heard(), millis(60_100));
+    }
+
+    #[test]
+    fn a_start_and_a_resume_count_from_their_first_place() {
+        let start = Instant::now();
+        let millis = Duration::from_millis;
+        let at = |ms: u64| start + millis(ms);
+        // the engine says the track plays from 0 before its first report half a second in
+        let mut listened = Listened::starting(true, Some(millis(0)), start);
+        listened.hear(true, Some(millis(500)), at(500));
+        assert_eq!(listened.heard(), millis(500));
+
+        // paused at 0.7 s, resumed there a minute later, first report half a second on
+        listened.hear(false, Some(millis(700)), at(700));
+        listened.hear(true, Some(millis(700)), at(60_700));
+        listened.hear(true, Some(millis(1_200)), at(61_200));
+        assert_eq!(listened.heard(), millis(1_200));
+    }
 }

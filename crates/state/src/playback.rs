@@ -1621,7 +1621,7 @@ impl Playback {
                     this.watch_sync_network(&network, cx);
                     // a lookup the outage failed, or a check it held up, is asked again once
                     // the network is back, whether or not the session had to reconnect
-                    cx.subscribe(&network, |this, _, _: &Reconnected, cx| this.recover(cx))
+                    cx.subscribe(&network, |this, _, _: &Reconnected, cx| this.vet(cx))
                         .detach();
                     cx.observe(&network, |this, _, cx| {
                         if Network::lost(cx) {
@@ -5591,16 +5591,20 @@ impl Playback {
     /// The restored song is held ready to play only once the answer is in.
     fn vet(&mut self, cx: &mut Context<Self>) {
         // the queue on show during a listen together session is the session's
-        if self.together || self.vetting.is_some() {
+        if self.together {
             return;
         }
-        // a sign-in or reconnect asks again about the tracks the last lookups missed, and a
-        // lookup still out with the client it replaced is asked again of the new one
+        // A check or lookup still out, perhaps with a client a reconnect replaced, asks again
+        // once it answers rather than run alongside a new one, whose request would only add to
+        // the old one still running.
+        if self.vetting.is_some() || self.looking_up.is_some() {
+            self.recovered = true;
+            return;
+        }
+        // a sign-in or reconnect asks again about the tracks the last lookups missed
         self.missed.clear();
         self.asked_again = None;
-        // this asks again, so a recovery waiting on the lookup dropped below is spent
         self.recovered = false;
-        self.looking_up = None;
         if !self.unvetted {
             return self.look_up_bare(cx);
         }
@@ -5630,7 +5634,11 @@ impl Playback {
                 this.vetting = None;
                 let recovered = std::mem::take(&mut this.recovered);
                 let session = this.session.read(cx);
+                // a sign-in that came while this was out asks about its own queue now
                 if session.saved_account() != account {
+                    if recovered {
+                        this.vet(cx);
+                    }
                     return;
                 }
                 // an answer about a queue the listener has since replaced is not this one's
@@ -5686,7 +5694,11 @@ impl Playback {
                         // a pick waiting on a row the check just answered plays now, as nothing
                         // else is left to look up for it
                         this.play_bare_current(cx);
-                        this.look_up_bare(cx);
+                        // a recovery while this was out asks again about what was missed
+                        match recovered {
+                            true => this.vet(cx),
+                            false => this.look_up_bare(cx),
+                        }
                     }
                     answered => {
                         if let Err(error) = answered {
@@ -5695,7 +5707,8 @@ impl Playback {
                             );
                         }
                         this.unvetted = true;
-                        // the network came back meanwhile, so the check is asked again now
+                        // the network or the session came back meanwhile, so the check is asked
+                        // again now, of the client there is now
                         if recovered {
                             return this.vet(cx);
                         }
@@ -5706,15 +5719,6 @@ impl Playback {
             },
             cx,
         ));
-    }
-
-    /// Asks again about the restored queue once the network is back: now, or once the check or
-    /// lookup still out answers, so a connection that comes and goes never runs two at once.
-    fn recover(&mut self, cx: &mut Context<Self>) {
-        match self.vetting.is_some() || self.looking_up.is_some() {
-            true => self.recovered = true,
-            false => self.vet(cx),
-        }
     }
 
     /// Looks up the next batch of the tracks a restored queue kept by id alone, the current one
@@ -5754,6 +5758,10 @@ impl Playback {
                 // the queue on show belongs to a listen together session started meanwhile, and
                 // the listener's own is looked up once it comes back
                 if session.saved_account() != account || this.together {
+                    // a sign-in that came while this was out asks about its own queue now
+                    if recovered && !this.together {
+                        this.vet(cx);
+                    }
                     return;
                 }
                 // an answer about a queue the listener has since replaced is not this one's
@@ -5767,7 +5775,8 @@ impl Playback {
                         log::warn!("playback: cannot look up the restored queue: {error:#}");
                         this.missed.extend(ids);
                         this.play_bare_current(cx);
-                        // the network came back meanwhile, so what was missed is asked again
+                        // the network or the session came back meanwhile, so what was missed is
+                        // asked again
                         match recovered {
                             true => this.vet(cx),
                             false => this.look_up_bare(cx),
@@ -7173,8 +7182,9 @@ impl Playback {
                 self.follow_up_seek(cx);
             }
             BackendEvent::Seeked { at, .. } => {
-                // the next report from the new place starts the timing over
-                self.heard_at = None;
+                // The engine acknowledges a seek once the sound from there is written, so its
+                // place is where the timing starts over, the jump to it left out.
+                self.heard_at = Some(at);
                 self.position = self.clock.landed(
                     at,
                     &mut self.seek_target,

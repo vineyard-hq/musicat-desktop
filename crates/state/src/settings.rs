@@ -906,11 +906,8 @@ impl FileChanges {
 }
 
 /// The result of trying to reload `settings.json`.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum SettingsReload {
-    /// Another program's change was taken up and the app's own unsaved changes kept on top,
-    /// which still have to be written.
-    Kept,
     Unchanged,
     Changed,
     Retry,
@@ -921,9 +918,6 @@ enum SettingsReload {
 enum SettingsSave {
     Complete,
     Retry(String),
-    /// Another program's change was taken up with the app's own on top, which is to be written
-    /// now.
-    Again,
 }
 
 /// What the app last read from or wrote to `settings.json`, shared with the writes that run on a
@@ -956,9 +950,9 @@ struct SettingsWrite {
 enum Written {
     /// It landed, or a newer write already had.
     Done,
-    /// Another program changed the file, so it was left alone for the reload to take up, with
-    /// the app's unsaved changes on top.
-    Changed,
+    /// Another program changed the file, so it was left alone. `overridden` says the reload that
+    /// follows drops values the app meant to save.
+    Changed { overridden: bool },
     /// It failed in a way that may pass if tried again.
     Retry(String),
 }
@@ -991,23 +985,14 @@ impl SettingsWrite {
                 "settings: not saving {}, file changed on disk",
                 self.path.display()
             );
-            return Written::Changed;
+            let overridden = current
+                .as_deref()
+                .is_some_and(|current| overrides(current, &self.bytes));
+            return Written::Changed { overridden };
         }
-        match save_settings(&self.path, &self.bytes, current.as_deref()) {
-            Ok(true) => {}
-            // another program wrote the file while this one was being written, which the
-            // reload that follows takes up
-            Ok(false) => {
-                log::warn!(
-                    "settings: not saving {}, file changed on disk",
-                    self.path.display()
-                );
-                return Written::Changed;
-            }
-            Err(error) => {
-                log::error!("settings: cannot write {}: {error:#}", self.path.display());
-                return Written::Retry(format!("{error:#}"));
-            }
+        if let Err(error) = save_settings(&self.path, &self.bytes, current.as_deref()) {
+            log::error!("settings: cannot write {}: {error:#}", self.path.display());
+            return Written::Retry(format!("{error:#}"));
         }
         disk.bytes = Some(self.bytes);
         disk.written = self.sequence;
@@ -3303,10 +3288,8 @@ impl AppSettings {
                 let Ok(result) = this.update(cx, |this, cx| this.settled(written, cx)) else {
                     break;
                 };
-                let error = match result {
-                    SettingsSave::Complete => break,
-                    SettingsSave::Again => continue,
-                    SettingsSave::Retry(error) => error,
+                let SettingsSave::Retry(error) = result else {
+                    break;
                 };
                 if attempt == SAVE_RETRIES {
                     this.update(cx, |this, cx| this.give_up(error, cx)).ok();
@@ -3390,24 +3373,12 @@ impl AppSettings {
 
     /// Writes `settings.json` now on the calling thread, or logs why it cannot. Kept for the
     /// save on quit and the few choices that must land before they return.
-    /// Another program's change landing meanwhile is taken up and the app's own written on top,
-    /// a few times at most.
-    fn save_now(&mut self, cx: &mut Context<Self>) -> SettingsSave {
-        for _ in 0..=SAVE_RETRIES {
-            let Some(write) = self.stage_settings() else {
-                return SettingsSave::Complete;
-            };
-            let written = write.run();
-            match self.settled(written, cx) {
-                SettingsSave::Again => continue,
-                settled => return settled,
-            }
-        }
-        log::warn!(
-            "settings: {} keeps changing, saved what it holds",
-            self.path.display()
-        );
-        SettingsSave::Complete
+    fn save_now(&mut self, cx: &mut App) -> SettingsSave {
+        let Some(write) = self.stage_settings() else {
+            return SettingsSave::Complete;
+        };
+        let written = write.run();
+        self.settled(written, cx)
     }
 
     /// Serializes the values for a write of `settings.json`, or `None` while the file cannot be
@@ -3433,18 +3404,20 @@ impl AppSettings {
         })
     }
 
-    /// Applies how a write went. A save skipped because another program changed the file takes
-    /// that change up now, and asks for the app's own unsaved changes to be written on top.
-    fn settled(&mut self, written: Written, cx: &mut Context<Self>) -> SettingsSave {
+    /// Applies how a write went. A save skipped because another program changed the file warns
+    /// the user when the reload that follows drops their change.
+    fn settled(&mut self, written: Written, cx: &mut App) -> SettingsSave {
         match written {
             Written::Done => {
                 self.failing = false;
                 SettingsSave::Complete
             }
-            Written::Changed => match self.reload_settings(cx) {
-                SettingsReload::Kept => SettingsSave::Again,
-                _ => SettingsSave::Complete,
-            },
+            Written::Changed { overridden } => {
+                if overridden {
+                    Toasts::show(Outcome::Warning, "toast-settings-overwritten", cx);
+                }
+                SettingsSave::Complete
+            }
             Written::Retry(error) => SettingsSave::Retry(error),
         }
     }
@@ -3603,7 +3576,7 @@ impl AppSettings {
             true => self.reload_settings(cx),
             false => SettingsReload::Unchanged,
         };
-        let settings_changed = matches!(settings, SettingsReload::Changed | SettingsReload::Kept);
+        let settings_changed = matches!(settings, SettingsReload::Changed);
         if settings_changed || previous_theme != self.theme_overrides() {
             cx.emit(Reloaded);
         }
@@ -3656,7 +3629,7 @@ impl AppSettings {
             self.took_up_change(&mut disk);
             return SettingsReload::Unchanged;
         }
-        let theirs = match serde_json::from_slice::<Values>(json(&bytes)) {
+        let values = match serde_json::from_slice::<Values>(json(&bytes)) {
             Ok(values) => keep_musicat_upload(offer_new_lyrics(values)).settled(),
             Err(error) => {
                 log::warn!("settings: cannot parse {}: {error}", self.path.display());
@@ -3673,23 +3646,6 @@ impl AppSettings {
         };
 
         log::info!("settings: reloaded {}", self.path.display());
-        // what the app changed since it last saw the file goes on top, unless the file changed
-        // the same setting, whose new value is kept
-        let merged = serde_json::to_vec(&self.values)
-            .ok()
-            .and_then(|ours| reconcile(disk.bytes.as_deref(), &ours, json(&bytes)));
-        let (values, kept, conflict) = match merged {
-            Some(merged) => match serde_json::from_slice::<Values>(&merged.bytes) {
-                Ok(values) => {
-                    let values = keep_musicat_upload(offer_new_lyrics(values)).settled();
-                    let kept =
-                        serde_json::to_value(&values).ok() != serde_json::to_value(&theirs).ok();
-                    (values, kept, merged.conflict)
-                }
-                Err(_) => (theirs, false, merged.conflict),
-            },
-            None => (theirs, false, false),
-        };
         let previous = std::mem::replace(&mut self.values, values);
         disk.bytes = Some(bytes);
         self.took_up_change(&mut disk);
@@ -3698,16 +3654,7 @@ impl AppSettings {
         self.broken = None;
         self.save = None;
         self.push_globals(&previous, cx);
-        if conflict {
-            Toasts::show(Outcome::Warning, "toast-settings-overwritten", cx);
-        }
-        match kept {
-            true => {
-                self.save_quietly(cx);
-                SettingsReload::Kept
-            }
-            false => SettingsReload::Changed,
-        }
+        SettingsReload::Changed
     }
 
     /// Notes that the file now holds another program's change, while the lock is held, so no
@@ -3754,43 +3701,13 @@ pub fn remember_window(window: &mut Window, cx: &mut App) {
     settings.update(cx, |settings, cx| settings.watch_window(window, cx));
 }
 
-/// What a reload of `settings.json` comes to with the app's unsaved changes on top.
-struct Reconciled {
-    /// The settings to take up, as JSON.
-    bytes: Vec<u8>,
-    /// Whether the file changed a setting the app had changed too, so the app's value was lost.
-    conflict: bool,
-}
-
-/// Puts the settings the app changed since it last saw the file, `base` (`None` when there was
-/// none), on top of `theirs`, what another program left in it, setting by setting. Where both
-/// changed the same setting, the file's value stays. `None` when either is no JSON object.
-fn reconcile(base: Option<&[u8]>, ours: &[u8], theirs: &[u8]) -> Option<Reconciled> {
-    let object = |bytes: &[u8]| match serde_json::from_slice::<serde_json::Value>(json(bytes)) {
-        Ok(serde_json::Value::Object(map)) => Some(map),
-        _ => None,
-    };
-    let base = base.and_then(object).unwrap_or_default();
-    let ours = object(ours)?;
-    let mut merged = object(theirs)?;
-    let mut conflict = false;
-    for (key, value) in ours {
-        let before = base.get(&key);
-        if before == Some(&value) {
-            continue;
-        }
-        // the file left the setting as it was, so the app's change goes in; otherwise the file
-        // changed it too, or took it out, and keeps its value
-        let now = merged.get(&key);
-        match now == before {
-            true => {
-                merged.insert(key, value);
-            }
-            false => conflict |= now != Some(&value),
-        }
-    }
-    let bytes = serde_json::to_vec(&serde_json::Value::Object(merged)).ok()?;
-    Some(Reconciled { bytes, conflict })
+/// Whether reloading `current` from disk would replace the values that serialize to `ours`. A
+/// file that does not parse is left to the broken-file toast, since the reload keeps our values.
+fn overrides(current: &[u8], ours: &[u8]) -> bool {
+    serde_json::from_slice::<Values>(json(current))
+        .ok()
+        .and_then(|theirs| serde_json::to_vec_pretty(&theirs).ok())
+        .is_some_and(|theirs| theirs != ours)
 }
 
 /// The JSON in a file without the UTF-8 byte order mark that Notepad and PowerShell can put in
@@ -3937,25 +3854,23 @@ fn absolute_path(path: &Path) -> PathBuf {
 /// Keeps the previous valid settings in `musicat.backup.json` before saving a new version.
 /// Unchanged saves and empty or broken previous files leave the backup alone. The caller must
 /// check that `previous` still matches the last contents it accepted from disk.
-fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<bool> {
+fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<()> {
     if previous == Some(bytes) {
-        return Ok(true);
+        return Ok(());
     }
     if let Some(previous) =
         previous.filter(|previous| serde_json::from_slice::<Values>(json(previous)).is_ok())
     {
-        write_settings(&path.with_file_name("musicat.backup.json"), previous, None)
+        write_settings(&path.with_file_name("musicat.backup.json"), previous)
             .context("cannot back up settings")?;
     }
-    write_settings(path, bytes, Some(previous))
+    write_settings(path, bytes)
 }
 
 /// Replaces settings with a synced file beside the destination, so an interrupted save leaves
 /// the previous contents intact. Symlinks keep pointing to their target. On unix only the owner
-/// may read it, since an older Musicat kept scrobbling keys in it. With `holds`, the destination
-/// is read again just before it is replaced, and left alone, answering false, when it no longer
-/// holds those bytes (`None` for no file), so an edit made meanwhile is not written over.
-fn write_settings(path: &Path, bytes: &[u8], holds: Option<Option<&[u8]>>) -> Result<bool> {
+/// may read it, since an older Musicat kept scrobbling keys in it.
+fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             fs::canonicalize(path).context("cannot resolve settings symlink")?
@@ -3992,16 +3907,6 @@ fn write_settings(path: &Path, bytes: &[u8], holds: Option<Option<&[u8]>>) -> Re
         .as_file()
         .sync_all()
         .context("cannot sync temporary settings file")?;
-    if let Some(expected) = holds {
-        let current = match fs::read(&path) {
-            Ok(current) => Some(current),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("cannot read settings file"),
-        };
-        if current.as_deref() != expected {
-            return Ok(false);
-        }
-    }
     temporary
         .persist(&path)
         .map_err(|error| error.error)
@@ -4010,7 +3915,7 @@ fn write_settings(path: &Path, bytes: &[u8], holds: Option<Option<&[u8]>>) -> Re
     if let Err(error) = fs::File::open(parent).and_then(|folder| folder.sync_all()) {
         log::debug!("settings: cannot sync {}: {error}", parent.display());
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Writes the staged runtime state and position in one transaction. The runtime state carries
@@ -4481,62 +4386,6 @@ mod tests {
         let saved = serde_json::to_vec(&updated).unwrap();
         let reloaded: Values = serde_json::from_slice(&saved).unwrap();
         assert!(!reloaded.include_soundcloud);
-    }
-
-    #[test]
-    fn a_reformatted_file_takes_the_apps_change() {
-        let base = br#"{"gapless": true, "sponsorblock": false}"#;
-        let ours = br#"{"gapless": true, "sponsorblock": true}"#;
-        let theirs = b"{\n  \"sponsorblock\": false,\n  \"gapless\": true\n}\n";
-        let merged = super::reconcile(Some(base), ours, theirs).unwrap();
-        let merged: serde_json::Value = serde_json::from_slice(&merged.bytes).unwrap();
-        assert_eq!(merged["sponsorblock"], true);
-        assert_eq!(merged["gapless"], true);
-    }
-
-    #[test]
-    fn an_outside_change_to_another_setting_keeps_both() {
-        let base = br#"{"gapless": true, "sponsorblock": false}"#;
-        let ours = br#"{"gapless": true, "sponsorblock": true}"#;
-        let theirs = br#"{"gapless": false, "sponsorblock": false}"#;
-        let merged = super::reconcile(Some(base), ours, theirs).unwrap();
-        assert!(!merged.conflict);
-        let merged: serde_json::Value = serde_json::from_slice(&merged.bytes).unwrap();
-        assert_eq!(merged["sponsorblock"], true);
-        assert_eq!(merged["gapless"], false);
-    }
-
-    #[test]
-    fn an_outside_change_to_the_same_setting_wins() {
-        let base = br#"{"cache_gb": 4}"#;
-        let ours = br#"{"cache_gb": 8}"#;
-        let theirs = br#"{"cache_gb": 16}"#;
-        let merged = super::reconcile(Some(base), ours, theirs).unwrap();
-        assert!(merged.conflict);
-        let merged: serde_json::Value = serde_json::from_slice(&merged.bytes).unwrap();
-        assert_eq!(merged["cache_gb"], 16);
-
-        // a setting the file took out stays out
-        let merged = super::reconcile(Some(base), ours, b"{}").unwrap();
-        assert!(merged.conflict);
-        assert_eq!(merged.bytes, b"{}");
-    }
-
-    #[test]
-    fn a_save_leaves_a_file_edited_since_it_was_read_alone() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        fs::write(&path, br#"{"gapless": false}"#).unwrap();
-
-        // the file the save read held something else than it holds now
-        let read = br#"{"gapless": true}"#.as_slice();
-        let saved = save_settings(&path, br#"{"sponsorblock": true}"#, Some(read)).unwrap();
-        assert!(!saved);
-        assert_eq!(fs::read(&path).unwrap(), br#"{"gapless": false}"#);
-
-        let read = fs::read(&path).unwrap();
-        assert!(save_settings(&path, br#"{"sponsorblock": true}"#, Some(&read)).unwrap());
-        assert_eq!(fs::read(&path).unwrap(), br#"{"sponsorblock": true}"#);
     }
 
     #[test]
