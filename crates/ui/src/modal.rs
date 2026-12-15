@@ -179,7 +179,8 @@ struct Drawn {
     /// Where focus was before a dialog that has no focus of its own took it, handed back when
     /// the dialog closes. A caller's focus handle restores focus itself.
     opener: RefCell<Option<FocusHandle>>,
-    /// Whether focus was inside the dialog when it last drew.
+    /// Whether focus was inside the dialog when it last drew, so its closing settles the
+    /// keyboard.
     held: Cell<bool>,
     /// Whether the dialog has drawn before, so it takes the keyboard only as it opens.
     shown: Cell<bool>,
@@ -417,8 +418,9 @@ impl RenderOnce for Modal {
             cx,
             |window, cx: &mut Context<Drawn>| {
                 cx.on_release_in(window, |drawn, window, cx| {
-                    if let Some(opener) = drawn.opener.take().filter(|_| drawn.held.get()) {
-                        give_back(opener, window, cx);
+                    if drawn.held.get() {
+                        let owned = drawn.given.borrow().is_none();
+                        settle(drawn.opener.take(), owned, window, cx);
                     }
                 })
                 .detach();
@@ -434,7 +436,7 @@ impl RenderOnce for Modal {
         );
         drawn.read(cx).given.replace(focus.clone());
         let own = drawn.read(cx).own.clone();
-        let held = own.contains_focused(window, cx);
+        let held = drawn.read(cx).scope().contains_focused(window, cx);
         drawn.read(cx).held.set(held);
         // A dialog with no focus of its own takes the keyboard as it opens, so a key never
         // presses the control behind it that held focus.
@@ -793,14 +795,19 @@ fn step_within(scope: &FocusHandle, forward: bool, window: &mut Window, cx: &mut
 }
 
 /// Moves the keyboard onto a dialog with no focus of its own once its first frame has drawn,
-/// keeping where it was to hand back when the dialog closes. Focus already inside stays put.
-/// Running after the frame lets a menu that opened the dialog hand its own focus back first,
-/// so the dialog keeps the menu's trigger rather than the closed menu.
+/// keeping where it was to hand back when the dialog closes. Focus already inside stays put,
+/// and a dialog that opened beneath another leaves it with the one on top, which hands it on
+/// when it closes. Running after the frame lets every open dialog stamp its place in the
+/// stack first, and lets a menu that opened the dialog hand its own focus back, so the dialog
+/// keeps the menu's trigger rather than the closed menu. It runs once, as the dialog opens.
 fn take_keyboard(drawn: WeakEntity<Drawn>, window: &mut Window, cx: &mut App) {
     window.defer(cx, move |window, cx| {
         let Some(drawn) = drawn.upgrade() else {
             return;
         };
+        if topmost(window, cx).is_some_and(|top| top != drawn) {
+            return;
+        }
         let own = drawn.read(cx).own.clone();
         if own.contains_focused(window, cx) {
             return;
@@ -811,29 +818,50 @@ fn take_keyboard(drawn: WeakEntity<Drawn>, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// Hands focus back to `opener` once a dialog that held it closes, unless something else has
-/// taken it since, such as a dialog that replaced this one. An opener no longer drawn leaves
-/// the keyboard to the focus fallback.
-fn give_back(opener: FocusHandle, window: &mut Window, cx: &mut App) {
+/// Settles the keyboard once a dialog that held it has closed. A dialog still open takes it:
+/// back on the control of its own that `opener` names, else on the dialog itself, and it keeps
+/// the place behind every dialog to hand back in turn. With none left, a dialog with no focus
+/// of its own hands focus to `opener`, or to the focus fallback when that is gone, unless
+/// something else has taken it since. A caller's focus handle restores focus itself.
+fn settle(opener: Option<FocusHandle>, owned: bool, window: &mut Window, cx: &mut App) {
     window.defer(cx, move |window, cx| {
-        let focused = window.focused(cx);
-        if focused.is_some() && focused != FocusFallback::get(cx) {
-            return;
-        }
-        // A dialog still open takes the keyboard rather than the page behind it, and one with
-        // no opener of its own hands focus to this one's when it closes in turn.
+        let opener = opener.filter(|opener| opener.is_rendered(window));
+        let fallback = FocusFallback::get(cx);
+        // focus on something still drawn that is not the fallback has been placed on purpose
+        let placed = window
+            .focused(cx)
+            .filter(|focused| focused.is_rendered(window) && Some(focused) != fallback.as_ref());
         if let Some(open) = topmost(window, cx) {
             let scope = open.read(cx).scope();
-            window.focus(&scope, cx);
+            if !scope.contains_focused(window, cx) {
+                match opener
+                    .as_ref()
+                    .filter(|opener| scope.contains(opener, window))
+                {
+                    Some(opener) => window.focus(opener, cx),
+                    None => window.focus(&scope, cx),
+                }
+            }
+            let behind = opener
+                .filter(|opener| !scope.contains(opener, window))
+                .or(placed.filter(|placed| !scope.contains(placed, window)));
             let open = open.read(cx);
-            if open.given.borrow().is_none() && open.opener.borrow().is_none() {
-                open.opener.replace(Some(opener));
+            let saved = open
+                .opener
+                .borrow()
+                .as_ref()
+                .is_some_and(|saved| saved.is_rendered(window));
+            if open.given.borrow().is_none() && !saved && behind.is_some() {
+                open.opener.replace(behind);
             }
             return;
         }
-        window.focus(&opener, cx);
-        if window.focused(cx).is_none() {
-            FocusFallback::release(window, cx);
+        if !owned || placed.is_some() {
+            return;
+        }
+        match opener {
+            Some(opener) => window.focus(&opener, cx),
+            None => FocusFallback::release(window, cx),
         }
     });
 }
@@ -1168,6 +1196,8 @@ mod tests {
     struct Prompted {
         target: FocusHandle,
         beneath: FocusHandle,
+        /// Whether the dialog beneath goes without a focus of its own.
+        focusless: bool,
         prompt: bool,
         second: bool,
     }
@@ -1180,7 +1210,7 @@ mod tests {
                 .when(self.second, |this| {
                     this.child(
                         Modal::new("code", "Code")
-                            .focus(&self.beneath)
+                            .when(!self.focusless, |modal| modal.focus(&self.beneath))
                             .action(button("join")),
                     )
                 })
@@ -1196,6 +1226,7 @@ mod tests {
         let (host, cx) = cx.add_window_view(|_, cx| Prompted {
             target: cx.focus_handle().tab_stop(true),
             beneath: cx.focus_handle(),
+            focusless: false,
             prompt: false,
             second: false,
         });
@@ -1228,6 +1259,139 @@ mod tests {
             assert!(!target.is_focused(window));
             assert!(beneath.contains_focused(window, cx));
         });
+    }
+
+    #[gpui::test]
+    async fn a_focusless_dialog_opened_beneath_waits_for_the_one_on_top(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, cx| Prompted {
+            target: cx.focus_handle().tab_stop(true),
+            beneath: cx.focus_handle(),
+            focusless: true,
+            prompt: false,
+            second: false,
+        });
+        cx.run_until_parked();
+        let target = host.read_with(cx, |host, _| host.target.clone());
+        focus_on(cx, &target);
+        let set = |cx: &mut VisualTestContext, prompt: bool, second: bool| {
+            host.update(cx, |host, cx| {
+                host.prompt = prompt;
+                host.second = second;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|_, _| {});
+            cx.run_until_parked();
+        };
+        let on_top = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| !target.is_focused(window) && Modal::holds_focus(window, cx))
+        };
+        set(cx, true, false);
+        assert!(on_top(cx));
+        // the dialog opening beneath leaves the keyboard with the prompt, on every redraw
+        set(cx, true, true);
+        assert!(on_top(cx), "the dialog beneath took the keyboard");
+        set(cx, true, true);
+        assert!(
+            on_top(cx),
+            "the dialog beneath took the keyboard on a redraw"
+        );
+        // the prompt hands it down as it closes, and the last dialog hands it back to the page
+        set(cx, false, true);
+        assert!(on_top(cx), "the dialog left open did not take the keyboard");
+        set(cx, false, false);
+        assert!(cx.update(|window, _| target.is_focused(window)));
+    }
+
+    /// A focusless dialog under one with a focus of its own, shown while `upper` is set.
+    struct Covered {
+        upper_focus: FocusHandle,
+        upper: bool,
+    }
+
+    impl Render for Covered {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(Modal::new("history", "History").action(button("clear")))
+                .when(self.upper, |this| {
+                    this.child(
+                        Modal::new("rename", "Rename")
+                            .focus(&self.upper_focus)
+                            .action(button("save")),
+                    )
+                })
+        }
+    }
+
+    #[gpui::test]
+    async fn a_closing_dialog_with_its_own_focus_hands_the_keyboard_down(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, cx| Covered {
+            upper_focus: cx.focus_handle(),
+            upper: false,
+        });
+        cx.run_until_parked();
+        host.update(cx, |host, cx| {
+            host.upper = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let upper = host.read_with(cx, |host, _| host.upper_focus.clone());
+        focus_on(cx, &upper);
+        host.update(cx, |host, cx| {
+            host.upper = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!upper.is_focused(window));
+            assert!(Modal::holds_focus(window, cx));
+        });
+    }
+
+    /// A focusless dialog with one control, under a focusless confirmation while `upper` is set.
+    struct Confirming {
+        upper: bool,
+    }
+
+    impl Render for Confirming {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(Modal::new("history", "History").action(button("clear")))
+                .when(self.upper, |this| {
+                    this.child(Modal::new("sure", "Sure").action(button("yes")))
+                })
+        }
+    }
+
+    #[gpui::test]
+    async fn a_closing_dialog_returns_to_the_control_beneath_that_opened_it(
+        cx: &mut TestAppContext,
+    ) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, _| Confirming { upper: false });
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+        let clear = walk(cx, "tab");
+        let set = |cx: &mut VisualTestContext, upper: bool| {
+            host.update(cx, |host, cx| {
+                host.upper = upper;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|_, _| {});
+            cx.run_until_parked();
+        };
+        set(cx, true);
+        assert_ne!(cx.update(|window, cx| window.focused(cx)), clear);
+        set(cx, false);
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), clear);
     }
 
     /// A settings dialog with one control and a focusless confirmation drawn over it, each
