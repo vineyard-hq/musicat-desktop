@@ -216,6 +216,11 @@ playlist-import-card-owner = { $line } · { $owner }
 playlist-import-parts = Playlists here hold up to 5,000 songs, so this one goes into { $count } playlists
 playlist-import-earlier = You imported this before (last import: { $when }). Updating adds new songs and keeps your edits.
 playlist-import-earlier-named = You imported this into { $name } before (last import: { $when }). Updating adds new songs and keeps your edits.
+playlist-import-earlier-counted =
+    { $count ->
+        [one] You imported this into { $name } (1 song) before (last import: { $when }). Updating adds new songs and keeps your edits.
+       *[other] You imported this into { $name } ({ $count } songs) before (last import: { $when }). Updating adds new songs and keeps your edits.
+    }
 playlist-import-unrecognised = Musicat can't import this link
 playlist-import-unrecognised-hint = Paste a link to a playlist, album or song on YouTube Music, YouTube, SoundCloud, Spotify, Apple Music or Deezer.
 playlist-import-mix = Mixes can't be imported

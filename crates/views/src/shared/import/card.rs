@@ -8,7 +8,7 @@ use gpui::prelude::*;
 use gpui::{App, Div, FontWeight, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::import::{ListKind, SourceKind};
-use state::{Found, ImportFileFormat, ImportProblem};
+use state::{Found, ImportFileFormat, ImportProblem, Musicat};
 use ui::{
     ActiveTheme as _, Artwork, Button, ClippedText, InfoCard, Label, Notice, PinKind, Skeleton,
     Spinner, Text,
@@ -101,20 +101,32 @@ impl RenderOnce for ImportCard {
             None => line,
         };
         let parts = (found.parts > 1).then(|| t!("playlist-import-parts", count = found.parts));
-        // The note names the playlist Update would touch, as it is called now, and when that
-        // import ran, which tells it from other playlists of the same name.
-        // GAP(state): the time alone may not settle which of several same-named playlists it is,
-        // since none of them shows when it was imported. Something the listener can see on the
-        // playlist itself, such as its song count now (`Found::earlier_count: Option<u32>`), would.
+        // The note names the playlist Update would touch, as it is called now, with how many songs
+        // the library shows in it and when that import ran, which together tell it from other
+        // playlists of the same name.
+        let songs = found
+            .earlier_playlist()
+            .and_then(|id| {
+                let library = Musicat::global(cx).library.read(cx);
+                library.playlist(&id).map(|playlist| playlist.track_count)
+            })
+            // zero also stands for a count the library does not know
+            .filter(|count| *count > 0);
         let earlier = found.earlier.map(|at| {
             let when = relative_stamp(Some(at));
-            match &found.earlier_name {
-                Some(name) => t!(
+            match (&found.earlier_name, songs) {
+                (Some(name), Some(count)) => t!(
+                    "playlist-import-earlier-counted",
+                    name = name.as_str(),
+                    count = count as usize,
+                    when = when.as_ref()
+                ),
+                (Some(name), None) => t!(
                     "playlist-import-earlier-named",
                     name = name.as_str(),
                     when = when.as_ref()
                 ),
-                None => t!("playlist-import-earlier", when = when.as_ref()),
+                (None, _) => t!("playlist-import-earlier", when = when.as_ref()),
             }
         });
         let from = found
