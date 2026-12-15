@@ -482,6 +482,73 @@ async fn checkbox_with_a_focus_handle_is_reached_by_the_keyboard(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn reachable_button_is_reached_by_the_keyboard_and_keeps_its_name(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let focus = cx.focus_handle().tab_stop(true);
+        let reachable = Button::new("retry")
+            .label("Try again")
+            .reachable()
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let held = Button::new("find-another")
+            .label("Find another")
+            .reachable()
+            .focus(&focus)
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let disabled = Button::new("busy")
+            .label("Try again")
+            .reachable()
+            .disabled(true)
+            .render(window, cx)
+            .into_element();
+        let plain = Button::new("plain")
+            .label("Plain")
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        [
+            snapshot("reachable-button", &reachable),
+            snapshot("held-button", &held),
+            snapshot("disabled-button", &disabled),
+            snapshot("plain-button", &plain),
+        ]
+        .join("\n")
+    });
+    let lines = rendered(&lines, "reachable-button");
+    let line = |what: &str| {
+        lines
+            .iter()
+            .flat_map(|line| line.lines())
+            .find(|line| line.starts_with(what))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    for what in ["reachable-button", "held-button"] {
+        let line = line(what);
+        assert!(
+            line.contains("role=Button")
+                && line.contains("focus=true")
+                && line.contains("click=true"),
+            "{what} cannot take the focus, keyboard users cannot reach it: {lines:?}"
+        );
+    }
+    assert!(
+        line("reachable-button").contains("Try again"),
+        "reachable button lost its accessible name: {lines:?}"
+    );
+    // a disabled button stays out of the order, and a plain one never joins it
+    for what in ["disabled-button", "plain-button"] {
+        assert!(
+            line(what).contains("role=Button") && line(what).contains("focus=false"),
+            "{what} takes the focus, though Tab should pass it by: {lines:?}"
+        );
+    }
+}
+
+#[gpui::test]
 async fn radio_names_the_option_it_marks(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = Radio::new("quality-high", true)
