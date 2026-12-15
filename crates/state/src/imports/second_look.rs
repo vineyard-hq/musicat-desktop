@@ -7,12 +7,13 @@
 //! version. A source or catalog that cannot be reached or is refusing for now ends the look, and
 //! the entry waits with the job for the next try.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use logic::matching::{Import, Lookup, Outcome, Verdict};
 use music::import::enrich::{EnrichError, Enriched, Enricher};
-use music::import::{Details, RetrieveError, Source, SourceRecording};
+use music::import::{Details, RetrieveError, Source, SourceKey, SourceRecording};
 
 /// How far a second look got.
 #[derive(Debug, PartialEq)]
@@ -28,6 +29,69 @@ pub(super) enum Looked {
     Cut(Lookup),
     /// The listener stopped the job.
     Stopped,
+}
+
+/// The recordings a second look under this matcher already reached, by their keys: those an
+/// earlier run reached, and those this run reached, with what each look found. A recording
+/// reached once is never asked about again, so a song a list holds twice costs one look.
+pub(super) struct Reached {
+    keys: HashSet<SourceKey>,
+    /// What this run's looks found, by each key of the recording looked at.
+    found: HashMap<SourceKey, Arc<Found>>,
+}
+
+/// What one finished look found, with the recording it looked at.
+#[derive(Debug)]
+pub(super) struct Found {
+    source: SourceRecording,
+    pub verdict: Verdict,
+    pub described: Option<Box<SourceRecording>>,
+}
+
+impl Reached {
+    /// The recordings reached before this run, whose keys `keys` holds.
+    pub fn new(keys: HashSet<SourceKey>) -> Self {
+        Self {
+            keys,
+            found: HashMap::new(),
+        }
+    }
+
+    /// Whether a look already reached a recording sharing a key with `source`.
+    pub fn contains(&self, source: &SourceRecording) -> bool {
+        source.keys().iter().any(|key| self.keys.contains(key))
+    }
+
+    /// What this run's look at the very same recording found, at whatever place in the list.
+    /// Only a recording the source describes alike in every field takes another's result,
+    /// since a shared key alone can join two recordings the matcher would tell apart.
+    pub fn found(&self, source: &SourceRecording) -> Option<Arc<Found>> {
+        source
+            .keys()
+            .iter()
+            .filter_map(|key| self.found.get(key))
+            .find(|found| same(&found.source, source))
+            .cloned()
+    }
+
+    /// Keeps what a finished look at `source` found, so another copy of it is not looked at
+    /// again.
+    pub fn insert(
+        &mut self,
+        source: &SourceRecording,
+        verdict: &Verdict,
+        described: &Option<Box<SourceRecording>>,
+    ) {
+        let found = Arc::new(Found {
+            source: source.clone(),
+            verdict: verdict.clone(),
+            described: described.clone(),
+        });
+        for key in source.keys() {
+            self.keys.insert(key.clone());
+            self.found.entry(key).or_insert_with(|| found.clone());
+        }
+    }
 }
 
 /// Whether `source`, which the matcher's first pass took to `outcome`, gets a second look:
@@ -159,6 +223,13 @@ fn keep(verdict: &mut Verdict, again: Verdict) -> Result<(), Lookup> {
         *verdict = again;
     }
     Ok(())
+}
+
+/// Whether two rows describe the same recording in every field but their place in the list.
+fn same(one: &SourceRecording, other: &SourceRecording) -> bool {
+    let mut moved = other.clone();
+    moved.position = one.position;
+    *one == moved
 }
 
 /// Whether `verdict` is as far as more evidence can take it.
@@ -547,6 +618,50 @@ mod tests {
         let looked = run_on(&searches, first, None, &enrichers, &AtomicBool::new(false));
         assert!(matches!(looked, Looked::Done { .. }), "{looked:?}");
         assert!(*searches.searched.lock().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_song_listed_twice_is_looked_at_once_and_its_copy_takes_the_result() {
+        let mut reached = Reached::new(HashSet::new());
+        let first = song();
+        let mut copy = song();
+        copy.position = 7;
+        assert!(!reached.contains(&copy));
+        // the first copy's look asks the details once and finds a proposal
+        let details = described(Ok(true));
+        let looked = run(
+            proposal(vec![Doubt::UnknownLength]),
+            Some(&details),
+            &[],
+            &AtomicBool::new(false),
+        );
+        let Looked::Done { described, verdict } = looked else {
+            panic!("expected a finished look, got {looked:?}");
+        };
+        reached.insert(&first, &verdict, &described);
+        assert_eq!(*details.asked.lock().unwrap(), 1);
+        // the second copy is known as reached, and takes that result rather than asking again
+        assert!(reached.contains(&copy));
+        let found = reached
+            .found(&copy)
+            .expect("the copy takes the first look's result");
+        assert_eq!(found.verdict, verdict);
+        assert_eq!(found.described, described);
+        // a row sharing only a key, described otherwise, is not looked at again but takes
+        // nothing
+        let mut other = song();
+        other.album = Some("Another Album".to_owned());
+        assert!(reached.contains(&other));
+        assert!(reached.found(&other).is_none());
+        // a different recording is neither
+        let mut different = song();
+        different.id = Some(RecordingId::new(SourceKind::Deezer, "2"));
+        different.title = "Other".to_owned();
+        assert!(!reached.contains(&different));
+        // a recording an earlier run reached is known from its keys alone
+        let earlier = Reached::new(song().keys().into_iter().collect());
+        assert!(earlier.contains(&copy));
+        assert!(earlier.found(&copy).is_none());
     }
 
     #[test]

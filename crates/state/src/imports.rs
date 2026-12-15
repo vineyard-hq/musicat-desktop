@@ -1691,11 +1691,13 @@ async fn matching(
         let (database, scope) = (run.database.clone(), run.scope.clone());
         blocking(run, move || store::memory(&database, &scope)).await?
     };
-    // the recordings a second look under this matcher already reached, in any import
+    // the recordings a second look under this matcher already reached, in any import, joined by
+    // those this run reaches as it goes, so a song the list holds twice is looked at once
     let looked_before = {
         let (database, scope) = (run.database.clone(), run.scope.clone());
         blocking(run, move || store::looked(&database, &scope, MATCHER)).await?
     };
+    let mut reached = second_look::Reached::new(looked_before);
     let looked: HashMap<u32, Option<u32>> = entries
         .iter()
         .filter(|entry| entry.outcome == EntryOutcome::Pending)
@@ -1726,11 +1728,31 @@ async fn matching(
             }
             let position = source.position;
             let before = looked.get(&position).copied().flatten();
-            let again = before != Some(MATCHER)
-                && !source.keys().iter().any(|key| looked_before.contains(key));
+            let again = before != Some(MATCHER) && !reached.contains(&source);
             // the stored original already holds what the source's details said
             let details = second_look::details_of(&sources, &source).filter(|_| before.is_none());
+            // another copy of a recording this run looked at takes what that look found
+            let copied = match &matched.verdict {
+                Verdict::Decided(outcome)
+                    if before != Some(MATCHER)
+                        && second_look::wanted(
+                            &source,
+                            outcome,
+                            details.is_some(),
+                            !enrichers.is_empty(),
+                        ) =>
+                {
+                    reached.found(&source)
+                }
+                _ => None,
+            };
             let outcome = match &matched.verdict {
+                _ if let Some(found) = copied => (
+                    position,
+                    found.verdict.clone(),
+                    found.described.clone(),
+                    true,
+                ),
                 Verdict::Decided(outcome)
                     if again
                         && second_look::wanted(
@@ -1744,7 +1766,7 @@ async fn matching(
                         Some(why) => (position, Verdict::Deferred(why), None, false),
                         None => match second_look::look(
                             &import,
-                            source,
+                            source.clone(),
                             matched.verdict,
                             details,
                             &enrichers,
@@ -1753,6 +1775,7 @@ async fn matching(
                         .await
                         {
                             Looked::Done { described, verdict } => {
+                                reached.insert(&source, &verdict, &described);
                                 (position, verdict, described, true)
                             }
                             Looked::Cut(why) => {
