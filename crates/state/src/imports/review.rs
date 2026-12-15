@@ -564,10 +564,26 @@ impl Imports {
     }
 
     /// Reads the section again once an import into `playlist` ended, when its page is open.
+    /// The read waits for every save asked for before it, so the job's end is on disk and the
+    /// section never reads the import as still under way, and only reads when the page is
+    /// still the one open by then.
     pub(super) fn review_again(&mut self, playlist: &str, cx: &mut Context<Self>) {
-        if self.review.playlist.as_ref() == Some(&ItemId::provider(playlist)) {
-            self.read_review(cx);
+        let playlist = ItemId::provider(playlist);
+        if self.review.playlist.as_ref() != Some(&playlist) {
+            return;
         }
+        let before = self.keep_task.take();
+        self.keep_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(before) = before {
+                before.await;
+            }
+            this.update(cx, |this, cx| {
+                if this.review.playlist.as_ref() == Some(&playlist) {
+                    this.read_review(cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     fn read_review(&mut self, cx: &mut Context<Self>) {
