@@ -675,11 +675,17 @@ impl PlaylistEditor {
         }
         let imports = Musicat::global(cx).imports.clone();
         let shown = imports.read(cx).recognition().cloned()?;
+        let looks_up = match &shown {
+            Recognition::Found(found) => imports.read(cx).looks_up(found),
+            _ => false,
+        };
         let chosen = imports.read(cx).file_chosen();
         let editor = cx.entity().downgrade();
         let card = match shown {
             Recognition::Reading => ImportCardLoading::new().into_any_element(),
             Recognition::Found(found) => ImportCard::new(*found)
+                // titles and artists of a list searched for may go to the enrichment catalogs
+                .when(looks_up, |card| card.looks_up())
                 .when(chosen, |card| {
                     card.on_clear(move |_, cx| {
                         editor.update(cx, |this, cx| this.clear_file(cx)).ok();

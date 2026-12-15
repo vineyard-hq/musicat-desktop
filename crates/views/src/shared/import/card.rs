@@ -19,12 +19,14 @@ type Clear = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The card of a list ready to import, framed as a quiet surface inside the dialog: its artwork,
 /// its name on one line, where it comes from and how many songs it holds, with a note when it goes
-/// into more than one playlist, leaves some of a file out or was imported before.
+/// into more than one playlist, leaves some of a file out, was imported before or may have its
+/// songs looked up on other catalogs.
 #[derive(IntoElement)]
 pub(crate) struct ImportCard {
     base: Div,
     found: Found,
     clear: Option<Clear>,
+    looks_up: bool,
 }
 
 impl ImportCard {
@@ -33,7 +35,15 @@ impl ImportCard {
             base: div(),
             found,
             clear: None,
+            looks_up: false,
         }
+    }
+
+    /// Adds a quiet note under the card saying that song titles and artists may be looked up
+    /// on Deezer and MusicBrainz, for a list whose songs are searched for.
+    pub fn looks_up(mut self) -> Self {
+        self.looks_up = true;
+        self
     }
 
     /// Draws a button at the card's end that puts the chosen file away and calls `handler`, for
@@ -56,6 +66,7 @@ impl RenderOnce for ImportCard {
             mut base,
             found,
             clear,
+            looks_up,
         } = self;
         let theme = *cx.theme();
         let overrides = std::mem::take(base.style());
@@ -227,6 +238,13 @@ impl RenderOnce for ImportCard {
             })
             .when_some(earlier, |column, earlier| {
                 column.child(note("import-earlier", "icons/info.svg", earlier))
+            })
+            .when(looks_up, |column| {
+                column.child(note(
+                    "import-lookup",
+                    "icons/info.svg",
+                    t!("playlist-import-lookup-note"),
+                ))
             });
         framed.style().refine(&overrides);
         base.child(framed)
