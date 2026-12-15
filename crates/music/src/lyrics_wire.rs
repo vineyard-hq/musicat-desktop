@@ -17,6 +17,22 @@ pub const SOURCES: &[&str] = &["Apple Music", "Kugou", "NetEase", "LrcLib", "You
 /// A worker without these catalogues can still complete every lookup.
 pub const OPTIONAL_SOURCES: &[&str] = &["QQ Music", "Kuwo"];
 
+/// The online source called `name`, core or optional, or `None` for one this build cannot credit.
+pub fn source(name: &str) -> Option<&'static str> {
+    SOURCES
+        .iter()
+        .chain(OPTIONAL_SOURCES)
+        .copied()
+        .find(|known| *known == name)
+}
+
+/// Whether a reply from `source` answers the lookup. A core source answers even with no sheets,
+/// an optional one only with sheets, so a lookup in which every core source failed is a failure
+/// rather than a track with no lyrics.
+pub fn answers(source: &str, found: bool) -> bool {
+    found || SOURCES.contains(&source)
+}
+
 /// Only recording metadata crosses the network. Local paths and account identifiers stay local.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,12 +144,8 @@ impl Event {
         let Self::Reply { source, hits } = self else {
             return Ok(None);
         };
-        let source = SOURCES
-            .iter()
-            .chain(OPTIONAL_SOURCES)
-            .copied()
-            .find(|name| *name == source)
-            .ok_or_else(|| anyhow::anyhow!("unknown online lyrics source"))?;
+        let source =
+            self::source(&source).ok_or_else(|| anyhow::anyhow!("unknown online lyrics source"))?;
         Ok(Some((
             source,
             hits.into_iter()
@@ -174,6 +186,16 @@ mod tests {
                 .unwrap();
             assert_eq!(reply.0, source);
         }
+    }
+
+    #[test]
+    fn only_a_core_reply_or_an_optional_sheet_answers_a_lookup() {
+        assert!(answers("Kugou", false));
+        assert!(answers("QQ Music", true));
+        assert!(!answers("QQ Music", false));
+        assert!(!answers("Kuwo", false));
+        assert_eq!(source("Kuwo"), Some("Kuwo"));
+        assert_eq!(source("Local"), None);
     }
 
     #[test]

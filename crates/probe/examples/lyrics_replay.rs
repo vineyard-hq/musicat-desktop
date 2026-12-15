@@ -13,14 +13,19 @@
 //! smaller. `record` asks only the API that `identity::Config::configured` names
 //! (`MUSICAT_API_URL` overrides it), sends no credentials and follows no redirect. Each event is
 //! written as it arrives, so an interrupted run keeps what it saw and the next run redoes only
-//! the unfinished track. `--retry` also redoes tracks that failed or timed out, and a stream
-//! that ends without one recognised reply counts as failed, as it does in Desktop. A recording
+//! the unfinished track. `--retry` also redoes tracks that failed or timed out. As in Desktop, a
+//! stream answers only with a reply from a core source or with sheets from an optional one, so a
+//! stream in which every core source failed and the optional ones found nothing counts as
+//! failed, and `--retry` redoes such a track that an older recorder kept as done. A recording
 //! holds one API's answers, so another API needs its own `--db`. A `.lock` file beside it keeps
 //! a second recorder, or a replay, off a recording that is being written.
 //!
-//! The recording lives in `target/lyrics-replay/replay.sqlite` (or `--db`), which holds the
-//! lyrics the server sent and must stay out of the repository. Nothing printed carries lyrics or
-//! credentials: only keys, titles, sources, timings and grades.
+//! The recording lives in `target/lyrics-replay/replay.sqlite.v2` (or `--db`), which holds the
+//! lyrics the server sent and must stay out of the repository. It holds optional sources that
+//! older builds of this probe refuse, so it is kept apart from their `replay.sqlite`; pass that
+//! file with `--db` to replay or extend it here. Replay skips a reply from a source this build
+//! does not know, and still refuses an unreadable or mislabelled reply from one it does. Nothing
+//! printed carries lyrics or credentials: only keys, titles, sources, timings and grades.
 //!
 //! `replay` ranks every arrival with `lyrics::rank_with_priority(query, hits, &[], true)`. A
 //! sheet is shown at once when `lyrics::excellent` holds for one, otherwise the best one at the
@@ -33,8 +38,8 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
-use music::lyrics_wire::{Event, Request, SOURCES};
+use anyhow::{Context as _, Result, bail, ensure};
+use music::lyrics_wire::{Event, Request, SOURCES, answers};
 use music::{Lyrics, LyricsHit, LyricsQuery};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::Value;
@@ -83,7 +88,7 @@ enum Status {
 struct Recorded {
     status: Status,
     done_ms: Option<u64>,
-    events: Vec<(u64, String)>,
+    events: Vec<(u64, &'static str, Vec<LyricsHit>)>,
 }
 
 /// The kind of sheet a hit carries, worst first.
@@ -251,7 +256,8 @@ fn default_db() -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")));
-    target.join("lyrics-replay").join("replay.sqlite")
+    // Builds before optional sources fail on their replies, so they never share this file.
+    target.join("lyrics-replay").join("replay.sqlite.v2")
 }
 
 /// Locks the `.lock` file beside the recording, exclusively for `record` and shared for
@@ -368,20 +374,7 @@ async fn record(db: &Connection, entries: &[&Entry], retry: bool) -> Result<()> 
 
     let total = entries.len();
     for (index, entry) in entries.iter().enumerate() {
-        let status: Option<String> = db
-            .query_row(
-                "SELECT status FROM tracks WHERE key = ?1",
-                [&entry.key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let skip = match status.as_deref().map(Status::read) {
-            // An older recorder accepted Done with no source events. Treat it as failed.
-            Some(Status::Done) => !retry || events_of(db, &entry.key)? > 0,
-            Some(Status::Timeout | Status::Failed) => !retry,
-            Some(Status::Partial) | None => false,
-        };
-        if skip {
+        if recorded(db, &entry.key, retry)? {
             continue;
         }
         let (status, events, done_ms) = stream(db, &http, &url, &api, entry).await?;
@@ -396,6 +389,27 @@ async fn record(db: &Connection, entries: &[&Entry], retry: bool) -> Result<()> 
         );
     }
     Ok(())
+}
+
+/// Whether `key` is recorded well enough to leave alone. An unfinished track is always redone,
+/// and with `retry` so is one that failed, timed out, or that an older recorder kept as done
+/// although no reply answered it.
+fn recorded(db: &Connection, key: &str, retry: bool) -> Result<bool> {
+    let status: Option<String> = db
+        .query_row("SELECT status FROM tracks WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(match status.as_deref().map(Status::read) {
+        Some(Status::Done) => {
+            !retry
+                || load(db, key, false)
+                    .with_context(|| format!("cannot read the recording of {key}"))?
+                    .is_some_and(|recorded| recorded.status == Status::Done)
+        }
+        Some(Status::Timeout | Status::Failed) => !retry,
+        Some(Status::Partial) | None => false,
+    })
 }
 
 /// Records one track's stream, writing each successful event as it arrives.
@@ -430,6 +444,7 @@ async fn stream(
         }
         let mut buffer = Vec::new();
         let mut seq = 0usize;
+        let mut answered = false;
         loop {
             let chunk = response.chunk().await.map_err(|error| failure(&error))?;
             let eof = chunk.is_none();
@@ -441,8 +456,9 @@ async fn stream(
                 let ms = started.elapsed().as_millis() as u64;
                 match take(&line).map_err(|error| format!("bad event: {error:#}"))? {
                     Taken::Skip => {}
-                    Taken::Done => return ended(seq, ms),
-                    Taken::Reply(source, text) => {
+                    Taken::Done => return ended(answered, seq, ms),
+                    Taken::Reply(source, text, found) => {
+                        answered |= answers(source, found);
                         db.execute(
                             "INSERT INTO events (key, seq, ms, source, line)
                              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -480,7 +496,8 @@ async fn stream(
 enum Taken {
     Skip,
     Done,
-    Reply(&'static str, String),
+    /// A recognised source's reply, its line, and whether it carried sheets.
+    Reply(&'static str, String, bool),
 }
 
 fn take(line: &[u8]) -> Result<Taken> {
@@ -490,18 +507,19 @@ fn take(line: &[u8]) -> Result<Taken> {
     }
     let event: Event = serde_json::from_str(text)?;
     Ok(match event.into_reply() {
-        Ok(Some((source, _))) => Taken::Reply(source, text.to_owned()),
+        Ok(Some((source, hits))) => Taken::Reply(source, text.to_owned(), !hits.is_empty()),
         Ok(None) => Taken::Done,
         Err(_) => Taken::Skip,
     })
 }
 
-/// The outcome of a `done` after `replies` recognised replies. Like Desktop, a stream in which
-/// no source answered is a failure, while a reply with no sheets is an answer.
-fn ended(replies: usize, ms: u64) -> Result<(usize, Option<u64>), String> {
-    match replies {
-        0 => Err("no lyrics source answered".to_owned()),
-        _ => Ok((replies, Some(ms))),
+/// The outcome of a `done` after `replies` recognised replies, `answered` when one of them
+/// answers the lookup. Like Desktop, a stream in which every core source failed and no optional
+/// source found sheets is a failure, while a core reply with no sheets is an answer.
+fn ended(answered: bool, replies: usize, ms: u64) -> Result<(usize, Option<u64>), String> {
+    match answered {
+        false => Err("no core lyrics source answered".to_owned()),
+        true => Ok((replies, Some(ms))),
     }
 }
 
@@ -528,6 +546,9 @@ fn events_of(db: &Connection, key: &str) -> Result<usize> {
     Ok(count as usize)
 }
 
+/// A track's recording, with `core_only` leaving out the optional sources. Replies from a
+/// source this build does not know are skipped. A finished stream whose kept replies do not
+/// answer the lookup reads as failed, as Desktop would have reported it.
 fn load(db: &Connection, key: &str, core_only: bool) -> Result<Option<Recorded>> {
     let Some((status, done_ms)) = db
         .query_row(
@@ -544,26 +565,39 @@ fn load(db: &Connection, key: &str, core_only: bool) -> Result<Option<Recorded>>
     let mut rows = statement.query([key])?;
     let mut seen = BTreeSet::new();
     let mut events = Vec::new();
+    let mut answered = false;
     while let Some(row) = rows.next()? {
-        if core_only {
-            let source = row.get::<_, String>(1)?;
-            if !SOURCES.contains(&source.as_str()) {
-                continue;
-            }
-            seen.insert(source);
+        // Skip new sources before decoding their potentially unfamiliar sheet format.
+        let column = row.get::<_, String>(1)?;
+        let Some(source) = music::lyrics_wire::source(&column) else {
+            continue;
+        };
+        if core_only && !SOURCES.contains(&source) {
+            continue;
         }
-        events.push((row.get::<_, i64>(0)? as u64, row.get::<_, String>(2)?));
+        let event: Event = serde_json::from_str(&row.get::<_, String>(2)?)
+            .context("cannot read a recorded event")?;
+        let (name, hits) = event
+            .into_reply()?
+            .context("a recorded event is not a reply")?;
+        ensure!(
+            source == name,
+            "a recorded reply is filed under another source"
+        );
+        seen.insert(source);
+        answered |= answers(source, !hits.is_empty());
+        events.push((row.get::<_, i64>(0)? as u64, source, hits));
     }
     let mut status = Status::read(&status);
     let mut done_ms = done_ms.map(|ms| ms as u64);
     if status == Status::Done {
-        if events.is_empty() {
+        if !answered {
             status = Status::Failed;
             done_ms = None;
         } else if core_only && seen.len() == SOURCES.len() {
             // With no missing core responses, completion needn't wait for an extra source.
             // A failed source has no timestamp, so otherwise keep the observed finish time.
-            done_ms = events.last().map(|(ms, _)| *ms);
+            done_ms = events.last().map(|(ms, ..)| *ms);
         }
     }
     Ok(Some(Recorded {
@@ -599,7 +633,7 @@ fn replay(
         if matches!(recorded.status, Status::Partial | Status::Failed) {
             continue;
         }
-        let forecast = forecast(entry, &recorded, deadline)?;
+        let forecast = forecast(entry, recorded, deadline);
         if verbose {
             print_track(&forecast);
         }
@@ -613,17 +647,13 @@ fn replay(
 }
 
 /// Replays one track's arrivals as the player would see them.
-fn forecast(entry: &Entry, recorded: &Recorded, deadline: u64) -> Result<Forecast> {
+fn forecast(entry: &Entry, recorded: Recorded, deadline: u64) -> Forecast {
     let query = &entry.query;
     let mut hits: Vec<LyricsHit> = Vec::new();
     let mut points = Vec::new();
     let mut shown: Vec<Option<LyricsHit>> = Vec::new();
     let mut sources = BTreeSet::new();
-    for (ms, line) in &recorded.events {
-        let event: Event = serde_json::from_str(line).context("cannot read a recorded event")?;
-        let Some((source, arrived)) = event.into_reply()? else {
-            continue;
-        };
+    for (ms, source, arrived) in recorded.events {
         sources.insert(source);
         hits.extend(arrived);
         let ranked = lyrics::rank_with_priority(query, hits.clone(), &[], true);
@@ -631,7 +661,7 @@ fn forecast(entry: &Entry, recorded: &Recorded, deadline: u64) -> Result<Forecas
             .first()
             .is_some_and(|hit| lyrics::excellent(query, hit));
         points.push(Point {
-            ms: *ms,
+            ms,
             usable: !ranked.is_empty(),
             excellent,
         });
@@ -674,7 +704,7 @@ fn forecast(entry: &Entry, recorded: &Recorded, deadline: u64) -> Result<Forecas
         })
         .collect();
 
-    Ok(Forecast {
+    Forecast {
         key: entry.key.clone(),
         title: format!("{} — {}", query.title, query.artist),
         complete: recorded.status == Status::Done,
@@ -687,7 +717,7 @@ fn forecast(entry: &Entry, recorded: &Recorded, deadline: u64) -> Result<Forecas
         same,
         sources,
         gains,
-    })
+    }
 }
 
 /// When the player shows a sheet: at once for an excellent one, else the best at the deadline,
@@ -1008,14 +1038,10 @@ mod tests {
             [],
         )
         .unwrap();
-        db.execute(
-            "INSERT INTO events (key, seq, ms, source, line) VALUES ('a', 0, 12, 's', '{}')",
-            [],
-        )
-        .unwrap();
+        event(&db, "a", 0, 12, "Kugou", &reply("Kugou", false));
         let recorded = load(&db, "a", false).unwrap().unwrap();
         assert_eq!(recorded.status, Status::Partial);
-        assert_eq!(recorded.events, vec![(12, "{}".to_owned())]);
+        assert!(matches!(recorded.events.as_slice(), [(12, "Kugou", hits)] if hits.is_empty()));
         assert!(load(&db, "b", false).unwrap().is_none());
     }
 
@@ -1023,6 +1049,40 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
         db
+    }
+
+    /// A recorded reply line from `source`, with one synthetic sheet when `found`.
+    fn reply(source: &'static str, found: bool) -> String {
+        let hits = match found {
+            true => vec![LyricsHit {
+                source,
+                lyrics: Lyrics::Plain {
+                    text: "one".to_owned(),
+                    romanized: None,
+                },
+                title: "Song".to_owned(),
+                artist: "Band".to_owned(),
+                ..LyricsHit::default()
+            }],
+            false => Vec::new(),
+        };
+        serde_json::to_string(&Event::reply(source, hits)).unwrap()
+    }
+
+    fn event(db: &Connection, key: &str, seq: i64, ms: i64, source: &str, line: &str) {
+        db.execute(
+            "INSERT INTO events (key, seq, ms, source, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![key, seq, ms, source, line],
+        )
+        .unwrap();
+    }
+
+    fn done(db: &Connection, key: &str, ms: i64) {
+        db.execute(
+            "INSERT INTO tracks (key, api, status, done_ms) VALUES (?1, 'x', 'done', ?2)",
+            params![key, ms],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1038,14 +1098,10 @@ mod tests {
             Status::Failed
         );
         for (index, source) in SOURCES.iter().enumerate() {
-            db.execute(
-                "INSERT INTO events VALUES ('k',?1,?2,?3,'{}')",
-                params![index as i64, 100 + index as i64, source],
-            )
-            .unwrap();
+            let index = index as i64;
+            event(&db, "k", index, 100 + index, source, &reply(source, false));
         }
-        db.execute("INSERT INTO events VALUES ('k',100,1700,'Extra','{}')", [])
-            .unwrap();
+        event(&db, "k", 100, 1700, "QQ Music", &reply("QQ Music", true));
         let baseline = load(&db, "k", true).unwrap().unwrap();
         assert_eq!(baseline.events.len(), SOURCES.len());
         assert_eq!(baseline.done_ms, Some(99 + SOURCES.len() as u64));
@@ -1103,8 +1159,71 @@ mod tests {
 
     #[test]
     fn done_without_a_reply_is_a_failure() {
-        assert!(ended(0, 40).is_err());
-        assert_eq!(ended(1, 40), Ok((1, Some(40))));
+        assert!(ended(false, 0, 40).is_err());
+        assert!(ended(false, 2, 40).is_err());
+        assert_eq!(ended(true, 1, 40), Ok((1, Some(40))));
+    }
+
+    #[test]
+    fn a_recorded_reply_says_whether_it_answers() {
+        let taken = |line: String| match take(format!("{line}\n").as_bytes()).unwrap() {
+            Taken::Reply(source, _, found) => Some(answers(source, found)),
+            _ => None,
+        };
+        assert_eq!(taken(reply("QQ Music", false)), Some(false));
+        assert_eq!(taken(reply("QQ Music", true)), Some(true));
+        assert_eq!(taken(reply("NetEase", false)), Some(true));
+        assert_eq!(taken(reply("Future", true)), None);
+    }
+
+    #[test]
+    fn only_empty_optional_replies_are_a_failure_that_retry_redoes() {
+        let db = recording();
+        done(&db, "k", 900);
+        event(&db, "k", 0, 300, "QQ Music", &reply("QQ Music", false));
+        event(&db, "k", 1, 400, "Kuwo", &reply("Kuwo", false));
+        let recorded = load(&db, "k", false).unwrap().unwrap();
+        assert_eq!((recorded.status, recorded.done_ms), (Status::Failed, None));
+        assert!(super::recorded(&db, "k", false).unwrap());
+        assert!(!super::recorded(&db, "k", true).unwrap());
+        done(&db, "fine", 900);
+        event(&db, "fine", 0, 300, "Kugou", &reply("Kugou", false));
+        assert!(super::recorded(&db, "fine", true).unwrap());
+    }
+
+    #[test]
+    fn an_optional_sheet_survives_failed_core_sources_but_not_a_core_only_replay() {
+        let db = recording();
+        done(&db, "k", 900);
+        event(&db, "k", 0, 300, "Kuwo", &reply("Kuwo", false));
+        event(&db, "k", 1, 400, "QQ Music", &reply("QQ Music", true));
+        let all = load(&db, "k", false).unwrap().unwrap();
+        assert_eq!((all.status, all.done_ms), (Status::Done, Some(900)));
+        assert_eq!(all.events.len(), 2);
+        let core = load(&db, "k", true).unwrap().unwrap();
+        assert_eq!((core.status, core.events.len()), (Status::Failed, 0));
+    }
+
+    #[test]
+    fn replay_skips_unknown_sources_but_refuses_corrupt_known_replies() {
+        let db = recording();
+        done(&db, "k", 900);
+        event(&db, "k", 0, 200, "Future", &reply("Future", true));
+        event(&db, "k", 1, 300, "Kugou", &reply("Kugou", false));
+        let recorded = load(&db, "k", false).unwrap().unwrap();
+        assert_eq!(recorded.status, Status::Done);
+        assert!(matches!(recorded.events.as_slice(), [(300, "Kugou", hits)] if hits.is_empty()));
+
+        done(&db, "moved", 900);
+        event(&db, "moved", 0, 200, "NetEase", &reply("Kugou", false));
+        assert!(load(&db, "moved", false).is_err());
+        done(&db, "headless", 900);
+        event(&db, "headless", 0, 200, "Kugou", "{}");
+        assert!(load(&db, "headless", false).is_err());
+        done(&db, "bad-sheet", 900);
+        let broken = reply("Kugou", true).replace("\"one\"", "17");
+        event(&db, "bad-sheet", 0, 200, "Kugou", &broken);
+        assert!(load(&db, "bad-sheet", false).is_err());
     }
 
     #[test]
@@ -1133,16 +1252,15 @@ mod tests {
             duration: Some(Duration::from_secs(200)),
             writers: Vec::new(),
         };
-        let line = serde_json::to_string(&Event::reply("LrcLib", vec![hit])).unwrap();
         let recorded = |status| Recorded {
             status,
             done_ms: Some(300),
-            events: vec![(200, line.clone())],
+            events: vec![(200, "LrcLib", vec![hit.clone()])],
         };
-        let done = forecast(&entry, &recorded(Status::Done), DEADLINE_MS).unwrap();
+        let done = forecast(&entry, recorded(Status::Done), DEADLINE_MS);
         assert!(done.instrumental);
         assert_eq!(done.lock, None);
-        let cut = forecast(&entry, &recorded(Status::Timeout), DEADLINE_MS).unwrap();
+        let cut = forecast(&entry, recorded(Status::Timeout), DEADLINE_MS);
         assert!(!cut.instrumental);
     }
 }

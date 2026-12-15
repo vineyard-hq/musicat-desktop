@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
-use music::lyrics_wire::{Event, ONLINE, Request};
+use music::lyrics_wire::{Event, ONLINE, Request, answers};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, TrackKey};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
@@ -120,6 +120,8 @@ impl LyricsProvider for OnlineLyrics {
 struct Stream {
     line: Vec<u8>,
     seen: HashSet<&'static str>,
+    /// A core source replied, or an optional one found sheets.
+    answered: bool,
 }
 
 impl Stream {
@@ -146,13 +148,18 @@ impl Stream {
                 continue;
             };
             let Some((source, hits)) = reply else {
-                ensure!(!self.seen.is_empty(), "no lyrics source answered");
+                ensure!(self.answered, "no core lyrics source answered");
                 return Ok(true);
             };
             ensure!(self.seen.insert(source), "duplicate lyrics answer");
-            replies
-                .send((source, hits))
-                .map_err(|_| anyhow::anyhow!("lyrics lookup cancelled"))?;
+            // Empty trial replies neither complete the core lookup nor supply a sheet.
+            // Passing them to gather would turn a core outage into a confirmed miss.
+            if answers(source, !hits.is_empty()) {
+                self.answered = true;
+                replies
+                    .send((source, hits))
+                    .map_err(|_| anyhow::anyhow!("lyrics lookup cancelled"))?;
+            }
         }
         Ok(false)
     }
@@ -195,5 +202,46 @@ mod tests {
         let batch = line(Event::reply("Kugou", vec![]));
         assert!(!stream.push(&batch, &tx).unwrap());
         assert!(stream.push(&batch, &tx).is_err());
+    }
+
+    fn sheet(source: &'static str) -> LyricsHit {
+        LyricsHit {
+            source,
+            title: "Synthetic".to_owned(),
+            lyrics: music::Lyrics::Plain {
+                text: "one".to_owned(),
+                romanized: None,
+            },
+            ..LyricsHit::default()
+        }
+    }
+
+    #[test]
+    fn empty_optional_replies_alone_are_a_failure_and_are_never_passed_on() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut stream = Stream::default();
+        let batch = [
+            line(Event::reply("QQ Music", vec![])),
+            line(Event::reply("Kuwo", vec![])),
+            line(Event::Done),
+        ]
+        .concat();
+        assert!(stream.push(&batch, &tx).is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_optional_sheet_answers_even_when_every_core_source_failed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut stream = Stream::default();
+        let batch = [
+            line(Event::reply("Kuwo", vec![])),
+            line(Event::reply("QQ Music", vec![sheet("QQ Music")])),
+            line(Event::Done),
+        ]
+        .concat();
+        assert!(stream.push(&batch, &tx).unwrap());
+        let found = rx.try_recv().unwrap();
+        assert_eq!((found.0, found.1.len()), ("QQ Music", 1));
     }
 }

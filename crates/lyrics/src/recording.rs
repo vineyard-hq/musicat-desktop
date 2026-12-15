@@ -83,8 +83,9 @@ pub(crate) fn same_take(query: &LyricsQuery, title: &str, album: Option<&str>) -
     take_labels(&query.title, query.album.as_deref()) == take_labels(title, album)
 }
 
-/// Use the album to distinguish concerts or mixes when the title only says "Live",
-/// "Session" or "Remix", or carries no performance label at all.
+/// Drop generic labels already supplied by the album and compare qualifiers in any order.
+/// Use the album to identify each take the title leaves unspecified. A named remix, for
+/// example, still needs the concert name when it appears on a live album.
 fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
     let mut labels = version::qualifiers(title)
         .into_iter()
@@ -104,15 +105,24 @@ fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
         })
         .map(|label| music::text::key(&label))
         .collect::<Vec<_>>();
+    let performed = album.map_or_else(Vec::new, |album| {
+        named("", Some(album))
+            .into_iter()
+            .map(|part| part.version)
+            .filter(|version| matches!(version, Version::Live | Version::Session | Version::Remix))
+            .collect::<Vec<_>>()
+    });
+    labels.retain(|key| match key.as_str() {
+        "live" => !performed.contains(&Version::Live),
+        "session" => !performed.contains(&Version::Session),
+        "remix" => !performed.contains(&Version::Remix),
+        _ => true,
+    });
     if let Some(album) = album
-        && labels
-            .iter()
-            .all(|key| matches!(key.as_str(), "live" | "session" | "remix" | "clean"))
-        && named("", Some(album)).iter().any(|part| {
-            matches!(
-                part.version,
-                Version::Live | Version::Session | Version::Remix
-            )
+        && performed.iter().any(|kind| {
+            !labels
+                .iter()
+                .any(|label| version::named_by(label).contains(kind))
         })
     {
         labels.push(music::text::key(&version::plain(album)));
@@ -125,6 +135,8 @@ fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
             }
         }
     }
+    labels.sort();
+    labels.dedup();
     labels
 }
 
@@ -311,6 +323,51 @@ mod tests {
             "Song (Tribute version originally performed by Artist)"
         ));
         assert!(same_take("Song", "Song (Explicit)"));
+        assert!(same_take("Song (Live) (Clean)", "Song (Clean) (Live)"));
+        assert!(!same_take("Song (Live) (Clean)", "Song (Live)"));
+    }
+
+    #[test]
+    fn a_bare_live_label_agrees_with_its_concert_album() {
+        let on = |title: &str, album: &str| {
+            let mut song = query(title);
+            song.album = Some(album.to_owned());
+            song
+        };
+        let take = |query: &LyricsQuery, title, album| super::same_take(query, title, Some(album));
+        let live = on("Song (Live)", "Live in Paris");
+        assert!(take(&live, "Song", "Live in Paris"));
+        assert!(take(
+            &on("Song", "Live in Paris"),
+            "Song (Live)",
+            "Live in Paris"
+        ));
+        assert!(!take(&live, "Song", "Live in London"));
+        assert!(!take(&live, "Song (Live)", "Live in London"));
+        let clean = on("Song (Live) (Clean)", "Live in Paris");
+        assert!(take(&clean, "Song (Clean) (Live)", "Live in Paris"));
+        assert!(take(&clean, "Song (Clean)", "Live in Paris"));
+        assert!(!take(&clean, "Song", "Live in Paris"));
+        let remix = on("Song (Remix)", "Song (Club Remix)");
+        assert!(take(&remix, "Song", "Song (Club Remix)"));
+        assert!(!take(&remix, "Song", "Song (Dub Remix)"));
+        assert!(!take(&live, "Song (Paris Remix)", "Live in Paris"));
+        let club = on("Song (Live) (Club Remix)", "Live in Paris");
+        let same_mix =
+            |title, album| crate::same_recording(&club, title, "Artist", Some(album), None);
+        assert!(same_mix("Song (Club Remix)", "Live in Paris"));
+        assert!(!same_mix("Song (Dub Remix)", "Live in Paris"));
+        assert!(!same_mix("Song (Club Remix)", "Live in London"));
+        let duration = std::time::Duration::from_secs(210);
+        let mut timed = live;
+        timed.duration = duration;
+        assert!(crate::same_recording(
+            &timed,
+            "Song",
+            "Artist",
+            Some("Live in Paris"),
+            Some(duration)
+        ));
     }
 
     #[test]

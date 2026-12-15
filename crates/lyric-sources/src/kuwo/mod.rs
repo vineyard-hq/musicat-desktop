@@ -302,10 +302,9 @@ impl LyricsProvider for Kuwo {
             let kuwo = Self {
                 http: self.http.clone(),
             };
-            let title = query.title.clone();
             asked.spawn(song.gap(query.duration), async move {
                 match kuwo.sheet(&song).await {
-                    Ok(Some(text)) => Found::Hits(hit(&song, &text, &title).into_iter().collect()),
+                    Ok(Some(text)) => Found::Hits(hit(&song, &text).into_iter().collect()),
                     Ok(None) => Found::Hits(Vec::new()),
                     Err(_) => {
                         log::warn!("lyrics: kuwo did not hand over a sheet");
@@ -367,10 +366,12 @@ fn inflate(packed: &[u8]) -> Result<Vec<u8>> {
     Ok(inflated)
 }
 
-fn hit(song: &Song, text: &str, title: &str) -> Option<LyricsHit> {
+/// The hit a sheet makes for a song already admitted as the asked recording. The sheet's own
+/// heading is checked against the song's name, since Kuwo spells it the way the sheet does.
+fn hit(song: &Song, text: &str) -> Option<LyricsHit> {
     let mut lines = parse(text);
     let writers = crate::credits::take(&mut lines);
-    if !sheet::headed(&mut lines, title, &song.artists()) {
+    if !sheet::headed(&mut lines, &song.name, &song.artists()) {
         return None;
     }
     let quiet = sheet::instrumental(&lines);
@@ -694,8 +695,30 @@ mod tests {
     #[test]
     fn opening_credits_survive_header_cleanup() {
         let text = "[00:01.00]作词：Writer One/Writer Two\n[00:05.00]first line";
-        let found = hit(&song(7, "Night Drive", None, 200), text, "Night Drive").unwrap();
+        let found = hit(&song(7, "Night Drive", None, 200), text).unwrap();
         assert_eq!(found.writers, ["Writer One", "Writer Two"]);
+
+        let combined = "[00:01.00]作词/作曲：Writer One\n[00:03.00]作曲：Writer One/Writer Two\n[00:05.00]first line";
+        let found = hit(&song(7, "Night Drive", None, 200), combined).unwrap();
+        assert_eq!(found.writers, ["Writer One", "Writer Two"]);
+        let Lyrics::Synced { lines } = &found.lyrics else {
+            panic!("a timed sheet stays synced");
+        };
+        assert_eq!(lines[0].text, "first line");
+    }
+
+    #[test]
+    fn the_heading_is_read_against_the_admitted_spelling() {
+        let mut asked = query();
+        asked.title = "夜空中最亮的星".to_owned();
+        let spaced = song(7, "夜空中 最亮的星", None, 200);
+        assert!(spaced.is(&asked));
+        let text = "[00:00.00]夜空中 最亮的星 - Test Band\n[00:05.00]first line";
+        let found = hit(&spaced, text).unwrap();
+        let Lyrics::Synced { lines } = &found.lyrics else {
+            panic!("a timed sheet stays synced");
+        };
+        assert_eq!(lines[0].text, "first line");
     }
 
     #[test]
@@ -708,12 +731,7 @@ mod tests {
             tag(scale, 300, 300),
             tag(scale, 0, 400),
         );
-        let found = hit(
-            &song(7, "Night Drive", Some("Roads"), 200),
-            &text,
-            "Night Drive",
-        )
-        .unwrap();
+        let found = hit(&song(7, "Night Drive", Some("Roads"), 200), &text).unwrap();
         assert_eq!((found.source, found.trust), (SOURCE, 0));
         assert_eq!(found.album.as_deref(), Some("Roads"));
         let Lyrics::Synced { lines } = &found.lyrics else {

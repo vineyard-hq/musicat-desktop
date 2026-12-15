@@ -55,12 +55,10 @@ pub(crate) fn take(lines: &mut Vec<LyricsLine>) -> Vec<String> {
             index += 1;
             continue;
         };
-        let label = label.trim().to_lowercase();
-        let writes = WRITERS.contains(&label.as_str());
-        if !writes && !CREDITS.contains(&label.as_str()) {
+        let Some(writes) = roles(label) else {
             index += 1;
             continue;
-        }
+        };
         if writes {
             for name in names.split(['/', '\u{3001}']).map(str::trim) {
                 if !name.is_empty() && !writers.iter().any(|known| known == name) {
@@ -71,4 +69,62 @@ pub(crate) fn take(lines: &mut Vec<LyricsLine>) -> Vec<String> {
         lines.remove(index);
     }
     writers
+}
+
+/// Whether a label names who wrote the song, read role by role so a combined label such as
+/// `作词/作曲` counts: `Some(true)` when one of its roles is a writer, `Some(false)` when every role
+/// is another credit, and `None` when any part is no known role, so the line is lyrics.
+fn roles(label: &str) -> Option<bool> {
+    let label = label.trim().to_lowercase();
+    let mut writes = false;
+    for role in label
+        .split(['/', '\u{ff0f}', '\u{3001}', '&', '\u{ff06}'])
+        .map(str::trim)
+    {
+        match (WRITERS.contains(&role), CREDITS.contains(&role)) {
+            (true, _) => writes = true,
+            (false, true) => {}
+            (false, false) => return None,
+        }
+    }
+    Some(writes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheet(texts: &[&str]) -> Vec<LyricsLine> {
+        texts
+            .iter()
+            .map(|text| LyricsLine {
+                text: (*text).to_owned(),
+                ..LyricsLine::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn combined_writer_labels_are_kept_once() {
+        let mut lines = sheet(&[
+            "Song - Artist",
+            "作词/作曲：Writer One",
+            "词、曲：Writer One/Writer Two",
+            "Lyricist & Composer: Writer Three",
+            "作曲/编曲：Writer Four",
+            "编曲/制作人：Producer",
+            "作词/Guest：Not a role",
+            "first line",
+        ]);
+        let writers = take(&mut lines);
+        assert_eq!(
+            writers,
+            ["Writer One", "Writer Two", "Writer Three", "Writer Four"]
+        );
+        let left: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            left,
+            ["Song - Artist", "作词/Guest：Not a role", "first line"]
+        );
+    }
 }
