@@ -546,12 +546,26 @@ impl TrackSource {
         }
     }
 
-    /// Whether any shelf with songs listed here is a catalog, so a favorites filter has
-    /// something to drop.
+    /// Whether a favorites filter has something to drop. An album or a playlist can hold songs
+    /// that are not favorites, as long as the account can favorite one of them, and a library
+    /// page only when a catalog shelf has songs listed here.
     fn starrable(&self, cx: &App) -> bool {
-        let Some(library) = self.is_liked.as_ref().filter(|_| self.shelved) else {
+        let Some(library) = self.is_liked.as_ref() else {
             return false;
         };
+        if !self.shelved {
+            if self.album.is_none() && self.playlist.is_none() {
+                return false;
+            }
+            let session = Musicat::global(cx).session.read(cx);
+            return self.tracks(cx).iter().any(|track| {
+                track
+                    .id
+                    .as_ref()
+                    .and_then(Shelf::of_track)
+                    .is_some_and(|shelf| session.saves(shelf, MediaKind::Track))
+            });
+        }
         let library = library.read(cx);
         [Shelf::Streaming, Shelf::Local].into_iter().any(|shelf| {
             library.shape(shelf).is_catalog() && !library.state(shelf).tracks().is_empty()
@@ -605,6 +619,11 @@ impl TrackSource {
             Numbering::Disc if sectioned => Some(track.track_number.to_string().into()),
             Numbering::Disc => Some(format!("{}.{}", disc(track), track.track_number).into()),
         }
+    }
+
+    /// Whether the Favorites only filter is on, so a change to the favorites changes the rows.
+    pub(crate) fn favorites_only(&self) -> bool {
+        self.sieve.favorites
     }
 
     fn starred(&self, track: &Track, cx: &App) -> bool {

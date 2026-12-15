@@ -238,8 +238,15 @@ impl DetailView {
 
         let library = Musicat::global(cx).library.clone();
         cx.observe(&library, move |this, _, cx| {
+            // A favorites filter has to read the rows again to drop a song just unfavorited. The
+            // pick stays on the source rows still shown.
             if show_liked {
-                this.table.update(cx, |table, cx| table.refresh(cx));
+                this.table.update(cx, |table, cx| {
+                    match table.delegate().source().favorites_only() {
+                        true => table.rebuild(cx),
+                        false => table.refresh(cx),
+                    }
+                });
             }
             cx.notify();
         })
