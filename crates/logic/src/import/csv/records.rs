@@ -13,7 +13,8 @@ pub(super) struct Record {
     pub line: usize,
     pub cells: Vec<String>,
     /// A quote opened in this record was never closed. The record holds only its first line,
-    /// and the lines after it were read again without quoting, so one stray quote costs one row.
+    /// and the lines after it were read again from the next line, so one stray quote costs one
+    /// row.
     pub unterminated: bool,
 }
 
@@ -74,15 +75,38 @@ fn delimiter(line: &str) -> char {
 
 /// Splits `text` into records. A quoted cell may hold delimiters, line breaks and doubled quotes,
 /// and text after its closing quote is kept rather than refused. A line ends at CR, LF or CRLF.
-/// A quote never closed is kept as an unterminated record of its first line, and the text after
-/// that line is split again without quoting.
+/// A quote never closed, or one that spans a line break and is closed by a quote with neither a
+/// delimiter nor a line end after it, is a stray: the row it opens in is kept as an unterminated
+/// record of its first line, and the text after that line is split again the same way, quotes
+/// included.
 fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
     let mut records = Vec::new();
+    let mut rest = text;
+    let mut lines = 0;
+    while let Some((after, read)) = scan(rest, delimiter, quoting, lines, &mut records) {
+        rest = after;
+        lines += read;
+    }
+    records
+}
+
+/// Adds the records of `text` to `records`, numbering its lines after the first `lines`. At a
+/// stray quote, adds the first line of its row as an unterminated record and returns the text
+/// after that line with the number of lines read up to it, for the caller to scan again.
+fn scan<'a>(
+    text: &'a str,
+    delimiter: char,
+    quoting: bool,
+    lines: usize,
+    records: &mut Vec<Record>,
+) -> Option<(&'a str, usize)> {
     let mut cells = Vec::new();
     let mut cell = String::new();
     let mut line = 1;
     let mut start = 1;
     let mut quoted = false;
+    // the line the open quote opened on
+    let mut opened = 0;
     let mut at_cell_start = true;
     let mut record_at = 0;
     let mut chars = text.chars().peekable();
@@ -96,7 +120,14 @@ fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
                     offset += 1;
                     cell.push('"');
                 }
-                '"' => quoted = false,
+                '"' => {
+                    quoted = false;
+                    let ends = matches!(chars.peek(), None | Some('\r' | '\n'))
+                        || chars.peek() == Some(&delimiter);
+                    if line > opened && !ends {
+                        return unreadable(&text[record_at..], delimiter, lines, start, records);
+                    }
+                }
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
@@ -116,6 +147,7 @@ fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
         match c {
             '"' if quoting && at_cell_start => {
                 quoted = true;
+                opened = line;
                 at_cell_start = false;
             }
             _ if c == delimiter => {
@@ -128,7 +160,7 @@ fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
                     offset += 1;
                 }
                 cells.push(std::mem::take(&mut cell));
-                push(&mut records, std::mem::take(&mut cells), start, false);
+                push(records, std::mem::take(&mut cells), lines + start, false);
                 line += 1;
                 start = line;
                 record_at = offset;
@@ -141,30 +173,32 @@ fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
         }
     }
     if quoted {
-        // keep the first line as the one row that cannot be read, and read on after it
-        let rest = &text[record_at..];
-        let end = rest.find(['\r', '\n']).unwrap_or(rest.len());
-        let first = rest[..end].split(delimiter).map(str::to_owned).collect();
-        push(&mut records, first, start, true);
-        let after = rest[end..]
-            .strip_prefix("\r\n")
-            .or_else(|| rest[end..].strip_prefix(['\r', '\n']))
-            .unwrap_or_default();
-        records.extend(
-            split(after, delimiter, false)
-                .into_iter()
-                .map(|mut record| {
-                    record.line += start;
-                    record
-                }),
-        );
-        return records;
+        return unreadable(&text[record_at..], delimiter, lines, start, records);
     }
     if !cell.is_empty() || !cells.is_empty() {
         cells.push(cell);
-        push(&mut records, cells, start, false);
+        push(records, cells, lines + start, false);
     }
-    records
+    None
+}
+
+/// Keeps the first line of `rest`, a row with a stray quote on line `start` after the first
+/// `lines`, as the one row that cannot be read, and returns the text after that line with the
+/// number of lines read up to it.
+fn unreadable<'a>(
+    rest: &'a str,
+    delimiter: char,
+    lines: usize,
+    start: usize,
+    records: &mut Vec<Record>,
+) -> Option<(&'a str, usize)> {
+    let end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+    let first = rest[..end].split(delimiter).map(str::to_owned).collect();
+    push(records, first, lines + start, true);
+    let after = rest[end..]
+        .strip_prefix("\r\n")
+        .or_else(|| rest[end..].strip_prefix(['\r', '\n']))?;
+    Some((after, start))
 }
 
 /// Adds a record unless it is a blank line.
@@ -238,5 +272,24 @@ mod tests {
         assert_eq!(read[2].line, 3);
         assert_eq!(read[3].cells, ["last", "y"]);
         assert!(!read[3].unterminated);
+    }
+
+    #[test]
+    fn quoting_resumes_on_the_line_after_an_unclosed_quote() {
+        let text =
+            "title,artist,album\n\"open,x,y\n\"Hello, World\",Band,\"Two\nLines\"\nlast,one,z";
+        let read = records(text);
+        assert!(read[1].unterminated);
+        assert_eq!(read[1].line, 2);
+        assert_eq!(read[2].cells, ["Hello, World", "Band", "Two\nLines"]);
+        assert!(!read[2].unterminated);
+        assert_eq!(read[2].line, 3);
+        assert_eq!(read[3].cells, ["last", "one", "z"]);
+        assert_eq!(read[3].line, 5);
+        // a quote never closed: the rows after it are read with quoting again
+        let read = records("a,b,c\n\"open,x\nx,\"\",y");
+        assert!(read[1].unterminated);
+        assert_eq!(read[2].cells, ["x", "", "y"]);
+        assert_eq!(read[2].line, 3);
     }
 }
