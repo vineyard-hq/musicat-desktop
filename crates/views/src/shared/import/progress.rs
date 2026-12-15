@@ -8,7 +8,7 @@ use music::ItemId;
 use state::{ImportProgress, Musicat};
 use ui::{ActiveTheme as _, ArrowRing, Button, Text};
 
-/// The quiet line an importing playlist carries, "Importing · 120 of 250", with Stop import.
+/// The quiet line an importing playlist carries, "Importing · 120 of 250 songs added", with Stop import.
 /// It draws nothing while no import fills `playlist`.
 #[derive(IntoElement)]
 pub(crate) struct ImportLine {

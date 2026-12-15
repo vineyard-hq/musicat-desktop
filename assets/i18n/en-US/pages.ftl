@@ -364,7 +364,7 @@ releases-offline = Reconnect to finish loading new releases.
 releases-incomplete = Some artists' releases could not be loaded.
 
 # playlist import progress
-playlist-importing = Importing · { $count } of { $total }
+playlist-importing = Importing · { $count } of { $total } songs added
 playlist-importing-reading = Importing · reading the list
 playlist-importing-paused = Import paused · trying again soon
 playlist-import-stop = Stop import

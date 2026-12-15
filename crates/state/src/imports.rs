@@ -2289,7 +2289,7 @@ fn ended_toast(job: &Job) -> Toast {
             .number("unreadable", expected.saturating_sub(read) as usize)
             .number("full", counts.full as usize)
             .note("toast-import-unreadable-note"),
-        (_, Completeness::Partial { read, expected, .. }) => {
+        (_, Completeness::Partial { expected, .. }) => {
             let full = counts.full > 0;
             let toast = Toast::new(outcome, "toast-import-partial")
                 .number("full", counts.full as usize)
@@ -2311,7 +2311,8 @@ fn ended_toast(job: &Job) -> Toast {
                         .number("total", total as usize)
                         .note(note)
                 }
-                None => toast.count(read as usize).note(match full {
+                // with no length to tell, the count is still of songs added, never of rows read
+                None => toast.count(added as usize).note(match full {
                     true => "toast-import-partial-full-cut",
                     false => "toast-import-partial-cut",
                 }),
@@ -2682,11 +2683,12 @@ mod tests {
     fn a_read_cut_short_with_no_stated_length_is_reported_partial() {
         let mut cut = job(1, "one");
         cut.phase = Phase::Done;
+        cut.counts.written = 180;
         cut.completeness =
             plan::completeness(None, 200, Some(music::import::Shortfall::PageFailed));
         let toast = ended_toast(&cut);
         assert_eq!(toast.key.as_ref(), "toast-import-partial");
-        assert_eq!(toast.count, Some(200));
+        assert_eq!(toast.count, Some(180));
         assert_eq!(
             toast.note.as_ref().map(|note| note.as_ref()),
             Some("toast-import-partial-cut")

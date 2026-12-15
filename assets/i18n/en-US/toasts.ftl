@@ -326,21 +326,21 @@ toast-import-partial-repeats-note = { $count } of { $total } songs added · { $r
    *[other] { $repeats } repeats kept once
 }
 toast-import-unreadable-note = { $count } of { $total } songs added · { $unreadable ->
-    [one] 1 row couldn't be brought over
-   *[other] { $unreadable } rows couldn't be brought over
+    [one] 1 row couldn't be read
+   *[other] { $unreadable } rows couldn't be read
 }
 toast-import-partial-cut = { $count ->
-    [one] Only the first song could be read
-   *[other] Only the first { $count } songs could be read
-}
+    [one] 1 song added
+   *[other] { $count } songs added
+} · Musicat reached only part of the list
 toast-import-partial-full-note = { $count } of { $total } songs added · { $full ->
     [one] 1 didn't fit
    *[other] { $full } didn't fit
 }
 toast-import-partial-full-cut = { $count ->
-    [one] Only the first song could be read
-   *[other] Only the first { $count } songs could be read
-}. { $full ->
+    [one] 1 song added
+   *[other] { $count } songs added
+} · Musicat reached only part of the list. { $full ->
     [one] 1 song didn't fit. Make room, then add it under Not added yet
    *[other] { $full } songs didn't fit. Make room, then add them under Not added yet
 }
