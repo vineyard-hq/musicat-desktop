@@ -1204,6 +1204,10 @@ async fn dispatch<F: Fetch>(
                     if !same_active(current.as_ref(), before.as_ref()) {
                         sought = None;
                         unloaded = current.is_some();
+                        // a segue still fetching was asked for behind the track that ended
+                        if unloaded && let Some(pending) = preloading.as_mut() {
+                            pending.segue = false;
+                        }
                     }
                     if crossed.is_some() {
                         // a pause that came after the seek starts the next track paused
@@ -1554,6 +1558,7 @@ async fn dispatch<F: Fetch>(
                     continue;
                 }
                 if segue
+                    && !unloaded
                     && let Some(current_active) = current.as_ref()
                 {
                     let active = Active {

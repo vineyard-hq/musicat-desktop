@@ -4104,23 +4104,9 @@ impl Playback {
     /// Leaves `ids` out of what is still to come, keeping the current track and what already
     /// played. A track the engine lined up to join gaplessly is taken back, so it never starts.
     pub(crate) fn leave_out(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
-        let next_left = self
-            .queue
-            .read(cx)
-            .upcoming()
-            .next()
-            .and_then(|track| track.id.as_ref())
-            .is_some_and(|id| ids.contains(id));
         self.queue
             .update(cx, |queue, cx| queue.remove_upcoming(ids, cx));
-        if next_left
-            || self
-                .preloaded
-                .as_ref()
-                .is_some_and(|held| ids.contains(&held.id))
-        {
-            self.unline();
-        }
+        self.reline(cx);
     }
 
     /// Recheck the preference on arrival, including for a page requested before a toggle.
@@ -4423,20 +4409,8 @@ impl Playback {
         if *owner != self.current_owner {
             return;
         }
-        let next_shielded = self
-            .queue
-            .read(cx)
-            .upcoming()
-            .next()
-            .and_then(|track| track.id.as_ref())
-            .is_some_and(|id| ids.contains(id));
-        let lined_up = self
-            .preloaded
-            .as_ref()
-            .is_some_and(|held| ids.contains(&held.id));
-        if next_shielded || lined_up {
-            self.unline();
-        }
+        // a shielded track no longer follows, so the engine lets go of it if it lined it up
+        self.reline(cx);
     }
 
     /// Releases `checked` from the pending deletion shield for `owner` and removes confirmed
@@ -4598,25 +4572,12 @@ impl Playback {
     /// Removes `ids` from the queue. When the current track goes, the next one takes its place,
     /// playing only if the removed one was meant to be.
     pub fn remove_from_queue(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
-        let next_left = self
-            .queue
-            .read(cx)
-            .upcoming()
-            .next()
-            .and_then(|track| track.id.as_ref())
-            .is_some_and(|id| ids.contains(id));
         let current_removed = self
             .queue
             .update(cx, |queue, cx| queue.remove_tracks(ids, cx));
         if !current_removed {
             // a removed track the engine lined up to join gaplessly is taken back, so it never starts
-            let lined_up = self
-                .preloaded
-                .as_ref()
-                .is_some_and(|held| ids.contains(&held.id));
-            if next_left || lined_up {
-                self.unline();
-            }
+            self.reline(cx);
             return;
         }
         let paused = self.intent == Intent::Pause;
@@ -4680,8 +4641,7 @@ impl Playback {
             Repeat::One => None,
             // the end of the queue wraps to its first playable song, which `advance` rewinds to
             Repeat::All if queue.ahead() == 0 => queue
-                .past()
-                .chain(queue.current())
+                .rewind_tracks()
                 .find(|track| track.playable)
                 .filter(|track| !self.is_track_pending(track)),
             _ if has_pending => queue
@@ -5169,14 +5129,6 @@ impl Playback {
                 self.fetch = None;
             }
             self.queue.update(cx, |queue, cx| queue.finish(cx));
-            // A listener who took the next track out just as the last one ended can be too late
-            // for its engine, which then joined it. Nothing plays as far as the app knows, so no
-            // engine goes on sounding.
-            for lane in [Lane::Account, Lane::Local, Lane::Outside] {
-                if let Some(engine) = self.engine_of(lane) {
-                    engine.stop();
-                }
-            }
             cx.notify();
         }
     }
@@ -7000,7 +6952,8 @@ impl Playback {
         self.task = None;
         self.engine = None;
         self.preloaded = None;
-        self.lined = None;
+        // a file playing on through the reconnect keeps what its own engine lined up
+        self.lined.take_if(|id| Lane::of(id) == Lane::Account);
         self.blocked_until = None;
         // a file or an outside song playing now goes on as it was; only the account's own moves
         let ours = self.on_account();
@@ -7332,6 +7285,7 @@ impl Playback {
                 self.load_after(&station, Start::Retry, cx);
             }
             BackendEvent::Ended { .. } => {
+                let lined = self.lined.is_some();
                 let ended = self.track.take();
                 self.ends += 1;
                 self.state = PlaybackState::Idle;
@@ -7341,7 +7295,19 @@ impl Playback {
                 cx.emit(PlaybackEvent::EndedPlayback);
                 match self.sleep == Some(Sleep::EndOfTrack) {
                     true => self.doze(cx),
-                    false => self.advance(ended, cx),
+                    false => {
+                        self.advance(ended, cx);
+                        // An unline sent as the track ended can come too late for its engine,
+                        // which then joined the track taken out. With no lineup standing and no
+                        // load taking over, nothing may sound while the app waits for what comes
+                        // next, such as a station's next page, or finds that nothing does.
+                        if !lined
+                            && self.track.is_none()
+                            && let Some(engine) = self.engine_of(lane)
+                        {
+                            engine.stop();
+                        }
+                    }
                 }
             }
             BackendEvent::SteppedBack { .. } => {
