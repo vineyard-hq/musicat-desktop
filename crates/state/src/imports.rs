@@ -2977,8 +2977,9 @@ fn stays(job: &Job) -> bool {
 }
 
 /// Logs each row of a finished or stopped job that did not go into its playlist, with why, so a
-/// playlist shorter than its list can be explained from the log alone. The lines are at info,
-/// which the log file keeps for `state::imports`.
+/// playlist shorter than its list can be explained from the log alone. The row and the reason
+/// are at info, which the log file keeps for `state::imports`; the song's title and artist only
+/// at debug, so a log attached to a report names no songs unless asked to.
 fn log_left_out(job: &Job, entries: &[Entry]) {
     for entry in entries.iter().filter(|entry| !entry.written) {
         let why = match entry.outcome {
@@ -2995,7 +2996,12 @@ fn log_left_out(job: &Job, entries: &[Entry]) {
             EntryOutcome::Confident | EntryOutcome::Earlier => continue,
         };
         log::info!(
-            "imports: {} left out row {} \"{}\" by {}: {why}",
+            "imports: {} left out row {}: {why}",
+            job.id,
+            entry.position + 1
+        );
+        log::debug!(
+            "imports: {} row {} was \"{}\" by {}",
             job.id,
             entry.position + 1,
             entry.original.title,
