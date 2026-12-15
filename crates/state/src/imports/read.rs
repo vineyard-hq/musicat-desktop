@@ -275,8 +275,8 @@ pub(super) async fn retrieve(
                     (Some(1), vec![track], None)
                 }
                 ListKind::Album => {
-                    let album = guest.album(&named.id).await.map_err(retrieve_error)?;
-                    (stated(album.album.track_count), album.tracks, None)
+                    let (expected, tracks) = soundcloud_album(guest.as_ref(), &named.id).await?;
+                    (expected, tracks, None)
                 }
                 ListKind::Playlist | ListKind::Likes => {
                     let list = guest
@@ -321,6 +321,24 @@ pub(super) async fn retrieve(
         entries,
         short,
     })
+}
+
+/// A SoundCloud album read whole for an import, as a set is: every row in its place, one the
+/// service will not play kept unplayable for review, and the count the service states. The
+/// album's own page leaves such rows out and counts only those it keeps, which would read an
+/// album with a song it cannot play as whole without that song. A row that names no album of
+/// its own is named after the album, as the album's page names it.
+async fn soundcloud_album(
+    guest: &dyn GuestCatalog,
+    id: &str,
+) -> Result<(Option<u32>, Vec<Track>), RetrieveError> {
+    let list = guest.whole_playlist(id).await.map_err(retrieve_error)?;
+    let name = list.playlist.name;
+    let mut tracks = list.tracks;
+    for track in tracks.iter_mut().filter(|track| track.album.is_empty()) {
+        track.album = name.as_str().into();
+    }
+    Ok((stated(list.playlist.track_count), tracks))
 }
 
 /// A YouTube list read page by page until its continuation runs out. A page that keeps failing
@@ -755,6 +773,85 @@ mod tests {
         );
         let spotify: Arc<dyn Source> = Arc::new(Silent(SourceKind::Spotify));
         assert_eq!(problem_of(artist, &[spotify]), Some(Problem::Unrecognised));
+    }
+
+    /// A public catalogue whose album page leaves out the row it cannot play, as SoundCloud's
+    /// does, while its whole read keeps it.
+    struct Album;
+
+    #[async_trait]
+    impl GuestCatalog for Album {
+        fn service(&self) -> &'static str {
+            "soundcloud"
+        }
+        fn playback(&self) -> Arc<dyn music::PlaybackFactory> {
+            unimplemented!()
+        }
+        fn share_url(&self, _kind: music::MediaKind, _id: &str) -> Option<String> {
+            None
+        }
+        async fn search(&self, _query: &str) -> music::Found {
+            unimplemented!()
+        }
+        async fn search_tracks(&self, _query: &str) -> anyhow::Result<Vec<Track>> {
+            unimplemented!()
+        }
+        async fn track(&self, _id: &str) -> anyhow::Result<Track> {
+            unimplemented!()
+        }
+        async fn artist(&self, _id: &str) -> anyhow::Result<music::Artist> {
+            unimplemented!()
+        }
+        async fn artist_tracks(&self, _id: &str) -> anyhow::Result<Vec<Track>> {
+            unimplemented!()
+        }
+        async fn album(&self, _id: &str) -> anyhow::Result<music::AlbumDetail> {
+            let tracks = vec![song("A", true), song("C", true)];
+            Ok(music::AlbumDetail {
+                album: music::Album {
+                    track_count: 2,
+                    ..music::Album::default()
+                },
+                tracks,
+                release_at: None,
+            })
+        }
+        async fn playlist(&self, _id: &str) -> anyhow::Result<music::PlaylistDetail> {
+            unimplemented!()
+        }
+        async fn related(&self, _id: &str) -> anyhow::Result<Vec<Track>> {
+            unimplemented!()
+        }
+        async fn whole_playlist(&self, _id: &str) -> anyhow::Result<music::PlaylistDetail> {
+            Ok(music::PlaylistDetail {
+                playlist: music::Playlist {
+                    name: "Debut".to_owned(),
+                    track_count: 3,
+                    ..music::Playlist::default()
+                },
+                tracks: vec![song("A", true), song("B", false), song("C", true)],
+                continuation: None,
+            })
+        }
+    }
+
+    fn song(name: &str, playable: bool) -> Track {
+        Track {
+            name: name.into(),
+            playable,
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn a_soundcloud_album_keeps_the_song_it_cannot_play_for_review() {
+        let (expected, tracks) =
+            futures::executor::block_on(soundcloud_album(&Album, "123")).unwrap();
+        assert_eq!(expected, Some(3));
+        let names: Vec<&str> = tracks.iter().map(|track| track.name.as_ref()).collect();
+        assert_eq!(names, ["A", "B", "C"]);
+        assert!(!tracks[1].playable);
+        assert!(tracks.iter().all(|track| track.album.as_ref() == "Debut"));
     }
 
     #[test]
