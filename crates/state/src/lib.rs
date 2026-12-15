@@ -78,7 +78,8 @@ pub use history::{History, HistoryKey, HistoryState};
 pub use home::Home;
 pub use imports::{
     FileFacts as ImportFile, FileFormat as ImportFileFormat, Found, Imports,
-    Problem as ImportProblem, Progress as ImportProgress, Recognition, Start as ImportStart,
+    Problem as ImportProblem, Progress as ImportProgress, Recognition, ReviewKey, Searched,
+    Start as ImportStart, Unresolved,
 };
 pub use library::{
     Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem,

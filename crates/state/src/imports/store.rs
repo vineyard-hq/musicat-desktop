@@ -10,6 +10,7 @@ use music::{Track, TrackId};
 use rusqlite::{OptionalExtension as _, params};
 use storage::Database;
 
+use super::review::Decision;
 use super::{Entry, EntryOutcome, Failure, Job, Phase};
 
 /// The phases a job is still under way in, as stored.
@@ -346,6 +347,111 @@ pub(super) fn written_before(
         .collect())
 }
 
+/// The latest import of `scope` into `playlist` that made it, with its source, as long as it is
+/// over, or `None` while it runs or when there is none. Its entries are read with [`entries`].
+pub(super) fn latest(
+    database: &Database,
+    scope: &str,
+    playlist: &str,
+) -> Result<Option<(String, SourceRef)>> {
+    let connection = database.open()?;
+    let latest = connection
+        .query_row(
+            "SELECT id, source, phase FROM import_jobs
+             WHERE scope = ?1 AND playlist_id = ?2 AND created = 1
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            params![scope, playlist],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, source, phase)) = latest else {
+        return Ok(None);
+    };
+    if !matches!(
+        Phase::read(&phase),
+        Some(Phase::Done | Phase::NeedsAttention | Phase::Stopped)
+    ) {
+        return Ok(None);
+    }
+    let source: SourceRef =
+        serde_json::from_str(&source).context("cannot read an import source")?;
+    Ok(Some((id, source)))
+}
+
+/// Saves what the listener chose for `entry` of `job` together with the decisions it teaches
+/// the matcher, in one transaction, so the entry and what is remembered of it never disagree.
+/// Each decision is kept under every key of the recording, replacing an earlier one for the same
+/// song.
+pub(super) fn resolve(
+    database: &Database,
+    scope: &str,
+    job: &str,
+    entry: &Entry,
+    decisions: &[Decision],
+) -> Result<()> {
+    let mut connection = database.open()?;
+    let transaction = connection.transaction()?;
+    write_entries(&transaction, job, std::slice::from_ref(entry))?;
+    let keys = entry.original.keys();
+    for decision in decisions {
+        let Some(id) = decision.candidate.track.id.as_ref() else {
+            continue;
+        };
+        let track = serde_json::to_string(&decision.candidate).context("cannot write a pick")?;
+        let verdict = match decision.confirmed {
+            true => CONFIRMED,
+            false => 0,
+        };
+        for key in &keys {
+            transaction.execute(
+                "INSERT INTO import_decisions (scope, source_key, track_id, verdict, track,
+                     decided_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (scope, source_key, track_id) DO UPDATE SET
+                     verdict = excluded.verdict, track = excluded.track,
+                     decided_at = excluded.decided_at",
+                params![
+                    scope,
+                    key.write(),
+                    id.to_string(),
+                    verdict,
+                    track,
+                    super::now()
+                ],
+            )?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// The recordings the listener skipped in imports into `playlist` other than `job`, so an
+/// update of the same list leaves them out again.
+pub(super) fn skipped_before(
+    database: &Database,
+    playlist: &str,
+    job: &str,
+) -> Result<Vec<SourceRecording>> {
+    let connection = database.open()?;
+    let mut statement = connection.prepare(
+        "SELECT entries.original FROM import_entries entries
+         JOIN import_jobs jobs ON jobs.id = entries.job
+         WHERE jobs.playlist_id = ?1 AND jobs.id != ?2 AND entries.outcome = '\"skipped\"'",
+    )?;
+    let originals = statement
+        .query_map(params![playlist, job], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(originals
+        .iter()
+        .filter_map(|original| serde_json::from_str(original).ok())
+        .collect())
+}
+
 /// Removes every import of `scope`: its jobs, their entries and alternatives, and the decisions
 /// remembered for it.
 pub(super) fn forget(database: &Database, scope: &str) -> Result<()> {
@@ -613,6 +719,74 @@ mod tests {
         assert_eq!(read[1].outcome, EntryOutcome::Pending);
         assert!(read[1].alternatives.is_empty() && read[1].doubts.is_empty());
         assert!(read[0].written);
+    }
+
+    #[test]
+    fn a_review_choice_is_written_with_what_it_teaches_and_a_skip_is_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        save_job(&database, SCOPE, &job("a", Phase::NeedsAttention, true)).unwrap();
+        let mut source = SourceRecording::new(1, "Song");
+        source.id = Some(music::import::RecordingId::new(SourceKind::Spotify, "s1"));
+        let mut doubted = entry(1, "best", false);
+        doubted.original = source.clone();
+        doubted.outcome = EntryOutcome::Ambiguous;
+        let mut skipped = entry(2, "other", false);
+        skipped.outcome = EntryOutcome::Skipped;
+        replace_entries(
+            &database,
+            "a",
+            &[entry(0, "one", true), doubted.clone(), skipped],
+        )
+        .unwrap();
+        assert_eq!(
+            latest(&database, SCOPE, "playlist-of-a")
+                .unwrap()
+                .unwrap()
+                .0,
+            "a"
+        );
+        // an import still under way offers nothing to review
+        let mut running = job("b", Phase::Matching, true);
+        running.playlist = "playlist-of-a".to_owned();
+        running.started_at = 2;
+        save_job(&database, SCOPE, &running).unwrap();
+        assert!(latest(&database, SCOPE, "playlist-of-a").unwrap().is_none());
+
+        let candidate = |id: &str| {
+            Candidate::song(Track {
+                id: Some(TrackId::Provider(id.to_owned())),
+                ..Track::default()
+            })
+        };
+        let (best, chosen) = (candidate("best"), candidate("chosen"));
+        let mut resolved = doubted;
+        resolved.outcome = EntryOutcome::Confident;
+        resolved.pick = Some(chosen.track.clone());
+        resolved.written = true;
+        resolve(
+            &database,
+            SCOPE,
+            "a",
+            &resolved,
+            &super::super::review::decisions(Some(&best), &chosen),
+        )
+        .unwrap();
+        let read = entries(&database, "a").unwrap();
+        assert!(read[1].written);
+        assert_eq!(read[1].outcome, EntryOutcome::Confident);
+        let remembered = memory(&database, SCOPE).unwrap();
+        assert_eq!(remembered.confirmed(&source), Some(&chosen));
+        assert!(remembered.rejects(&source, &TrackId::Provider("best".to_owned())));
+
+        let again = skipped_before(&database, "playlist-of-a", "update").unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].position, 2);
+        assert!(
+            skipped_before(&database, "playlist-of-a", "a")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

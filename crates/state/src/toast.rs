@@ -198,6 +198,15 @@ impl Toast {
         self
     }
 
+    /// Adds a quiet button beside the action that opens the target's page, such as Open
+    /// playlist beside Review.
+    pub fn open_beside(mut self, key: impl Into<SharedString>, target: Target) -> Self {
+        let mut cancel = ToastAction::new(key, |_| {});
+        cancel.target = Some(target);
+        self.cancel = Some(cancel);
+        self
+    }
+
     /// Adds a button that runs `run` and then opens the target's page.
     pub fn lead(
         mut self,

@@ -6,6 +6,7 @@
 
 mod file;
 mod read;
+mod review;
 mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,7 @@ use crate::{
 pub use file::{FileFacts, FileFormat};
 pub use read::Problem;
 use read::Reach;
+pub use review::{ReviewKey, Searched, Unresolved};
 
 /// How many times in a row a job may fail for a reason other than a lost connection before it
 /// gives up.
@@ -146,6 +148,8 @@ enum EntryOutcome {
     Unresolved,
     /// The account would not take the song.
     Refused,
+    /// The listener left it out on review. An update of the same list leaves it out again.
+    Skipped,
 }
 
 /// One entry of a job: the recording as the source gave it, what became of it, the song chosen
@@ -178,6 +182,7 @@ struct Counts {
     repeats: u32,
     refused: u32,
     unresolved: u32,
+    skipped: u32,
 }
 
 /// One import into one playlist.
@@ -259,6 +264,8 @@ pub struct Imports {
     run_task: Option<Task<()>>,
     retry_task: Option<Task<()>>,
     revisit_task: Option<Task<()>>,
+    /// The songs a playlist's page offers for review, and the choices being applied to them.
+    review: review::Review,
 }
 
 impl Imports {
@@ -300,6 +307,7 @@ impl Imports {
             run_task: None,
             retry_task: None,
             revisit_task: None,
+            review: review::Review::default(),
         };
         imports.load(cx);
         imports
@@ -785,6 +793,7 @@ impl Imports {
         self.run_task = None;
         self.retry_task = None;
         self.revisit_task = None;
+        self.review = review::Review::default();
         cx.notify();
     }
 
@@ -880,10 +889,12 @@ impl Imports {
             }
             // a second look at songs left for the listener changes the playlist quietly
             if !job.revisit || job.phase == Phase::Failed {
-                Toasts::post(ended_toast(&job), cx);
+                let toast = self.offer_review(ended_toast(&job), &job, cx);
+                Toasts::post(toast, cx);
             }
             if job.created {
                 self.changed(&job.playlist, false, cx);
+                self.review_again(&job.playlist, cx);
             }
         }
         self.run(cx);
@@ -1005,6 +1016,7 @@ impl Counts {
                 EntryOutcome::Repeat { .. } => counts.repeats += 1,
                 EntryOutcome::Refused => counts.refused += 1,
                 EntryOutcome::Ambiguous | EntryOutcome::Unresolved => counts.unresolved += 1,
+                EntryOutcome::Skipped => counts.skipped += 1,
                 EntryOutcome::Pending => {}
             }
             counts.written += u32::from(entry.written);
@@ -1065,6 +1077,7 @@ async fn carry(
     };
     let mut writer = Writer::new();
     if job.phase == Phase::Matching {
+        review::keep_skips(job, run, &mut entries).await?;
         if matching(job, run, &mut entries, &mut writer, this, cx).await? {
             return stopped(job, run, &entries, this, cx).await;
         }
@@ -1674,7 +1687,7 @@ async fn save_entries(run: &Run, job: &Job, entries: &[Entry]) -> std::result::R
 /// The toast that says how a job ended.
 fn ended_toast(job: &Job) -> Toast {
     let counts = job.counts;
-    let songs = counts.entries - counts.repeats;
+    let songs = counts.entries - counts.repeats - counts.skipped;
     let toast = match (job.phase, job.completeness) {
         (Phase::Failed, _) => {
             let toast = Toast::new(Outcome::Failed, "toast-import-failed").name(job.name.clone());
@@ -1794,6 +1807,7 @@ mod tests {
                 repeats: 1,
                 refused: 1,
                 unresolved: 0,
+                skipped: 0,
             }
         );
     }
