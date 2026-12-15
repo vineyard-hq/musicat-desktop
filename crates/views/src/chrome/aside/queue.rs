@@ -777,10 +777,12 @@ impl Render for QueuePanel {
             self.dragged_queue = None;
         }
 
-        if self.past_len != sections.past {
-            self.past_len = sections.past;
+        // Only a song moving into the history pins the playing row again, so removing a played
+        // song keeps the queue where the listener scrolled it.
+        if sections.past > self.past_len {
             self.anchor = true;
         }
+        self.past_len = sections.past;
         let queue_track = listing
             .track(QueuePosition::Current, cx)
             .and_then(|track| track.id);
