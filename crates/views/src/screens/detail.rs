@@ -1,8 +1,8 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Hsla, Pixels, Point, Render, ScrollHandle,
-    SharedString, Task, WeakEntity, Window, div,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable as _, Hsla,
+    Pixels, Point, Render, ScrollHandle, SharedString, Task, WeakEntity, Window, div,
 };
 
 use i18n::t;
@@ -147,6 +147,11 @@ pub(crate) struct DetailView {
     popovers: Popovers,
     sliders: Sliders,
     me: WeakEntity<Self>,
+    /// Followed over the import review, so the focus returns to the song list when the review's
+    /// last song is accepted or skipped and the section goes away.
+    review_focus: FocusHandle,
+    /// Whether the review held the focus when the page last drew.
+    review_held: bool,
 }
 
 impl DetailView {
@@ -382,6 +387,8 @@ impl DetailView {
             popovers: Popovers::default(),
             sliders: Sliders::default(),
             me: me.downgrade(),
+            review_focus: cx.focus_handle(),
+            review_held: false,
         };
         view.restore_filters(cx);
         view
@@ -1063,6 +1070,15 @@ impl Render for DetailView {
         if let Some(id) = &review {
             self.reveal(id, review_place, window, cx);
         }
+        // the section's last song was accepted or skipped from the keyboard: carry on in the list
+        let held = review.is_some() && self.review_focus.contains_focused(window, cx);
+        if self.review_held && review.is_none() {
+            let list = self.table.read(cx).focus_handle(cx);
+            window.on_next_frame(move |window, cx| window.focus(&list, cx));
+        }
+        self.review_held = held;
+        let exit = self.table.read(cx).focus_handle(cx);
+        let bar = self.scrollbar.clone();
 
         div()
             .relative()
@@ -1078,9 +1094,16 @@ impl Render for DetailView {
                     // table stay where they are
                     .child(div().when_some(review, |this, id| {
                         this.key_context(input::REVIEW_CONTEXT)
+                            .track_focus(&self.review_focus)
                             .px(inset)
                             .pt_10()
-                            .child(PlaylistReview::new("import-review", id))
+                            .child(
+                                PlaylistReview::new("import-review", id)
+                                    .exit(exit)
+                                    .on_reveal(move |area, window, cx| {
+                                        keep_in_view(&bar, area, window, cx)
+                                    }),
+                            )
                     }))
                     .children(self.notices(cx))
                     .child(
@@ -1256,4 +1279,26 @@ fn leave_playlist(id: &ItemId, cx: &mut App) {
             cx,
         ),
     }
+}
+
+/// Scrolls the page so `area`, in window coordinates, stands between the song list's sticky
+/// header and the player bar, its top first when it is taller than the room. A page that got
+/// shorter, as when a review's Find another closes, is settled back within its reach.
+fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let (head, foot) = (cx.theme().metrics.header, Chrome::bottom(cx));
+    bar.update(cx, |bar, _| {
+        let scroll = bar.scroll().clone();
+        let view = scroll.bounds();
+        let (top, bottom) = (view.top() + head, view.bottom() - foot);
+        let shift = match (area.top() < top, area.bottom() > bottom) {
+            (true, _) => area.top() - top,
+            (false, true) => (area.bottom() - bottom).min(area.top() - top),
+            (false, false) => Pixels::ZERO,
+        };
+        let scrolled = -scroll.offset().y;
+        let goal = (scrolled + shift).min(scroll.max_offset().y).max(Pixels::ZERO);
+        if goal != scrolled {
+            bar.aim(-goal, window);
+        }
+    });
 }

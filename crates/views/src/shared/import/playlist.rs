@@ -5,14 +5,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{App, Div, ElementId, Entity, StyleRefinement, Window, div};
+use gpui::{App, Bounds, Div, ElementId, Entity, FocusHandle, Pixels, StyleRefinement, Window, div};
 use logic::matching::Candidate as Found;
 use music::import::SourceRecording;
 use music::{ItemId, Track, TrackId};
 use state::{Imports, Musicat, Playback, ReviewKey, Searched, Unresolved};
 
 use super::doubt::Doubt;
-use super::entry::{Candidate, EntryId, ReviewEntry, ReviewHandlers, Search, Song};
+use super::entry::{Candidate, EntryId, Reveal, ReviewEntry, ReviewHandlers, Search, Song};
 use super::section::ImportReview;
 use crate::shared::tracks::playback_status;
 
@@ -25,6 +25,8 @@ pub(crate) struct PlaylistReview {
     id: ElementId,
     base: Div,
     playlist: ItemId,
+    exit: Option<FocusHandle>,
+    reveal: Option<Reveal>,
 }
 
 impl PlaylistReview {
@@ -33,7 +35,24 @@ impl PlaylistReview {
             id: id.into(),
             base: div(),
             playlist,
+            exit: None,
+            reveal: None,
         }
+    }
+
+    /// Where Tab goes past the section's last control, such as the page's song list.
+    pub(crate) fn exit(mut self, exit: FocusHandle) -> Self {
+        self.exit = Some(exit);
+        self
+    }
+
+    /// How the page scrolls a part of the section into view, by its bounds in the window.
+    pub(crate) fn on_reveal(
+        mut self,
+        handler: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.reveal = Some(Rc::new(handler));
+        self
     }
 
     /// Whether the section has songs to show for `playlist`, which a page asks before it brings
@@ -59,6 +78,8 @@ impl RenderOnce for PlaylistReview {
             id,
             mut base,
             playlist,
+            exit,
+            reveal,
         } = self;
         let overrides = std::mem::take(base.style());
         let musicat = Musicat::global(cx);
@@ -77,11 +98,14 @@ impl RenderOnce for PlaylistReview {
 
         let mut section = base
             .when(!entries.is_empty(), |this| {
+                let mut handlers = handlers(&imports, &playback, &playlist, keys);
+                handlers.reveal = reveal;
                 this.child(
                     ImportReview::new(id, Rc::new(entries))
                         .retrying(retrying)
                         .choosing(choosing)
-                        .handlers(handlers(&imports, &playback, &playlist, keys)),
+                        .when_some(exit, ImportReview::exit)
+                        .handlers(handlers),
                 )
             })
             .min_w_0();
@@ -164,6 +188,10 @@ fn review_entry(entry: &Unresolved, previewing: Option<&TrackId>) -> ReviewEntry
         source: entry.source(),
         original: original(entry.original()),
         proposal: entry.proposal().as_ref().and_then(candidate),
+        // GAP(state): a song the import matched but could not add (gone from the service,
+        // refused by the playlist, or left out of a full one) shows why once `Unresolved` says
+        // so, such as `entry.left_out() -> Option<LeftOut>` mapped to `Doubt::Unavailable`,
+        // `Doubt::Refused` and `Doubt::Full`. Until then only the matcher's doubts show.
         doubt: Doubt::shown(entry.doubts()),
         alternatives: entry.others().iter().filter_map(candidate).collect(),
         search: match entry.search() {

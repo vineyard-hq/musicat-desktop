@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{App, SharedString, Window};
+use gpui::{App, Bounds, Pixels, SharedString, Window};
 use i18n::t;
 use music::TrackId;
 use music::import::SourceKind;
@@ -21,6 +21,9 @@ type Ask = Rc<dyn Fn(EntryId, &str, &mut Window, &mut App)>;
 type Listen = Rc<dyn Fn(&TrackId, &mut Window, &mut App)>;
 /// What Try again calls for the whole section.
 type Again = Rc<dyn Fn(&mut Window, &mut App)>;
+/// What a part of the section calls with its bounds in the window, so the page scrolls them into
+/// view.
+pub(super) type Reveal = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
 
 /// Which entry of an import a row stands for. It stays the same across frames and while other
 /// entries come and go, so the row keeps its open search and its place for screen readers.
@@ -92,6 +95,7 @@ pub struct ReviewHandlers {
     pub(super) skip: Option<Act>,
     pub(super) preview: Option<Listen>,
     pub(super) retry: Option<Again>,
+    pub(super) reveal: Option<Reveal>,
 }
 
 impl EntryId {
@@ -175,6 +179,17 @@ impl ReviewHandlers {
     /// Try again, under the section's heading: look for every song of the section once more.
     pub fn on_retry(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.retry = Some(Rc::new(handler));
+        self
+    }
+
+    /// Scrolls the page so the bounds a part of the section gives, in window coordinates, are
+    /// in view: the part the keyboard focus moved into, Find another as it opens, and the row
+    /// whose Find another closed, which also settles a page that got shorter.
+    pub fn on_reveal(
+        mut self,
+        handler: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.reveal = Some(Rc::new(handler));
         self
     }
 

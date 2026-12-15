@@ -11,6 +11,7 @@ mod entry;
 mod find;
 mod playlist;
 mod progress;
+mod reveal;
 mod row;
 mod section;
 

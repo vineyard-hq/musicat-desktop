@@ -9,22 +9,25 @@ use gpui::prelude::*;
 use gpui::{App, Div, ElementId, Focusable as _, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use ui::{
-    ActiveTheme as _, Button, Dismiss, FORM_CONTEXT, Input, Label, NextField, PreviousField,
-    Spinner, Submit, Text, single_line,
+    ActiveTheme as _, Button, Dismiss, FORM_CONTEXT, InfoCard, Input, Label, NextField,
+    PreviousField, Spinner, Submit, Text, single_line,
 };
 
 use super::candidate::CandidateLine;
 use super::entry::{Candidate, ReviewEntry, ReviewHandlers, Search};
+use super::reveal::KeepsInView as _;
 
-/// The most alternatives the matcher kept that a row lists before any search.
+/// The most songs the part lists at once, of the matcher's or of a search.
 const SHOWN: usize = 5;
 
 /// What closing the part calls, as Escape does.
 type Close = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// The open Find another of one entry: up to five ranked alternatives and then any search
-/// results, each with a preview button and Use this, and a search field that starts from the
-/// original's title and artists. Escape anywhere inside closes it.
+/// The open Find another of one entry, framed as a quiet surface across the row: a search field
+/// that starts from the original's title and artists, then up to five songs, the matcher's
+/// ranked alternatives or, once a search answers, its results in their place, each with a
+/// preview button and Use. The field takes the focus as it opens. Escape anywhere inside closes
+/// it.
 #[derive(IntoElement)]
 pub struct FindAnother {
     id: ElementId,
@@ -103,34 +106,42 @@ impl RenderOnce for FindAnother {
         };
         let submit = ask.clone();
 
-        let mut picks: Vec<Candidate> = entry.alternatives.iter().take(SHOWN).cloned().collect();
-        if let Search::Found(found) = &entry.search {
-            for candidate in found {
-                if picks.iter().all(|pick| pick.track != candidate.track) {
-                    picks.push(candidate.clone());
-                }
-            }
-        }
+        // a search's answer takes the place of what the matcher kept, a few at a time
+        let (picks, eyebrow): (Vec<Candidate>, SharedString) = match &entry.search {
+            Search::Found(found) if !found.is_empty() => (
+                found.iter().take(SHOWN).cloned().collect(),
+                t!("import-review-results"),
+            ),
+            _ => (
+                entry.alternatives.iter().take(SHOWN).cloned().collect(),
+                match entry.proposal.is_some() {
+                    true => t!("import-review-others"),
+                    false => t!("import-review-possible"),
+                },
+            ),
+        };
         let total = picks.len();
+        let list_id = Arc::new(named("list"));
         let rows = picks.into_iter().enumerate().map(|(place, candidate)| {
             let name = candidate.song.spoken();
             let track = candidate.track.clone();
             let choose = handlers.use_alternative.clone();
             let entry_id = entry.id;
+            let item = ElementId::NamedChild(list_id.clone(), candidate.track.to_string().into());
+            let line = ElementId::NamedChild(Arc::new(item.clone()), "song".into());
+            let use_id = ElementId::NamedChild(Arc::new(item.clone()), "use".into());
             div()
-                .id(ElementId::Name(SharedString::from(
-                    candidate.track.to_string(),
-                )))
+                .id(item)
                 .role(Role::ListItem)
                 .aria_label(name.clone())
                 .aria_position_in_set(place + 1)
                 .aria_size_of_set(total)
                 .child(
-                    CandidateLine::new("import-alternative", candidate)
+                    CandidateLine::new(line, candidate)
                         .preview(handlers.preview.clone())
                         .disabled(entry.busy)
                         .action(
-                            Button::new("import-use")
+                            Button::new(use_id)
                                 .outline()
                                 .small()
                                 .reachable()
@@ -150,16 +161,12 @@ impl RenderOnce for FindAnother {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(
-                    Label::new(t!("import-review-others"))
-                        .eyebrow()
-                        .px(theme.metrics.pad),
-                )
+                .child(Label::new(eyebrow.clone()).eyebrow().px(theme.metrics.pad))
                 .child(
                     div()
                         .id(named("list"))
                         .role(Role::List)
-                        .aria_label(t!("import-review-others"))
+                        .aria_label(eyebrow)
                         .flex()
                         .flex_col()
                         .children(rows),
@@ -211,10 +218,10 @@ impl RenderOnce for FindAnother {
             .items_center()
             .gap(theme.metrics.pad)
             .px(theme.metrics.pad)
-            .child(div().flex_1().min_w_0().child(field))
+            .child(div().flex_1().min_w_0().child(field.clone()))
             .child(
                 Button::new(named("search-button"))
-                    .ghost()
+                    .outline()
                     .small()
                     .reachable()
                     .label(t!("import-review-search"))
@@ -223,22 +230,37 @@ impl RenderOnce for FindAnother {
                     .on_click(move |_, window, cx| ask(window, cx)),
             );
 
+        // the search field takes the focus as the part opens, and the part comes into view
+        let opened = window.use_keyed_state(named("opened"), cx, |_, _| false);
+        if !*opened.read(cx) {
+            opened.update(cx, |opened, _| *opened = true);
+            let target = field.read(cx).focus_handle(cx);
+            window.on_next_frame(move |window, cx| window.focus(&target, cx));
+        }
+        let focus = window
+            .use_keyed_state(named("focus"), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
         let mut part = base
+            .keeps_in_view(named("spot"), &focus, handlers.reveal.as_ref(), window, cx)
             .id(id.clone())
             .role(Role::Group)
             .aria_label(t!("import-review-find-named", song = spoken.as_ref()))
-            .flex()
-            .flex_col()
-            .gap(theme.metrics.pad)
             .when_some(close, |this, close| {
                 this.on_action(move |_: &Dismiss, window, cx| {
                     cx.stop_propagation();
                     close(window, cx);
                 })
             })
-            .children(list)
-            .child(search)
-            .children(status);
+            .child(
+                InfoCard::new(SharedString::default())
+                    .untitled()
+                    .p(theme.metrics.pad * 1.5)
+                    .gap(theme.metrics.pad)
+                    .child(search)
+                    .children(status)
+                    .children(list),
+            );
         part.style().refine(&overrides);
         part
     }

@@ -8,8 +8,8 @@ use logic::matching::Doubt as Reason;
 use music::Version;
 use ui::clock;
 
-/// Why the most likely match was not added on its own. It mirrors the matcher's reasons in the
-/// terms a listener would use, with no score or rule behind it.
+/// Why a song was not added on its own: one of the matcher's reasons in the terms a listener
+/// would use, with no score or rule behind it, or what kept a matched song out of the playlist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Doubt {
     /// The match names a version the original does not, such as a live recording or a remix.
@@ -44,6 +44,12 @@ pub enum Doubt {
     UnknownLength,
     /// The two carry different recording codes, so they may be different recordings.
     OtherRecording,
+    /// The song the list named is gone from the service, or cannot be played there.
+    Unavailable,
+    /// The service would not put the song into the playlist.
+    Refused,
+    /// The playlist had no room left when the song came up.
+    Full,
 }
 
 impl Doubt {
@@ -73,6 +79,9 @@ impl Doubt {
             Self::Qualifier => t!("import-doubt-qualifier"),
             Self::UnknownLength => t!("import-doubt-unknown-length"),
             Self::OtherRecording => t!("import-doubt-other-recording"),
+            Self::Unavailable => t!("import-doubt-unavailable"),
+            Self::Refused => t!("import-doubt-refused"),
+            Self::Full => t!("import-doubt-full"),
         }
     }
 

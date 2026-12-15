@@ -372,10 +372,15 @@ playlist-import-stop = Stop import
 # import review
 import-review-title = Not added yet
 import-review-count = { $count }
+import-review-heading-named =
+    { $count ->
+        [one] Not added yet, 1 song
+       *[other] Not added yet, { $count } songs
+    }
 import-review-explain =
     { $count ->
-        [one] Musicat wasn't sure about this song, so it isn't in the playlist yet. Pick a match or skip it.
-       *[other] Musicat wasn't sure about these songs, so they aren't in the playlist yet. Pick a match or skip them.
+        [one] This song isn't in the playlist yet, because Musicat wasn't sure of a match or couldn't add it. Pick a match or skip it.
+       *[other] These songs aren't in the playlist yet, because Musicat wasn't sure of a match or couldn't add them. Pick a match or skip them.
     }
 import-review-entry = { $song }, not added yet
 import-review-song = { $title } by { $artists }
@@ -390,25 +395,29 @@ import-review-from =
         [tidal] From Tidal
        *[file] From your file
     }
-import-review-best = Best match
+import-review-best = Suggested match
 import-review-none = No match found
 import-review-accept = Accept
 import-review-accept-named = Accept { $song }
 import-review-find = Find another
 import-review-find-named = Find another for { $song }
+import-review-find-none = Find a match
+import-review-find-none-named = Find a match for { $song }
 import-review-skip = Skip
 import-review-skip-named = Skip { $song }
-import-review-use = Use this
+import-review-use = Use
 import-review-use-named = Use { $song }
 import-review-preview = Preview
 import-review-preview-named = Preview { $song }
 import-review-stop-preview = Stop preview
 import-review-stop-preview-named = Stop the preview of { $song }
 import-review-others = Other matches
+import-review-possible = Possible matches
+import-review-results = Search results
 import-review-search = Search
 import-review-search-named = Search for { $song }
 import-review-retry = Try again
-import-review-retry-named = Look for these songs again
+import-review-retry-named = Try again for songs not added
 import-review-retrying = Looking again…
 import-review-search-hint = Search for the song
 import-review-searching = Searching…
@@ -452,3 +461,6 @@ import-doubt-near-title = The title is spelled a little differently
 import-doubt-qualifier = One title has extra words the other doesn't
 import-doubt-unknown-length = The lengths couldn't be compared
 import-doubt-other-recording = This may be a different recording of the song
+import-doubt-unavailable = This song isn't available anymore
+import-doubt-refused = This song couldn't be added to the playlist
+import-doubt-full = The playlist was full, so this song didn't fit

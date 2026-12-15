@@ -1,20 +1,28 @@
 //! The Not added yet section at the foot of an imported playlist's page.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{App, Div, ElementId, KeyDownEvent, StyleRefinement, Window, div};
+use gpui::{
+    App, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, StyleRefinement, Window, div,
+    relative,
+};
 use i18n::t;
-use ui::{ActiveTheme as _, Button, Label, Separator, Text};
+use ui::{ActiveTheme as _, Button, Label, Room, Separator, Text};
 
-use super::entry::{ReviewEntry, ReviewHandlers};
-use super::row::ReviewRow;
+use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
+use super::reveal::KeepsInView as _;
+use super::row::{ORIGINAL, ReviewRow, from};
+use crate::chrome::Chrome;
 
 /// The recordings of an import that were not added, under a heading with their count and one
 /// quiet line saying why, each as a [`ReviewRow`] with a rule between them. With no entries it
-/// draws nothing at all. Tab and Shift-Tab walk its controls in reading order. With a retry
-/// handler the heading offers Try again for the whole section.
+/// draws nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
+/// control or before its first, hand the focus to the `exit` the page gives, such as its song
+/// list. From `Room::Wide` up the two sides are named once, over the rows. With a retry handler
+/// the heading offers Try again for the whole section.
 #[derive(IntoElement)]
 pub struct ImportReview {
     id: ElementId,
@@ -23,7 +31,13 @@ pub struct ImportReview {
     handlers: ReviewHandlers,
     retrying: bool,
     choosing: bool,
+    exit: Option<FocusHandle>,
 }
+
+/// The row that held the focus last frame and where it stood, so the focus can move on to the
+/// row that takes its place once it is accepted or skipped.
+#[derive(Clone, Copy, Default)]
+struct Held(Option<(EntryId, usize)>);
 
 impl ImportReview {
     pub fn new(id: impl Into<ElementId>, entries: Rc<Vec<ReviewEntry>>) -> Self {
@@ -34,6 +48,7 @@ impl ImportReview {
             handlers: ReviewHandlers::default(),
             retrying: false,
             choosing: false,
+            exit: None,
         }
     }
 
@@ -54,6 +69,13 @@ impl ImportReview {
         self.choosing = choosing;
         self
     }
+
+    /// Where Tab goes after the section's last control, and Shift-Tab before its first, so the
+    /// keyboard is never held inside it.
+    pub fn exit(mut self, exit: FocusHandle) -> Self {
+        self.exit = Some(exit);
+        self
+    }
 }
 
 impl Styled for ImportReview {
@@ -63,7 +85,7 @@ impl Styled for ImportReview {
 }
 
 impl RenderOnce for ImportReview {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
             mut base,
@@ -71,36 +93,82 @@ impl RenderOnce for ImportReview {
             handlers,
             retrying,
             choosing,
+            exit,
         } = self;
         if entries.is_empty() {
             return div().into_any_element();
         }
         let theme = *cx.theme();
         let overrides = std::mem::take(base.style());
+        let named = |child: &'static str| ElementId::NamedChild(Arc::new(id.clone()), child.into());
         let total = entries.len();
         let title = t!("import-review-title");
+        let wide = Chrome::room(window, cx).fits(Room::Wide);
+
+        // each row's Find another keeps its focus here, so the section can hand the focus on
+        let finds: Vec<FocusHandle> = entries
+            .iter()
+            .map(|entry| {
+                window
+                    .use_keyed_state(
+                        ElementId::NamedChild(
+                            Arc::new(named("find-focus")),
+                            entry.id.get().to_string().into(),
+                        ),
+                        cx,
+                        |_, cx| cx.focus_handle().tab_stop(true),
+                    )
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let rows_held: Vec<FocusHandle> = entries
+            .iter()
+            .map(|entry| {
+                window
+                    .use_keyed_state(
+                        ElementId::NamedChild(
+                            Arc::new(named("row-focus")),
+                            entry.id.get().to_string().into(),
+                        ),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        hand_on(&named("held"), &entries, &finds, &rows_held, window, cx);
+        let heading_focus = window
+            .use_keyed_state(named("heading-focus"), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
 
         let heading = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .min_h(theme.metrics.control_small)
             .child(
                 Label::new(title.clone())
-                    .title()
-                    .heading("import-review-heading", 2),
+                    .text_size(theme.text(Text::Large))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .heading("import-review-heading", 2)
+                    .said(t!("import-review-heading-named", count = total)),
             )
             .child(
                 Label::new(t!("import-review-count", count = total))
-                    .text_size(theme.text(Text::Title))
+                    .text_size(theme.text(Text::Large))
                     .text_color(theme.muted_foreground),
             )
             .when_some(handlers.retry.clone(), |this, retry| {
                 this.child(div().flex_1()).child(
                     Button::new("import-review-retry")
-                        .ghost()
+                        .outline()
                         .small()
                         .reachable()
+                        .icon("icons/refresh-cw.svg")
                         .label(match retrying {
                             true => t!("import-review-retrying"),
                             false => t!("import-review-retry"),
@@ -109,13 +177,42 @@ impl RenderOnce for ImportReview {
                         .disabled(retrying || choosing)
                         .on_click(move |_, window, cx| retry(window, cx)),
                 )
-            });
+            })
+            .keeps_in_view(
+                named("heading-spot"),
+                &heading_focus,
+                handlers.reveal.as_ref(),
+                window,
+                cx,
+            );
         let explain = Label::new(t!("import-review-explain", count = total))
             .text_size(theme.text(Text::Label))
-            .text_color(theme.muted_foreground);
+            .text_color(theme.muted_foreground)
+            .spoken("import-review-explain");
+        // the two sides are named once over the rows when they stand side by side
+        let columns = wide.then(|| {
+            div()
+                .flex()
+                .items_end()
+                .gap(theme.metrics.inset)
+                .pt_3()
+                .child(
+                    div()
+                        .w(relative(ORIGINAL))
+                        .flex_none()
+                        .child(Label::new(from(entries[0].source)).eyebrow())
+                        .px(theme.metrics.pad),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px(theme.metrics.pad)
+                        .child(Label::new(t!("import-review-best")).eyebrow()),
+                )
+        });
 
         let mut rows = Vec::with_capacity(total * 2);
-        for (place, entry) in entries.iter().enumerate() {
+        for (place, (entry, find)) in entries.iter().zip(finds).enumerate() {
             if place > 0 {
                 rows.push(Separator::horizontal().into_any_element());
             }
@@ -123,40 +220,93 @@ impl RenderOnce for ImportReview {
                 ReviewRow::new(entry.clone())
                     .handlers(handlers.clone())
                     .place(place, total)
+                    .find_focus(find)
+                    .row_focus(rows_held[place].clone())
+                    .labelled(!wide)
                     .into_any_element(),
             );
         }
 
-        let mut section = base
-            .id(id)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .min_w_0()
-            .on_key_down(|event: &KeyDownEvent, window, cx| {
+        // past the last control, Tab lands here for a moment and is sent on to the exit
+        let end = window
+            .use_keyed_state(named("end"), cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let walk = {
+            let (end, exit) = (end.clone(), exit.clone());
+            move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
                 let stroke = &event.keystroke;
                 if stroke.key != "tab" || stroke.modifiers.control || stroke.modifiers.alt {
                     return;
                 }
                 cx.stop_propagation();
-                match stroke.modifiers.shift {
+                let back = stroke.modifiers.shift;
+                match back {
                     true => window.focus_prev(cx),
                     false => window.focus_next(cx),
                 }
-            })
+                if !end.is_focused(window) {
+                    return;
+                }
+                match &exit {
+                    Some(exit) => window.focus(exit, cx),
+                    // with nowhere to go the stop is passed over
+                    None => match back {
+                        true => window.focus_prev(cx),
+                        false => window.focus_next(cx),
+                    },
+                }
+            }
+        };
+
+        let mut section = base
+            .id(id.clone())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .on_key_down(walk)
             .child(heading)
             .child(explain)
+            .children(columns)
             .child(
                 div()
-                    .id("import-review-list")
+                    .id(named("list"))
                     .role(Role::List)
                     .aria_label(title)
                     .flex()
                     .flex_col()
-                    .pt_3()
+                    .when(!wide, |list| list.pt_3())
                     .children(rows),
-            );
+            )
+            .child(div().track_focus(&end));
         section.style().refine(&overrides);
         section.into_any_element()
     }
+}
+
+/// Moves the focus on to the row that took the place of the row holding it, once that row was
+/// accepted or skipped and left, so the keyboard carries on from where it was. Notes which row
+/// holds the focus now for the next frame.
+fn hand_on(
+    key: &ElementId,
+    entries: &[ReviewEntry],
+    finds: &[FocusHandle],
+    rows: &[FocusHandle],
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let held = window.use_keyed_state(key.clone(), cx, |_, _| Held::default());
+    let was = held.read(cx).0;
+    let now = rows
+        .iter()
+        .position(|row| row.contains_focused(window, cx))
+        .map(|place| (entries[place].id, place));
+    if let Some((gone, place)) = was
+        && entries.iter().all(|entry| entry.id != gone)
+        && let Some(next) = finds.get(place.min(finds.len().saturating_sub(1))).cloned()
+    {
+        window.on_next_frame(move |window, cx| window.focus(&next, cx));
+    }
+    held.update(cx, |held, _| held.0 = now);
 }
