@@ -76,9 +76,9 @@ fn delimiter(line: &str) -> char {
 /// Splits `text` into records. A quoted cell may hold delimiters, line breaks and doubled quotes,
 /// and text after its closing quote is kept rather than refused. A line ends at CR, LF or CRLF.
 /// A quote never closed, or one that spans a line break and is closed by a quote with neither a
-/// delimiter nor a line end after it, is a stray: the row it opens in is kept as an unterminated
-/// record of its first line, and the text after that line is split again the same way, quotes
-/// included.
+/// delimiter nor a line end after it, spaces and tabs aside, is a stray: the row it opens in is
+/// kept as an unterminated record of its first line, and the text after that line is split again
+/// the same way, quotes included.
 fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
     let mut records = Vec::new();
     let mut rest = text;
@@ -122,8 +122,14 @@ fn scan<'a>(
                 }
                 '"' => {
                     quoted = false;
-                    let ends = matches!(chars.peek(), None | Some('\r' | '\n'))
-                        || chars.peek() == Some(&delimiter);
+                    // spaces or tabs may pad a closing quote before the delimiter or line end
+                    let mut after = chars
+                        .clone()
+                        .skip_while(|&c| matches!(c, ' ' | '\t') && c != delimiter);
+                    let ends = match after.next() {
+                        None | Some('\r' | '\n') => true,
+                        Some(next) => next == delimiter,
+                    };
                     if line > opened && !ends {
                         return unreadable(&text[record_at..], delimiter, lines, start, records);
                     }
@@ -291,5 +297,24 @@ mod tests {
         assert!(read[1].unterminated);
         assert_eq!(read[2].cells, ["x", "", "y"]);
         assert_eq!(read[2].line, 3);
+    }
+
+    #[test]
+    fn padding_after_a_multi_line_quote_still_closes_it() {
+        for text in [
+            "title,artist\n\"Two\nLines\" ,Band\nlast,one",
+            "title,artist\n\"Two\nLines\"\t,Band\nlast,one",
+            "title,artist\nBand,\"Two\nLines\"  \nlast,one",
+        ] {
+            let read = records(text);
+            assert_eq!(read.len(), 3, "{text:?}");
+            assert!(read.iter().all(|record| !record.unterminated), "{text:?}");
+            assert_eq!(read[2].cells, ["last", "one"], "{text:?}");
+            assert_eq!(read[2].line, 4, "{text:?}");
+        }
+        assert_eq!(
+            records("a,b\n\"Two\nLines\" ,Band")[1].cells,
+            ["Two\nLines ", "Band"]
+        );
     }
 }
