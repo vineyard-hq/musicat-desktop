@@ -504,51 +504,55 @@ impl Imports {
         entry.doubts.clear();
         let name = held.name();
         let (job, playlist) = (held.key.job.to_string(), held.playlist.clone());
+        let shown = playlist.clone();
         let (database, io) = (self.database.clone(), self.io.clone());
+        // the gate, the anchors, the placement and the saved choice live in one tokio task, so
+        // the gate stays held until the request is over even when a sign-out drops this side
+        let session = scope.clone();
+        let placing = io.clone().spawn(async move {
+            let id = chosen
+                .track
+                .id
+                .clone()
+                .context("cannot add a song with no id")?;
+            // the playlist's gate is held from reading the anchors until the choice is saved, so
+            // a second choice made at once sees this one as an anchor
+            let _held = crate::gate::hold(&[ItemId::provider(&playlist)]).await;
+            // the anchors are the songs this import wrote, read as they are now
+            let written = {
+                let (database, job) = (database.clone(), job.clone());
+                join(io.spawn_blocking(move || store::entries(&database, &job))).await?
+            };
+            let song = placement(&anchors(&written), entry.position, chosen.track.clone());
+            let answered = feature.place(&playlist, &[song]).await?;
+            let wanted = song_key(identity.as_ref(), &id);
+            let named = |songs: &[TrackId]| {
+                songs
+                    .iter()
+                    .any(|got| song_key(identity.as_ref(), got) == wanted)
+            };
+            if named(&answered.no_room) {
+                return Ok(Chosen::Full);
+            }
+            if !named(&answered.placed) {
+                return Ok(Chosen::Refused);
+            }
+            join(io.spawn_blocking(move || {
+                store::resolve(&database, &scope, &job, &entry, &decisions)
+            }))
+            .await?;
+            anyhow::Ok(Chosen::Added)
+        });
         let task = cx.spawn({
             let key = key.clone();
             async move |this, cx| {
-                let placed = async {
-                    let id = chosen
-                        .track
-                        .id
-                        .clone()
-                        .context("cannot add a song with no id")?;
-                    // the playlist's gate is held from reading the anchors until the choice is
-                    // saved, so a second choice made at once sees this one as an anchor
-                    let _held = crate::gate::hold(&[ItemId::provider(&playlist)]).await;
-                    // the anchors are the songs this import wrote, read as they are now
-                    let written = {
-                        let (database, job) = (database.clone(), job.clone());
-                        join(io.spawn_blocking(move || store::entries(&database, &job))).await?
-                    };
-                    let song = placement(&anchors(&written), entry.position, chosen.track.clone());
-                    let answered = {
-                        let (feature, playlist) = (feature.clone(), playlist.clone());
-                        join(io.spawn(async move { feature.place(&playlist, &[song]).await }))
-                            .await?
-                    };
-                    let wanted = song_key(identity.as_ref(), &id);
-                    let named = |songs: &[TrackId]| {
-                        songs
-                            .iter()
-                            .any(|got| song_key(identity.as_ref(), got) == wanted)
-                    };
-                    if named(&answered.no_room) {
-                        return Ok(Chosen::Full);
-                    }
-                    if !named(&answered.placed) {
-                        return Ok(Chosen::Refused);
-                    }
-                    join(io.spawn_blocking(move || {
-                        store::resolve(&database, &scope, &job, &entry, &decisions)
-                    }))
-                    .await?;
-                    anyhow::Ok(Chosen::Added)
-                }
-                .await;
+                let placed = join(placing).await;
                 this.update(cx, |this, cx| {
-                    this.chosen(&key, &playlist, name, placed, cx)
+                    // a choice made for an account that has since gone stays with it
+                    if this.scope.as_ref() != Some(&session) {
+                        return;
+                    }
+                    this.chosen(&key, &shown, name, placed, cx)
                 })
                 .ok();
             }
