@@ -147,8 +147,13 @@ pub(super) fn linked(cell: &str) -> Option<RecordingId> {
             let id = segments.get(at + 1).filter(|id| spotify_id(id))?;
             Some(RecordingId::new(SourceKind::Spotify, *id))
         }
-        "music.youtube.com" => video(link::query(&url, "v")?, SourceKind::YouTubeMusic),
-        "youtube.com" => video(link::query(&url, "v")?, SourceKind::YouTube),
+        // only a watch page names a video by `v`; a channel or playlist page with one does not
+        "music.youtube.com" if segments == ["watch"] => {
+            video(link::query(&url, "v")?, SourceKind::YouTubeMusic)
+        }
+        "youtube.com" if segments == ["watch"] => {
+            video(link::query(&url, "v")?, SourceKind::YouTube)
+        }
         "youtu.be" => video(segments.first()?.to_string(), SourceKind::YouTube),
         _ => None,
     }
@@ -341,6 +346,19 @@ mod tests {
         assert_eq!(
             linked("https://youtu.be/dQw4w9WgXcQ"),
             id(SourceKind::YouTube, "dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            linked("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            id(SourceKind::YouTube, "dQw4w9WgXcQ")
+        );
+        // a page that is not a watch page names no video, whatever its query says
+        assert_eq!(
+            linked("https://www.youtube.com/channel/UC123?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(
+            linked("https://music.youtube.com/playlist?list=PL1&v=dQw4w9WgXcQ"),
+            None
         );
         assert_eq!(linked("spotify:local:Artist:Album:Song:200"), None);
         assert_eq!(linked("https://soundcloud.com/artist/song"), None);
