@@ -68,7 +68,7 @@ pub struct Found {
     /// The playlist that earlier import made.
     earlier_playlist: Option<String>,
     /// What the card says of a chosen file, when the list is one.
-    pub file: Option<FileFacts>,
+    pub file: Option<Box<FileFacts>>,
 }
 
 /// A file chosen in the dialog, read: its recordings and how much of it could be read.
@@ -472,7 +472,7 @@ impl Imports {
                             parts: plan::parts(rows, limit).len(),
                             earlier: earlier.as_ref().map(|(_, at)| *at),
                             earlier_playlist: earlier.map(|(playlist, _)| playlist),
-                            file: Some(chosen.facts),
+                            file: Some(Box::new(chosen.facts)),
                         })
                     }
                     Err(problem) => Recognition::Problem(problem),
@@ -556,7 +556,7 @@ impl Imports {
         };
         Toasts::post(toast, cx);
         let database = self.database.clone();
-        let mut saved = jobs.clone();
+        let mut saved = jobs;
         let limit = feature.limit();
         let write = self.io.spawn_blocking(move || {
             let parts = file
