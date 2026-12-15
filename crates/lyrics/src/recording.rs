@@ -126,7 +126,13 @@ fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
                     .iter()
                     .any(|label| version::named_by(label).contains(&Version::Remix))))
     {
-        labels.push(music::text::key(&version::plain(album)));
+        let release = music::text::key(&version::plain(album));
+        if !labels
+            .iter()
+            .any(|label| names_performance(label, &release))
+        {
+            labels.push(release);
+        }
         for part in version::qualifiers(album) {
             if version::named_by(&part)
                 .iter()
@@ -139,6 +145,26 @@ fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
     labels.sort();
     labels.dedup();
     labels
+}
+
+/// A compilation may repeat a performance name in the song title with extra detail,
+/// e.g. "BBC Session 1995" on "BBC Sessions". Require the full album name as words
+/// in one performance label. A mix name cannot establish the concert.
+fn names_performance(label: &str, release: &str) -> bool {
+    let kinds = version::named_by(label);
+    if !release.contains(' ')
+        || kinds.contains(&Version::Remix)
+        || !(kinds.contains(&Version::Live) || kinds.contains(&Version::Session))
+    {
+        return false;
+    }
+    let release = match release.ends_with(" sessions") {
+        true => release.trim_end_matches('s'),
+        false => release,
+    };
+    label
+        .strip_prefix(release)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 /// The versions a title and album name that make a different recording, in a fixed order.
@@ -381,6 +407,27 @@ mod tests {
             Some("Live in Paris"),
             Some(duration)
         ));
+    }
+
+    #[test]
+    fn a_named_performance_can_reappear_on_a_compilation() {
+        for (title, original, other) in [
+            (
+                "Song (Live at Wembley 1986)",
+                "Live at Wembley",
+                "Live at Paris",
+            ),
+            ("Song (BBC Session 1995)", "BBC Sessions", "Radio Sessions"),
+        ] {
+            let matches = |from: &str, to| {
+                let mut song = query(title);
+                song.album = Some(from.to_owned());
+                crate::same_recording(&song, title, "Artist", Some(to), None)
+            };
+            assert!(matches(original, "Greatest Hits"), "{title}");
+            assert!(matches("Greatest Hits", original), "{title}");
+            assert!(!matches(original, other), "{title}");
+        }
     }
 
     #[test]

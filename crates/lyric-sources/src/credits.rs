@@ -1,5 +1,8 @@
 //! Shared credit labels in the opening lines of Kuwo and QQ Music sheets.
 
+use std::collections::HashSet;
+
+use lyrics::sheet;
 use music::LyricsLine;
 
 /// How far into a sheet credit lines are looked for, past the title line they follow.
@@ -45,10 +48,36 @@ const CREDITS: &[&str] = &[
     "recorded by",
 ];
 
+/// Whether a line is nothing but an instrumental mark closed by a fullwidth colon, which the
+/// header check takes for a credit label and strips before the sheet can be read as quiet.
+pub(crate) fn bare_quiet(text: &str) -> bool {
+    text.trim()
+        .strip_suffix('\u{ff1a}')
+        .map(str::trim)
+        .is_some_and(|label| label.eq_ignore_ascii_case("instrumental") || label == "纯音乐")
+}
+
+/// Check the heading before accepting an instrumental notice. Only an otherwise empty
+/// sheet can be classified by a bare marker that the heading cleanup removed.
+pub(crate) fn read(
+    lines: &mut Vec<LyricsLine>,
+    title: &str,
+    artists: &[String],
+) -> Option<(Vec<String>, bool)> {
+    let writers = take(lines);
+    let marked = lines.iter().any(|line| bare_quiet(&line.text));
+    if !sheet::headed(lines, title, artists) {
+        return None;
+    }
+    let quiet = sheet::instrumental(lines) || (marked && lines.is_empty());
+    Some((writers, quiet))
+}
+
 /// Drops the credit lines that open a sheet and answers the writers they name. The title line
 /// before them is left to `lyrics::sheet::headed`.
 pub(crate) fn take(lines: &mut Vec<LyricsLine>) -> Vec<String> {
-    let mut writers: Vec<String> = Vec::new();
+    let mut writers = Vec::new();
+    let mut seen = HashSet::new();
     let mut index = 0;
     for _ in 0..CREDIT_REACH.min(lines.len()) {
         let Some((label, names)) = lines[index].text.split_once(['\u{ff1a}', ':']) else {
@@ -61,7 +90,7 @@ pub(crate) fn take(lines: &mut Vec<LyricsLine>) -> Vec<String> {
         };
         if writes {
             for name in names.split(['/', '\u{3001}']).map(str::trim) {
-                if !name.is_empty() && !writers.iter().any(|known| known == name) {
+                if !name.is_empty() && seen.insert(name.to_owned()) {
                     writers.push(name.to_owned());
                 }
             }

@@ -9,7 +9,6 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lyrics::sheet;
 use music::{
     Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice, escape,
 };
@@ -370,11 +369,7 @@ fn inflate(packed: &[u8]) -> Result<Vec<u8>> {
 /// heading is checked against the song's name, since Kuwo spells it the way the sheet does.
 fn hit(song: &Song, text: &str) -> Option<LyricsHit> {
     let mut lines = parse(text);
-    let writers = crate::credits::take(&mut lines);
-    if !sheet::headed(&mut lines, &song.name, &song.artists()) {
-        return None;
-    }
-    let quiet = sheet::instrumental(&lines);
+    let (writers, quiet) = crate::credits::read(&mut lines, &song.name, &song.artists())?;
     lyrics::lrc::normalize(&mut lines);
     if lines.is_empty() && !quiet {
         return None;
@@ -690,6 +685,26 @@ mod tests {
         );
         let ids: Vec<u64> = picked.iter().map(|song| song.id).collect();
         assert_eq!(ids, vec![6, 5]);
+    }
+
+    #[test]
+    fn only_a_bare_marker_on_a_matching_empty_sheet_means_instrumental() {
+        let song = song(7, "Night Drive", None, 200);
+        let marker = "[00:01.00]Instrumental：";
+        assert!(hit(&song, marker).unwrap().instrumental);
+        assert!(hit(&song, "[00:01.00]Instrumental：Writer").is_none());
+        assert!(
+            hit(
+                &song,
+                &format!("[00:00.00]Other Track - Test Band\n{marker}")
+            )
+            .is_none()
+        );
+        assert!(
+            !hit(&song, &format!("{marker}\n[00:02.00]first line"))
+                .unwrap()
+                .instrumental
+        );
     }
 
     #[test]

@@ -23,9 +23,9 @@
 //! The recording lives in `target/lyrics-replay/replay.sqlite.v2` (or `--db`), which holds the
 //! lyrics the server sent and must stay out of the repository. It holds optional sources that
 //! older builds of this probe refuse, so it is kept apart from their `replay.sqlite`; pass that
-//! file with `--db` to replay or extend it here. Replay skips a reply from a source this build
-//! does not know, and still refuses an unreadable or mislabelled reply from one it does. Nothing
-//! printed carries lyrics or credentials: only keys, titles, sources, timings and grades.
+//! file with `--db` for replay only. Use a fresh path to record trials. Replay skips unknown
+//! sources and rejects unreadable or mislabelled replies from known sources. The report
+//! includes only keys, titles, sources, timings and grades.
 //!
 //! `replay` ranks every arrival with `lyrics::rank_with_priority(query, hits, &[], true)`. A
 //! sheet is shown at once when `lyrics::excellent` holds for one, otherwise the best one at the

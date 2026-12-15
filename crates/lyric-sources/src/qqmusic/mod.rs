@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
-use lyrics::sheet;
 use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -325,11 +324,7 @@ fn hit(track: &Track, lyric: &Lyric) -> Option<LyricsHit> {
         Sheet::Qrc(lines) => lines,
         Sheet::Lrc(text) => lyrics::lrc::parse(&text),
     };
-    let writers = crate::credits::take(&mut lines);
-    if !sheet::headed(&mut lines, &track.title, &track.artists()) {
-        return None;
-    }
-    let quiet = sheet::instrumental(&lines);
+    let (writers, quiet) = crate::credits::read(&mut lines, &track.title, &track.artists())?;
     lyrics::lrc::normalize(&mut lines);
     if lines.is_empty() && !quiet {
         return None;
@@ -426,6 +421,15 @@ mod tests {
         let words = lines[0].words.as_ref().unwrap();
         assert_eq!(words[1].start, Duration::from_millis(12400));
         assert_eq!(words[1].end, Duration::from_millis(13000));
+    }
+
+    #[test]
+    fn a_bare_instrumental_marker_survives_credit_cleanup() {
+        let song = track("Night Drive", "Test Band", "Album", 200);
+        let marker = answer("[1000,1000]Instrumental：(1000,1000)");
+        assert!(hit(&song, &marker).unwrap().instrumental);
+        let credit = answer("[1000,1000]Instrumental：Writer(1000,1000)");
+        assert!(hit(&song, &credit).is_none());
     }
 
     #[test]

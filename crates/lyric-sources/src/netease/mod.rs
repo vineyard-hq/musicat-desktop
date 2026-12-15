@@ -209,7 +209,9 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
     // `Instrumental：` mark among the header lines it lost is marked quiet.
     let vetted = |lines: Option<Vec<LyricsLine>>| match lines {
         Some(mut lines) => {
-            let marked = lines.iter().any(|line| bare_quiet(&line.text));
+            let marked = lines
+                .iter()
+                .any(|line| crate::credits::bare_quiet(&line.text));
             let right = lyrics::sheet::headed(&mut lines, &song.name, &artists);
             (
                 right.then_some(lines).filter(|lines| !lines.is_empty()),
@@ -290,15 +292,6 @@ fn fuller(
         },
         (worded, timed) => worded.or(timed),
     }
-}
-
-/// Whether a line is nothing but an instrumental mark closed by a fullwidth colon, which the
-/// header check takes for a credit label and strips before the sheet can be read as quiet.
-fn bare_quiet(text: &str) -> bool {
-    text.trim()
-        .strip_suffix('\u{ff1a}')
-        .map(str::trim)
-        .is_some_and(|label| label.eq_ignore_ascii_case("instrumental") || label == "纯音乐")
 }
 
 #[derive(Deserialize)]
