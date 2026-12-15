@@ -46,8 +46,6 @@ Source: "..\..\docs\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 Type: files; Name: "{app}\musicat-build.json"
-; Left by installers from before the executable was renamed.
-Type: files; Name: "{app}\sonora-build.json"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"

@@ -1,8 +1,5 @@
 { lib, pkgs, ... }:
 {
-  # Configurations written before the rename keep working under the old name.
-  imports = [ (lib.mkAliasOptionModule [ "programs" "sonora" ] [ "programs" "musicat" ]) ];
-
   options.programs.musicat = {
     enable = lib.mkEnableOption "Musicat, a desktop music player";
 

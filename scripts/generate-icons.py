@@ -425,7 +425,7 @@ def main():
         for pixels in TRAY_SIZES:
             blob = rasterize(template_svg(master), pixels, workdir, f"t{pixels}")
             (tray / f"template-{pixels}.png").write_bytes(blob)
-        for obsolete in ["template-32.png", "template-64.png", "sonora.png"]:
+        for obsolete in ["template-32.png", "template-64.png"]:
             (tray / obsolete).unlink(missing_ok=True)
 
         # Last, so an actool failure leaves every other icon already written.

@@ -85,21 +85,17 @@ impl<'de> Deserialize<'de> for DiscordBadge {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // an older boolean or a removed choice reads as the default rather than failing the load
         let saved = serde_json::Value::deserialize(deserializer)?;
-        Ok(match saved.as_str() {
-            Some("sonora") => Self::Musicat,
-            saved => saved.and_then(Self::from_id).unwrap_or_default(),
-        })
+        Ok(saved.as_str().and_then(Self::from_id).unwrap_or_default())
     }
 }
 
 /// What the Discord status calls itself. `Musicat` leaves Discord's own name, Musicat, and is also
-/// what the provider name since removed and the name from before the rename read as.
+/// what a removed choice reads as.
 /// `AlbumArtist` is who the album is credited to, and `ArtistTitle` shows as "Artist - Title".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscordName {
     #[default]
-    #[serde(alias = "sonora", alias = "provider")]
     Musicat,
     Music,
     Title,
@@ -545,6 +541,7 @@ struct Values {
     #[serde(rename = "spotify_connect", alias = "youtube_cast")]
     youtube_cast: bool,
     discord_presence: bool,
+    #[serde(deserialize_with = "read_or_default")]
     discord_name: DiscordName,
     discord_show_paused: bool,
     discord_badge: DiscordBadge,
@@ -4198,6 +4195,17 @@ fn frame_interval(rate: u32) -> Option<Duration> {
     (rate > 0).then(|| Duration::from_secs(1) / rate.max(MIN_FRAME_RATE))
 }
 
+/// Reads a choice, falling back to its default when the saved one no longer exists, so a removed
+/// choice never rejects the whole settings file.
+fn read_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Reads a frame rate cap, taking the `off`, `light`, `medium` and `strong` steps `battery_saver`
 /// was saved as before it took a number.
 fn read_frame_rate<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
@@ -4314,13 +4322,11 @@ mod tests {
     use ui::PinKind;
 
     #[test]
-    fn discord_choices_save_as_musicat_and_read_the_old_name() {
-        for saved in ["\"sonora\"", "\"musicat\""] {
-            let badge: DiscordBadge = serde_json::from_str(saved).unwrap();
-            assert_eq!(badge, DiscordBadge::Musicat);
-            let name: DiscordName = serde_json::from_str(saved).unwrap();
-            assert_eq!(name, DiscordName::Musicat);
-        }
+    fn discord_choices_save_as_musicat() {
+        let badge: DiscordBadge = serde_json::from_str("\"musicat\"").unwrap();
+        assert_eq!(badge, DiscordBadge::Musicat);
+        let name: DiscordName = serde_json::from_str("\"musicat\"").unwrap();
+        assert_eq!(name, DiscordName::Musicat);
         assert_eq!(
             serde_json::to_string(&DiscordBadge::Musicat).unwrap(),
             "\"musicat\""
@@ -4329,6 +4335,16 @@ mod tests {
             serde_json::to_string(&DiscordName::Musicat).unwrap(),
             "\"musicat\""
         );
+    }
+
+    #[test]
+    fn a_removed_discord_name_keeps_the_other_settings() {
+        let mut saved = serde_json::to_value(Values::default()).unwrap();
+        saved["discord_name"] = "sonora".into();
+        saved["discord_presence"] = (!Values::default().discord_presence).into();
+        let values: Values = serde_json::from_value(saved).unwrap();
+        assert_eq!(values.discord_name, DiscordName::Musicat);
+        assert_eq!(values.discord_presence, !Values::default().discord_presence);
     }
 
     #[test]
