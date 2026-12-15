@@ -500,7 +500,9 @@ pub(super) fn written_before(
 }
 
 /// The latest import of `scope` into `playlist` that made it, with its source, as long as it is
-/// over, or `None` while it runs or when there is none. Its entries are read with [`entries`].
+/// over, or `None` while it runs or when there is none. An update that failed before it saved
+/// any entries is passed over, so the import before it keeps its songs to review. Its entries
+/// are read with [`entries`].
 pub(super) fn latest(
     database: &Database,
     scope: &str,
@@ -509,8 +511,10 @@ pub(super) fn latest(
     let connection = database.open()?;
     let latest = connection
         .query_row(
-            "SELECT id, source, phase FROM import_jobs
+            "SELECT id, source, phase FROM import_jobs jobs
              WHERE scope = ?1 AND playlist_id = ?2 AND created = 1
+                 AND NOT (phase = 'failed' AND NOT EXISTS
+                     (SELECT 1 FROM import_entries entries WHERE entries.job = jobs.id))
              ORDER BY started_at DESC, rowid DESC LIMIT 1",
             params![scope, playlist],
             |row| {
@@ -1239,6 +1243,36 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn an_update_that_failed_before_saving_entries_leaves_the_earlier_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let scope = admit(SCOPE);
+        save_job(&database, &scope, &job("a", Phase::NeedsAttention, true)).unwrap();
+        let mut doubted = entry(0, "one", false);
+        doubted.outcome = EntryOutcome::Ambiguous;
+        save_entries(&database, &scope, "a", &[doubted]).unwrap();
+        let update = |id: &str, at| {
+            let mut job = job(id, Phase::Failed, true);
+            job.playlist = "playlist-of-a".to_owned();
+            job.refresh = true;
+            job.started_at = at;
+            job
+        };
+        // the update failed reading the list, before any entry of its own was saved
+        save_job(&database, &scope, &update("b", 2)).unwrap();
+        let found = |database: &Database| {
+            latest(database, SCOPE, "playlist-of-a")
+                .unwrap()
+                .map(|(id, _)| id)
+        };
+        assert_eq!(found(&database).as_deref(), Some("a"));
+        // one that saved its own entries before failing replaced the queue, and offers none
+        save_job(&database, &scope, &update("c", 3)).unwrap();
+        save_entries(&database, &scope, "c", &[entry(0, "one", true)]).unwrap();
+        assert_eq!(found(&database), None);
     }
 
     #[test]
