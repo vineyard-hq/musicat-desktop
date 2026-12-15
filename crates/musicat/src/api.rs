@@ -811,7 +811,7 @@ impl AccountApi {
             }
             None => self.write(Method::PUT, &path, &body).await,
         };
-        written.map_err(|error| match error.downcast_ref::<reqwest::Error>() {
+        let sheet = written.map_err(|error| match error.downcast_ref::<reqwest::Error>() {
             Some(cause)
                 if error.is::<RequestFailed>()
                     && !cause.is_connect()
@@ -822,6 +822,13 @@ impl AccountApi {
             }
             _ => error.context("musicat did not save the playlist"),
         })?;
+        // an answer about another playlist confirms nothing of this one, which is read back
+        if playlist_uuid(&sheet.id).ok() != Some(id) {
+            return Err(
+                anyhow::anyhow!("the musicat api answered for a different playlist")
+                    .context(music::UnconfirmedPlaylistWrite),
+            );
+        }
         Ok(true)
     }
 
