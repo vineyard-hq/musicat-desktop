@@ -562,15 +562,14 @@ impl Imports {
             })
     }
 
-    /// Reads the section again once an import into `playlist` ended, when its page is open.
-    /// The read waits for every save asked for before it, so the job's end is on disk and the
-    /// section never reads the import as still under way, and only reads when the page is
-    /// still the one open by then.
+    /// Reads the section again once an import into `playlist` ended, when its page is open by
+    /// the time every save asked for before is done, so the job's end is on disk and the section
+    /// never reads the import as still under way, also for a page opened while the end was
+    /// being saved. A save that failed leaves the import under way on disk and the section
+    /// empty, until the next sign-in or start reads the job back, settles it by its Stop kept on
+    /// disk and reads the section again.
     pub(super) fn review_again(&mut self, playlist: &str, cx: &mut Context<Self>) {
         let playlist = ItemId::provider(playlist);
-        if self.review.playlist.as_ref() != Some(&playlist) {
-            return;
-        }
         let before = self.keep_task.take();
         self.keep_task = Some(cx.spawn(async move |this, cx| {
             if let Some(before) = before {
