@@ -995,8 +995,7 @@ impl SettingsWrite {
                 self.path.display()
             );
             let overridden = current.as_deref().is_some_and(|current| {
-                file::write(&self.values, "")
-                    .is_ok_and(|ours| overrides(current, ours.as_bytes()))
+                file::write(&self.values, "").is_ok_and(|ours| overrides(current, ours.as_bytes()))
             });
             return Written::Changed { overridden };
         }
@@ -4575,6 +4574,57 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(!AppSettings::load_from(path, store()).include_soundcloud());
+    }
+
+    #[test]
+    fn a_fixed_table_written_as_something_else_keeps_its_file_and_soundcloud_off() {
+        for text in ["search = false\n", "[[search]]\nsoundcloud = false\n"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = settings_file(&root);
+            fs::write(&path, text).unwrap();
+            let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+            let mut settings = AppSettings::load_from(path.clone(), store);
+            assert!(!settings.writable(), "{text}");
+            assert!(settings.broken.is_some(), "{text}");
+            assert!(!settings.include_soundcloud(), "{text}");
+            assert!(settings.stage_settings().is_none(), "{text}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_save_keeps_comments_and_settings_this_build_has_no_field_for() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let previous = "\
+# mine
+[window]
+background_image = \"picture.png\" # the beach
+background_image_transparency = 0.4
+traffic_lights = true
+server_side_decorations = true
+";
+        fs::write(&path, previous).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let mut settings = AppSettings::load_from(path.clone(), store);
+        assert!(settings.writable());
+        settings.values.gapless = false;
+        let write = settings.stage_settings().expect("writable");
+        assert!(matches!(write.run(), Written::Done));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine\n"), "{text}");
+        assert!(
+            text.contains("background_image = \"picture.png\" # the beach"),
+            "{text}"
+        );
+        assert!(
+            text.contains("background_image_transparency = 0.4"),
+            "{text}"
+        );
+        assert!(text.contains("traffic_lights = true"), "{text}");
+        assert!(text.contains("server_side_decorations = true"), "{text}");
+        assert!(text.contains("[playback]\ngapless = false"), "{text}");
+        assert_eq!(lock(&settings.disk).bytes.as_deref(), Some(text.as_bytes()));
     }
 
     #[test]

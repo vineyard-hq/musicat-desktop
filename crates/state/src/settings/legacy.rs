@@ -1,8 +1,9 @@
 //! The `settings.json` an older Musicat kept, moved once into `settings.toml`. The old file is
 //! then renamed, byte for byte, to `settings.json.old`, so it is never read again and stays as a
-//! backup of what was moved.
+//! backup of what was moved. A link is replaced by a file holding what it pointed at.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -59,7 +60,7 @@ pub(super) fn import(path: &Path) -> Result<Option<Imported>> {
         return Ok(Some(Imported { values, disk: None }));
     }
     match backup_path(&old) {
-        Some(backup) => match fs::rename(&old, &backup) {
+        Some(backup) => match keep(&old, &backup, &bytes) {
             Ok(()) => log::info!(
                 "settings: moved {} over to {}, keeping the original as {}",
                 old.display(),
@@ -116,6 +117,26 @@ fn kept(values: &Values) -> Option<serde_json::Value> {
     let fields = json.as_object_mut()?;
     fields.retain(|key, _| !file::left_out(key));
     Some(json)
+}
+
+/// Moves the legacy file to `backup`. A link, such as one into the Nix store, is replaced by a
+/// file holding `bytes`, the text that was moved over, since what it points at can change or
+/// disappear and the backup would then no longer hold it.
+fn keep(old: &Path, backup: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let linked = fs::symlink_metadata(old).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    if !linked {
+        return fs::rename(old, backup);
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(backup)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        _ = fs::remove_file(backup);
+        return Err(error);
+    }
+    fs::remove_file(old)
 }
 
 /// The first free name to keep the legacy file under.
@@ -271,6 +292,34 @@ mod tests {
         let text = file::write(&values, &fs::read_to_string(&path).unwrap()).unwrap();
         let values = file::read(&text).unwrap().settled();
         assert_eq!(values.lyrics_providers, ["LrcLib"]);
+    }
+
+    #[test]
+    fn a_linked_settings_json_is_kept_as_the_bytes_it_pointed_at() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(SETTINGS);
+        let target = directory.path().join("store-settings.json");
+        let original = r#"{"gapless": false}"#;
+        fs::write(&target, original).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, directory.path().join(LEGACY_FILE));
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(&target, directory.path().join(LEGACY_FILE));
+        if let Err(error) = linked {
+            // creating links needs a privilege some Windows accounts lack
+            eprintln!("skipped, cannot create a link: {error}");
+            return;
+        }
+
+        import(&path).unwrap().expect("moved over");
+        // the place the link pointed at changes, as a store path does once it is collected
+        fs::remove_file(&target).unwrap();
+        let backup = directory.path().join(IMPORTED_FILE);
+        let metadata = fs::symlink_metadata(&backup).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+        assert!(fs::symlink_metadata(directory.path().join(LEGACY_FILE)).is_err());
     }
 
     #[test]

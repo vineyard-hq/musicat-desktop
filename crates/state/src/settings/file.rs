@@ -297,12 +297,15 @@ pub(super) fn left_out(key: &str) -> bool {
     LEFT_OUT.contains(&key)
 }
 
-/// Reads a settings file into values that still need settling. A file that does not parse, or
-/// holds a value of the wrong kind, gives the line to fix.
+/// Reads a settings file into values that still need settling. A file that does not parse, holds
+/// a value of the wrong kind or writes one of its tables as something else gives the line to fix.
 pub(super) fn read(text: &str) -> Result<Values, usize> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let document = Document::parse(text).map_err(|error| line(text, error.span()))?;
     let root = document.as_table();
+    if let Some((key, item)) = misshapen(root) {
+        return Err(line(text, key.span().or_else(|| item.span())));
+    }
     serde_json::from_value(flatten(&table_json(root))).map_err(|_| culprit(text, root))
 }
 
@@ -389,7 +392,13 @@ pub(super) fn write(values: &Values, previous: &str) -> serde_json::Result<Strin
             continue;
         };
         let changed: Vec<&str> = wanted.iter().map(|(key, _)| key.as_str()).collect();
-        let owned = |key: &str| section.open || placed(section.table, key);
+        // a setting this build has no field for, such as one only another platform has, is left
+        // for the build that reads it
+        let owned = |key: &str, item: &Item| {
+            section.open
+                || (placed(section.table, key)
+                    && (now.get(key).is_some() || reads(section.table, key, item)))
+        };
         prune(table, now, &owned, &changed);
         for (key, item) in wanted {
             match table.get_mut(&key) {
@@ -416,6 +425,30 @@ pub(super) fn write(values: &Values, previous: &str) -> serde_json::Result<Strin
 /// form rather than widening to a long `f64`.
 pub(super) fn json(values: &impl serde::Serialize) -> serde_json::Result<Json> {
     serde_json::from_slice(&serde_json::to_vec(values)?)
+}
+
+/// The first fixed table of the file written as something other than a table, such as
+/// `search = false` or `[[playback]]`. Read as it stands, every setting it holds would quietly
+/// fall back to its default.
+fn misshapen(root: &Table) -> Option<(&toml_edit::Key, &Item)> {
+    SECTIONS
+        .iter()
+        .filter(|section| !section.open)
+        .filter_map(|section| root.get_key_value(section.table))
+        .find(|(_, item)| item.as_table_like().is_none())
+}
+
+/// Whether this build reads `item`, held under `key` of `table`, as anything but the default. A
+/// setting it has no field for, such as one only another platform or a newer Musicat has, never
+/// does.
+fn reads(table: &str, key: &str, item: &Item) -> bool {
+    let read = |nested: Json| {
+        serde_json::from_value::<Values>(flatten(&nested))
+            .ok()
+            .and_then(|values| json(&values).ok())
+    };
+    let alone = read(serde_json::json!({ table: { key: item_json(item) } }));
+    alone.is_none() || alone != read(Json::Object(Map::new()))
 }
 
 /// Whether `key` is a fixed setting of `table`.
@@ -522,7 +555,7 @@ fn merge(held: &mut Item, new: Item, now: &Json) {
     let new = match (held.as_table_like_mut(), new) {
         (Some(held), Item::Table(new)) => {
             let changed: Vec<&str> = new.iter().map(|(key, _)| key).collect();
-            prune(held, now, &|_| true, &changed);
+            prune(held, now, &|_, _| true, &changed);
             for (key, item) in new {
                 match held.get_mut(&key) {
                     Some(inner) => merge(inner, item, &now[&key]),
@@ -553,20 +586,28 @@ fn merge(held: &mut Item, new: Item, now: &Json) {
 /// Removes the keys of `table` that `owned` claims and that no longer read as `now`, apart from
 /// those in `changed`, which a merge rewrites. A table under such a key, inline or not, loses
 /// only its stale keys, and goes once none are left.
-fn prune(table: &mut dyn TableLike, now: &Json, owned: &dyn Fn(&str) -> bool, changed: &[&str]) {
+fn prune(
+    table: &mut dyn TableLike,
+    now: &Json,
+    owned: &dyn Fn(&str, &Item) -> bool,
+    changed: &[&str],
+) {
     let keys: Vec<String> = table.iter().map(|(key, _)| key.to_owned()).collect();
     for key in keys {
-        if !owned(&key) || changed.contains(&key.as_str()) {
+        if changed.contains(&key.as_str()) {
             continue;
         }
         let Some(item) = table.get_mut(&key) else {
             continue;
         };
+        if !owned(&key, item) {
+            continue;
+        }
         let inline = item.is_inline_table();
         let stale = match item.as_table_like_mut() {
             Some(inner) => {
                 let before = inner.len();
-                prune(inner, &now[&key], &|_| true, &[]);
+                prune(inner, &now[&key], &|_, _| true, &[]);
                 if inline && inner.len() != before {
                     inner.fmt();
                 }
@@ -1014,6 +1055,45 @@ japanese = true
             "[window]\nbackground_image = \"picture.png\"\nbackground_image_transparency = 0.4\n";
         assert!(unknown(text).is_empty());
         assert!(read(text).is_ok());
+    }
+
+    #[test]
+    fn a_save_leaves_settings_this_build_has_no_field_for() {
+        let previous = "\
+[window]
+background_image = \"picture.png\"
+background_image_transparency = 0.4
+traffic_lights = true
+
+[library]
+folders = [\"/music\"]
+";
+        let mut values = read(previous).unwrap().settled();
+        values.gapless = false;
+        values.local_folders.clear();
+        let text = write(&values, previous).unwrap();
+        assert!(
+            text.contains("background_image = \"picture.png\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("background_image_transparency = 0.4"),
+            "{text}"
+        );
+        assert!(text.contains("traffic_lights = true"), "{text}");
+        assert!(!text.contains("folders"), "{text}");
+        assert!(text.contains("[playback]\ngapless = false"), "{text}");
+    }
+
+    #[test]
+    fn a_fixed_table_written_as_something_else_names_its_line() {
+        assert_eq!(read("# off\nsearch = false\n").err(), Some(2));
+        assert_eq!(
+            read("[general]\n\n[[playback]]\ngapless = false\n").err(),
+            Some(3)
+        );
+        assert!(read("[search]\nsoundcloud = false\n").is_ok());
+        assert!(read("search = { soundcloud = false }\n").is_ok());
     }
 
     #[test]
