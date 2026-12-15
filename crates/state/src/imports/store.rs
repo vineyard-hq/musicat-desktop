@@ -73,7 +73,8 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
     let connection = database.open()?;
     let mut statement = connection.prepare(&format!(
         "SELECT id, source, name, artwork, expected, completeness, part, playlist_id, created,
-                phase, halt, started_at, COALESCE(batch, id), refresh, revisit, stop_asked
+                phase, halt, started_at, COALESCE(batch, id), refresh, revisit, stop_asked,
+                create_sent
          FROM import_jobs WHERE scope = ?1 AND phase IN {UNDER_WAY}
          ORDER BY started_at, rowid"
     ))?;
@@ -97,6 +98,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                     row.get::<_, bool>(13)?,
                     row.get::<_, bool>(14)?,
                     row.get::<_, bool>(15)?,
+                    row.get::<_, bool>(16)?,
                 ),
             ))
         })?
@@ -117,7 +119,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                 phase,
                 halt,
                 started_at,
-                (batch, refresh, revisit, stop_asked),
+                (batch, refresh, revisit, stop_asked, create_sent),
             )| {
                 let source: SourceRef = serde_json::from_str(&source)
                     .inspect_err(|error| log::warn!("imports: a saved job cannot be read: {error}"))
@@ -135,6 +137,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                     part,
                     playlist,
                     created,
+                    create_sent,
                     phase: Phase::read(&phase)?,
                     failure: halt.as_deref().and_then(Failure::read),
                     started_at,
@@ -161,14 +164,15 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
     connection.execute(
         "INSERT INTO import_jobs (id, scope, source_kind, source_id, list_kind, source, name,
              artwork, expected, completeness, part, playlist_id, created, phase, halt, matcher,
-             started_at, updated_at, batch, refresh, revisit, stop_asked)
+             started_at, updated_at, batch, refresh, revisit, stop_asked, create_sent)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17,
-             ?18, ?19, ?20, ?21)
+             ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, artwork = excluded.artwork,
              expected = excluded.expected, completeness = excluded.completeness,
              created = excluded.created, phase = excluded.phase, halt = excluded.halt,
              updated_at = excluded.updated_at, revisit = excluded.revisit,
-             stop_asked = MAX(stop_asked, excluded.stop_asked)
+             stop_asked = MAX(stop_asked, excluded.stop_asked),
+             create_sent = MAX(create_sent, excluded.create_sent)
          WHERE NOT (import_jobs.phase = 'failed' AND import_jobs.halt IS 'gone')",
         params![
             job.id,
@@ -192,6 +196,7 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
             job.refresh,
             job.revisit,
             job.stop_asked,
+            job.create_sent,
         ],
     )?;
     Ok(())
@@ -979,6 +984,7 @@ mod tests {
             part: 1,
             playlist: format!("playlist-of-{id}"),
             created,
+            create_sent: created,
             phase,
             failure: None,
             started_at: 1,
@@ -1327,6 +1333,21 @@ mod tests {
         let reopened = jobs(&database, SCOPE).unwrap();
         assert_eq!(reopened.len(), 1);
         assert!(!reopened[0].stop_asked);
+    }
+
+    #[test]
+    fn a_create_that_may_have_gone_out_is_never_forgotten_by_a_later_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let waiting = job("c", Phase::Matching, false);
+        save_job(&database, &admit(SCOPE), &waiting).unwrap();
+        assert!(!jobs(&database, SCOPE).unwrap()[0].create_sent);
+        let mut sent = waiting.clone();
+        sent.create_sent = true;
+        save_job(&database, &admit(SCOPE), &sent).unwrap();
+        // a save of the job as it was before the create, landing late
+        save_job(&database, &admit(SCOPE), &waiting).unwrap();
+        assert!(jobs(&database, SCOPE).unwrap()[0].create_sent);
     }
 
     #[test]

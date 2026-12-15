@@ -304,6 +304,9 @@ struct Job {
     playlist: String,
     /// Whether the account confirmed it made the playlist.
     created: bool,
+    /// Whether a create of the playlist may have gone out. Saved before the first one is sent,
+    /// so a Stop reads back, and may keep as made, only a playlist the job may have made.
+    create_sent: bool,
     phase: Phase,
     failure: Option<Failure>,
     started_at: i64,
@@ -844,6 +847,7 @@ impl Imports {
                     completeness: Completeness::Unknown,
                     part,
                     created: update.is_some(),
+                    create_sent: update.is_some(),
                     playlist: update.unwrap_or_else(|| feature.mint_id()),
                     // a file was read as it was chosen, so its jobs start at matching
                     phase: match file {
@@ -1794,7 +1798,7 @@ async fn settle_stopped(
         let (database, id) = (run.database.clone(), job.id.clone());
         blocking(run, move || store::entries(&database, &id)).await?
     };
-    if !job.created {
+    if settles_on_stop(job) {
         let (feature, id) = (run.feature.clone(), job.playlist.clone());
         let probe = network(run, async move { feature.held(&id).await }).await;
         if made_on_stop(probe.map(|_| ())) {
@@ -1813,10 +1817,11 @@ async fn settle_stopped(
     stopped(job, run, &entries, this, cx).await
 }
 
-/// Whether Stop on `job` is settled by a run rather than ended at once: a job past reading its
-/// list whose playlist is not known to be made may have sent a create whose answer was lost.
+/// Whether Stop on `job` is settled by a run rather than ended at once: a job whose playlist is
+/// not known to be made may have sent a create whose answer was lost. One that never sent a
+/// create, such as one waiting on a lookup, has no playlist to read back.
 fn settles_on_stop(job: &Job) -> bool {
-    !job.created && job.phase != Phase::Retrieving
+    !job.created && job.create_sent
 }
 
 /// Whether a stopped job's playlist counts as made, from `probe`, a read-back of it: only one
@@ -1879,6 +1884,14 @@ impl Writer {
                     true => Ok(false),
                     false => Err(Halt::Fail(Failure::Empty)),
                 };
+            }
+            if !job.create_sent {
+                // kept before the create goes out, so a Stop that finds no answer to it keeps
+                // only a playlist this job may have made
+                job.create_sent = true;
+                save_job(run, job).await?;
+                this.update(cx, |this, cx| this.report(job, cx))
+                    .map_err(|_| Halt::Gone)?;
             }
             if !self.create(job, run).await? {
                 return Ok(true);
@@ -2739,6 +2752,7 @@ fn further_parts(
                 name: part_name(base, part),
                 part,
                 created: update.is_some(),
+                create_sent: update.is_some(),
                 playlist: update.unwrap_or_else(&mut mint),
                 phase: Phase::Retrieving,
                 failure: None,
@@ -3360,6 +3374,7 @@ mod tests {
             part,
             playlist: playlist.to_owned(),
             created: false,
+            create_sent: false,
             phase: Phase::Retrieving,
             failure: None,
             started_at: 100 + i64::from(part) - 1,
@@ -3374,8 +3389,12 @@ mod tests {
         // a list not read yet has sent no create, so Stop ends it at once
         let mut waiting = job(1, "one");
         assert!(!settles_on_stop(&waiting));
-        // past the read, a create may have gone out with its answer lost, so a run settles it
+        // nor has one past the read that waits on a lookup, which a read-back while offline
+        // would otherwise keep as made
         waiting.phase = Phase::Matching;
+        assert!(!settles_on_stop(&waiting));
+        // once a create may have gone out with its answer lost, a run settles it
+        waiting.create_sent = true;
         assert!(settles_on_stop(&waiting));
         waiting.created = true;
         assert!(!settles_on_stop(&waiting));

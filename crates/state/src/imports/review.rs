@@ -1209,6 +1209,7 @@ mod tests {
             part: 1,
             playlist: "playlist".to_owned(),
             created: true,
+            create_sent: true,
             phase: Phase::NeedsAttention,
             failure: None,
             started_at: 1,
