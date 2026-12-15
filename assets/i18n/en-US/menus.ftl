@@ -237,15 +237,17 @@ playlist-import-file-card = { $format ->
    *[other] { $count } songs
 }
 playlist-import-file-name = From { $file }
-playlist-import-left-out = { $format ->
-    [m3u] { $count ->
-        [one] 1 song in this file is a file on your computer or couldn't be read, so it will be left out.
-       *[other] { $count } songs in this file are files on your computer or couldn't be read, so they will be left out.
-    }
-   *[other] { $count ->
-        [one] 1 song in this file couldn't be read, so it will be left out.
-       *[other] { $count } songs in this file couldn't be read, so they will be left out.
-    }
+playlist-import-unreadable = { $count ->
+    [one] 1 row in this file couldn't be read, so it will be left out.
+   *[other] { $count } rows in this file couldn't be read, so they will be left out.
+}
+playlist-import-local = { $count ->
+    [one] 1 song points to a file on this computer, so it will be left out.
+   *[other] { $count } songs point to files on this computer, so they will be left out.
+}
+playlist-import-repeats = { $count ->
+    [one] 1 song is listed more than once. It will be added once.
+   *[other] { $count } songs are listed more than once. Each will be added once.
 }
 playlist-import-file-kind = Musicat can't read this kind of file
 playlist-import-file-kind-hint = Choose a CSV, M3U or text playlist file.

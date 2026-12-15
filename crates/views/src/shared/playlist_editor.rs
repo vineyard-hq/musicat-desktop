@@ -659,17 +659,13 @@ impl PlaylistEditor {
         let editor = cx.entity().downgrade();
         let card = match shown {
             Recognition::Reading => ImportCardLoading::new().into_any_element(),
-            Recognition::Found(found) => {
-                let earlier = earlier_name(&found, cx);
-                ImportCard::new(*found)
-                    .earlier_name(earlier)
-                    .when(chosen, |card| {
-                        card.on_clear(move |_, cx| {
-                            editor.update(cx, |this, cx| this.clear_file(cx)).ok();
-                        })
+            Recognition::Found(found) => ImportCard::new(*found)
+                .when(chosen, |card| {
+                    card.on_clear(move |_, cx| {
+                        editor.update(cx, |this, cx| this.clear_file(cx)).ok();
                     })
-                    .into_any_element()
-            }
+                })
+                .into_any_element(),
             Recognition::Problem(problem) => ImportTrouble::new(problem).into_any_element(),
         };
         Some(div().child(card))
@@ -1166,16 +1162,6 @@ fn link_in_name(text: &str) -> bool {
     !text.is_empty()
         && !text.contains(char::is_whitespace)
         && music::link::pasted(text).is_some_and(|url| music::import::links::read(&url).is_some())
-}
-
-/// The name of the playlist an earlier import of the found list made, which the card's note
-/// names, as the library knows it now.
-fn earlier_name(found: &state::Found, cx: &App) -> Option<String> {
-    // GAP(state): `Found` keeps the earlier import's playlists private. Once it answers
-    // `found.earlier_playlist() -> Option<ItemId>` (its first part), look its name up here:
-    // `Musicat::global(cx).library.read(cx).playlist(&id).map(|it| it.name.clone())`.
-    let _ = (found, cx);
-    None
 }
 
 #[cfg(test)]

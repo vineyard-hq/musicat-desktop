@@ -24,7 +24,6 @@ type Clear = Rc<dyn Fn(&mut Window, &mut App)>;
 pub(crate) struct ImportCard {
     base: Div,
     found: Found,
-    earlier_name: Option<String>,
     clear: Option<Clear>,
 }
 
@@ -33,16 +32,8 @@ impl ImportCard {
         Self {
             base: div(),
             found,
-            earlier_name: None,
             clear: None,
         }
-    }
-
-    /// The name of the playlist an earlier import of this list made, which the note about that
-    /// import names.
-    pub fn earlier_name(mut self, name: Option<String>) -> Self {
-        self.earlier_name = name;
-        self
     }
 
     /// Draws a button at the card's end that puts the chosen file away and calls `handler`, for
@@ -64,7 +55,6 @@ impl RenderOnce for ImportCard {
         let Self {
             mut base,
             found,
-            earlier_name,
             clear,
         } = self;
         let theme = *cx.theme();
@@ -98,7 +88,8 @@ impl RenderOnce for ImportCard {
             None => line,
         };
         let parts = (found.parts > 1).then(|| t!("playlist-import-parts", count = found.parts));
-        let earlier = found.earlier.map(|_| match &earlier_name {
+        // the note names the playlist Update would touch, as it is called now
+        let earlier = found.earlier.map(|_| match &found.earlier_name {
             Some(name) => t!("playlist-import-earlier-named", name = name.as_str()),
             None => t!("playlist-import-earlier"),
         });
@@ -106,18 +97,41 @@ impl RenderOnce for ImportCard {
             .file
             .as_ref()
             .map(|file| t!("playlist-import-file-name", file = file.name.as_str()));
-        // a file's rows that cannot come in are said plainly before anything is imported
-        let left_out = found
+        // what of a file cannot come in as it stands is said plainly before anything is
+        // imported, each kind on its own line and only when there is some
+        let file_notes: Vec<(&'static str, &'static str, SharedString)> = found
             .file
             .as_ref()
-            .filter(|file| file.left_out > 0)
             .map(|file| {
-                t!(
-                    "playlist-import-left-out",
-                    format = format_key(file.format),
-                    count = file.left_out
-                )
-            });
+                let count = |count: u32| (count > 0).then_some(count as usize);
+                [
+                    count(file.unreadable).map(|count| {
+                        (
+                            "import-unreadable",
+                            "icons/triangle-alert.svg",
+                            t!("playlist-import-unreadable", count = count),
+                        )
+                    }),
+                    count(file.local).map(|count| {
+                        (
+                            "import-local",
+                            "icons/triangle-alert.svg",
+                            t!("playlist-import-local", count = count),
+                        )
+                    }),
+                    count(file.repeats).map(|count| {
+                        (
+                            "import-repeats",
+                            "icons/info.svg",
+                            t!("playlist-import-repeats", count = count),
+                        )
+                    }),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            })
+            .unwrap_or_default();
         let spoken = [
             Some(preview.name.clone().into()),
             Some(line.clone()),
@@ -203,13 +217,11 @@ impl RenderOnce for ImportCard {
             .p(theme.metrics.pad * 1.5)
             .gap_2()
             .child(card)
-            .when_some(left_out, |column, left_out| {
-                column.child(note(
-                    "import-left-out",
-                    "icons/triangle-alert.svg",
-                    left_out,
-                ))
-            })
+            .children(
+                file_notes
+                    .into_iter()
+                    .map(|(id, icon, text)| note(id, icon, text)),
+            )
             .when_some(parts, |column, parts| {
                 column.child(note("import-parts", "icons/info.svg", parts))
             })
