@@ -178,7 +178,10 @@ impl RenderOnce for ImportCard {
                             .text_size(theme.text(Text::Body))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child(ClippedText::new("import-preview-name", preview.name.clone())),
+                            .child(ClippedText::new(
+                                "import-preview-name",
+                                preview.name.clone(),
+                            )),
                     )
                     .child(detail(line))
                     .when_some(from, |column, from| column.child(detail(from))),
@@ -201,7 +204,11 @@ impl RenderOnce for ImportCard {
             .gap_2()
             .child(card)
             .when_some(left_out, |column, left_out| {
-                column.child(note("import-left-out", "icons/triangle-alert.svg", left_out))
+                column.child(note(
+                    "import-left-out",
+                    "icons/triangle-alert.svg",
+                    left_out,
+                ))
             })
             .when_some(parts, |column, parts| {
                 column.child(note("import-parts", "icons/info.svg", parts))

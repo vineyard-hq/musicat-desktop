@@ -233,7 +233,7 @@ impl RenderOnce for ImportReview {
             .read(cx)
             .clone();
         let walk = {
-            let (end, exit) = (end.clone(), exit.clone());
+            let end = end.clone();
             move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
                 let stroke = &event.keystroke;
                 if stroke.key != "tab" || stroke.modifiers.control || stroke.modifiers.alt {

@@ -5,7 +5,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, Div, ElementId, Entity, FocusHandle, Pixels, StyleRefinement, Window, div};
+use gpui::{
+    App, Bounds, Div, ElementId, Entity, FocusHandle, Pixels, StyleRefinement, Window, div,
+};
 use logic::matching::Candidate as Found;
 use music::import::SourceRecording;
 use music::{ItemId, Track, TrackId};

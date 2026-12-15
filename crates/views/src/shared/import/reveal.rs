@@ -60,7 +60,7 @@ impl KeepsInView for Div {
             window.on_next_frame(move |window, cx| reveal(bounds, window, cx));
         }
         spot.held.set(holds);
-        let drawn = spot.bounds.clone();
+        let drawn = spot.bounds;
         tracked.relative().child(
             canvas(move |bounds, _, _| drawn.set(Some(bounds)), |_, _, _, _| {})
                 .absolute()

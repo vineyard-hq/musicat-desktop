@@ -1296,7 +1296,9 @@ fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Wind
             (false, false) => Pixels::ZERO,
         };
         let scrolled = -scroll.offset().y;
-        let goal = (scrolled + shift).min(scroll.max_offset().y).max(Pixels::ZERO);
+        let goal = (scrolled + shift)
+            .min(scroll.max_offset().y)
+            .max(Pixels::ZERO);
         if goal != scrolled {
             bar.aim(-goal, window);
         }

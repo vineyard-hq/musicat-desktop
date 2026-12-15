@@ -129,6 +129,8 @@ pub(crate) struct PlaylistEditor {
     filled_name: Option<String>,
     /// The dialog's buttons, which Tab reaches after its fields.
     buttons: Buttons,
+    /// Set when a link moved over from the name field, so the next frame moves the focus with it.
+    focus_link: bool,
 }
 
 /// The focus of each button of the dialog, so Tab walks from the fields on to them in order.
@@ -219,6 +221,7 @@ impl PlaylistEditor {
                         other: cx.focus_handle(),
                         apply: cx.focus_handle(),
                     },
+                    focus_link: false,
                 }
             });
             cx.set_global(Installed(editor));
@@ -242,6 +245,7 @@ impl PlaylistEditor {
         self.initial_description = initial_description.clone();
         self.cover = CoverEdit::Keep;
         self.filled_name = None;
+        self.focus_link = false;
         self.picking = None;
         self.name.update(cx, |input, cx| {
             input.set_text(name, cx);
@@ -401,6 +405,8 @@ impl PlaylistEditor {
         self.filled_name = None;
         name.update(cx, |input, cx| input.set_text("", cx));
         self.link.update(cx, |input, cx| input.set_text(text, cx));
+        // whatever is typed next goes on with the link
+        self.focus_link = true;
     }
 
     /// Fills the name with the name of the list the link names, once it is found: a blank name,
@@ -896,10 +902,14 @@ impl Overlay for PlaylistEditor {
 }
 
 impl Render for PlaylistEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(edit) = self.edit.clone() else {
             return div().into_any_element();
         };
+        if std::mem::take(&mut self.focus_link) {
+            let link = self.link.read(cx).focus_handle(cx);
+            window.on_next_frame(move |window, cx| window.focus(&link, cx));
+        }
         let theme = *cx.theme();
         let shelves = self.shelves(&edit, cx);
         let imports = self.imports(&edit, shelves.is_some(), cx);
@@ -1017,9 +1027,13 @@ impl Render for PlaylistEditor {
             .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .on_submit(cx.listener(|this, _, window, cx| {
                 // Enter on another button presses that button instead
-                let elsewhere = [&this.buttons.choose, &this.buttons.cancel, &this.buttons.other]
-                    .into_iter()
-                    .any(|handle| handle.is_focused(window));
+                let elsewhere = [
+                    &this.buttons.choose,
+                    &this.buttons.cancel,
+                    &this.buttons.other,
+                ]
+                .into_iter()
+                .any(|handle| handle.is_focused(window));
                 if !elsewhere {
                     this.apply(window, cx);
                 }
