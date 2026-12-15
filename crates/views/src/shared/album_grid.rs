@@ -147,6 +147,8 @@ pub(crate) struct TileLook {
     /// Where the card sits in its list, from 0, and how many the list holds, for screen readers.
     pub(crate) position: usize,
     pub(crate) count: usize,
+    /// Whether the keys reached this tile in a grid that holds the focus, see `Card::caret`.
+    pub(crate) caret: bool,
 }
 
 /// An album card drawn as a view of its own through `cached`, so its hover fade, its press and
@@ -182,6 +184,7 @@ impl Render for AlbumTile {
         cards::told_album_card(id, &look.album, look.playing, &self.playback, cx)
             .aria_position_in_set(look.position + 1)
             .aria_size_of_set(look.count)
+            .caret(look.caret)
             .tile(look.width)
             .flat()
             .map(|card| cards::marked_local(card, look.local))
@@ -236,6 +239,9 @@ impl AlbumTiles {
         let tiles = looks
             .into_iter()
             .map(|look| {
+                // the keyboard's tile claims the focus a screen reader reports as it draws, which
+                // a tile replayed from its cache would not do
+                let caret = look.caret;
                 let made = |look: TileLook, cx: &mut App| {
                     cx.new(|_| AlbumTile {
                         prefix,
@@ -243,7 +249,7 @@ impl AlbumTiles {
                         playback: playback.clone(),
                     })
                 };
-                match self.tiles.get_mut(&look.album.id) {
+                let (tile, changed) = match self.tiles.get_mut(&look.album.id) {
                     // An album listed twice gets a tile of its own each time, since one view
                     // cannot be drawn in two places.
                     Some(kept) if kept.turn == turn => (made(look, cx), false),
@@ -264,7 +270,8 @@ impl AlbumTiles {
                         );
                         (tile, false)
                     }
-                }
+                };
+                (tile, changed || caret)
             })
             .collect();
 

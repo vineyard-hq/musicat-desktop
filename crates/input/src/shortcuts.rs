@@ -751,6 +751,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_focused_grid_takes_the_arrows_enter_and_space_from_shortcuts(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let grid = stack(&[WORKSPACE_CONTEXT, crate::GRID_CONTEXT]);
+        let first = |key: &'static str| {
+            let keystroke = gpui::Keystroke::parse(key).expect("a valid keystroke");
+            keymap
+                .bindings_for_input(&[keystroke], &grid)
+                .0
+                .first()
+                .map(|binding| binding.action().name().to_owned())
+        };
+        // the grid walks its tiles and opens the one reached, rather than seeking, changing the
+        // volume or playing and pausing
+        let expected = [
+            ("down", ui::SelectNext.name()),
+            ("up", ui::SelectPrevious.name()),
+            ("left", ui::SelectLeft.name()),
+            ("right", ui::SelectRight.name()),
+            ("home", ui::SelectFirst.name()),
+            ("end", ui::SelectLast.name()),
+            ("pagedown", ui::PageDown.name()),
+            ("pageup", ui::PageUp.name()),
+            ("enter", ui::Activate.name()),
+            ("space", ui::Space.name()),
+        ];
+        for (key, action) in expected {
+            assert_eq!(first(key).as_deref(), Some(action), "{key}");
+        }
+    }
+
+    #[gpui::test]
     fn a_focused_button_takes_enter_and_space_from_shortcuts_and_forms(cx: &mut TestAppContext) {
         let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
         let bound = |key: &'static str, contexts: &[&str]| {

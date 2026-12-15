@@ -1,5 +1,6 @@
 mod albums;
 mod artists;
+mod grid_walk;
 mod playlists;
 
 use std::cell::{Cell, RefCell};
@@ -13,10 +14,11 @@ use crate::shared::artist_links::ArtistLinks as _;
 use crate::shared::menus::{ItemMenu, liked_menu, new_playlist_menu};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, FontWeight, MouseButton, Pixels, Point, Render,
-    ScrollHandle, SharedString, WeakEntity, Window, div, point, px, relative,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, FontWeight, MouseButton, Pixels,
+    Point, Render, ScrollHandle, SharedString, WeakEntity, Window, div, point, px, relative,
 };
 use i18n::t;
 use music::features::SongArrival;
@@ -27,9 +29,10 @@ use state::{
     Origin, Playback, Scan, Shelf, Whence,
 };
 use ui::{
-    ActiveTheme as _, Button, Card, Deck, FilterChange, LEADING, Label, Mode, Pin, Pinnable,
-    Playing, Popovers, Popup, Scrollbar, Sort, SortAxis, TableDelegate, TableEvent, TableSource,
-    TableState, Text, Vacancy, runtime, scrolled, snapped,
+    Activate, ActiveTheme as _, Button, Card, Deck, FilterChange, LEADING, Label, Mode, PageDown,
+    PageUp, Pin, Pinnable, Playing, Popovers, Popup, Scrollbar, SelectFirst, SelectLast,
+    SelectLeft, SelectNext, SelectPrevious, SelectRight, Sort, SortAxis, Space, TableDelegate,
+    TableEvent, TableSource, TableState, Text, Vacancy, runtime, scrolled, snapped,
 };
 
 use crate::shared::album_grid::{AlbumTiles, CardGrid, TileLook};
@@ -46,6 +49,7 @@ use crate::shared::tracks::{
 use crate::shared::{cards, local, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
+use grid_walk::Walk;
 use playlists::{Awaited, PlaylistField, PlaylistSource};
 
 impl From<LibraryTab> for Section {
@@ -110,6 +114,16 @@ impl Section {
         match self {
             Section::Songs => Mode::List,
             Section::Albums | Section::Playlists | Section::Artists => Mode::Grid,
+        }
+    }
+
+    /// What a screen reader calls the section's grid of tiles.
+    fn label(self) -> &'static str {
+        match self {
+            Section::Songs => "nav-songs",
+            Section::Albums => "nav-albums",
+            Section::Playlists => "nav-playlists",
+            Section::Artists => "nav-artists",
         }
     }
 
@@ -266,6 +280,14 @@ pub struct LibraryView {
     unqueried: [bool; 4],
     /// The album cards drawn as views of their own, shared with the deck that draws them.
     album_tiles: Rc<RefCell<AlbumTiles>>,
+    /// The focus of the grid of tiles, one stop for Tab however many tiles it holds.
+    grid_focus: FocusHandle,
+    /// The tile the keys reached in the grid, by its place in the listing. A grid the keyboard
+    /// enters starts it at the first tile in view.
+    grid_caret: Option<usize>,
+    /// Whether the pointer focused the grid, which then waits for a key before it marks a tile,
+    /// and hands Space on to play and pause.
+    grid_clicked: bool,
     card_scrollbar: Entity<Scrollbar>,
     scrollbar: Entity<Scrollbar>,
     songs: Entity<TableState<TrackSource>>,
@@ -567,6 +589,9 @@ impl LibraryView {
             query: String::new(),
             unqueried: [false; 4],
             album_tiles: Rc::new(RefCell::new(AlbumTiles::new("library-album"))),
+            grid_focus: cx.focus_handle().tab_stop(true),
+            grid_caret: None,
+            grid_clicked: false,
             card_scrollbar,
             scrollbar,
             songs,
@@ -853,6 +878,7 @@ impl LibraryView {
                 .scroll()
                 .set_offset(Point::default());
             self.cards_dirty = true;
+            self.grid_caret = None;
         }
         self.section = section;
         self.freshen(cx);
@@ -967,16 +993,19 @@ impl LibraryView {
             let row = state.delegate().row(display);
             let source = state.delegate().source();
             match source.folder_at(row, cx) {
-                Some(folder) => Some(Destination::Folder(folder.id.text().into())),
+                Some(folder) => Some(Ok(Destination::Folder(folder.id.text().into()))),
                 None => source
                     .at(row, cx)
-                    .map(|playlist| Destination::Playlist(playlist.id.text().into())),
+                    .map(|playlist| Ok(Destination::Playlist(playlist.id.text().into())))
+                    // a playlist an import is still making opens once the library lists it
+                    .or_else(|| source.arriving_at(row, cx).map(|it| Err(it.playlist))),
             }
         };
-        let Some(opened) = opened else {
-            return;
-        };
-        navigate(opened, cx);
+        match opened {
+            Some(Ok(opened)) => navigate(opened, cx),
+            Some(Err(arriving)) => self.await_playlist(arriving, cx),
+            None => {}
+        }
     }
 
     fn open_artist(&mut self, display: usize, cx: &mut Context<Self>) {
@@ -1187,6 +1216,24 @@ impl LibraryView {
         let lead = deck_lead(&self.card_rows, inset, window);
 
         let heights = deck_heights(&self.card_rows, tile, heading);
+        // The tile the keys reached stays while the grid shows it. A grid the keyboard enters
+        // starts at the first tile in view, and one the pointer focused waits for a key.
+        let focused = self.grid_focus.is_focused(window);
+        if !focused {
+            self.grid_clicked = false;
+        }
+        let held = self
+            .grid_caret
+            .filter(|caret| deck_row(&self.card_rows, DeckKey::Card(*caret)).is_some());
+        self.grid_caret = match held {
+            Some(caret) => Some(caret),
+            None if focused && !self.grid_clicked => {
+                let (top, into) = Deck::at(&heights, gap, depth);
+                grid_walk::entry(&self.card_rows, top, into > Pixels::ZERO)
+            }
+            None => None,
+        };
+        let caret = self.grid_caret.filter(|_| focused);
         if let Some((index, share)) =
             anchor.and_then(|(key, share)| deck_row(&self.card_rows, key).map(|row| (row, share)))
         {
@@ -1250,7 +1297,8 @@ impl LibraryView {
                                         }))
                                         .into_any_element(),
                                     Section::Albums => {
-                                        let looks = view.read(cx).album_looks(cards, card, cx);
+                                        let looks =
+                                            view.read(cx).album_looks(cards, card, caret, cx);
                                         tiles
                                             .borrow_mut()
                                             .row(layout, tile, looks, &playback, cx)
@@ -1258,12 +1306,18 @@ impl LibraryView {
                                     }
                                     Section::Playlists => CardGrid::new(layout)
                                         .children(cards.iter().filter_map(|&(display, row)| {
-                                            view.read(cx).playlist_card(display, row, card, cx)
+                                            view.read(cx)
+                                                .playlist_card(display, row, card, cx)
+                                                .map(|tile| tile.caret(caret == Some(display)))
+                                                .map(IntoElement::into_any_element)
                                         }))
                                         .into_any_element(),
                                     Section::Artists => CardGrid::new(layout)
                                         .children(cards.iter().filter_map(|&(display, row)| {
-                                            view.read(cx).artist_card(display, row, card, cx)
+                                            view.read(cx)
+                                                .artist_card(display, row, card, cx)
+                                                .map(|tile| tile.caret(caret == Some(display)))
+                                                .map(IntoElement::into_any_element)
                                         }))
                                         .into_any_element(),
                                 };
@@ -1343,7 +1397,13 @@ impl LibraryView {
 
     /// What each album card in a deck row shows, `width` wide. Whether one is playing is read
     /// here, so the cards themselves never read `Playback`.
-    fn album_looks(&self, cards: &[(usize, usize)], width: Pixels, cx: &App) -> Vec<TileLook> {
+    fn album_looks(
+        &self,
+        cards: &[(usize, usize)],
+        width: Pixels,
+        caret: Option<usize>,
+        cx: &App,
+    ) -> Vec<TileLook> {
         let delegate = self.albums.read(cx).delegate();
         let source = delegate.source();
         let marks = source.marks_local(cx);
@@ -1359,19 +1419,14 @@ impl LibraryView {
                     width,
                     position: display,
                     count,
+                    caret: caret == Some(display),
                     album,
                 })
             })
             .collect()
     }
 
-    fn playlist_card(
-        &self,
-        display: usize,
-        row: usize,
-        card: Pixels,
-        cx: &App,
-    ) -> Option<AnyElement> {
+    fn playlist_card(&self, display: usize, row: usize, card: Pixels, cx: &App) -> Option<Card> {
         let total = self.playlists.read(cx).delegate().row_count();
         if let Some(folder) = self
             .playlists
@@ -1386,8 +1441,7 @@ impl LibraryView {
                     .tile(card)
                     .flat()
                     .aria_position_in_set(display + 1)
-                    .aria_size_of_set(total)
-                    .into_any_element(),
+                    .aria_size_of_set(total),
             );
         }
         if let Some(arriving) = self
@@ -1408,8 +1462,7 @@ impl LibraryView {
                     .tile(card)
                     .flat()
                     .aria_position_in_set(display + 1)
-                    .aria_size_of_set(total)
-                    .into_any_element(),
+                    .aria_size_of_set(total),
             );
         }
         let playlist = self.playlists.read(cx).delegate().source().at(row, cx)?;
@@ -1428,18 +1481,11 @@ impl LibraryView {
                 .tile(card)
                 .flat()
                 .aria_position_in_set(display + 1)
-                .aria_size_of_set(total)
-                .into_any_element(),
+                .aria_size_of_set(total),
         )
     }
 
-    fn artist_card(
-        &self,
-        display: usize,
-        row: usize,
-        card: Pixels,
-        cx: &App,
-    ) -> Option<AnyElement> {
+    fn artist_card(&self, display: usize, row: usize, card: Pixels, cx: &App) -> Option<Card> {
         let artist = self.artists.read(cx).delegate().source().at(row, cx)?;
         let total = self.artists.read(cx).delegate().row_count();
         let local = self.artists.read(cx).delegate().source().marks_local(cx)
@@ -1452,9 +1498,156 @@ impl LibraryView {
                 .tile(card)
                 .flat()
                 .aria_position_in_set(display + 1)
-                .aria_size_of_set(total)
-                .into_any_element(),
+                .aria_size_of_set(total),
         )
+    }
+}
+
+impl LibraryView {
+    /// The grid of tiles as one stop for Tab however many tiles it holds. The arrow keys walk
+    /// its tiles, Home and End go to either end and the page keys a screenful, each bringing the
+    /// tile they reach into view, and Enter and Space open it. A screen reader hears each tile
+    /// the keys reach as the focused one.
+    fn grid(&self, cards: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("library-grid")
+            .role(Role::Group)
+            .aria_label(i18n::lookup(self.section.label(), None))
+            .key_context(input::GRID_CONTEXT)
+            .track_focus(&self.grid_focus)
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.grid_clicked = true;
+                    this.grid_caret = None;
+                    cx.notify();
+                }),
+            )
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                this.walk_grid(Walk::Down, false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
+                this.walk_grid(Walk::Up, false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                this.walk_grid(Walk::Left, false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                this.walk_grid(Walk::Right, false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectFirst, window, cx| {
+                this.walk_grid(Walk::First, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectLast, window, cx| {
+                this.walk_grid(Walk::Last, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                let rows = this.page_rows(window, cx);
+                this.walk_grid(Walk::PageDown(rows), true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                let rows = this.page_rows(window, cx);
+                this.walk_grid(Walk::PageUp(rows), true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Activate, _, cx| {
+                if !this.open_tile(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Space, window, cx| {
+                // a grid the pointer focused leaves Space to play and pause, as the page does
+                if !this.open_tile(cx) {
+                    window.dispatch_action(Box::new(input::TogglePlayback), cx);
+                }
+            }))
+            .child(cards)
+            .into_any_element()
+    }
+
+    /// Takes the keyboard one `walk` through the grid and brings the tile it reaches into view,
+    /// gliding there when `glide`. The first key into a grid with no tile marked marks the first
+    /// tile in view rather than moving on from it.
+    fn walk_grid(&mut self, walk: Walk, glide: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid_clicked = false;
+        let reached = self
+            .grid_caret
+            .and_then(|caret| grid_walk::walk(&self.card_rows, caret, walk))
+            .or_else(|| self.entry_tile(window, cx));
+        let Some(display) = reached else {
+            return;
+        };
+        self.grid_caret = Some(display);
+        self.reveal_tile(display, glide, window, cx);
+        cx.notify();
+    }
+
+    /// Opens the tile the keys reached, as a click on it would, answering whether there was one.
+    fn open_tile(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(display) = self.grid_caret.filter(|_| !self.grid_clicked) else {
+            return false;
+        };
+        match self.section {
+            Section::Songs => self.tracks().play_or_toggle(display, cx),
+            Section::Albums => self.open_album(display, cx),
+            Section::Playlists => self.open_playlist(display, cx),
+            Section::Artists => self.open_artist(display, cx),
+        }
+        true
+    }
+
+    /// The tile the keyboard starts from as it comes into the grid: the first one in view.
+    fn entry_tile(&self, window: &Window, cx: &App) -> Option<usize> {
+        let inset = cx.theme().metrics.inset;
+        let heights = deck_heights(&self.card_rows, self.card_tile, self.card_heading);
+        let lead = deck_lead(&self.card_rows, inset, window);
+        let scroll = self.card_scrollbar.read(cx).scroll().clone();
+        let depth = (scrolled(&scroll) - lead).max(Pixels::ZERO);
+        let (top, into) = Deck::at(&heights, deck_gap(window), depth);
+        grid_walk::entry(&self.card_rows, top, into > Pixels::ZERO)
+    }
+
+    /// How many rows of tiles a page key walks: those the view shows whole, and at least one.
+    fn page_rows(&self, window: &Window, cx: &App) -> usize {
+        let view = self.grid_view(cx);
+        let row = self.card_tile + deck_gap(window);
+        match row > Pixels::ZERO {
+            true => ((view / row).floor() as usize).max(1),
+            false => 1,
+        }
+    }
+
+    /// How tall the part of the grid's page is that the player bar leaves uncovered.
+    fn grid_view(&self, cx: &App) -> Pixels {
+        let height = self.card_scrollbar.read(cx).scroll().bounds().size.height;
+        (height - Chrome::bottom(cx)).max(Pixels::ZERO)
+    }
+
+    /// Scrolls the grid just far enough to show the row holding the tile at `display`, gliding
+    /// there when `glide`.
+    fn reveal_tile(&self, display: usize, glide: bool, window: &mut Window, cx: &mut App) {
+        let Some(index) = deck_row(&self.card_rows, DeckKey::Card(display)) else {
+            return;
+        };
+        let inset = cx.theme().metrics.inset;
+        let heights = deck_heights(&self.card_rows, self.card_tile, self.card_heading);
+        let tops = Deck::tops(&heights, deck_gap(window));
+        let (Some(top), Some(height)) = (tops.get(index), heights.get(index)) else {
+            return;
+        };
+        let top = deck_lead(&self.card_rows, inset, window) + *top;
+        let view = self.grid_view(cx);
+        self.card_scrollbar.update(cx, |bar, _| {
+            let shown = scrolled(bar.scroll());
+            let goal = revealed(shown, top, *height, view);
+            if goal == shown {
+                return;
+            }
+            match glide {
+                true => bar.aim(-goal, window),
+                false => bar.place(-goal),
+            }
+        });
     }
 }
 
@@ -1524,7 +1717,10 @@ impl Render for LibraryView {
                 Some(note) => crate::chrome::Chrome::sides(Pixels::ZERO, window, cx)
                     .pad(note.size_full())
                     .into_any_element(),
-                None => self.cards(window, cx),
+                None => {
+                    let cards = self.cards(window, cx);
+                    self.grid(cards, cx)
+                }
             },
         };
 
@@ -1554,6 +1750,7 @@ impl Searchable for LibraryView {
     /// filters and sorts one list rather than all four.
     fn search(&mut self, query: &str, cx: &mut Context<Self>) {
         self.cards_dirty = true;
+        self.grid_caret = None;
         query.clone_into(&mut self.query);
         let shown = self.section;
         for section in Section::ALL {
@@ -1778,6 +1975,16 @@ pub(super) fn playing_row<'a>(
     Playing::One(row)
 }
 
+/// Where the scroll stands once a band `height` tall at `top` is in a view `view` tall that
+/// stands at `shown`: where it was while the band is in view already, and otherwise just far
+/// enough, with the band's top winning in a view too short for all of it.
+fn revealed(shown: Pixels, top: Pixels, height: Pixels, view: Pixels) -> Pixels {
+    if view <= Pixels::ZERO {
+        return shown;
+    }
+    shown.max(top + height - view).min(top).max(Pixels::ZERO)
+}
+
 fn deck_gap(window: &Window) -> Pixels {
     snapped(window.rem_size() * 1.5, window)
 }
@@ -1814,6 +2021,27 @@ fn deck_heights(rows: &[DeckRow], tile: Pixels, heading: Pixels) -> Vec<Pixels> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tile_in_view_keeps_the_scroll_where_it_is() {
+        assert_eq!(revealed(px(100.), px(150.), px(50.), px(300.)), px(100.));
+    }
+
+    #[test]
+    fn a_tile_below_the_view_scrolls_up_just_far_enough() {
+        assert_eq!(revealed(px(0.), px(400.), px(100.), px(300.)), px(200.));
+    }
+
+    #[test]
+    fn a_tile_above_the_view_brings_its_top_to_the_top() {
+        assert_eq!(revealed(px(500.), px(200.), px(100.), px(300.)), px(200.));
+    }
+
+    #[test]
+    fn a_tile_taller_than_the_view_shows_its_top() {
+        assert_eq!(revealed(px(0.), px(400.), px(500.), px(300.)), px(400.));
+        assert_eq!(revealed(px(40.), px(10.), px(50.), px(0.)), px(40.));
+    }
 
     #[test]
     fn card_anchor_follows_a_repacked_row() {

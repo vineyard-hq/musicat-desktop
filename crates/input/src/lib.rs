@@ -99,6 +99,12 @@ pub const REVIEW_CONTEXT: &str = "ImportReview";
 /// on to the review. Tab anywhere else on the page does what it does on any page.
 pub const REVIEW_PAGE_CONTEXT: &str = "ImportReviewPage";
 
+/// The context of a grid of tiles that holds the focus, such as the library's albums. The arrow
+/// keys walk its tiles, Home and End go to either end, the page keys a screenful, and Enter and
+/// Space open the tile the keys reached. Space arrives as its own action, so a grid the pointer
+/// focused can hand it on to play and pause.
+pub const GRID_CONTEXT: &str = "CardGrid";
+
 /// The floating player owns its close and restore shortcuts only while focused.
 pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
 
@@ -183,6 +189,17 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("enter", Activate, Some(&browsing)),
         KeyBinding::new("delete", Remove, Some(&browsing)),
         KeyBinding::new("escape", Deselect, Some(&browsing)),
+        KeyBinding::new("down", SelectNext, Some(GRID_CONTEXT)),
+        KeyBinding::new("up", SelectPrevious, Some(GRID_CONTEXT)),
+        KeyBinding::new("left", SelectLeft, Some(GRID_CONTEXT)),
+        KeyBinding::new("right", SelectRight, Some(GRID_CONTEXT)),
+        KeyBinding::new("home", SelectFirst, Some(GRID_CONTEXT)),
+        KeyBinding::new("end", SelectLast, Some(GRID_CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(GRID_CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(GRID_CONTEXT)),
+        KeyBinding::new("enter", Activate, Some(GRID_CONTEXT)),
+        // Space opens the tile the keys reached, and plays and pauses in a grid a click focused
+        KeyBinding::new("space", Space, Some(GRID_CONTEXT)),
         KeyBinding::new("down", SelectNext, filter),
         KeyBinding::new("up", SelectPrevious, filter),
         KeyBinding::new("shift-down", SelectNext, filter),
