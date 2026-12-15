@@ -167,15 +167,19 @@ pub(crate) fn save_path(
 
 fn import_from(folder: bool, cx: &mut App) {
     let library = Musicat::global(cx).library.clone();
-    // folder picking keeps the system's own title and lists no files
+    // Folder picking keeps the system's own title and lists no files. The library reads any
+    // file it is given as M3U, so a list of paths saved under another name stays a choice.
     let (title, filters) = match folder {
         true => (None, Vec::new()),
         false => (
             Some(t!("playlist-import-local-prompt")),
-            vec![PathPromptFilter::new(
-                t!("playlist-import-filter-m3u"),
-                state::IMPORT_M3U_EXTENSIONS,
-            )],
+            vec![
+                PathPromptFilter::new(
+                    t!("playlist-import-filter-m3u"),
+                    state::IMPORT_M3U_EXTENSIONS,
+                ),
+                PathPromptFilter::any(t!("playlist-import-filter-all")),
+            ],
         ),
     };
     pick_path(
