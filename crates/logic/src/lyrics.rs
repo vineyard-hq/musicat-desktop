@@ -16,6 +16,10 @@ pub type Reply = (Option<&'static str>, Vec<LyricsHit>);
 /// source is not a reply, so its silence is never kept as a track with no lyrics.
 const SOURCE_TIME_LIMIT: Duration = Duration::from_secs(10);
 
+/// Cold lookup budget for word timing before showing an available fallback. Cached,
+/// local and excellent results can appear immediately.
+pub const PATIENCE: Duration = Duration::from_millis(1_300);
+
 /// Where `source` stands in the user's priority. Sources missing from it come last.
 pub fn rank_in(priority: &[String], source: &str) -> usize {
     priority

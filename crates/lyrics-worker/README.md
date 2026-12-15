@@ -19,6 +19,17 @@ define the JSON request and newline-delimited response. Each successful source
 sends one reply, including empty results. A missing reply indicates failure. The
 final `done` event distinguishes completion from a dropped connection.
 
+Set `MUSICAT_LYRICS_TRIAL=1` on the private worker to include QQ Music and Kuwo.
+Leave it unset or set it to `0` for the five core sources. Only the worker calls
+these unofficial guest endpoints. It sends search terms and recording identifiers
+over HTTPS. The trial requires no accounts or credentials.
+
+Both sources start alongside the core word-timed sources. Each has four concurrent
+slots and three seconds per lookup, including queue time. They never delay the
+start of the line and plain fallbacks. Missing trial replies have no effect on
+whether Desktop considers the core lookup complete. Late results can improve the
+next play. The sheet already on screen stays in place.
+
 ## Timing experiment
 
 Run these from the repository root with the development API selected.
@@ -27,7 +38,9 @@ Run these from the repository root with the development API selected.
 cargo run --locked -p probe --example lyrics_replay -- record 10
 cargo run --locked -p probe --example lyrics_replay -- replay 10 --verbose
 cargo run --locked -p probe --example lyrics_replay -- record 50
-cargo run --locked -p probe --example lyrics_replay -- replay 50 --deadline 750
+cargo run --locked -p probe --example lyrics_replay -- replay 50
+cargo run --locked -p probe --example lyrics_replay -- replay 50 --core-only
+cargo run --locked -p probe --example lyrics_replay -- replay 50 --deadline 1000
 ```
 
 The three sample sizes (10, 50 and 250) overlap. Recording resumes completed tracks
@@ -35,6 +48,11 @@ from the same database. Use a separate `--db` path per API or experiment. The re
 uses a lock file beside the database. Always use the same path to a database, since
 an alias such as a symlink can create a separate lock. Replay stays offline and
 rejects mixed API recordings.
+
+Compare the same recording with and without `--core-only` to measure the trial.
+The core replay finishes at the last core reply if all five arrived. If any are
+missing it keeps the recorded finish time because the stream gives no failure
+timestamps. Both replays share the same network conditions and resource contention.
 
 Recordings contain lyrics. Keep them local. Git ignores `lyrics-replay/replay.sqlite`
 and its sidecars under both `target` and a custom `CARGO_TARGET_DIR`. When using

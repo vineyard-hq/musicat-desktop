@@ -5,6 +5,7 @@
 
 use music::LyricsQuery;
 use music::version::{self, Version};
+use unicode_normalization::UnicodeNormalization as _;
 
 /// Short and native names of a language, each with the English name it stands for, so
 /// `JP Ver.` and `日本語ver` name the same version as `Japanese Version`.
@@ -75,10 +76,71 @@ fn asked(query: &LyricsQuery) -> Vec<Named> {
     named(&query.title, query.album.as_deref())
 }
 
+/// Two live performances or remixes can be almost exactly the same length. Keep
+/// unfamiliar qualifiers too, since a catalogue may label a tribute or backing
+/// track only there, even when it credits the original artist.
+pub(crate) fn same_take(query: &LyricsQuery, title: &str, album: Option<&str>) -> bool {
+    take_labels(&query.title, query.album.as_deref()) == take_labels(title, album)
+}
+
+/// Use the album to distinguish concerts or mixes when the title only says "Live",
+/// "Session" or "Remix", or carries no performance label at all.
+fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
+    let mut labels = version::qualifiers(title)
+        .into_iter()
+        .filter(|label| {
+            let versions = version::named_by(label);
+            if versions.is_empty() {
+                return !matches!(label.as_str(), "explicit" | "album" | "original")
+                    && !label.starts_with("feat. ")
+                    && !label.starts_with("ft. ");
+            }
+            versions.iter().any(|version| {
+                matches!(
+                    version,
+                    Version::Live | Version::Session | Version::Remix | Version::Clean
+                )
+            })
+        })
+        .map(|label| music::text::key(&label))
+        .collect::<Vec<_>>();
+    if let Some(album) = album
+        && labels
+            .iter()
+            .all(|key| matches!(key.as_str(), "live" | "session" | "remix" | "clean"))
+        && named("", Some(album)).iter().any(|part| {
+            matches!(
+                part.version,
+                Version::Live | Version::Session | Version::Remix
+            )
+        })
+    {
+        labels.push(music::text::key(&version::plain(album)));
+        for part in version::qualifiers(album) {
+            if version::named_by(&part)
+                .iter()
+                .any(|v| matches!(v, Version::Live | Version::Session | Version::Remix))
+            {
+                labels.push(music::text::key(&part));
+            }
+        }
+    }
+    labels
+}
+
 /// The versions a title and album name that make a different recording, in a fixed order.
 fn named(title: &str, album: Option<&str>) -> Vec<Named> {
     let album = album.unwrap_or_default();
     let mut versions = version::versions(title, album);
+    // Single releases can name the remix only in the album's qualifier.
+    if !versions.contains(&Version::Remix)
+        && version::qualifiers(album).iter().any(|part| {
+            part.split(|c: char| !c.is_alphanumeric())
+                .any(|word| matches!(word, "remix" | "rmx"))
+        })
+    {
+        versions.push(Version::Remix);
+    }
     // an album marks every song on it live only when it clearly is a live record, so a studio
     // song on an album called "Live Forever" stays the studio recording
     if versions.contains(&Version::Live)
@@ -136,7 +198,16 @@ fn live_record(album: &str) -> bool {
     {
         return true;
     }
-    let lowered = album.to_lowercase();
+    let lowered = version::plain(album)
+        .nfc()
+        .collect::<String>()
+        .to_lowercase();
+    if lowered
+        .strip_prefix("live")
+        .is_some_and(|tail| tail.trim_start().starts_with([':', '：']))
+    {
+        return true;
+    }
     let words: Vec<&str> = lowered
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -211,10 +282,85 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_guest_or_another_concert_is_not_the_same_take() {
+        let mut song = query("Song");
+        song.artist = "Lead, Guest".to_owned();
+        assert!(!crate::same_recording(
+            &song,
+            "Song",
+            "Cover&Guest",
+            None,
+            None
+        ));
+        assert!(crate::same_recording(
+            &song,
+            "Song",
+            "Lead&Guest",
+            None,
+            None
+        ));
+        let same_take = |left, right| super::same_take(&query(left), right, None);
+        assert!(!same_take("Song (Live in Paris)", "Song (Live in London)"));
+        assert!(!same_take("Song (A Remix)", "Song (B Remix)"));
+        assert!(!same_take("Song (Recorded at the studio)", "Song"));
+        assert!(!same_take("Song", "Song (Single Version)"));
+        assert!(!same_take("Song", "Song (Clean)"));
+        assert!(!same_take("Song", "Song (KTV版伴奏)"));
+        assert!(!same_take(
+            "Song",
+            "Song (Tribute version originally performed by Artist)"
+        ));
+        assert!(same_take("Song", "Song (Explicit)"));
+    }
+
+    #[test]
+    fn matching_song_titles_do_not_hide_different_concert_albums() {
+        let mut song = query("Song");
+        song.album = Some("Live in Paris".to_owned());
+        song.duration = std::time::Duration::from_secs(210);
+        let matches = |album| {
+            crate::same_recording(&song, "Song", "Artist", Some(album), Some(song.duration))
+        };
+        assert!(!matches("Live in London"));
+        assert!(matches("Live in Paris (Deluxe Edition)"));
+    }
+
+    #[test]
+    fn a_studio_take_cannot_confirm_a_session_or_an_album_remix() {
+        let mut session = query("Song (Recorded at the studio)");
+        session.album = Some("Deezer Sessions".to_owned());
+        assert!(!crate::same_recording(
+            &session,
+            "Song",
+            "Artist",
+            None,
+            Some(std::time::Duration::from_secs(239))
+        ));
+        assert!(apart(&query("Song"), "Song", Some("Song (Club Remix)")));
+        for album in [
+            "Album (2019 Mix)",
+            "Album (VIP Edition)",
+            "Album - The Bootleg Series",
+        ] {
+            assert!(confirmed(&query("Song"), "Song", Some(album)), "{album}");
+        }
+        assert!(confirmed(
+            &query("Song (Club Remix)"),
+            "Song",
+            Some("Song (Club Remix)")
+        ));
+    }
+
+    #[test]
     fn a_live_album_still_marks_its_songs() {
         let studio = query("Song");
         for album in [
             "Live at Wembley",
+            "Live: Wembley",
+            "Live a\u{300} Paris",
+            "Live：Wembley",
+            "Coldplay Live (Deluxe Edition)",
+            "Live (Remastered)",
             "Live in London",
             "Live 1975-85",
             "Greatest Hits (Live)",

@@ -19,6 +19,8 @@ use tokio_stream::wrappers::ReceiverStream;
 const FALLBACK_DELAY: Duration = Duration::from_millis(300);
 /// The longest one source may take over one lookup, its wait for a free slot included.
 const SOURCE_LIMIT: Duration = Duration::from_secs(8);
+/// Optional catalogues can improve the next play without tying up an entire lookup.
+const TRIAL_LIMIT: Duration = Duration::from_secs(3);
 /// How many lookups one source serves at once across every request.
 const SOURCE_CONCURRENCY: usize = 16;
 
@@ -41,6 +43,7 @@ pub struct Source {
 #[derive(Clone)]
 pub struct Sources {
     rich: Vec<Source>,
+    trial: Vec<Source>,
     fallback: Vec<Source>,
     schedule: Schedule,
 }
@@ -115,14 +118,21 @@ impl Sources {
     pub fn new(rich: Vec<Source>, fallback: Vec<Source>, schedule: Schedule) -> Self {
         Self {
             rich,
+            trial: Vec::new(),
             fallback,
             schedule,
         }
     }
 
+    /// Trial sources race the core timed sources but never hold back their fallbacks.
+    pub fn with_trial(mut self, trial: Vec<Source>) -> Self {
+        self.trial = trial;
+        self
+    }
+
     /// Starts asking every source about `query` and hands back their answers as they land.
     pub fn lookup(&self, query: LyricsQuery) -> Answers {
-        let capacity = self.rich.len() + self.fallback.len() + 1;
+        let capacity = self.rich.len() + self.fallback.len() + self.trial.len() + 1;
         let (sender, receiver) = mpsc::channel(capacity);
         let task = tokio::spawn(self.clone().run(Arc::new(query), sender)).abort_handle();
         Answers {
@@ -142,6 +152,7 @@ impl Sources {
         for source in self.rich {
             rich.insert(asks.spawn(source.ask(query.clone(), limit)).id());
         }
+        start(&mut asks, self.trial, &query, limit.min(TRIAL_LIMIT));
         let mut fallback = Some(self.fallback).filter(|sources| !sources.is_empty());
         loop {
             if rich.is_empty()
@@ -351,6 +362,22 @@ mod tests {
         );
         assert_eq!(started(&log, "Slow"), Duration::ZERO);
         assert_eq!(started(&log, "Plain"), ms(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_trial_never_holds_back_fallbacks() {
+        let origin = Instant::now();
+        let log = Arc::new(Log::default());
+        let sources = Sources::new(
+            mocks(origin, &log, &[("Core", 60, Reply::Hits(0))]),
+            mocks(origin, &log, &[("Plain", 10, Reply::Hits(1))]),
+            Schedule::default(),
+        )
+        .with_trial(mocks(origin, &log, &[("Trial", 5000, Reply::Hits(1))]));
+        let answers = collect(sources.lookup(query()), origin).await;
+        assert_eq!(started(&log, "Trial"), Duration::ZERO);
+        assert_eq!(answers, [("Core", 0, ms(60)), ("Plain", 1, ms(70))]);
+        assert_eq!(origin.elapsed(), TRIAL_LIMIT);
     }
 
     #[tokio::test(start_paused = true)]

@@ -68,7 +68,18 @@ const LRC_RED_CREDIT: LyricsCredit = LyricsCredit {
 
 /// The credit a sheet from `source` has to carry, or `None` when its source asks for none.
 pub fn credit(source: &str) -> Option<LyricsCredit> {
-    (source == LRC_RED).then_some(LRC_RED_CREDIT)
+    match source {
+        LRC_RED => Some(LRC_RED_CREDIT),
+        "QQ Music" => Some(LyricsCredit {
+            name: "QQ Music",
+            url: "https://y.qq.com",
+        }),
+        "Kuwo" => Some(LyricsCredit {
+            name: "Kuwo",
+            url: "https://www.kuwo.cn",
+        }),
+        _ => None,
+    }
 }
 
 pub fn rank(query: &LyricsQuery, hits: Vec<LyricsHit>) -> Vec<LyricsHit> {
@@ -235,6 +246,31 @@ pub fn released(
     duration.is_none_or(|duration| {
         query.duration.is_zero() || duration.as_secs().abs_diff(query.duration.as_secs()) <= WAY_OFF
     })
+}
+
+/// Require the same recording labels in both directions for trial catalogues. An unlabelled
+/// studio take cannot stand in for a live recording just because the lengths are close.
+pub fn same_recording(
+    query: &LyricsQuery,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    duration: Option<Duration>,
+) -> bool {
+    if !released(query, title, artist, album, duration)
+        || undecorated(title) != undecorated(&query.title)
+        || !recording::confirmed(query, title, album)
+    {
+        return false;
+    }
+    // A shared guest credit alone can admit a cover. Require the lead credit and
+    // reject extra artists, including remixes that only change the artist list.
+    let artists = |value: &str| artist_names(value).map(undecorated).collect::<Vec<_>>();
+    let wanted = artists(&query.artist);
+    let found = artists(artist);
+    found.first() == wanted.first()
+        && found.iter().all(|name| wanted.contains(name))
+        && recording::same_take(query, title, album)
 }
 
 /// [`matched`] for a song a source lists before handing over its lyrics, so a source can skip

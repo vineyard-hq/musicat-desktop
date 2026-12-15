@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Entity, Task};
-use logic::lyrics::{Gathered, allowed, gather, ordered_with_romanizer, sole};
+use logic::lyrics::{Gathered, PATIENCE, allowed, gather, ordered_with_romanizer, sole};
 use lyrics::LOCAL;
 use lyrics::romanize::{Romanizer, Scripts};
 use music::lyrics_wire::SOURCES;
@@ -25,10 +25,6 @@ pub enum LyricsState {
 }
 
 const SAVE_DELAY: Duration = Duration::from_millis(800);
-
-/// How long a lookup with nothing on screen waits for a sheet no source can beat before it shows
-/// the best it has. A sheet held from an earlier play or read from the file shows at once.
-const PATIENCE: Duration = Duration::from_millis(1000);
 
 /// How long to wait before each recheck of a track whose sole source is still looking, while
 /// its lyrics are on screen. Musicat's queue runs every five minutes, so the waits reach a
@@ -912,7 +908,7 @@ impl Lyrics {
             .iter()
             .map(|provider| provider.name())
             .collect();
-        for source in SOURCES {
+        for source in SOURCES.iter().chain(music::lyrics_wire::OPTIONAL_SOURCES) {
             if !known.contains(source) {
                 known.push(source);
             }

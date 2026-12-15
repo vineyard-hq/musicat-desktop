@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use lyrics::lrc;
 use music::{Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice};
 use serde::Deserialize;
-use tokio::task::JoinSet;
+
+use crate::candidates::{Found, Songs};
 
 const SOURCE: &str = "NetEase";
 const SEARCH: &str = "https://music.163.com/api/search/get";
@@ -105,6 +106,13 @@ impl Song {
     fn length(&self) -> Option<Duration> {
         (self.duration > 0).then(|| Duration::from_millis(self.duration))
     }
+
+    /// How many whole seconds this song's length lies from `duration`, the shortlist's order.
+    fn gap(&self, duration: Duration) -> u64 {
+        Duration::from_millis(self.duration)
+            .as_secs()
+            .abs_diff(duration.as_secs())
+    }
 }
 
 #[derive(Deserialize)]
@@ -157,36 +165,28 @@ impl LyricsProvider for NetEase {
         // and it never takes a shortlist place from one that is
         let songs = songs.into_iter().filter(|song| song.is(query)).collect();
 
-        let mut tasks = JoinSet::new();
+        let mut asked = Songs::default();
         for song in shortlist(songs, query.duration) {
             let netease = Self {
                 http: self.http.clone(),
             };
-            tasks.spawn(async move {
-                let sheet = netease
-                    .lyric(song.id)
-                    .await
-                    .inspect_err(|_| log::warn!("lyrics: netease did not hand over a sheet"))
-                    .ok()?;
-                hit(&song, &sheet)
+            asked.spawn(song.gap(query.duration), async move {
+                match netease.lyric(song.id).await {
+                    Ok(sheet) => Found::Hits(hit(&song, &sheet).into_iter().collect()),
+                    Err(_) => {
+                        log::warn!("lyrics: netease did not hand over a sheet");
+                        Found::Failed
+                    }
+                }
             });
         }
-
-        let mut hits = Vec::new();
-        while let Some(found) = tasks.join_next().await {
-            hits.extend(found.ok().flatten());
-        }
-        Ok(hits)
+        asked.gather(query, SOURCE).await
     }
 }
 
 fn shortlist(songs: Vec<Song>, duration: Duration) -> Vec<Song> {
     let mut songs = songs;
-    songs.sort_by_key(|song| {
-        Duration::from_millis(song.duration)
-            .as_secs()
-            .abs_diff(duration.as_secs())
-    });
+    songs.sort_by_key(|song| song.gap(duration));
     songs.truncate(CANDIDATES);
     songs
 }
@@ -205,29 +205,36 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
         .collect();
     // each sheet is checked for heading another song before the two are weighed, so a wrong
     // line-timed sheet never displaces a word-timed one that is right, and the credits of a
-    // sheet that heads another song are dropped with it
+    // sheet that heads another song are dropped with it. A right sheet that held a bare
+    // `Instrumental：` mark among the header lines it lost is marked quiet.
     let vetted = |lines: Option<Vec<LyricsLine>>| match lines {
         Some(mut lines) => {
+            let marked = lines.iter().any(|line| bare_quiet(&line.text));
             let right = lyrics::sheet::headed(&mut lines, &song.name, &artists);
             (
                 right.then_some(lines).filter(|lines| !lines.is_empty()),
                 right,
+                right && marked,
             )
         }
-        None => (None, true),
+        None => (None, true, false),
     };
-    let (worded, worded_right) = vetted(
+    let (worded, worded_right, worded_marked) = vetted(
         lyric(&sheet.yrc)
             .map(|yrc| parse_yrc(&yrc))
             .filter(|lines| !lines.is_empty()),
     );
-    let (timed, timed_right) = vetted(
+    let (timed, timed_right, timed_marked) = vetted(
         lyric(&sheet.lrc)
             .map(|text| lrc::parse(&text))
             .filter(|lines| !lines.is_empty()),
     );
     let lines = fuller(worded, timed);
-    let quiet = sheet.pure_music || lines.as_deref().is_some_and(lyrics::sheet::instrumental);
+    let quiet = sheet.pure_music
+        || match lines.as_deref() {
+            Some(lines) => lyrics::sheet::instrumental(lines),
+            None => worded_marked || timed_marked,
+        };
     let lyrics = match (lines, quiet) {
         (_, true) => lyrics::plain(""),
         (Some(lines), false) => Lyrics::Synced {
@@ -283,6 +290,15 @@ fn fuller(
         },
         (worded, timed) => worded.or(timed),
     }
+}
+
+/// Whether a line is nothing but an instrumental mark closed by a fullwidth colon, which the
+/// header check takes for a credit label and strips before the sheet can be read as quiet.
+fn bare_quiet(text: &str) -> bool {
+    text.trim()
+        .strip_suffix('\u{ff1a}')
+        .map(str::trim)
+        .is_some_and(|label| label.eq_ignore_ascii_case("instrumental") || label == "纯音乐")
 }
 
 #[derive(Deserialize)]
@@ -548,6 +564,38 @@ mod tests {
         };
         assert!(lines.iter().all(|line| line.words.is_none()));
         assert_eq!(found.writers, vec!["Right Writer".to_owned()]);
+    }
+
+    #[test]
+    fn a_bare_fullwidth_instrumental_mark_reads_as_quiet() {
+        let song = Song {
+            id: 1,
+            name: "Blinding Lights".to_owned(),
+            duration: 200_000,
+            artists: vec![Named {
+                name: Some("The Weeknd".to_owned()),
+            }],
+            album: None,
+        };
+        let sheet = |lrc: &str| Sheet {
+            yrc: None,
+            lrc: Some(Verse {
+                lyric: Some(lrc.to_owned()),
+            }),
+            pure_music: false,
+        };
+
+        let quiet = hit(
+            &song,
+            &sheet("[00:00.00]作曲：Max Martin\n[00:01.00]Instrumental：\n"),
+        )
+        .expect("the mark is kept");
+        assert!(quiet.instrumental);
+
+        let credited = sheet("[00:00.00]Instrumental：Max Martin\n[00:10.00]one\n[03:00.00]two\n");
+        let sung = hit(&song, &credited).expect("the lyrics are kept");
+        assert!(!sung.instrumental);
+        assert!(hit(&song, &sheet("[00:00.00]Instrumental：Max Martin\n")).is_none());
     }
 
     #[test]

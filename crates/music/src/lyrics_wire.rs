@@ -10,7 +10,12 @@ use crate::{Lyrics, LyricsHit, LyricsQuery, TrackKey};
 
 /// Cache identity of the lookup itself. Each sheet keeps its original source for credits.
 pub const ONLINE: &str = "Musicat Online";
+/// Core replies required to count a streamed lookup as complete.
 pub const SOURCES: &[&str] = &["Apple Music", "Kugou", "NetEase", "LrcLib", "YouTube Music"];
+
+/// Names the client can display and cache even when the server runs an optional trial.
+/// A worker without these catalogues can still complete every lookup.
+pub const OPTIONAL_SOURCES: &[&str] = &["QQ Music", "Kuwo"];
 
 /// Only recording metadata crosses the network. Local paths and account identifiers stay local.
 #[derive(Debug, Serialize, Deserialize)]
@@ -125,6 +130,7 @@ impl Event {
         };
         let source = SOURCES
             .iter()
+            .chain(OPTIONAL_SOURCES)
             .copied()
             .find(|name| *name == source)
             .ok_or_else(|| anyhow::anyhow!("unknown online lyrics source"))?;
@@ -157,6 +163,18 @@ fn valid_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_replies_are_known_but_never_required() {
+        for &source in OPTIONAL_SOURCES {
+            assert!(!SOURCES.contains(&source));
+            let reply = Event::reply(source, Vec::new())
+                .into_reply()
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.0, source);
+        }
+    }
 
     #[test]
     fn file_ids_and_account_names_stay_on_device() {
