@@ -297,3 +297,39 @@ toast-artist-link-failed = Couldn't link the artist
 toast-artist-link-unreadable = That isn't a link to a YouTube Music artist
 toast-playback-sync-available = Continue { $name } from another device?
 toast-playback-sync-continue = Continue on this device
+
+toast-import-started = Importing { $name }
+toast-import-keep-listening = You can keep listening
+toast-import-queued = { $name } will import after the one under way
+toast-import-not-started = Couldn't start the import
+toast-import-done = Playlist imported
+toast-import-added = { $count ->
+    [one] { $count } song added
+   *[other] { $count } songs added
+}
+toast-import-added-repeats = { $count ->
+    [one] { $count } song added
+   *[other] { $count } songs added
+} · { $repeats ->
+    [one] { $repeats } repeat kept once
+   *[other] { $repeats } repeats kept once
+}
+toast-import-some = { $count } of { $total } songs added
+toast-import-some-repeats = { $count } of { $total } songs added · { $repeats ->
+    [one] { $repeats } repeat kept once
+   *[other] { $repeats } repeats kept once
+}
+toast-import-partial = Playlist partly imported
+toast-import-partial-note = { $count } of { $total } songs could be read
+toast-import-stopped = Import stopped
+toast-import-stopped-note = { $count ->
+    [one] The song already added stays in the playlist
+   *[other] The { $count } songs already added stay in the playlist
+}
+toast-import-failed = Couldn't import { $name }
+toast-import-failed-unavailable = The list is private or no longer exists
+toast-import-failed-changed = The service kept answering in a way Musicat can't read. Try again later
+toast-import-failed-empty = There were no songs Musicat could bring over
+toast-import-failed-gone = The playlist was deleted while it was being filled
+toast-import-failed-refused = Your account wouldn't take the playlist
+toast-open-playlist = Open playlist

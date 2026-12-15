@@ -362,3 +362,9 @@ releases-unsupported = This service doesn't support New Releases yet.
 releases-guest = New Releases is unavailable in guest mode. Without a signed-in account, Musicat can't see which artists you follow.
 releases-offline = Reconnect to finish loading new releases.
 releases-incomplete = Some artists' releases could not be loaded.
+
+# playlist import progress
+playlist-importing = Importing · { $count } of { $total }
+playlist-importing-reading = Importing · reading the list
+playlist-importing-paused = Import paused · trying again soon
+playlist-import-stop = Stop import

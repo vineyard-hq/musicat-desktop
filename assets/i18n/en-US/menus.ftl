@@ -177,3 +177,56 @@ confirm-delete-named = Delete “{ $name }”? This cannot be undone.
 confirm-open-website-title = Open a website?
 confirm-open-website = This opens { $url } in your browser.
 confirm-continue = Continue
+
+# playlist import
+playlist-import-label = Or import from a link
+playlist-import-placeholder = Paste a link to a playlist
+playlist-import-sign-in = Sign in to import playlists
+playlist-import-offline = You're offline
+playlist-import-reading = Reading the list…
+playlist-import-start = Import
+playlist-import-update = Update that playlist
+playlist-import-new = Import as new
+playlist-import-card = { $list ->
+    [album] { $service } album
+    [track] { $service } song
+    [likes] Liked on { $service }
+   *[playlist] { $service } playlist
+} · { $count ->
+    [one] { $count } song
+   *[other] { $count } songs
+}
+playlist-import-card-uncounted = { $list ->
+    [album] { $service } album
+    [track] { $service } song
+    [likes] Liked on { $service }
+   *[playlist] { $service } playlist
+}
+playlist-import-parts = Playlists here hold up to 5,000 songs, so this one goes into { $count } playlists
+playlist-import-earlier = You imported this list before. Updating adds only what's new since, and leaves the songs you removed out.
+playlist-import-unrecognised = Musicat can't import this link
+playlist-import-unrecognised-hint = Paste a link to a YouTube Music, YouTube or SoundCloud playlist, album or song.
+playlist-import-mix = Mixes can't be imported
+playlist-import-mix-hint = YouTube makes a mix up again each time it's opened. Save it as a playlist first, then paste that link.
+playlist-import-elsewhere = Musicat can't read { $service } links yet
+playlist-import-elsewhere-hint = Export the playlist from { $service } as a CSV file, and import that file instead.
+playlist-import-unavailable = This playlist is private or doesn't exist
+playlist-import-unavailable-hint = Make it public, or check the link and paste it again.
+playlist-import-dead = This link leads nowhere
+playlist-import-dead-hint = Check the link and paste it again.
+playlist-import-changed = Musicat couldn't read this page
+playlist-import-changed-hint = Try again later, or export the playlist as a file.
+playlist-import-empty = This playlist has no songs
+playlist-import-empty-hint = Paste a link to a list with songs in it.
+playlist-import-offline-hint = Connect to the internet to import a playlist.
+import-service = { $service ->
+    [youtube-music] YouTube Music
+    [youtube] YouTube
+    [soundcloud] SoundCloud
+    [spotify] Spotify
+    [apple-music] Apple Music
+    [deezer] Deezer
+    [tidal] Tidal
+    [csv] CSV
+   *[m3u] M3U
+}
