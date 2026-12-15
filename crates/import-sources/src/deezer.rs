@@ -16,6 +16,8 @@ use serde::Deserialize;
 use crate::http::Http;
 use crate::read::{self, Raw};
 
+pub mod enrich;
+
 const API: &str = "https://api.deezer.com";
 /// Deezer allows 50 requests in 5 seconds from one address. One every 150 ms keeps a third of
 /// that free for the cover lookups that share the address.
