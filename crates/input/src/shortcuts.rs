@@ -12,7 +12,7 @@ use crate::{
     NavigateForward, OpenAlbums, OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists,
     OpenSearch, OpenSettings, OpenSongs, POWERBAR_CONTEXT, Refresh, ResetFontSize, SEARCH_CONTEXT,
     SeekBack, SeekForward, SongNext, SongPrevious, ToggleFullscreen, ToggleLyrics,
-    ToggleMiniPlayer, TogglePlayback, TogglePowerbar, ToggleQueue, ToggleShuffle,
+    ToggleMiniPlayer, TogglePlayback, TogglePowerbar, ToggleQueue, ToggleShuffle, ToggleSidebar,
     ToggleWindowFullscreen, VolumeDown, VolumeUp, WORKSPACE_CONTEXT,
 };
 
@@ -377,6 +377,15 @@ const SHORTCUTS: &[Shortcut] = &[
         scope: Scope::Anywhere,
         bind: bind::<ToggleLyrics>,
         defaults: &["l"],
+        mac: &[],
+    },
+    Shortcut {
+        id: "toggle-sidebar",
+        key: "keybind-toggle-sidebar",
+        section: Section::View,
+        scope: Scope::Anywhere,
+        bind: bind::<ToggleSidebar>,
+        defaults: &["cmd-b", "ctrl-b"],
         mac: &[],
     },
     Shortcut {
@@ -802,6 +811,22 @@ mod tests {
                 .unwrap()
                 .eval(&stack(&[MINI_PLAYER_CONTEXT]))
         );
+    }
+
+    #[gpui::test]
+    fn the_sidebar_toggles_while_a_text_field_has_focus(cx: &mut TestAppContext) {
+        let binding = cx.update(|cx| binding_of::<ToggleSidebar>(cx));
+        assert!(binding.predicate().is_none());
+    }
+
+    #[test]
+    fn settings_shows_no_sidebar_key_the_user_gave_another_shortcut() {
+        let overrides = BTreeMap::from([(
+            "toggle-powerbar".to_owned(),
+            vec!["cmd-b".to_owned(), "ctrl-b".to_owned()],
+        )]);
+        assert_eq!(crate::shown("toggle-sidebar", &overrides), None);
+        assert!(crate::shown("toggle-sidebar", &BTreeMap::new()).is_some());
     }
 
     #[gpui::test]

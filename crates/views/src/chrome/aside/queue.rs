@@ -302,6 +302,8 @@ impl QueuePanel {
                                 false => theme.muted_foreground,
                             })
                             .disabled(!self.playback.read(cx).suggestions_allowed())
+                            // repeat all loops the queue, so nothing is left to follow it
+                            .reason(t!("queue-radio-repeat-all"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.playback
                                     .update(cx, |playback, cx| playback.toggle_radio(cx));

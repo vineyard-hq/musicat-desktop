@@ -1081,3 +1081,26 @@ async fn movable_row_keeps_its_role_name_and_place(cx: &mut TestAppContext) {
         "a row that can be dragged into a new order loses its place in the list: {lines:?}"
     );
 }
+
+/// A button turned off with a reason announces it, so a screen reader hears why it cannot be
+/// pressed the way a pointer reads it off the tooltip.
+#[gpui::test]
+async fn disabled_button_reads_its_reason_as_description(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Button::new("toggle-radio")
+            .icon("icons/radio.svg")
+            .tooltip("queue-radio")
+            .disabled(true)
+            .reason("Turn off repeat all first")
+            .render(window, cx)
+            .into_element();
+        snapshot("held-button", &element)
+    });
+    let lines = rendered(&lines, "held-button");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("description=Some(\"Turn off repeat all first\")")),
+        "a button turned off drops its reason, so why it is off goes unheard: {lines:?}"
+    );
+}

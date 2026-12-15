@@ -5,8 +5,8 @@ use input::{
     COVER_VIEWER_CONTEXT, CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenAlbums,
     OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenSearch, OpenSettings,
     OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers, Throttle as _,
-    ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleWindowFullscreen,
-    ZoomWindow,
+    ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleSidebar,
+    ToggleWindowFullscreen, ZoomWindow,
 };
 use music::TrackId;
 use music::features::Playcounts;
@@ -343,11 +343,10 @@ impl Root {
         let ambient = cx.new(Ambient::new);
 
         let title_bar = cx.new(TitleBar::new);
+        // A click goes straight to the sidebar rather than through the toggle throttle, which is
+        // there for held keys, so an accessibility client pressing twice in a row is heard.
         cx.subscribe(&title_bar, |this, _, event, cx| match event {
-            TitleBarEvent::ToggleSidebar => this
-                .shells
-                .workspace
-                .update(cx, |workspace, cx| workspace.toggle_sidebar(cx)),
+            TitleBarEvent::ToggleSidebar => this.toggle_sidebar(cx),
             TitleBarEvent::ToggleSidebarRight => this
                 .shells
                 .workspace
@@ -662,6 +661,20 @@ impl Root {
             return;
         };
         toolbar.update(cx, |toolbar, cx| toolbar.focus(window, cx));
+    }
+
+    /// Shows or hides the left sidebar, from the shortcut or the title bar. Only the workspace
+    /// has one, so fullscreen and the sign-in screen leave it as it is, and Settings covers it.
+    fn toggle_sidebar(&self, cx: &mut Context<Self>) {
+        if self.signing_in
+            || self.screens.settings_open
+            || !matches!(self.view, RootView::Workspace)
+        {
+            return;
+        }
+        self.shells
+            .workspace
+            .update(cx, |workspace, cx| workspace.toggle_sidebar(cx));
     }
 
     fn show_side(&self, tab: SideTab, cx: &mut Context<Self>) {
@@ -1974,7 +1987,7 @@ impl Render for Root {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 |_, _, cx| forward(cx),
             )
-            // A toggle pressed twice in a row would open and close its screen mid-animation.
+            // A held toggle key would open and close its screen on every repeat.
             .throttle_toggles()
             .on_action(cx.listener(|_, _: &NavigateBack, _, cx| back(cx)))
             .on_action(cx.listener(|_, _: &NavigateForward, _, cx| forward(cx)))
@@ -2012,6 +2025,7 @@ impl Render for Root {
             .on_action(
                 cx.listener(|this, _: &ToggleLyrics, _, cx| this.show_side(SideTab::Lyrics, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &TogglePowerbar, window, cx| {
                 // The sign-in screen stands in for every shell, so there is nothing to search.
                 if !this.signing_in && !this.screens.settings_open {
