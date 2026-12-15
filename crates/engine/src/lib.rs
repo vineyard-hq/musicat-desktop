@@ -302,7 +302,8 @@ enum Command {
         segue: bool,
     },
     /// Take back the gapless join lined up behind the current track. A join the decoder has
-    /// already crossed stays, and the load that follows replaces it.
+    /// already crossed but nobody has heard yet is withdrawn too, so the current track ends
+    /// plainly at its last sample.
     Unline,
     /// Drop what was fetched or is fetching ahead and the join lined up behind the current
     /// track, so nothing more of it downloads. The current track plays on.
@@ -1159,6 +1160,11 @@ async fn dispatch<F: Fetch>(
     let mut sought: Option<u64> = None;
     // a first write read while a join was already waiting, published once that join settles
     let mut held: Option<u32> = None;
+    // Whether `current` is a track a join moved onto that no load has taken over yet. The app
+    // has not heard of that join, so a segue it asks for still means the track it thinks is
+    // playing: lined up behind this one, it would make a seamless load of it resume a track
+    // that is only queued while this one sounds on.
+    let mut unloaded = false;
     let (fetched, mut arrivals) = unbounded_channel::<Fetched<F>>();
     // the wait on the current track's download, so the state hears when all of it is in
     let mut watching = None;
@@ -1197,6 +1203,11 @@ async fn dispatch<F: Fetch>(
                     // a join that moved the engine on has settled whatever seek came before it
                     if !same_active(current.as_ref(), before.as_ref()) {
                         sought = None;
+                        unloaded = current.is_some();
+                        // a segue still fetching was asked for behind the track that ended
+                        if unloaded && let Some(pending) = preloading.as_mut() {
+                            pending.segue = false;
+                        }
                     }
                     if crossed.is_some() {
                         // a pause that came after the seek starts the next track paused
@@ -1215,6 +1226,7 @@ async fn dispatch<F: Fetch>(
                 match command {
                     Command::Load { id, at, play, seamless, request: issued } => {
                         sought = None;
+                        unloaded = false;
                         let joined = segued.as_ref().is_some_and(|active| active.id == id);
                         // Only an engine that is still sounding can be carried on from. A
                         // silenced one holds a track paused where it stopped, and resuming it
@@ -1320,6 +1332,7 @@ async fn dispatch<F: Fetch>(
                         }
                     }
                     Command::Preload { id, segue } => {
+                        let segue = segue && !unloaded;
                         let Some(current_active) = current.as_ref() else {
                             continue;
                         };
@@ -1373,9 +1386,8 @@ async fn dispatch<F: Fetch>(
                         waiting = None;
                         preloading = None;
                         // A join already crossed leaves the current track there until its watch
-                        // takes it, and that one plays on. Its first samples are already queued
-                        // behind the end of the one heard, so no unfetch can take it back: an
-                        // engine that must keep a next song from starting never lines one up.
+                        // takes it. The audio thread withdraws that follower while its end is
+                        // still unheard, and only a follower already heard plays on.
                         ahead.take_if(|(id, _)| {
                             current.as_ref().is_none_or(|active| active.id != *id)
                         });
@@ -1401,6 +1413,7 @@ async fn dispatch<F: Fetch>(
                     }
                     Command::Stop => {
                         sought = None;
+                        unloaded = false;
                         segued = None;
                         waiting = None;
                         epoch += 1;
@@ -1545,6 +1558,7 @@ async fn dispatch<F: Fetch>(
                     continue;
                 }
                 if segue
+                    && !unloaded
                     && let Some(current_active) = current.as_ref()
                 {
                     let active = Active {
@@ -2285,7 +2299,18 @@ fn audio_loop<F: Fetch>(
                         queued = Some((active, loaded));
                     }
                 },
-                Job::Unqueue => queued = None,
+                Job::Unqueue => {
+                    queued = None;
+                    if withdraw_follower(
+                        &mut joining,
+                        current.as_ref().map(|held| held.load),
+                        &mut written,
+                        || paced.flush() as u64,
+                    ) {
+                        current = None;
+                        seek_gate.set(None);
+                    }
+                }
                 Job::Stop => {
                     pending_start = None;
                     pending_control = None;
@@ -2627,6 +2652,32 @@ fn audio_loop<F: Fetch>(
             Err(_) => return,
         }
     }
+}
+
+/// Takes back the follower a join crossed onto before the end of the track ahead is heard, as
+/// when the app unlines it. Its first samples are already queued behind that end and cannot be
+/// taken out, so the join becomes a plain end: the claim clears what was written past it, as it
+/// does for a follower whose read failed. The end may still sit in the resampler, which only the
+/// follower's writes would have let out, so `flush` lets it out and the mark moves to where it
+/// lands. Returns whether `decoding`, the follower's decoder, has to be dropped.
+fn withdraw_follower<F: Fetch>(
+    joining: &mut Option<Join<F>>,
+    decoding: Option<LoadId>,
+    written: &mut u64,
+    flush: impl FnOnce() -> u64,
+) -> bool {
+    let Some(join) = joining.as_mut() else {
+        return false;
+    };
+    if join.next.as_ref().map(|(next, _)| next.load) != decoding || decoding.is_none() {
+        return false;
+    }
+    join.next = None;
+    if *written < join.at {
+        *written += flush();
+        join.at = join.at.min(*written);
+    }
+    true
 }
 
 /// Claim a clean end under the command lock, with the sequence of the last command issued before
@@ -3844,6 +3895,93 @@ mod tests {
             }) if id.provider() == Some("one") && reported == request
         ));
         assert!(event_rx.try_recv().is_err());
+    }
+
+    /// An unline that lands after the decoder crossed onto the follower, but before the end of
+    /// the track ahead is heard, turns the join into a plain end: the follower's decoder goes and
+    /// the claim reports no next track, so nothing of it is announced or kept playing. Once the
+    /// join is claimed the follower is the track being heard and an unline leaves it alone.
+    #[test]
+    fn an_unline_withdraws_a_follower_crossed_but_not_heard() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let request = PlayRequest::fresh();
+        let follower = active(2, "two", request);
+        let next = || Some((follower.clone(), None));
+        let mut joining = Some(test_join(active(1, "one", request), next(), 4096, None));
+        // the follower already wrote past the end, so nothing is left to let out
+        let mut written = 6000;
+        let unflushed = || panic!("nothing is held back");
+
+        // only the decoder of the follower the join names is dropped
+        assert!(!withdraw_follower(
+            &mut joining,
+            None,
+            &mut written,
+            unflushed
+        ));
+        assert!(!withdraw_follower(
+            &mut joining,
+            Some(LoadId(3)),
+            &mut written,
+            unflushed
+        ));
+        assert!(joining.as_ref().is_some_and(|join| join.next.is_some()));
+
+        assert!(withdraw_follower(
+            &mut joining,
+            Some(follower.load),
+            &mut written,
+            unflushed
+        ));
+        assert_eq!(written, 6000);
+        assert!(take_clean_join(&mut joining, 4095, &cue, &gate).is_none());
+        let (join, _) = take_clean_join(&mut joining, 4096, &cue, &gate).expect("a plain end");
+        assert!(join.next.is_none());
+        assert_eq!(join.ended.id, TrackId::from("one"));
+
+        // claimed, the follower is what plays, and there is no join left to withdraw it from
+        let mut joining = Some(test_join(active(1, "one", request), next(), 4096, None));
+        let (join, _) = take_clean_join(&mut joining, 4096, &cue, &gate).expect("a join");
+        assert!(join.next.is_some());
+        assert!(!withdraw_follower(
+            &mut joining,
+            Some(follower.load),
+            &mut written,
+            unflushed
+        ));
+    }
+
+    /// A follower withdrawn before any of it was written leaves the end of the track ahead in the
+    /// resampler, which its writes would have let out. The withdrawal lets it out and moves the
+    /// mark to where it landed, so the end is still heard and claimed.
+    #[test]
+    fn a_withdrawn_follower_lets_out_the_end_it_held_back() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let request = PlayRequest::fresh();
+        let follower = active(2, "two", request);
+        // 4000 written, the mark counted 96 more the resampler held back
+        let mut joining = Some(test_join(
+            active(1, "one", request),
+            Some((follower.clone(), None)),
+            4096,
+            None,
+        ));
+        let mut written = 4000;
+        assert!(withdraw_follower(
+            &mut joining,
+            Some(follower.load),
+            &mut written,
+            || 90
+        ));
+        assert_eq!(written, 4090);
+        assert_eq!(joining.as_ref().map(|join| join.at), Some(4090));
+        assert!(take_clean_join(&mut joining, 4089, &cue, &gate).is_none());
+        let (join, _) = take_clean_join(&mut joining, 4090, &cue, &gate).expect("a plain end");
+        assert!(join.next.is_none());
     }
 
     #[test]

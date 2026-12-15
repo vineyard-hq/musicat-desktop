@@ -253,7 +253,8 @@ impl QueuePanel {
                     .tint(theme.muted_foreground)
                     .disabled(sections.upcoming == 0)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.queue.update(cx, |queue, cx| queue.clear_upcoming(cx));
+                        this.playback
+                            .update(cx, |playback, cx| playback.clear_queued(cx));
                     })),
             )
     }
@@ -488,13 +489,10 @@ impl QueuePanel {
                     .tint(theme.muted_foreground)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.queue.update(cx, |queue, cx| {
-                            if let Some(position) =
-                                uid.as_deref().and_then(|uid| queue.position(uid))
-                            {
-                                queue.remove(position, cx);
-                            }
-                        });
+                        if let Some(uid) = uid.as_deref() {
+                            this.playback
+                                .update(cx, |playback, cx| playback.remove_row(uid, cx));
+                        }
                     })),
             )
         })
