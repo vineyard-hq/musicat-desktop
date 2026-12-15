@@ -12,10 +12,10 @@ use ui::{ActiveTheme as _, Button, Card, Text, clock, tabular};
 
 use super::entry::{Candidate, Song};
 
-/// What the preview button calls with the song to play or pause.
+/// What the preview button calls with the song to preview or stop.
 type Listen = Rc<dyn Fn(&TrackId, &mut Window, &mut App)>;
 
-/// A candidate song as one line: a play or pause button for its preview, then its artwork,
+/// A candidate song as one line: a play or stop button for its preview, then its artwork,
 /// title, artists and length, then an optional action such as Use this.
 #[derive(IntoElement)]
 pub struct CandidateLine {
@@ -104,7 +104,7 @@ impl RenderOnce for CandidateLine {
         let spoken = candidate.song.spoken();
         let (glyph, tip, name) = match candidate.previewing {
             true => (
-                "icons/pause-filled.svg",
+                "icons/stop-filled.svg",
                 "import-review-stop-preview",
                 t!("import-review-stop-preview-named", song = spoken.as_ref()),
             ),

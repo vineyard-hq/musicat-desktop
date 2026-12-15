@@ -18,8 +18,9 @@ use super::row::{ORIGINAL, ReviewRow, from};
 use crate::chrome::Chrome;
 
 /// The recordings of an import that were not added, under a heading with their count and one
-/// quiet line saying why, each as a [`ReviewRow`] with a rule between them. With no entries it
-/// draws nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
+/// quiet line saying why, each as a [`ReviewRow`] with a rule between them, and one plain line
+/// counting the songs no longer available that cannot be looked for. With neither it draws
+/// nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
 /// control or before its first, hand the focus to the `exit` the page gives, such as its song
 /// list. From `Room::Wide` up the two sides are named once, over the rows. With a retry handler
 /// the heading offers Try again for the whole section.
@@ -28,6 +29,7 @@ pub struct ImportReview {
     id: ElementId,
     base: Div,
     entries: Rc<Vec<ReviewEntry>>,
+    unavailable: usize,
     handlers: ReviewHandlers,
     retrying: bool,
     choosing: bool,
@@ -45,6 +47,7 @@ impl ImportReview {
             id: id.into(),
             base: div(),
             entries,
+            unavailable: 0,
             handlers: ReviewHandlers::default(),
             retrying: false,
             choosing: false,
@@ -54,6 +57,13 @@ impl ImportReview {
 
     pub fn handlers(mut self, handlers: ReviewHandlers) -> Self {
         self.handlers = handlers;
+        self
+    }
+
+    /// How many songs are no longer available and named in no way a search could use, which
+    /// the section counts in one line rather than a row each.
+    pub fn unavailable(mut self, count: usize) -> Self {
+        self.unavailable = count;
         self
     }
 
@@ -90,18 +100,22 @@ impl RenderOnce for ImportReview {
             id,
             mut base,
             entries,
+            unavailable,
             handlers,
             retrying,
             choosing,
             exit,
         } = self;
-        if entries.is_empty() {
+        if entries.is_empty() && unavailable == 0 {
             return div().into_any_element();
         }
         let theme = *cx.theme();
         let overrides = std::mem::take(base.style());
         let named = |child: &'static str| ElementId::NamedChild(Arc::new(id.clone()), child.into());
         let total = entries.len();
+        let listed = total > 0;
+        // the heading counts every song not in the playlist, the counted ones included
+        let counted = total + unavailable;
         let title = t!("import-review-title");
         let wide = Chrome::room(window, cx).fits(Room::Wide);
 
@@ -155,14 +169,14 @@ impl RenderOnce for ImportReview {
                     .text_size(theme.text(Text::Large))
                     .font_weight(FontWeight::SEMIBOLD)
                     .heading("import-review-heading", 2)
-                    .said(t!("import-review-heading-named", count = total)),
+                    .said(t!("import-review-heading-named", count = counted)),
             )
             .child(
-                Label::new(t!("import-review-count", count = total))
+                Label::new(t!("import-review-count", count = counted))
                     .text_size(theme.text(Text::Large))
                     .text_color(theme.muted_foreground),
             )
-            .when_some(handlers.retry.clone(), |this, retry| {
+            .when_some(handlers.retry.clone().filter(|_| listed), |this, retry| {
                 this.child(div().flex_1()).child(
                     Button::new("import-review-retry")
                         .outline()
@@ -185,12 +199,22 @@ impl RenderOnce for ImportReview {
                 window,
                 cx,
             );
-        let explain = Label::new(t!("import-review-explain", count = total))
-            .text_size(theme.text(Text::Label))
-            .text_color(theme.muted_foreground)
-            .spoken("import-review-explain");
+        let explain = listed.then(|| {
+            Label::new(t!("import-review-explain", count = total))
+                .text_size(theme.text(Text::Label))
+                .text_color(theme.muted_foreground)
+                .spoken("import-review-explain")
+        });
+        // songs gone from the source that it named in no way a search could use, said once
+        let gone = (unavailable > 0).then(|| {
+            Label::new(t!("import-review-unavailable", count = unavailable))
+                .icon("icons/info.svg")
+                .text_size(theme.text(Text::Label))
+                .text_color(theme.muted_foreground)
+                .spoken("import-review-unavailable")
+        });
         // the two sides are named once over the rows when they stand side by side
-        let columns = wide.then(|| {
+        let columns = (wide && listed).then(|| {
             div()
                 .flex()
                 .items_end()
@@ -267,18 +291,21 @@ impl RenderOnce for ImportReview {
             .min_w_0()
             .on_key_down(walk)
             .child(heading)
-            .child(explain)
+            .children(explain)
+            .children(gone)
             .children(columns)
-            .child(
-                div()
-                    .id(named("list"))
-                    .role(Role::List)
-                    .aria_label(title)
-                    .flex()
-                    .flex_col()
-                    .when(!wide, |list| list.pt_3())
-                    .children(rows),
-            )
+            .when(listed, |section| {
+                section.child(
+                    div()
+                        .id(named("list"))
+                        .role(Role::List)
+                        .aria_label(title)
+                        .flex()
+                        .flex_col()
+                        .when(!wide, |list| list.pt_3())
+                        .children(rows),
+                )
+            })
             .child(div().track_focus(&end));
         section.style().refine(&overrides);
         section.into_any_element()

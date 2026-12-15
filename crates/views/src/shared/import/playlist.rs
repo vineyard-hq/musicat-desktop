@@ -11,12 +11,11 @@ use gpui::{
 use logic::matching::Candidate as Found;
 use music::import::SourceRecording;
 use music::{ItemId, Track, TrackId};
-use state::{Imports, Musicat, Playback, ReviewKey, Searched, Unresolved};
+use state::{ImportLeft, Imports, Musicat, Playback, ReviewKey, Searched, Unresolved};
 
 use super::doubt::Doubt;
 use super::entry::{Candidate, EntryId, Reveal, ReviewEntry, ReviewHandlers, Search, Song};
 use super::section::ImportReview;
-use crate::shared::tracks::playback_status;
 
 /// The review section of `playlist`, drawn from what its latest import left for the listener.
 /// It reads the songs from the app's database and asks the network only when the listener
@@ -57,14 +56,21 @@ impl PlaylistReview {
         self
     }
 
-    /// Whether the section has songs to show for `playlist`, which a page asks before it brings
-    /// the section into view.
+    /// Whether the section has songs to show for `playlist`, rows or only the count of songs no
+    /// longer available, which a page asks before it brings the section into view.
     pub(crate) fn shown(playlist: &ItemId, cx: &App) -> bool {
-        !Musicat::global(cx)
-            .imports
-            .read(cx)
-            .unresolved(playlist)
-            .is_empty()
+        let imports = Musicat::global(cx).imports.read(cx);
+        !imports.unresolved(playlist).is_empty() || imports.unavailable_unnamed(playlist) > 0
+    }
+
+    /// Ends the preview the section started, if one plays, and puts back what the listener had
+    /// loaded. The page calls it as the section goes away: it emptied, the page moved to another
+    /// playlist or elsewhere, or the page itself was let go.
+    pub(crate) fn release(cx: &mut App) {
+        let playback = Musicat::global(cx).playback.clone();
+        if playback.read(cx).previewing().is_some() {
+            playback.update(cx, |playback, cx| playback.stop_preview(cx));
+        }
     }
 }
 
@@ -86,10 +92,11 @@ impl RenderOnce for PlaylistReview {
         let overrides = std::mem::take(base.style());
         let musicat = Musicat::global(cx);
         let (imports, playback) = (musicat.imports.clone(), musicat.playback.clone());
-        let status = playback_status(&playback, cx);
-        let previewing = status.0.filter(|_| status.1 == Some(true));
+        // a paused preview still shows Stop, since it is still the song the preview holds
+        let previewing = playback.read(cx).previewing().cloned();
         let held = imports.read(cx);
         let unresolved = held.unresolved(&playlist);
+        let unnamed = held.unavailable_unnamed(&playlist);
         let (retrying, choosing) = (held.retrying(), held.choosing());
         let entries: Vec<ReviewEntry> = unresolved
             .iter()
@@ -99,11 +106,12 @@ impl RenderOnce for PlaylistReview {
             Rc::new(unresolved.iter().map(|entry| entry.key().clone()).collect());
 
         let mut section = base
-            .when(!entries.is_empty(), |this| {
+            .when(!entries.is_empty() || unnamed > 0, |this| {
                 let mut handlers = handlers(&imports, &playback, &playlist, keys);
                 handlers.reveal = reveal;
                 this.child(
                     ImportReview::new(id, Rc::new(entries))
+                        .unavailable(unnamed)
                         .retrying(retrying)
                         .choosing(choosing)
                         .when_some(exit, ImportReview::exit)
@@ -169,32 +177,33 @@ fn handlers(
         })
 }
 
-/// Plays `track` as a preview, or pauses or resumes it while it is the song playing. It plays
-/// the song alone, the way a picked song does, so the queue stays as it was.
+/// Stops the preview of `track` while it is the song previewing, and otherwise plays `track` as
+/// a preview in place of whatever the listener had loaded, which comes back once it stops. The
+/// queue never moves for it.
 fn preview(imports: &Entity<Imports>, playback: &Entity<Playback>, track: &TrackId, cx: &mut App) {
-    if playback_status(playback, cx).0.as_ref() == Some(track) {
-        playback.update(cx, |playback, cx| playback.toggle_play(cx));
+    if playback.read(cx).previewing() == Some(track) {
+        playback.update(cx, |playback, cx| playback.stop_preview(cx));
         return;
     }
     let Some(song) = imports.read(cx).review_song(track) else {
         return;
     };
-    playback.update(cx, |playback, cx| playback.play(&song, cx));
+    playback.update(cx, |playback, cx| playback.preview(&song, cx));
 }
 
-/// The entry as the section draws it, with the one doubt that says most about the proposal.
+/// The entry as the section draws it, with the one line that says why it is not in the
+/// playlist: what kept it out when that was not a doubt about the match, and otherwise the
+/// matcher's doubt that says most about the proposal.
 fn review_entry(entry: &Unresolved, previewing: Option<&TrackId>) -> ReviewEntry {
     let candidate = |found: &Found| candidate(&found.track, previewing);
+    let original = original(entry.original());
     ReviewEntry {
         id: EntryId::new(entry.key().token()),
         source: entry.source(),
-        original: original(entry.original()),
+        query: entry.query().unwrap_or_else(|| original.query()).into(),
+        original,
         proposal: entry.proposal().as_ref().and_then(candidate),
-        // GAP(state): a song the import matched but could not add (gone from the service,
-        // refused by the playlist, or left out of a full one) shows why once `Unresolved` says
-        // so, such as `entry.left_out() -> Option<LeftOut>` mapped to `Doubt::Unavailable`,
-        // `Doubt::Refused` and `Doubt::Full`. Until then only the matcher's doubts show.
-        doubt: Doubt::shown(entry.doubts()),
+        doubt: doubt(entry.left(), entry.doubts()),
         alternatives: entry.others().iter().filter_map(candidate).collect(),
         search: match entry.search() {
             Searched::Idle => Search::Idle,
@@ -202,6 +211,17 @@ fn review_entry(entry: &Unresolved, previewing: Option<&TrackId>) -> ReviewEntry
             Searched::Found(found) => Search::Found(found.iter().filter_map(candidate).collect()),
         },
         busy: entry.busy(),
+    }
+}
+
+/// Why a song is not in the playlist, in one line: the plain reason when it was left out for
+/// something other than a doubt about the match, and otherwise the doubt that says most.
+fn doubt(left: ImportLeft, doubts: &[logic::matching::Doubt]) -> Option<Doubt> {
+    match left {
+        ImportLeft::Unavailable => Some(Doubt::Unavailable),
+        ImportLeft::Refused => Some(Doubt::Refused),
+        ImportLeft::Full => Some(Doubt::Full),
+        ImportLeft::Unsure | ImportLeft::NoMatch => Doubt::shown(doubts),
     }
 }
 

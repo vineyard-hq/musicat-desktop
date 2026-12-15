@@ -152,6 +152,9 @@ pub(crate) struct DetailView {
     review_focus: FocusHandle,
     /// Whether the review held the focus when the page last drew.
     review_held: bool,
+    /// Whether the page drew the import review last, so the preview it started ends as the
+    /// review goes away.
+    review_open: bool,
 }
 
 impl DetailView {
@@ -223,6 +226,8 @@ impl DetailView {
         cx.observe(&detail, |this, detail, cx| {
             let shown = detail.read(cx).id().cloned();
             if this.shown != shown {
+                // the review of the playlist the page showed goes, and its preview with it
+                this.close_review(cx);
                 // a playlist an import filled gets a second look at the songs it left out
                 if let Some(id) = shown
                     .as_ref()
@@ -302,6 +307,22 @@ impl DetailView {
         cx.observe(&downloads, |this, _, cx| {
             if this.download_shown(cx) != this.download {
                 cx.notify();
+            }
+        })
+        .detach();
+        // leaving the playlist's page for any other ends the review's preview
+        cx.observe(&router::trail(cx), |this, trail, cx| {
+            let here = this.review_playlist(cx).is_some_and(|id| {
+                trail.read(cx).current() == router::Destination::Playlist(id.text().into())
+            });
+            if !here {
+                this.close_review(cx);
+            }
+        })
+        .detach();
+        cx.on_release(|this, cx| {
+            if this.review_open {
+                PlaylistReview::release(cx);
             }
         })
         .detach();
@@ -389,6 +410,7 @@ impl DetailView {
             me: me.downgrade(),
             review_focus: cx.focus_handle(),
             review_held: false,
+            review_open: false,
         };
         view.restore_filters(cx);
         view
@@ -1077,6 +1099,11 @@ impl Render for DetailView {
             window.on_next_frame(move |window, cx| window.focus(&list, cx));
         }
         self.review_held = held;
+        // the section emptied, so the preview it started ends
+        if self.review_open && review.is_none() {
+            cx.defer(PlaylistReview::release);
+        }
+        self.review_open = review.is_some();
         let exit = self.table.read(cx).focus_handle(cx);
         let bar = self.scrollbar.clone();
 
@@ -1123,6 +1150,13 @@ impl Render for DetailView {
 }
 
 impl DetailView {
+    /// Ends the preview the import review started, once the review the page drew goes away.
+    fn close_review(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.review_open) {
+            PlaylistReview::release(cx);
+        }
+    }
+
     /// The playlist whose import review the page shows, when it shows a playlist.
     fn review_playlist(&self, cx: &App) -> Option<ItemId> {
         let detail = self.detail.read(cx);

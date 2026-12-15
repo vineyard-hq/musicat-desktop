@@ -17,7 +17,7 @@ type Choose = Rc<dyn Fn(EntryId, &TrackId, &mut Window, &mut App)>;
 type Act = Rc<dyn Fn(EntryId, &mut Window, &mut App)>;
 /// What submitting the search field calls with the entry and the words typed.
 type Ask = Rc<dyn Fn(EntryId, &str, &mut Window, &mut App)>;
-/// What a preview button calls with the song to play or pause.
+/// What a preview button calls with the song to preview or stop.
 type Listen = Rc<dyn Fn(&TrackId, &mut Window, &mut App)>;
 /// What Try again calls for the whole section.
 type Again = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -46,8 +46,8 @@ pub struct Song {
 pub struct Candidate {
     pub track: TrackId,
     pub song: Song,
-    /// Whether this song is the one the preview is playing now, which turns its play button into
-    /// a pause button.
+    /// Whether this song is the one the preview holds now, playing or paused, which turns its
+    /// play button into a stop button.
     pub previewing: bool,
 }
 
@@ -72,6 +72,8 @@ pub struct ReviewEntry {
     pub source: SourceKind,
     /// The recording as the source gave it.
     pub original: Song,
+    /// What Find another's search field starts from: the title and main artist the source gave.
+    pub query: SharedString,
     /// The most likely match, or `None` when nothing came close.
     pub proposal: Option<Candidate>,
     /// Why the proposal was not added on its own, in at most one line. A proposal with several
@@ -122,7 +124,8 @@ impl Song {
         }
     }
 
-    /// The words a manual search starts from: the title and then the artists.
+    /// The words a manual search starts from when the import names none: the title and then
+    /// the artists.
     pub(super) fn query(&self) -> String {
         [self.title.trim(), self.artists.trim()]
             .into_iter()
@@ -193,8 +196,8 @@ impl ReviewHandlers {
         self
     }
 
-    /// A preview button, which plays the song or pauses it while it is the one previewing. The
-    /// caller goes through `state::Playback`, never a player of its own.
+    /// A preview button, which plays the song as a preview or stops it while it is the one
+    /// previewing. The caller goes through `state::Playback`, never a player of its own.
     pub fn on_preview(
         mut self,
         handler: impl Fn(&TrackId, &mut Window, &mut App) + 'static,

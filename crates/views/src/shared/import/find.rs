@@ -79,7 +79,7 @@ impl RenderOnce for FindAnother {
         let overrides = std::mem::take(base.style());
         let named = |child: &'static str| ElementId::NamedChild(Arc::new(id.clone()), child.into());
         let spoken = entry.original.spoken();
-        let query = entry.original.query();
+        let query = entry.query.to_string();
 
         let field = window.use_keyed_state(named("search"), cx, |_, cx| {
             let mut input = Input::new("import-review-search-hint", cx)

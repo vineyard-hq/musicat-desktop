@@ -382,6 +382,11 @@ import-review-explain =
         [one] This song isn't in the playlist yet, because Musicat wasn't sure of a match or couldn't add it. Pick a match or skip it.
        *[other] These songs aren't in the playlist yet, because Musicat wasn't sure of a match or couldn't add them. Pick a match or skip them.
     }
+import-review-unavailable =
+    { $count ->
+        [one] 1 song is no longer available
+       *[other] { $count } songs are no longer available
+    }
 import-review-entry = { $song }, not added yet
 import-review-song = { $title } by { $artists }
 import-review-from =
@@ -453,7 +458,7 @@ import-doubt-video-only = Only a music video was found
 import-doubt-soundcloud-only = Only a SoundCloud upload was found
 import-doubt-cross-script = The names are written in different scripts
 import-doubt-close-second = There's another close match
-import-doubt-same-song = Another song in this playlist already matched this track
+import-doubt-same-song = Another song in this playlist was already added as this track
 import-doubt-artists = The artists are listed differently
 import-doubt-extra-artists = One of the two names an extra artist
 import-doubt-no-artist = The original doesn't name an artist
