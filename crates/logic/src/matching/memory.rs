@@ -33,9 +33,18 @@ impl Memory {
         self.rejected.entry(key).or_default().insert(id);
     }
 
-    /// The confirmed pick for `source`, by its strongest key that has one.
+    /// The confirmed pick for `source`, by its strongest key that has one, unless the listener
+    /// rejected that song for `source` since, under any of its keys.
     pub fn confirmed(&self, source: &SourceRecording) -> Option<&Candidate> {
-        source.keys().iter().find_map(|key| self.confirmed.get(key))
+        let keys = source.keys();
+        keys.iter()
+            .filter_map(|key| self.confirmed.get(key))
+            .find(|pick| {
+                pick.track
+                    .id
+                    .as_ref()
+                    .is_none_or(|id| !self.rejected_under(&keys, id))
+            })
     }
 
     /// Whether the song `id` was rejected for `source` under any of its keys.
@@ -94,5 +103,32 @@ impl Taken {
     /// Records that the recording `keys` name took `id`, unless another took it first.
     pub fn take(&mut self, id: TrackId, keys: Vec<SourceKey>) {
         self.0.entry(id).or_insert(keys);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use music::Track;
+    use music::import::Credit;
+
+    use super::*;
+
+    #[test]
+    fn a_confirmed_pick_rejected_later_is_not_used() {
+        let mut source = SourceRecording::new(0, "Song");
+        source.artists = vec![Credit::primary("Artist")];
+        source.isrc = music::import::Isrc::new("USAAA0000001");
+        let keys = source.keys();
+        assert!(keys.len() > 1);
+        let id = TrackId::Provider("pick".to_owned());
+        let pick = Candidate::song(Track {
+            id: Some(id.clone()),
+            ..Track::default()
+        });
+        let mut memory = Memory::default();
+        memory.confirm(keys[0].clone(), pick);
+        assert!(memory.confirmed(&source).is_some());
+        memory.reject(keys[keys.len() - 1].clone(), id);
+        assert!(memory.confirmed(&source).is_none());
     }
 }
