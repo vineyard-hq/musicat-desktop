@@ -1,8 +1,7 @@
 //! Deezer playlists, albums and songs, read through the public `api.deezer.com` without an
-//! account, a page of up to 1,000 rows a request. A playlist row carries its ISRC; an album row
-//! does not, and no row says which artists are guests. A song's own lookup has both, at a
-//! request per song, so a read never asks for it; [`Details`] does, for the few songs an import
-//! could not decide from the list alone.
+//! account, a page of up to 1,000 rows a request. Rows carry their ISRC, but no row says which
+//! artists are guests. A song's own lookup does, at a request per song, so a read never asks for
+//! it; [`Details`] does, for the few songs an import could not decide from the list alone.
 
 use std::time::Duration;
 
