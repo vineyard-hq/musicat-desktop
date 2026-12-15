@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Isrc, SourceKind};
+use super::{Explicit, Isrc, SourceKind};
 use crate::text;
 
 /// How many seconds of length one text key covers, so two copies of a recording whose lengths
@@ -13,7 +13,7 @@ use crate::text;
 const BUCKET: u64 = 5;
 
 /// What identifies a source recording for remembering: the source's own id, its ISRC, or failing
-/// both its folded title, main artist and rounded length. Stored only as the text
+/// both its folded title, main artist, rounded length and explicit flag. Stored only as the text
 /// [`SourceKey::write`] gives and read back with [`SourceKey::read`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,18 +30,32 @@ pub enum SourceKey {
         primary: String,
         /// The length rounded to the nearest five seconds, when the source gave one.
         seconds: Option<u64>,
+        /// Whether the source called the recording explicit, when it said, so a clean and an
+        /// explicit copy of one song keep apart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explicit: Option<bool>,
     },
 }
 
 impl SourceKey {
     /// The text key of a recording. `None` when the title or the artist folds to nothing.
-    pub fn text(title: &str, primary: &str, duration: Option<Duration>) -> Option<Self> {
+    pub fn text(
+        title: &str,
+        primary: &str,
+        duration: Option<Duration>,
+        explicit: Explicit,
+    ) -> Option<Self> {
         let title = text::key(title);
         let primary = text::key(primary);
         (!title.is_empty() && !primary.is_empty()).then(|| Self::Text {
             title,
             primary,
             seconds: duration.map(|length| (length.as_secs() + BUCKET / 2) / BUCKET * BUCKET),
+            explicit: match explicit {
+                Explicit::Yes => Some(true),
+                Explicit::No => Some(false),
+                Explicit::Unknown => None,
+            },
         })
     }
 
@@ -72,9 +86,10 @@ mod tests {
                 "Tití Me Preguntó",
                 "Bad Bunny",
                 Some(Duration::from_secs(244)),
+                Explicit::Yes,
             )
             .unwrap(),
-            SourceKey::text("Song: \"Quoted\"", "A, B", None).unwrap(),
+            SourceKey::text("Song: \"Quoted\"", "A, B", None, Explicit::Unknown).unwrap(),
         ];
         for key in keys {
             assert_eq!(SourceKey::read(&key.write()), Some(key));
@@ -88,13 +103,23 @@ mod tests {
             "Tití Me Preguntó",
             "Bad Bunny",
             Some(Duration::from_secs(243)),
+            Explicit::Unknown,
         );
         let other = SourceKey::text(
             "TITI ME PREGUNTO",
             "bad bunny",
             Some(Duration::from_secs(244)),
+            Explicit::Unknown,
         );
         assert_eq!(one, other);
-        assert!(SourceKey::text("!!!", "Bad Bunny", None).is_none());
+        assert!(SourceKey::text("!!!", "Bad Bunny", None, Explicit::Unknown).is_none());
+    }
+
+    #[test]
+    fn a_clean_and_an_explicit_copy_keep_apart_when_the_flag_is_known() {
+        let length = Some(Duration::from_secs(290));
+        let key = |explicit| SourceKey::text("Without Me", "Eminem", length, explicit);
+        assert_ne!(key(Explicit::Yes), key(Explicit::No));
+        assert_ne!(key(Explicit::No), key(Explicit::Unknown));
     }
 }

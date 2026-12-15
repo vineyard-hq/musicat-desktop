@@ -307,7 +307,7 @@ impl SourceRecording {
             keys.push(SourceKey::Isrc(isrc.clone()));
         }
         if let Some(primary) = self.primary()
-            && let Some(key) = SourceKey::text(&self.title, primary, self.duration)
+            && let Some(key) = SourceKey::text(&self.title, primary, self.duration, self.explicit)
         {
             keys.push(key);
         }
