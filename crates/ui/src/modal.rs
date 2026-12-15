@@ -561,8 +561,13 @@ impl RenderOnce for Modal {
                                                 .child(title),
                                         )
                                         .when_some(detail, |this, detail| {
+                                            // a node of its own, so the message reads where the
+                                            // dialog's description goes unread
                                             this.child(
                                                 div()
+                                                    .id("modal-detail")
+                                                    .role(gpui::accesskit::Role::Label)
+                                                    .aria_value(detail.clone())
                                                     .text_size(theme.text(Text::Body))
                                                     .text_color(theme.muted_foreground)
                                                     .child(detail),
