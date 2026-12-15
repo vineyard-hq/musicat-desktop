@@ -371,7 +371,7 @@ playlist-importing-short = Importing · { $count } of { $total }
 playlist-importing-reading-short = Importing · reading
 playlist-importing-paused-short = Import paused
 playlist-importing-queued = Waiting for another import to finish
-playlist-importing-queued-short = Waiting for another import
+playlist-importing-queued-short = Waiting to import
 playlist-import-stop = Stop import
 
 # import review
