@@ -352,9 +352,14 @@ impl History {
         self.loaded_scope = Some(scope.clone());
 
         if self.enabled_sync(cx).is_some() {
-            if self.tracks.is_empty() && self.task.is_none() && self.pending_load.is_none() {
-                self.state = HistoryState::Loading;
-                cx.notify();
+            // a failed read is tried again even with plays recorded since on screen, which stay
+            // there while it runs
+            let unread = self.tracks.is_empty() || self.state == HistoryState::Failed;
+            if unread && self.task.is_none() && self.pending_load.is_none() {
+                if self.tracks.is_empty() {
+                    self.state = HistoryState::Loading;
+                    cx.notify();
+                }
                 self.load_local_store(scope, LoadMode::Synced, None, cx);
             }
             self.kick_sync(true, cx);
