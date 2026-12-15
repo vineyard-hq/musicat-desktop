@@ -329,6 +329,9 @@ enum Ended {
     /// for a failure that is not a lost connection, of which a job takes only [`TRIES`] in a
     /// row, and `progressed` once the run saved some progress, which starts the count again.
     Wait { counted: bool, progressed: bool },
+    /// Like an uncounted wait, for a service that asked to be left alone for `after`, which the
+    /// wait lasts at least, up to the longest wait between runs.
+    Busy { after: Duration, progressed: bool },
     /// The account went away under it.
     Gone,
 }
@@ -1601,20 +1604,21 @@ impl Retries {
     /// Stop while it went on and `online` when the app has a connection, counting the wait when
     /// one follows. A wait for a lost connection is never counted: no import can run without one.
     fn after(&mut self, ended: Ended, stopped: bool, online: bool) -> Next {
-        let (counted, progressed) = match ended {
+        let (counted, progressed, after) = match ended {
             Ended::Gone => return Next::Nothing,
             Ended::Over => {
                 *self = Self::default();
                 return Next::Finish;
             }
-            Ended::Wait { .. } if stopped => {
+            Ended::Wait { .. } | Ended::Busy { .. } if stopped => {
                 *self = Self::default();
                 return Next::Stop;
             }
             Ended::Wait {
                 counted,
                 progressed,
-            } => (counted, progressed),
+            } => (counted, progressed, Duration::ZERO),
+            Ended::Busy { after, progressed } => (false, progressed, after),
         };
         // a run that got somewhere starts the count again, so a long import outlasts hiccups
         if progressed {
@@ -1632,9 +1636,12 @@ impl Retries {
                 return Next::SetAside;
             }
         }
+        let longest = RETRY_BACKOFF[RETRY_BACKOFF.len() - 1];
         let delay = RETRY_BACKOFF[self.attempt.min(RETRY_BACKOFF.len() - 1)];
         self.attempt += 1;
-        Next::Wait { delay }
+        Next::Wait {
+            delay: delay.max(after.min(longest)),
+        }
     }
 }
 
@@ -1695,6 +1702,7 @@ async fn drive(mut job: Job, run: Run, this: &WeakEntity<Imports>, cx: &mut Asyn
             counted: false,
             progressed,
         },
+        Err(Halt::Busy(after)) => Ended::Busy { after, progressed },
         Err(Halt::Retry) => Ended::Wait {
             counted: true,
             progressed,
@@ -1722,6 +1730,8 @@ async fn drive(mut job: Job, run: Run, this: &WeakEntity<Imports>, cx: &mut Asyn
 enum Halt {
     /// Offline or signed out for now.
     Wait,
+    /// A service asked Musicat to leave it alone this long.
+    Busy(Duration),
     /// Something else went wrong that may pass.
     Retry,
     Gone,
@@ -2287,6 +2297,9 @@ async fn matching(
                 return Ok(true);
             }
             Err(match why {
+                Lookup::Throttled {
+                    retry_after: Some(after),
+                } => Halt::Busy(after),
                 Lookup::Offline | Lookup::Throttled { .. } => Halt::Wait,
                 Lookup::Failed => Halt::Retry,
             })
@@ -2349,6 +2362,9 @@ async fn look_up_songs(
         .await
         .map_err(|_| Halt::Retry)?
         .map_err(|why| match why {
+            Lookup::Throttled {
+                retry_after: Some(after),
+            } => Halt::Busy(after),
             Lookup::Offline | Lookup::Throttled { .. } => Halt::Wait,
             Lookup::Failed => Halt::Retry,
         })?;
@@ -2733,6 +2749,9 @@ fn unread(count: u32, completeness: Completeness) -> std::result::Result<(), Hal
 
 fn read_halt(error: RetrieveError) -> Halt {
     match error {
+        RetrieveError::RateLimited {
+            retry_after: Some(after),
+        } => Halt::Busy(after),
         RetrieveError::Offline | RetrieveError::RateLimited { .. } => Halt::Wait,
         RetrieveError::Changed => Halt::Retry,
         error => Halt::Fail(Failure::of(error)),
@@ -3483,6 +3502,44 @@ mod tests {
         let added = further_parts(&job(1, "one"), 2, &[1], &[], || "fresh".to_owned());
         assert_eq!(added[0].playlist, "fresh");
         assert!(!added[0].created);
+    }
+
+    #[test]
+    fn a_service_that_asks_for_a_wait_is_left_alone_that_long() {
+        let busy = |seconds| Ended::Busy {
+            after: Duration::from_secs(seconds),
+            progressed: false,
+        };
+        assert_eq!(
+            read_halt(RetrieveError::RateLimited {
+                retry_after: Some(Duration::from_secs(90))
+            }),
+            Halt::Busy(Duration::from_secs(90))
+        );
+        let mut retries = Retries::default();
+        assert_eq!(
+            retries.after(busy(90), false, true),
+            Next::Wait {
+                delay: Duration::from_secs(90)
+            }
+        );
+        // a wait shorter than the backoff takes the backoff, and a longer one than any wait
+        // between runs is kept to the longest
+        assert_eq!(
+            retries.after(busy(1), false, true),
+            Next::Wait {
+                delay: RETRY_BACKOFF[1]
+            }
+        );
+        assert_eq!(
+            retries.after(busy(86_400), false, true),
+            Next::Wait {
+                delay: RETRY_BACKOFF[RETRY_BACKOFF.len() - 1]
+            }
+        );
+        // it counts towards setting the job aside as any other wait while online
+        assert_eq!(retries.waits, 3);
+        assert_eq!(retries.after(busy(90), true, true), Next::Stop);
     }
 
     #[test]
