@@ -19,14 +19,14 @@ use gpui::{
 };
 use i18n::t;
 use music::{Comment, TrackId};
-use state::{CommentsState, Musicat, Playback};
+use state::{CommentsState, Musicat, Network, Playback};
 use ui::{
     ActiveTheme as _, Badge, Button, Glass as _, Glowing as _, Label, Scrollbar, Scroller,
     Skeleton, Text, clock, ease_out_cubic, snapped, tabular,
 };
 
 use crate::chrome::Chrome;
-use crate::chrome::members::adder_face;
+use crate::chrome::members::portrait;
 use crate::shared::format::count;
 
 /// How long a comment playback passed stays up.
@@ -525,7 +525,7 @@ impl CommentList {
                 div()
                     .flex_none()
                     .pt_0p5()
-                    .child(adder_face(&comment.author, face)),
+                    .child(author_face(comment, face, cx)),
             )
             .child(
                 div()
@@ -739,6 +739,23 @@ impl CommentList {
             )
             .into_any_element()
     }
+}
+
+/// A comment row and a timed pop-up show the same initials when the network is off.
+fn author_face(comment: &Comment, size: Pixels, cx: &App) -> AnyElement {
+    let author = &comment.author;
+    portrait(
+        &author.id,
+        &author.name,
+        avatar(comment, Network::lost(cx)),
+        size,
+    )
+}
+
+/// A comment already in memory can scroll into view after the listener goes offline.
+/// Keep the URL out of the artwork loader then, even if the avatar might be cached.
+fn avatar(comment: &Comment, offline: bool) -> Option<&String> {
+    comment.author.avatar.as_ref().filter(|_| !offline)
 }
 
 /// Under a comment's text: when it was written, and how many liked it at the end.
@@ -1449,7 +1466,7 @@ fn card(comment: &Comment, key: usize, cx: &App) -> gpui::Stateful<gpui::Div> {
         .child(
             div()
                 .flex_none()
-                .child(adder_face(&comment.author, theme.metrics.control_small)),
+                .child(author_face(comment, theme.metrics.control_small, cx)),
         )
         .child(
             div()
@@ -1574,6 +1591,16 @@ mod tests {
             at: Some(Duration::from_secs(seconds)),
             ..Comment::default()
         }
+    }
+
+    #[test]
+    fn an_already_loaded_comment_stops_offering_its_avatar_while_offline() {
+        let mut comment = timed("held", 10);
+        let url = "https://example.invalid/face.png";
+        comment.author.avatar = Some(url.to_owned());
+        assert_eq!(avatar(&comment, false).map(String::as_str), Some(url));
+        assert!(avatar(&comment, true).is_none());
+        assert_eq!(avatar(&comment, false).map(String::as_str), Some(url));
     }
 
     fn ids(comments: &[Comment]) -> Vec<&str> {
