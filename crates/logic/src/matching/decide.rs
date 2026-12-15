@@ -9,8 +9,8 @@ use music::{TrackId, Version};
 
 use super::catalog::{Candidate, Upload};
 use super::evidence::{
-    AlbumMatch, ArtistMatch, Evidence, ExplicitMatch, Featured, IsrcMatch, Length, TitleMatch,
-    VersionMatch, YearMatch, gather,
+    AlbumMatch, ArtistMatch, Evidence, ExplicitMatch, Featured, IsrcMatch, Length, QualifierMatch,
+    TitleMatch, VersionMatch, YearMatch, featured, gather,
 };
 use super::form::Form;
 use super::policy::{Policy, Weights};
@@ -54,8 +54,17 @@ pub enum Doubt {
     NotClean,
     /// The source names no artist.
     NoArtist,
-    /// Both credit guests, and none in common.
-    Guests,
+    /// Each side credits an artist the other does not, such as another guest or another
+    /// performer of the same piece.
+    Credits,
+    /// One side credits a main artist the other does not, and neither the album nor the ISRC
+    /// shows it is the same release.
+    ExtraArtists,
+    /// The titles are a small edit apart, and neither the album nor the ISRC backs them.
+    NearTitle,
+    /// One title says something about the recording the other does not, in words the matcher
+    /// cannot read, such as `(Something Nobody Named)`.
+    Qualifier,
     /// The proposal is a video, which can carry an intro or another cut.
     VideoOnly,
     /// The proposal is a SoundCloud upload without the evidence one needs.
@@ -93,8 +102,10 @@ pub(crate) fn judge(
     policy: &Policy,
     taken: &dyn Fn(&TrackId) -> bool,
 ) -> Outcome {
+    // a song that cannot be played or saved is never proposed
     let mut judged: Vec<Judged> = candidates
         .iter()
+        .filter(|candidate| candidate.track.playable && candidate.track.id.is_some())
         .map(|candidate| {
             let form = Form::candidate(candidate, source);
             let evidence = gather(source, &form, candidate.upload, policy);
@@ -176,6 +187,7 @@ fn vetoed(evidence: &Evidence) -> bool {
 fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
     let mut doubts = Vec::new();
     let backed = evidence.length == Length::Tight && evidence.album == AlbumMatch::Equal;
+    let release = evidence.album == AlbumMatch::Equal || evidence.isrc == IsrcMatch::Equal;
     if (evidence.title_romanised || evidence.primary == ArtistMatch::Romanised) && !backed {
         doubts.push(Doubt::CrossScript);
     }
@@ -187,6 +199,12 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
     {
         doubts.push(Doubt::Version(*version));
     }
+    if evidence.qualifiers == QualifierMatch::Differ {
+        doubts.push(Doubt::Qualifier);
+    }
+    if evidence.title == TitleMatch::Near && !evidence.title_romanised && !release {
+        doubts.push(Doubt::NearTitle);
+    }
     match (evidence.length, evidence.lengths) {
         (Length::Tight, _) => {}
         (Length::Close, _) if evidence.album == AlbumMatch::Equal => {}
@@ -195,8 +213,17 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
         (_, Some((source, found))) => doubts.push(Doubt::Length { source, found }),
         (_, None) => doubts.push(Doubt::UnknownLength),
     }
-    if evidence.featured == Featured::Conflict {
-        doubts.push(Doubt::Guests);
+    // a main artist one side credits and the other does not may be another performance, unless
+    // the release shows it is the same; a guest only the catalog credits is common
+    let known = evidence.primary != ArtistMatch::Unknown;
+    match evidence.featured {
+        Featured::Conflict => doubts.push(Doubt::Credits),
+        Featured::CandidateOnly { main: true } | Featured::SourceOnly { main: true }
+            if known && !release =>
+        {
+            doubts.push(Doubt::ExtraArtists)
+        }
+        _ => {}
     }
     if evidence.explicit == ExplicitMatch::CleanForExplicit {
         doubts.push(Doubt::CleanOnly);
@@ -205,9 +232,11 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
         Upload::Song => {}
         Upload::OfficialVideo | Upload::FanVideo => doubts.push(Doubt::VideoOnly),
         Upload::SoundCloud => {
+            // an artist read only from an "Artist - Title" upload title proves nothing
             let exact = evidence.title == TitleMatch::Equal
                 && !evidence.title_romanised
                 && evidence.primary == ArtistMatch::Equal
+                && evidence.account
                 && evidence.length == Length::Tight;
             if evidence.isrc != IsrcMatch::Equal && !exact {
                 doubts.push(Doubt::SoundCloudOnly);
@@ -221,22 +250,25 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
 }
 
 /// Whether two candidates are one recording on two releases, such as a single and its album
-/// copy, so they do not compete in the gap test: the same title, versions and artist, and
-/// lengths known and tight. Their explicit flags may differ, since the explicit rule chooses
-/// between those.
+/// copy, so they do not compete in the gap test: the same title, versions, qualifiers and
+/// artists, no two different ISRCs, and lengths known and tight. Their explicit flags may
+/// differ, since the explicit rule chooses between those.
 fn same_recording(one: &Judged, other: &Judged, policy: &Policy) -> bool {
     let (one, other) = (&one.form, &other.form);
     let lengths = one
         .duration
         .zip(other.duration)
         .is_some_and(|(one, other)| one.abs_diff(other) <= policy.tight);
+    let codes = match (&one.isrc, &other.isrc) {
+        (Some(code), Some(theirs)) => code == theirs,
+        _ => true,
+    };
     one.title.core == other.title.core
         && one.versions() == other.versions()
         && one.title.marks == other.title.marks
-        && one
-            .artists
-            .iter()
-            .any(|(_, name)| other.artists.iter().any(|(_, theirs)| name.meets(theirs)))
+        && one.title.unread == other.title.unread
+        && featured(one, other) == Featured::Agree
+        && codes
         && lengths
 }
 
@@ -254,7 +286,7 @@ fn score(evidence: &Evidence, weights: &Weights) -> f32 {
     };
     let featured = match evidence.featured {
         Featured::Agree => weights.featured_agree,
-        Featured::OneSided => 0.0,
+        Featured::SourceOnly { .. } | Featured::CandidateOnly { .. } => 0.0,
         Featured::Conflict => weights.featured_conflict,
     };
     let length = match evidence.length {
@@ -291,7 +323,21 @@ fn score(evidence: &Evidence, weights: &Weights) -> f32 {
         true => weights.compilation,
         false => 0.0,
     };
-    title + primary + featured + length + album + explicit + upload + isrc + year + compilation
+    let qualifiers = match evidence.qualifiers {
+        QualifierMatch::Equal => 0.0,
+        QualifierMatch::Differ => weights.qualifier_differ,
+    };
+    title
+        + primary
+        + featured
+        + length
+        + album
+        + explicit
+        + upload
+        + isrc
+        + year
+        + compilation
+        + qualifiers
 }
 
 #[cfg(test)]
@@ -348,6 +394,288 @@ mod tests {
 
     fn decided(source: &SourceRecording, candidates: &[Candidate]) -> Outcome {
         decide(source, candidates, &Policy::default())
+    }
+
+    fn credited(title: &str, primaries: &[&str], guests: &[&str], seconds: u64) -> SourceRecording {
+        let mut source = SourceRecording::new(0, title);
+        source.artists = primaries
+            .iter()
+            .map(|name| Credit::primary(*name))
+            .collect();
+        source
+            .artists
+            .extend(guests.iter().map(|name| Credit::featured(*name)));
+        source.duration = Some(Duration::from_secs(seconds));
+        source
+    }
+
+    fn confident(outcome: &Outcome) -> bool {
+        matches!(outcome, Outcome::Confident { .. })
+    }
+
+    #[test]
+    fn a_qualifier_on_one_side_only_is_never_confident() {
+        let plain = source("Song", "Artist", 200);
+        for qualifier in [
+            "(Inst.)",
+            "(Acapella)",
+            "(A Cappella)",
+            "(Japanese Ver.)",
+            "(Korean Version)",
+            "(English Ver.)",
+            "(En Vivo)",
+            "(Ao Vivo)",
+            "(En Directo)",
+            "(ライブ)",
+            "(Off Vocal)",
+            "(Piano Version)",
+            "(Orchestral Version)",
+            "(Reprise)",
+            "(Club Mix)",
+            "(Radio Mix)",
+            "(8D Audio)",
+            "(Reverb)",
+            "(Bass Boosted)",
+            "(VIP)",
+            "(Bootleg)",
+            "(Rework)",
+            "(Dub)",
+            "(Versión Acústica)",
+            "(Remezcla)",
+            "(Chopped & Screwed)",
+            "(Stripped)",
+            "(Duet Version)",
+            "(2019 Mix)",
+            "(Something Nobody Has Named)",
+            "- Something Nobody Has Named",
+        ] {
+            let title = format!("Song {qualifier}");
+            let outcome = decided(&plain, &[song("other", &title, "Artist", "", 200)]);
+            assert!(!confident(&outcome), "{title}");
+            // and the other way round
+            let named = source(&title, "Artist", 200);
+            let outcome = decided(&named, &[song("plain", "Song", "Artist", "", 200)]);
+            assert!(!confident(&outcome), "{title} as the source");
+        }
+    }
+
+    #[test]
+    fn a_live_album_in_any_language_marks_its_songs() {
+        let plain = source("Song", "Artist", 200);
+        for album in ["En Vivo Desde Mexico", "Ao Vivo", "En Directo"] {
+            let outcome = decided(&plain, &[song("live", "Song", "Artist", album, 200)]);
+            assert!(!confident(&outcome), "{album}");
+        }
+    }
+
+    #[test]
+    fn a_known_same_recording_suffix_stays_confident() {
+        let plain = source("Song", "Artist", 200);
+        for title in [
+            "Song (Mono)",
+            "Song - Stereo",
+            "Song (Original Mix)",
+            "Song (From \"Some Film\")",
+            "Song - From The Motion Picture",
+            "Song (Single Version)",
+            "Song [Bonus Track]",
+            "Song - 2009 Remaster",
+            "Song (Prod. Someone)",
+        ] {
+            let outcome = decided(&plain, &[song("same", title, "Artist", "", 200)]);
+            assert_eq!(picked(&outcome), Some("same"), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_title_naming_its_artist_on_soundcloud_needs_the_account_or_the_code() {
+        // a listener's upload titled "Radiohead - No Surprises"
+        let isrc = Isrc::new("GBAYE9700124").unwrap();
+        let mut surprises = source("No Surprises", "Radiohead", 229);
+        let upload = |account: &str, code: Option<&Isrc>| {
+            let mut track = track("cloud", "Radiohead - No Surprises", &[account], "", 230);
+            if let Some(code) = code {
+                track
+                    .meta
+                    .edit(|meta| meta.isrc = Some(code.as_str().to_owned()));
+            }
+            Candidate::new(track, Upload::SoundCloud)
+        };
+        let outcome = decided(&surprises, &[upload("Anderson Luis", None)]);
+        assert!(doubts_of(&outcome).contains(&Doubt::SoundCloudOnly));
+        assert_eq!(
+            picked(&decided(&surprises, &[upload("Radiohead", None)])),
+            Some("cloud")
+        );
+        surprises.isrc = Some(isrc.clone());
+        assert_eq!(
+            picked(&decided(
+                &surprises,
+                &[upload("Anderson Luis", Some(&isrc))]
+            )),
+            Some("cloud")
+        );
+    }
+
+    #[test]
+    fn artists_each_side_lacks_are_never_confident() {
+        let pairs: [(&[&str], &[&str], &[&str]); 3] = [
+            (
+                &["Calvin Harris", "Rihanna"],
+                &[],
+                &["Calvin Harris", "Dua Lipa"],
+            ),
+            (
+                &[
+                    "Ludwig van Beethoven",
+                    "Carlos Kleiber",
+                    "Wiener Philharmoniker",
+                ],
+                &[],
+                &[
+                    "Ludwig van Beethoven",
+                    "Herbert von Karajan",
+                    "Berliner Philharmoniker",
+                ],
+            ),
+            (&["Artist"], &["B", "C"], &["Artist", "B", "D"]),
+        ];
+        for (primaries, guests, theirs) in pairs {
+            let source = credited("Song", primaries, guests, 440);
+            let candidate = Candidate::song(track("other", "Song", theirs, "", 441));
+            assert!(!confident(&decided(&source, &[candidate])), "{theirs:?}");
+        }
+        // guests named in one title credit
+        let source = source("Song (feat. B & C)", "Artist", 200);
+        let candidate = song("other", "Song (feat. B & D)", "Artist", "", 200);
+        assert!(!confident(&decided(&source, &[candidate])));
+    }
+
+    #[test]
+    fn main_artists_only_the_candidate_names_need_the_album_or_the_code() {
+        let mut titanium = source("Titanium", "David Guetta", 245);
+        let candidate = Candidate::song(track(
+            "other",
+            "Titanium",
+            &["David Guetta", "Alesso"],
+            "Nothing but the Beat",
+            245,
+        ));
+        assert!(!confident(&decided(
+            &titanium,
+            std::slice::from_ref(&candidate)
+        )));
+        let drake = source("Song", "Drake", 200);
+        let both = Candidate::song(track("both", "Song", &["Rihanna", "Drake"], "", 200));
+        assert!(!confident(&decided(&drake, &[both])));
+        titanium.album = Some("Nothing but the Beat".to_owned());
+        assert_eq!(picked(&decided(&titanium, &[candidate])), Some("other"));
+    }
+
+    #[test]
+    fn a_main_artist_only_the_source_names_needs_the_album_or_the_code() {
+        let both = credited("Song", &["Calvin Harris", "Rihanna"], &[], 200);
+        let outcome = decided(&both, &[song("one", "Song", "Calvin Harris", "", 200)]);
+        assert!(doubts_of(&outcome).contains(&Doubt::ExtraArtists));
+        // a guest the catalog leaves out is common
+        let guest = credited("Song", &["Calvin Harris"], &["Rihanna"], 200);
+        let outcome = decided(&guest, &[song("one", "Song", "Calvin Harris", "", 200)]);
+        assert_eq!(picked(&outcome), Some("one"));
+    }
+
+    #[test]
+    fn two_performances_sharing_a_composer_compete() {
+        let symphony = credited(
+            "Symphony No. 5: I. Allegro con brio",
+            &["Ludwig van Beethoven"],
+            &[],
+            440,
+        );
+        let outcome = decided(
+            &symphony,
+            &[
+                Candidate::song(track(
+                    "kleiber",
+                    "Symphony No. 5: I. Allegro con brio",
+                    &["Ludwig van Beethoven", "Carlos Kleiber"],
+                    "",
+                    440,
+                )),
+                Candidate::song(track(
+                    "karajan",
+                    "Symphony No. 5: I. Allegro con brio",
+                    &["Ludwig van Beethoven", "Herbert von Karajan"],
+                    "",
+                    441,
+                )),
+            ],
+        );
+        assert!(!confident(&outcome));
+    }
+
+    #[test]
+    fn a_name_inside_one_act_is_another_artist() {
+        for (own, act) in [
+            ("Earth", "Earth, Wind & Fire"),
+            ("Florence", "Florence + the Machine"),
+            ("Hootie", "Hootie & the Blowfish"),
+            ("Prince", "Prince and the Revolution"),
+        ] {
+            let source = source("Song", own, 200);
+            let outcome = decided(&source, &[song("act", "Song", act, "", 200)]);
+            assert!(!confident(&outcome), "{own} in {act}");
+        }
+    }
+
+    #[test]
+    fn a_near_title_needs_the_album_or_the_code() {
+        let mut tender = source("Love Me Tender Now", "Artist", 200);
+        let near = song("near", "Love Me Tender Not", "Artist", "Album", 200);
+        assert!(!confident(&decided(&tender, std::slice::from_ref(&near))));
+        tender.album = Some("Album".to_owned());
+        assert_eq!(picked(&decided(&tender, &[near])), Some("near"));
+    }
+
+    #[test]
+    fn two_live_records_of_a_song_from_different_concerts_are_ambiguous() {
+        let mut live = source("Song (Live)", "Artist", 200);
+        live.album = Some("Live at Wembley".to_owned());
+        let other = song("tokyo", "Song (Live)", "Artist", "Live in Tokyo", 200);
+        assert!(!confident(&decided(&live, std::slice::from_ref(&other))));
+        let same = song("wembley", "Song (Live)", "Artist", "Live at Wembley", 200);
+        assert_eq!(picked(&decided(&live, &[same])), Some("wembley"));
+    }
+
+    #[test]
+    fn candidates_with_different_codes_are_different_recordings() {
+        let plain = source("Song", "Artist", 200);
+        let coded = |id: &str, album: &str, code: &str| {
+            let mut track = track(id, "Song", &["Artist"], album, 200);
+            track.meta.edit(|meta| meta.isrc = Some(code.to_owned()));
+            Candidate::song(track)
+        };
+        let outcome = decided(
+            &plain,
+            &[
+                coded("first", "First", "USAAA0000001"),
+                coded("second", "Second", "USAAA0000002"),
+            ],
+        );
+        assert!(doubts_of(&outcome).contains(&Doubt::CloseSecond));
+    }
+
+    #[test]
+    fn an_unplayable_or_idless_song_is_never_picked() {
+        let plain = source("Song", "Artist", 200);
+        let mut gone = song("gone", "Song", "Artist", "", 200);
+        gone.track.playable = false;
+        let mut idless = song("idless", "Song", "Artist", "", 200);
+        idless.track.id = None;
+        for candidate in [gone.clone(), idless] {
+            assert!(!confident(&decided(&plain, &[candidate])));
+        }
+        let here = song("here", "Song", "Artist", "Album", 200);
+        assert_eq!(picked(&decided(&plain, &[gone, here])), Some("here"));
     }
 
     #[test]
@@ -560,7 +888,10 @@ mod tests {
         assert!(doubts_of(&off).contains(&Doubt::SoundCloudOnly));
         coded.isrc = None;
         let uncoded = decided(&coded, &[upload("Everybodys Hurts", 202)]);
-        assert_eq!(doubts_of(&uncoded), [Doubt::SoundCloudOnly]);
+        assert_eq!(
+            doubts_of(&uncoded),
+            [Doubt::NearTitle, Doubt::SoundCloudOnly]
+        );
         // without a code, an upload needs an exact title, artist and tight length
         assert_eq!(
             picked(&decided(&coded, &[upload("Everybody Hurts", 201)])),
@@ -595,7 +926,7 @@ mod tests {
         let mut road = source("Old Town Road", "Lil Nas X", 157);
         road.artists.push(Credit::featured("Billy Ray Cyrus"));
         let other = Candidate::song(track("rm", "Old Town Road", &["Lil Nas X", "RM"], "", 157));
-        assert_eq!(doubts_of(&decided(&road, &[other])), [Doubt::Guests]);
+        assert_eq!(doubts_of(&decided(&road, &[other])), [Doubt::Credits]);
         let same = Candidate::song(track(
             "billy",
             "Old Town Road",

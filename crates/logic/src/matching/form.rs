@@ -55,6 +55,9 @@ pub(crate) struct Form {
     pub imitates: bool,
     /// Whether the album is a compilation.
     pub compilation: bool,
+    /// How many of [`Form::artists`] the catalog itself lists, before an artist read from an
+    /// `Artist - Title` upload title. For a source, all of them.
+    pub own: usize,
     /// The main artist as written, for a query.
     pub primary: Option<String>,
     /// The album as written, for a query.
@@ -108,6 +111,7 @@ impl Form {
             || title_imitates(&title);
         Self {
             primary: artists.first().map(|(text, _)| text.clone()),
+            own: artists.len(),
             artists,
             guests,
             album: album.map(album_key),
@@ -137,14 +141,16 @@ impl Form {
                     .collect::<Vec<_>>(),
             ),
         };
-        // a video titled "Artist - Title" names its artist, whatever channel uploaded it
+        let own = artists.len();
+        // a video titled "Artist - Title" names its artist, whatever channel uploaded it; the
+        // uploader is kept apart, since anyone can title an upload so
         if candidate.upload != Upload::Song
             && let Some((artist, _)) = artist_prefix(&track.name)
         {
             let prefix = Name::new(artist);
             let sources = source.artists.iter().any(|(_, name)| name.same(&prefix));
-            let own = artists.iter().any(|(_, name)| name.same(&prefix));
-            if sources && !own {
+            let listed = artists.iter().any(|(_, name)| name.same(&prefix));
+            if sources && !listed {
                 artists.push((artist.to_owned(), prefix));
             }
         }
@@ -171,6 +177,7 @@ impl Form {
         Self {
             primary: artists.first().map(|(text, _)| text.clone()),
             guests: named(&title.guests),
+            own,
             artists,
             album: album.map(album_key),
             duration: Some(track.duration).filter(|length| !length.is_zero()),
@@ -192,6 +199,21 @@ impl Form {
     /// The recording-changing versions the title and the album name.
     pub fn versions(&self) -> &[Version] {
         &self.title.versions
+    }
+
+    /// The artists the catalog itself lists, without one read from an upload's title.
+    pub fn listed(&self) -> &[(String, Name)] {
+        &self.artists[..self.own]
+    }
+
+    /// Every name either form credits, main or guest, for telling whether a joined credit is
+    /// made of listed names.
+    pub fn names<'a>(&'a self, other: &'a Self) -> Vec<Name> {
+        [self, other]
+            .into_iter()
+            .flat_map(|form| form.artists.iter().chain(&form.guests))
+            .map(|(_, name)| name.clone())
+            .collect()
     }
 }
 

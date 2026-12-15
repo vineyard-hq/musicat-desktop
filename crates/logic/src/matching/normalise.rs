@@ -37,6 +37,31 @@ const NOISE: &[&str] = &[
     "full",
 ];
 
+/// Words that open a producer's credit, which names neither a guest nor a version.
+const PRODUCER: &[&str] = &["prod", "produced", "producer"];
+
+/// Words a qualifier may be made of and still name the same recording as the plain title: a
+/// mono or stereo copy, the original or main mix, the single or album copy, a bonus track or
+/// an explicit copy. "Mix" counts only beside mono, stereo or original.
+const SAME: &[&str] = &[
+    "mono",
+    "stereo",
+    "mix",
+    "original",
+    "main",
+    "lp",
+    "version",
+    "single",
+    "bonus",
+    "track",
+    "deluxe",
+    "edition",
+    "digital",
+    "explicit",
+    "remaster",
+    "remastered",
+];
+
 /// The words that open a part number, in the languages titles most often use.
 const PART: &[&str] = &["part", "pt", "teil", "parte", "partie"];
 
@@ -61,9 +86,12 @@ pub(crate) struct Title {
     pub explicit: bool,
     /// Whether a qualifier calls the recording clean or censored.
     pub clean: bool,
-    /// The qualifiers as written that are neither a credit, a version nor promotion, such as
-    /// `from "Some Film"`, kept so an imitation can be told by them.
+    /// The qualifiers as written that are neither a credit, a part number, a version, promotion
+    /// nor a known suffix of the same recording, such as `Something Nobody Named`. A match
+    /// treats one it cannot read as a doubt, and an imitation is told by them too.
     pub other: Vec<String>,
+    /// The comparison keys of [`Title::other`], sorted, for comparing two titles.
+    pub unread: Vec<String>,
 }
 
 impl Title {
@@ -96,11 +124,17 @@ impl Title {
                 read.explicit |= key.split(' ').any(|word| word == "explicit");
                 continue;
             }
+            if producer(&key) {
+                continue;
+            }
             let mut named = version::named_by(&qualifier);
             if named.is_empty() && own_version(&qualifier, &is_artist) {
                 named.push(Version::Rerecorded);
             }
             if named.is_empty() {
+                if !same_recording(&key) {
+                    read.unread.push(key);
+                }
                 read.other.push(qualifier);
                 continue;
             }
@@ -129,6 +163,7 @@ impl Title {
         read.text = text;
         read.versions.sort();
         read.marks.sort();
+        read.unread.sort();
         read
     }
 
@@ -242,6 +277,31 @@ fn own_version(qualifier: &str, is_artist: impl Fn(&str) -> bool) -> bool {
         .is_some_and(|name| !name.is_empty() && is_artist(name))
 }
 
+/// Whether a qualifier key credits a producer, as `prod. Someone` does.
+fn producer(key: &str) -> bool {
+    key.split(' ')
+        .next()
+        .is_some_and(|word| PRODUCER.contains(&word))
+}
+
+/// Whether a qualifier key that names no version is still a known suffix of the same
+/// recording: `from "Some Film"`, or words of [`SAME`] and years only, such as `mono`,
+/// `2009 stereo mix` or `bonus track`.
+fn same_recording(key: &str) -> bool {
+    let words: Vec<&str> = key.split(' ').filter(|word| !word.is_empty()).collect();
+    if words.first() == Some(&"from") {
+        return true;
+    }
+    let year = |word: &str| word.len() == 4 && word.chars().all(|c| c.is_ascii_digit());
+    let plain_mix = ["mono", "stereo", "original"]
+        .iter()
+        .any(|word| words.contains(word));
+    !words.is_empty()
+        && words.iter().any(|word| !year(word))
+        && words.iter().all(|word| SAME.contains(word) || year(word))
+        && (!words.contains(&"mix") || plain_mix)
+}
+
 /// Whether every word of a qualifier key only promotes the upload.
 fn noise(key: &str) -> bool {
     !key.is_empty() && key.split(' ').all(|word| NOISE.contains(&word))
@@ -349,6 +409,23 @@ mod tests {
         let live = read("Live Forever - Live at Knebworth");
         assert_eq!(live.core, "live forever");
         assert_eq!(live.versions, [Version::Live]);
+    }
+
+    #[test]
+    fn a_qualifier_nothing_reads_is_kept_apart_from_known_suffixes() {
+        for title in [
+            "Song (Mono)",
+            "Song - 2009 Stereo Mix",
+            "Song (Original Mix)",
+            "Song (From \"Some Film\")",
+            "Song [Bonus Track]",
+            "Song (Prod. Someone)",
+        ] {
+            assert!(read(title).unread.is_empty(), "{title}");
+        }
+        assert_eq!(read("Song (Something Else)").unread, ["something else"]);
+        assert_eq!(read("Song (Mix)").versions, [Version::Remix]);
+        assert_eq!(read("Song (1999)").unread, ["1999"]);
     }
 
     #[test]

@@ -123,6 +123,24 @@ impl Name {
         self.same(other) || self.within(other) || other.within(self)
     }
 
+    /// Whether this name and `other` name the same act, or one is a credit that joins the other
+    /// with names that are all in `listed`, as "Lil Nas X, Billy Ray Cyrus" joins "Lil Nas X"
+    /// when "Billy Ray Cyrus" is listed too. "Prince" never joins "Prince and the Revolution"
+    /// unless "the Revolution" is listed on its own.
+    pub fn joins(&self, other: &Self, listed: &[Self]) -> bool {
+        let built = |joined: &Self| {
+            let parts: Vec<Self> = listed
+                .iter()
+                .filter(|name| !name.same(joined))
+                .cloned()
+                .collect();
+            joined.made_of(&parts)
+        };
+        self.same(other)
+            || (self.within(other) && built(other))
+            || (other.within(self) && built(self))
+    }
+
     /// Whether this joined credit is made entirely of names in `names` and the words that join
     /// them, as `Lil Nas X feat. Billy Ray Cyrus` is of `[Lil Nas X, Billy Ray Cyrus]`.
     pub fn made_of(&self, names: &[Self]) -> bool {
@@ -187,26 +205,39 @@ impl Name {
     }
 }
 
-/// Whether one of `names` and one of `others` agree. When the two are written in different
-/// scripts, both are compared romanised, and `crossed` says so.
-pub(crate) fn agree(names: &[(String, Name)], others: &[(String, Name)]) -> Agreement {
-    let parts: Vec<Name> = others.iter().map(|(_, other)| other.clone()).collect();
-    let natively = names
-        .iter()
-        .any(|(_, name)| parts.iter().any(|other| name.meets(other)) || name.made_of(&parts));
+/// Whether one of `names` and one of `others` agree. A name inside a joined credit agrees only
+/// when the rest of that credit is made of other names of `listed`, so "Earth" never agrees with
+/// "Earth, Wind & Fire". When the two are written in different scripts, both are compared
+/// romanised, and the answer says so.
+pub(crate) fn agree(
+    names: &[(String, Name)],
+    others: &[(String, Name)],
+    listed: &[Name],
+) -> Agreement {
+    let natively = names.iter().any(|(_, name)| covered(name, others, listed));
     if natively {
         return Agreement::Native;
     }
-    let crossed = names.iter().any(|(text, _)| {
-        others.iter().any(|(other_text, _)| {
-            script::crosses(text, other_text)
-                && Name::new(&script::latin(text)).meets(&Name::new(&script::latin(other_text)))
-        })
-    });
+    let crossed = names
+        .iter()
+        .any(|(text, _)| others.iter().any(|(other, _)| romanised(text, other)));
     match crossed {
         true => Agreement::Romanised,
         false => Agreement::None,
     }
+}
+
+/// Whether one of `others` names the act `name` names, as [`agree`] judges it, or `name` is a
+/// joined credit made of names of `others`.
+pub(crate) fn covered(name: &Name, others: &[(String, Name)], listed: &[Name]) -> bool {
+    let parts: Vec<Name> = others.iter().map(|(_, other)| other.clone()).collect();
+    others.iter().any(|(_, other)| name.joins(other, listed)) || name.made_of(&parts)
+}
+
+/// Whether `text` and `other` are written in different scripts and agree once romanised.
+pub(crate) fn romanised(text: &str, other: &str) -> bool {
+    script::crosses(text, other)
+        && Name::new(&script::latin(text)).meets(&Name::new(&script::latin(other)))
 }
 
 /// Whether `text` marks an imitating act or recording, such as a karaoke or tribute act, by
@@ -263,7 +294,7 @@ mod tests {
         assert!(!Name::new("Eve").meets(&Name::new("Eve 6")));
         assert!(!Name::new("Drake").meets(&Name::new("Drake Bell")));
         assert_eq!(
-            agree(&names(&["Eve"]), &names(&["Steve Lacy"])),
+            agree(&names(&["Eve"]), &names(&["Steve Lacy"]), &[]),
             Agreement::None
         );
     }
@@ -288,7 +319,8 @@ mod tests {
         assert_eq!(
             agree(
                 &names(&["Tyler, The Creator"]),
-                &names(&["Tyler, The Creator", "Kali Uchis"])
+                &names(&["Tyler, The Creator", "Kali Uchis"]),
+                &[]
             ),
             Agreement::Native
         );
@@ -298,7 +330,7 @@ mod tests {
     fn a_joined_credit_agrees_with_the_names_it_joins() {
         let joined = names(&["Lil Nas X, Billy Ray Cyrus"]);
         assert_eq!(
-            agree(&joined, &names(&["Lil Nas X", "Billy Ray Cyrus"])),
+            agree(&joined, &names(&["Lil Nas X", "Billy Ray Cyrus"]), &[]),
             Agreement::Native
         );
         assert!(
@@ -306,18 +338,40 @@ mod tests {
                 .made_of(&[Name::new("Lil Nas X"), Name::new("Billy Ray Cyrus")])
         );
         assert!(Name::new("Simon & Garfunkel").same(&Name::new("Simon and Garfunkel")));
-        assert!(Name::new("Calvin Harris").within(&Name::new("Calvin Harris x Dua Lipa")));
+        let joined = Name::new("Calvin Harris x Dua Lipa");
+        let listed = [Name::new("Calvin Harris"), Name::new("Dua Lipa")];
+        assert!(Name::new("Calvin Harris").joins(&joined, &listed));
+    }
+
+    #[test]
+    fn a_name_inside_one_act_joins_it_only_beside_the_other_names() {
+        for (own, act) in [
+            ("Earth", "Earth, Wind & Fire"),
+            ("Florence", "Florence + the Machine"),
+            ("Hootie", "Hootie & the Blowfish"),
+            ("Prince", "Prince and the Revolution"),
+            ("Calvin Harris", "Calvin Harris x Dua Lipa"),
+        ] {
+            let own = Name::new(own);
+            assert!(
+                !own.joins(&Name::new(act), std::slice::from_ref(&own)),
+                "{act}"
+            );
+        }
     }
 
     #[test]
     fn a_name_in_another_script_agrees_only_romanised() {
         assert_eq!(
-            agree(&names(&["Кино"]), &names(&["Kino"])),
+            agree(&names(&["Кино"]), &names(&["Kino"]), &[]),
             Agreement::Romanised
         );
-        assert_eq!(agree(&names(&["Кино"]), &names(&["Kina"])), Agreement::None);
         assert_eq!(
-            agree(&names(&["宇多田ヒカル"]), &names(&["Utada Hikaru"])),
+            agree(&names(&["Кино"]), &names(&["Kina"]), &[]),
+            Agreement::None
+        );
+        assert_eq!(
+            agree(&names(&["宇多田ヒカル"]), &names(&["Utada Hikaru"]), &[]),
             Agreement::Romanised
         );
     }

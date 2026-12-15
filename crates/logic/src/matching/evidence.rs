@@ -3,9 +3,10 @@
 
 use std::time::Duration;
 
+use music::Version;
 use music::import::{Explicit, SourceRecording};
 
-use super::artists::{self, Agreement};
+use super::artists::{self, Agreement, Name};
 use super::catalog::{Candidate, Upload};
 use super::form::Form;
 use super::normalise::numbers;
@@ -42,15 +43,27 @@ pub enum ArtistMatch {
     Unknown,
 }
 
-/// How the guests compare.
+/// How every artist each side credits, main or guest, compares with the other side's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Featured {
-    /// Both credit a guest in common, or neither credits any.
+    /// Every artist one side credits, the other credits too.
     Agree,
-    /// Only one side credits guests.
-    OneSided,
-    /// Both credit guests and none is in common.
+    /// Only the source credits artists the candidate does not. `main` says whether one of them
+    /// is a main artist rather than a guest.
+    SourceOnly { main: bool },
+    /// Only the candidate credits artists the source does not. `main` says whether one of them
+    /// is listed as an artist rather than credited as a guest in the title.
+    CandidateOnly { main: bool },
+    /// Each side credits an artist the other does not.
     Conflict,
+}
+
+/// How the qualifiers neither side could read compare, such as `(Something Nobody Named)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualifierMatch {
+    Equal,
+    /// One side names something about the recording the other does not.
+    Differ,
 }
 
 /// How far apart the lengths are, in the bands of [`Policy`].
@@ -110,7 +123,11 @@ pub struct Evidence {
     /// Whether the titles compare only once romanised.
     pub title_romanised: bool,
     pub versions: VersionMatch,
+    pub qualifiers: QualifierMatch,
     pub primary: ArtistMatch,
+    /// Whether the uploader's own name agrees with the source's main artist, rather than only an
+    /// artist read from an `Artist - Title` upload title.
+    pub account: bool,
     pub featured: Featured,
     pub length: Length,
     /// The two lengths, when both are known.
@@ -157,14 +174,16 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
             }
         }
     };
+    let listed = source.names(found);
     let primary = match source.artists.is_empty() || found.artists.is_empty() {
         true => ArtistMatch::Unknown,
-        false => match artists::agree(&source.artists, &found.artists) {
+        false => match artists::agree(&source.artists, &found.artists, &listed) {
             Agreement::Native => ArtistMatch::Equal,
             Agreement::Romanised => ArtistMatch::Romanised,
             Agreement::None => ArtistMatch::Differ,
         },
     };
+    let account = artists::agree(&source.artists, found.listed(), &listed) == Agreement::Native;
     let isrc = match (&source.isrc, &found.isrc) {
         (Some(one), Some(other)) if one == other => {
             let near = matches!(title, TitleMatch::Equal | TitleMatch::Near);
@@ -187,7 +206,12 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
         title,
         title_romanised,
         versions: versions(source, found, album),
+        qualifiers: match source.title.unread == found.title.unread {
+            true => QualifierMatch::Equal,
+            false => QualifierMatch::Differ,
+        },
         primary,
+        account,
         featured: featured(source, found),
         length,
         lengths,
@@ -237,10 +261,18 @@ fn compare(one: &str, other: &str, policy: &Policy) -> TitleMatch {
 }
 
 /// How the recording-changing versions compare. The same kinds agree when they are named in the
-/// same words, or come from the same album.
+/// same words, or come from the same album. Two live or session recordings on two different
+/// albums are told apart by the album, since each names its own concert.
 fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
     if source.versions() != found.versions() {
         return VersionMatch::Differ;
+    }
+    let performed = source
+        .versions()
+        .iter()
+        .any(|version| matches!(version, Version::Live | Version::Session));
+    if performed && album == AlbumMatch::Differ {
+        return VersionMatch::SameKind;
     }
     if source.versions().is_empty() || source.title.marks == found.title.marks {
         return VersionMatch::Equal;
@@ -251,28 +283,45 @@ fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
     }
 }
 
-/// How the guests compare. A candidate's artists that are not the source's main artists count
-/// as its guests, since a catalog lists every artist of a song together.
-fn featured(source: &Form, found: &Form) -> Featured {
-    let theirs: Vec<_> = found
+/// How every artist each side credits compares with the other side's. A credit is matched when
+/// the other side credits the same act, or a joined credit made of listed names, so a catalog
+/// that lists a song's guest among its artists agrees with a source that credits the guest.
+pub(crate) fn featured(source: &Form, found: &Form) -> Featured {
+    let listed = source.names(found);
+    let source_all: Vec<(String, Name)> = source
         .artists
         .iter()
-        .filter(|(_, name)| !source.artists.iter().any(|(_, own)| own.meets(name)))
-        .chain(&found.guests)
+        .chain(&source.guests)
+        .cloned()
         .collect();
-    match (source.guests.is_empty(), theirs.is_empty()) {
+    let found_all: Vec<(String, Name)> =
+        found.artists.iter().chain(&found.guests).cloned().collect();
+    let lacking = |names: &[(String, Name)], others: &[(String, Name)]| -> Vec<Name> {
+        names
+            .iter()
+            .filter(|(text, name)| {
+                !artists::covered(name, others, &listed)
+                    && !others
+                        .iter()
+                        .any(|(other, _)| artists::romanised(text, other))
+            })
+            .map(|(_, name)| name.clone())
+            .collect()
+    };
+    let source_extra = lacking(&source_all, &found_all);
+    let found_extra = lacking(&found_all, &source_all);
+    let guest = |name: &Name, guests: &[(String, Name)]| {
+        guests.iter().any(|(_, guest)| name.joins(guest, &listed))
+    };
+    match (source_extra.is_empty(), found_extra.is_empty()) {
         (true, true) => Featured::Agree,
-        (true, false) | (false, true) => Featured::OneSided,
-        (false, false) => {
-            let common = source
-                .guests
-                .iter()
-                .any(|(_, guest)| theirs.iter().any(|(_, name)| guest.meets(name)));
-            match common {
-                true => Featured::Agree,
-                false => Featured::Conflict,
-            }
-        }
+        (false, false) => Featured::Conflict,
+        (false, true) => Featured::SourceOnly {
+            main: source_extra.iter().any(|name| !guest(name, &source.guests)),
+        },
+        (true, false) => Featured::CandidateOnly {
+            main: found_extra.iter().any(|name| !guest(name, &found.guests)),
+        },
     }
 }
 

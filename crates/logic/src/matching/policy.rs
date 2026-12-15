@@ -67,6 +67,9 @@ pub struct Weights {
     pub year_agree: f32,
     /// A candidate on a compilation rather than an artist's own release.
     pub compilation: f32,
+    /// A candidate whose title says something about the recording the source's does not, or
+    /// the other way round, in words the matcher cannot read.
+    pub qualifier_differ: f32,
 }
 
 impl Default for Policy {
@@ -111,6 +114,7 @@ impl Default for Weights {
             isrc_differ: -2.0,
             year_agree: 0.5,
             compilation: -0.5,
+            qualifier_differ: -2.0,
         }
     }
 }
