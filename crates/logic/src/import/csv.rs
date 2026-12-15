@@ -510,6 +510,24 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_opened_early_costs_one_row_not_the_file() {
+        let mut text = String::from("title,artist\n\"Broken,A\n");
+        for at in 0..500 {
+            text.push_str(&format!("Song {at},Band\n"));
+        }
+        let sheet = read(text.as_bytes()).unwrap();
+        assert_eq!(sheet.entries.len(), 500);
+        assert_eq!(
+            sheet.completeness(),
+            Completeness::Partial {
+                read: 500,
+                expected: 501,
+                why: Shortfall::Unreadable
+            }
+        );
+    }
+
+    #[test]
     fn a_file_without_titles_is_refused() {
         assert_eq!(read(b""), Err(CsvError::Empty));
         assert_eq!(read(b"\n\n"), Err(CsvError::Empty));

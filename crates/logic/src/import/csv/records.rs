@@ -12,7 +12,8 @@ const SEPARATOR_LINE: &str = "sep=";
 pub(super) struct Record {
     pub line: usize,
     pub cells: Vec<String>,
-    /// A quote opened in this record was never closed, so it ran to the end of the file.
+    /// A quote opened in this record was never closed. The record holds only its first line,
+    /// and the lines after it were read again without quoting, so one stray quote costs one row.
     pub unterminated: bool,
 }
 
@@ -73,6 +74,8 @@ fn delimiter(line: &str) -> char {
 
 /// Splits `text` into records. A quoted cell may hold delimiters, line breaks and doubled quotes,
 /// and text after its closing quote is kept rather than refused. A line ends at CR, LF or CRLF.
+/// A quote never closed is kept as an unterminated record of its first line, and the text after
+/// that line is split again without quoting.
 fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
     let mut records = Vec::new();
     let mut cells = Vec::new();
@@ -81,18 +84,23 @@ fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
     let mut start = 1;
     let mut quoted = false;
     let mut at_cell_start = true;
+    let mut record_at = 0;
     let mut chars = text.chars().peekable();
+    let mut offset = 0;
     while let Some(c) = chars.next() {
+        offset += c.len_utf8();
         if quoted {
             match c {
                 '"' if chars.peek() == Some(&'"') => {
                     chars.next();
+                    offset += 1;
                     cell.push('"');
                 }
                 '"' => quoted = false,
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
+                        offset += 1;
                     }
                     line += 1;
                     cell.push('\n');
@@ -117,11 +125,13 @@ fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
             '\r' | '\n' => {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
+                    offset += 1;
                 }
                 cells.push(std::mem::take(&mut cell));
                 push(&mut records, std::mem::take(&mut cells), start, false);
                 line += 1;
                 start = line;
+                record_at = offset;
                 at_cell_start = true;
             }
             _ => {
@@ -130,9 +140,29 @@ fn split(text: &str, delimiter: char, quoting: bool) -> Vec<Record> {
             }
         }
     }
-    if !cell.is_empty() || !cells.is_empty() || quoted {
+    if quoted {
+        // keep the first line as the one row that cannot be read, and read on after it
+        let rest = &text[record_at..];
+        let end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+        let first = rest[..end].split(delimiter).map(str::to_owned).collect();
+        push(&mut records, first, start, true);
+        let after = rest[end..]
+            .strip_prefix("\r\n")
+            .or_else(|| rest[end..].strip_prefix(['\r', '\n']))
+            .unwrap_or_default();
+        records.extend(
+            split(after, delimiter, false)
+                .into_iter()
+                .map(|mut record| {
+                    record.line += start;
+                    record
+                }),
+        );
+        return records;
+    }
+    if !cell.is_empty() || !cells.is_empty() {
         cells.push(cell);
-        push(&mut records, cells, start, quoted);
+        push(&mut records, cells, start, false);
     }
     records
 }
@@ -200,9 +230,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unclosed_quote_is_marked_rather_than_lost() {
-        let read = records("a,b\n\"open,never closed\nmore");
+    fn an_unclosed_quote_costs_its_own_row_only() {
+        let read = records("a,b\n\"open,never closed\nmore,x\r\nlast,y");
         assert!(read[1].unterminated);
         assert_eq!(read[1].line, 2);
+        assert_eq!(read[2].cells, ["more", "x"]);
+        assert_eq!(read[2].line, 3);
+        assert_eq!(read[3].cells, ["last", "y"]);
+        assert!(!read[3].unterminated);
     }
 }
