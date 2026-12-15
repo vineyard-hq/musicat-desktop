@@ -4,10 +4,17 @@ The file is edited in place rather than written anew, so comments, the order of
 tables and every preference the configuration leaves out stay as they were. A
 settings.json an older Musicat kept is left for the app to move over first, and
 nothing that goes wrong here ever stops Musicat from starting.
+
+Every file it writes is first read by the packaged Musicat itself, so a merge Musicat
+would refuse is never published and a file Musicat cannot read never becomes the backup.
+A package without that check, such as one that still keeps settings.json, gets no merge.
+
+    musicat-apply-settings [--activation] <generated settings.toml> <Musicat package>
 """
 
 import collections.abc
 import os
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -25,6 +32,16 @@ LEGACY = "settings.json"
 BACKUP = "settings.backup.toml"
 # How many times a merge starts over when Musicat saves the file while it runs.
 ATTEMPTS = 5
+# Marks a package whose Musicat checks a settings file with CHECK, and where it runs.
+MARKER = os.path.join("share", "musicat", "settings-check")
+BINARY = os.path.join("bin", "musicat")
+CHECK = "--check-settings"
+# What the check prints when Musicat reads the file. Nothing else counts as a pass.
+READ = "musicat: settings read"
+# How long a check may take before the file counts as unreadable.
+CHECK_SECONDS = 60
+# Run by Home Manager on switch, which always means the person's own settings.
+ACTIVATION = "--activation"
 
 
 def config_home():
@@ -39,6 +56,32 @@ def named_instance():
     settings.toml lives in a folder of its own, or None."""
     name = os.environ.get(INSTANCE, "").strip()
     return None if name in OWN_INSTANCE else name
+
+
+def checker(package):
+    """The settings check of the Musicat in `package`, or None when that package has none, in
+    which case its Musicat must never run, since it would start the app instead."""
+    binary = os.path.join(package, BINARY)
+    if not os.path.isfile(os.path.join(package, MARKER)) or not os.access(binary, os.X_OK):
+        return None
+    return lambda path: reads(binary, path)
+
+
+def reads(binary, path):
+    """Whether the Musicat at `binary` reads the settings file at `path` as a whole."""
+    environment = {key: value for key, value in os.environ.items() if key != INSTANCE}
+    try:
+        result = subprocess.run(
+            [binary, CHECK, path],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=CHECK_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == READ
 
 
 def resolve(path):
@@ -148,16 +191,17 @@ def profile_lock(folder):
         os.close(descriptor)
 
 
-def apply(generated, folder):
+def apply(generated, folder, check):
     """Merges the declared settings in `generated` into the settings file in `folder`. A
     running Musicat may save the file meanwhile, so the file is read again before each write,
-    and a merge that finds it changed starts over from what Musicat saved."""
+    and a merge that finds it changed starts over from what Musicat saved. `check` says whether
+    Musicat reads a file, and nothing it refuses is published or kept as the backup."""
     with open(generated, "rb") as file:
         wanted = tomllib.load(file)
     path = os.path.join(folder, SETTINGS)
     with profile_lock(folder):
         for _ in range(ATTEMPTS):
-            if merged(wanted, folder, path):
+            if merged(wanted, folder, path, check):
                 return
     print(
         f"musicat: {path} kept changing, so the Nix settings apply from the next launch",
@@ -165,7 +209,7 @@ def apply(generated, folder):
     )
 
 
-def merged(wanted, folder, path):
+def merged(wanted, folder, path, check):
     """One attempt at `apply`. False when the file changed under it, so nothing was written."""
     target = resolve(path)
     raw = snapshot(target)
@@ -179,6 +223,9 @@ def merged(wanted, folder, path):
             return True
         try:
             with staged(target, tomlkit.dumps(wanted)) as new:
+                if not check(new):
+                    refused(target)
+                    return True
                 os.link(new, target)
         except FileExistsError:
             return False
@@ -199,31 +246,58 @@ def merged(wanted, folder, path):
     backup_path = os.path.join(folder, BACKUP)
     backup = resolve(backup_path)
     # Distinct hard links are safe because replacement detaches each directory entry.
-    if backup == target or (backup.casefold() == target.casefold()
-                            and os.path.exists(backup) and os.path.samefile(backup, target)):
+    folded = backup.casefold() == target.casefold()
+    if backup == target or (folded and os.path.exists(backup) and os.path.samefile(backup, target)):
         raise ValueError("settings and backup lead to the same file")
     if resolve(path) != target or snapshot(target) != raw:
         return False
     with staged(backup, current) as old, staged(target, text) as new:
+        if not check(new):
+            refused(target)
+            return True
+        # A file Musicat cannot read never replaces the last good backup.
+        keep = check(old)
         # A retargeted profile must leave the recovery copy intact too.
         if resolve(path) != target or resolve(backup_path) != backup or snapshot(target) != raw:
             return False
-        os.replace(old, backup)
+        if keep:
+            os.replace(old, backup)
         os.replace(new, target)
     return True
 
 
+def refused(target):
+    print(
+        f"musicat: Musicat would not read {target} with the Nix settings merged in, so they were "
+        "not applied. Check the types and values in programs.musicat.settings",
+        file=sys.stderr,
+    )
+
+
 def main():
+    args = sys.argv[1:]
+    # Activation always means the person's own settings, whatever MUSICAT_INSTANCE the switch
+    # inherited, while a launch as a named instance leaves them alone.
+    activation = args[:1] == [ACTIVATION]
+    generated, package = args[activation:]
     instance = named_instance()
-    if instance is not None:
+    if not activation and instance is not None:
         print(
             f"musicat: the Nix settings apply only to your own Musicat, not the {instance} instance",
             file=sys.stderr,
         )
         return
     folder = config_home()
+    check = checker(package)
+    if check is None:
+        print(
+            f"musicat: {package} cannot check {SETTINGS}, so the Nix settings were not applied. "
+            f"A Musicat that keeps {LEGACY} cannot take them",
+            file=sys.stderr,
+        )
+        return
     try:
-        apply(sys.argv[1], folder)
+        apply(generated, folder, check)
     except Exception as error:
         print(f"musicat: kept {os.path.join(folder, SETTINGS)} as it is, since the Nix settings could not be merged: {error}", file=sys.stderr)
 

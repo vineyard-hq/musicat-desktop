@@ -58,12 +58,17 @@ let
   generated = toml.generate "musicat-settings.toml" (lib.recursiveUpdate fromOld rest);
 
   # Edits settings.toml in place, so comments and the preferences the configuration leaves out
-  # stay. It reports what it could not do and never fails.
+  # stay. The packaged Musicat reads every file before it is written, and a package that cannot,
+  # such as one that still keeps settings.json, is never run and gets no merge. It reports what
+  # it could not do and never fails.
   apply = pkgs.writers.writePython3Bin "musicat-apply-settings" {
     libraries = [ pkgs.python3Packages.tomlkit ];
     flakeIgnore = [ "E501" ];
   } (builtins.readFile ./apply-settings.py);
-  merge = "${apply}/bin/musicat-apply-settings ${generated}";
+  # A launch as a named instance skips the merge, while activation always merges into the
+  # person's own settings, whatever MUSICAT_INSTANCE the switch inherited.
+  merge = "${apply}/bin/musicat-apply-settings ${generated} ${package}";
+  activate = "${apply}/bin/musicat-apply-settings --activation ${generated} ${package}";
   alsaPluginDir = pkgs.symlinkJoin {
     name = "musicat-alsa-plugins";
     paths = [
@@ -86,5 +91,5 @@ let
 in
 {
   package = wrapped;
-  inherit merge warnings;
+  inherit activate merge warnings;
 }

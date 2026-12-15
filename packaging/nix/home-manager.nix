@@ -22,7 +22,7 @@ in
 
     home.activation.musicatSettings = lib.mkIf (cfg.settings != { }) (
       lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-        $DRY_RUN_CMD ${settings.merge}
+        $DRY_RUN_CMD ${settings.activate}
       ''
     );
   };

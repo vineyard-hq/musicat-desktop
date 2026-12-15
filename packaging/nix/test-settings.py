@@ -1,6 +1,9 @@
 """Checks the Nix settings merge without Nix. Run it with a Python that has tomlkit:
 
     python3 packaging/nix/test-settings.py
+
+The merge asks Musicat whether it reads each file, which these tests answer with `reads` below.
+Point MUSICAT_BIN at a built musicat to also check against the app's own reader.
 """
 
 import importlib.util
@@ -38,6 +41,34 @@ stream_quality = "high"
 karaoke = true
 """
 
+# A file the app reads, holding an opt-out that a refused merge must never lose.
+OPTED_OUT = """\
+[playback]
+gapless = false
+
+[search]
+soundcloud = false # keep SoundCloud out of search
+"""
+
+# Settings whose type the stand-in for Musicat's reader knows, the rest pass as they are.
+KINDS = {("playback", "gapless"): bool, ("search", "soundcloud"): bool, ("appearance", "font_size"): int}
+
+
+def reads(path):
+    """Stands in for `musicat --check-settings`: the file must parse and every known setting
+    must have its type, or Musicat refuses the whole file."""
+    with open(path, encoding="utf-8") as file:
+        text = file.read().removeprefix("\ufeff")
+    try:
+        document = apply_settings.tomllib.loads(text)
+    except apply_settings.tomllib.TOMLDecodeError:
+        return False
+    for (table, key), kind in KINDS.items():
+        value = document.get(table, {}).get(key, kind())
+        if type(value) is not kind:
+            return False
+    return True
+
 
 class Merge(unittest.TestCase):
     def setUp(self):
@@ -55,8 +86,35 @@ class Merge(unittest.TestCase):
             file.write(generated)
         errors = io.StringIO()
         with redirect_stderr(errors):
-            apply_settings.apply(source, self.folder)
+            apply_settings.apply(source, self.folder, reads)
         return errors.getvalue()
+
+    def package(self, script=None, marked=True):
+        """A Musicat package for `main`, whose musicat runs `script` with /bin/sh."""
+        package = os.path.join(self.root, "package")
+        binary = os.path.join(package, apply_settings.BINARY)
+        self.write(binary, "#!/bin/sh\n" + (script or "exit 0\n"))
+        os.chmod(binary, 0o755)
+        if marked:
+            self.write(os.path.join(package, apply_settings.MARKER), "1\n")
+        return package
+
+    def run_main(self, *args, instance=None):
+        environment = {"XDG_CONFIG_HOME": os.path.join(self.root, "config")}
+        if instance is not None:
+            environment["MUSICAT_INSTANCE"] = instance
+        errors = io.StringIO()
+        with patch.dict(os.environ, environment), patch.object(sys, "argv", ["musicat-apply-settings", *args]):
+            if instance is None:
+                os.environ.pop("MUSICAT_INSTANCE", None)
+            with redirect_stderr(errors):
+                apply_settings.main()
+        return errors.getvalue()
+
+    def generated(self, text):
+        source = os.path.join(self.root, "generated.toml")
+        self.write(source, text)
+        return source
 
     def write(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -165,25 +223,89 @@ class Merge(unittest.TestCase):
 
     def test_a_named_instance_leaves_the_own_settings_alone(self):
         self.write(self.path, APP_FILE)
-        source = os.path.join(self.root, "generated.toml")
-        self.write(source, '[playback]\ngapless = true\n')
-        errors = io.StringIO()
-        environment = dict(os.environ)
-        try:
-            os.environ["XDG_CONFIG_HOME"] = os.path.join(self.root, "config")
-            os.environ["MUSICAT_INSTANCE"] = "review"
-            sys.argv = ["musicat-apply-settings", source]
-            with redirect_stderr(errors):
-                apply_settings.main()
+        source = self.generated('[playback]\ngapless = true\n')
+        package = self.package()
+        with patch.object(apply_settings, "checker", lambda _: reads):
+            errors = self.run_main(source, package, instance="review")
             self.assertEqual(self.read(self.path), APP_FILE)
-            self.assertIn("review", errors.getvalue())
-            os.environ["MUSICAT_INSTANCE"] = "default"
-            with redirect_stderr(errors):
-                apply_settings.main()
-            self.assertIn("gapless = true", self.read(self.path))
-        finally:
-            os.environ.clear()
-            os.environ.update(environment)
+            self.assertIn("review", errors)
+            self.run_main(source, package, instance="default")
+        self.assertIn("gapless = true", self.read(self.path))
+
+    def test_activation_applies_an_opt_out_whatever_instance_it_inherited(self):
+        self.write(self.path, APP_FILE)
+        source = self.generated("[search]\nsoundcloud = false\n")
+        package = self.package()
+        with patch.object(apply_settings, "checker", lambda _: reads):
+            self.run_main("--activation", source, package, instance="review")
+        self.assertIn("[search]\nsoundcloud = false\n", self.read(self.path))
+        self.assertTrue(self.read(self.path).startswith(APP_FILE))
+
+    def test_a_package_without_the_check_is_never_run(self):
+        self.write(self.path, OPTED_OUT)
+        ran = os.path.join(self.root, "ran")
+        package = self.package(f'touch "{ran}"\n', marked=False)
+        errors = self.run_main("--activation", self.generated("[playback]\ngapless = true\n"), package)
+        self.assertEqual(self.read(self.path), OPTED_OUT)
+        self.assertFalse(os.path.exists(ran))
+        self.assertFalse(os.path.exists(os.path.join(self.folder, apply_settings.BACKUP)))
+        self.assertIn("cannot check", errors)
+
+    @unittest.skipUnless(os.name == "posix", "runs a shell script")
+    def test_a_check_that_does_not_say_it_read_the_file_refuses_the_merge(self):
+        self.write(self.path, OPTED_OUT)
+        package = self.package("exit 0\n")
+        errors = self.run_main("--activation", self.generated("[playback]\ngapless = true\n"), package)
+        self.assertEqual(self.read(self.path), OPTED_OUT)
+        self.assertIn("would not read", errors)
+
+    @unittest.skipUnless(os.name == "posix", "runs a shell script")
+    def test_the_check_runs_as_the_own_instance(self):
+        self.write(self.path, OPTED_OUT)
+        seen = os.path.join(self.root, "seen")
+        package = self.package(f'echo "${{MUSICAT_INSTANCE-unset}} $1" >> "{seen}"\necho "{apply_settings.READ}"\n')
+        self.run_main("--activation", self.generated("[playback]\ngapless = true\n"), package, instance="review")
+        self.assertIn("gapless = true", self.read(self.path))
+        with open(seen, encoding="utf-8") as file:
+            lines = file.read().splitlines()
+        # the merged file and the one it backs up, each without the inherited instance
+        self.assertEqual(lines, ["unset --check-settings"] * 2)
+
+    def test_a_merge_musicat_would_refuse_leaves_every_file_alone(self):
+        self.write(self.path, OPTED_OUT)
+        backup = os.path.join(self.folder, apply_settings.BACKUP)
+        self.write(backup, "# last good\n")
+        errors = self.run_apply('[playback]\ngapless = "yes"\n')
+        self.assertEqual(self.read(self.path), OPTED_OUT)
+        self.assertEqual(self.read(backup), "# last good\n")
+        self.assertIn("would not read", errors)
+        self.assertEqual(sorted(os.listdir(self.folder)), sorted([apply_settings.SETTINGS, apply_settings.BACKUP]))
+
+    def test_a_first_file_musicat_would_refuse_is_not_made(self):
+        errors = self.run_apply('[playback]\ngapless = "yes"\n')
+        self.assertFalse(os.path.exists(self.path))
+        self.assertIn("would not read", errors)
+
+    def test_a_repair_keeps_the_last_good_backup(self):
+        broken = OPTED_OUT.replace("gapless = false", 'gapless = "yes"')
+        self.write(self.path, broken)
+        backup = os.path.join(self.folder, apply_settings.BACKUP)
+        self.write(backup, OPTED_OUT)
+        self.run_apply("[playback]\ngapless = true\n")
+        self.assertEqual(self.read(self.path), OPTED_OUT.replace("gapless = false", "gapless = true"))
+        self.assertEqual(self.read(backup), OPTED_OUT)
+
+    def test_a_repair_never_makes_an_unreadable_backup(self):
+        self.write(self.path, OPTED_OUT.replace("gapless = false", 'gapless = "yes"'))
+        self.run_apply("[playback]\ngapless = true\n")
+        self.assertIn("soundcloud = false # keep SoundCloud out of search", self.read(self.path))
+        self.assertFalse(os.path.exists(os.path.join(self.folder, apply_settings.BACKUP)))
+
+    def test_a_valid_change_backs_up_the_readable_file(self):
+        self.write(self.path, OPTED_OUT)
+        self.run_apply("[playback]\ngapless = true\n")
+        self.assertEqual(self.read(self.path), OPTED_OUT.replace("gapless = false", "gapless = true"))
+        self.assertEqual(self.read(os.path.join(self.folder, apply_settings.BACKUP)), OPTED_OUT)
 
     def test_a_table_set_empty_on_purpose_is_written(self):
         self.write(self.path, APP_FILE)
@@ -326,15 +448,34 @@ class Merge(unittest.TestCase):
     def test_a_read_only_file_is_kept(self):
         self.write(self.path, APP_FILE)
         os.chmod(self.path, 0o400)
-        errors = io.StringIO()
-        source = os.path.join(self.root, "generated.toml")
-        self.write(source, '[playback]\ngapless = true\n')
-        environment = {"MUSICAT_INSTANCE": "default", "XDG_CONFIG_HOME": os.path.join(self.root, "config")}
-        with patch.dict(os.environ, environment), patch.object(sys, "argv", ["musicat-apply-settings", source]):
-            with redirect_stderr(errors):
-                apply_settings.main()
+        source = self.generated('[playback]\ngapless = true\n')
+        with patch.object(apply_settings, "checker", lambda _: reads):
+            errors = self.run_main(source, self.package(), instance="default")
         self.assertEqual(self.read(self.path), APP_FILE)
-        self.assertIn("could not be merged", errors.getvalue())
+        self.assertIn("could not be merged", errors)
+
+
+@unittest.skipUnless(os.environ.get("MUSICAT_BIN"), "set MUSICAT_BIN to a built musicat")
+class Reader(unittest.TestCase):
+    """The check against Musicat's own reader, which must agree with the stand-in above."""
+
+    def check(self, text):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "settings.toml")
+            with open(path, "w", encoding="utf-8", newline="") as file:
+                file.write(text)
+            return apply_settings.reads(os.environ["MUSICAT_BIN"], path)
+
+    def test_musicat_reads_a_valid_file_with_an_opt_out(self):
+        self.assertTrue(self.check(OPTED_OUT))
+        self.assertTrue(self.check(APP_FILE))
+
+    def test_musicat_refuses_a_value_of_the_wrong_type(self):
+        self.assertFalse(self.check(OPTED_OUT.replace("gapless = false", 'gapless = "yes"')))
+
+    def test_musicat_refuses_a_table_written_as_something_else(self):
+        self.assertFalse(self.check("search = false\n"))
+        self.assertFalse(self.check("[playback\n"))
 
 
 class Keys(unittest.TestCase):

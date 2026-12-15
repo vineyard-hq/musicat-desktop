@@ -3967,6 +3967,12 @@ fn absolute_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_owned())
 }
 
+/// Whether Musicat reads the settings file `bytes` as a whole, as a launch would. The Nix settings
+/// helper asks this before it publishes a merge or keeps a backup. `Err` holds the line to fix.
+pub fn check_settings(bytes: &[u8]) -> Result<(), usize> {
+    file::read_bytes(bytes).map(drop)
+}
+
 /// Keeps the previous valid settings in `settings.backup.toml` before saving a new version.
 /// Unchanged saves and previous files that do not read leave the backup alone. The caller must
 /// check that `previous` still matches the last contents it accepted from disk. When links lead
@@ -4707,6 +4713,16 @@ mod tests {
             Written::Changed { .. }
         ));
         assert_eq!(fs::read_to_string(path).unwrap(), changed);
+    }
+
+    #[test]
+    fn the_settings_check_reads_the_whole_file_as_a_launch_does() {
+        let valid = "[playback]\ngapless = true\n\n[search]\nsoundcloud = false\n";
+        assert_eq!(check_settings(valid.as_bytes()), Ok(()));
+        let wrong_type = "[playback]\ngapless = \"yes\"\n\n[search]\nsoundcloud = false\n";
+        assert_eq!(check_settings(wrong_type.as_bytes()), Err(2));
+        assert!(check_settings(b"[playback\n").is_err());
+        assert!(check_settings(b"\xff").is_err());
     }
 
     #[test]

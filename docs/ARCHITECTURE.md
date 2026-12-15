@@ -139,8 +139,16 @@ apply those settings at launch. If only `settings.json` exists, Musicat migrates
 the declared settings take effect on the following launch. The merge keeps comments and
 undeclared preferences. On Linux and macOS both writers lock the settings directory from
 the disk check through replacement. Musicat retries a busy save and checks for external edits
-again. The Nix helper skips a merge if the filesystem cannot lock the directory. A launch as another
-instance through `MUSICAT_INSTANCE` leaves every settings file alone. It moves keys spelt the
+again. The Nix helper skips a merge if the filesystem cannot lock the directory. Before it writes,
+the helper runs the packaged `musicat --check-settings` on the merged file and on the file it would
+back up. That hidden argument reads the file with the app's own reader before the instance, the log
+or any window starts. A merge Musicat would refuse is not written, and a file it cannot read never
+replaces `settings.backup.toml`. The flake's package marks that it has the check with
+`share/musicat/settings-check`, and the helper never runs a package without it, since an older
+Musicat would open the app instead. Such a package, including every one that keeps `settings.json`,
+gets no merge, so after a rollback to one, check your opt-outs in the file it reads. A launch as
+another instance through `MUSICAT_INSTANCE` leaves every settings file alone, while Home Manager
+activation always merges into your own settings. It moves keys spelt the
 `settings.json` way to their tables with a warning, through
 [`legacy-keys.json`](../packaging/nix/legacy-keys.json), which mirrors `PLACES` in `file.rs`.
 Change both together. `python3 packaging/nix/test-settings.py` checks that they match and tests the

@@ -292,6 +292,10 @@
                       LICENSE_DIR="$out/share/licenses/musicat"
                     ''
                 }
+                # Tells the Nix settings helper this Musicat checks a settings file with
+                # `--check-settings`, so it never runs one that would start the app instead.
+                mkdir -p "$out/share/musicat"
+                echo 1 > "$out/share/musicat/settings-check"
                 install -Dm444 "$src/COPYING" "$LICENSE_DIR/LICENSE"
                 install -Dm444 "$src/docs/THIRD-PARTY.md" "$LICENSE_DIR/THIRD-PARTY.md"
                 install -Dm444 "$src/assets/fonts/LICENSE.txt" \

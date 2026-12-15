@@ -23,7 +23,11 @@
         each launch, while omitted keys and the file's comments are kept. Keys spelt
         the way {file}`settings.json` spelt them are moved to their tables, with a
         warning. A {file}`settings.json` an older Musicat left is moved over by the
-        app first, and the settings apply from the launch after that.
+        app first, and the settings apply from the launch after that. Musicat reads
+        each merged file before it is written, and a merge it would refuse is skipped
+        with a message. A `package` from before {file}`settings.toml` cannot take
+        these settings and gets no merge. After rolling back to such a Musicat, check
+        your opt-outs in the file it reads, {file}`settings.json`.
       '';
     };
   };
