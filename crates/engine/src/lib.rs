@@ -302,7 +302,8 @@ enum Command {
         segue: bool,
     },
     /// Take back the gapless join lined up behind the current track. A join the decoder has
-    /// already crossed stays, and the load that follows replaces it.
+    /// already crossed but nobody has heard yet is withdrawn too, so the current track ends
+    /// plainly at its last sample.
     Unline,
     /// Drop what was fetched or is fetching ahead and the join lined up behind the current
     /// track, so nothing more of it downloads. The current track plays on.
@@ -1373,9 +1374,8 @@ async fn dispatch<F: Fetch>(
                         waiting = None;
                         preloading = None;
                         // A join already crossed leaves the current track there until its watch
-                        // takes it, and that one plays on. Its first samples are already queued
-                        // behind the end of the one heard, so no unfetch can take it back: an
-                        // engine that must keep a next song from starting never lines one up.
+                        // takes it. The audio thread withdraws that follower while its end is
+                        // still unheard, and only a follower already heard plays on.
                         ahead.take_if(|(id, _)| {
                             current.as_ref().is_none_or(|active| active.id != *id)
                         });
@@ -2285,7 +2285,13 @@ fn audio_loop<F: Fetch>(
                         queued = Some((active, loaded));
                     }
                 },
-                Job::Unqueue => queued = None,
+                Job::Unqueue => {
+                    queued = None;
+                    if withdraw_follower(&mut joining, current.as_ref().map(|held| held.load)) {
+                        current = None;
+                        seek_gate.set(None);
+                    }
+                }
                 Job::Stop => {
                     pending_start = None;
                     pending_control = None;
@@ -2627,6 +2633,22 @@ fn audio_loop<F: Fetch>(
             Err(_) => return,
         }
     }
+}
+
+/// Takes back the follower a join crossed onto before the end of the track ahead is heard, as
+/// when the app unlines it. Its first samples are already queued behind that end and cannot be
+/// taken out, so the join becomes a plain end: the claim clears what was written past it, as it
+/// does for a follower whose read failed. Returns whether `decoding`, the follower's decoder,
+/// has to be dropped.
+fn withdraw_follower<F: Fetch>(joining: &mut Option<Join<F>>, decoding: Option<LoadId>) -> bool {
+    let Some(join) = joining.as_mut() else {
+        return false;
+    };
+    if join.next.as_ref().map(|(next, _)| next.load) != decoding || decoding.is_none() {
+        return false;
+    }
+    join.next = None;
+    true
 }
 
 /// Claim a clean end under the command lock, with the sequence of the last command issued before
@@ -3844,6 +3866,39 @@ mod tests {
             }) if id.provider() == Some("one") && reported == request
         ));
         assert!(event_rx.try_recv().is_err());
+    }
+
+    /// An unline that lands after the decoder crossed onto the follower, but before the end of
+    /// the track ahead is heard, turns the join into a plain end: the follower's decoder goes and
+    /// the claim reports no next track, so nothing of it is announced or kept playing. Once the
+    /// join is claimed the follower is the track being heard and an unline leaves it alone.
+    #[test]
+    fn an_unline_withdraws_a_follower_crossed_but_not_heard() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let request = PlayRequest::fresh();
+        let follower = active(2, "two", request);
+        let next = || Some((follower.clone(), None));
+        let mut joining = Some(test_join(active(1, "one", request), next(), 4096, None));
+
+        // only the decoder of the follower the join names is dropped
+        assert!(!withdraw_follower(&mut joining, None));
+        assert!(!withdraw_follower(&mut joining, Some(LoadId(3))));
+        assert!(joining.as_ref().is_some_and(|join| join.next.is_some()));
+
+        assert!(withdraw_follower(&mut joining, Some(follower.load)));
+        assert!(take_clean_join(&mut joining, 4095, &cue, &gate).is_none());
+        let (join, _) = take_clean_join(&mut joining, 4096, &cue, &gate).expect("a plain end");
+        assert!(join.next.is_none());
+        assert_eq!(join.ended.id, TrackId::from("one"));
+
+        // claimed, the follower is what plays, and there is no join left to withdraw it from
+        assert!(!withdraw_follower::<Clips>(&mut None, Some(follower.load)));
+        let mut joining = Some(test_join(active(1, "one", request), next(), 4096, None));
+        let (join, _) = take_clean_join(&mut joining, 4096, &cue, &gate).expect("a join");
+        assert!(join.next.is_some());
+        assert!(!withdraw_follower(&mut joining, Some(follower.load)));
     }
 
     #[test]

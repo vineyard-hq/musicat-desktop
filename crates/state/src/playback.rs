@@ -1578,6 +1578,7 @@ impl Playback {
             this.look_up_bare(cx);
             this.continue_station(cx);
             this.suggest_similar(false, cx);
+            this.reline(cx);
             if let Some(engine) = this.active_engine() {
                 this.line_up(engine, cx);
             }
@@ -1629,8 +1630,8 @@ impl Playback {
                     this.allow_pending.send_replace(());
                     this.stop_online.send_replace(());
                 } else {
-                    this.unline();
                     this.queue.update(cx, |queue, cx| queue.filter_radio(cx));
+                    this.reline(cx);
                     this.seeded = None;
                     this.continue_station(cx);
                     this.suggest_similar(false, cx);
@@ -2807,6 +2808,22 @@ impl Playback {
             return None;
         }
         self.queue.read(cx).uid(position).map(str::to_owned)
+    }
+
+    /// Removes the row with `uid`, played or still to come, as its remove button does. The
+    /// current row cannot be removed. Does nothing while another device has playback.
+    pub fn remove_row(&mut self, uid: &str, cx: &mut Context<Self>) {
+        if self.steered(cx).is_some() {
+            return;
+        }
+        self.queue.update(cx, |queue, cx| {
+            if let Some(position) = queue
+                .position(uid)
+                .filter(|position| *position != QueuePosition::Current)
+            {
+                queue.remove(position, cx);
+            }
+        });
     }
 
     /// Removes the upcoming queue row with `uid`, saying whether it was there. The current and
@@ -4634,9 +4651,19 @@ impl Playback {
     /// Asks the engine to fetch the next track, borrowing it from the queue.
     /// With `segue` it also queues that track for gapless playback near the end of the current track.
     fn preload_upcoming(&mut self, segue: bool, cx: &Context<Self>) {
+        let Some(next) = self.following(cx) else {
+            self.preloaded = None;
+            return;
+        };
+        self.preload_internal(&next, segue);
+    }
+
+    /// The track the queue plays when the current one ends, as far as the engine may fetch it
+    /// ahead and line it up: `None` when nothing follows, when it waits on a lookup or a deletion
+    /// check, or when it cannot be reached now.
+    fn following(&self, cx: &App) -> Option<Track> {
         let has_pending = self.has_pending_deletions();
-        let queue = self.queue.clone();
-        let queue = queue.read(cx);
+        let queue = self.queue.read(cx);
         let next = match self.repeat {
             // nothing plays after the track a sleep request ends on
             _ if self.sleep == Some(Sleep::EndOfTrack) => None,
@@ -4652,19 +4679,29 @@ impl Playback {
                 .find(|track| track.playable)
                 .filter(|track| !self.is_track_pending(track)),
             _ => queue.upcoming().next(),
-        };
-        let Some(next) = next else {
-            self.preloaded = None;
-            return;
-        };
+        }?;
         if next.id.as_ref().is_some_and(|id| {
             self.reason(id, cx).is_some() || queue.is_bare(id) || queue.heard_bare(id)
         }) {
-            self.preloaded = None;
+            return None;
+        }
+        Some(next.clone())
+    }
+
+    /// Takes back the track lined up to join the current one once it is no longer the one that
+    /// follows, whatever changed that: a removal, a clear, a reorder, shuffle, a track put next or
+    /// a change of repeat. Near the end of the current track the one that follows now is lined up
+    /// in its place. A lineup that still holds is left alone, so its join stays gapless.
+    fn reline(&mut self, cx: &mut Context<Self>) {
+        let Some(lined) = self.preloaded.as_ref().filter(|held| held.segue) else {
+            return;
+        };
+        let following = self.following(cx);
+        if following.as_ref().and_then(|track| track.id.as_ref()) == Some(&lined.id) {
             return;
         }
-
-        self.preload_internal(next, segue);
+        self.unline();
+        self.preload_next(self.position, cx);
     }
 
     pub fn radio(&self) -> bool {
@@ -4954,7 +4991,7 @@ impl Playback {
             self.resume_after_lookup(cx);
         }
         self.repeat = repeat;
-        self.unline();
+        self.reline(cx);
         self.settings
             .update(cx, |settings, cx| settings.set_repeat(repeat, cx));
         if let Some(engine) = &self.engine {
@@ -5121,6 +5158,14 @@ impl Playback {
                 self.fetch = None;
             }
             self.queue.update(cx, |queue, cx| queue.finish(cx));
+            // A listener who took the next track out just as the last one ended can be too late
+            // for its engine, which then joined it. Nothing plays as far as the app knows, so no
+            // engine goes on sounding.
+            for lane in [Lane::Account, Lane::Local, Lane::Outside] {
+                if let Some(engine) = self.engine_of(lane) {
+                    engine.stop();
+                }
+            }
             cx.notify();
         }
     }
@@ -5712,7 +5757,7 @@ impl Playback {
                             }
                         });
                         if !this.include_music_videos {
-                            this.unline();
+                            this.reline(cx);
                         }
                         // the paused song shows as the account has it now too, its audio kept
                         let current = this
@@ -5836,7 +5881,7 @@ impl Playback {
                     }
                 });
                 if !this.include_music_videos {
-                    this.unline();
+                    this.reline(cx);
                 }
                 if !gone.is_empty() {
                     this.remove_from_queue(&gone, cx);
