@@ -593,6 +593,9 @@ fn titles(title: &str) -> Vec<String> {
         titles.push(fold(before));
     }
     let name = music::version::plain(&bare);
+    // ISRC ranking follows this order. Once validated, the original name belongs
+    // after the supplied title but before translations drawn from its notes.
+    let before_aliases = titles.len();
     let notes = notes(&bare);
     let mut plain = true;
     for note in &notes {
@@ -614,7 +617,7 @@ fn titles(title: &str) -> Vec<String> {
         }
     }
     if plain {
-        titles.push(fold(&name));
+        titles.insert(before_aliases, fold(&name));
     }
     titles.retain(|title| !title.is_empty());
     let mut seen = Vec::with_capacity(titles.len());
@@ -1059,6 +1062,18 @@ mod tests {
         let [mut video, audio] = results;
         video.title = title.into();
         assert!(!by_isrc(title, &[video, audio]).unwrap().video);
+    }
+
+    #[test]
+    fn an_isrc_match_prefers_the_original_title_to_a_translated_video() {
+        let title = "강남스타일 (Gangnam Style)";
+        let mut video = recording("Gangnam Style", "", 219, &[("PSY", "", "PSY")]);
+        video.video = true;
+        let original = recording("강남스타일", "", 219, &[("PSY", "", "PSY")]);
+        let mut results = [original, video];
+        assert_eq!(by_isrc(title, &results).unwrap().title, "강남스타일");
+        results.reverse();
+        assert_eq!(by_isrc(title, &results).unwrap().title, "강남스타일");
     }
 
     #[test]
