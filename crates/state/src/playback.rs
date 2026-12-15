@@ -3440,11 +3440,14 @@ impl Playback {
 
     /// Whether a press on `origin` is waiting for its tracks.
     fn awaits(&self, origin: &Origin) -> bool {
-        self.fetch.is_some()
-            && self
-                .sought
-                .as_ref()
-                .is_some_and(|sought| sought.origin == *origin)
+        self.awaited() == Some(origin)
+    }
+
+    /// The collection a press is waiting for the tracks of, which play buttons already show as
+    /// engaged.
+    pub fn awaited(&self) -> Option<&Origin> {
+        self.fetch.as_ref()?;
+        self.sought.as_ref().map(|sought| &sought.origin)
     }
 
     /// Fetches `origin` ahead of a press, as when the pointer rests on its play button, so the

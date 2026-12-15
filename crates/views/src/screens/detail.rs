@@ -113,6 +113,13 @@ impl Tracks for DetailTracks {
     }
 }
 
+/// Where an album's or a playlist's download stands, to the whole percent its ring shows.
+#[derive(Clone, Copy, PartialEq)]
+struct DownloadShown {
+    progress: Option<Progress>,
+    percent: u8,
+}
+
 pub(crate) struct DetailView {
     detail: Entity<Detail>,
     playback: Entity<Playback>,
@@ -126,6 +133,9 @@ pub(crate) struct DetailView {
     /// The row the listener last moved and the track on it, kept picked across rebuilds.
     moved: Option<(usize, music::TrackId)>,
     shown: Option<ItemId>,
+    /// What the download button showed when the page last drew, so download progress redraws
+    /// the page only when the button would change.
+    download: Option<DownloadShown>,
     context_menu: Option<Point<Pixels>>,
     cover_viewer: Entity<CoverViewer>,
     countdown_tick: Option<Task<()>>,
@@ -211,8 +221,12 @@ impl DetailView {
                     .scroll()
                     .set_offset(gpui::Point::default());
                 this.restore_sorting(cx);
-                // The rows belong to another detail now, so its filters must not leak across.
+                // The rows belong to another detail now, so its filters and the typed filter
+                // text must not leak across.
                 this.table.filter(FilterChange::Reset, cx);
+                this.table
+                    .update(cx, |table, cx| table.delegate_mut().set_query("", cx));
+                this.toolbar.update(cx, |toolbar, cx| toolbar.clear(cx));
                 this.restore_filters(cx);
             }
             this.retune(cx);
@@ -252,10 +266,16 @@ impl DetailView {
         })
         .detach();
 
-        // Progress only redraws the download button. A filtered table rebuilds when what it
-        // shows may have changed, since a rebuild drops the open menu and the selection.
+        // Progress redraws the page only when the download button would change, since the
+        // table follows its own rows. A filtered table rebuilds when what it shows may have
+        // changed, since a rebuild drops the open menu and the selection.
         let downloads = Musicat::global(cx).downloads.clone();
-        cx.observe(&downloads, |_, _, cx| cx.notify()).detach();
+        cx.observe(&downloads, |this, _, cx| {
+            if this.download_shown(cx) != this.download {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&downloads, |this, _, _: &DownloadsChanged, cx| {
             if this.table.narrowed(cx) {
                 this.rebuild(cx);
@@ -320,6 +340,7 @@ impl DetailView {
             sorted: None,
             moved: None,
             shown: None,
+            download: None,
             context_menu: None,
             cover_viewer,
             countdown_tick: None,
@@ -708,6 +729,18 @@ impl DetailView {
         )
     }
 
+    /// Where this page's own download stands, as the download button shows it.
+    fn download_shown(&self, cx: &App) -> Option<DownloadShown> {
+        let detail = self.detail.read(cx);
+        let id = detail.id()?;
+        let kind = detail.header()?.kind;
+        let downloads = Musicat::global(cx).downloads.read(cx);
+        Some(DownloadShown {
+            progress: downloads.set(kind, id),
+            percent: (downloads.share(kind, id) * 100.).round() as u8,
+        })
+    }
+
     /// Downloads the album or playlist for offline play, or removes its download. It shows for a
     /// provider whose tracks can be downloaded, and for one that is offline with this page
     /// downloaded.
@@ -890,6 +923,7 @@ impl DetailView {
 
 impl Render for DetailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.download = self.download_shown(cx);
         let detail = self.detail.read(cx);
         let owner = detail.id().map(Shelved::item);
         let cover = detail.header().and_then(|header| header.cover.clone());

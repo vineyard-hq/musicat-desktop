@@ -1,8 +1,10 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, Render, ScrollHandle, SharedString, Window, div,
+};
 use i18n::t;
 use music::Track;
-use state::{History, HistoryState, Musicat, Playback};
+use state::{History, HistoryState, Musicat, Network, Playback};
 use ui::{
     ActiveTheme as _, Button, Label, Listing as _, Modal, Scrollbar, TableDelegate, TableEvent,
     TableState, runtime,
@@ -13,7 +15,10 @@ use crate::shared::blend::Joined;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page::Page;
 use crate::shared::stage::Stage;
-use crate::shared::tracks::{HISTORY_COLUMNS, TrackSource, TrackTable as _, Tracks};
+use crate::shared::tracks::{
+    HISTORY_COLUMNS, PlaybackStatus, TrackSource, TrackTable as _, Tracks, playback_status,
+};
+use crate::shared::trouble;
 
 struct HistoryTracks(Entity<History>);
 
@@ -28,6 +33,9 @@ impl Tracks for HistoryTracks {
 }
 
 pub(crate) struct HistoryView {
+    /// What playback showed when this page last redrew for it, so a notify that changes none
+    /// of it, such as a volume step, leaves the page alone.
+    playback_status: PlaybackStatus,
     history: Entity<History>,
     scrollbar: Entity<Scrollbar>,
     table: Entity<TableState<TrackSource>>,
@@ -76,7 +84,11 @@ impl HistoryView {
             cx.notify();
         })
         .detach();
-        cx.observe(&playback, |this, _, cx| {
+        let current_playback = playback_status(&playback, cx);
+        cx.observe(&playback, |this, playback, cx| {
+            if !this.playback_status.changed(&playback, cx) {
+                return;
+            }
             this.table.refresh(cx);
             cx.notify();
         })
@@ -97,6 +109,7 @@ impl HistoryView {
 
         let toolbar = Toolbar::searchable(&cx.entity(), cx);
         Self {
+            playback_status: current_playback,
             history,
             scrollbar,
             table,
@@ -109,15 +122,41 @@ impl HistoryView {
         self.history.update(cx, |history, cx| history.refresh(cx));
     }
 
-    fn note(&self, cx: &App) -> Option<SharedString> {
+    fn note(&self, cx: &App) -> Option<AnyElement> {
         let history = self.history.read(cx);
-        match history.state() {
-            HistoryState::Loading => None,
-            HistoryState::Failed => Some(t!("history-not-loaded")),
-            _ if self.table.row_count(cx) > 0 => None,
-            _ if self.table.filtering(cx) => Some(t!("library-no-matches")),
-            _ => Some(t!("history-empty")),
-        }
+        let note = match history.state() {
+            HistoryState::Loading => return None,
+            HistoryState::Failed => {
+                // the reason tells a lost connection from any other failure. Offline mode reads
+                // the history kept on this computer, so its failure stays one to try again.
+                let reason = history.error().unwrap_or_default().to_owned();
+                let history = self.history.clone();
+                let retry = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    // a refresh keeps the plays already loaded until new ones land
+                    history.update(cx, |history, cx| history.refresh(cx))
+                };
+                let failure = match Network::offline(cx) {
+                    true => trouble::local_failure("history-lost", retry),
+                    false => trouble::lost(
+                        "history-lost",
+                        t!("history-not-loaded"),
+                        Some(&reason),
+                        retry,
+                        cx,
+                    ),
+                };
+                return Some(failure.into_any_element());
+            }
+            _ if self.table.row_count(cx) > 0 => return None,
+            _ if self.table.filtering(cx) => t!("library-no-matches"),
+            _ => t!("history-empty"),
+        };
+        Some(
+            Label::new(note)
+                .vacant()
+                .status("history-empty")
+                .into_any_element(),
+        )
     }
 
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -190,9 +229,7 @@ impl Render for HistoryView {
             .pb(inset)
             .child(Stage::new(self.header(cx), &self.scrollbar).accent())
             .table(&self.table)
-            .when_some(note, |this, note| {
-                this.child(Label::new(note).vacant().status("history-empty"))
-            });
+            .when_some(note, |this, note| this.child(note));
 
         div()
             .size_full()
