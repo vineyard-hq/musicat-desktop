@@ -863,6 +863,7 @@ impl Devices {
     fn seek(&mut self, at: Duration, cx: &mut Context<Self>) {
         match self.playback.read(cx).is_loading() {
             true => {
+                self.playback.update(cx, Playback::queue_remote_seek);
                 self.seek_due = Some(LateSeek {
                     track: self.current_id(cx),
                     at,

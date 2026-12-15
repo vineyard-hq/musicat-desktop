@@ -5,7 +5,7 @@
 //! its corner restores the main window or closes the card.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
@@ -68,7 +68,7 @@ impl Layout {
 }
 
 /// A repeat finishes one play even if the track and queue row stay the same.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Playthrough {
     Local {
         starts: u64,
@@ -77,6 +77,7 @@ enum Playthrough {
     Remote {
         device: String,
         position: Duration,
+        observed: Instant,
         playing: bool,
     },
 }
@@ -87,6 +88,7 @@ impl Playthrough {
             Some(remote) => Self::Remote {
                 device: remote.device.id,
                 position: remote.state.live_position(),
+                observed: Instant::now(),
                 playing: remote.state.playing,
             },
             None => Self::Local {
@@ -96,20 +98,32 @@ impl Playthrough {
         }
     }
 
-    /// The receiver has no playthrough id. A backward jump can indicate a repeat
-    /// or another controller seeking while our preview was pending.
+    /// A remote clock can move forward normally while the gesture settles.
+    /// Reject jumps in either direction beyond elapsed time and clock jitter.
     fn continues_as(&self, current: &Self) -> bool {
         match (self, current) {
             (
                 Self::Remote {
-                    device, position, ..
+                    device,
+                    position,
+                    observed,
+                    playing,
                 },
                 Self::Remote {
                     device: now,
                     position: at,
+                    observed: sampled,
                     ..
                 },
-            ) => device == now && position.saturating_sub(*at) <= CLOCK_SLOP,
+            ) => {
+                let advance = match playing {
+                    true => sampled.saturating_duration_since(*observed),
+                    false => Duration::ZERO,
+                };
+                device == now
+                    && position.saturating_sub(*at) <= CLOCK_SLOP
+                    && at.saturating_sub(*position) <= advance + CLOCK_SLOP
+            }
             _ => self == current,
         }
     }
@@ -118,6 +132,35 @@ impl Playthrough {
     fn seek_immediately(&self, total: Duration) -> bool {
         matches!(self, Self::Remote { position, playing: true, .. }
             if total.saturating_sub(*position) <= REMOTE_END_GUARD)
+    }
+}
+
+/// Fractional motion belongs to the track and playthrough where it began,
+/// even before enough motion accumulates to create a seek preview.
+#[derive(Default)]
+struct WheelMotion {
+    owner: Option<(music::TrackId, Playthrough)>,
+    remainder: f32,
+}
+
+impl WheelMotion {
+    fn step(
+        &mut self,
+        track: &music::TrackId,
+        playthrough: &Playthrough,
+        delta: ScrollDelta,
+        unit: Pixels,
+    ) -> Option<bool> {
+        if !self
+            .owner
+            .as_ref()
+            .is_some_and(|(id, prior)| id == track && prior.continues_as(playthrough))
+        {
+            self.remainder = 0.;
+        }
+        let direction = seek_step(&mut self.remainder, delta, unit);
+        self.owner = (self.remainder != 0.).then(|| (track.clone(), playthrough.clone()));
+        direction
     }
 }
 
@@ -162,7 +205,7 @@ pub struct MiniPlayer {
     cover: Option<Arc<str>>,
     previous: Option<Arc<str>>,
     fade: Sprung,
-    scrolled: f32,
+    motion: WheelMotion,
     scrub: Option<Scrub>,
     second: u64,
 }
@@ -209,7 +252,7 @@ impl MiniPlayer {
             cover: None,
             previous: None,
             fade: Sprung::at(1.),
-            scrolled: 0.,
+            motion: WheelMotion::default(),
             scrub: None,
             second: elapsed.as_secs(),
         }
@@ -230,13 +273,18 @@ impl MiniPlayer {
         let Some(track) = player.shown_track(cx).and_then(|track| track.id) else {
             return;
         };
-        let direction = seek_step(&mut self.scrolled, event.delta, cx.theme().metrics.control);
+        let playthrough = Playthrough::current(player, cx);
+        let direction = self.motion.step(
+            &track,
+            &playthrough,
+            event.delta,
+            cx.theme().metrics.control,
+        );
         if matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-            self.scrolled = 0.;
+            self.motion = WheelMotion::default();
         }
         let Some(forward) = direction else { return };
-        let playthrough = Playthrough::current(player, cx);
-        let seeks = player.seeks();
+        let seeks = player.seek_revision();
         let from = self
             .scrub
             .as_ref()
@@ -261,7 +309,7 @@ impl MiniPlayer {
                     && scrub.matches(
                         player.shown_track(cx).and_then(|t| t.id).as_ref(),
                         &Playthrough::current(player, cx),
-                        player.seeks(),
+                        player.seek_revision(),
                     )
                 {
                     this.playback
@@ -407,11 +455,13 @@ impl Render for MiniPlayer {
         let player = self.playback.read(cx);
         let track = player.shown_track(cx);
         let id = track.as_ref().and_then(|track| track.id.as_ref());
-        if self
-            .scrub
-            .as_ref()
-            .is_some_and(|s| !s.matches(id, &Playthrough::current(player, cx), player.seeks()))
-        {
+        if self.scrub.as_ref().is_some_and(|s| {
+            !s.matches(
+                id,
+                &Playthrough::current(player, cx),
+                player.seek_revision(),
+            )
+        }) {
             self.scrub = None;
         }
         let (elapsed, total) = self.playback.read(cx).shown_time(cx);
@@ -641,6 +691,7 @@ mod tests {
         Playthrough::Remote {
             device: "speaker".into(),
             position: Duration::from_secs(seconds),
+            observed: Instant::now(),
             playing,
         }
     }
@@ -656,13 +707,14 @@ mod tests {
         };
         let valid =
             |current: &Playthrough, seeks| pending.matches(Some(&pending.track), current, seeks);
-        assert!(valid(&remote(239, true), 7));
+        assert!(valid(&remote(238, true), 7));
         assert!(!valid(&remote(1, true), 7));
-        assert!(!valid(&remote(239, true), 8));
+        assert!(!valid(&remote(238, true), 8));
         assert!(valid(
             &Playthrough::Remote {
                 device: "speaker".into(),
                 position: Duration::from_millis(237_900),
+                observed: Instant::now(),
                 playing: true,
             },
             7
@@ -671,10 +723,49 @@ mod tests {
             &Playthrough::Remote {
                 device: "phone".into(),
                 position: Duration::from_secs(238),
+                observed: Instant::now(),
                 playing: true,
             },
             7
         ));
+    }
+
+    #[test]
+    fn a_remote_forward_seek_supersedes_the_preview_but_elapsed_time_does_not() {
+        let initial = remote(40, true);
+        let Playthrough::Remote { observed, .. } = &initial else {
+            unreachable!()
+        };
+        let after = |seconds| Playthrough::Remote {
+            device: "speaker".into(),
+            position: Duration::from_secs(seconds),
+            observed: *observed + Duration::from_secs(1),
+            playing: true,
+        };
+        assert!(initial.continues_as(&after(41)));
+        assert!(!initial.continues_as(&after(120)));
+        assert!(!remote(40, false).continues_as(&after(41)));
+    }
+
+    #[test]
+    fn fractional_motion_does_not_cross_tracks_or_repeats() {
+        let a = music::TrackId::from("first");
+        let b = music::TrackId::from("second");
+        let mut motion = WheelMotion::default();
+        let mut step = |id, ends, fraction: f32| {
+            motion.step(
+                id,
+                &Playthrough::Local { starts: 1, ends },
+                ScrollDelta::Pixels(point(Pixels::ZERO, UNIT * fraction)),
+                UNIT,
+            )
+        };
+        assert_eq!(step(&a, 0, 0.75), None);
+        assert_eq!(step(&b, 0, 0.25), None);
+        assert_eq!(step(&b, 0, 0.75), Some(true));
+        assert_eq!(step(&b, 0, 0.75), None);
+        assert_eq!(step(&b, 1, 0.25), None);
+        assert_eq!(step(&b, 1, 0.75), Some(true));
     }
 
     #[test]
