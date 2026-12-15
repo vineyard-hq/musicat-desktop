@@ -29,6 +29,8 @@
 //! the sort state and focused row of a `Table`. `InfoCard`, `Fact`, `Notice`,
 //! `Vacancy` and `Kbd` return an `AnyElement` once `spoken` gives them an id,
 //! so they are manual passes too.
+//! The Expand and Collapse a `Popover` face answers sit on that nested trigger too, so they are
+//! a manual pass, while a `Button` that opens something is covered below.
 //! `Scrollbar` draws as an entity of its own and returns an `AnyElement` as well, so its
 //! ScrollBar role, the name `labelled` gives it and the Increment and Decrement actions that
 //! page it are a manual pass too.
@@ -40,6 +42,7 @@ use gpui::{
     RenderOnce, StatefulInteractiveElement as _, TestAppContext, Window,
     accesskit::{Action, Node, Role},
     div,
+    prelude::FluentBuilder as _,
 };
 use ui::{
     Button, Card, Checkbox, DraggedPin, Field, Form, Glowing as _, Hint, Input, Label, OptionCard,
@@ -61,7 +64,7 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 _ => node.label(),
             };
             format!(
-                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={}",
+                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={} expand={} collapse={}",
                 node.description(),
                 node.supports_action(Action::Click),
                 node.supports_action(Action::Focus),
@@ -73,6 +76,8 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 node.is_expanded(),
                 node.level(),
                 node.supports_action(Action::Increment) && node.supports_action(Action::Decrement),
+                node.supports_action(Action::Expand),
+                node.supports_action(Action::Collapse),
             )
         }
     }
@@ -339,6 +344,26 @@ async fn toast_announces_status_with_message(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn toast_with_an_outlined_cancel_keeps_its_status_and_message(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Toast::new("imported", "Playlist imported")
+            .outlined_cancel()
+            .cancel("Open playlist", |_, _, _| {})
+            .action("Review 9 songs", |_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("toast-outlined", &element)
+    });
+    let lines = rendered(&lines, "toast-outlined");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("role=Status") && line.contains("Playlist imported")),
+        "a toast whose buttons are both outlined no longer announces its message: {lines:?}"
+    );
+}
+
+#[gpui::test]
 async fn form_reads_as_a_named_form(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let field = cx.new(|cx| Input::new("common-search", cx));
@@ -400,6 +425,24 @@ async fn spoken_text_names_itself_from_its_value(cx: &mut TestAppContext) {
             .iter()
             .any(|line| line.contains("name=Some(\"0.45.0\")")),
         "spoken text has no value, a label without one is announced as nothing: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn spoken_text_with_an_icon_speaks_only_its_words(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Label::new("Song titles may be looked up on other catalogs")
+            .icon("icons/info.svg")
+            .spoken("lookup-note")
+            .render(window, cx)
+            .into_element();
+        snapshot("spoken-icon", &element)
+    });
+    let lines = rendered(&lines, "spoken-icon");
+    assert!(
+        lines.iter().any(|line| line.contains("role=Label")
+            && line.contains("name=Some(\"Song titles may be looked up on other catalogs\")")),
+        "a note with an icon reads as something other than its words: {lines:?}"
     );
 }
 
@@ -643,6 +686,56 @@ async fn screen_reader_click_reaches_an_enabled_button_only(cx: &mut TestAppCont
     assert!(
         disabled.contains("role=Button") && disabled.contains("click=false"),
         "a disabled button still offers a click to a screen reader: {disabled}"
+    );
+}
+
+#[gpui::test]
+async fn screen_reader_expands_and_collapses_a_button_that_opens_a_panel(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let mut button = |label: &str, open: bool, disabled: bool, hidden: bool| {
+            let element = Button::new("find-another")
+                .label("Find another")
+                .reachable()
+                .expanded(open)
+                .disabled(disabled)
+                .when(hidden, |button| button.hidden_until_hover("row", true))
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(label, &element)
+        };
+        [
+            button("closed", false, false, false),
+            button("open", true, false, false),
+            button("disabled", false, true, false),
+            button("hidden", false, false, true),
+        ]
+        .join("\n")
+    });
+    let lines = rendered(&lines, "screen-reader-expand");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [closed, open, disabled, hidden] = lines[..] else {
+        panic!("expected one line per button: {lines:?}");
+    };
+    // UI Automation offers a button with an expanded state only its expand and collapse, never
+    // its invoke, so each must run the click a pointer would
+    for line in [closed, hidden] {
+        assert!(
+            line.contains("click=true")
+                && line.contains("expand=true")
+                && line.contains("collapse=false"),
+            "a closed panel button cannot be expanded by a screen reader: {line}"
+        );
+    }
+    assert!(
+        open.contains("click=true")
+            && open.contains("expand=false")
+            && open.contains("collapse=true"),
+        "an open panel button cannot be collapsed by a screen reader: {open}"
+    );
+    assert!(
+        disabled.contains("expand=false") && disabled.contains("collapse=false"),
+        "a disabled panel button still offers to expand: {disabled}"
     );
 }
 

@@ -673,6 +673,8 @@ impl RenderOnce for Button {
             foreground,
             border: None,
         };
+        // a primary button is filled with the ring's own colour, so its ring stands off it
+        let ring_gap = matches!(variant, Variant::Primary);
         let mut palette = match variant {
             Variant::Secondary => Palette {
                 background: Some(theme.secondary),
@@ -1200,19 +1202,29 @@ impl RenderOnce for Button {
                 )
             })
             .when(interactive && reachable, |this| {
-                let ring = BoxShadow {
-                    color: theme.primary,
+                let ring = |color, spread| BoxShadow {
+                    color,
                     offset: point(Pixels::ZERO, Pixels::ZERO),
                     blur_radius: Pixels::ZERO,
-                    spread_radius: FOCUS_RING,
+                    spread_radius: spread,
                     inset: false,
+                };
+                // A button filled with the ring's colour gets a band of the page's colour
+                // between its edge and the ring, the later shadow drawn over the earlier, so the
+                // ring reads as a ring rather than as the button grown wider.
+                let rings = match ring_gap {
+                    true => vec![
+                        ring(theme.primary, FOCUS_RING * 2.),
+                        ring(theme.background, FOCUS_RING),
+                    ],
+                    false => vec![ring(theme.primary, FOCUS_RING)],
                 };
                 match focus {
                     Some(handle) => this.track_focus(&handle),
                     None => this.focusable(),
                 }
                 .tab_stop(true)
-                .focus_visible(move |style| style.shadow(vec![ring]))
+                .focus_visible(move |style| style.shadow(rings))
             })
             .when(interactive, |this| {
                 this.when_some(on_click, |this, handler| {
@@ -1220,9 +1232,7 @@ impl RenderOnce for Button {
                         .on_click(move |event, window, cx| handler(event, window, cx))
                 })
                 .when_some(direct_click, |this, handler| {
-                    this.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
-                        handler(&ClickEvent::default(), window, cx)
-                    })
+                    spoken_press(this, handler, expanded)
                 })
             });
 
@@ -1266,13 +1276,33 @@ impl RenderOnce for Button {
                 this.aria_toggled(gpui::accesskit::Toggled::from(toggled))
             })
             .when_some(spoken_click, |this, handler| {
-                this.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
-                    handler(&ClickEvent::default(), window, cx)
-                })
+                spoken_press(this, handler, expanded)
             })
             .child(button.when(hidden, |this| {
                 this.invisible().group_hover(group, |style| style.visible())
             }))
+    }
+}
+
+/// Lets a screen reader press `node` in every way it may: a click, and for a button that opens
+/// a menu or panel (`expanded` is `Some`) an expand while it is closed and a collapse while it is
+/// open, since UI Automation offers such a button only through its expand and collapse. Each runs
+/// the button's own click handler, as a pointer press would.
+fn spoken_press<E: StatefulInteractiveElement>(
+    node: E,
+    handler: SharedClick,
+    expanded: Option<bool>,
+) -> E {
+    let press = move |handler: SharedClick| {
+        move |_: Option<&gpui::accesskit::ActionData>, window: &mut Window, cx: &mut App| {
+            handler(&ClickEvent::default(), window, cx)
+        }
+    };
+    let node = node.on_a11y_action(gpui::accesskit::Action::Click, press(handler.clone()));
+    match expanded {
+        Some(false) => node.on_a11y_action(gpui::accesskit::Action::Expand, press(handler)),
+        Some(true) => node.on_a11y_action(gpui::accesskit::Action::Collapse, press(handler)),
+        None => node,
     }
 }
 
