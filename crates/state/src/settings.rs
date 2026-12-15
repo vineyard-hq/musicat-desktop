@@ -1470,7 +1470,12 @@ impl AppSettings {
                 (Values::default(), false, None, Some(line))
             }
             None if writable => match legacy::import(&path) {
-                Ok(Some(imported)) => (imported.values, true, imported.disk, None),
+                Ok(Some(imported)) => {
+                    // values read but not written leave the legacy file to the next launch, so
+                    // no save may write a settings file that would hide it
+                    unmoved = imported.disk.is_none();
+                    (imported.values, !unmoved, imported.disk, None)
+                }
                 Ok(None) => (Values::default(), true, create_settings(&path), None),
                 Err(error) => {
                     log::error!("settings: {error:#}");
@@ -3758,13 +3763,15 @@ fn warn_unknown(path: &Path, text: &str) {
 }
 
 /// Writes a settings file holding only its header on a first launch, so there is a file to
-/// edit, and hands back what it holds. A failure is logged, and the first save tries again.
+/// edit, and hands back what it holds. A file another program made meanwhile is kept, and the
+/// first save then sees it as changed on disk. A failure is logged, and the first save tries
+/// again.
 fn create_settings(path: &Path) -> Option<Vec<u8>> {
     let created = path
         .parent()
         .map_or(Ok(()), fs::create_dir_all)
         .context("cannot create the settings folder")
-        .and_then(|()| write_settings(path, file::HEADER.as_bytes()));
+        .and_then(|()| write_settings(path, file::HEADER.as_bytes(), Publish::New));
     match created {
         Ok(()) => Some(file::HEADER.as_bytes().to_vec()),
         Err(error) => {
@@ -3891,16 +3898,39 @@ fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(
         return Ok(());
     }
     if let Some(previous) = previous.filter(|previous| file::read_bytes(previous).is_ok()) {
-        write_settings(&path.with_file_name(BACKUP_FILE), previous)
-            .context("cannot back up settings")?;
+        write_settings(
+            &path.with_file_name(BACKUP_FILE),
+            previous,
+            Publish::Replace,
+        )
+        .context("cannot back up settings")?;
     }
-    write_settings(path, bytes)
+    let publish = match previous {
+        Some(_) => Publish::Replace,
+        None => Publish::New,
+    };
+    write_settings(path, bytes, publish)
 }
 
-/// Replaces settings with a synced file beside the destination, so an interrupted save leaves
-/// the previous contents intact. Symlinks keep pointing to their target. On unix only the owner
-/// may read it, since an older Musicat kept scrobbling keys in it.
-fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Whether a settings write may replace a file already at its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publish {
+    /// Replaces the file the caller last read, following a link to where it points.
+    Replace,
+    /// Writes a file where none was, and fails with `AlreadyExists` when anything, a dangling
+    /// link included, appeared at the path meanwhile, so a file another program made is kept.
+    New,
+}
+
+/// Writes settings as a synced file beside the destination and moves it into place, so an
+/// interrupted save leaves the previous contents intact. With [`Publish::Replace`] a link keeps
+/// pointing to its target. On unix only the owner may read it, since an older Musicat kept
+/// scrobbling keys in it.
+fn write_settings(path: &Path, bytes: &[u8], publish: Publish) -> Result<()> {
+    if publish == Publish::New && fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            .context("cannot create settings file, one appeared meanwhile");
+    }
     let path = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             fs::canonicalize(path).context("cannot resolve settings symlink")?
@@ -3937,10 +3967,16 @@ fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
         .as_file()
         .sync_all()
         .context("cannot sync temporary settings file")?;
-    temporary
-        .persist(&path)
-        .map_err(|error| error.error)
-        .context("cannot replace settings file")?;
+    match publish {
+        Publish::Replace => temporary
+            .persist(&path)
+            .map_err(|error| error.error)
+            .context("cannot replace settings file")?,
+        Publish::New => temporary
+            .persist_noclobber(&path)
+            .map_err(|error| error.error)
+            .context("cannot create settings file")?,
+    };
     #[cfg(unix)]
     if let Err(error) = fs::File::open(parent).and_then(|folder| folder.sync_all()) {
         log::debug!("settings: cannot sync {}: {error}", parent.display());
@@ -4482,6 +4518,101 @@ mod tests {
         let disk = settings.disk.clone();
         settings.settings_deleted(&mut lock(&disk));
         assert!(settings.writable());
+    }
+
+    #[test]
+    fn a_settings_json_left_unmoved_keeps_its_values_and_settings_from_saving() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("store-settings.json");
+        fs::write(&target, r#"{"gapless": false}"#).unwrap();
+        let old = root.path().join(legacy::LEGACY_FILE);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &old);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &old);
+        if let Err(error) = linked {
+            eprintln!("skipped, cannot create a link: {error}");
+            return;
+        }
+        // every backup name taken leaves the link nowhere to be kept, so it is not moved over
+        fs::write(root.path().join("settings.json.old"), "earlier").unwrap();
+        for number in 1..100 {
+            fs::write(root.path().join(format!("settings.json.old.{number}")), "").unwrap();
+        }
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(settings_file(&root), store);
+        assert!(!settings.gapless());
+        assert!(settings.unmoved);
+        assert!(!settings.writable());
+        assert!(!settings_file(&root).exists());
+        assert!(fs::symlink_metadata(&old).is_ok());
+    }
+
+    #[test]
+    fn a_new_settings_file_never_replaces_one_that_appeared() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        fs::write(&path, "[playback]\ngapless = false\n").unwrap();
+        assert!(create_settings(&path).is_none());
+        let error = save_settings(&path, file::HEADER.as_bytes(), None).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[playback]\ngapless = false\n"
+        );
+    }
+
+    #[test]
+    fn a_save_never_replaces_a_settings_file_made_after_the_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let disk = Arc::new(Mutex::new(Disk {
+            bytes: None,
+            written: 0,
+            reloads: 0,
+        }));
+        fs::write(&path, "[playback]\ngapless = false\n").unwrap();
+        let write = SettingsWrite {
+            path: path.clone(),
+            values: Values::default().settled(),
+            sequence: 1,
+            reloads: 0,
+            disk,
+        };
+        assert!(matches!(write.run(), Written::Changed { .. }));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[playback]\ngapless = false\n"
+        );
+    }
+
+    #[test]
+    fn a_new_settings_file_never_replaces_a_dangling_link() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let target = root.path().join("elsewhere.toml");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &path);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &path);
+        if let Err(error) = linked {
+            eprintln!("skipped, cannot create a link: {error}");
+            return;
+        }
+        assert!(create_settings(&path).is_none());
+        assert!(save_settings(&path, file::HEADER.as_bytes(), None).is_err());
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
     }
 
     #[test]

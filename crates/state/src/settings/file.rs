@@ -357,14 +357,14 @@ pub(super) fn unknown(text: &str) -> Vec<String> {
 /// cannot be written, such as a path that is not UTF-8, fail the write and leave the file as it
 /// is.
 pub(super) fn write(values: &Values, previous: &str) -> serde_json::Result<String> {
-    let now = nest(&json(values)?);
+    let all = nest(&json(values)?);
     let default = nest(&json(&Values::default().settled())?);
     let previous = previous.strip_prefix('\u{feff}').unwrap_or(previous);
     let body = previous.strip_prefix(HEADER).unwrap_or(previous);
     let mut document = body.parse::<DocumentMut>().unwrap_or_default();
 
     for (position, section) in SECTIONS.iter().enumerate() {
-        let now = &now[section.table];
+        let now = &all[section.table];
         let defaults = &default[section.table];
         let wanted = wanted(now, defaults);
         // an open table set empty reads differently from one left out, as `panels` does
@@ -399,10 +399,11 @@ pub(super) fn write(values: &Values, previous: &str) -> serde_json::Result<Strin
                 || (placed(section.table, key)
                     && (now.get(key).is_some() || reads(section.table, key, item)))
         };
-        prune(table, now, &owned, &changed);
+        let path = [section.table];
+        prune(table, now, &all, &path, &owned, &changed);
         for (key, item) in wanted {
             match table.get_mut(&key) {
-                Some(held) => merge(held, item, &now[&key]),
+                Some(held) => merge(held, item, &now[&key], &all, &[section.table, &key]),
                 None => _ = table.insert(&key, item),
             }
         }
@@ -546,8 +547,9 @@ fn sparse(now: &Json, default: &Json) -> Option<Json> {
 
 /// Replaces `held` with `new`, the changed part of `now`, keeping the comments around a value
 /// and the keys of a table that still read as `now` does, and leaving a value that already reads
-/// the same untouched. A table the user wrote inline stays inline.
-fn merge(held: &mut Item, new: Item, now: &Json) {
+/// the same untouched. A table the user wrote inline stays inline. `all` is every value as the
+/// file lays them out and `path` the keys down to `held`, for [`owned_within`].
+fn merge(held: &mut Item, new: Item, now: &Json, all: &Json, path: &[&str]) {
     if same(&item_json(held), &item_json(&new)) {
         return;
     }
@@ -555,10 +557,12 @@ fn merge(held: &mut Item, new: Item, now: &Json) {
     let new = match (held.as_table_like_mut(), new) {
         (Some(held), Item::Table(new)) => {
             let changed: Vec<&str> = new.iter().map(|(key, _)| key).collect();
-            prune(held, now, &|_, _| true, &changed);
+            let owned = |key: &str, item: &Item| owned_within(now, all, path, key, item);
+            prune(held, now, all, path, &owned, &changed);
             for (key, item) in new {
+                let inner_path = [path, &[key.as_str()]].concat();
                 match held.get_mut(&key) {
-                    Some(inner) => merge(inner, item, &now[&key]),
+                    Some(inner) => merge(inner, item, &now[&key], all, &inner_path),
                     None => _ = held.insert(&key, item),
                 }
             }
@@ -585,10 +589,13 @@ fn merge(held: &mut Item, new: Item, now: &Json) {
 
 /// Removes the keys of `table` that `owned` claims and that no longer read as `now`, apart from
 /// those in `changed`, which a merge rewrites. A table under such a key, inline or not, loses
-/// only its stale keys, and goes once none are left.
+/// only its stale keys, as [`owned_within`] tells them, and goes once none are left. `all` is
+/// every value as the file lays them out and `path` the keys down to `table`.
 fn prune(
     table: &mut dyn TableLike,
     now: &Json,
+    all: &Json,
+    path: &[&str],
     owned: &dyn Fn(&str, &Item) -> bool,
     changed: &[&str],
 ) {
@@ -607,7 +614,10 @@ fn prune(
         let stale = match item.as_table_like_mut() {
             Some(inner) => {
                 let before = inner.len();
-                prune(inner, &now[&key], &|_, _| true, &[]);
+                let now = &now[&key];
+                let path = [path, &[key.as_str()]].concat();
+                let owned = |key: &str, item: &Item| owned_within(now, all, &path, key, item);
+                prune(inner, now, all, &path, &owned, &[]);
                 if inline && inner.len() != before {
                     inner.fmt();
                 }
@@ -619,6 +629,41 @@ fn prune(
             table.remove(&key);
         }
     }
+}
+
+/// Whether `key` of a table nested in a setting, under `path`, belongs to this build: it holds a
+/// value of `now`, as every field of a fixed setting does, or this build reads it, as it does an
+/// entry of a map. A field only a newer Musicat has does neither, so a save leaves it and its
+/// comments for the build that reads it.
+fn owned_within(now: &Json, all: &Json, path: &[&str], key: &str, item: &Item) -> bool {
+    now.get(key).is_some() || reads_within(all, path, key, item)
+}
+
+/// Whether this build reads `item` under `key` at `path` of `all`, every value as the file lays
+/// them out, as anything but what `all` reads as. Like [`reads`], an item that keeps the values
+/// from reading counts as read, so a value of the wrong kind still goes.
+fn reads_within(all: &Json, path: &[&str], key: &str, item: &Item) -> bool {
+    let read = |nested: &Json| {
+        serde_json::from_value::<Values>(flatten(nested))
+            .ok()
+            .and_then(|values| json(&values).ok())
+    };
+    let mut with = all.clone();
+    let mut slot = &mut with;
+    for step in path {
+        let Json::Object(fields) = slot else {
+            return true;
+        };
+        slot = fields
+            .entry(*step)
+            .or_insert_with(|| Json::Object(Map::new()));
+    }
+    let Json::Object(fields) = slot else {
+        return true;
+    };
+    fields.insert(key.to_owned(), item_json(item));
+    let with = read(&with);
+    with.is_none() || with != read(all)
 }
 
 /// Whether what the file holds still reads as `now`. A table the file spells out only in part
@@ -1083,6 +1128,69 @@ folders = [\"/music\"]
         assert!(text.contains("traffic_lights = true"), "{text}");
         assert!(!text.contains("folders"), "{text}");
         assert!(text.contains("[playback]\ngapless = false"), "{text}");
+    }
+
+    #[test]
+    fn a_save_leaves_fields_a_newer_musicat_nests_in_a_setting() {
+        let previous = "\
+[appearance.theme_overrides]
+background = \"#000000\"
+# only a newer Musicat has this
+glow = \"#ffffff\" # kept
+
+[appearance.theme_overrides.extra]
+depth = 2
+";
+        let mut values = read(previous).unwrap().settled();
+        values.appearance.theme_overrides.background = Some("#111111".to_owned());
+        values.appearance.theme_overrides.foreground = Some("#222222".to_owned());
+        let text = write(&values, previous).unwrap();
+        assert!(text.contains("background = \"#111111\""), "{text}");
+        assert!(text.contains("foreground = \"#222222\""), "{text}");
+        assert!(
+            text.contains("# only a newer Musicat has this\nglow = \"#ffffff\" # kept"),
+            "{text}"
+        );
+        assert!(text.contains("depth = 2"), "{text}");
+
+        // the setting put back to its default drops the fields this build has, and only those
+        values.appearance.theme_overrides = Default::default();
+        let text = write(&values, &text).unwrap();
+        assert!(!text.contains("background"), "{text}");
+        assert!(!text.contains("foreground"), "{text}");
+        assert!(text.contains("glow = \"#ffffff\" # kept"), "{text}");
+        assert!(text.contains("depth = 2"), "{text}");
+        assert_eq!(
+            read(&text).unwrap().settled().appearance.theme_overrides,
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn a_save_leaves_fields_a_newer_musicat_nests_in_an_inline_setting() {
+        let previous = "\
+[appearance]
+theme_overrides = { background = \"#000000\", glow = \"#ffffff\" }
+";
+        let mut values = read(previous).unwrap().settled();
+        values.appearance.theme_overrides.background = None;
+        let text = write(&values, previous).unwrap();
+        assert!(text.contains("glow = \"#ffffff\""), "{text}");
+        assert!(!text.contains("background"), "{text}");
+    }
+
+    #[test]
+    fn a_save_still_drops_a_shortcut_taken_away() {
+        let previous = "\
+[keybinds]
+play-pause = [\"space\"]
+next = [\"n\"]
+";
+        let mut values = read(previous).unwrap().settled();
+        values.keybinds.remove("next");
+        let text = write(&values, previous).unwrap();
+        assert!(text.contains("play-pause"), "{text}");
+        assert!(!text.contains("next"), "{text}");
     }
 
     #[test]
