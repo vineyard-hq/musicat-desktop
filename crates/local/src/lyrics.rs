@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
-use lyrics::{LOCAL, lrc};
+use lyrics::{LOCAL, lrc, ttml::Sheet};
 use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery};
 
 use super::{tags, wire};
@@ -37,7 +37,9 @@ impl LyricsProvider for LocalLyrics {
         };
         let path = path.to_path_buf();
         let read = tokio::task::spawn_blocking(move || read(&path));
-        let Some(lyrics) = read.await.context("local lyrics task panicked")?? else {
+        let Some(Sheet { lyrics, writers }) =
+            read.await.context("local lyrics task panicked")??
+        else {
             return Ok(Vec::new());
         };
         Ok(vec![LyricsHit {
@@ -49,14 +51,14 @@ impl LyricsProvider for LocalLyrics {
             artist: query.artist.clone(),
             album: query.album.clone(),
             duration: Some(query.duration),
-            writers: Vec::new(),
+            writers,
         }])
     }
 }
 
 /// A lyrics file of the same name wins, since someone put it there for this track; the tags are
 /// the fallback when there is none, or when it holds no text.
-fn read(path: &Path) -> Result<Option<Lyrics>> {
+fn read(path: &Path) -> Result<Option<Sheet>> {
     match sidecar(path) {
         Some(lyrics) => Ok(Some(lyrics)),
         None => tags::lyrics(path),
@@ -66,14 +68,14 @@ fn read(path: &Path) -> Result<Option<Lyrics>> {
 /// Lyrics from `Song.ttml` or `Song.lrc` beside `Song.flac`. A file that cannot be read or holds no
 /// text is logged or skipped rather than failing the lookup, so the next file and then the tags
 /// still get their turn.
-fn sidecar(path: &Path) -> Option<Lyrics> {
+fn sidecar(path: &Path) -> Option<Sheet> {
     SIDECARS.iter().find_map(|extension| {
         let sidecar_path = path.with_extension(extension);
         match fs::read_to_string(&sidecar_path) {
             Ok(text) if extension.eq_ignore_ascii_case("ttml") => {
                 tags::ttml_lyrics(&sidecar_path, &text)
             }
-            Ok(text) => lrc_lyrics(&text),
+            Ok(text) => lrc_lyrics(&text).map(Sheet::from),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => {
                 log::warn!("lyrics: cannot read {}: {error}", sidecar_path.display());
@@ -113,9 +115,9 @@ mod tests {
         (dir, path)
     }
 
-    fn assert_timed(lyrics: Option<Lyrics>) {
-        let Some(Lyrics::Synced { lines }) = lyrics else {
-            panic!("expected timed lyrics, got {lyrics:?}");
+    fn assert_timed(sheet: Option<Sheet>) {
+        let Lyrics::Synced { lines } = sheet.unwrap().lyrics else {
+            panic!("expected timed lyrics");
         };
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "So here I am");
@@ -140,12 +142,38 @@ mod tests {
         assert_timed(read(&path).unwrap());
     }
 
+    #[tokio::test]
+    async fn only_the_selected_sheet_supplies_songwriters() {
+        let embedded = TIMED.replace(
+            "<metadata>",
+            "<metadata><songwriter>Tag Writer</songwriter>",
+        );
+        let (_root, path) = track(&[&format!("LYRICS={embedded}")]);
+        let query = LyricsQuery {
+            track: Some(music::TrackKey {
+                provider: "local",
+                kind: "local",
+                id: wire::track_id(&path).to_string(),
+            }),
+            ..Default::default()
+        };
+        let lookup = || LocalLyrics.search(&query);
+        assert_eq!(lookup().await.unwrap()[0].writers, ["Tag Writer"]);
+
+        fs::write(path.with_extension("lrc"), "[00:01.00]Example").unwrap();
+        assert!(lookup().await.unwrap()[0].writers.is_empty());
+
+        let sidecar = TIMED.replace("<metadata>", r#"<metadata><c:meta xmlns:c="https://composer.betterlyrics.org/ttml" key="songwriter" value="File Writer"/>"#);
+        fs::write(path.with_extension("ttml"), sidecar).unwrap();
+        assert_eq!(lookup().await.unwrap()[0].writers, ["File Writer"]);
+    }
+
     #[test]
     fn a_broken_ttml_file_falls_back_to_the_tags() {
         let (_root, path) = track(&["LYRICS=From the tags"]);
         fs::write(path.with_extension("ttml"), "<tt><body><p begin=\"1.0\">").unwrap();
 
-        let Some(Lyrics::Plain { text, .. }) = read(&path).unwrap() else {
+        let Lyrics::Plain { text, .. } = read(&path).unwrap().unwrap().lyrics else {
             panic!("expected the plain lyrics of the tags");
         };
         assert_eq!(text, "From the tags");
@@ -191,7 +219,10 @@ mod tests {
         let (_root, path) = track(&[]);
         fs::write(path.with_extension("lrc"), "First line\nSecond line\n").unwrap();
 
-        assert_plain(read(&path).unwrap(), "First line\nSecond line");
+        assert_plain(
+            read(&path).unwrap().map(|s| s.lyrics),
+            "First line\nSecond line",
+        );
     }
 
     #[test]
@@ -199,7 +230,7 @@ mod tests {
         let (_root, path) = track(&["LYRICS=From the tags"]);
         fs::write(path.with_extension("lrc"), "From the file\n").unwrap();
 
-        assert_plain(read(&path).unwrap(), "From the file");
+        assert_plain(read(&path).unwrap().map(|s| s.lyrics), "From the file");
     }
 
     #[test]
