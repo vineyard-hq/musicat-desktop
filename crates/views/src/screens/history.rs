@@ -137,7 +137,8 @@ impl HistoryView {
                 let reason = history.error().unwrap_or_default().to_owned();
                 let history = self.history.clone();
                 let retry = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    history.update(cx, |history, cx| history.reload(cx))
+                    // a refresh keeps the plays already loaded until new ones land
+                    history.update(cx, |history, cx| history.refresh(cx))
                 };
                 let failure = match Network::offline(cx) {
                     true => trouble::local_failure("history-lost", retry),
