@@ -36,6 +36,8 @@ menu-remove-playlist-from-library = 從音樂資料庫中移除
 menu-make-playlist-public = 設為公開
 menu-make-playlist-private = 設為私密
 menu-play-artist = 播放藝人
+menu-play-album = 播放專輯
+menu-play-playlist = 播放播放清單
 
 # playlist editor
 menu-copy-link-none = 此項沒有可分享的連結

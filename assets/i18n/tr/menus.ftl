@@ -1,8 +1,11 @@
 # track menu
 menu-new-playlist = Yeni çalma listesi
+menu-new-folder = Yeni klasör
 menu-import-playlist = Çalma listesini içe aktar…
+menu-playlist-from-folder = Klasörden çalma listesi…
 menu-no-playlists = Çalma listesi yok
 menu-search-playlists = Çalma listesi ara
+menu-search-folders = Klasör ara
 menu-save-library = Kitaplık
 menu-add-to-library = Favorilere ekle
 menu-remove-from-library = Favorilerden çıkar
@@ -15,6 +18,9 @@ menu-start-radio = Radyo başlat
 menu-go-to-album = Albüme git
 menu-go-to-artist = Sanatçıya git
 menu-go-to-playlist = Çalma listesine git
+menu-go-to-folder = Klasöre git
+menu-move-to-folder = Klasöre taşı
+menu-folder-top = Klasör yok
 menu-view-details = Ayrıntıları gör
 menu-copy-link = Bağlantıyı kopyala
 menu-select-all = Tümünü seç
@@ -25,6 +31,8 @@ menu-remove-playlist-from-library = Kitaplıktan çıkar
 menu-make-playlist-public = Herkese açık yap
 menu-make-playlist-private = Gizli yap
 menu-play-artist = Sanatçıyı çal
+menu-play-album = Albümü çal
+menu-play-playlist = Çalma listesini çal
 
 # playlist editor
 menu-copy-link-none = Bunun paylaşılacak bir bağlantısı yok
@@ -67,6 +75,9 @@ smart-rules-remove-group = Bu grubu kaldır
 smart-rules-remove-condition = Bu kuralı kaldır
 smart-rules-empty-group = Henüz kural yok
 smart-rules-field = Alan
+smart-rules-custom-field = Özel alan
+smart-rules-custom-field-pick = Özel alan…
+smart-rules-custom-field-placeholder = Etiket adı
 smart-rules-operator = İşleç
 smart-rules-value-placeholder = Değer
 smart-rules-range-and = ve
@@ -106,6 +117,11 @@ playlist-cover-not-a-picture = Bu dosya JPEG, PNG veya WebP resmi değil
 
 # cover viewer
 playlist-delete-title = Çalma listesini sil
+folder-name-placeholder = Klasör adı
+folder-create-title = Klasör oluştur
+folder-rename-title = Klasörü yeniden adlandır
+folder-delete-title = Klasörü sil
+folder-delete-confirm = “{ $name }” silinsin mi? İçindeki çalma listeleri kitaplığında kalır.
 playlist-again-title = Yeniden eklensin mi?
 playlist-again-confirm = Bu parça zaten “{ $name }” içinde. Bir kopya daha eklensin mi?
 playlist-again-add = Yeniden ekle
@@ -117,6 +133,7 @@ cover-view = Kapağı görüntüle
 cover-zoom-in = Yakınlaştır
 cover-zoom-out = Uzaklaştır
 cover-zoom-fit = Pencereye sığdır
+cover-copy-address = Görsel adresini kopyala
 
 # confirm
 confirm-delete-track-files-title = Parça dosyaları silinsin mi?

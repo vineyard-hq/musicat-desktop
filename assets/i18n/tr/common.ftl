@@ -22,6 +22,8 @@ common-copy = Kopyala
 common-paste = Yapıştır
 common-show-all = Tümünü göster
 common-show-less = Daha az göster
+common-open-named = { $name } öğesini aç
+shelf-earlier = Daha önce
 common-local-files = Yerel dosyalar
 common-server-address = Sunucu adresi
 common-api-key = API anahtarı
@@ -54,7 +56,9 @@ runtime-hours = { $hours } sa { $minutes } dk
 
 # navigation
 nav-history = Son çalınanlar
+nav-releases = Yeni yayınlar
 nav-home = Ana sayfa
+nav-new = Editörün seçtikleri
 nav-search = Ara
 nav-library = Kitaplığın
 sidebar-library = Kitaplık
@@ -73,6 +77,21 @@ nav-sidebar-right = Şarkı sözlerini ve sırayı göster veya gizle
 nav-pinned = Sabitlenenler
 nav-unpin = Sabitlemeyi kaldır
 nav-pin-hint = Sabitlemek için buraya bırak
+panels-customize = Panelleri özelleştir
+panels-title = Panelleri özelleştir
+panels-offers = Eklenecek öğeler
+panels-remove = { $name } öğesini kaldır
+panels-restore = Sıfırla
+panels-done = Bitti
+panels-separator = Ayırıcı
+toolbar-menu = Araç çubuğu
+toolbar-sidebar = Kenar çubuğu
+toolbar-sidebar-right = Şarkı sözleri ve sıra
+panels-slot-title-start = Başlık çubuğu, başlangıç
+panels-slot-title-end = Başlık çubuğu, son
+panels-slot-sidebar = Kenar çubuğu
+panels-slot-library = Kenar çubuğu kitaplığı
+panels-slot-player = Oynatıcı çubuğu
 library-liked-songs = Favoriler
 library-no-songs = Henüz favori yok
 library-no-albums = Henüz kaydedilmiş albüm yok
@@ -185,6 +204,8 @@ kind-song = Şarkı
 kind-artist = Sanatçı
 kind-album = Albüm
 kind-playlist = Çalma listesi
+kind-folder = Klasör
+kind-station = Radyo istasyonu
 
 # song languages
 language-ar = Arapça
@@ -208,9 +229,24 @@ count-songs =
     { $count ->
        *[other] { $count } şarkı
     }
+count-releases =
+    { $count ->
+        [one] { $count } yayın
+       *[other] { $count } yayın
+    }
 count-tracks =
     { $count ->
        *[other] { $count } parça
+    }
+count-playlists =
+    { $count ->
+        [one] { $count } çalma listesi
+       *[other] { $count } çalma listesi
+    }
+count-folders =
+    { $count ->
+        [one] { $count } klasör
+       *[other] { $count } klasör
     }
 
 # dates
@@ -244,3 +280,4 @@ nav-return-top = Başa dön
 
 # power
 wake-reason = Müzik çalıyor
+autostart-reason = Bilgisayarında oturum açtığında Musicat'ı başlat

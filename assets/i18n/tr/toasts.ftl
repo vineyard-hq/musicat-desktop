@@ -11,6 +11,10 @@ toast-local-delete-failed = Bazı parça dosyaları silinemedi
 toast-playlist-added = Çalma listesi kitaplığına eklendi
 toast-playlist-removed = Çalma listesi kitaplığından çıkarıldı
 toast-playlist-visibility = Çalma listesinin görünürlüğü değişti
+toast-folder-created = Klasör oluşturuldu
+toast-folder-renamed = Klasör yeniden adlandırıldı
+toast-folder-deleted = Klasör silindi
+toast-folder-left = Klasörden çıkarıldı
 toast-track-added = { $name } listesine eklendi
 toast-track-removed = { $name } listesinden çıkarıldı
 toast-track-moved = { $name } konumuna taşındı
@@ -26,6 +30,7 @@ toast-playlist-imported-partly = { $name } içe aktarıldı, kitaplığında olm
        *[other] { $count } şarkı
     } dışarıda bırakıldı
 toast-playlist-import-empty = { $name } içindeki şarkıların hiçbiri kitaplığında yok
+toast-playlist-folder-unscanned = { $name } müzik klasörlerinden biri değil
 toast-playlist-exported = Çalma listesi dışa aktarıldı
 toast-file-dialog-failed = Dosya penceresi açılamadı
 toast-queued-track = { $name } sıraya eklendi
@@ -59,6 +64,8 @@ toast-open-some-failed = Bazı dosyalar açılamadı
 toast-keys-error = Çalma anahtarı hatası
 toast-why = Neden?
 toast-sign-in-to-play = { $name } yalnızca oturum açmış dinleyicilere yayınlanır
+toast-plan-refused = { $name } yalnızca ücretli planda müzik çalar
+toast-plan-upgrade = Planları gör
 toast-restore-failed = { $name } oturumu yeniden açılamadı, Musicat onsuz devam etti
 toast-session-invalidated = { $name } oturumun artık geçerli değil
 toast-sign-in = Oturum aç
@@ -126,6 +133,8 @@ toast-session-lost = Oturum bağlantısı kesildi
 toast-session-ended = Oturum sona erdi
 toast-session-left = Oturumdan ayrıldın
 toast-session-kicked = Ev sahibi seni oturumdan çıkardı
+toast-cover-server-saved = Kapak sunucusu kaydedildi
+toast-cover-server-empty = Önce kapak sunucunun adresini gir
 
 # trouble
 trouble-offline = Bağlantı yok
@@ -154,7 +163,9 @@ toast-downloads-cancelled = { $count ->
 }
 toast-settings-broken = Değişiklikleri kaydetmek için settings.json dosyasındaki { $name }. satırı düzelt
 toast-tray-unavailable = Simgeyi koyacak bir sistem tepsisi yok
+toast-autostart-failed = Musicat'ın oturum açılışında başlaması değiştirilemedi
 toast-link-copied = Bağlantı kopyalandı
+toast-share-failed = Sunucu bir paylaşım bağlantısı oluşturamadı
 toast-lyrics-copied = Şarkı sözleri kopyalandı
 toast-link-sign-in = Bu bağlantıyı açmak için { $name } oturumu aç
 toast-keybind-taken = { $name } için atanmış olan bu kısayol kaldırıldı
