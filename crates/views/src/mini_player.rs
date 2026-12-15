@@ -1,0 +1,534 @@
+//! The mini player: a compact card in a window of its own that keeps the playing track, its
+//! progress and the basic controls on screen while the main window is away. The cover, blurred,
+//! fills the card behind a scrim, the progress washes across it from the left, and a slim strip
+//! of synced lyrics runs under it. The cover and title move the window, a scroll over it seeks, and
+//! its corner restores the main window or closes the card.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::accesskit::Role;
+use gpui::prelude::*;
+use gpui::{
+    App, Context, Entity, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Size, Task,
+    TouchPhase, Window, div, size,
+};
+use i18n::t;
+use state::{Musicat, Playback};
+use ui::{ActiveTheme as _, Artwork, Button, Sprung, WindowDrag as _, clock, motion::spring};
+
+use crate::mini_lyrics::MiniLyrics;
+use crate::shared::seek::fraction;
+use crate::shared::transport::{LikeButton, Transport};
+
+const SCRIM: f32 = 0.52;
+const WASH: f32 = 0.08;
+const SETTLE: Duration = Duration::from_millis(220);
+const STEP: Duration = Duration::from_secs(5);
+const REST: f32 = 0.001;
+
+/// All dimensions follow the control and padding metrics. At the default text size
+/// the window is 320 by 56, with four pixels of clear space around the card.
+struct Layout {
+    width: Pixels,
+    height: Pixels,
+    margin: Pixels,
+    inset: Pixels,
+    radius: Pixels,
+    tray: Pixels,
+}
+
+impl Layout {
+    fn new(cx: &App) -> Self {
+        let m = cx.theme().metrics;
+        Self {
+            width: m.control * 10. - m.pad,
+            height: m.control * 1.5,
+            margin: m.pad / 2.,
+            inset: m.pad * 0.625,
+            radius: m.control / 2.,
+            tray: m.control - m.pad / 4.,
+        }
+    }
+
+    fn window_size(&self, expanded: bool) -> Size<Pixels> {
+        let extra = match expanded {
+            true => self.tray,
+            false => Pixels::ZERO,
+        };
+        size(
+            self.width + self.margin * 2.,
+            self.height + self.margin * 2. + extra,
+        )
+    }
+}
+
+/// A wheel gesture previews the new position immediately and seeks once it settles.
+struct Scrub {
+    track: music::TrackId,
+    target: Duration,
+    _commit: Task<()>,
+}
+
+/// The compact playback window. The desktop supplies the platform resize operation
+/// so opening the lyric tray never needs to activate the window.
+pub struct MiniPlayer {
+    playback: Entity<Playback>,
+    lyrics: Entity<MiniLyrics>,
+    resize: fn(&mut Window, Size<Pixels>, &mut App),
+    requested: Size<Pixels>,
+    hovered: bool,
+    tray: Sprung,
+    progress: Sprung,
+    cover: Option<Arc<str>>,
+    previous: Option<Arc<str>>,
+    fade: Sprung,
+    scrolled: f32,
+    scrub: Option<Scrub>,
+    second: u64,
+}
+
+impl MiniPlayer {
+    pub fn new(resize: fn(&mut Window, Size<Pixels>, &mut App), cx: &mut Context<Self>) -> Self {
+        let musicat = Musicat::global(cx);
+        let playback = musicat.playback.clone();
+        let (library, session, devices, lines, settings) = (
+            musicat.library.clone(),
+            musicat.session.clone(),
+            musicat.devices.clone(),
+            musicat.lyrics.clone(),
+            musicat.settings.clone(),
+        );
+        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        cx.observe(&library, |_, _, cx| cx.notify()).detach();
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&devices, |_, _, cx| cx.notify()).detach();
+        cx.observe(&lines, |_, _, cx| cx.notify()).detach();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        let ticks = playback.read(cx).ticks().clone();
+        cx.observe(&ticks, |this, _, cx| {
+            let second = this.playback.read(cx).shown_time(cx).0.as_secs();
+            if second != this.second {
+                this.second = second;
+                cx.notify();
+            }
+        })
+        .detach();
+        let lyrics = cx.new(MiniLyrics::new);
+        let (elapsed, total) = playback.read(cx).shown_time(cx);
+        Self {
+            playback,
+            lyrics,
+            resize,
+            requested: Self::size(cx),
+            hovered: false,
+            tray: Sprung::at(0.),
+            progress: Sprung::at(fraction(elapsed, total)),
+            cover: None,
+            previous: None,
+            fade: Sprung::at(1.),
+            scrolled: 0.,
+            scrub: None,
+            second: elapsed.as_secs(),
+        }
+    }
+
+    pub fn size(cx: &App) -> Size<Pixels> {
+        Layout::new(cx).window_size(false)
+    }
+
+    /// Accumulate wheel events against the preview, discarding a seek if playback moves on.
+    fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let player = self.playback.read(cx);
+        let (elapsed, total) = player.shown_time(cx);
+        if total.is_zero() || player.shown_listen_mode(cx).live() {
+            return;
+        }
+        let Some(track) = player.shown_track(cx).and_then(|track| track.id) else {
+            return;
+        };
+        let direction = seek_step(&mut self.scrolled, event.delta, cx.theme().metrics.control);
+        if matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.scrolled = 0.;
+        }
+        let Some(forward) = direction else { return };
+        let from = self
+            .scrub
+            .as_ref()
+            .filter(|s| s.track == track)
+            .map_or(elapsed, |s| s.target);
+        let target = match forward {
+            true => from.saturating_add(STEP).min(total),
+            false => from.saturating_sub(STEP),
+        };
+        let commit = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            this.update(cx, |this, cx| {
+                if let Some(scrub) = this.scrub.take()
+                    && this
+                        .playback
+                        .read(cx)
+                        .shown_track(cx)
+                        .and_then(|track| track.id)
+                        .as_ref()
+                        == Some(&scrub.track)
+                {
+                    this.playback
+                        .update(cx, |player, cx| player.seek(scrub.target, cx));
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.scrub = Some(Scrub {
+            track,
+            target,
+            _commit: commit,
+        });
+        cx.notify();
+    }
+
+    /// Draw both layers with their own corners. GPUI clips children to rectangles.
+    fn art(&self, layout: &Layout, backdrop: bool, fade: f32) -> impl IntoElement {
+        let tile = layout.height - layout.inset * 2.;
+        let (width, height, radius) = match backdrop {
+            true => (layout.width, layout.height, layout.radius),
+            false => (tile, tile, layout.inset * 2.),
+        };
+        let layer = |cover, opacity| {
+            Artwork::new(cover)
+                .size(width)
+                .when(backdrop, |art| {
+                    art.wide(height)
+                        .sampled_at(layout.inset * 4.)
+                        .soft(true)
+                        .overlay()
+                })
+                .corner_radius(radius)
+                .absolute()
+                .inset_0()
+                .opacity(opacity)
+        };
+        div()
+            .relative()
+            .flex_none()
+            .w(width)
+            .h(height)
+            .when_some(self.previous.clone(), |base, prior| {
+                base.child(layer(Some(prior), 1.))
+            })
+            .when_some(self.cover.clone(), |base, cover| {
+                base.child(layer(Some(cover), fade))
+            })
+            .when(!backdrop && self.cover.is_none(), |base| {
+                base.child(layer(None, 1.))
+            })
+    }
+
+    /// The track and artist share the space between the cover and the controls.
+    fn details(&self, track: Option<&music::Track>, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.foreground.opacity(0.62);
+        let Some(track) = track else {
+            return div()
+                .id("mini-player-idle")
+                .role(Role::Status)
+                .aria_label(t!("mini-player-idle"))
+                .min_w_0()
+                .truncate()
+                .text_color(muted)
+                .child(t!("mini-player-idle"))
+                .into_any_element();
+        };
+        let name = SharedString::from(track.name.clone());
+        let artists = SharedString::from(track.artists.clone());
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .line_height(gpui::relative(ui::STACKED_LEADING))
+            .child(
+                div()
+                    .id("mini-player-track")
+                    .role(Role::Label)
+                    .aria_label(name.clone())
+                    .min_w_0()
+                    .truncate()
+                    .child(name),
+            )
+            .when(!artists.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("mini-player-artists")
+                        .role(Role::Label)
+                        .aria_label(artists.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.text(ui::Text::Tiny))
+                        .text_color(muted)
+                        .child(artists),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The window actions appear beside the metadata on hover.
+    fn corner(&self) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_none()
+            .child(
+                Button::new("mini-player-restore")
+                    .ghost()
+                    .frosted()
+                    .small()
+                    .icon("icons/maximize.svg")
+                    .tooltip("mini-player-restore")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(input::RestorePlayer), cx)
+                    }),
+            )
+            .child(
+                Button::new("mini-player-close")
+                    .ghost()
+                    .frosted()
+                    .small()
+                    .icon("icons/x.svg")
+                    .tooltip("mini-player-close")
+                    .on_click(|_, window, _| window.remove_window()),
+            )
+    }
+}
+
+impl Render for MiniPlayer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.theme();
+        let layout = Layout::new(cx);
+        let track = self.playback.read(cx).shown_track(cx);
+        let id = track.as_ref().and_then(|track| track.id.as_ref());
+        if self.scrub.as_ref().is_some_and(|s| Some(&s.track) != id) {
+            self.scrub = None;
+        }
+        let (elapsed, total) = self.playback.read(cx).shown_time(cx);
+        let elapsed = self.scrub.as_ref().map_or(elapsed, |s| s.target);
+        let timed = !total.is_zero() && !self.playback.read(cx).shown_listen_mode(cx).live();
+        let target = fraction(elapsed, total);
+        let cover = track.as_ref().and_then(|track| track.cover.clone());
+        if self.cover != cover {
+            self.previous = std::mem::replace(&mut self.cover, cover);
+            if self.cover.is_some() && self.previous.is_some() {
+                self.fade.jump(0.);
+            } else {
+                self.fade.jump(1.);
+            }
+            self.progress.jump(target);
+        }
+        let fade = self.fade.follow(1., spring(0.7, 0.), REST, window, cx);
+        if self.fade.resting() {
+            self.previous = None;
+        }
+        let pace = match self.scrub.is_some() {
+            true => 0.2,
+            false => 0.6,
+        };
+        let progress = self
+            .progress
+            .follow(target, spring(pace, 0.), 0.0001, window, cx);
+        let open = self.lyrics.read(cx).available(cx);
+        let level = self.tray.follow(
+            match open {
+                true => 1.,
+                false => 0.,
+            },
+            spring(0.36, 0.),
+            REST,
+            window,
+            cx,
+        );
+        let size = layout.window_size(open || !self.tray.resting());
+        if size != self.requested {
+            self.requested = size;
+            let resize = self.resize;
+            resize(window, size, cx);
+        }
+        let radius = layout.radius;
+        let margin = layout.margin;
+        let gap = layout.inset * 2.;
+        let tile_fade = (fade * 1.6).min(1.);
+        let card = div()
+            .absolute()
+            .left(margin)
+            .top(margin)
+            .w(layout.width)
+            .h(layout.height)
+            .rounded(radius)
+            .bg(theme.background)
+            .child(self.art(&layout, true, fade))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(radius)
+                    .bg(theme.background.opacity(SCRIM)),
+            )
+            .when(timed, |card| {
+                card.child(
+                    div()
+                        .id("mini-player-position")
+                        .role(Role::ProgressIndicator)
+                        .aria_label(t!("song-position"))
+                        .aria_value(clock(elapsed))
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .w(layout.width * progress)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(layout.width)
+                                .h_full()
+                                .rounded(radius)
+                                .bg(theme.foreground.opacity(WASH)),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .pl(layout.inset)
+                    .pr(gap)
+                    .gap(theme.metrics.pad / 4.)
+                    .child(
+                        div()
+                            .id("mini-player-drag")
+                            .role(Role::Group)
+                            .aria_label(t!("mini-player-move"))
+                            .window_drag("mini-player-drag", window, cx)
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .gap(gap)
+                            .child(self.art(&layout, false, tile_fade))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(self.details(track.as_ref(), cx)),
+                            ),
+                    )
+                    .when(self.hovered, |row| row.child(self.corner()))
+                    .when_some(
+                        track
+                            .as_ref()
+                            .filter(|_| !id.is_some_and(|id| id.is_local())),
+                        |row, track| {
+                            row.child(
+                                LikeButton::new(Some(track), &self.playback, cx).frosted(true),
+                            )
+                        },
+                    )
+                    .child(Transport::new(&self.playback).compact()),
+            );
+        div()
+            .id("mini-player")
+            .role(Role::Group)
+            .aria_label(t!("mini-player-title"))
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .font(crate::root::window_font(cx))
+            .text_color(theme.foreground)
+            .text_size(theme.text(ui::Text::Label))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.hovered = *hovered;
+                cx.notify();
+            }))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| this.scroll(event, cx)))
+            // Keep the lyrics entity mounted while collapsed so deferred lookups can start.
+            .child(
+                div()
+                    .absolute()
+                    .left(margin)
+                    .top(margin + layout.height - radius)
+                    .w(layout.width)
+                    .h(radius + layout.tray * level)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .bottom_0()
+                            .w_full()
+                            .h(radius + layout.tray)
+                            .rounded_b(radius)
+                            .bg(theme.background)
+                            .pt(radius)
+                            .child(self.lyrics.clone()),
+                    ),
+            )
+            .child(card)
+    }
+}
+
+/// Windows multiplies wheel notches by the user's lines-per-notch preference.
+/// Issue at most one seek per event and accumulate fractional touchpad motion.
+fn seek_step(remainder: &mut f32, delta: ScrollDelta, unit: Pixels) -> Option<bool> {
+    let distance = match delta {
+        ScrollDelta::Lines(lines) => lines.y + lines.x,
+        ScrollDelta::Pixels(pixels) => (pixels.y + pixels.x) / unit,
+    };
+    *remainder += distance.clamp(-1., 1.);
+    if remainder.abs() < 1. {
+        return None;
+    }
+    let forward = *remainder > 0.;
+    *remainder = remainder.fract();
+    Some(forward)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px};
+
+    const UNIT: Pixels = px(32.);
+
+    #[test]
+    fn wheel_preferences_cannot_multiply_a_seek() {
+        let mut remainder = 0.;
+        for lines in [1., 3., u32::MAX as f32] {
+            assert_eq!(
+                seek_step(&mut remainder, ScrollDelta::Lines(point(0., lines)), UNIT),
+                Some(true)
+            );
+            assert_eq!(
+                seek_step(&mut remainder, ScrollDelta::Lines(point(-lines, 0.)), UNIT),
+                Some(false)
+            );
+        }
+        assert_eq!(remainder, 0.);
+    }
+
+    #[test]
+    fn trackpad_motion_accumulates_and_can_reverse() {
+        let mut remainder = 0.;
+        let mut step = |amount: f32| {
+            seek_step(
+                &mut remainder,
+                ScrollDelta::Pixels(point(Pixels::ZERO, UNIT * amount)),
+                UNIT,
+            )
+        };
+        assert_eq!(step(0.5), None);
+        assert_eq!(step(-0.5), None);
+        assert_eq!(step(-0.75), None);
+        assert_eq!(step(-0.25), Some(false));
+    }
+}

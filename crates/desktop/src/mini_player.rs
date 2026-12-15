@@ -1,0 +1,134 @@
+//! The mini player is a companion to the workspace. It never takes ownership of
+//! the media session, saved window bounds, tray restore target or quit guard.
+
+use gpui::{
+    App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions,
+};
+use ui::ActiveTheme as _;
+use views::MiniPlayer;
+
+/// Dismiss only the companion, including when the workspace closes into the tray.
+pub(crate) fn close(cx: &mut App) -> bool {
+    let Some(handle) = cx
+        .windows()
+        .into_iter()
+        .find(|w| w.downcast::<MiniPlayer>().is_some())
+    else {
+        return false;
+    };
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .is_ok()
+}
+
+/// Return to the workspace even if it was closed into the tray.
+pub(crate) fn restore(cx: &mut App) {
+    close(cx);
+    crate::show_window(cx);
+}
+
+/// Open without activating the window. On Windows only PopUp carries the
+/// topmost tool-window styles. On other platforms use a managed floating panel.
+pub(crate) fn toggle(cx: &mut App) {
+    if close(cx) {
+        return;
+    }
+    let display = crate::main_window(cx)
+        .and_then(|main| {
+            main.update(cx, |_, window, cx| window.display(cx))
+                .ok()
+                .flatten()
+        })
+        .or_else(|| cx.active_display())
+        .or_else(|| cx.primary_display());
+    let display_id = display.as_ref().map(|display| display.id());
+    let size = MiniPlayer::size(cx);
+    let mut bounds = Bounds::centered(display_id, size, cx);
+    if let Some(display) = display {
+        let area = display.visible_bounds();
+        bounds.origin.x =
+            area.origin.x + (area.size.width - size.width).max(gpui::Pixels::ZERO) / 2.;
+        bounds.origin.y = area.origin.y + cx.theme().metrics.pad * 2.;
+    }
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        focus: false,
+        titlebar: None,
+        kind: match cfg!(windows) {
+            true => WindowKind::PopUp,
+            false => WindowKind::Floating,
+        },
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        app_id: Some(crate::assets::app_id().into()),
+        ..Default::default()
+    };
+    if let Err(error) = cx.open_window(options, |window, cx| {
+        window.set_rem_size(cx.theme().font_size);
+        cx.new(|cx| MiniPlayer::new(resize, cx))
+    }) {
+        log::warn!("mini player: cannot open window: {error:#}");
+    }
+}
+
+/// Change the tray height without raising or activating the player over another app.
+#[cfg(windows)]
+fn resize(window: &mut gpui::Window, size: gpui::Size<gpui::Pixels>, cx: &mut App) {
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    };
+    let popup = window.window_handle();
+    // SetWindowPos synchronously sends WM_SIZE. Release GPUI's app borrow before
+    // calling it, and read the live handle only after the foreground task starts.
+    cx.spawn(async move |cx| {
+        let Ok(Some((handle, scale))) = popup.update(cx, |_, window, _| {
+            let RawWindowHandle::Win32(handle) =
+                raw_window_handle::HasWindowHandle::window_handle(window)
+                    .ok()?
+                    .as_raw()
+            else {
+                return None;
+            };
+            Some((handle.hwnd, window.scale_factor()))
+        }) else {
+            return;
+        };
+        let hwnd = handle.get() as *mut _;
+        let mut frame = RECT::default();
+        let mut client = RECT::default();
+        let pixels = |length: gpui::Pixels| (f32::from(length) * scale).round() as i32;
+        // SAFETY: the HWND was obtained on this UI thread with no yield before
+        // use. Both RECTs remain writable throughout their respective calls.
+        let ok = unsafe {
+            GetWindowRect(hwnd, &mut frame) != 0
+                && GetClientRect(hwnd, &mut client) != 0
+                && SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    pixels(size.width) + (frame.right - frame.left) - (client.right - client.left),
+                    pixels(size.height) + (frame.bottom - frame.top) - (client.bottom - client.top),
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                ) != 0
+        };
+        if !ok {
+            log::warn!(
+                "mini player: cannot resize tray: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    })
+    .detach();
+}
+
+#[cfg(not(windows))]
+fn resize(window: &mut gpui::Window, size: gpui::Size<gpui::Pixels>, cx: &mut App) {
+    window.defer(cx, move |window, _| window.resize(size));
+}

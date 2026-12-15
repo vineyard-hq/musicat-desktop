@@ -1,4 +1,6 @@
 mod chrome;
+mod mini_lyrics;
+mod mini_player;
 mod root;
 mod screens;
 mod shared;
@@ -7,6 +9,7 @@ mod shells;
 pub use chrome::ToastStack;
 #[cfg(target_os = "macos")]
 pub use chrome::traffic_lights;
+pub use mini_player::MiniPlayer;
 pub use root::Root;
 use screens::artist::ArtistView;
 use screens::detail::DetailView;

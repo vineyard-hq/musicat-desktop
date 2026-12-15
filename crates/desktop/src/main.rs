@@ -12,6 +12,7 @@ mod gestures;
 mod http;
 mod logging;
 mod memory;
+mod mini_player;
 mod single;
 #[cfg(windows)]
 mod thumbbar;
@@ -394,8 +395,17 @@ fn destination(linked: &Linked) -> Option<Destination> {
     }
 }
 
+/// The workspace is the only window that owns tray visibility and the quit guard.
+struct MainWindow(gpui::AnyWindowHandle);
+
+impl gpui::Global for MainWindow {}
+
+fn main_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
+    cx.try_global::<MainWindow>().map(|main| main.0)
+}
+
 fn show_window(cx: &mut App) {
-    match cx.windows().first() {
+    match main_window(cx) {
         Some(window) => {
             window
                 .update(cx, |_, window, _| window.activate_window())
@@ -418,9 +428,7 @@ enum WindowAction {
 
 /// Shows the window when it is hidden, minimized or closed, and hides it when it is visible.
 fn toggle_window(cx: &mut App) {
-    let visible = cx
-        .windows()
-        .first()
+    let visible = main_window(cx)
         .and_then(|window| window.update(cx, |_, window, _| window.is_visible()).ok());
     match window_action(visible) {
         WindowAction::Show => reveal_window(visible, cx),
@@ -445,7 +453,7 @@ fn hide_window(cx: &mut App) {
 
 #[cfg(not(target_os = "linux"))]
 fn hide_window(cx: &mut App) {
-    if let Some(window) = cx.windows().first() {
+    if let Some(window) = main_window(cx) {
         window
             .update(cx, |_, window, _| window.minimize_window())
             .ok();
@@ -536,6 +544,7 @@ fn open_window(cx: &mut App) {
             }
             #[cfg(windows)]
             window_title::install(window.window_handle(), cx);
+            cx.set_global(MainWindow(window.window_handle()));
             state::remember_window(window, cx);
             actions::guard_window_close(window, cx);
             cx.new(|cx| Root::new(session, library, playback, queue, window, cx))

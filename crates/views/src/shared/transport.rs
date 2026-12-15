@@ -30,6 +30,7 @@ pub(crate) struct LikeButton {
 pub(crate) struct Transport {
     playback: Entity<Playback>,
     big: bool,
+    compact: bool,
 }
 
 impl LikeButton {
@@ -99,7 +100,14 @@ impl Transport {
         Self {
             playback: playback.clone(),
             big: false,
+            compact: false,
         }
+    }
+
+    /// Keep only the three playback buttons over the mini player's artwork.
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub(crate) fn big(mut self, big: bool) -> Self {
@@ -111,17 +119,21 @@ impl Transport {
 impl RenderOnce for Transport {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let (playback, big) = (&self.playback, self.big);
-        let frosted = big && ambient::shown(cx);
+        let frosted = self.compact || (big && ambient::shown(cx));
 
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .child(shuffle(playback, frosted, cx))
+            .when(!self.compact, |row| row.gap_2())
+            .when(!self.compact, |row| {
+                row.child(shuffle(playback, frosted, cx))
+            })
             .child(previous(playback, frosted, cx))
             .child(toggle(playback, big, frosted, cx))
             .child(next(playback, frosted, cx))
-            .child(repeat(playback, frosted, cx))
+            .when(!self.compact, |row| {
+                row.child(repeat(playback, frosted, cx))
+            })
     }
 }
 

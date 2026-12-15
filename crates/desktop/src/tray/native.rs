@@ -35,6 +35,7 @@ pub struct Icon {
     next: MenuItem,
     shuffle: CheckMenuItem,
     repeat: CheckMenuItem,
+    mini_player: MenuItem,
     show: MenuItem,
     quit: MenuItem,
 }
@@ -55,6 +56,7 @@ impl Icon {
         let next = MenuItem::with_id("next", "", true, None);
         let shuffle = CheckMenuItem::with_id("shuffle", "", true, false, None);
         let repeat = CheckMenuItem::with_id("repeat", "", true, false, None);
+        let mini_player = MenuItem::with_id("mini-player", "", true, None);
         let show = MenuItem::with_id("show", "", true, None);
         let quit = MenuItem::with_id("quit", "", true, None);
         let menu = Menu::new();
@@ -68,6 +70,7 @@ impl Icon {
             &shuffle,
             &repeat,
             &PredefinedMenuItem::separator(),
+            &mini_player,
             &show,
             &quit,
         ]) {
@@ -106,6 +109,7 @@ impl Icon {
             next,
             shuffle,
             repeat,
+            mini_player,
             show,
             quit,
         })
@@ -169,6 +173,7 @@ impl Icon {
         self.shuffle.set_checked(shown.shuffle_on);
         self.repeat.set_text(&shown.repeat);
         self.repeat.set_checked(shown.repeat_on);
+        self.mini_player.set_text(&shown.mini_player);
         self.show.set_text(&shown.show);
         self.quit.set_text(&shown.quit);
     }
@@ -284,6 +289,7 @@ fn translate(id: &MenuId) -> Option<Event> {
         "next" => Event::Next,
         "shuffle" => Event::Shuffle,
         "repeat" => Event::Repeat,
+        "mini-player" => Event::MiniPlayer,
         "show" => Event::Show,
         "quit" => Event::Quit,
         _ => return None,

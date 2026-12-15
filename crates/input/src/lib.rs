@@ -48,6 +48,8 @@ actions!(
         NextSettingsTab,
         PreviousSettingsTab,
         ToggleFullscreen,
+        ToggleMiniPlayer,
+        RestorePlayer,
         ToggleQueue,
         ToggleLyrics,
         TogglePowerbar,

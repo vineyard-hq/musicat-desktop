@@ -28,6 +28,7 @@ const COVER: u32 = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Show,
+    MiniPlayer,
     /// Show the window when it is hidden or minimized and hide it when it is visible.
     Window,
     Song,
@@ -61,6 +62,7 @@ pub struct Shown {
     pub repeat: SharedString,
     pub repeat_on: bool,
     pub show: SharedString,
+    pub mini_player: SharedString,
     pub quit: SharedString,
     pub playing: bool,
 }
@@ -136,6 +138,7 @@ impl Tray {
                 }
                 cx.update(|cx| match event {
                     Event::Show => show(cx),
+                    Event::MiniPlayer => crate::mini_player::toggle(cx),
                     Event::Window => toggle(cx),
                     Event::Song => {
                         show(cx);
@@ -373,6 +376,7 @@ fn shown(artwork: Option<Arc<Art>>, cx: &App) -> Shown {
         repeat: t!("player-repeat"),
         repeat_on,
         show: t!("tray-show"),
+        mini_player: t!("mini-player-toggle"),
         quit: t!("app-quit"),
         playing,
     }
