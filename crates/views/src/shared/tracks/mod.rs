@@ -48,14 +48,19 @@ use sort::hits;
 const SETTLED: f32 = 0.5;
 
 /// The current track, its `Playback::control`, its queue origin and the collection a press is
-/// still fetching. A screen keeps the last status and redraws only when it changes, including a
-/// move between collections of the same song and a play button that turns engaged on its press.
+/// still fetching, as the player shows them, then this app's own track and control. A screen
+/// keeps the last status and redraws only when it changes, including a move between collections
+/// of the same song and a play button that turns engaged on its press. The last two matter while
+/// another device is steered: a track card or a song's play button reads this app's own player,
+/// which a transfer back can change while what the player shows stays the same.
 #[derive(PartialEq)]
 pub(crate) struct PlaybackStatus(
     pub Option<TrackId>,
     pub Option<bool>,
     pub Option<Origin>,
     pub Option<Origin>,
+    Option<TrackId>,
+    Option<bool>,
 );
 
 impl PlaybackStatus {
@@ -78,6 +83,8 @@ pub(crate) fn playback_status(playback: &Entity<Playback>, cx: &App) -> Playback
         playing,
         playback.shown_origin(cx),
         playback.awaited().cloned(),
+        playback.track().and_then(|track| track.id.clone()),
+        playback.control(),
     )
 }
 
