@@ -372,13 +372,12 @@ struct Hold {
     until: Instant,
 }
 
-/// A Stop pressed whose save has not reached the disk yet: the account it was let in under, the
-/// job and the playlist that job fills. It belongs to the run it was pressed in.
+/// A Stop pressed whose save has not reached the disk yet: the account it was let in under and
+/// the job. It belongs to the run it was pressed in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UnkeptStop {
     scope: store::Admitted,
     job: String,
-    playlist: String,
 }
 
 /// The Stops whose save has not reached the disk yet, which the app saves again as it quits.
@@ -992,11 +991,8 @@ impl Imports {
         };
         // kept before anything can let go of the run, so a sign-out never loses the stop
         self.jobs[index].stop_asked = true;
-        let (id, filled) = (
-            self.jobs[index].id.clone(),
-            self.jobs[index].playlist.clone(),
-        );
-        self.keep_stop(id, filled, cx);
+        let id = self.jobs[index].id.clone();
+        self.keep_stop(id, cx);
         // the saved jobs are being read, and may hold this one as it was before Stop, so it
         // stays listed as stopped for the read to take in, and is settled once it is in
         if self.load_task.is_some() {
@@ -1097,20 +1093,10 @@ impl Imports {
             return;
         }
         let (database, id) = (self.database.clone(), playlist.as_str().to_owned());
-        self.reopening(&id);
         // reopened once a Stop on its way is on disk, so the reopening clears it
         let saved = self.after_saves(cx);
         let io = self.io.clone();
-        let read = move || {
-            let reopened = store::reopen(&database, &scope, MATCHER, &id)?;
-            match reopened.is_empty() {
-                true => Ok(Vec::new()),
-                false => Ok(store::jobs(&database, &scope)?
-                    .into_iter()
-                    .filter(|job| reopened.contains(&job.id))
-                    .collect()),
-            }
-        };
+        let read = move || reopen_jobs(&database, &scope, MATCHER, &id);
         let scope = self.scope.clone();
         self.revisit_task = Some(cx.spawn(async move |this, cx| {
             saved.await.ok();
@@ -1123,18 +1109,21 @@ impl Imports {
         }));
     }
 
-    /// Adds the jobs a second look reopened, unless the account changed meanwhile.
+    /// Adds the jobs a second look reopened, unless the account changed meanwhile. `reopened`
+    /// holds the ids of every job the reopening committed and those of them read back.
     fn taken_in(
         &mut self,
-        reopened: Result<Vec<Job>>,
+        reopened: Result<(Vec<String>, Vec<Job>)>,
         scope: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        match reopened {
+        // an unsaved Stop of the run before would settle a reopened run at quit, and only a
+        // committed reopening cleared it, so only the jobs it answers let theirs go
+        if let Ok((ids, _)) = &reopened {
+            self.unkept_stops.reopened(ids.iter().map(String::as_str));
+        }
+        match reopened.map(|(_, jobs)| jobs) {
             Ok(jobs) if self.scope.as_deref() == scope => {
-                // a Stop of the run before, unsaved, would settle the reopened run at quit
-                self.unkept_stops
-                    .reopened(jobs.iter().map(|job| job.id.as_str()));
                 for mut job in jobs {
                     if self.jobs.iter().all(|held| held.id != job.id) {
                         job.revisit = true;
@@ -1511,10 +1500,9 @@ impl Imports {
         });
     }
 
-    /// Saves off the app thread that the listener pressed Stop on the job `id`, which fills
-    /// `playlist`, after every save asked for before it. It outlives a sign-out, as every such
-    /// save does.
-    fn keep_stop(&mut self, id: String, playlist: String, cx: &mut Context<Self>) {
+    /// Saves off the app thread that the listener pressed Stop on the job `id`, after every save
+    /// asked for before it. It outlives a sign-out, as every such save does.
+    fn keep_stop(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(scope) = self.scope.clone() else {
             return;
         };
@@ -1522,7 +1510,6 @@ impl Imports {
         let unkept = UnkeptStop {
             scope: scope.clone(),
             job: id.clone(),
-            playlist,
         };
         self.unkept_stops.hold(unkept.clone());
         let before = self.keep_task.take();
@@ -1555,16 +1542,6 @@ impl Imports {
             kept.send(()).ok();
         }));
         saved
-    }
-
-    /// Lets go of the unsaved Stops of the earlier runs into `playlist` as it is reopened, whose
-    /// reopening clears Stop: such a Stop belongs to a run that ended, and saving it at quit
-    /// would settle the new run as stopped. Only while the jobs are not being read, so a job
-    /// still under way that the read has yet to list keeps its Stop.
-    fn reopening(&mut self, playlist: &str) {
-        if let (Some(scope), None) = (&self.scope, &self.load_task) {
-            self.unkept_stops.reopening(scope, playlist);
-        }
     }
 
     /// Saves a job off the app thread, for a change nothing waits on, after every save asked
@@ -1748,13 +1725,6 @@ impl UnkeptStops {
     /// The save of `stop` reached the disk.
     fn kept(&mut self, stop: &UnkeptStop) {
         self.0.retain(|held| held != stop);
-    }
-
-    /// Lets go of the Stops of `scope`'s earlier runs into `playlist`, which is being reopened
-    /// with none of its jobs under way.
-    fn reopening(&mut self, scope: &store::Admitted, playlist: &str) {
-        self.0
-            .retain(|held| held.scope != *scope || held.playlist != playlist);
     }
 
     /// Lets go of the Stops of the jobs `reopened`, whose reopening cleared Stop.
@@ -3359,6 +3329,33 @@ pub(crate) fn forget(database: Database, scope: String) -> impl FnOnce() + Send 
     }
 }
 
+/// Reopens the ended imports into `playlist` decided under a matcher older than `matcher`, and
+/// answers the ids of the jobs the reopening committed with those of them read back. A read
+/// that fails after the reopening committed still answers its ids, with no jobs, which the next
+/// sign-in reads.
+fn reopen_jobs(
+    database: &storage::Database,
+    scope: &store::Admitted,
+    matcher: u32,
+    playlist: &str,
+) -> Result<(Vec<String>, Vec<Job>)> {
+    let reopened = store::reopen(database, scope, matcher, playlist)?;
+    if reopened.is_empty() {
+        return Ok((reopened, Vec::new()));
+    }
+    let jobs = match store::jobs(database, scope) {
+        Ok(jobs) => jobs
+            .into_iter()
+            .filter(|job| reopened.contains(&job.id))
+            .collect(),
+        Err(error) => {
+            log::warn!("imports: cannot read the reopened imports: {error:#}");
+            Vec::new()
+        }
+    };
+    Ok((reopened, jobs))
+}
+
 #[cfg(test)]
 mod tests {
     use music::import::SourceRecording;
@@ -3707,41 +3704,32 @@ mod tests {
     }
 
     /// A late Stop whose save failed while the run finished anyway, then Try again reopens the
-    /// job and the app quits: the old Stop is not saved over the new run. A Stop pressed during
-    /// the new run still is, and so is another playlist's.
+    /// job and the app quits: the old Stop is not saved over the new run, once the reopening
+    /// committed. A Stop pressed during the new run still is, and so is another job's.
     #[test]
     fn an_unsaved_stop_of_an_ended_run_is_not_saved_over_its_reopened_run() {
         let scope = store::admit("youtube:one");
-        let stop = |job: &str, playlist: &str| UnkeptStop {
+        let stop = |job: &str| UnkeptStop {
             scope: scope.clone(),
             job: job.to_owned(),
-            playlist: playlist.to_owned(),
         };
         let mut unkept = UnkeptStops::default();
         // the Stop save fails, so it stays held, and the run completes
-        unkept.hold(stop("a", "list"));
-        unkept.hold(stop("b", "other"));
-        // Try again reopens the playlist with none of its jobs under way
-        unkept.reopening(&scope, "list");
-        assert_eq!(unkept.take(), vec![stop("b", "other")]);
-        // a Stop during the retry is saved at quit
-        unkept.hold(stop("a", "list"));
-        assert_eq!(unkept.take(), vec![stop("a", "list")]);
-        // the jobs a reopening answers drop their held Stops too, a while the jobs were read
-        unkept.hold(stop("a", "list"));
-        unkept.hold(stop("b", "other"));
+        unkept.hold(stop("a"));
+        unkept.hold(stop("b"));
+        // a reopening that failed or reopened nothing lets no Stop go
+        unkept.reopened(std::iter::empty());
+        assert_eq!(unkept.0.len(), 2);
+        // Try again reopened the job
         unkept.reopened(["a"]);
-        assert_eq!(unkept.take(), vec![stop("b", "other")]);
-        // another account's Stop for a playlist of the same id is kept, and a saved one let go
-        let elsewhere = UnkeptStop {
-            scope: store::admit("youtube:two"),
-            ..stop("c", "list")
-        };
-        unkept.hold(elsewhere.clone());
-        unkept.hold(stop("d", "third"));
-        unkept.reopening(&scope, "list");
-        unkept.kept(&stop("d", "third"));
-        assert_eq!(unkept.take(), vec![elsewhere]);
+        assert_eq!(unkept.take(), vec![stop("b")]);
+        // a Stop during the retry is saved at quit
+        unkept.hold(stop("a"));
+        assert_eq!(unkept.take(), vec![stop("a")]);
+        // a saved one is let go
+        unkept.hold(stop("d"));
+        unkept.kept(&stop("d"));
+        assert!(unkept.take().is_empty());
     }
 
     #[test]
