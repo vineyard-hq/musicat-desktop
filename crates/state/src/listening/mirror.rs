@@ -51,6 +51,18 @@ pub(crate) struct Shared {
     pub at: u64,
 }
 
+/// Where the room stood after one revision: the entry playing and its song, and its clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Playhead {
+    pub revision: u64,
+    pub entry: Option<String>,
+    pub song: Option<TrackId>,
+    pub playing: bool,
+    /// Where `entry` was, in milliseconds, at `at` on the server's clock.
+    pub position: u64,
+    pub at: u64,
+}
+
 impl Shared {
     pub fn track(&self) -> Option<&Track> {
         self.current.as_ref().map(|(_, track)| track)
@@ -204,6 +216,22 @@ impl Mirror {
                         .filter_map(|id| Some((song(id)?, false))),
                 )
                 .collect(),
+            playing: self.playing,
+            position: self.position,
+            at: self.at,
+        }
+    }
+
+    /// Where the room stands now, with the revision that put it there.
+    pub fn playhead(&self) -> Playhead {
+        Playhead {
+            revision: self.revision,
+            entry: self.current.clone(),
+            song: self
+                .current
+                .as_deref()
+                .and_then(|entry| self.song(entry))
+                .cloned(),
             playing: self.playing,
             position: self.position,
             at: self.at,

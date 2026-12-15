@@ -150,7 +150,6 @@ pub(crate) enum Reply {
     },
     Ack {
         id: u64,
-        #[allow(dead_code)]
         revision: u64,
     },
     Rejected {
