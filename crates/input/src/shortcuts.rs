@@ -782,6 +782,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn space_a_clicked_grid_passes_on_does_what_the_listener_bound_it_to(cx: &mut TestAppContext) {
+        let grid = stack(&[WORKSPACE_CONTEXT, crate::GRID_CONTEXT]);
+        let space = |overrides: &BTreeMap<String, Vec<String>>, cx: &mut TestAppContext| {
+            let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(overrides, cx)));
+            let keystroke = gpui::Keystroke::parse("space").expect("a valid keystroke");
+            keymap
+                .bindings_for_input(&[keystroke], &grid)
+                .0
+                .into_iter()
+                .map(|binding| binding.action().name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        // the grid's Space comes first, and play and pause after it for a grid that passes it on
+        assert_eq!(
+            space(&BTreeMap::new(), cx),
+            [ui::Space.name(), TogglePlayback.name()]
+        );
+        // with play and pause taken off Space, nothing follows
+        let unbound = BTreeMap::from([("toggle-playback".to_owned(), Vec::new())]);
+        assert_eq!(space(&unbound, cx), [ui::Space.name()]);
+    }
+
+    #[gpui::test]
     fn a_focused_button_takes_enter_and_space_from_shortcuts_and_forms(cx: &mut TestAppContext) {
         let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
         let bound = |key: &'static str, contexts: &[&str]| {

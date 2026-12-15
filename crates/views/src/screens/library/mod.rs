@@ -1580,10 +1580,11 @@ impl LibraryView {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|this, _: &Space, window, cx| {
-                // only a grid the pointer focused leaves Space to play and pause, as the page does
+            .on_action(cx.listener(|this, _: &Space, _, cx| {
+                // a grid the pointer focused lets Space go on to the next binding for it, play
+                // and pause by default or whatever the listener gave the key, or nothing
                 if !this.open_tile(cx) {
-                    window.dispatch_action(Box::new(input::TogglePlayback), cx);
+                    cx.propagate();
                 }
             }))
             .child(cards)
