@@ -1360,12 +1360,15 @@ impl Root {
     /// Puts `page`, which stayed beneath the move, where the visit now on show left it. Back
     /// out of the fullscreen player or settings to the visit the page was shown for picks a
     /// restore back up, if the page stands short of its offset. Any other visit of the same page
-    /// takes it exactly to that visit's offset, up or down.
+    /// takes it exactly to that visit's offset, up or down, and a fresh visit of it to the top.
     fn come_back(&mut self, page: &Destination, scroll: Scroll, cx: &mut Context<Self>) {
         let visit = self.visit;
         let same = self.page_visit.replace(visit) == Some(visit);
-        let Scroll::At(spot) = scroll else {
-            return;
+        let spot = match scroll {
+            Scroll::At(spot) => spot,
+            // a new visit of the page that stayed beneath starts at the top like any other
+            Scroll::Top if !same => return self.reset_page_scroll(page, cx),
+            Scroll::Top | Scroll::Keep => return,
         };
         let Some((bar, _)) = self.page_bar(page, cx) else {
             return;
