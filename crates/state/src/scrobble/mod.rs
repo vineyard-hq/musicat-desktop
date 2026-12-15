@@ -63,9 +63,8 @@ struct Verdict {
     refused: bool,
 }
 
-/// Which play the scrobbler follows: the track and the queue occurrence it plays as, the way
-/// History tells plays apart, so another copy of the same song queued next is a play of its own
-/// while a resume of this one carries on.
+/// Which play the scrobbler follows: the track and the queue occurrence it plays as, so another
+/// copy of the same song queued next is a play of its own while a resume of this one carries on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PlayKey {
     track: TrackId,
@@ -537,8 +536,16 @@ impl Scrobbling {
             return;
         };
         let key = PlayKey::of(&track, playback.occurrence(cx));
-        let resumed = key.is_some() && self.current == key;
-        if !resumed {
+        let resumed = match (&self.current, &key) {
+            (Some(current), Some(key)) => {
+                current.continued_by(key, |uid| playback.holds_occurrence(uid, cx))
+            }
+            _ => false,
+        };
+        if resumed {
+            // a queue edit may have swapped the occurrence it plays as
+            self.current = key;
+        } else {
             if self.current.is_some() {
                 self.stream(Cause::Skipped, cx);
             }
@@ -816,6 +823,14 @@ impl PlayKey {
             occurrence: occurrence.map(str::to_owned),
         })
     }
+
+    /// Whether `next` carries on this play: the same occurrence, or the same track after a queue
+    /// edit swapped the occurrence it plays as, which `held` shows by this one being gone from
+    /// the queue. Another occurrence while this one is still queued is another copy of the song.
+    fn continued_by(&self, next: &PlayKey, held: impl FnOnce(&str) -> bool) -> bool {
+        self.track == next.track
+            && (self.occurrence == next.occurrence || !self.occurrence.as_deref().is_some_and(held))
+    }
 }
 
 /// Whether the current play may be submitted in `state`: while it plays, and on a confirmed
@@ -1023,10 +1038,22 @@ mod tests {
             id: Some(TrackId::from("song")),
             ..Track::default()
         };
-        let first = PlayKey::of(&track, Some("first"));
-        assert!(first.is_some());
-        assert_eq!(first, PlayKey::of(&track, Some("first")));
-        assert_ne!(first, PlayKey::of(&track, Some("second")));
+        let key = |occurrence| PlayKey::of(&track, occurrence).unwrap();
+        let first = key(Some("first"));
+        let queued = |_: &str| true;
+        let gone = |_: &str| false;
+
+        assert!(first.continued_by(&key(Some("first")), queued));
+        // the copy left behind is still in the queue, so the next copy is a play of its own
+        assert!(!first.continued_by(&key(Some("second")), queued));
+        // a reset or a sign-out swapped the occurrence of the song still playing
+        assert!(first.continued_by(&key(Some("second")), gone));
+        assert!(first.continued_by(&key(None), gone));
+        let other = Track {
+            id: Some(TrackId::from("other")),
+            ..Track::default()
+        };
+        assert!(!first.continued_by(&PlayKey::of(&other, Some("first")).unwrap(), gone));
         assert_eq!(PlayKey::of(&Track::default(), Some("first")), None);
     }
 

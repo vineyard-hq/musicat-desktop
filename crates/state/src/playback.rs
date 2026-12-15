@@ -6240,6 +6240,13 @@ impl Playback {
         self.queue.read(cx).play_uid()
     }
 
+    /// Whether the queue still holds occurrence `uid`, heard, current or to come. A queue edit
+    /// such as a reset can swap the playing occurrence for another without restarting the song,
+    /// and the one it replaced is gone from the queue.
+    pub fn holds_occurrence(&self, uid: &str, cx: &App) -> bool {
+        self.queue.read(cx).position(uid).is_some()
+    }
+
     /// How many seeks the listener asked for since launch.
     pub fn seeks(&self) -> u64 {
         self.seeks
