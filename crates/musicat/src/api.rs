@@ -567,6 +567,23 @@ impl ApiClient {
         self.send(http()?.get(self.url(path))).await
     }
 
+    /// Like [`Self::get`], but `stop` is read once the access token is in hand, immediately
+    /// before the request goes out, so a Stop pressed while the token refreshes sends nothing
+    /// and answers [`Stopped`].
+    async fn get_unless_stopped<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        self.dispatch(
+            http()?.get(self.url(path)),
+            ForbiddenPolicy::RejectCredentials,
+            refused,
+            Some(stop),
+        )
+        .await
+    }
+
     async fn write<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -706,6 +723,15 @@ impl AccountApi {
         self.0.client.get(path).await
     }
 
+    /// A read that sends nothing once `stop` is set, read after authentication.
+    async fn get_unless_stopped<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        self.0.client.get_unless_stopped(path, stop).await
+    }
+
     async fn write<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -760,10 +786,18 @@ impl AccountApi {
     }
 
     async fn sheet(&self, id: Uuid) -> Result<Sheet> {
-        let sheet: Sheet = self
-            .get(&format!("/playlists/{id}"))
-            .await
-            .context("cannot read the musicat playlist")?;
+        self.sheet_unless_stopped(id, None).await
+    }
+
+    /// Reads the playlist `id`. With `stop`, nothing is sent once it is set, read after
+    /// authentication.
+    async fn sheet_unless_stopped(&self, id: Uuid, stop: Option<&AtomicBool>) -> Result<Sheet> {
+        let path = format!("/playlists/{id}");
+        let read: Result<Sheet> = match stop {
+            Some(stop) => self.get_unless_stopped(&path, stop).await,
+            None => self.get(&path).await,
+        };
+        let sheet = read.context("cannot read the musicat playlist")?;
         anyhow::ensure!(
             playlist_uuid(&sheet.id)? == id,
             "the musicat api returned a different playlist"
@@ -1613,7 +1647,7 @@ impl music::features::PlaylistImport for AccountApi {
             if stop.load(Ordering::Relaxed) {
                 return Err(Stopped.into());
             }
-            let sheet = self.sheet(id).await?;
+            let sheet = self.sheet_unless_stopped(id, Some(stop)).await?;
             let (updated, placement) = placed(sheet.tracks, &wanted);
             let Some(updated) = updated else {
                 return Ok(placement);
@@ -3848,8 +3882,8 @@ mod tests {
         assert!(client.alive());
     }
 
-    /// A Stop that lands while the token is being fetched sends nothing: the playlist create and
-    /// the import's track replace both go through this write.
+    /// A Stop that lands while the token is being fetched sends nothing: the playlist create,
+    /// the import's track replace and the placement's read of the playlist all go this way.
     #[tokio::test]
     async fn a_stop_during_sign_in_sends_no_import_write() {
         use tokio::net::TcpListener;
@@ -3869,6 +3903,11 @@ mod tests {
                 .await;
             assert!(Stopped::of(&answer.unwrap_err()));
         }
+        // the placement's read of the playlist goes the same way
+        let answer = client
+            .get_unless_stopped::<serde_json::Value>("/playlists/x", &stop)
+            .await;
+        assert!(Stopped::of(&answer.unwrap_err()));
         let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
         assert!(accepted.is_err(), "no request may reach the account");
     }
