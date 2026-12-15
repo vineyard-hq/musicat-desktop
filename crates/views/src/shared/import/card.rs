@@ -10,8 +10,8 @@ use i18n::t;
 use music::import::{ListKind, SourceKind};
 use state::{Found, ImportFileFormat, ImportProblem, Musicat};
 use ui::{
-    ActiveTheme as _, Artwork, Button, ClippedText, InfoCard, Label, Notice, PinKind, Skeleton,
-    Spinner, Text,
+    ActiveTheme as _, Announced as _, Announcement, Artwork, Button, ClippedText, InfoCard, Label,
+    Notice, PinKind, Skeleton, Spinner, Text,
 };
 
 use crate::shared::format::relative_stamp;
@@ -225,10 +225,11 @@ impl RenderOnce for ImportCard {
             false => PinKind::Playlist.icon(),
         };
 
+        // The list found is announced as it appears in place of the reading line. The group
+        // holds it and the Clear button and names nothing itself, which would repeat it.
         let card = div()
             .id("import-preview")
             .role(Role::Group)
-            .aria_label(SharedString::from(spoken))
             .flex()
             .items_center()
             .gap(theme.metrics.pad)
@@ -241,7 +242,7 @@ impl RenderOnce for ImportCard {
                     .flex_none(),
             )
             .child(
-                div()
+                Announcement::new("import-preview-said", spoken)
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -336,8 +337,7 @@ impl RenderOnce for ImportCardLoading {
                 .child(
                     div()
                         .id("import-reading")
-                        .role(Role::Status)
-                        .aria_label(reading.clone())
+                        .announced(reading.clone(), false)
                         .flex()
                         .items_center()
                         .gap(theme.metrics.pad)
@@ -455,7 +455,7 @@ impl RenderOnce for ImportTrouble {
                 t!("playlist-import-local-only-hint"),
             ),
         };
-        let notice = Notice::new(title, message).spoken("import-trouble");
+        let notice = Notice::new(title, message).announced("import-trouble");
         let Some(clear) = self.clear else {
             return notice.into_any_element();
         };

@@ -17,6 +17,7 @@ pub(crate) struct ImportLine {
     given: Option<ImportProgress>,
     stop: bool,
     compact: bool,
+    quiet: bool,
 }
 
 impl ImportLine {
@@ -27,6 +28,7 @@ impl ImportLine {
             given: None,
             stop: false,
             compact: false,
+            quiet: false,
         }
     }
 
@@ -42,6 +44,14 @@ impl ImportLine {
     /// long form.
     pub fn compact(mut self) -> Self {
         self.compact = true;
+        self
+    }
+
+    /// Lets screen readers read the line without announcing it, for a stand-in the playlist's
+    /// own line soon replaces. Every line drawn is announced as it appears, so a stand-in that
+    /// announced as well would say the same stage twice.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
         self
     }
 
@@ -78,6 +88,7 @@ impl RenderOnce for ImportLine {
             given,
             stop,
             compact,
+            quiet,
         } = self;
         let imports = Musicat::global(cx).imports.clone();
         let Some(progress) = given.or_else(|| imports.read(cx).progress(&playlist)) else {
@@ -103,10 +114,12 @@ impl RenderOnce for ImportLine {
             // a narrow row cuts the line short with an ellipsis rather than wrapping it
             // A screen reader announces the line as it appears and whenever where the import
             // stands changes. The counts are read out with it but not announced, so a song added
-            // says nothing.
+            // says nothing. A line drawn anew, as the playlist's page opens, announces the stage
+            // it finds once more, which only a record of what was said could spare.
             .child(
                 Announcement::new("import-progress-said", stage.announced())
                     .when(stage.counts(), |said| said.detail(stage.text(false)))
+                    .when(quiet, Announcement::quiet)
                     .flex_1()
                     .min_w_0()
                     .truncate()
