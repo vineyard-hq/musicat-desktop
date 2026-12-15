@@ -83,7 +83,7 @@ impl Assets {
                 .await;
             match added {
                 Ok(()) => cx.update(|cx| cx.refresh_windows()),
-                Err(error) => log::error!("sonora: cannot load the late bundled fonts: {error:#}"),
+                Err(error) => log::error!("assets: cannot load the late bundled fonts: {error:#}"),
             }
         })
         .detach();

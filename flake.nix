@@ -262,8 +262,6 @@
                 runHook preInstall
 
                 install -Dm755 target/release/musicat "$out/bin/musicat"
-                # The old command name keeps working for scripts written before the rename.
-                ln -s musicat "$out/bin/sonora"
                 ${
                   if pkgs.stdenv.hostPlatform.isDarwin then
                     ''

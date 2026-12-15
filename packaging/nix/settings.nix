@@ -49,8 +49,7 @@ let
     paths = [ package ];
     nativeBuildInputs = [ pkgs.makeWrapper ];
     postBuild = ''
-      rm -f $out/bin/musicat $out/bin/sonora
-      ln -s musicat $out/bin/sonora
+      rm -f $out/bin/musicat
       makeWrapper ${lib.getExe package} $out/bin/musicat \
         ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--set ALSA_PLUGIN_DIR ${alsaPluginDir}"} \
         ${lib.optionalString (settings != { }) "--run ${lib.escapeShellArg merge}"}

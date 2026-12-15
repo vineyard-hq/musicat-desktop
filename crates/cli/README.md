@@ -1,8 +1,7 @@
 # cli
 
 Musicat's command line: control a running Musicat from a terminal or a script. 
-It is the same `musicat` binary the app starts from, so there is nothing else to install. The Nix
-package also installs `sonora` as an alias, so scripts written before the rename keep working.
+It is the same `musicat` binary the app starts from, so there is nothing else to install.
 
 ```sh
 musicat toggle
@@ -214,7 +213,7 @@ quits. With nothing reading its lines any more, as after `| head -1`, it ends at
 | 3 | Musicat is not running |
 
 A command never starts Musicat: with none running it exits with 3. The one exception is
-`sonora play <files>` with local files only, which starts Musicat with them as `sonora <files>`
+`musicat play <files>` with local files only, which starts Musicat with them as `musicat <files>`
 does. `play` with a link or a search, `add` and every other command still exit with 3.
 
 ### Completions
@@ -229,8 +228,8 @@ musicat completions fish > ~/.config/fish/completions/musicat.fish
 
 A command starts a second, short-lived `musicat` process. It reads the command line, sends the
 command to the running Musicat over the instance socket, prints the answer and exits. It never
-opens a window, a log file or a runtime, except for `sonora play <files>` with none running,
-which goes on as a plain `sonora <files>` launch.
+opens a window, a log file or a runtime, except for `musicat play <files>` with none running,
+which goes on as a plain `musicat <files>` launch.
 
 ```
 musicat next                                     running Musicat

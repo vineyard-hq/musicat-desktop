@@ -73,8 +73,8 @@ fn main() -> ExitCode {
         Ok(CommandType::Local(local)) => return cli::local(local),
         Ok(CommandType::Remote(request, format)) => match single::connect(request.streams()) {
             Ok(mut stream) => return cli::run(&mut stream, &request, format),
-            // `sonora play <files>` with no Musicat running starts one with the files, as
-            // `sonora <file>` does, and lets the terminal go.
+            // `musicat play <files>` with no Musicat running starts one with the files, as
+            // `musicat <file>` does, and lets the terminal go.
             Err(_) => match request.launches() {
                 Some(items) => {
                     console::detach();

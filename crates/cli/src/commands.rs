@@ -66,7 +66,7 @@ impl Request {
     }
 
     /// The files a fresh Musicat opens in place of this request when none runs, the way
-    /// `sonora <files>` does. Only `sonora play <files>` qualifies: a link, a search or `add`
+    /// `musicat <files>` does. Only `musicat play <files>` qualifies: a link, a search or `add`
     /// needs the running player's queue. A path that cannot be carried as text without loss
     /// does not qualify either, since the launch hands its items over as text.
     pub fn launches(&self) -> Option<Vec<String>> {

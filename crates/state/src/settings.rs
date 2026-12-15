@@ -85,21 +85,18 @@ impl<'de> Deserialize<'de> for DiscordBadge {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // an older boolean or a removed choice reads as the default rather than failing the load
         let saved = serde_json::Value::deserialize(deserializer)?;
-        Ok(match saved.as_str() {
-            Some("sonora") => Self::Musicat,
-            saved => saved.and_then(Self::from_id).unwrap_or_default(),
-        })
+        Ok(saved.as_str().and_then(Self::from_id).unwrap_or_default())
     }
 }
 
 /// What the Discord status calls itself. `Musicat` leaves Discord's own name, Musicat, and is also
-/// what the provider name since removed and the name from before the rename read as.
+/// what the provider name since removed reads as.
 /// `AlbumArtist` is who the album is credited to, and `ArtistTitle` shows as "Artist - Title".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscordName {
     #[default]
-    #[serde(alias = "sonora", alias = "provider")]
+    #[serde(alias = "provider")]
     Musicat,
     Music,
     Title,
@@ -4314,13 +4311,11 @@ mod tests {
     use ui::PinKind;
 
     #[test]
-    fn discord_choices_save_as_musicat_and_read_the_old_name() {
-        for saved in ["\"sonora\"", "\"musicat\""] {
-            let badge: DiscordBadge = serde_json::from_str(saved).unwrap();
-            assert_eq!(badge, DiscordBadge::Musicat);
-            let name: DiscordName = serde_json::from_str(saved).unwrap();
-            assert_eq!(name, DiscordName::Musicat);
-        }
+    fn discord_choices_save_as_musicat() {
+        let badge: DiscordBadge = serde_json::from_str("\"musicat\"").unwrap();
+        assert_eq!(badge, DiscordBadge::Musicat);
+        let name: DiscordName = serde_json::from_str("\"musicat\"").unwrap();
+        assert_eq!(name, DiscordName::Musicat);
         assert_eq!(
             serde_json::to_string(&DiscordBadge::Musicat).unwrap(),
             "\"musicat\""

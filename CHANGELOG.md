@@ -132,11 +132,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Spotify through Soloist plays on the output device picked in Settings → Sound instead of always on the system default, unless the device is set to play directly.
 - The What to install link on Linux sound and sign-in notices opens Musicat's Linux setup guide.
 - Settings → Appearance no longer links to Sonora's community themes page.
-- The executable and command line are now called `musicat`. The Nix package keeps `sonora` as an alias for now.
+- The executable and command line are now called `musicat`.
 - The log file is now `musicat.log`, and the macOS app is now `Musicat.app`.
-- Musicat's own links now start with `musicat://` and open Musicat on Windows too. Musicat still installs `sonora://` theme links handed to it, such as with `musicat <link>`.
+- Musicat's own links now start with `musicat://` and open Musicat on Windows too.
 - Linux media controls list the player as `musicat`, so `playerctl -p musicat` reaches it.
-- Set `MUSICAT_LOG` to change what the log records. `SONORA_LOG` still works.
+- Set `MUSICAT_LOG` to change what the log records.
 - On macOS, Musicat has its own app identity, so macOS may ask again for permissions you already granted.
 
 ### Fixed
@@ -154,7 +154,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Resetting the queue while a song plays again no longer counts it as a second play.
 - Restarting partway through a long playlist keeps the whole queue, and turning shuffle off afterwards returns to the playlist's own order.
 - Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
-- `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.
+- `musicat play <files>` starts Musicat with local files when it is not running, as `musicat <files>` does.
 - A local scan tells you when playlist or favorite songs point to music files that are missing.
 - SoundCloud asks again briefly when it is busy instead of failing at once.
 - Hide details on Discord now also keeps the title and artist out of the status name.

@@ -25,9 +25,8 @@ use ui::{Theme, ThemeKind, ThemeOverrides};
 include!(concat!(env!("OUT_DIR"), "/themes.rs"));
 
 const FORMAT_VERSION: u32 = 1;
-/// The schemes a link meant for Musicat itself uses: its own, and Sonora's, which theme links
-/// shared from Sonora's gallery still carry.
-const SCHEMES: [&str; 2] = ["musicat:", "sonora:"];
+/// The scheme a link meant for Musicat itself uses.
+const SCHEME: &str = "musicat:";
 /// What a theme link has after its scheme. The theme file or family follows as unpadded
 /// base64url.
 const THEME_PATH: &str = "//theme/";
@@ -328,7 +327,7 @@ pub fn is_own_link(text: &str) -> bool {
     after_scheme(text.trim()).is_some()
 }
 
-/// Reads the theme a `musicat://theme/` or `sonora://theme/` link carries. The link has to be short, its payload pure
+/// Reads the theme a `musicat://theme/` link carries. The link has to be short, its payload pure
 /// base64url, and the file inside has to pass the same checks as one in the themes folder. A
 /// name or author with control or direction characters is refused, since both are shown as
 /// they are.
@@ -766,11 +765,9 @@ fn write(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// What follows one of Musicat's schemes in `text`, case aside, or `None` for any other link.
+/// What follows Musicat's scheme in `text`, case aside, or `None` for any other link.
 fn after_scheme(text: &str) -> Option<&str> {
-    SCHEMES.into_iter().find_map(|scheme| {
-        text.get(..scheme.len())
-            .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
-            .map(|_| &text[scheme.len()..])
-    })
+    text.get(..SCHEME.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(SCHEME))
+        .map(|_| &text[SCHEME.len()..])
 }
