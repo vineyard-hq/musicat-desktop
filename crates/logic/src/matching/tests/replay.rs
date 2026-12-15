@@ -93,6 +93,9 @@ struct Scored {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Right,
+    /// A confident pick among the official videos a label accepts but does not prefer, counted
+    /// apart from a right pick.
+    RightVideo,
     /// A confident pick outside the acceptable set.
     Wrong,
     /// A proposal whose best candidate is acceptable.
@@ -111,6 +114,7 @@ struct Tally {
     entries: usize,
     answerable: usize,
     right: usize,
+    right_video: usize,
     wrong: usize,
     review_best: usize,
     review_other: usize,
@@ -187,6 +191,7 @@ impl Tally {
         self.requests.push(scored.requests);
         match scored.kind {
             Kind::Right => self.right += 1,
+            Kind::RightVideo => self.right_video += 1,
             Kind::Wrong => self.wrong += 1,
             Kind::ReviewBest => self.review_best += 1,
             Kind::ReviewOther => self.review_other += 1,
@@ -198,7 +203,7 @@ impl Tally {
     }
 
     fn confident(&self) -> usize {
-        self.right + self.wrong
+        self.right + self.right_video + self.wrong
     }
 
     fn review(&self) -> usize {
@@ -218,9 +223,10 @@ impl Tally {
 
     fn row(&self, name: &str) -> String {
         format!(
-            "{name:<16}{:>5}{:>6}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>6}{:>6}{:>6}{:>6.2}{:>5}",
+            "{name:<16}{:>5}{:>6}{:>6}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>6}{:>6}{:>6}{:>6.2}{:>5}",
             self.entries,
             self.wrong,
+            self.right_video,
             percent(self.wrong, self.entries),
             percent(self.wrong, self.confident()),
             percent(self.right, self.answerable),
@@ -295,6 +301,11 @@ const CEILINGS: &[(&str, usize)] = &[
     ("overall", 0),
 ];
 
+/// The fewest confident and right picks over the whole dataset with the default policy, per
+/// category and overall, as measured with `MATCHER` 3. A change that lowers any of them slides
+/// matching toward review or no match.
+const FLOORS: &[(&str, usize)] = &[];
+
 #[test]
 fn replay() {
     let bench = Bench::load();
@@ -302,7 +313,28 @@ fn replay() {
     let part = Part::from_env();
     let (scored, unrecorded) = bench.run(&strategy);
     println!("{}", bench.report(&scored, part, &unrecorded));
+    // a request without an answer defers its recording, which would pass every ceiling unseen
+    assert!(
+        unrecorded.is_empty(),
+        "{} requests have no recorded answer, such as {:?}",
+        unrecorded.len(),
+        unrecorded.first()
+    );
     let all = bench.tallies(&scored, Part::All);
+    assert_eq!(all["overall"].deferred, 0, "recordings were deferred");
+    for &(group, floor) in FLOORS {
+        let right = all.get(group).map_or(0, |tally| tally.right);
+        assert!(
+            right >= floor,
+            "{group}: {right} confident and right picks, fewer than the {floor} measured"
+        );
+    }
+    for group in all.keys() {
+        assert!(
+            FLOORS.is_empty() || FLOORS.iter().any(|(name, _)| name == group),
+            "{group} has no floor"
+        );
+    }
     for group in all.keys() {
         assert!(
             CEILINGS.iter().any(|(name, _)| name == group),
@@ -324,10 +356,11 @@ fn strategies() {
     let bench = Bench::load();
     let part = Part::from_env();
     let mut out = format!(
-        "strategy comparison, {}\n{:<26}{:>6}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}\n",
+        "strategy comparison, {}\n{:<26}{:>6}{:>6}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}\n",
         part.name(),
         "strategy",
         "wrong",
+        "video",
         "wrong%",
         "auto%",
         "review",
@@ -350,9 +383,10 @@ fn strategies() {
         let all = &tallies["overall"];
         let _ = writeln!(
             out,
-            "{:<26}{:>6}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7.2}{:>7}",
+            "{:<26}{:>6}{:>6}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7.2}{:>7}",
             strategy.name,
             all.wrong,
+            all.right_video,
             percent(all.wrong, all.entries),
             percent(all.right, all.answerable),
             percent(all.review(), all.entries),
@@ -565,10 +599,11 @@ impl Bench {
         );
         let _ = writeln!(
             out,
-            "{:<16}{:>5}{:>6}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>6}{:>6}{:>6}{:>6}{:>5}",
+            "{:<16}{:>5}{:>6}{:>6}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>6}{:>6}{:>6}{:>6}{:>5}",
             "category",
             "n",
             "wrong",
+            "video",
             "w/all",
             "w/conf",
             "auto",
@@ -602,8 +637,10 @@ impl Bench {
         let _ = writeln!(out, "\nlast request per recording: {reached:?}");
         let _ = writeln!(
             out,
-            "columns: wrong = confident outside the acceptable set; w/all and w/conf divide it by \
-             all entries and by confident results; auto = confident and acceptable over entries \
+            "columns: wrong = confident outside the acceptable set; video = confident on an \
+             official video the label accepts but does not prefer, counted neither right nor \
+             wrong; w/all and w/conf divide wrong by all entries and by confident results; auto = \
+             confident and preferred over entries \
              with an answer; review = ambiguous over all; r.best and r.alt = share of reviews \
              whose best, or only an alternative, is acceptable; unres = no match over all; u.abs \
              = share of no-matches that are labelled absent; abs and miss count them; defer = \
@@ -624,27 +661,31 @@ impl Bench {
 
 /// How a verdict scores against its label.
 fn kind(verdict: &Verdict, label: &Label) -> Kind {
-    let right = |candidate: &Candidate| {
+    let named = |candidate: &Candidate, videos: bool| {
         let Some(id) = &candidate.track.id else {
             return false;
         };
         match id.service() {
-            Some(SOUNDCLOUD) => id
-                .inside()
-                .is_some_and(|own| label.soundcloud.iter().any(|ok| own == *ok.as_str())),
-            _ => label
-                .acceptable
-                .iter()
-                .chain(&label.video)
-                .any(|ok| id == ok.as_str()),
+            Some(SOUNDCLOUD) => {
+                !videos
+                    && id
+                        .inside()
+                        .is_some_and(|own| label.soundcloud.iter().any(|ok| own == *ok.as_str()))
+            }
+            _ => match videos {
+                true => label.video.iter().any(|ok| id == ok.as_str()),
+                false => label.acceptable.iter().any(|ok| id == ok.as_str()),
+            },
         }
     };
+    let right = |candidate: &Candidate| named(candidate, false) || named(candidate, true);
     let outcome = match verdict {
         Verdict::Decided(outcome) => outcome,
         Verdict::Deferred(_) => return Kind::Deferred,
     };
     match &**outcome {
-        Outcome::Confident { pick } if right(pick) => Kind::Right,
+        Outcome::Confident { pick } if named(pick, false) => Kind::Right,
+        Outcome::Confident { pick } if named(pick, true) => Kind::RightVideo,
         Outcome::Confident { .. } => Kind::Wrong,
         Outcome::Ambiguous { best, .. } if right(best) => Kind::ReviewBest,
         Outcome::Ambiguous { others, .. } if others.iter().any(right) => Kind::ReviewOther,
