@@ -849,6 +849,12 @@ struct Appearance {
     font_size: f32,
     transparent: bool,
     transparency: f32,
+    /// The image laid behind the whole window, by its path. None leaves the window plain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background_image: Option<PathBuf>,
+    /// How see-through the window is over `background_image`. It is kept apart from
+    /// `transparency`, so taking the image away leaves the window as it was before.
+    background_image_transparency: f32,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     server_side_decorations: bool,
     /// The window's own corner rounding, independent of `rounding` (the UI element radius).
@@ -1366,6 +1372,8 @@ impl Default for Appearance {
             font_size: DEFAULT_FONT_SIZE,
             transparent: false,
             transparency: ui::BACKDROP_TRANSPARENCY,
+            background_image: None,
+            background_image_transparency: ui::WALLPAPER_TRANSPARENCY,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             server_side_decorations: true,
             #[cfg(target_os = "windows")]
@@ -1416,6 +1424,8 @@ pub struct AppSettings {
     disk: Arc<Mutex<Disk>>,
     /// The sequence number the next settings write gets.
     sequence: u64,
+    /// Advances on a new image selection, including when a later selection restores an old path.
+    background_revision: u64,
     /// The UI thread's copy of [`Disk::reloads`], read when a write is staged.
     reloads: u64,
     /// The line of the error while `settings.toml` does not read.
@@ -1524,6 +1534,7 @@ impl AppSettings {
                 reloads: 0,
             })),
             sequence: 0,
+            background_revision: 0,
             reloads: 0,
             broken,
             unmoved,
@@ -2183,15 +2194,44 @@ impl AppSettings {
             .clamp(ui::MIN_FONT, ui::MAX_FONT)
     }
 
+    /// Whether the window's fills are thinned to show what is behind them: the background
+    /// image when there is one, the desktop otherwise.
     pub fn transparent(&self) -> bool {
-        self.values.appearance.transparent
+        match self.background_image() {
+            Some(_) => self.transparency() > 0.,
+            None => self.values.appearance.transparent,
+        }
     }
 
+    /// How see-through the window is over the background image when there is one, and over
+    /// the desktop otherwise.
     pub fn transparency(&self) -> f32 {
-        self.values
-            .appearance
-            .transparency
-            .clamp(0., ui::MAX_TRANSPARENCY)
+        let appearance = &self.values.appearance;
+        match appearance.background_image {
+            Some(_) => appearance.background_image_transparency,
+            None => appearance.transparency,
+        }
+        .clamp(0., ui::MAX_TRANSPARENCY)
+    }
+
+    /// The image laid behind the whole window, when the listener chose one.
+    pub fn background_image(&self) -> Option<&Path> {
+        self.values.appearance.background_image.as_deref()
+    }
+
+    /// Identifies which selection a decoded background belongs to, without copying its path.
+    pub fn background_revision(&self) -> u64 {
+        self.background_revision
+    }
+
+    /// Captures the image and the last settings reload so a slow file picker cannot replace
+    /// a newer choice, even when two edits have brought the same path back.
+    pub fn background_selection(&self) -> (u64, u64, Option<PathBuf>) {
+        (
+            self.reloads,
+            self.background_revision,
+            self.values.appearance.background_image.clone(),
+        )
     }
 
     /// Combines the selected theme file with overrides from `settings.toml`.
@@ -3279,13 +3319,41 @@ impl AppSettings {
         self.set_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
+    /// Makes the window see-through to the desktop or opaque. A window with a background
+    /// image shows that instead, at its own transparency, so this waits until the image goes.
     pub fn set_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
-        self.values.appearance.transparent = transparent;
+        if self.background_image().is_none() {
+            self.values.appearance.transparent = transparent;
+        }
         self.schedule_save(cx);
     }
 
+    /// Sets how see-through the window is over what `transparency` reads: the background
+    /// image when there is one, the desktop otherwise.
     pub fn set_transparency(&mut self, transparency: f32, cx: &mut Context<Self>) {
-        self.values.appearance.transparency = transparency.clamp(0., ui::MAX_TRANSPARENCY);
+        let transparency = transparency.clamp(0., ui::MAX_TRANSPARENCY);
+        let appearance = &mut self.values.appearance;
+        match appearance.background_image {
+            Some(_) => appearance.background_image_transparency = transparency,
+            None => appearance.transparency = transparency,
+        }
+        self.schedule_save(cx);
+    }
+
+    /// Lays `image` behind the whole window, or takes the image away with none. A window that
+    /// had no image starts at `ui::WALLPAPER_TRANSPARENCY`, wherever the slider was left the last
+    /// time one was shown. Swapping one image for another keeps the slider where it is.
+    pub fn set_background_image(&mut self, image: Option<PathBuf>, cx: &mut Context<Self>) {
+        // An unrepresentable path would also prevent unrelated preferences from saving.
+        if image.as_ref().is_some_and(|path| path.to_str().is_none()) {
+            return;
+        }
+        let appearance = &mut self.values.appearance;
+        if image.is_some() && appearance.background_image.is_none() {
+            appearance.background_image_transparency = ui::WALLPAPER_TRANSPARENCY;
+        }
+        self.background_revision += 1;
+        appearance.background_image = image;
         self.schedule_save(cx);
     }
 
@@ -3670,6 +3738,9 @@ impl AppSettings {
         };
 
         log::info!("settings: reloaded {}", self.path.display());
+        if self.values.appearance.background_image != values.appearance.background_image {
+            self.background_revision += 1;
+        }
         let previous = std::mem::replace(&mut self.values, values);
         disk.bytes = Some(bytes);
         self.took_up_change(&mut disk);
@@ -4967,6 +5038,141 @@ server_side_decorations = true
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let after = AppSettings::load_from(path, store);
         assert_eq!(after.page_width(), PageWidth::Wide);
+    }
+
+    /// Settings loaded from an empty folder, as on a first launch, in whichever file they keep.
+    fn first_launch(root: &tempfile::TempDir) -> AppSettings {
+        let path = root.path().join(settings_path().file_name().unwrap());
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        AppSettings::load_from(path, store)
+    }
+
+    #[test]
+    fn a_pick_in_progress_expires_when_settings_reload_or_the_image_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = first_launch(&root);
+        let started = settings.background_selection();
+        settings.values.appearance.background_image = Some(PathBuf::from("new.png"));
+        assert_ne!(started, settings.background_selection());
+        let next = settings.background_selection();
+        settings.values.appearance.background_image = None;
+        assert_ne!(next, settings.background_selection());
+        let disk = settings.disk.clone();
+        settings.took_up_change(&mut lock(&disk));
+        assert_ne!(started, settings.background_selection());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[gpui::test]
+    fn an_unrepresentable_background_path_does_not_block_later_saves(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStrExt as _;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"sky\xff.png"))
+        };
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt as _;
+            PathBuf::from(std::ffi::OsString::from_wide(&[0xd800]))
+        };
+        assert!(invalid.to_str().is_none());
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        let gapless = settings.update(cx, |settings, cx| {
+            settings.set_background_image(Some(PathBuf::from("prior.png")), cx);
+            settings.set_background_image(Some(invalid), cx);
+            assert_eq!(settings.background_image(), Some(Path::new("prior.png")));
+            let next = !settings.gapless();
+            settings.set_gapless(next, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+            next
+        });
+        let restored = first_launch(&root);
+        assert_eq!(restored.background_image(), Some(Path::new("prior.png")));
+        assert_eq!(restored.gapless(), gapless);
+    }
+
+    #[gpui::test]
+    fn returning_to_the_same_background_requires_a_fresh_decode(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        settings.update(cx, |settings, cx| {
+            let a = PathBuf::from("a.png");
+            settings.set_background_image(Some(a.clone()), cx);
+            let first = settings.background_revision();
+            settings.set_background_image(Some(PathBuf::from("b.png")), cx);
+            settings.set_background_image(Some(a.clone()), cx);
+            assert_ne!(first, settings.background_revision());
+            let second = settings.background_revision();
+            settings.set_background_image(Some(a), cx);
+            assert_ne!(second, settings.background_revision());
+        });
+    }
+
+    #[gpui::test]
+    fn a_background_image_keeps_its_own_transparency_apart_from_the_desktops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        settings.update(cx, |settings, cx| {
+            settings.set_transparency(0.15, cx);
+            settings.set_background_image(Some(PathBuf::from("picture.png")), cx);
+            assert_eq!(settings.background_image(), Some(Path::new("picture.png")));
+            assert_eq!(settings.transparency(), ui::WALLPAPER_TRANSPARENCY);
+            settings.set_transparency(0.4, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+        });
+
+        // A fresh launch reads back what the save wrote.
+        let backed = first_launch(&root);
+        assert_eq!(backed.background_image(), Some(Path::new("picture.png")));
+        assert!(backed.transparent());
+        assert_eq!(backed.transparency(), 0.4);
+
+        settings.update(cx, |settings, cx| {
+            settings.set_background_image(None, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+        });
+        let plain = first_launch(&root);
+        assert_eq!(plain.background_image(), None);
+        assert!(!plain.transparent());
+        assert_eq!(plain.transparency(), 0.15);
+    }
+
+    #[test]
+    fn a_fully_opaque_background_image_leaves_the_window_fills_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = first_launch(&root);
+        let appearance = &mut settings.values.appearance;
+        appearance.transparent = true;
+        appearance.background_image = Some(PathBuf::from("picture.gif"));
+        appearance.background_image_transparency = 0.2;
+        assert_eq!(settings.background_image(), Some(Path::new("picture.gif")));
+        assert!(settings.transparent());
+
+        settings.values.appearance.background_image_transparency = 0.;
+        assert!(!settings.transparent());
+    }
+
+    #[test]
+    fn settings_without_a_background_image_do_not_save_one() {
+        let values: Values = serde_json::from_str("{}").unwrap();
+        assert_eq!(values.appearance.background_image, None);
+        assert_eq!(
+            values.appearance.background_image_transparency,
+            ui::WALLPAPER_TRANSPARENCY
+        );
+        let saved = serde_json::to_value(&values).unwrap();
+        assert!(saved["appearance"].get("background_image").is_none());
     }
 
     #[test]

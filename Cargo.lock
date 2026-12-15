@@ -8365,6 +8365,7 @@ dependencies = [
  "ashpd",
  "fast_image_resize",
  "futures",
+ "gif",
  "gpui",
  "gpui_platform",
  "i18n",
@@ -8633,6 +8634,7 @@ dependencies = [
  "icons",
  "input",
  "jiff",
+ "libc",
  "log",
  "logic",
  "lyrics",
@@ -8641,8 +8643,10 @@ dependencies = [
  "router",
  "scrobble",
  "state",
+ "tempfile",
  "ui",
  "unicode-bidi",
+ "windows 0.62.2",
 ]
 
 [[package]]

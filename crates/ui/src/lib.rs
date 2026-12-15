@@ -69,6 +69,7 @@ mod vacancy;
 mod veil;
 mod view;
 mod visualizer;
+mod wallpaper;
 mod waves;
 mod window_drag;
 
@@ -172,5 +173,6 @@ pub use vacancy::Vacancy;
 pub use veil::{VeilEdge, VeilRamp, effects, veil};
 pub use view::Mode;
 pub use visualizer::{Levels, Visualizer, VisualizerStyle};
+pub use wallpaper::{Backed, WALLPAPER_TRANSPARENCY, wallpaper};
 pub use waves::Waves;
 pub use window_drag::{CaptionButtons, WindowDrag};
