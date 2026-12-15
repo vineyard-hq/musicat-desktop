@@ -210,6 +210,12 @@ pub(super) async fn preview(named: Named, reach: &Reach) -> Result<(SourceRef, P
                 link::Unfollowed::Unreachable => Problem::Offline,
                 link::Unfollowed::Dead => Problem::LinkDead,
             })?;
+            // a page refused for now or cut off on the way may name the list further on, so the
+            // link is tried again later rather than called dead
+            let missing = match followed.whole {
+                true => Problem::LinkDead,
+                false => Problem::Offline,
+            };
             let named = std::iter::once(followed.address.as_str())
                 .chain(link::addresses(&followed.page))
                 .filter_map(link::address)
@@ -217,7 +223,7 @@ pub(super) async fn preview(named: Named, reach: &Reach) -> Result<(SourceRef, P
                     Some(Recognised::Ref(named)) => Some(named),
                     _ => None,
                 })
-                .ok_or(Problem::LinkDead)?;
+                .ok_or(missing)?;
             let card = source.preview(&named).await.map_err(problem)?;
             Ok((named, card))
         }

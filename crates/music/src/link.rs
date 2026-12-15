@@ -89,6 +89,10 @@ impl Linked {
 pub struct Followed {
     pub address: String,
     pub page: String,
+    /// Whether the page came whole: the host refused it for now, with a server error or a
+    /// throttle, or its body broke off before its end or the most that is read. A page that did not
+    /// come whole says nothing about whether the link leads anywhere.
+    pub whole: bool,
 }
 
 /// Why a short link could not be followed.
@@ -208,16 +212,27 @@ pub async fn follow_to(link: &str) -> Result<Followed, Unfollowed> {
         }
     })?;
     let address = response.url().to_string();
+    let status = response.status();
+    let mut whole = !status.is_server_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS;
     let mut page = Vec::new();
     while page.len() < PAGE_LIMIT {
         match response.chunk().await {
             Ok(Some(chunk)) => page.extend_from_slice(&chunk),
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(error) => {
+                log::warn!(
+                    "links: a short link's page broke off: {}",
+                    error.without_url()
+                );
+                whole = false;
+                break;
+            }
         }
     }
     Ok(Followed {
         address,
         page: String::from_utf8_lossy(&page).into_owned(),
+        whole,
     })
 }
 
