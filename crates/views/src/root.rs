@@ -13,7 +13,7 @@ use input::{
 use music::TrackId;
 use music::features::Playcounts;
 use router::{
-    Destination, LibraryTab, NavigationEvent, SettingsPage, Visit, back, forward, navigate,
+    Destination, LibraryTab, NavigationEvent, SettingsPage, Spot, Visit, back, forward, navigate,
 };
 use state::{
     ArtistDetail, BrowsePage, Detail, FolderShuffle, GenreDetails, Genres, HistoryState, Home, Io,
@@ -222,6 +222,10 @@ pub struct Root {
     /// this rather than an offset the page could not reach yet, so the restore picks up again
     /// once the page comes back.
     restore_target: Option<RestoreTarget>,
+    /// The visit the workspace page on show was last shown for. A move that brings the same
+    /// page back for this visit picks a restore back up, and one for another visit puts the page
+    /// exactly where that visit left it.
+    page_visit: Option<Visit>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
     /// How much of the fullscreen player its opening still hides, springing from 1 as it opens
@@ -302,13 +306,13 @@ impl Root {
             if let Some(left) = *left
                 && !this.covered()
             {
-                let offset = this.leaving_offset(left, cx);
-                navigation.update(cx, |navigation, _| navigation.leave(left, offset));
+                let spot = this.leaving_spot(left, cx);
+                navigation.update(cx, |navigation, _| navigation.leave(left, spot));
             }
             // the screen left takes its links with it, and no link hears the pointer leave
             state::Ahead::global(cx).update(cx, |ahead, _| ahead.release());
             let scroll = match scroll {
-                Some(at) => Scroll::At(*at),
+                Some(spot) => Scroll::At(*spot),
                 None => Scroll::Top,
             };
             this.transition_to(destination.clone(), scroll, cx);
@@ -477,6 +481,7 @@ impl Root {
             navigation_transition: None,
             restoring: None,
             restore_target: None,
+            page_visit: None,
             shell_entrance: None,
             shell_zoom: None,
             shell_leave: None,
@@ -1273,18 +1278,21 @@ impl Root {
     fn restore_page_scroll(&mut self, page: &Destination, at: Pixels, cx: &mut Context<Self>) {
         self.restoring = None;
         self.restore_target = None;
-        if at <= Pixels::ZERO {
-            return;
-        }
         let Some((bar, view)) = self.page_bar(page, cx) else {
             return;
         };
+        if at <= Pixels::ZERO {
+            bar.update(cx, |bar, _| bar.place(Pixels::ZERO));
+            App::notify(cx, view);
+            return;
+        }
         bar.update(cx, |bar, _| bar.place(-at));
         let nudges = bar.read(cx).nudges();
         let visit = router::trail(cx).read(cx).visit();
         self.restore_target = Some(RestoreTarget {
             visit,
             bar: bar.entity_id(),
+            nudges,
             at,
         });
         let page = page.clone();
@@ -1339,17 +1347,25 @@ impl Root {
         }));
     }
 
-    /// Picks a restore back up on `page` when it comes back into view without a new visit, as
-    /// when Back closes the fullscreen player or settings over it, and it stands short of `at`.
-    fn resume_page_scroll(&mut self, page: &Destination, scroll: Scroll, cx: &mut Context<Self>) {
-        let Scroll::At(at) = scroll else {
+    /// Puts `page`, which stayed beneath the move, where the visit now on show left it. Back
+    /// out of the fullscreen player or settings to the visit the page was shown for picks a
+    /// restore back up, if the page stands short of its offset. Any other visit of the same page
+    /// takes it exactly to that visit's offset, up or down.
+    fn come_back(&mut self, page: &Destination, scroll: Scroll, cx: &mut Context<Self>) {
+        let visit = router::trail(cx).read(cx).visit();
+        let same = self.page_visit.replace(visit) == Some(visit);
+        let Scroll::At(spot) = scroll else {
             return;
         };
-        let short = self
-            .page_bar(page, cx)
-            .is_some_and(|(bar, _)| bar.read(cx).offset() < at - RESTORE_SLACK);
-        if short {
-            self.restore_page_scroll(page, at, cx);
+        let Some((bar, _)) = self.page_bar(page, cx) else {
+            return;
+        };
+        if !fits(spot, &bar) {
+            return;
+        }
+        let short = bar.read(cx).offset() < spot.offset - RESTORE_SLACK;
+        if !same || short {
+            self.restore_page_scroll(page, spot.offset, cx);
         }
     }
 
@@ -1359,22 +1375,33 @@ impl Root {
         self.view == RootView::Fullscreen || self.screens.settings_open
     }
 
-    /// How far down to save the page of `left` as. A page still being restored for that visit,
-    /// through the scrollbar it still shows, saves where it is going rather than where it got.
-    fn leaving_offset(&self, left: Visit, cx: &App) -> Pixels {
-        let shown = self
+    /// Where to save the page of `left` as. A page still being restored for that visit, through
+    /// the scrollbar it still shows and untouched by the reader, saves where it is going rather
+    /// than where it got. Once the reader scrolls it, it saves where they left it.
+    fn leaving_spot(&self, left: Visit, cx: &App) -> Spot {
+        let Some((bar, _)) = self
             .screens
             .beneath
             .as_ref()
-            .and_then(|page| self.page_bar(page, cx));
-        match (self.restore_target, shown) {
-            (Some(target), Some((bar, _)))
-                if target.visit == left && target.bar == bar.entity_id() =>
+            .and_then(|page| self.page_bar(page, cx))
+        else {
+            return Spot::default();
+        };
+        let shown = bar.read(cx);
+        let offset = match self.restore_target {
+            Some(target)
+                if target.visit == left
+                    && target.bar == bar.entity_id()
+                    && target.nudges == shown.nudges()
+                    && !shown.gliding() =>
             {
                 target.at
             }
-            (_, Some((bar, _))) => bar.read(cx).offset(),
-            (_, None) => Pixels::ZERO,
+            _ => shown.offset(),
+        };
+        Spot {
+            offset,
+            scroller: Some(bar.entity_id()),
         }
     }
 
@@ -1517,7 +1544,7 @@ impl Root {
         if kept {
             // only settings closing bring the page back into view, with its own visit's offset
             if !settings {
-                self.resume_page_scroll(&page, scroll, cx);
+                self.come_back(&page, scroll, cx);
             }
             cx.notify();
             return shell;
@@ -1642,11 +1669,18 @@ impl Root {
         // a page the reader steps back or forward to is laid out first, so it opens where they
         // left it rather than at the top
         match (moved, scroll) {
-            (true, Scroll::At(at)) => self.restore_page_scroll(&page_shown, at, cx),
-            (true, _) => {}
-            // the fullscreen player closing brings the page beneath back into view
-            (false, scroll) if shell => self.resume_page_scroll(&page_shown, scroll, cx),
-            (false, _) => {}
+            (true, scroll) => {
+                // a history move straight into settings lays out a page of another visit
+                self.page_visit = (!settings).then(|| router::trail(cx).read(cx).visit());
+                if let Scroll::At(spot) = scroll
+                    && let Some((bar, _)) = self.page_bar(&page_shown, cx)
+                    && fits(spot, &bar)
+                {
+                    self.restore_page_scroll(&page_shown, spot.offset, cx);
+                }
+            }
+            (false, Scroll::Keep) => {}
+            (false, scroll) => self.come_back(&page_shown, scroll, cx),
         }
         cx.notify();
         true
@@ -1658,6 +1692,8 @@ impl Root {
 struct RestoreTarget {
     visit: Visit,
     bar: EntityId,
+    /// The reader's scroll count when the restore began, which moves once they take over.
+    nudges: u64,
     at: Pixels,
 }
 
@@ -1668,8 +1704,8 @@ enum Scroll {
     Keep,
     /// Starts at the top, as a fresh visit does.
     Top,
-    /// Returns to this far down, where the reader left it, as a step back or forward does.
-    At(Pixels),
+    /// Returns to where the reader left it, as a step back or forward does.
+    At(Spot),
 }
 
 const UI_FONT: &str = "Inter";
@@ -2321,6 +2357,13 @@ fn shows_welcome(state: &SessionState, on_identity: bool, signing_in: bool) -> b
         }
         SessionState::Authorizing(_) => signing_in || !on_identity,
     }
+}
+
+/// Whether `spot` was read from `bar`, so a page that shows another of its views, such as
+/// Search's results in place of its genre browser, is not put where the other one stood.
+fn fits(spot: Spot, bar: &Entity<Scrollbar>) -> bool {
+    spot.scroller
+        .is_none_or(|scroller| scroller == bar.entity_id())
 }
 
 #[cfg(test)]

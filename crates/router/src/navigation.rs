@@ -1,4 +1,4 @@
-use gpui::{Context, EventEmitter, Pixels};
+use gpui::{Context, EntityId, EventEmitter, Pixels};
 
 use crate::{Destination, SettingsPage};
 
@@ -10,7 +10,7 @@ pub enum NavigationEvent {
     /// of, or `None` when the move replaced it.
     Moved {
         destination: Destination,
-        scroll: Option<Pixels>,
+        scroll: Option<Spot>,
         left: Option<Visit>,
     },
 }
@@ -21,11 +21,21 @@ pub enum NavigationEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Visit(u64);
 
+/// Where a page stood when the reader left it: how far down, and the scroller that offset was
+/// read from. A page that scrolls one of several views, such as Search's genre browser or its
+/// results, is put back only while the same view shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spot {
+    pub offset: Pixels,
+    /// The scroller the offset belongs to, or `None` for a page never left.
+    pub scroller: Option<EntityId>,
+}
+
 /// One page in the history, and how far down it was scrolled when the reader left it.
 struct Entry {
     visit: Visit,
     destination: Destination,
-    scroll: Pixels,
+    scroll: Spot,
 }
 
 pub struct Navigation {
@@ -57,7 +67,7 @@ impl Navigation {
 
     /// Records how far down the page of `left` was scrolled when the reader left it, so a step
     /// back or forward to it puts it there again. An entry no longer in the trail is ignored.
-    pub fn leave(&mut self, left: Visit, scroll: Pixels) {
+    pub fn leave(&mut self, left: Visit, scroll: Spot) {
         if let Some(entry) = self.trail.iter_mut().find(|entry| entry.visit == left) {
             entry.scroll = scroll;
         }
@@ -202,7 +212,7 @@ impl Entry {
         Self {
             visit,
             destination,
-            scroll: Pixels::ZERO,
+            scroll: Spot::default(),
         }
     }
 }
@@ -257,10 +267,13 @@ mod tests {
                         left,
                     } = event;
                     let mut reader = heard.borrow_mut();
-                    reader.moves.push(*scroll);
+                    reader.moves.push(scroll.map(|spot| spot.offset));
                     if let Some(left) = *left {
-                        let offset = reader.offset();
-                        navigation.update(cx, |navigation, _| navigation.leave(left, offset));
+                        let spot = Spot {
+                            offset: reader.offset(),
+                            scroller: None,
+                        };
+                        navigation.update(cx, |navigation, _| navigation.leave(left, spot));
                     }
                     reader.shown = Some(destination.clone());
                 },
