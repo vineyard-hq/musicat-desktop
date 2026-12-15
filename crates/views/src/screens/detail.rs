@@ -14,8 +14,8 @@ use state::{
     Playback, Progress, Reorder, Shelf, Toasts,
 };
 use ui::{
-    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, Picker,
-    Popovers, Popup, SortAxis,
+    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, NextField,
+    Picker, Popovers, Popup, PreviousField, SortAxis,
 };
 use ui::{
     ColumnSpec, FilterChange, Listing as _, MIN_CONTENT, Pending, Pin, PinKind, Scrollbar,
@@ -23,7 +23,7 @@ use ui::{
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
-use crate::shared::import::ImportLine;
+use crate::shared::import::{ImportLine, PlaylistReview};
 use crate::shared::menus::Item;
 use crate::shared::trouble;
 
@@ -48,6 +48,9 @@ use crate::shared::tracks::{
 };
 
 const PINNED: [&str; 3] = ["cover", "title", "name"];
+/// The place of the Not added yet section among the page's children: after the stage, the
+/// countdown's slot and the table.
+const REVIEW_PLACE: usize = 3;
 
 enum Saveable {
     Album(Album),
@@ -224,7 +227,10 @@ impl DetailView {
                     .filter(|_| detail.read(cx).playlist().is_some())
                 {
                     let imports = Musicat::global(cx).imports.clone();
-                    imports.update(cx, |imports, cx| imports.revisit(id, cx));
+                    imports.update(cx, |imports, cx| {
+                        imports.revisit(id, cx);
+                        imports.review(id, cx);
+                    });
                 }
                 this.shown = shown;
                 this.moved = None;
@@ -297,8 +303,14 @@ impl DetailView {
             }
         })
         .detach();
-        cx.observe(&Musicat::global(cx).imports.clone(), |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&Musicat::global(cx).imports.clone(), |this, imports, cx| {
+            // the account's imports may come in after the page opened
+            if let Some(id) = this.review_playlist(cx) {
+                imports.update(cx, |imports, cx| imports.review(&id, cx));
+            }
+            cx.notify()
+        })
+        .detach();
         cx.subscribe(&downloads, |this, _, _: &DownloadsChanged, cx| {
             if this.table.narrowed(cx) {
                 this.rebuild(cx);
@@ -1032,10 +1044,21 @@ impl Render for DetailView {
             cx.defer(move |cx| detail.update(cx, |detail, cx| detail.reload_released_album(cx)));
         }
         let countdown = countdown.map(|left| countdown::pill("album-release-countdown", left, cx));
+        let review = self
+            .review_playlist(cx)
+            .filter(|id| PlaylistReview::shown(id, cx));
+        if let Some(id) = &review {
+            self.reveal(id, window, cx);
+        }
 
         div()
             .relative()
             .size_full()
+            .when(review.is_some(), |this| {
+                this.key_context(input::REVIEW_CONTEXT)
+                    .on_action(|_: &NextField, window, cx| window.focus_next(cx))
+                    .on_action(|_: &PreviousField, window, cx| window.focus_prev(cx))
+            })
             .child(
                 Page::new("detail-page", &self.scrollbar)
                     .hold()
@@ -1048,6 +1071,13 @@ impl Render for DetailView {
                         this.flex().px(inset).pb_6().child(pill)
                     }))
                     .table(&self.table)
+                    // the section keeps its place when it is away, so the children after the
+                    // table stay where they are
+                    .child(div().when_some(review, |this, id| {
+                        this.px(inset)
+                            .pt_10()
+                            .child(PlaylistReview::new("import-review", id))
+                    }))
                     .children(self.notices(cx))
                     .child(
                         div()
@@ -1066,6 +1096,40 @@ impl Render for DetailView {
 }
 
 impl DetailView {
+    /// The playlist whose import review the page shows, when it shows a playlist.
+    fn review_playlist(&self, cx: &App) -> Option<ItemId> {
+        let detail = self.detail.read(cx);
+        detail.playlist()?;
+        detail.id().cloned()
+    }
+
+    /// Brings the Not added yet section into view once it is laid out, when Review on an
+    /// import's toast asked for it.
+    fn reveal(&self, playlist: &ItemId, window: &mut Window, cx: &App) {
+        let imports = Musicat::global(cx).imports.clone();
+        if !imports.read(cx).revealing(playlist) {
+            return;
+        }
+        let bar = self.scrollbar.clone();
+        window.on_next_frame(move |window, cx| {
+            imports.update(cx, |imports, _| imports.revealed());
+            bar.update(cx, |bar, _| {
+                let scroll = bar.scroll().clone();
+                let (Some(first), Some(section)) = (
+                    scroll.bounds_for_item(0),
+                    scroll.bounds_for_item(REVIEW_PLACE),
+                ) else {
+                    return;
+                };
+                let reach = scroll.max_offset().y;
+                let goal = (section.origin.y - first.origin.y)
+                    .min(reach)
+                    .max(Pixels::ZERO);
+                bar.aim(-goal, window);
+            });
+        });
+    }
+
     /// The hero with its cover washed down to its colours behind it. The banner's room is kept
     /// while the header loads, so the skeleton stands where the hero will, and a header with no
     /// cover goes without.
