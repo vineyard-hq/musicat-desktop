@@ -2,7 +2,7 @@
 //! an action, the keys it has out of the box and where it listens. The user's choices are kept
 //! as a map from shortcut id to keystrokes, which [`bindings`] turns into key bindings.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{any::TypeId, collections::BTreeMap, rc::Rc};
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
 use ui::{DIALOG_CONTEXT, FORM_CONTEXT, INPUT_CONTEXT, MENU_CONTEXT, TABLE_CONTEXT};
@@ -18,6 +18,9 @@ use crate::{
 /// The modifiers that make a keystroke a command rather than typing. A key pressed without any
 /// of them would type into a field, so it only works away from text.
 const COMMAND_MODIFIERS: [&str; 6] = ["ctrl", "alt", "cmd", "super", "win", "fn"];
+
+/// A key that parses on every system, bound only to read which action a shortcut dispatches.
+const PROBE: &str = "f24";
 
 /// The system keystrokes are spelled for, which decides whether `secondary-` means ⌘ or Ctrl.
 const HOST: OperatingSystem = if cfg!(target_os = "macos") {
@@ -99,6 +102,13 @@ impl Shortcut {
             keys.extend(self.mac);
         }
         keys
+    }
+
+    /// The type of the action the shortcut dispatches, whatever keys it has, so a window can hold
+    /// the shortcut back as a whole.
+    pub fn action(&self, cx: &App) -> TypeId {
+        let binding = (self.bind)(PROBE, None, cx).expect("the probe key parses");
+        binding.action().as_any().type_id()
     }
 
     /// The keys the shortcut answers to now, the user's own when they chose any.
@@ -616,6 +626,24 @@ mod tests {
             shortcut("seek-forward").map(Shortcut::defaults),
             Some(vec!["right"])
         );
+    }
+
+    #[gpui::test]
+    fn every_shortcut_names_its_own_action(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut seen = std::collections::HashSet::new();
+            for shortcut in shortcuts() {
+                assert!(
+                    seen.insert(shortcut.action(cx)),
+                    "{} shares an action",
+                    shortcut.id
+                );
+            }
+            assert_eq!(
+                shortcut("refresh").map(|shortcut| shortcut.action(cx)),
+                Some(TypeId::of::<Refresh>())
+            );
+        });
     }
 
     #[test]
