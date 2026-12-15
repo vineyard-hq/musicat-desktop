@@ -1,0 +1,468 @@
+//! Apple Music playlists, albums and songs, read as an anonymous visitor of its web player.
+//!
+//! The public page of a list names the web player's script, which carries the anonymous token
+//! the web player calls Apple's catalog with. Through that catalog a list is read to its end
+//! with ISRCs. When the catalog cannot be used, the page itself still lists its rows and their
+//! number, and the read says when that is not the whole list.
+
+mod parse;
+
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use music::import::{
+    ListKind, Preview, Recognised, RetrieveError, Retrieved, Shortfall, Source, SourceKind,
+    SourceRecording, SourceRef,
+};
+use music::link;
+use reqwest::{StatusCode, Url};
+
+use crate::http::Http;
+use crate::read;
+use parse::{Catalog, Resource};
+
+const SITE: &str = "https://music.apple.com";
+const CATALOG: &str = "https://amp-api.music.apple.com";
+/// What every catalog request adds so each song comes with its artists by name.
+const WITH_ARTISTS: &str = "include[songs]=artists&fields[artists]=name";
+/// The storefront read when a link names none.
+const STOREFRONT: &str = "us";
+/// Requests start at least this far apart.
+const GAP: Duration = Duration::from_millis(250);
+/// A token this close to running out is read again.
+const TOKEN_MARGIN: u64 = 600;
+/// Hosts whose links name Apple Music lists.
+const HOSTS: [&str; 4] = [
+    "music.apple.com",
+    "geo.music.apple.com",
+    "embed.music.apple.com",
+    "itunes.apple.com",
+];
+
+/// Reads Apple Music as an anonymous web-player visitor.
+pub struct AppleMusic {
+    http: Http,
+    /// The catalog token read from the web player's script, with when it runs out.
+    token: Mutex<Option<(String, u64)>>,
+}
+
+impl AppleMusic {
+    /// Sends every request through `client`, four a second at most.
+    pub fn new(client: reqwest::Client) -> Self {
+        Self::paced(client, GAP)
+    }
+
+    /// Like [`AppleMusic::new`], with requests at least `gap` apart, for checks that must go slower.
+    pub fn paced(client: reqwest::Client, gap: Duration) -> Self {
+        Self {
+            http: Http::new(client, gap.max(GAP)),
+            token: Mutex::new(None),
+        }
+    }
+
+    /// The public page of `source`, as the text of its HTML.
+    async fn html(&self, source: &SourceRef) -> Result<String, RetrieveError> {
+        let url = format!(
+            "{SITE}/{}/{}/{}",
+            storefront(source),
+            kind(source.list),
+            source.id
+        );
+        let answer = self.http.get(&url, &[]).await?;
+        match answer.status {
+            StatusCode::NOT_FOUND | StatusCode::GONE => Err(RetrieveError::NotFound),
+            status if !status.is_success() => Err(RetrieveError::Offline),
+            _ => Ok(answer.body),
+        }
+    }
+
+    /// The catalog token, read from the web player's `script` unless a fresh one is known.
+    async fn token(&self, script: Option<&str>) -> Result<String, RetrieveError> {
+        let now = now();
+        if let Some((token, expires)) = self.token.lock().ok().and_then(|known| known.clone())
+            && expires > now + TOKEN_MARGIN
+        {
+            return Ok(token);
+        }
+        let script = script.ok_or(RetrieveError::Changed)?;
+        let answer = self.http.get(script, &[]).await?;
+        if !answer.status.is_success() {
+            return Err(RetrieveError::Changed);
+        }
+        let (token, expires) = parse::token(&answer.body, now).ok_or_else(|| {
+            log::warn!("import: no apple music token in the web player's script");
+            RetrieveError::Changed
+        })?;
+        if let Ok(mut known) = self.token.lock() {
+            *known = Some((token.clone(), expires));
+        }
+        Ok(token)
+    }
+
+    fn forget_token(&self) {
+        if let Ok(mut known) = self.token.lock() {
+            *known = None;
+        }
+    }
+
+    /// One catalog request for `path`, which starts with `/v1/`.
+    async fn catalog(&self, path: &str, token: &str) -> Result<Catalog, RetrieveError> {
+        let bearer = format!("Bearer {token}");
+        let headers = [("Authorization", bearer.as_str()), ("Origin", SITE)];
+        let answer = self.http.get(&format!("{CATALOG}{path}"), &headers).await?;
+        match answer.status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(RetrieveError::Changed),
+            status if status.is_server_error() => Err(RetrieveError::Offline),
+            _ => parse::catalog(&answer.body),
+        }
+    }
+
+    /// Reads the whole of `source` through the catalog, following each page's `next` until a
+    /// page names none. An error comes back with the songs read before it.
+    async fn full(
+        &self,
+        source: &SourceRef,
+        token: &str,
+    ) -> Result<(Resource, Vec<SourceRecording>), (Vec<SourceRecording>, RetrieveError)> {
+        let store = storefront(source);
+        let path = match source.list {
+            ListKind::Album => format!(
+                "/v1/catalog/{store}/albums/{}?include=tracks&{WITH_ARTISTS}",
+                source.id
+            ),
+            ListKind::Track => format!(
+                "/v1/catalog/{store}/songs/{}?include=artists&fields[artists]=name",
+                source.id
+            ),
+            _ => format!(
+                "/v1/catalog/{store}/playlists/{}?extend=trackCount&include=tracks&{WITH_ARTISTS}",
+                source.id
+            ),
+        };
+        let mut head = self
+            .catalog(&path, token)
+            .await
+            .map_err(|error| (Vec::new(), error))?
+            .data
+            .into_iter()
+            .next()
+            .ok_or((Vec::new(), RetrieveError::NotFound))?;
+        if source.list == ListKind::Track {
+            let song = parse::song(&head);
+            return Ok((head, vec![song]));
+        }
+        let tracks = head
+            .relationships
+            .tracks
+            .take()
+            .ok_or((Vec::new(), RetrieveError::Changed))?;
+        let mut rows: Vec<SourceRecording> = tracks.data.iter().map(parse::song).collect();
+        let mut next = tracks.next;
+        while let Some(path) = next.take() {
+            if rows.len() >= read::MAX_SONGS {
+                break;
+            }
+            let join = match path.contains('?') {
+                true => '&',
+                false => '?',
+            };
+            let page = match self
+                .catalog(&format!("{path}{join}{WITH_ARTISTS}"), token)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => return Err((rows, error)),
+            };
+            if page.data.is_empty() && page.next.is_some() {
+                return Err((rows, RetrieveError::Changed));
+            }
+            rows.extend(page.data.iter().map(parse::song));
+            next = page.next;
+        }
+        Ok((head, rows))
+    }
+
+    async fn read(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+        let html = self.html(source).await?;
+        let script = parse::script(&html);
+        // a song's page lists no rows, so only a list's page stands in when the catalog fails
+        let page = match source.list {
+            ListKind::Track => None,
+            _ => parse::page(&html)
+                .inspect_err(|error| log::warn!("import: apple music page unread: {error}"))
+                .ok(),
+        };
+        let token = self.token(script.as_deref()).await;
+        let mut full = match &token {
+            Ok(token) => Some(self.full(source, token).await),
+            Err(error) => {
+                log::warn!("import: no apple music catalog token: {error}");
+                None
+            }
+        };
+        if let Some(Err((rows, RetrieveError::Changed))) = &full
+            && rows.is_empty()
+        {
+            // the token may have been withdrawn before it ran out, so it is read once more
+            self.forget_token();
+            if let Ok(token) = self.token(script.as_deref()).await {
+                full = Some(self.full(source, &token).await);
+            }
+        }
+        let expected_from_page = page.as_ref().and_then(|page| page.total);
+        match (full, page) {
+            (Some(Ok((head, rows))), page) => {
+                let attributes = head.attributes;
+                let expected = match source.list {
+                    ListKind::Track => Some(1),
+                    _ => attributes.track_count.or(expected_from_page),
+                };
+                let name = attributes
+                    .name
+                    .or_else(|| page.as_ref().map(|page| page.name.clone()))
+                    .unwrap_or_default();
+                Ok(retrieved(
+                    name,
+                    attributes.curator_name.or(attributes.artist_name),
+                    page.and_then(|page| page.artwork),
+                    expected,
+                    rows,
+                    Shortfall::SourceLimit,
+                ))
+            }
+            (Some(Err((_, error))), None) => Err(error),
+            (None, None) => Err(token.err().unwrap_or(RetrieveError::Changed)),
+            (full, Some(page)) => {
+                let (read, why) = match full {
+                    Some(Err((rows, error))) => (rows, shortfall(error)),
+                    _ => (Vec::new(), Shortfall::SourceLimit),
+                };
+                let rows = match read.len() > page.rows.len() {
+                    true => read,
+                    false => page.rows,
+                };
+                Ok(retrieved(
+                    page.name,
+                    page.owner,
+                    page.artwork,
+                    page.total,
+                    rows,
+                    why,
+                ))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Source for AppleMusic {
+    fn kind(&self) -> SourceKind {
+        SourceKind::AppleMusic
+    }
+
+    fn recognise(&self, url: &Url) -> Option<Recognised> {
+        recognise(url)
+    }
+
+    /// The name, curator, cover and length from the public page alone.
+    async fn preview(&self, source: &SourceRef) -> Result<Preview, RetrieveError> {
+        if source.list == ListKind::Track {
+            let read = self.read(source).await?;
+            return Ok(Preview {
+                kind: SourceKind::AppleMusic,
+                list: ListKind::Track,
+                name: read.name,
+                owner: read.owner,
+                artwork: read.entries.first().and_then(|song| song.artwork.clone()),
+                expected: Some(1),
+            });
+        }
+        let page = parse::page(&self.html(source).await?)?;
+        Ok(Preview {
+            kind: SourceKind::AppleMusic,
+            list: source.list,
+            name: page.name,
+            owner: page.owner,
+            artwork: page.artwork,
+            expected: page.total,
+        })
+    }
+
+    async fn retrieve(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+        match source.list {
+            ListKind::Likes => Err(RetrieveError::NotFound),
+            _ => self.read(source).await,
+        }
+    }
+}
+
+/// What an Apple Music link names. The storefront comes first in the path; a playlist id
+/// starts with `pl.`, an album or song id is a number, and `?i=` on an album names one song.
+/// `apple.co` short links answer `Follow`.
+fn recognise(url: &Url) -> Option<Recognised> {
+    let host = link::host(url)?;
+    if host == "apple.co" {
+        return Some(Recognised::Follow);
+    }
+    if !HOSTS.contains(&host) {
+        return None;
+    }
+    let parts = link::segments(url);
+    let (region, rest) = match parts.split_first() {
+        Some((first, rest))
+            if first.len() == 2 && first.bytes().all(|b| b.is_ascii_alphabetic()) =>
+        {
+            (Some(first.to_ascii_lowercase()), rest)
+        }
+        _ => (None, parts.as_slice()),
+    };
+    let kind = *rest.first()?;
+    let id = *rest.last()?;
+    let id = id.strip_prefix("id").unwrap_or(id);
+    let number = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    let (list, id) = match kind {
+        "playlist" if id.starts_with("pl.") && id.len() > 3 => (ListKind::Playlist, id.to_owned()),
+        "album" => match link::query(url, "i") {
+            Some(song) if number(&song) => (ListKind::Track, song),
+            _ if number(id) => (ListKind::Album, id.to_owned()),
+            _ => return None,
+        },
+        "song" if number(id) => (ListKind::Track, id.to_owned()),
+        _ => return None,
+    };
+    Some(Recognised::Ref(SourceRef {
+        kind: SourceKind::AppleMusic,
+        list,
+        id,
+        region,
+    }))
+}
+
+/// The page address word for a kind of list.
+fn kind(list: ListKind) -> &'static str {
+    match list {
+        ListKind::Album => "album",
+        ListKind::Track => "song",
+        ListKind::Playlist | ListKind::Likes => "playlist",
+    }
+}
+
+fn storefront(source: &SourceRef) -> &str {
+    source.region.as_deref().unwrap_or(STOREFRONT)
+}
+
+fn retrieved(
+    name: String,
+    owner: Option<String>,
+    artwork: Option<String>,
+    expected: Option<u32>,
+    mut rows: Vec<SourceRecording>,
+    short: Shortfall,
+) -> Retrieved {
+    for (at, row) in rows.iter_mut().enumerate() {
+        row.position = at as u32;
+    }
+    Retrieved {
+        completeness: read::completeness(rows.len(), expected, short),
+        name,
+        owner,
+        artwork,
+        expected,
+        entries: rows,
+    }
+}
+
+/// The reason a read that began through the catalog stopped early.
+fn shortfall(error: RetrieveError) -> Shortfall {
+    match error {
+        RetrieveError::Changed => Shortfall::Changed,
+        _ => Shortfall::PageFailed,
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(text: &str) -> Option<Recognised> {
+        recognise(&link::pasted(text).unwrap())
+    }
+
+    fn reference(list: ListKind, id: &str, region: Option<&str>) -> Option<Recognised> {
+        Some(Recognised::Ref(SourceRef {
+            kind: SourceKind::AppleMusic,
+            list,
+            id: id.to_owned(),
+            region: region.map(str::to_owned),
+        }))
+    }
+
+    #[test]
+    fn every_link_shape_is_recognised() {
+        assert_eq!(
+            named(
+                "https://music.apple.com/us/playlist/top-100-global/pl.d25f5d1181894928af76c85c967f8f31"
+            ),
+            reference(
+                ListKind::Playlist,
+                "pl.d25f5d1181894928af76c85c967f8f31",
+                Some("us")
+            )
+        );
+        assert_eq!(
+            named("https://music.apple.com/gb/playlist/pl.u-AkAmPlyUxXzE?l=en-GB"),
+            reference(ListKind::Playlist, "pl.u-AkAmPlyUxXzE", Some("gb"))
+        );
+        assert_eq!(
+            named("https://music.apple.com/de/album/abbey-road-remastered/1441164426?l=en"),
+            reference(ListKind::Album, "1441164426", Some("de"))
+        );
+        assert_eq!(
+            named("https://music.apple.com/us/album/come-together/1441164426?i=1441164430"),
+            reference(ListKind::Track, "1441164430", Some("us"))
+        );
+        assert_eq!(
+            named("https://music.apple.com/jp/song/come-together/1441164430"),
+            reference(ListKind::Track, "1441164430", Some("jp"))
+        );
+        assert_eq!(
+            named("https://geo.music.apple.com/us/album/_/1441164426?uo=4&app=music"),
+            reference(ListKind::Album, "1441164426", Some("us"))
+        );
+        assert_eq!(
+            named("https://itunes.apple.com/us/album/abbey-road/id1441164426"),
+            reference(ListKind::Album, "1441164426", Some("us"))
+        );
+        assert_eq!(
+            named("https://embed.music.apple.com/us/album/abbey-road/1441164426"),
+            reference(ListKind::Album, "1441164426", Some("us"))
+        );
+        assert_eq!(
+            named("https://music.apple.com/album/abbey-road/1441164426"),
+            reference(ListKind::Album, "1441164426", None)
+        );
+        assert_eq!(named("https://apple.co/3xYz"), Some(Recognised::Follow));
+    }
+
+    #[test]
+    fn other_apple_pages_are_not_lists() {
+        assert_eq!(
+            named("https://music.apple.com/us/artist/the-beatles/136975"),
+            None
+        );
+        assert_eq!(named("https://music.apple.com/us/browse"), None);
+        assert_eq!(
+            named("https://music.apple.com/us/playlist/name/notanid"),
+            None
+        );
+        assert_eq!(named("https://www.apple.com/us/album/x/1441164426"), None);
+    }
+}

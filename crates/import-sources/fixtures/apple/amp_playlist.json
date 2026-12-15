@@ -1,0 +1,393 @@
+{
+ "data": [
+  {
+   "id": "pl.1a781a94089a474bbf7efdddc4cf6c94",
+   "type": "playlists",
+   "href": "/v1/catalog/us/playlists/pl.1a781a94089a474bbf7efdddc4cf6c94",
+   "attributes": {
+    "artwork": {
+     "height": 1080,
+     "url": "https://is1-ssl.mzstatic.com/image/thumb/Features221/v4/42/46/cc/4246cc42-e899-7906-4a49-88998d79fdb3/f7ddac53-6859-4b9b-8ed4-b7baffdc008f.png/{w}x{h}SC.DN02.jpg?l=en-US",
+     "width": 1080
+    },
+    "curatorName": "Apple Music Kids",
+    "hasCollaboration": false,
+    "isChart": false,
+    "lastModifiedDate": "2026-11-12T23:54:54Z",
+    "name": "Baby Sleep",
+    "playParams": {
+     "id": "pl.1a781a94089a474bbf7efdddc4cf6c94",
+     "kind": "playlist",
+     "versionHash": "99d7a3e7b52ab68cce75182356b121f6d0845b058d6724af39d1aa55edc6991b"
+    },
+    "playlistType": "editorial",
+    "supportsSing": false,
+    "trackCount": 3,
+    "url": "https://music.apple.com/us/playlist/baby-sleep/pl.1a781a94089a474bbf7efdddc4cf6c94"
+   },
+   "relationships": {
+    "tracks": {
+     "href": "/v1/catalog/us/playlists/pl.1a781a94089a474bbf7efdddc4cf6c94/tracks",
+     "next": "/v1/catalog/us/playlists/pl.1a781a94089a474bbf7efdddc4cf6c94/tracks?offset=100",
+     "data": [
+      {
+       "id": "1683772075",
+       "type": "songs",
+       "href": "/v1/catalog/us/songs/1683772075",
+       "attributes": {
+        "albumArtistName": "Fairy Dreams",
+        "albumName": "​Heavenly Sleep - Single",
+        "artistName": "Fairy Dreams",
+        "artwork": {
+         "height": 3000,
+         "url": "https://is1-ssl.mzstatic.com/image/thumb/Music112/v4/c0/44/25/c044255f-101c-1142-b185-d64a3868a4e6/5059449124568.png/{w}x{h}bb.jpg",
+         "width": 3000
+        },
+        "composerName": "Elisabet Carmeletti",
+        "discNumber": 1,
+        "durationInMillis": 109378,
+        "isrc": "US23A1563430",
+        "name": "​Heavenly Sleep",
+        "playParams": {
+         "id": "1683772075",
+         "kind": "song"
+        },
+        "releaseDate": "2023-05-26",
+        "trackNumber": 1,
+        "url": "https://music.apple.com/us/album/heavenly-sleep/1683772073?i=1683772075"
+       },
+       "relationships": {
+        "artists": {
+         "href": "/v1/catalog/us/songs/1683772075/artists",
+         "data": [
+          {
+           "id": "204029684",
+           "type": "artists",
+           "href": "/v1/catalog/us/artists/204029684",
+           "attributes": {
+            "name": "Fairy Dreams"
+           },
+           "relationships": {
+            "albums": {
+             "href": "/v1/catalog/us/artists/204029684/albums",
+             "next": "/v1/catalog/us/artists/204029684/albums?offset=25",
+             "data": [
+              {
+               "id": "1680982986",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1680982986"
+              },
+              {
+               "id": "1683772073",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1683772073"
+              },
+              {
+               "id": "1690690154",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1690690154"
+              },
+              {
+               "id": "1649047988",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1649047988"
+              },
+              {
+               "id": "1649047981",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1649047981"
+              },
+              {
+               "id": "1663476946",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1663476946"
+              },
+              {
+               "id": "1795500172",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1795500172"
+              },
+              {
+               "id": "1753396379",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1753396379"
+              },
+              {
+               "id": "1745553923",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1745553923"
+              },
+              {
+               "id": "1834022297",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1834022297"
+              },
+              {
+               "id": "1658575742",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1658575742"
+              },
+              {
+               "id": "1875388006",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1875388006"
+              },
+              {
+               "id": "1678081306",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1678081306"
+              },
+              {
+               "id": "1664128051",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1664128051"
+              },
+              {
+               "id": "1704330107",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1704330107"
+              },
+              {
+               "id": "1712770598",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1712770598"
+              },
+              {
+               "id": "1670105887",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1670105887"
+              },
+              {
+               "id": "1895543224",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1895543224"
+              },
+              {
+               "id": "1728232077",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1728232077"
+              },
+              {
+               "id": "1781043194",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1781043194"
+              },
+              {
+               "id": "1768234888",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1768234888"
+              },
+              {
+               "id": "1724317749",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1724317749"
+              },
+              {
+               "id": "1848420276",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1848420276"
+              },
+              {
+               "id": "1693432793",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1693432793"
+              },
+              {
+               "id": "6816469951",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/6816469951"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       }
+      },
+      {
+       "id": "1440619260",
+       "type": "songs",
+       "href": "/v1/catalog/us/songs/1440619260",
+       "attributes": {
+        "albumArtistName": "Fred Mollin",
+        "albumName": "Disney Lullaby Album",
+        "artistName": "Fred Mollin",
+        "artwork": {
+         "height": 1500,
+         "url": "https://is1-ssl.mzstatic.com/image/thumb/Music128/v4/b9/0c/18/b90c188e-00e2-d571-9b10-30b30537fecb/00050087242664.rgb.jpg/{w}x{h}bb.jpg",
+         "width": 1500
+        },
+        "composerName": "Frank Churchill",
+        "discNumber": 1,
+        "durationInMillis": 223413,
+        "isrc": "USWD10321444",
+        "name": "Baby Mine",
+        "playParams": {
+         "id": "1440619260",
+         "kind": "song"
+        },
+        "releaseDate": "2000-08-08",
+        "trackNumber": 2,
+        "url": "https://music.apple.com/us/album/baby-mine/1440619245?i=1440619260"
+       },
+       "relationships": {
+        "artists": {
+         "href": "/v1/catalog/us/songs/1440619260/artists",
+         "data": [
+          {
+           "id": "3644446",
+           "type": "artists",
+           "href": "/v1/catalog/us/artists/3644446",
+           "attributes": {
+            "name": "Fred Mollin"
+           },
+           "relationships": {
+            "albums": {
+             "href": "/v1/catalog/us/artists/3644446/albums",
+             "data": [
+              {
+               "id": "1440619245",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1440619245"
+              },
+              {
+               "id": "1440713515",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1440713515"
+              },
+              {
+               "id": "1440666544",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1440666544"
+              },
+              {
+               "id": "1446591110",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1446591110"
+              },
+              {
+               "id": "1442836501",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1442836501"
+              },
+              {
+               "id": "1444120753",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1444120753"
+              },
+              {
+               "id": "1442693059",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1442693059"
+              },
+              {
+               "id": "1444000327",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1444000327"
+              },
+              {
+               "id": "544432096",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/544432096"
+              },
+              {
+               "id": "1896463305",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1896463305"
+              },
+              {
+               "id": "6791792848",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/6791792848"
+              },
+              {
+               "id": "808754291",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/808754291"
+              },
+              {
+               "id": "1763863099",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1763863099"
+              },
+              {
+               "id": "1741200190",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1741200190"
+              },
+              {
+               "id": "1741624941",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1741624941"
+              },
+              {
+               "id": "779863739",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/779863739"
+              },
+              {
+               "id": "3644569",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/3644569"
+              },
+              {
+               "id": "1741080251",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1741080251"
+              },
+              {
+               "id": "1741454881",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1741454881"
+              },
+              {
+               "id": "3645233",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/3645233"
+              },
+              {
+               "id": "836396928",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/836396928"
+              },
+              {
+               "id": "1741084343",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1741084343"
+              },
+              {
+               "id": "1741638309",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1741638309"
+              },
+              {
+               "id": "1441166551",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441166551"
+              },
+              {
+               "id": "810316378",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/810316378"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       },
+       "meta": {
+        "formerIds": [
+         "454868836",
+         "539638245"
+        ]
+       }
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

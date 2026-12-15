@@ -1,0 +1,175 @@
+{
+ "data": [
+  {
+   "id": "1621514513",
+   "type": "songs",
+   "href": "/v1/catalog/us/songs/1621514513",
+   "attributes": {
+    "albumArtistName": "Wonderful Lullabies",
+    "albumName": "A Magical Dream",
+    "artistName": "Wonderful Lullabies",
+    "artwork": {
+     "height": 3000,
+     "url": "https://is1-ssl.mzstatic.com/image/thumb/Music112/v4/da/30/81/da3081f9-033f-7f7a-a4ec-521be8b3dd6e/5059449074429.png/{w}x{h}bb.jpg",
+     "width": 3000
+    },
+    "composerName": "Manfred Bandura",
+    "discNumber": 1,
+    "durationInMillis": 143299,
+    "isrc": "QZFP52220897",
+    "name": "A Magical Dream",
+    "releaseDate": "2022-05-27",
+    "trackNumber": 1,
+    "url": "https://music.apple.com/us/album/a-magical-dream/1621514511?i=1621514513"
+   },
+   "relationships": {
+    "artists": {
+     "href": "/v1/catalog/us/songs/1621514513/artists",
+     "data": [
+      {
+       "id": "1488747135",
+       "type": "artists",
+       "href": "/v1/catalog/us/artists/1488747135",
+       "attributes": {
+        "name": "Wonderful Lullabies"
+       },
+       "relationships": {
+        "albums": {
+         "href": "/v1/catalog/us/artists/1488747135/albums",
+         "next": "/v1/catalog/us/artists/1488747135/albums?offset=25",
+         "data": [
+          {
+           "id": "1500909438",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1500909438"
+          },
+          {
+           "id": "1621514511",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1621514511"
+          },
+          {
+           "id": "1599691136",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1599691136"
+          },
+          {
+           "id": "1774424301",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1774424301"
+          },
+          {
+           "id": "1758559540",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1758559540"
+          },
+          {
+           "id": "1591465804",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1591465804"
+          },
+          {
+           "id": "1648433702",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1648433702"
+          },
+          {
+           "id": "1760858181",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1760858181"
+          },
+          {
+           "id": "1620339920",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1620339920"
+          },
+          {
+           "id": "1534865695",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1534865695"
+          },
+          {
+           "id": "1618923442",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1618923442"
+          },
+          {
+           "id": "1762700862",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1762700862"
+          },
+          {
+           "id": "1711247627",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1711247627"
+          },
+          {
+           "id": "1836187702",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1836187702"
+          },
+          {
+           "id": "1758319736",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1758319736"
+          },
+          {
+           "id": "1566010426",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1566010426"
+          },
+          {
+           "id": "1753242846",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1753242846"
+          },
+          {
+           "id": "1755308418",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1755308418"
+          },
+          {
+           "id": "1754168913",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1754168913"
+          },
+          {
+           "id": "1555715702",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1555715702"
+          },
+          {
+           "id": "1585652353",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1585652353"
+          },
+          {
+           "id": "1810476926",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1810476926"
+          },
+          {
+           "id": "1541619632",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1541619632"
+          },
+          {
+           "id": "1836185770",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1836185770"
+          },
+          {
+           "id": "1544123263",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1544123263"
+          }
+         ]
+        }
+       }
+      }
+     ]
+    }
+   }
+  }
+ ]
+}
