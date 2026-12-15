@@ -511,11 +511,16 @@ impl EqualizerView {
                 .child(
                     action("equalizer-rename", "icons/pencil.svg", "equalizer-rename")
                         .disabled(built_in)
+                        .reason(t!("equalizer-rename-preset"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_rename(window, cx))),
                 )
                 .child(
                     action("equalizer-delete", "icons/trash-2.svg", "equalizer-delete")
                         .disabled(only || built_in)
+                        .reason(match built_in {
+                            true => t!("equalizer-delete-preset"),
+                            false => t!("equalizer-delete-last"),
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
                 )
         });
