@@ -247,7 +247,8 @@ impl WireTrack {
     }
 
     /// A row the service will not play, kept in its place for an import with whatever it says
-    /// about itself: its id, title, artists and length when it gives them.
+    /// about itself: its id, title, artists, explicit flag and length when it gives them, the
+    /// whole song's length rather than a snippet's.
     pub(super) fn unplayable(&self) -> Track {
         let (artists, artist_refs) =
             track_artists(self.publisher_metadata.as_ref(), self.user.as_ref());
@@ -261,7 +262,17 @@ impl WireTrack {
             playable: false,
             artists: artists.into(),
             artist_refs: Arc::from(artist_refs),
-            duration: Duration::from_millis(self.duration.or(self.full_duration).unwrap_or(0)),
+            duration: Duration::from_millis(
+                self.full_duration
+                    .filter(|full| *full > 0)
+                    .or(self.duration)
+                    .unwrap_or(0),
+            ),
+            explicit: self
+                .publisher_metadata
+                .as_ref()
+                .and_then(|meta| meta.explicit)
+                .unwrap_or(false),
             ..Track::default()
         }
     }
@@ -814,6 +825,19 @@ mod tests {
             let wire: WireTrack = serde_json::from_value(value).unwrap();
             assert!(wire.to_track().is_none(), "expected rejection for {label}");
         }
+    }
+
+    #[test]
+    fn a_row_it_cannot_play_keeps_the_whole_songs_length_and_its_explicit_flag() {
+        let mut value = playable_track_json();
+        value["policy"] = "SNIP".into();
+        value["duration"] = 30_000.into();
+        value["full_duration"] = 240_000.into();
+        value["publisher_metadata"]["explicit"] = true.into();
+        let wire: WireTrack = serde_json::from_value(value).unwrap();
+        let track = wire.unplayable();
+        assert_eq!(track.duration, Duration::from_secs(240));
+        assert!(track.explicit);
     }
 
     #[test]
