@@ -468,6 +468,15 @@ impl TableSource for PlaylistSource {
                 .text_color(theme.foreground)
                 .local(self.marks_local(cx) && Shelf::of(&playlist.id).local())
                 .into_any_element(),
+            // the progress line takes the owner's place, the widest of the row's quiet columns
+            PlaylistField::Owner if importing(&playlist.id, cx) => cell
+                .frame()
+                .child(
+                    ImportLine::new(playlist.id.clone())
+                        .min_w_0()
+                        .overflow_hidden(),
+                )
+                .into_any_element(),
             PlaylistField::Owner => match playlist.owner_id.is_empty() {
                 true => TextCell::new(&cell, playlist.owner.clone())
                     .text_color(muted)
@@ -481,14 +490,6 @@ impl TableSource for PlaylistSource {
                 .text_color(muted)
                 .into_any_element(),
             },
-            PlaylistField::TrackCount if importing(&playlist.id, cx) => cell
-                .frame()
-                .child(
-                    ImportLine::new(playlist.id.clone())
-                        .min_w_0()
-                        .overflow_hidden(),
-                )
-                .into_any_element(),
             PlaylistField::TrackCount => match playlist.track_count == 0 && !playlist.owned {
                 true => cell.frame().into_any_element(),
                 false => TextCell::new(&cell, format!("{}", playlist.track_count))

@@ -15,6 +15,7 @@ pub(crate) struct ImportLine {
     base: Div,
     playlist: ItemId,
     stop: bool,
+    compact: bool,
 }
 
 impl ImportLine {
@@ -23,7 +24,14 @@ impl ImportLine {
             base: div(),
             playlist,
             stop: false,
+            compact: false,
         }
+    }
+
+    /// Leaves the turning ring out, so the words alone fill a tile's narrow line.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     /// Adds the Stop import button, for the playlist's page.
@@ -45,6 +53,7 @@ impl RenderOnce for ImportLine {
             base,
             playlist,
             stop,
+            compact,
         } = self;
         let imports = Musicat::global(cx).imports.clone();
         let Some(progress) = imports.read(cx).progress(&playlist) else {
@@ -60,11 +69,13 @@ impl RenderOnce for ImportLine {
             .items_center()
             .gap_2()
             .min_w_0()
-            .child(
-                div()
-                    .flex_none()
-                    .child(ArrowRing::new("import-ring", None).color(theme.muted_foreground)),
-            )
+            .when(!compact, |line| {
+                line.child(
+                    div()
+                        .flex_none()
+                        .child(ArrowRing::new("import-ring", None).color(theme.muted_foreground)),
+                )
+            })
             // a narrow row cuts the line short with an ellipsis rather than wrapping it
             .child(
                 div()
@@ -80,6 +91,7 @@ impl RenderOnce for ImportLine {
                     Button::new("stop-import")
                         .ghost()
                         .small()
+                        .reachable()
                         .flex_none()
                         .label(t!("playlist-import-stop"))
                         .on_click(move |_, _, cx| {

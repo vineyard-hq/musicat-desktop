@@ -637,8 +637,11 @@ impl DetailView {
                 .left()
                 .menu(menu.lead(folded.into_iter().chain(import)))
         });
+        // the row wraps, so an import's progress line and Stop import go under the buttons
+        // rather than past the edge of a narrow page
         let actions = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(ACTION_GAP)
             .child(play)

@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::chrome::tools::{self, Sliders};
 use crate::chrome::{Chrome, Searchable, SheetTint, Tool, Toolbar, Tooled};
 use crate::shared::artist_links::ArtistLinks as _;
+use crate::shared::import::ImportLine;
 use crate::shared::menus::{ItemMenu, liked_menu, new_playlist_menu};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 
@@ -1324,10 +1325,19 @@ impl LibraryView {
             false => cards::playlist_card,
         };
         let id = SharedString::from(format!("library-playlist-{}", playlist.id));
+        let importing = Musicat::global(cx)
+            .imports
+            .read(cx)
+            .progress(&playlist.id)
+            .is_some();
 
         Some(
             build(id, &playlist, &self.playback, cx)
                 .map(|card| cards::marked_local(card, local))
+                // an importing playlist says how far it has got where its owner stands
+                .when(importing, |card| {
+                    card.bare_meta(ImportLine::new(playlist.id.clone()).compact())
+                })
                 .tile(card)
                 .flat()
                 .aria_position_in_set(display + 1)
