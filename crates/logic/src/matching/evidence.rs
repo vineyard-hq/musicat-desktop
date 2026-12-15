@@ -262,7 +262,7 @@ fn compare(one: &str, other: &str, policy: &Policy) -> TitleMatch {
 }
 
 /// How the recording-changing versions compare. The same kinds agree when they are named in the
-/// same words, or come from the same album. Two live or session
+/// same words, or come from the same album in words that do not conflict. Two live or session
 /// recordings on two different albums are told apart by the album, venue and date included,
 /// since each names its own concert.
 fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
@@ -277,10 +277,27 @@ fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
     if source.versions().is_empty() || source.title.marks == found.title.marks {
         return VersionMatch::Equal;
     }
-    match album {
-        AlbumMatch::Equal => VersionMatch::Equal,
-        AlbumMatch::Differ | AlbumMatch::Unknown => VersionMatch::SameKind,
+    match album == AlbumMatch::Equal && !conflict(&source.title.marks, &found.title.marks) {
+        true => VersionMatch::Equal,
+        false => VersionMatch::SameKind,
     }
+}
+
+/// Whether two titles name their versions in conflicting words: each says something the other
+/// does not, as `Japanese Ver.` and `Korean Ver.` or two remixers do. `Live` beside `Live at
+/// Wembley` does not conflict, since one only says more.
+fn conflict(one: &[String], other: &[String]) -> bool {
+    let words = |marks: &[String]| -> Vec<String> {
+        marks
+            .iter()
+            .flat_map(|mark| mark.split(' '))
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (one, other) = (words(one), words(other));
+    let within = |some: &[String], all: &[String]| some.iter().all(|word| all.contains(word));
+    !within(&one, &other) && !within(&other, &one)
 }
 
 /// How every artist each side credits compares with the other side's. A credit is matched when

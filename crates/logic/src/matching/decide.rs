@@ -695,6 +695,31 @@ mod tests {
     }
 
     #[test]
+    fn two_versions_of_one_kind_on_one_release_stay_apart() {
+        for (own, theirs) in [
+            ("Song (Japanese Ver.)", "Song (Korean Ver.)"),
+            ("Song (Skrillex Remix)", "Song (Diplo Remix)"),
+            ("Song (Club Mix)", "Song (Radio Mix)"),
+        ] {
+            let mut named = source(own, "Artist", 200);
+            named.album = Some("Album".to_owned());
+            let outcome = decided(&named, &[song("other", theirs, "Artist", "Album", 200)]);
+            assert!(!confident(&outcome), "{own} for {theirs}");
+        }
+        // a live album naming its concert where the title says only live agrees
+        let mut live = source("Song (Live)", "Artist", 200);
+        live.album = Some("Live at Wembley".to_owned());
+        let same = song(
+            "same",
+            "Song - Live at Wembley",
+            "Artist",
+            "Live at Wembley",
+            200,
+        );
+        assert_eq!(picked(&decided(&live, &[same])), Some("same"));
+    }
+
+    #[test]
     fn candidates_with_different_codes_are_different_recordings() {
         let plain = source("Song", "Artist", 200);
         let coded = |id: &str, album: &str, code: &str| {
