@@ -190,17 +190,24 @@ fn spotify_id(id: &str) -> bool {
     id.len() == SPOTIFY_ID && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-/// Names joined by commas, where `\,` is a comma inside a name.
+/// Names joined by commas, where `\,` is a comma inside a name. A comma before `The`, as in
+/// `Tyler, The Creator`, and the commas of an act in [`COMMA_NAMES`] stay inside the name.
 fn escaped_commas(cell: &str) -> Vec<String> {
     let mut names = vec![String::new()];
     let mut chars = cell.chars().peekable();
+    let mut at = 0;
     while let Some(c) = chars.next() {
-        if c == ',' {
+        let here = at;
+        at += c.len_utf8();
+        if c == ',' && !inside_name(cell, here) {
             names.push(String::new());
             continue;
         }
         let c = match c {
-            '\\' if chars.peek() == Some(&',') => chars.next().unwrap_or(c),
+            '\\' if chars.peek() == Some(&',') => {
+                at += 1;
+                chars.next().unwrap_or(c)
+            }
             _ => c,
         };
         if let Some(name) = names.last_mut() {
@@ -296,6 +303,14 @@ mod tests {
         assert_eq!(
             names("Daft Punk, Pharrell Williams", Join::Exportify),
             ["Daft Punk", "Pharrell Williams"]
+        );
+        assert_eq!(
+            names("Tyler, The Creator,Kali Uchis", Join::Exportify),
+            ["Tyler, The Creator", "Kali Uchis"]
+        );
+        assert_eq!(
+            names("Earth, Wind & Fire,The Emotions", Join::Exportify),
+            ["Earth, Wind & Fire", "The Emotions"]
         );
         assert_eq!(
             names("Sam Smith;Kim Petras", Join::Exportify),
