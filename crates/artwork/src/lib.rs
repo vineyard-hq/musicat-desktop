@@ -25,7 +25,7 @@ const MUSICBRAINZ_SCORE: u32 = 90;
 const COVER_ART: &str = "https://coverartarchive.org/release-group";
 /// Musicat's own cover server, which keeps an upload for three hours and takes it the way Uguu
 /// does, so any Uguu instance can stand in for it.
-const OFFICIAL_SERVER: &str = "https://musicat-covers.vinn.network/upload";
+const OFFICIAL_SERVER: &str = "https://covers.musicat.studio/upload";
 /// The scheme the local provider gives its covers, folder art and pictures extracted from tags.
 const FILE_URL: &str = "file://";
 /// How long the fetch of a provider's cover, or its upload, may take before it counts as failed
@@ -600,4 +600,20 @@ fn upload_url(server: &str) -> Option<reqwest::Url> {
         url.set_path("/upload");
     }
     Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upload_url;
+
+    #[test]
+    fn blank_server_uses_official_upload_and_custom_servers_keep_their_paths() {
+        for (server, expected) in [
+            ("", "https://covers.musicat.studio/upload"),
+            ("covers.example.org", "https://covers.example.org/upload"),
+            ("https://example.org/art", "https://example.org/art"),
+        ] {
+            assert_eq!(upload_url(server).unwrap().as_str(), expected);
+        }
+    }
 }
