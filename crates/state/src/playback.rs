@@ -5798,9 +5798,13 @@ impl Playback {
                     }
                     return;
                 }
-                // an answer about a queue the listener has since replaced is not this one's
+                // an answer about a queue the listener has since replaced is not this one's, and
+                // a recovery or a check owed meanwhile, as after listen together, goes first
                 if this.queue.read(cx).replacements() != replacements {
-                    return this.look_up_bare(cx);
+                    return match recovered {
+                        true => this.vet(cx),
+                        false => this.look_up_bare(cx),
+                    };
                 }
                 let whole = session.answers_whole();
                 let read = match read {

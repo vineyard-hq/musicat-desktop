@@ -50,7 +50,7 @@ impl Playback {
         // is waited for, and its answer is not applied during the session; the queue it was
         // checking is checked again once it comes back
         let vetting = self.vetting.is_some();
-        let unvetted = self.unvetted || (vetting && !self.queue.read(cx).is_empty());
+        let unvetted = self.unvetted || vetting;
         self.queue.update(cx, |queue, _| queue.hold_saving(true));
         self.clear_sync(cx);
         if clear {
