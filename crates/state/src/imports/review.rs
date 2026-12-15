@@ -112,6 +112,8 @@ pub(super) struct Review {
     entries: Vec<Unresolved>,
     /// The songs of the playlist no longer available whose source gave no artist to look for.
     nameless: usize,
+    /// The list's rows that repeat a song an earlier row named, which the playlist holds once.
+    repeats: usize,
     load_task: Option<Task<()>>,
     /// Accepts, choices and skips being saved, by entry. Dropping one stops it.
     writes: Vec<(ReviewKey, Task<()>)>,
@@ -267,6 +269,7 @@ impl Imports {
         self.review.playlist = Some(playlist.clone());
         self.review.entries.clear();
         self.review.nameless = 0;
+        self.review.repeats = 0;
         self.review.searches.clear();
         self.read_review(cx);
         cx.notify();
@@ -296,6 +299,21 @@ impl Imports {
         match running || self.review.playlist.as_ref() != Some(playlist) {
             true => 0,
             false => self.review.nameless,
+        }
+    }
+
+    /// How many rows of the list `playlist` was imported from repeat a song an earlier row
+    /// named, which the playlist holds once and the section says in one line, so the playlist
+    /// being shorter than the list is never left unexplained. `0` whenever
+    /// [`Imports::unresolved`] is empty for the same reason.
+    pub fn repeats(&self, playlist: &ItemId) -> usize {
+        let running = self
+            .jobs
+            .iter()
+            .any(|job| ItemId::provider(&job.playlist) == *playlist);
+        match running || self.review.playlist.as_ref() != Some(playlist) {
+            true => 0,
+            false => self.review.repeats,
         }
     }
 
@@ -506,13 +524,17 @@ impl Imports {
         let id = playlist.as_str().to_owned();
         let read = self.io.spawn_blocking(move || {
             let Some((job, source)) = store::latest(&database, &scope, &id)? else {
-                return Ok((Vec::new(), 0));
+                return Ok((Vec::new(), 0, 0));
             };
             let entries = store::entries(&database, &job)?;
             let job: Arc<str> = job.into();
             let nameless = entries
                 .iter()
                 .filter(|entry| Unresolved::shown(entry) == Shown::Counted)
+                .count();
+            let repeats = entries
+                .iter()
+                .filter(|entry| matches!(entry.outcome, EntryOutcome::Repeat { .. }))
                 .count();
             let rows = entries
                 .into_iter()
@@ -529,7 +551,7 @@ impl Imports {
                     busy: false,
                 })
                 .collect::<Vec<_>>();
-            Ok((rows, nameless))
+            Ok((rows, nameless, repeats))
         });
         self.review.load_task = Some(cx.spawn(async move |this, cx| {
             let read = join(read).await;
@@ -539,8 +561,9 @@ impl Imports {
                     return;
                 }
                 match read {
-                    Ok((mut entries, nameless)) => {
+                    Ok((mut entries, nameless, repeats)) => {
                         this.review.nameless = nameless;
+                        this.review.repeats = repeats;
                         // a search the listener ran, and a choice on its way, stay with
                         // their entry
                         for entry in &mut entries {

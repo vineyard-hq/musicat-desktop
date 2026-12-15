@@ -1512,6 +1512,7 @@ async fn carry(
         return stopped(job, run, &entries, this, cx).await;
     }
     let counts = Counts::of(&entries);
+    log_left_out(job, &entries);
     job.phase = match job.completeness.is_short() || review::left_out(&counts) > 0 {
         true => Phase::NeedsAttention,
         false => Phase::Done,
@@ -2611,6 +2612,31 @@ fn ended_toast(job: &Job) -> Toast {
             Target::Playlist(ItemId::provider(&job.playlist).as_str().to_owned().into()),
         ),
         false => toast,
+    }
+}
+
+/// Logs each row of a finished job that did not go into its playlist, with why, so a playlist
+/// shorter than its list can be explained from the log alone.
+fn log_left_out(job: &Job, entries: &[Entry]) {
+    for entry in entries.iter().filter(|entry| !entry.written) {
+        let why = match entry.outcome {
+            EntryOutcome::Repeat { of } => format!("it repeats row {}", of + 1),
+            EntryOutcome::Ambiguous => "no song matched surely enough".to_owned(),
+            EntryOutcome::Unresolved => "no song matched".to_owned(),
+            EntryOutcome::Unavailable => "the source can no longer play it".to_owned(),
+            EntryOutcome::Refused => "the account would not take it".to_owned(),
+            EntryOutcome::Full => "the playlist was full".to_owned(),
+            EntryOutcome::Skipped => "the listener skipped it".to_owned(),
+            EntryOutcome::Pending => "it was never decided".to_owned(),
+            EntryOutcome::Confident | EntryOutcome::Earlier => continue,
+        };
+        log::info!(
+            "imports: {} left out row {} \"{}\" by {}: {why}",
+            job.id,
+            entry.position + 1,
+            entry.original.title,
+            entry.original.primary().unwrap_or("no artist"),
+        );
     }
 }
 
