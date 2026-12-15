@@ -167,7 +167,7 @@ jobs:
         uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
         with:
           packages: >-
-            build-essential pkg-config cmake mold
+            build-essential pkg-config cmake
             libasound2-dev libfontconfig1-dev libfreetype-dev
             libx11-dev libxcb1-dev libxcursor-dev libxi-dev
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
@@ -376,7 +376,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config cmake mold \
+            build-essential pkg-config cmake \
             libasound2-dev libfontconfig1-dev libfreetype-dev \
             libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \

@@ -192,8 +192,9 @@ another profile. `default` uses the installed app’s data and a single saved si
 Other profiles keep sign-ins separate by connection settings. Always get folder,
 pipe and keychain names from `instance::Instance`.
 
-`.cargo/config.toml` links with mold on `x86_64-unknown-linux-gnu`, so mold must be on PATH, or
-build with `RUSTFLAGS=""`.
+Linking uses the toolchain's default linker, rust-lld on `x86_64-unknown-linux-gnu`. To link with
+mold instead, set `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"` in
+your own environment and keep it out of the repository, since packagers build without mold.
 `dx serve --hot-patch` patches a running debug build in about a second on every save. The first
 build is a full one into its own `desktop-dev` profile. `RUSTC_WRAPPER=` keeps sccache out, since a
 sccache server of another version fails the build. A changed struct layout, a dependency, gpui or
