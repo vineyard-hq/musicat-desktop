@@ -615,6 +615,38 @@ async fn button_advertises_expanded_and_toggled_state(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn screen_reader_click_reaches_an_enabled_button_only(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let mut button = |label: &str, disabled: bool| {
+            let element = Button::new("find-another")
+                .label("Find another")
+                .reachable()
+                .expanded(false)
+                .disabled(disabled)
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(label, &element)
+        };
+        [button("enabled", false), button("disabled", true)].join("\n")
+    });
+    let lines = rendered(&lines, "screen-reader-click");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [enabled, disabled] = lines[..] else {
+        panic!("expected one line per button: {lines:?}");
+    };
+    // the click a screen reader sends runs the button's own handler, wherever it is scrolled
+    assert!(
+        enabled.contains("role=Button") && enabled.contains("click=true"),
+        "an enabled button offers no click to a screen reader: {enabled}"
+    );
+    assert!(
+        disabled.contains("role=Button") && disabled.contains("click=false"),
+        "a disabled button still offers a click to a screen reader: {disabled}"
+    );
+}
+
+#[gpui::test]
 async fn hover_hidden_button_stays_announced_and_clickable(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let mut heart = |label: &str, hidden: bool, disabled: bool| {

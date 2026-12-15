@@ -932,6 +932,12 @@ impl RenderOnce for Button {
             ) as SharedClick
         });
         let spoken_click = on_click.clone().filter(|_| interactive);
+        // A screen reader's click runs the handler itself rather than a pointer press at the
+        // node's middle, which lands on whatever covers a button scrolled under the player bar
+        // or out of view. A hidden button hears it on the wrapper below instead.
+        let direct_click = spoken_click
+            .clone()
+            .filter(|_| hidden_until_hover.is_none() && !unannounced);
 
         let button = base
             .when(!unannounced && hidden_until_hover.is_none(), |this| {
@@ -1212,6 +1218,11 @@ impl RenderOnce for Button {
                 this.when_some(on_click, |this, handler| {
                     this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |event, window, cx| handler(event, window, cx))
+                })
+                .when_some(direct_click, |this, handler| {
+                    this.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                        handler(&ClickEvent::default(), window, cx)
+                    })
                 })
             });
 
