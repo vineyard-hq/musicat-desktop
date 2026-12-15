@@ -19,7 +19,7 @@ use crate::{SOUNDCLOUD, TrackId, YOUTUBE};
 
 pub use isrc::Isrc;
 pub use key::SourceKey;
-pub use source::{Preview, Recognised, RetrieveError, Source};
+pub use source::{Details, FileOnly, Preview, Readers, Recognised, RetrieveError, Source};
 
 /// Where an imported list comes from: a service, or a kind of file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

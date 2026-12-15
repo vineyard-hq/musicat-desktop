@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use music::import::Source;
+use music::import::{FileOnly, Readers, SourceKind};
 
 pub mod apple;
 pub mod deezer;
@@ -16,12 +16,21 @@ mod read;
 pub mod spotify;
 pub mod tidal;
 
-/// Every import source this crate holds, sending their requests through `client`, which the
-/// app shares between its outside lookups.
-pub fn all(client: reqwest::Client) -> Vec<Arc<dyn Source>> {
-    vec![
-        Arc::new(spotify::Spotify::new(client.clone())),
-        Arc::new(deezer::Deezer::new(client.clone())),
-        Arc::new(apple::AppleMusic::new(client)),
-    ]
+/// Every reader this crate holds: the import sources, the enrichment catalogs in the order they
+/// are asked, and Tidal, whose lists come in as files. Requests go through `client`, which the
+/// app shares between its outside lookups, and Deezer's reader and enricher share one pace.
+pub fn all(client: reqwest::Client) -> Readers {
+    let deezer = Arc::new(deezer::Deezer::new(client.clone()));
+    Readers {
+        sources: vec![
+            Arc::new(spotify::Spotify::new(client.clone())),
+            deezer.clone(),
+            Arc::new(apple::AppleMusic::new(client.clone())),
+        ],
+        enrichers: enrich::with(deezer, client),
+        file_only: vec![FileOnly {
+            kind: SourceKind::Tidal,
+            recognise: tidal::recognise,
+        }],
+    }
 }

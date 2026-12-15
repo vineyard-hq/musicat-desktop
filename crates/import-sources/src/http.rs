@@ -2,6 +2,7 @@
 //! failures that pass, and turned into a typed error when the service keeps refusing.
 
 use std::io::Read as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use music::import::RetrieveError;
@@ -30,6 +31,8 @@ pub(crate) struct Http {
     client: reqwest::Client,
     gap: Duration,
     next: Mutex<Instant>,
+    /// Every request sent so far, retries included, for checks that hold a read to its budget.
+    sent: AtomicU64,
 }
 
 /// What a service answered: its status and its body as text. A success status says nothing
@@ -45,7 +48,13 @@ impl Http {
             client,
             gap,
             next: Mutex::new(Instant::now()),
+            sent: AtomicU64::new(0),
         }
+    }
+
+    /// How many requests this client sent, retries included.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
     }
 
     /// Sends a GET with `headers` and the generic agent.
@@ -87,6 +96,7 @@ impl Http {
         let mut wait = FIRST_WAIT;
         for attempt in 1..=ATTEMPTS {
             self.pace().await;
+            self.sent.fetch_add(1, Ordering::Relaxed);
             let last = attempt == ATTEMPTS;
             let response = match build()
                 .header(header::USER_AGENT, AGENT)

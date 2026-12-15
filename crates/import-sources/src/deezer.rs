@@ -1,12 +1,14 @@
 //! Deezer playlists, albums and songs, read through the public `api.deezer.com` without an
-//! account. A playlist row carries its ISRC; an album's rows do not, so each album song is
-//! looked up once more for its ISRC and credits.
+//! account, a page of up to 1,000 rows a request. A playlist row carries its ISRC; an album row
+//! does not, and no row says which artists are guests. A song's own lookup has both, at a
+//! request per song, so a read never asks for it; [`Details`] does, for the few songs an import
+//! could not decide from the list alone.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use music::import::{
-    Availability, Credit, Explicit, Isrc, ListKind, Preview, Recognised, RecordingId,
+    Availability, Credit, Details, Explicit, Isrc, ListKind, Preview, Recognised, RecordingId,
     RetrieveError, Retrieved, Shortfall, Source, SourceKind, SourceRecording, SourceRef,
 };
 use music::link;
@@ -27,8 +29,6 @@ const PAGE: usize = 1000;
 /// How long to wait when Deezer says its quota is spent, and how often to try again.
 const QUOTA_WAIT: Duration = Duration::from_secs(5);
 const QUOTA_TRIES: u32 = 3;
-/// The most album songs looked up one by one for their ISRC and credits.
-const DETAIL_LIMIT: usize = 200;
 /// Short-link hosts. The Firebase ones have been dead since August 2025, and following them
 /// answers 404, which the caller reports as a dead link.
 const SHORT_HOSTS: [&str; 3] = ["link.deezer.com", "deezer.page.link", "dzr.page.link"];
@@ -163,6 +163,11 @@ impl Deezer {
         }
     }
 
+    /// How many requests this reader sent, retries included.
+    pub fn sent(&self) -> u64 {
+        self.http.sent()
+    }
+
     /// Fetches `path` from the API and reads it as `T`, after checking the body for the error
     /// shape Deezer sends with status 200. A spent quota is waited out a few times first.
     async fn fetch<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, RetrieveError> {
@@ -258,21 +263,11 @@ impl Deezer {
     async fn album(&self, id: &str) -> Result<Retrieved, RetrieveError> {
         let album: Album = self.fetch(&format!("/album/{id}")).await?;
         let (rows, _, short) = self.rows(&format!("/album/{id}/tracks")).await?;
-        let mut entries = Vec::with_capacity(rows.len());
-        for (at, row) in rows.into_iter().enumerate() {
-            // an album page leaves out the ISRC and the guests, which the song itself carries
-            let row = match at < DETAIL_LIMIT {
-                true => match self.fetch::<Row>(&format!("/track/{}", row.id)).await {
-                    Ok(detail) => detail,
-                    Err(error) => {
-                        log::warn!("import: no deezer detail for an album song: {error}");
-                        row
-                    }
-                },
-                false => row,
-            };
-            entries.push(recording(at, row, Some(&album)));
-        }
+        let entries: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(at, row)| recording(at, row, Some(&album)))
+            .collect();
         let expected = Some(album.nb_tracks);
         Ok(Retrieved {
             completeness: read::completeness(
@@ -358,6 +353,69 @@ impl Source for Deezer {
             ListKind::Likes => Err(RetrieveError::NotFound),
         }
     }
+
+    fn details(&self) -> Option<&dyn Details> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl Details for Deezer {
+    /// The song's own lookup: its ISRC, its credits with guests apart, and its release date.
+    async fn detail(&self, recording: &mut SourceRecording) -> Result<bool, RetrieveError> {
+        let Some(id) = recording
+            .id
+            .as_ref()
+            .filter(|id| id.kind == SourceKind::Deezer)
+            .map(|id| id.id.clone())
+        else {
+            return Ok(false);
+        };
+        let row: Row = self.fetch(&format!("/track/{id}")).await?;
+        let found = self::recording(recording.position as usize, row, None);
+        Ok(fill(recording, found))
+    }
+}
+
+/// Fills what `recording`, a list row, leaves out from `found`, the same song's own lookup:
+/// both are Deezer's word, so the lookup's credits, which tell guests apart, take the row's
+/// place. Answers whether anything was added.
+fn fill(recording: &mut SourceRecording, found: SourceRecording) -> bool {
+    let before = (
+        recording.isrc.clone(),
+        recording.artists.clone(),
+        recording.year,
+        recording.duration,
+        recording.explicit,
+    );
+    if recording.isrc.is_none() {
+        recording.isrc = found.isrc;
+    }
+    if found.artists.len() > 1 || recording.artists.is_empty() {
+        recording.artists = found.artists;
+    }
+    recording.year = recording.year.or(found.year);
+    recording.duration = recording.duration.or(found.duration);
+    if recording.explicit == Explicit::Unknown {
+        recording.explicit = found.explicit;
+    }
+    let changed = before
+        != (
+            recording.isrc.clone(),
+            recording.artists.clone(),
+            recording.year,
+            recording.duration,
+            recording.explicit,
+        );
+    if changed {
+        recording.raw.extend(
+            found
+                .raw
+                .into_iter()
+                .map(|(key, value)| (format!("track.{key}"), value)),
+        );
+    }
+    changed
 }
 
 /// Why a body could not be read as what was asked for.
@@ -669,6 +727,24 @@ mod tests {
         assert_eq!(song.album_artist.as_deref(), Some("Daft Punk"));
         assert_eq!(song.year, Some(2001));
         assert!(song.artwork.is_some());
+    }
+
+    #[test]
+    fn a_song_lookup_fills_an_album_row_without_dropping_what_it_said() {
+        let album = parse::<Album>(&fixture("album.json")).ok().unwrap();
+        let page: serde_json::Value = serde_json::from_str(&fixture("album.json")).unwrap();
+        let rows: Page = serde_json::from_value(page["tracks"].clone()).unwrap();
+        let mut row = recording(3, rows.data.into_iter().next().unwrap(), Some(&album));
+        row.isrc = None;
+        let detail = parse::<Row>(&fixture("track.json")).ok().unwrap();
+        let found = recording(0, detail, None);
+        let album_name = row.album.clone();
+        assert!(fill(&mut row, found.clone()));
+        assert_eq!(row.position, 3);
+        assert_eq!(row.album, album_name);
+        assert_eq!(row.isrc, found.isrc);
+        // a second lookup has nothing left to add
+        assert!(!fill(&mut row, found));
     }
 
     #[test]

@@ -2,12 +2,14 @@
 //! and reading the whole list.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::Url;
 
-use super::{ListKind, Retrieved, SourceKind, SourceRef};
+use super::enrich::Enricher;
+use super::{ListKind, Retrieved, SourceKind, SourceRecording, SourceRef};
 
 /// What a source made of a link before asking anything over the network.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +65,43 @@ pub trait Source: Send + Sync {
     /// The list's name, artwork and stated length, with as few requests as the source allows.
     async fn preview(&self, source: &SourceRef) -> Result<Preview, RetrieveError>;
 
-    /// Every recording of the list, in order, with how much of it could be read.
+    /// Every recording of the list, in order, with how much of it could be read. Only the list's
+    /// own pages are asked for, never a request per recording.
     async fn retrieve(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError>;
+
+    /// The source's route to one recording's fuller description, when it has one.
+    fn details(&self) -> Option<&dyn Details> {
+        None
+    }
+}
+
+/// A source that can say more about one recording than its list rows do, such as its ISRC, its
+/// exact length or which artists are guests. It costs a request per recording, so an import asks
+/// it only for the few recordings the matcher could not decide from the list alone.
+#[async_trait]
+pub trait Details: Send + Sync {
+    /// Adds what the source says of `recording` beyond its list row, with one request at most,
+    /// keeping every field the source gave in `raw`. Answers whether anything was added.
+    async fn detail(&self, recording: &mut SourceRecording) -> Result<bool, RetrieveError>;
+}
+
+/// A service whose lists come in only as exported files: its links are told apart so the dialog
+/// can say so, but nothing is read from them.
+#[derive(Clone, Copy)]
+pub struct FileOnly {
+    pub kind: SourceKind,
+    /// What a link of the service names, or `None` when the link is not the service's.
+    pub recognise: fn(&Url) -> Option<Recognised>,
+}
+
+/// Everything outside the app's own providers an import reads from: the services it reads lists
+/// from, the catalogs that fill in what a recording leaves out, in the order to ask them, and the
+/// services whose lists come in as files.
+#[derive(Clone, Default)]
+pub struct Readers {
+    pub sources: Vec<Arc<dyn Source>>,
+    pub enrichers: Vec<Arc<dyn Enricher>>,
+    pub file_only: Vec<FileOnly>,
 }
 
 impl fmt::Display for RetrieveError {

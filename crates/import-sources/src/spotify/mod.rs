@@ -1,10 +1,15 @@
 //! Spotify playlists, albums and songs, read as an anonymous visitor of its web player.
 //!
 //! The embed page hands every visitor an anonymous token and the first 100 rows. With that
-//! token the web player's own paged query reads the whole list, and its per-song metadata adds
-//! the ISRC, exact length and credits with roles. The query's id is read from the web player's
-//! script at run time. When the query cannot be used, the embed and the server-rendered page
-//! still give the first 100 rows and the list's length, and the read says it is partial.
+//! token the web player's own paged query reads the whole list, 100 rows a request, each row
+//! with its title, artists, album, length in seconds and explicit flag. The query's id is read
+//! from the web player's script at run time. When the query cannot be used, the embed and the
+//! server-rendered page still give the first 100 rows and the list's length, and the read says
+//! it is partial.
+//!
+//! A song's own metadata adds its ISRC, exact length and credits with roles, at a request per
+//! song. A read never asks for it; [`Details`] does, for the few songs an import could not decide
+//! from the list alone.
 
 mod links;
 mod parse;
@@ -13,15 +18,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt as _;
 use music::import::{
-    ListKind, Preview, Recognised, RetrieveError, Retrieved, Shortfall, Source, SourceKind,
-    SourceRecording, SourceRef,
+    Details, Explicit, ListKind, Preview, Recognised, RetrieveError, Retrieved, Shortfall, Source,
+    SourceKind, SourceRecording, SourceRef,
 };
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 
-use crate::http::{Answer, Http};
+use crate::http::Http;
 use crate::read;
 use parse::{Embed, Listing};
 
@@ -32,18 +36,16 @@ const METADATA: &str = "https://spclient.wg.spotify.com/metadata/4/track";
 const GAP: Duration = Duration::from_millis(200);
 /// Rows asked for per page of the web player's query.
 const PAGE: u32 = 100;
-/// Metadata requests in flight at once. They still start [`GAP`] apart.
-const IN_FLIGHT: usize = 4;
 /// The most rows an embed page lists.
 const EMBED_LIMIT: usize = 100;
-/// Metadata failures in a row after which the rest of a list is left without it.
-const METADATA_GIVE_UP: usize = 8;
 
 /// Reads Spotify as an anonymous web-player visitor.
 pub struct Spotify {
     http: Http,
     /// The web player's query ids, read once from its script and kept for the process.
     queries: Mutex<Option<Queries>>,
+    /// The anonymous token the last embed page handed out, kept for [`Details`].
+    token: Mutex<Option<String>>,
 }
 
 /// The persisted-query ids of the web player's list queries.
@@ -79,16 +81,48 @@ impl Spotify {
         Self {
             http: Http::new(client, gap.max(GAP)),
             queries: Mutex::new(None),
+            token: Mutex::new(None),
         }
     }
 
+    /// How many requests this reader sent, retries included.
+    pub fn sent(&self) -> u64 {
+        self.http.sent()
+    }
+
+    /// The embed page of `source`, keeping the token it hands out.
     async fn embed(&self, source: &SourceRef) -> Result<Embed, RetrieveError> {
         let url = format!("{OPEN}/embed/{}/{}", kind(source.list), source.id);
         let answer = self.http.get(&url, &[]).await?;
-        match answer.status {
+        let embed = match answer.status {
             StatusCode::NOT_FOUND => Err(RetrieveError::NotFound),
             status if !status.is_success() => Err(refused(status)),
             _ => parse::embed(&answer.body),
+        }?;
+        if let (Some(token), Ok(mut kept)) = (&embed.token, self.token.lock()) {
+            *kept = Some(token.clone());
+        }
+        Ok(embed)
+    }
+
+    /// The anonymous token, from the last embed page read, or from the embed page of the song
+    /// `id` when none was read yet.
+    async fn token(&self, id: &str) -> Result<String, RetrieveError> {
+        if let Some(token) = self.token.lock().ok().and_then(|kept| kept.clone()) {
+            return Ok(token);
+        }
+        let song = SourceRef {
+            kind: SourceKind::Spotify,
+            list: ListKind::Track,
+            id: id.to_owned(),
+            region: None,
+        };
+        self.embed(&song).await?.token.ok_or(RetrieveError::Changed)
+    }
+
+    fn forget_token(&self) {
+        if let Ok(mut kept) = self.token.lock() {
+            *kept = None;
         }
     }
 
@@ -224,57 +258,6 @@ impl Spotify {
         Ok((head, rows))
     }
 
-    /// Adds each song's metadata, its ISRC above all, to `rows`. A song whose metadata cannot be
-    /// read keeps what the list gave; after many failures in a row the rest is left as it is.
-    async fn enrich(&self, rows: &mut [SourceRecording], token: &str) {
-        let bearer = format!("Bearer {token}");
-        let headers = [
-            ("Authorization", bearer.as_str()),
-            ("Accept", "application/json"),
-        ];
-        let wanted: Vec<(usize, String)> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(at, row)| {
-                let id = row.id.as_ref()?;
-                Some((
-                    at,
-                    format!("{METADATA}/{}?market=from_token", parse::gid(&id.id)?),
-                ))
-            })
-            .collect();
-        let mut answers = futures::stream::iter(wanted)
-            .map(|(at, url)| {
-                let headers = &headers;
-                async move { (at, self.http.get(&url, headers).await) }
-            })
-            .buffered(IN_FLIGHT);
-        let mut failures = 0;
-        while let Some((at, answer)) = answers.next().await {
-            let read = match answer {
-                Ok(Answer { status, body }) if status.is_success() => {
-                    parse::enrich(&mut rows[at], &body)
-                }
-                Ok(Answer { status, .. }) => {
-                    log::warn!("import: spotify metadata answered {status}");
-                    false
-                }
-                Err(error) => {
-                    log::warn!("import: spotify metadata failed: {error}");
-                    false
-                }
-            };
-            failures = match read {
-                true => 0,
-                false => failures + 1,
-            };
-            if failures >= METADATA_GIVE_UP {
-                log::warn!("import: spotify metadata keeps failing, leaving the rest without it");
-                break;
-            }
-        }
-    }
-
     async fn list(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
         let embed = self.embed(source).await?;
         let page = self.page(source).await;
@@ -283,8 +266,10 @@ impl Spotify {
             (Ok(page), Some(token)) => Some(self.full(source, page, token).await),
             _ => None,
         };
+        let embedded = embed.rows;
         let (name, owner, artwork, expected, mut rows, short) = match full {
-            Some(Ok((head, rows))) => {
+            Some(Ok((head, mut rows))) => {
+                refine(&mut rows, &embedded);
                 let short = match rows.len() >= read::MAX_SONGS {
                     true => Shortfall::SourceLimit,
                     false => Shortfall::PageFailed,
@@ -323,7 +308,7 @@ impl Spotify {
                     .ok()
                     .and_then(|page| parse::page(page, &uri(source)).ok());
                 let total = total.or_else(|| listing.as_ref().and_then(|listing| listing.total));
-                let rows = longest(got, listing.map(|listing| listing.rows), embed.rows);
+                let rows = longest(got, listing.map(|listing| listing.rows), embedded);
                 // an embed shorter than its limit is the whole list; at the limit with no stated
                 // length, nothing can tell a whole list from a cut one
                 let total = total.or_else(|| {
@@ -338,9 +323,6 @@ impl Spotify {
         for (at, row) in rows.iter_mut().enumerate() {
             row.position = at as u32;
         }
-        if let Some(token) = &token {
-            self.enrich(&mut rows, token).await;
-        }
         Ok(Retrieved {
             completeness: read::completeness(rows.len(), expected, short),
             name,
@@ -353,12 +335,9 @@ impl Spotify {
 
     async fn track(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
         let embed = self.embed(source).await?;
-        let mut rows = embed.rows;
+        let rows = embed.rows;
         if rows.len() != 1 {
             return Err(RetrieveError::Changed);
-        }
-        if let Some(token) = &embed.token {
-            self.enrich(&mut rows, token).await;
         }
         let song = &rows[0];
         Ok(Retrieved {
@@ -425,6 +404,49 @@ impl Source for Spotify {
             ListKind::Likes => Err(RetrieveError::NotFound),
         }
     }
+
+    fn details(&self) -> Option<&dyn Details> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl Details for Spotify {
+    /// The song's own metadata: its ISRC, its length to the millisecond, its credits with their
+    /// roles and its album. One request with the token already held; the embed page of the song
+    /// first when none is, and once more when the token ran out.
+    async fn detail(&self, recording: &mut SourceRecording) -> Result<bool, RetrieveError> {
+        let Some(id) = recording
+            .id
+            .as_ref()
+            .filter(|id| id.kind == SourceKind::Spotify)
+            .map(|id| id.id.clone())
+        else {
+            return Ok(false);
+        };
+        let Some(gid) = parse::gid(&id) else {
+            return Ok(false);
+        };
+        let url = format!("{METADATA}/{gid}?market=from_token");
+        let mut renewed = false;
+        loop {
+            let bearer = format!("Bearer {}", self.token(&id).await?);
+            let headers = [
+                ("Authorization", bearer.as_str()),
+                ("Accept", "application/json"),
+            ];
+            let answer = self.http.get(&url, &headers).await?;
+            match answer.status {
+                // an anonymous token lasts about an hour
+                StatusCode::UNAUTHORIZED if !renewed => {
+                    renewed = true;
+                    self.forget_token();
+                }
+                status if !status.is_success() => return Err(refused(status)),
+                _ => return Ok(parse::enrich(recording, &answer.body)),
+            }
+        }
+    }
 }
 
 /// The word Spotify's addresses use for a kind of list.
@@ -446,6 +468,23 @@ fn refused(status: StatusCode) -> RetrieveError {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => RetrieveError::Changed,
         StatusCode::NOT_FOUND => RetrieveError::NotFound,
         _ => RetrieveError::Offline,
+    }
+}
+
+/// Gives the paged query's rows what the embed knows better of the same songs: the length to the
+/// millisecond where the query gives whole seconds, and the explicit flag where the query gives
+/// none. Rows are paired by place and kept only when they name the same song.
+fn refine(rows: &mut [SourceRecording], embedded: &[SourceRecording]) {
+    for (row, embedded) in rows.iter_mut().zip(embedded) {
+        if row.id.is_none() || row.id != embedded.id {
+            continue;
+        }
+        if embedded.duration.is_some() {
+            row.duration = embedded.duration;
+        }
+        if row.explicit == Explicit::Unknown {
+            row.explicit = embedded.explicit;
+        }
     }
 }
 

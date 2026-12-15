@@ -61,6 +61,11 @@ impl AppleMusic {
         }
     }
 
+    /// How many requests this reader sent, retries included.
+    pub fn sent(&self) -> u64 {
+        self.http.sent()
+    }
+
     /// The public page of `source`, as the text of its HTML.
     async fn html(&self, source: &SourceRef) -> Result<String, RetrieveError> {
         let url = format!(

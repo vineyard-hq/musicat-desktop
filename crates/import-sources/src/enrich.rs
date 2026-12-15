@@ -17,8 +17,14 @@ pub use musicbrainz::MusicBrainzEnricher;
 /// quickly and fills the most, then MusicBrainz, which allows one request a second. Requests go
 /// through `client`, which the app shares between its outside lookups.
 pub fn all(client: reqwest::Client) -> Vec<Arc<dyn Enricher>> {
+    with(Arc::new(Deezer::new(client.clone())), client)
+}
+
+/// Like [`all`], with Deezer asked through `deezer`, so a reader and an enricher of Deezer
+/// share one pace.
+pub fn with(deezer: Arc<Deezer>, client: reqwest::Client) -> Vec<Arc<dyn Enricher>> {
     vec![
-        Arc::new(DeezerEnricher::new(Arc::new(Deezer::new(client.clone())))),
+        Arc::new(DeezerEnricher::new(deezer)),
         Arc::new(MusicBrainzEnricher::new(client)),
     ]
 }
