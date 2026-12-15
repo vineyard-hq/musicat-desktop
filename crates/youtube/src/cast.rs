@@ -31,7 +31,7 @@ const RECEIVERS: [(&str, &str); 2] = [("233637DE", "cl"), ("2DB7CC49", "m")];
 /// The namespace the YouTube receiver answers its screen id on.
 const MDX: &str = "urn:x-cast:com.google.youtube.mdx";
 /// This app's id among the devices, which a transfer back here names.
-const HERE: &str = "sonora";
+const HERE: &str = "musicat";
 /// What the screen calls this remote.
 const REMOTE_NAME: &str = "Musicat";
 /// How long to wait before polling a screen again after the poll failed.

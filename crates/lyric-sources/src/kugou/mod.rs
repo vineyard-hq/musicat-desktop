@@ -23,9 +23,9 @@ const CIPHER: [u8; 16] = [
     0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
 ];
 const AGENT: &str = concat!(
-    "sonora/",
+    "musicat/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
+    " (https://github.com/vineyard-hq/musicat-desktop)"
 );
 
 pub struct Kugou {

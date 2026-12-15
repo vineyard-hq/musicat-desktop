@@ -105,8 +105,6 @@ settings-theme = Tema
 settings-theme-detail = Pilih palet warna aplikasi
 settings-opacity = Opasitas
 settings-opacity-detail = Atur tingkat transparansi latar belakang aplikasi
-settings-theme-explore = Jelajah tema komunitas
-settings-theme-explore-detail = Temukan tema buatan orang lain dan pasang hanya dengan satu klik
 settings-theme-delete = Hapus tema
 settings-theme-delete-title = Hapus { $name }?
 settings-theme-delete-detail = Ini akan menghapusnya dari folder tema Anda. Tindakan ini tidak dapat dibatalkan.
@@ -222,7 +220,6 @@ settings-discord-preview-hint = Klik nama, lencana, atau tombol untuk mengubahny
 
 # the Discord status when the track is left out of it
 discord-listening = Mendengarkan musik
-get-sonora = Dapatkan Sonora
 settings-fullscreen-controls-autohide-automatic = Otomatis
 settings-fullscreen-controls-autohide-always-hidden = Selalu tersembunyi
 settings-fullscreen-controls-autohide-always-shown = Selalu tampil

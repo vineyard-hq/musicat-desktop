@@ -2,7 +2,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, SharedString, div};
 use i18n::t;
 use music::features::{Keeps, PlainDownloads};
-use state::{Network, Shelf, Sonora};
+use state::{Musicat, Network, Shelf};
 use ui::{ActiveTheme as _, Button, Label, Switch};
 
 use super::Row;
@@ -91,7 +91,7 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Offline mode, which keeps Sonora to what was downloaded until it is turned off again.
+    /// Offline mode, which keeps Musicat to what was downloaded until it is turned off again.
     /// On a Musicat account, cached played tracks of that account play offline as well.
     pub(super) fn offline_mode_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = Network::offline(cx);
@@ -145,8 +145,8 @@ impl SettingsView {
             .read(cx)
             .usage()
             .map(|(_, downloads)| downloads);
-        let has_downloads =
-            self.session.read(cx).on_musicat() && !Sonora::global(cx).downloads.read(cx).is_empty();
+        let has_downloads = self.session.read(cx).on_musicat()
+            && !Musicat::global(cx).downloads.read(cx).is_empty();
         let control = div()
             .flex()
             .items_center()
@@ -163,14 +163,14 @@ impl SettingsView {
                     .outline()
                     .disabled(used.is_none_or(|used| used == 0) && !has_downloads)
                     .on_click(|_, _, cx| {
-                        let kind = match Sonora::global(cx).session.read(cx).on_musicat() {
+                        let kind = match Musicat::global(cx).session.read(cx).on_musicat() {
                             true => Kind::AccountDownloads,
                             false => Kind::Downloads,
                         };
                         Confirm::ask(
                             kind,
                             |cx| {
-                                let downloads = Sonora::global(cx).downloads.clone();
+                                let downloads = Musicat::global(cx).downloads.clone();
                                 downloads.update(cx, |downloads, cx| downloads.remove_all(cx));
                             },
                             cx,

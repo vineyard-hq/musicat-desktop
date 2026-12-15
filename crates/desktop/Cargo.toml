@@ -1,8 +1,15 @@
 [package]
-name = "sonora"
+name = "musicat-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+
+# The executable and the command line are `musicat`. The package keeps another name, since the
+# Musicat provider crate already holds `musicat`.
+[[bin]]
+name = "musicat"
+path = "src/main.rs"
 
 [features]
 # the gpui frame overlay and repaint wash, off in normal builds

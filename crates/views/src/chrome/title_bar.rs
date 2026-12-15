@@ -20,13 +20,13 @@ use crate::shared::confirm::Confirm;
 use i18n::t;
 use input::Refresh;
 use router::{Destination, Navigation, navigate, open_settings};
-use state::{AppSettings, Item, Slot, Sonora};
+use state::{AppSettings, Item, Musicat, Slot};
 
 /// The rule between the current screen's controls and the account and sidebar segment.
 const SEGMENT_RULE: Pixels = px(1.);
 /// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
-/// An empty `SONORA_BRANCH` set for the build reaches rustc as it is, so it counts as none.
-const BRANCH: Option<&str> = match option_env!("SONORA_BRANCH") {
+/// An empty `MUSICAT_BRANCH` set for the build reaches rustc as it is, so it counts as none.
+const BRANCH: Option<&str> = match option_env!("MUSICAT_BRANCH") {
     Some(branch) if !branch.is_empty() => Some(branch),
     _ => None,
 };
@@ -104,7 +104,7 @@ impl EventEmitter<TitleBarEvent> for TitleBar {}
 impl TitleBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let navigation = router::trail(cx);
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
 
         cx.observe(&navigation, |this, _, cx| {
             this.busy = None;
@@ -112,7 +112,7 @@ impl TitleBar {
         })
         .detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
-        cx.observe(&Sonora::global(cx).session.clone(), |_, _, cx| cx.notify())
+        cx.observe(&Musicat::global(cx).session.clone(), |_, _, cx| cx.notify())
             .detach();
         Self {
             navigation,
@@ -571,12 +571,12 @@ fn traffic_lights_inset(settings: &AppSettings, height: Pixels) -> Option<Pixels
     None
 }
 
-/// Whether the title bar shows the dev badge. A debug build shows it unless `SONORA_DEV_BADGE=0`
+/// Whether the title bar shows the dev badge. A debug build shows it unless `MUSICAT_DEV_BADGE=0`
 /// hides it, for screenshots that should look like a release.
 fn dev_badge_shown() -> bool {
     static SHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(debug_assertions)
-        && *SHOWN.get_or_init(|| std::env::var("SONORA_DEV_BADGE").as_deref() != Ok("0"))
+        && *SHOWN.get_or_init(|| std::env::var("MUSICAT_DEV_BADGE").as_deref() != Ok("0"))
 }
 
 /// The tag a debug build carries in its title bar, so it is never mistaken for a release. It names

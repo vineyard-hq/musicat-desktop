@@ -1190,7 +1190,7 @@ pub(super) mod tests {
             ("._track.mp3", false),
             ("._track.flac", false),
             (".hidden.mp3", true),
-            (".sonora-draft-12-3.flac", false),
+            (".musicat-draft-12-3.flac", false),
             ("track._demo.mp3", true),
             ("notes.txt", false),
             ("track.FLAC", true),

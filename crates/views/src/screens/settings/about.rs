@@ -16,7 +16,7 @@ use crate::shared::row_button::RowButton as _;
 /// How large the app icon stands, in covers.
 const MARK_TILE: f32 = 0.5;
 /// The app icon as this platform shows it, registered by the binary's asset source.
-const APP_ICON: &str = "brand/sonora.svg";
+const APP_ICON: &str = "brand/musicat.svg";
 impl SettingsView {
     pub(super) fn about_groups(&self) -> Vec<Group> {
         let itself = state::updates_itself()
@@ -205,7 +205,7 @@ impl SettingsView {
 /// Notepad on Windows refuses a file that Musicat still writes to, so the button opens a copy.
 /// `File::open` shares write access, and `fs::copy` documents no share mode.
 fn snapshot(log: &Path) -> io::Result<PathBuf> {
-    let copy = log.with_file_name("sonora.copy.log");
+    let copy = log.with_file_name("musicat.copy.log");
     io::copy(&mut File::open(log)?, &mut File::create(&copy)?)?;
     Ok(copy)
 }

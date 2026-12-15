@@ -19,7 +19,7 @@ use gpui::{
     Subscription, Window, div, px, relative, rgb, rgba, svg,
 };
 use i18n::t;
-use state::{DiscordBadge, DiscordName, PlaybackState, Sonora};
+use state::{DiscordBadge, DiscordName, Musicat, PlaybackState};
 use ui::ActiveTheme as _;
 use ui::Glowing as _;
 use ui::{Artwork, HoverFade, Label, Menu, MenuItem, Picker, Popover, Popovers, Text, tabular};
@@ -142,7 +142,7 @@ enum Timing {
 
 impl DiscordPreview {
     pub(in crate::screens::settings) fn new(cx: &mut Context<SettingsView>) -> Self {
-        let portraits = Sonora::global(cx).portraits.clone();
+        let portraits = Musicat::global(cx).portraits.clone();
         Self {
             since: Cell::new(Instant::now()),
             last_position: Cell::new(None),
@@ -185,7 +185,7 @@ pub(in crate::screens::settings) fn preview(
         .as_ref()
         .filter(|_| choice == DiscordBadge::Artist && !hidden && public_art)
         .and_then(|id| {
-            Sonora::global(cx)
+            Musicat::global(cx)
                 .portraits
                 .clone()
                 .update(cx, |portraits, cx| {
@@ -226,7 +226,7 @@ pub(in crate::screens::settings) fn preview(
     };
 
     let listening: SharedString = match name.shown(hidden) {
-        DiscordName::Sonora => MUSICAT.into(),
+        DiscordName::Musicat => MUSICAT.into(),
         DiscordName::Music => t!("settings-discord-preview-music"),
         DiscordName::Title => sample.title.clone(),
         DiscordName::Artist => sample.artist.clone(),
@@ -265,10 +265,10 @@ pub(in crate::screens::settings) fn preview(
     // the badge stands in for what it cannot show the way the status itself does
     let face = match choice {
         DiscordBadge::Off => None,
-        DiscordBadge::Sonora => Some(Face::Sonora),
+        DiscordBadge::Musicat => Some(Face::Musicat),
         DiscordBadge::Artist => match portrait {
             Some(url) if url.starts_with("https://") => Some(Face::Artist(url)),
-            _ => Some(Face::Sonora),
+            _ => Some(Face::Musicat),
         },
     };
     let badge = Badge {
@@ -441,7 +441,7 @@ struct Badge {
 /// What the badge shows: an artist's picture by url, or Musicat's icon.
 enum Face {
     Artist(String),
-    Sonora,
+    Musicat,
 }
 
 /// One button under the status: its id, its label, whether the status carries it, and what a
@@ -534,14 +534,14 @@ fn image(art: Option<String>, badge: Badge) -> Div {
     let Badge { face, menu } = badge;
     let spoken = face.as_ref().map(|face| match face {
         Face::Artist(_) => t!("settings-discord-badge-artist"),
-        Face::Sonora => SharedString::from(MUSICAT),
+        Face::Musicat => SharedString::from(MUSICAT),
     });
     let disc = match face {
         Some(Face::Artist(url)) => Artwork::new(Some(url))
             .size(BADGE_SIZE)
             .circle()
             .into_any_element(),
-        Some(Face::Sonora) => app_icon(BADGE_SIZE, BADGE_SIZE / 2., MUSICAT_MARK_SHARE),
+        Some(Face::Musicat) => app_icon(BADGE_SIZE, BADGE_SIZE / 2., MUSICAT_MARK_SHARE),
         None if menu.is_some() => div()
             .size(BADGE_SIZE)
             .flex()
@@ -651,7 +651,7 @@ fn app_icon(size: Pixels, radius: Pixels, share: f32) -> AnyElement {
         .bg(rgb(APP_ICON))
         .child(
             svg()
-                .path(icons::path("icons/sonora.svg"))
+                .path(icons::path("icons/musicat.svg"))
                 .size(size * share)
                 .text_color(rgb(APP_MARK)),
         )

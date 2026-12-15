@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context};
 use i18n::t;
-use state::Sonora;
+use state::Musicat;
 use ui::Switch;
 
 use super::Row;
@@ -10,7 +10,7 @@ use super::{Group, SettingsView, Slot};
 impl SettingsView {
     /// The Google Cast group, left out while the signed-in provider has no device list.
     pub(super) fn connect_groups(&self, cx: &App) -> Vec<Group> {
-        if !Sonora::global(cx).devices.read(cx).supported() {
+        if !Musicat::global(cx).devices.read(cx).supported() {
             return Vec::new();
         }
         vec![Group::new("settings-group-youtube-cast").rows([Slot::YouTubeCast])]

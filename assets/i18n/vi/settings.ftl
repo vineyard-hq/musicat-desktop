@@ -105,8 +105,6 @@ settings-theme = Giao diện
 settings-theme-detail = Chọn bảng màu của ứng dụng
 settings-opacity = Độ mờ đục
 settings-opacity-detail = Điều chỉnh độ mờ đục của nền ứng dụng
-settings-theme-explore = Khám phá giao diện cộng đồng
-settings-theme-explore-detail = Tìm giao diện do người khác tạo và cài đặt chỉ với một cú nhấp
 settings-theme-delete = Xóa giao diện
 settings-theme-delete-title = Xóa { $name }?
 settings-theme-delete-detail = Thao tác này xóa giao diện khỏi thư mục giao diện của bạn. Không thể hoàn tác.
@@ -222,7 +220,6 @@ settings-discord-preview-hint = Nhấp vào tên, huy hiệu hoặc một nút �
 
 # the Discord status when the track is left out of it
 discord-listening = Đang nghe nhạc
-get-sonora = Tải Sonora
 settings-fullscreen-controls-autohide-automatic = Tự động
 settings-fullscreen-controls-autohide-always-hidden = Luôn ẩn
 settings-fullscreen-controls-autohide-always-shown = Luôn hiện

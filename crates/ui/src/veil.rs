@@ -38,11 +38,15 @@ impl VeilRamp {
     }
 }
 
-/// Whether backdrop blurs are drawn at all. `SONORA_BLUR=0` turns them off for a renderer that
-/// cannot afford them, and every haze falls back to its flat colour.
+/// Whether backdrop blurs are drawn at all. `MUSICAT_BLUR=0` turns them off for a renderer that
+/// cannot afford them, and every haze falls back to its flat colour. `SONORA_BLUR`, its name
+/// before the rename, still counts while `MUSICAT_BLUR` is unset.
 pub fn effects() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SONORA_BLUR").as_deref() != Ok("0"))
+    *ON.get_or_init(|| {
+        let blur = std::env::var("MUSICAT_BLUR").or_else(|_| std::env::var("SONORA_BLUR"));
+        blur.as_deref() != Ok("0")
+    })
 }
 
 /// A band that blurs what passes under it, at full strength along `edge` and fading to nothing

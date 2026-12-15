@@ -8,7 +8,7 @@ with the dependency revisions pinned in `Cargo.lock`.
 The binary embeds:
 
 - Inter — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
-- Sonora Hangul, cut from Pretendard — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
+- Musicat Hangul, cut from Pretendard — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
 - Vazirmatn — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
 - Lucide icons — ISC License, `assets/icons/lucide/LICENSE`
 - Iconoir — MIT License, `assets/icons/iconoir/LICENSE`
@@ -1038,10 +1038,10 @@ Used by 28 crate(s):
 - [lyrics 0.52.0](https://crates.io/crates/lyrics) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
 - [music 0.52.0](https://crates.io/crates/music) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
 - [musicat 0.52.0](https://crates.io/crates/musicat) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
+- [musicat-desktop 0.52.0](https://crates.io/crates/musicat-desktop) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
 - [probe 0.52.0](https://crates.io/crates/probe) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
 - [router 0.52.0](https://crates.io/crates/router) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
 - [scrobble 0.52.0](https://crates.io/crates/scrobble) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
-- [sonora 0.52.0](https://crates.io/crates/sonora) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
 - [sound 0.52.0](https://crates.io/crates/sound) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
 - [soundcloud 0.52.0](https://crates.io/crates/soundcloud) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>
 - [state 0.52.0](https://crates.io/crates/state) — Copyright © 2007 Free Software Foundation, Inc. <https://fsf.org/>; Copyright (C) <year> <name of author>

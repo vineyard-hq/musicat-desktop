@@ -1,62 +1,63 @@
 # cli
 
 Musicat's command line: control a running Musicat from a terminal or a script. 
-It is the same `sonora` binary the app starts from, so there is nothing else to install.
+It is the same `musicat` binary the app starts from, so there is nothing else to install. The Nix
+package also installs `sonora` as an alias, so scripts written before the rename keep working.
 
 ```sh
-sonora toggle
-sonora current | jq .track.title
-sonora search crescent shaped depression | fzf | awk '{print $NF}' | xargs sonora play-next
+musicat toggle
+musicat current | jq .track.title
+musicat search crescent shaped depression | fzf | awk '{print $NF}' | xargs musicat play-next
 ```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `sonora` | Start Musicat, or bring the running one to the front |
-| `sonora <file\|link>...` | Play files, or open a provider's link, as a file manager's "Open With" does |
-| `sonora play` / `pause` / `toggle` | Resume, pause, or switch between the two |
-| `sonora play <file\|link>...` | Play now; the rest of the queue carries on after |
-| `sonora play -s <query> [-t TYPE]` | Find the best hit of a search and play it now |
-| `sonora next` / `prev` | Skip to the next track, or go back to the previous one |
-| `sonora seek <0-100\|TIME\|±STEP>` | Jump to a percent of the current track, a time such as `1:30`, or a step such as `+10` |
-| `sonora current` | Print what plays now as JSON, or `null` when nothing is loaded |
-| `sonora queue` | Print the queue: what played, what plays and what follows, without changing it |
-| `sonora queue remove <uid>` | Remove the upcoming queue row with that id |
-| `sonora queue move <uid> <gap>` | Move an upcoming row to a gap, counting from 0 |
-| `sonora queue clear` | Drop everything queued after the current track |
-| `sonora lyrics` | Print the lyrics of the current track, without looking any up |
-| `sonora like [on\|off\|toggle]` | Print or change whether the current track is a favorite |
-| `sonora playlist list` | List your playlists |
-| `sonora playlist create <name> [--tracks ID...] [--local]` | Create a playlist, optionally with tracks |
-| `sonora playlist rename <id> <name>` | Rename a playlist |
-| `sonora playlist public <id> on\|off` | Change a playlist's visibility |
-| `sonora playlist add <id> <track>...` | Add tracks to a playlist |
-| `sonora playlist remove <id> <track>...` | Remove tracks from a playlist |
-| `sonora playlist delete <id>` | Delete a playlist |
-| `sonora watch [--position]` | Print what plays again on every change, one line of JSON each, until stopped |
-| `sonora volume [N\|+N\|-N]` | Print the volume, set it from 0 to 100, or step it |
-| `sonora mute [on\|off\|toggle]` | Print or change whether playback is muted |
-| `sonora shuffle [on\|off\|toggle]` | Print shuffle, or switch it |
-| `sonora repeat [off\|all\|one]` | Print repeat, or set it |
-| `sonora add <file\|link>...` | Queue after the tracks queued by hand |
-| `sonora add --at N <file\|link>...` | Queue at position `N`: 1 plays next, 2 leaves one track ahead |
-| `sonora play-next <file\|link>...` | Queue right after the current track |
-| `sonora add -s <query> [-t TYPE]` | Queue the best hit of a search, the one `search` lists first |
-| `sonora play -s <query> --local` | Search the local library instead of the current provider; `add` and `play-next` take `--local` too |
-| `sonora search <query> [-t TYPE] [-n N]` | Search the current provider |
-| `sonora providers` | List the providers and which one is current |
-| `sonora provider [slug]` | Print the current provider, or switch to one that has an account |
-| `sonora completions <shell>` | Print a completion script for bash, zsh, fish, elvish or PowerShell |
-| `sonora -v` | Print the version |
+| `musicat` | Start Musicat, or bring the running one to the front |
+| `musicat <file\|link>...` | Play files, or open a provider's link, as a file manager's "Open With" does |
+| `musicat play` / `pause` / `toggle` | Resume, pause, or switch between the two |
+| `musicat play <file\|link>...` | Play now; the rest of the queue carries on after |
+| `musicat play -s <query> [-t TYPE]` | Find the best hit of a search and play it now |
+| `musicat next` / `prev` | Skip to the next track, or go back to the previous one |
+| `musicat seek <0-100\|TIME\|±STEP>` | Jump to a percent of the current track, a time such as `1:30`, or a step such as `+10` |
+| `musicat current` | Print what plays now as JSON, or `null` when nothing is loaded |
+| `musicat queue` | Print the queue: what played, what plays and what follows, without changing it |
+| `musicat queue remove <uid>` | Remove the upcoming queue row with that id |
+| `musicat queue move <uid> <gap>` | Move an upcoming row to a gap, counting from 0 |
+| `musicat queue clear` | Drop everything queued after the current track |
+| `musicat lyrics` | Print the lyrics of the current track, without looking any up |
+| `musicat like [on\|off\|toggle]` | Print or change whether the current track is a favorite |
+| `musicat playlist list` | List your playlists |
+| `musicat playlist create <name> [--tracks ID...] [--local]` | Create a playlist, optionally with tracks |
+| `musicat playlist rename <id> <name>` | Rename a playlist |
+| `musicat playlist public <id> on\|off` | Change a playlist's visibility |
+| `musicat playlist add <id> <track>...` | Add tracks to a playlist |
+| `musicat playlist remove <id> <track>...` | Remove tracks from a playlist |
+| `musicat playlist delete <id>` | Delete a playlist |
+| `musicat watch [--position]` | Print what plays again on every change, one line of JSON each, until stopped |
+| `musicat volume [N\|+N\|-N]` | Print the volume, set it from 0 to 100, or step it |
+| `musicat mute [on\|off\|toggle]` | Print or change whether playback is muted |
+| `musicat shuffle [on\|off\|toggle]` | Print shuffle, or switch it |
+| `musicat repeat [off\|all\|one]` | Print repeat, or set it |
+| `musicat add <file\|link>...` | Queue after the tracks queued by hand |
+| `musicat add --at N <file\|link>...` | Queue at position `N`: 1 plays next, 2 leaves one track ahead |
+| `musicat play-next <file\|link>...` | Queue right after the current track |
+| `musicat add -s <query> [-t TYPE]` | Queue the best hit of a search, the one `search` lists first |
+| `musicat play -s <query> --local` | Search the local library instead of the current provider; `add` and `play-next` take `--local` too |
+| `musicat search <query> [-t TYPE] [-n N]` | Search the current provider |
+| `musicat providers` | List the providers and which one is current |
+| `musicat provider [slug]` | Print the current provider, or switch to one that has an account |
+| `musicat completions <shell>` | Print a completion script for bash, zsh, fish, elvish or PowerShell |
+| `musicat -v` | Print the version |
 
-`TYPE` is `song`, `album`, `artist` or `playlist`; `-s` takes a song unless told otherwise. `sonora <command> --help` describes each one.
+`TYPE` is `song`, `album`, `artist` or `playlist`; `-s` takes a song unless told otherwise. `musicat <command> --help` describes each one.
 
 `--local` (`-l`) finds the best match in the local library with the same ranking the search page uses, and asks no provider. An album, artist or playlist queues all of its local songs. With no match, the command prints `nothing found for '<query>'`, exits with 1 and leaves playback as it is.
 
 `like` prints `on` or `off`; `--json` prints the state as a boolean. `on` and `off` are
 idempotent, and `toggle` flips the current track's favorite state. The same state appears in
-`sonora current` as `liked`.
+`musicat current` as `liked`.
 
 `mute` prints `on` or `off`; `--json` prints a boolean. Muting remembers the current volume for
 unmute, and a volume change while muted clears that remembered level.
@@ -66,8 +67,8 @@ includes SoundCloud tracks or local files is rejected before any item is queued 
 
 ### Playlists
 
-`sonora playlist list --json` prints each playlist's `id`, which the other actions take. Track
-arguments are provider track ids, the `id` field of `sonora search --json`. An action answers once
+`musicat playlist list --json` prints each playlist's `id`, which the other actions take. Track
+arguments are provider track ids, the `id` field of `musicat search --json`. An action answers once
 Musicat accepts the change; the app posts a toast when the provider finishes it, as it does for
 edits made in the UI. Use `--local` on `create` to make the playlist in the local library.
 
@@ -86,9 +87,9 @@ given. `play` puts them right after the current track and skips to them, as `pla
 - `add --at N` puts the items at a 1-based position in the upcoming queue: `1` is the same as
   `play-next`, `2` leaves one upcoming track ahead, and a position past the end appends. Suggested
   tracks do not count, so a position never lands among them. It works with `-s` too, as in
-  `sonora add -s "one more time" --at 2`.
+  `musicat add -s "one more time" --at 2`.
 
-`sonora queue --json` gives every row a `uid`, the id `queue remove` and `queue move` take. Keep
+`musicat queue --json` gives every row a `uid`, the id `queue remove` and `queue move` take. Keep
 the `uid` instead of a row number: positions change as tracks play. A gap counts from the current
 track, so `0` puts the row next and a gap past the end appends. While another device has playback
 its queue is the one on show, with no `uid`, and queue edits are refused.
@@ -100,17 +101,17 @@ step from where the track plays as `+10`, `-10` or `-1:30`, in seconds. A step s
 track, so `-10` near the start goes back to it. Bound to keys, as in Hyprland:
 
 ```
-bind = SUPER, right, exec, sonora seek +10
-bind = SUPER, left, exec, sonora seek -10
+bind = SUPER, right, exec, musicat seek +10
+bind = SUPER, left, exec, musicat seek -10
 ```
 
 ### Searching
 
-The words of a query need no quotes, `sonora search one more time` works as it is. Quote them
+The words of a query need no quotes, `musicat search one more time` works as it is. Quote them
 when they hold characters the shell reads first, such as `'`, `?`, `&` or `!`:
 
 ```sh
-sonora play -s "What's Up?"
+musicat play -s "What's Up?"
 ```
 
 `search` ranks the provider's answers against your library the way the search page does. When a public
@@ -135,9 +136,9 @@ is JSON either way.
 `--json` prints any answer as one line of JSON for a script, without an envelope:
 
 ```sh
-sonora volume --json          # 80
-sonora providers --json       # [{"slug":"musicat-account","stored":true,"current":true},…]
-sonora search daft punk --json | jq -er '.[0].link | select(length > 0)'
+musicat volume --json          # 80
+musicat providers --json       # [{"slug":"musicat-account","stored":true,"current":true},…]
+musicat search daft punk --json | jq -er '.[0].link | select(length > 0)'
 ```
 
 `current` answers:
@@ -172,19 +173,19 @@ listed. At most 100 previous and 100 upcoming tracks are listed (`wire::QUEUE_LI
 recent previous and next upcoming first in play order, with `truncated` set when either was cut:
 
 ```sh
-sonora queue
-sonora queue --json | jq '.upcoming[].track.title'
+musicat queue
+musicat queue --json | jq '.upcoming[].track.title'
 ```
 
 ```json
-{"previous":[],"current":{"track":{"id":"…","title":"One More Time","artists":["Daft Punk"],"album":"Discovery","cover":"https://…","duration":320},"kind":"context","uid":"sonora-4514d84b51f6a941"},"upcoming":[],"truncated":false}
+{"previous":[],"current":{"track":{"id":"…","title":"One More Time","artists":["Daft Punk"],"album":"Discovery","cover":"https://…","duration":320},"kind":"context","uid":"musicat-4514d84b51f6a941"},"upcoming":[],"truncated":false}
 ```
 
 An empty queue prints `Queue is empty.` as text, and the same shape with empty lists and a
 `null` current as JSON.
 
 `state` is `playing`, `paused`, `loading` or `idle`. Times are whole seconds, the volume a percent.
-`provider` is the slug `sonora providers` lists, `local` for a file. `origin` is what the track was
+`provider` is the slug `musicat providers` lists, `local` for a file. `origin` is what the track was
 queued from, `null` when it was queued on its own; its `kind` is `album`, `playlist`, `artist`,
 `radio`, `liked` or `local`.
 
@@ -195,8 +196,8 @@ the volume, shuffle or repeat, one line of JSON each, for a status bar to follow
 every second. `--position` also prints a line every second while a track plays, for a clock.
 
 ```sh
-sonora watch | jq --unbuffered -r '.track.title // ""'
-sonora watch --position > nowplaying.json    # read by a stream overlay
+musicat watch | jq --unbuffered -r '.track.title // ""'
+musicat watch --position > nowplaying.json    # read by a stream overlay
 ```
 
 A line is `null` while nothing is loaded. It runs until stopped, and ends with code 0 when Musicat
@@ -219,20 +220,20 @@ does. `play` with a link or a search, `add` and every other command still exit w
 ### Completions
 
 ```sh
-sonora completions bash > ~/.local/share/bash-completion/completions/sonora
-sonora completions zsh > "${fpath[1]}/_sonora"
-sonora completions fish > ~/.config/fish/completions/sonora.fish
+musicat completions bash > ~/.local/share/bash-completion/completions/musicat
+musicat completions zsh > "${fpath[1]}/_musicat"
+musicat completions fish > ~/.config/fish/completions/musicat.fish
 ```
 
 ## How it works
 
-A command starts a second, short-lived `sonora` process. It reads the command line, sends the
+A command starts a second, short-lived `musicat` process. It reads the command line, sends the
 command to the running Musicat over the instance socket, prints the answer and exits. It never
 opens a window, a log file or a runtime, except for `sonora play <files>` with none running,
 which goes on as a plain `sonora <files>` launch.
 
 ```
-sonora next                                     running Musicat
+musicat next                                     running Musicat
 ───────────                                     ──────────────
 cli::parse  → CommandType::Remote               single::serve reads one line
 single::connect, wire::exchange   ── request ─▶ state::Control::answer
@@ -245,14 +246,11 @@ can reach it:
 
 | Platform | Socket |
 |---|---|
-| Linux | `$XDG_RUNTIME_DIR/sonora.sock`, or `$XDG_RUNTIME_DIR/app/<id>/` in Flatpak |
+| Linux | `$XDG_RUNTIME_DIR/musicat.sock` |
 | macOS | the per-user temporary folder |
-| Windows | the named pipe `sonora.sock`, open to your account only |
+| Windows | the named pipe `musicat.sock`, open to your account only |
 
-A debug build uses `sonora-dev.sock`, so it never talks to an installed Musicat.
-
-A Flatpak Musicat is reached from inside its sandbox, so run commands through it:
-`flatpak run <id> next`.
+A debug build uses `musicat-dev.sock`, so it never talks to an installed Musicat.
 
 ### Protocol
 
@@ -297,7 +295,7 @@ a file manager's launch still uses.
 Outside this crate:
 
 - `crates/state/src/control.rs` carries a `Request` out against the app's state.
-- `crates/sonora/src/single.rs` is the socket, `crates/sonora/src/console.rs` the Windows
+- `crates/desktop/src/single.rs` is the socket, `crates/desktop/src/console.rs` the Windows
   console, and `main.rs` calls `cli::parse` before anything else starts.
 
 The crate knows nothing of GPUI or of the app's state, so it can be built and read on its own.
@@ -330,8 +328,8 @@ with `truncated` set when there were more; `current` and `next` are picked befor
 text form prints one line each, with its time when synced and its romanization under it:
 
 ```sh
-sonora lyrics
-sonora lyrics --json | jq -r .current.text
+musicat lyrics
+musicat lyrics --json | jq -r .current.text
 ```
 
 ```json

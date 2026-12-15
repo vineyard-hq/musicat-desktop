@@ -2,7 +2,7 @@ use gpui::accesskit::Toggled;
 use gpui::prelude::*;
 use gpui::{App, Entity, Window, div};
 use music::MediaKind;
-use state::{ListenMode, Playback, Repeat, Shelf, Sonora};
+use state::{ListenMode, Musicat, Playback, Repeat, Shelf};
 use ui::{ActiveTheme as _, Button, Side};
 
 use crate::shared::ambient;
@@ -35,12 +35,13 @@ pub(crate) struct Transport {
 impl LikeButton {
     pub(crate) fn new(track: Option<&music::Track>, playback: &Entity<Playback>, cx: &App) -> Self {
         let id = track.and_then(|track| track.id.as_ref());
-        let sonora = Sonora::global(cx);
-        let library = sonora.library.read(cx);
+        let musicat = Musicat::global(cx);
+        let library = musicat.library.read(cx);
         let shelf = id.and_then(Shelf::of_track);
         Self {
             known: shelf.is_some(),
-            saves: shelf.is_none_or(|shelf| sonora.session.read(cx).saves(shelf, MediaKind::Track)),
+            saves: shelf
+                .is_none_or(|shelf| musicat.session.read(cx).saves(shelf, MediaKind::Track)),
             saved: id.is_some_and(|id| library.saved(id)),
             station: ListenMode::of(track).live(),
             playback: playback.clone(),
@@ -58,7 +59,7 @@ impl LikeButton {
 impl RenderOnce for LikeButton {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         let playback = self.playback;
         let saved = self.saved;
         // a hidden heart keeps its room so the controls beside it stay where they are
@@ -126,7 +127,7 @@ impl RenderOnce for Transport {
 
 fn toggle(playback: &Entity<Playback>, big: bool, frosted: bool, cx: &App) -> Button {
     let held = playback.read(cx);
-    let steered = Sonora::global(cx).devices.read(cx).steered();
+    let steered = Musicat::global(cx).devices.read(cx).steered();
     let playing = steered
         .as_ref()
         .map_or_else(|| held.wants_playing(), |remote| remote.state.playing);

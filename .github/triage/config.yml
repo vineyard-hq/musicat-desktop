@@ -9,7 +9,7 @@
 
 labels:
   bug: something that used to work, or clearly should, does not
-  enhancement: a request for behaviour Sonora does not have yet
+  enhancement: a request for behaviour Musicat does not have yet
   documentation: the README or privacy notice reads wrong
   question: the reporter wants to know how something works rather than reporting a defect
   playback: audio output, stutter, gaps, seeking, volume, the equalizer, device switching
@@ -25,7 +25,7 @@ labels:
   icons: the icon packs
   webview: the cookie sign-in browser window
   nix: the flake, the devShell, building under Nix
-  packaging: Flatpak, AUR, Homebrew, the disk image, the Windows installer, updates
+  packaging: the AppImage, the disk image, the Windows installer, updates
   ci: the release workflow or anything else under .github
 
 platforms:
@@ -33,26 +33,7 @@ platforms:
   macos: reproduces on macOS, or is specific to AppKit, Gatekeeper or the disk image
   windows: reproduces on Windows, or is specific to WebView2, MSVC or the installer
 
-people:
-  nolight132:
-    areas: [question, ui, lyrics, player, playback, packaging, settings, ci]
-    hardware: [linux, pipewire, wayland, niri]
-
-  zxsleebu:
-    areas: [question, ui, library, player, lyrics]
-    hardware: [linux, wayland, kde]
-
-  imizgun:
-    areas: [question, local, library, playback, ui]
-    hardware: [linux, wayland, niri, pipewire]
-
-  fx-got:
-    areas: [youtube, library, player, settings, ui]
-    hardware: [windows]
-
-  Makakashan:
-    areas: [i18n, packaging]
-    hardware: [linux, wayland, niri, pipewire]
+people: {}
 
 # What a report has to contain before anyone can act on it. The bot asks for whichever of
 # these a maintainer would be blocked without, once, and labels the issue needs-info until it
@@ -60,13 +41,13 @@ people:
 # covering the failure says more than steps ever could, and most of what looks wrong on screen
 # needs neither a log nor a driver.
 required:
-  - a Sonora version
-  - how Sonora was installed
+  - a Musicat version
+  - how Musicat was installed
   - the operating system, and on Linux whether the session is Wayland or X11
   - which provider the reporter was using, for anything that touches playback, sign-in,
     the library or search
   - what the reporter was doing when it went wrong, when neither the report nor a log says
-  - a log excerpt from sonora.log covering the failure, for a crash, a hang, a sign-in
+  - a log excerpt from musicat.log covering the failure, for a crash, a hang, a sign-in
     problem or anything audio related
   - the GPU and its graphics driver, for a rendering fault, a blank window or a window that
     will not draw

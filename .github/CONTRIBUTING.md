@@ -6,11 +6,11 @@ first.
 
 ## Building
 
-The Cargo package is still named `sonora`. Use Nix where available. The dev shell has everything:
+The executable is `musicat`, built by the `musicat-desktop` package. Use Nix where available. The dev shell has everything:
 
 ```sh
 nix develop          # or: direnv allow
-cargo run --locked --package sonora
+cargo run --locked --package musicat-desktop
 ```
 
 Without Nix you need [rustup](https://rustup.rs), which picks up `rust-toolchain.toml`, plus a
@@ -21,7 +21,7 @@ those from your package manager.
 For hot reload, start Musicat through `dx` from the dev shell instead of `cargo run`:
 
 ```sh
-dx serve --hot-patch --package sonora --features hot-reload
+dx serve --hot-patch --package musicat-desktop --features hot-reload
 ```
 
 Saving a file patches the running debug build, and every window renders again with the new code

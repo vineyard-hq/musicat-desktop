@@ -21,7 +21,7 @@ use ui::{
     css_ease_out, snapped,
 };
 
-use state::{Outcome, SessionEvent, Shelf, Sonora, Toasts};
+use state::{Musicat, Outcome, SessionEvent, Shelf, Toasts};
 
 use crate::chrome::{Footing, Timeline};
 use crate::shared::hero::{COVER_FLIGHT, PageHero};
@@ -190,7 +190,7 @@ pub(crate) struct CoverViewer {
 
 impl CoverViewer {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let session = Sonora::global(cx).session.clone();
+        let session = Musicat::global(cx).session.clone();
         cx.subscribe(&session, |this, _, event, cx| {
             // These sign events clear and reload a provider page under a new account, possibly
             // within one frame, so the page's stale check can miss it. A local item's art does
@@ -236,7 +236,7 @@ impl CoverViewer {
         cx: &mut Context<Self>,
     ) {
         let shelf = owner.as_ref().map_or(Shelf::Streaming, |owner| owner.shelf);
-        let client = Sonora::global(cx).session.read(cx).client_of(shelf);
+        let client = Musicat::global(cx).session.read(cx).client_of(shelf);
         let full = client
             .and_then(|client| client.cover_original(&large))
             .filter(|full| full != &large)

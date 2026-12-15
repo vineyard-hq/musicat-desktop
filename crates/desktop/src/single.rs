@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 /// never holds a thread for good.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// The reply channel for `sonora quit`, paired with a signal fired once the reply has been
+/// The reply channel for `musicat quit`, paired with a signal fired once the reply has been
 /// written to the socket so shutdown does not exit before the CLI reads it.
 pub struct QuitReply {
     reply: oneshot::Sender<Reply>,
@@ -31,10 +31,10 @@ impl QuitReply {
 pub enum Asked {
     /// A command answered once.
     Once(Request, Instant, oneshot::Sender<Reply>),
-    /// `sonora watch`, answered again on every change until the command line hangs up and the
+    /// `musicat watch`, answered again on every change until the command line hangs up and the
     /// receiver goes with it.
     Watch(Watch, UnboundedSender<Reply>),
-    /// `sonora quit`, answered once shutdown decides whether it can proceed.
+    /// `musicat quit`, answered once shutdown decides whether it can proceed.
     Quit(QuitReply),
 }
 
@@ -249,7 +249,7 @@ fn serve_command(
     }
 }
 
-/// Keeps a `sonora watch` connection open, writing each reply the app sends until the command
+/// Keeps a `musicat watch` connection open, writing each reply the app sends until the command
 /// line hangs up. A write that fails ends it, which drops the receiver, so the app stops
 /// sending to it.
 fn follow(writer: &mut impl Write, watch: Watch, commands: &UnboundedSender<Asked>) {

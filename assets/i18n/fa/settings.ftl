@@ -107,8 +107,6 @@ settings-theme = پوسته
 settings-theme-detail = پالت رنگی برنامه را انتخاب کنید
 settings-opacity = شفافیت
 settings-opacity-detail = شفافیت پس‌زمینهٔ برنامه را تنظیم کنید
-settings-theme-explore = کاوش پوسته‌های ساختهٔ کاربران
-settings-theme-explore-detail = پوسته‌هایی را که دیگران ساخته‌اند پیدا کنید و با یک کلیک نصب کنید
 settings-theme-delete = حذف پوسته
 settings-theme-delete-title = { $name } حذف شود؟
 settings-theme-delete-detail = این کار آن را از پوشهٔ پوسته‌های شما حذف می‌کند. قابل بازگشت نیست.
@@ -229,7 +227,6 @@ settings-discord-preview-hint = برای تغییر آن، روی نام، نش�
 
 # the Discord status when the track is left out of it
 discord-listening = در حال گوش دادن به موسیقی
-get-sonora = دریافت Sonora
 settings-fullscreen-controls-autohide-automatic = خودکار
 settings-fullscreen-controls-autohide-always-hidden = همیشه پنهان
 settings-fullscreen-controls-autohide-always-shown = همیشه نمایان

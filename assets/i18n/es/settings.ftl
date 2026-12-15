@@ -106,8 +106,6 @@ settings-theme = Tema
 settings-theme-detail = Elige la paleta de colores de la aplicación
 settings-opacity = Opacidad
 settings-opacity-detail = Ajusta la opacidad del fondo de la aplicación
-settings-theme-explore = Explorar temas de la comunidad
-settings-theme-explore-detail = Encuentra temas creados por otras personas e instálalos con un clic
 settings-theme-delete = Eliminar tema
 settings-theme-delete-title = ¿Eliminar { $name }?
 settings-theme-delete-detail = Se quitará de tu carpeta de temas. Esta acción no se puede deshacer.
@@ -223,7 +221,6 @@ settings-discord-preview-hint = Haz clic en el nombre, la insignia o un botón p
 
 # the Discord status when the track is left out of it
 discord-listening = Escuchando música
-get-sonora = Consigue Sonora
 settings-fullscreen-controls-autohide-automatic = Automático
 settings-fullscreen-controls-autohide-always-hidden = Siempre ocultos
 settings-fullscreen-controls-autohide-always-shown = Siempre visibles
