@@ -83,7 +83,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat opens its window sooner, loading the Korean font after it appears.
 - YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
 - Settings opens in a slightly wider, shorter dialog.
-- Musicat automatically chooses word-synced lyrics when available and keeps the same lyrics throughout playback.
+- Drag either sidebar smoothly all the way closed.
 - Settings lists its pages under Preferences, Interface, Player and Integrations, with Library, About and Player bar opening from General and Appearance.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
@@ -97,6 +97,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SoundCloud songs show a logo beside the title, and song subtitles show the artist credits.
 - Settings opens in a larger dialog with a wider sidebar and a darker backdrop.
 - Settings opens on Account, and revisited pages start at the top.
+- Musicat automatically chooses word-synced lyrics when available and keeps the same lyrics throughout playback.
 - The lyrics panel stays closed when Musicat relaunches.
 - General settings lets you include or exclude SoundCloud from search and lists your local music folders.
 - Settings simplifies the Startup, Lyrics, Debug and Account sections.
@@ -161,6 +162,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A song whose connection breaks partway through while paused now waits for you to press play before moving on.
 - On a see-through window, the visualizer band no longer darkens and then jumps as the fullscreen player opens.
 - The player bar's controls no longer jump a pixel as the fullscreen player opens in a narrow window.
+- Sidebars open and close at the chosen animation speed.
+- Album grids no longer jitter while a sidebar opens or closes.
 - Password fields no longer copy or cut their text to the clipboard.
 - Quick taps of the queue, lyrics, sidebar and fullscreen shortcuts all register; only a held key is slowed.
 - Tooltips that follow the pointer stop at the window edge instead of running past it.

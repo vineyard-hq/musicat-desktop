@@ -5,7 +5,7 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FontWeight, Pixels, Point, Render, ScrollEvent,
-    ScrollHandle, SharedString, Task, WeakEntity, Window, div, point, px,
+    ScrollHandle, SharedString, Task, WeakEntity, Window, div, point,
 };
 
 use crate::chrome::Chrome;
@@ -34,7 +34,7 @@ use crate::shared::countdown;
 use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{HeroMetaStrip, HeroPlayButton, PageHero};
 use crate::shared::menus::{ItemMenu, artist_menu};
-use crate::shared::page::{Page, Seat};
+use crate::shared::page::{Page, Seat, Span};
 use crate::shared::picks::{Picks, Shape};
 use crate::shared::shelved::Shelved;
 use crate::shared::shelves::CardRail;
@@ -526,7 +526,7 @@ impl ArtistView {
             return Pixels::ZERO;
         }
 
-        let grid = CardGrid::layout(self.width.get(), window);
+        let grid = CardGrid::layout(self.span(window, cx), window);
         let card = Card::tile_height(grid.card, window, cx);
         card * rows as f32 + release_gap(window) * rows.saturating_sub(1) as f32
     }
@@ -591,19 +591,26 @@ impl ArtistView {
         }
     }
 
+    /// The width the releases and rails span, held steady at rest.
+    fn span(&self, window: &Window, cx: &App) -> Span {
+        Page::framed_span(window, cx).held(self.width.get())
+    }
+
     /// Holds the releases grid still when the page changes width. A narrower page packs the
     /// cards into fewer columns and more rows, which slides whatever the user was looking at
     /// down the page; this moves the scroll by as much as the row under the top edge moved,
     /// so the same releases stay where they were. The row heights are uniform here, so the
     /// anchor is the first card of that row and nothing but the packing has to be remembered.
     fn hold_releases(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let grid = CardGrid::layout(self.width.get(), window);
+        let grid = CardGrid::layout(self.span(window, cx), window);
         let columns = grid.columns.max(1);
         let tile = Card::tile_height(grid.card, window, cx);
         let (was_columns, was_tile) = (self.release_columns, self.release_tile);
         self.release_columns = columns;
         self.release_tile = tile;
-        if was_columns == 0 || (was_columns == columns && (was_tile - tile).abs() < px(0.5)) {
+        // A slow slide changes the tiles by fractions of a pixel a frame, which add up over
+        // the rows above the anchor, so every change is held however small.
+        if was_columns == 0 || (was_columns == columns && was_tile == tile) {
             return;
         }
         let Some(lead) = self.release_lead.get() else {
@@ -618,22 +625,18 @@ impl ArtistView {
         if depth <= Pixels::ZERO {
             return;
         }
-        let gap = release_gap(window);
-        let before = self.shown_releases(was_columns, cx).div_ceil(was_columns);
-        let (row, into) = Deck::at(&vec![was_tile; before], gap, depth);
-        let share = match was_tile > Pixels::ZERO {
-            true => into / was_tile,
-            false => 0.,
+        let was = Packing {
+            columns: was_columns,
+            tile: was_tile,
+            rows: self.shown_releases(was_columns, cx).div_ceil(was_columns),
         };
-
-        let after = self.shown_releases(columns, cx).div_ceil(columns);
-        let landed = (row * was_columns / columns).min(after.saturating_sub(1));
-        let top = Deck::tops(&vec![tile; after], gap)
-            .get(landed)
-            .copied()
-            .unwrap_or_default();
-        let moved = top + tile * share - depth;
-        if moved.abs() < px(0.5) {
+        let now = Packing {
+            columns,
+            tile,
+            rows: self.shown_releases(columns, cx).div_ceil(columns),
+        };
+        let moved = was.shift(now, depth, release_gap(window));
+        if moved == Pixels::ZERO {
             return;
         }
 
@@ -707,7 +710,7 @@ impl ArtistView {
             false => cards::release_filters(local, albums.iter().map(|album| album.release_type)),
         };
 
-        let grid = CardGrid::layout(self.width.get(), window);
+        let grid = CardGrid::layout(self.span(window, cx), window);
         let gap = release_gap(window);
         let releases = match loading {
             true => div()
@@ -838,7 +841,7 @@ impl ArtistView {
 
     /// The recommendation rail under the releases: what the artist guests on. A rail
     /// still on its way reads as skeletons only while nothing of it is up.
-    fn recommended(&self, cx: &mut App) -> Vec<AnyElement> {
+    fn recommended(&self, window: &Window, cx: &mut App) -> Vec<AnyElement> {
         let inset = cx.theme().metrics.inset;
         let detail = self.detail.read(cx);
         let filling = detail.is_filling();
@@ -850,7 +853,7 @@ impl ArtistView {
                     "artist-appears",
                     0,
                     t!("artist-appears-on"),
-                    self.width.get(),
+                    self.span(window, cx),
                 )
                 .into_any_element(),
             ),
@@ -862,7 +865,7 @@ impl ArtistView {
                         "artist-appears",
                         0,
                         t!("artist-appears-on"),
-                        self.width.get(),
+                        self.span(window, cx),
                     )
                     .subject(&self.artist_id)
                     .cards(appears, move |index, _, cx| {
@@ -1303,8 +1306,9 @@ impl Render for ArtistView {
 
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
-        let width = Page::framed_width(window, cx);
-        let resized = self.width.follow(width);
+        let span = Page::framed_span(window, cx);
+        let width = span.now();
+        let resized = self.width.glide(width, span.sliding());
         if resized {
             self.table.set_width(width, cx);
         }
@@ -1377,7 +1381,7 @@ impl Render for ArtistView {
         let upcoming = self.upcoming_release(cx);
         let grid = self.releases(window, cx);
         let about = self.about(cx);
-        let rails = self.recommended(cx);
+        let rails = self.recommended(window, cx);
         let page = Scroller::new("artist-page", &self.scrollbar)
             .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
             .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
@@ -1431,6 +1435,33 @@ impl Render for ArtistView {
 
 /// The facts under the artist's name: the listener count, then the follower count. The follower
 /// count takes its own id, so it keeps the same id whether or not a listener count is shown.
+/// One packing of the releases grid: the cards a row holds, how tall each row stands and how
+/// many rows there are.
+#[derive(Clone, Copy)]
+struct Packing {
+    columns: usize,
+    tile: Pixels,
+    rows: usize,
+}
+
+impl Packing {
+    /// How far the scroll moves to keep the release `depth` below the top of the grid where it
+    /// was when the grid repacks from this packing to `now`, its rows `gap` apart.
+    fn shift(self, now: Packing, depth: Pixels, gap: Pixels) -> Pixels {
+        let (row, into) = Deck::at(&vec![self.tile; self.rows], gap, depth);
+        let share = match self.tile > Pixels::ZERO {
+            true => into / self.tile,
+            false => 0.,
+        };
+        let landed = (row * self.columns / now.columns.max(1)).min(now.rows.saturating_sub(1));
+        let top = Deck::tops(&vec![now.tile; now.rows], gap)
+            .get(landed)
+            .copied()
+            .unwrap_or_default();
+        top + now.tile * share - depth
+    }
+}
+
 fn artist_meta(listeners: Option<SharedString>, followers: Option<SharedString>) -> HeroMetaStrip {
     let strip = HeroMetaStrip::new();
     let strip = match listeners {
@@ -1754,9 +1785,30 @@ fn favorites_of(artist: Option<&ItemId>, cx: &App) -> Vec<Track> {
 
 #[cfg(test)]
 mod tests {
+    use gpui::px;
     use music::features::ArtistLink;
 
     use super::*;
+
+    #[test]
+    fn releases_hold_their_place_through_a_fraction_of_a_pixel() {
+        // Ten rows down, a slow slide grows each tile by a third of a pixel. The rows above
+        // the anchor add that up to more than three pixels the scroll has to follow.
+        let gap = px(24.);
+        let was = Packing {
+            columns: 5,
+            tile: px(200.),
+            rows: 20,
+        };
+        let now = Packing {
+            tile: px(200.3),
+            ..was
+        };
+        let depth = (was.tile + gap) * 10. + px(50.);
+        let moved = was.shift(now, depth, gap);
+        assert!((moved - px(3.075)).abs() < px(0.01), "{moved:?}");
+        assert_eq!(was.shift(was, depth, gap), Pixels::ZERO);
+    }
 
     fn empty_artist() -> Artist {
         Artist {

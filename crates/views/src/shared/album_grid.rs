@@ -10,6 +10,7 @@ use music::ItemId;
 use state::Playback;
 
 use crate::shared::cards;
+use crate::shared::page::Span;
 
 pub(crate) const CARD_MIN: Pixels = px(130.);
 pub(crate) const CARD_MAX: Pixels = px(190.);
@@ -17,9 +18,10 @@ pub(crate) const CARD_MAX: Pixels = px(190.);
 /// of cards leaves.
 const CARD_GAP: Pixels = px(16.);
 
-/// How a row of cards fills its width. Every length is a whole number of device pixels, since
-/// gpui rounds authored lengths to them before layout and a row cut finer would round past its
-/// width.
+/// How a row of cards fills its width. At rest every length is a whole number of device pixels,
+/// since gpui rounds authored lengths to them before layout and a row cut finer would round past
+/// its width. While a sidebar slides the lengths keep their fractions, which gpui leaves off the
+/// grid for as long as they move.
 #[derive(Clone, Copy)]
 pub(crate) struct CardLayout {
     pub(crate) columns: usize,
@@ -28,7 +30,7 @@ pub(crate) struct CardLayout {
     /// so a full row ends on the right edge.
     pub(crate) gap: Pixels,
     wide: usize,
-    /// One device pixel.
+    /// One device pixel, scaled with the row while it stretches.
     pixel: Pixels,
 }
 
@@ -60,6 +62,30 @@ impl CardLayout {
         }
     }
 
+    /// How cards fill `span` at `scale` device pixels to a pixel: packed for where the span
+    /// lands and stretched across where it stands now.
+    fn spanning(span: Span, scale: f32) -> Self {
+        let landed = Self::new(span.landing(), scale);
+        match span.sliding() {
+            true => landed.stretched(span.now(), span.landing()),
+            false => landed,
+        }
+    }
+
+    /// This packing, made for `landing`, stretched across `available` while the page slides
+    /// towards `landing`. The columns stay and every card and gap, the wider ones included,
+    /// scales with the page, keeping its fractions, which gpui glides until the slide lands on
+    /// the packing itself.
+    fn stretched(self, available: Pixels, landing: Pixels) -> Self {
+        let scale = available.max(CARD_MIN) / landing.max(CARD_MIN);
+        Self {
+            card: self.card * scale,
+            gap: self.gap * scale,
+            pixel: self.pixel * scale,
+            ..self
+        }
+    }
+
     /// The room left of the card in `column`, which is nothing for the first one.
     pub(crate) fn lead(&self, column: usize) -> Pixels {
         match column {
@@ -84,9 +110,11 @@ impl CardGrid {
         }
     }
 
-    /// How cards fill `available` on the window's device pixels.
-    pub(crate) fn layout(available: Pixels, window: &Window) -> CardLayout {
-        CardLayout::new(available, window.scale_factor())
+    /// How cards fill `span` on the window's device pixels. While a sidebar slides, the grid
+    /// packs the width it lands on and stretches that across the page, so its columns change
+    /// once as the slide starts rather than at every step the page crosses.
+    pub(crate) fn layout(span: Span, window: &Window) -> CardLayout {
+        CardLayout::spanning(span, window.scale_factor())
     }
 
     pub(crate) fn children(mut self, cards: impl IntoIterator<Item = AnyElement>) -> Self {
@@ -375,5 +403,69 @@ mod tests {
     fn a_single_column_has_no_gap() {
         let layout = CardLayout::new(CARD_MIN, 1.);
         assert_eq!(layout.gap, Pixels::ZERO);
+    }
+
+    /// Where each card of a row starts.
+    fn starts(layout: CardLayout) -> Vec<Pixels> {
+        let mut at = Pixels::ZERO;
+        (0..layout.columns)
+            .map(|column| {
+                at += layout.lead(column);
+                let start = at;
+                at += layout.card;
+                start
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stretched_row_keeps_its_columns_and_stays_within_the_page() {
+        for (landing, scale, landed) in layouts() {
+            for available in [landing * 0.7, landing * 1.3] {
+                let stretched = landed.stretched(available, landing);
+                let end = starts(stretched).last().copied().unwrap_or_default() + stretched.card;
+                assert_eq!(stretched.columns, landed.columns);
+                assert!(stretched.gap >= Pixels::ZERO, "{landing:?} at {scale}");
+                assert!(
+                    end <= available.max(CARD_MIN) + px(0.01),
+                    "{landing:?} at {scale} stretched to {available:?} ends at {end:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretched_row_lands_on_its_packing_without_a_jump() {
+        // Six cards across 1000 pixels leave two of the five gaps a pixel wider, so the third
+        // card starts at 340 rather than where evenly spread gaps would put it.
+        let landed = CardLayout::new(px(1000.), 1.);
+        assert_eq!(starts(landed)[2], px(340.));
+        let near = landed.stretched(px(999.99), px(1000.));
+        assert!((starts(near)[2] - px(340.)).abs() < px(0.01));
+
+        for (landing, scale, landed) in layouts() {
+            let near = landed.stretched(landing * 1.0001, landing);
+            for (glided, packed) in starts(near).into_iter().zip(starts(landed)) {
+                assert!(
+                    (glided - packed).abs() < px(0.5),
+                    "{landing:?} at {scale} glides to {glided:?} and lands at {packed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_slide_packs_once_for_the_floored_width_it_lands_on() {
+        // A right sidebar closes over a 740px window with the left one shut. The framed grid
+        // starts at the content floor and lands 50px inside the window, and keeps the columns
+        // of that landing on every frame between.
+        let floor = ui::MIN_CONTENT;
+        let landing = px(690.);
+        let packed = CardLayout::new(landing, 1.).columns;
+        for step in 0..=20 {
+            let now = floor + (landing - floor) * (step as f32 / 20.);
+            let layout = CardLayout::spanning(Span::between(now, landing), 1.);
+            assert_eq!(layout.columns, packed, "{now:?}");
+        }
     }
 }

@@ -1,6 +1,6 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
+use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
 use i18n::t;
 use state::{Playback, Profile, Shelf};
 use ui::{ActiveTheme as _, Card, Label, Scrollbar, Steady};
@@ -10,7 +10,7 @@ use crate::shared::album_grid::CardGrid;
 use crate::shared::cards;
 use crate::shared::format;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
-use crate::shared::page::Page;
+use crate::shared::page::{Page, Span};
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 
@@ -97,11 +97,16 @@ impl UserView {
             .meta(strip)
     }
 
+    /// The width the cards span, held steady at rest.
+    fn span(&self, window: &Window, cx: &App) -> Span {
+        Page::span(window, cx.theme().metrics.inset * 2., cx).held(self.width.get())
+    }
+
     fn playlists(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let profile = self.profile.read(cx);
         let loading = profile.is_loading();
         let listed = profile.playlists();
-        let layout = CardGrid::layout(self.width.get(), window);
+        let layout = CardGrid::layout(self.span(window, cx), window);
 
         let total = listed.len();
         let cards = match loading {
@@ -202,8 +207,8 @@ impl Render for UserView {
 
         let theme = *cx.theme();
         let pad = theme.metrics.inset;
-        let room = Page::content_width(window, pad * 2., cx);
-        self.width.follow(room);
+        let span = Page::span(window, pad * 2., cx);
+        self.width.glide(span.now(), span.sliding());
 
         div()
             .flex()

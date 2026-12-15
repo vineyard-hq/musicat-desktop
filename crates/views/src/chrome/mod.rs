@@ -107,9 +107,66 @@ pub(crate) fn section_label(key: &'static str, cx: &App) -> gpui::Stateful<Div> 
         .child(Label::new(i18n::lookup(key, None)).eyebrow())
 }
 
+/// The edge drag and slide state of one sidebar. A drag snaps to closed, to the icon rail
+/// when there is one, or to any width from the minimum up.
+#[derive(Default)]
+struct SidebarResize {
+    /// The snapped width the held grip asks for. It is cleared when the drag ends and the
+    /// sidebar saves it.
+    drag: Option<Pixels>,
+    /// The width the panel lays out at while a drag or slide moves it, never below the minimum,
+    /// so its rows keep their layout while the workspace clips them. It is cleared at rest.
+    panel: Option<Pixels>,
+    /// How wide the workspace showed the sidebar on the last frame.
+    shown: Pixels,
+    /// How many slides a toggle or a snap has started. The workspace springs only when this
+    /// moves.
+    slides: usize,
+}
+
+impl SidebarResize {
+    /// Snaps the grip at `width` and starts a slide when the snap crosses a midpoint. Widths
+    /// above the minimum follow the pointer without a slide.
+    fn drag_to(&mut self, width: Pixels, rest: Pixels, rail: Pixels, minimum: Pixels) {
+        let target = if width < rail / 2. {
+            Pixels::ZERO
+        } else if width < (rail + minimum) / 2. {
+            rail
+        } else {
+            width.max(minimum)
+        };
+        if self.drag.unwrap_or(rest).min(minimum) != target.min(minimum) {
+            self.slides += 1;
+        }
+        self.drag = Some(target);
+    }
+
+    /// Records the width the workspace shows this frame and answers whether the panel has to
+    /// redraw.
+    fn present(&mut self, shown: Pixels, target: Pixels, minimum: Pixels) -> bool {
+        let previous = (self.panel, self.shown > Pixels::ZERO);
+        let moving = self.drag.is_some() || (self.panel.is_some() && shown != target);
+        self.panel = moving.then(|| shown.max(minimum));
+        self.shown = shown;
+        previous != (self.panel, shown > Pixels::ZERO)
+    }
+}
+
 pub(crate) fn cap(min: Pixels, max: Pixels, keep: Pixels, window: &Window) -> Pixels {
     let room = window.viewport_size().width - keep;
     max.min(room.max(min))
+}
+
+/// The content area a window leaves between sidebars `left` and `right` wide.
+fn content_beside(left: Pixels, right: Pixels, window: &Window) -> Pixels {
+    (window.viewport_size().width - left - right).max(MIN_CONTENT)
+}
+
+/// The width a page takes out of a content area of `content` under the chosen page width.
+/// This is the one place the choice is read.
+fn page_of(content: Pixels, cx: &App) -> Pixels {
+    let width = Musicat::global(cx).settings.read(cx).page_width();
+    page_fit(content, cx.theme().metrics.page, width)
 }
 
 /// The width a page takes out of a content area of `content`. The centred layout stops at
@@ -118,6 +175,31 @@ fn page_fit(content: Pixels, page: Pixels, width: PageWidth) -> Pixels {
     match width {
         PageWidth::Centered => content.min(page),
         PageWidth::Wide => content,
+    }
+}
+
+/// The content area between the sidebars and the page standing in it, as a frame shows them or
+/// as they stand once every sliding sidebar has landed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pane {
+    pub(crate) content: Pixels,
+    /// The width a page lays itself out in. The centred layout stops it at `metrics.page`, and
+    /// the wide layout lets it fill the content area.
+    pub(crate) page: Pixels,
+}
+
+impl Pane {
+    /// The pane a content area `content` wide holds under the chosen page width.
+    fn of(content: Pixels, cx: &App) -> Self {
+        Self {
+            content,
+            page: page_of(content, cx),
+        }
+    }
+
+    /// How much wider than its page the content area is on each side.
+    pub(crate) fn margin(self) -> Pixels {
+        ((self.content - self.page) / 2.).max(Pixels::ZERO)
     }
 }
 
@@ -140,6 +222,9 @@ impl Sides {
 pub(crate) struct Chrome {
     sidebar_left: Pixels,
     sidebar_right: Pixels,
+    /// How wide each sidebar beside the page will be once its slide lands.
+    rest_left: Pixels,
+    rest_right: Pixels,
     /// The width the left sidebar leaves free for an open right sidebar, counted even while
     /// the window is too narrow to show it.
     reserved_right: Pixels,
@@ -164,10 +249,19 @@ impl Chrome {
         cx.global::<Installed>().0.clone()
     }
 
-    pub(crate) fn publish(left: Pixels, right: Pixels, reserved_right: Pixels, cx: &mut App) {
+    /// Publishes each sidebar beside the page as how wide it shows this frame and how wide it
+    /// lands once its slide ends.
+    pub(crate) fn publish(
+        (left, rest_left): (Pixels, Pixels),
+        (right, rest_right): (Pixels, Pixels),
+        reserved_right: Pixels,
+        cx: &mut App,
+    ) {
         let next = Self {
             sidebar_left: left,
             sidebar_right: right,
+            rest_left,
+            rest_right,
             reserved_right,
             ..Self::get(cx)
         };
@@ -292,25 +386,34 @@ impl Chrome {
 
     pub fn content(window: &Window, cx: &App) -> Pixels {
         let chrome = Self::get(cx);
-        (window.viewport_size().width - chrome.sidebar_left - chrome.sidebar_right).max(MIN_CONTENT)
+        content_beside(chrome.sidebar_left, chrome.sidebar_right, window)
+    }
+
+    /// The content area and page this frame shows.
+    pub(crate) fn pane(window: &Window, cx: &App) -> Pane {
+        Pane::of(Self::content(window, cx), cx)
+    }
+
+    /// The content area and page once every sliding sidebar has landed, which is the pane this
+    /// frame shows while nothing slides. A layout that packs by width packs for it, so it packs
+    /// once for where the page is going rather than again on every frame of a slide.
+    pub(crate) fn landing(window: &Window, cx: &App) -> Pane {
+        let chrome = Self::get(cx);
+        Pane::of(
+            content_beside(chrome.rest_left, chrome.rest_right, window),
+            cx,
+        )
     }
 
     pub fn room(window: &Window, cx: &App) -> Room {
         Room::of(Self::content(window, cx))
     }
 
-    /// The width a page lays itself out in. The centred layout stops it at `metrics.page`, and
-    /// the wide layout lets it fill the content area. This is the one place the choice is read.
-    pub fn page(window: &Window, cx: &App) -> Pixels {
-        let width = Musicat::global(cx).settings.read(cx).page_width();
-        page_fit(Self::content(window, cx), cx.theme().metrics.page, width)
-    }
-
     /// How much wider than its page the content area is on each side. A page adds it to its
     /// side padding, so on a wide window it stands centred while its scrollbar and any
     /// background it bleeds still reach the edges.
     pub fn margin(window: &Window, cx: &App) -> Pixels {
-        ((Self::content(window, cx) - Self::page(window, cx)) / 2.).max(Pixels::ZERO)
+        Self::pane(window, cx).margin()
     }
 
     /// How far right of the content area's centre a column with `slack` free on either side
@@ -373,7 +476,7 @@ mod tests {
     use gpui::px;
     use state::PageWidth;
 
-    use super::{Rounding, frame_rounding, page_fit};
+    use super::{Rounding, SidebarResize, frame_rounding, page_fit};
 
     #[test]
     fn the_actual_window_frame_decides_who_rounds_the_corners() {
@@ -393,6 +496,40 @@ mod tests {
             frame_rounding(gpui::Decorations::Server, false, None),
             Rounding::Square
         );
+    }
+
+    #[test]
+    fn the_grip_springs_across_each_midpoint_before_release() {
+        let mut resize = SidebarResize::default();
+        let (rail, full) = (px(60.), px(160.));
+        for (width, target, slides) in [
+            (200., 200., 0),
+            (120., 160., 0),
+            (109., 60., 1),
+            (31., 60., 1),
+            (29., 0., 2),
+            (0., 0., 2),
+            (30., 60., 3),
+            (110., 160., 4),
+        ] {
+            resize.drag_to(px(width), full, rail, full);
+            assert_eq!((resize.drag, resize.slides), (Some(px(target)), slides));
+        }
+    }
+
+    #[test]
+    fn a_panel_without_a_rail_slides_shut_at_its_minimum_width() {
+        let mut resize = SidebarResize::default();
+        let full = px(240.);
+        resize.drag_to(px(119.), full, px(0.), full);
+        assert_eq!(resize.drag, Some(px(0.)));
+        resize.present(px(90.), px(0.), full);
+        assert_eq!(resize.panel, Some(full));
+        resize.drag = None;
+        resize.present(px(8.), px(0.), full);
+        assert_eq!(resize.panel, Some(full));
+        resize.present(px(0.), px(0.), full);
+        assert_eq!(resize.panel, None);
     }
 
     #[test]
