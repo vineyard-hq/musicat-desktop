@@ -11,12 +11,23 @@ use music::{Track, TrackId};
 pub(super) enum Held {
     /// Nothing was loaded, so the player is left empty again.
     Nothing,
-    /// A track was loaded at `at`, and `playing` says whether the listener wanted it playing.
+    /// A track was loaded at `at` as the play `taken`, and `playing` says whether the listener
+    /// wanted it playing.
     Track {
         track: Box<Track>,
         at: Duration,
         playing: bool,
+        taken: Taken,
     },
+}
+
+/// The play a held track was taken up as: its queue occurrence and the number lyrics tell its
+/// hearings apart by. Loading the preview takes up a play of its own, so these come back with the
+/// track and the play it was is the same play afterwards, never a new one to scrobble again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Taken {
+    pub(super) occurrence: Option<String>,
+    pub(super) play: u64,
 }
 
 /// The preview under way: the song it plays and what it put aside.
@@ -51,11 +62,13 @@ pub(super) enum PutBack {
     Leave,
     /// The player is emptied, as it was before the preview.
     Empty,
-    /// `track` is loaded again at `at`, playing when `resume` says so and paused otherwise.
+    /// `track` is loaded again at `at` as the play `taken` it was, playing when `resume` says
+    /// so and paused otherwise.
     Track {
         track: Box<Track>,
         at: Duration,
         resume: bool,
+        taken: Taken,
     },
 }
 
@@ -80,7 +93,12 @@ impl Preview {
         }
         match self.held {
             Held::Nothing => PutBack::Empty,
-            Held::Track { track, at, playing } => PutBack::Track {
+            Held::Track {
+                track,
+                at,
+                playing,
+                taken,
+            } => PutBack::Track {
                 track,
                 at,
                 resume: match end {
@@ -88,6 +106,7 @@ impl Preview {
                     End::Resumed => true,
                     _ => playing,
                 },
+                taken,
             },
         }
     }
@@ -106,7 +125,7 @@ mod tests {
 
     use music::{Track, TrackId};
 
-    use super::{End, Held, Preview, PutBack, told};
+    use super::{End, Held, Preview, PutBack, Taken, told};
 
     fn song(id: &str) -> Track {
         Track {
@@ -116,11 +135,29 @@ mod tests {
         }
     }
 
+    fn taken() -> Taken {
+        Taken {
+            occurrence: Some("own-row".to_owned()),
+            play: 7,
+        }
+    }
+
     fn held(playing: bool) -> Held {
         Held::Track {
             track: Box::new(song("own")),
             at: Duration::from_secs(42),
             playing,
+            taken: taken(),
+        }
+    }
+
+    /// The listener's own track put back at its place, as the play it was.
+    fn back(resume: bool) -> PutBack {
+        PutBack::Track {
+            track: Box::new(song("own")),
+            at: Duration::from_secs(42),
+            resume,
+            taken: taken(),
         }
     }
 
@@ -131,28 +168,14 @@ mod tests {
     #[test]
     fn a_preview_started_over_playing_music_resumes_it_where_it_was() {
         for end in [End::Stopped, End::Ended, End::Failed] {
-            assert_eq!(
-                preview(held(true)).finish(end),
-                PutBack::Track {
-                    track: Box::new(song("own")),
-                    at: Duration::from_secs(42),
-                    resume: true,
-                }
-            );
+            assert_eq!(preview(held(true)).finish(end), back(true));
         }
     }
 
     #[test]
     fn a_preview_started_over_a_paused_track_leaves_it_paused() {
         for end in [End::Stopped, End::Ended, End::Failed, End::Halted] {
-            assert_eq!(
-                preview(held(false)).finish(end),
-                PutBack::Track {
-                    track: Box::new(song("own")),
-                    at: Duration::from_secs(42),
-                    resume: false,
-                }
-            );
+            assert_eq!(preview(held(false)).finish(end), back(false));
         }
     }
 
@@ -165,41 +188,20 @@ mod tests {
 
     #[test]
     fn another_device_taking_over_puts_the_track_back_paused() {
-        assert_eq!(
-            preview(held(true)).finish(End::Halted),
-            PutBack::Track {
-                track: Box::new(song("own")),
-                at: Duration::from_secs(42),
-                resume: false,
-            }
-        );
+        assert_eq!(preview(held(true)).finish(End::Halted), back(false));
     }
 
     #[test]
     fn a_session_beginning_puts_the_track_back_paused_where_it_stood() {
         // joining or starting a session settles a preview as a halt before the queue and its
         // place are put aside, so the place held is the listener's own and nothing plays on
-        assert_eq!(
-            preview(held(true)).finish(End::Halted),
-            PutBack::Track {
-                track: Box::new(song("own")),
-                at: Duration::from_secs(42),
-                resume: false,
-            }
-        );
+        assert_eq!(preview(held(true)).finish(End::Halted), back(false));
         assert_eq!(preview(Held::Nothing).finish(End::Halted), PutBack::Empty);
     }
 
     #[test]
     fn asking_for_the_own_track_back_plays_it_even_if_it_was_paused() {
-        assert_eq!(
-            preview(held(false)).finish(End::Resumed),
-            PutBack::Track {
-                track: Box::new(song("own")),
-                at: Duration::from_secs(42),
-                resume: true,
-            }
-        );
+        assert_eq!(preview(held(false)).finish(End::Resumed), back(true));
     }
 
     #[test]
@@ -219,14 +221,25 @@ mod tests {
         });
         assert_eq!(second.id, TrackId::from("other"));
         assert_eq!(second.held, held(true));
-        assert_eq!(
-            second.finish(End::Stopped),
-            PutBack::Track {
-                track: Box::new(song("own")),
-                at: Duration::from_secs(42),
-                resume: true,
-            }
-        );
+        assert_eq!(second.finish(End::Stopped), back(true));
+    }
+
+    #[test]
+    fn the_held_play_comes_back_as_the_same_play() {
+        // the preview's own load took up a play, so the held one's occurrence and number come
+        // back with it, and scrobbling and lyrics see the interrupted play carry on
+        for end in [
+            End::Stopped,
+            End::Ended,
+            End::Failed,
+            End::Halted,
+            End::Resumed,
+        ] {
+            let PutBack::Track { taken: back, .. } = preview(held(true)).finish(end) else {
+                panic!("the held track comes back");
+            };
+            assert_eq!(back, taken());
+        }
     }
 
     #[test]

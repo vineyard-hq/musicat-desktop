@@ -1032,6 +1032,20 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_in_the_middle_of_a_play_keeps_its_scrobble_key() {
+        let track = Track {
+            id: Some(TrackId::from("song")),
+            ..Track::default()
+        };
+        let before = PlayKey::of(&track, Some("first"));
+        // the preview's own load took the occurrence over, which would read as a new play
+        assert_ne!(before, PlayKey::of(&track, None));
+        // put back, the track plays as the occurrence it was held as, so the play resumes and
+        // its submissions are kept rather than sent again
+        assert_eq!(before, PlayKey::of(&track, Some("first")));
+    }
+
+    #[test]
     fn a_confirmed_pause_may_submit_the_current_play() {
         assert!(submits(true, &PlaybackState::Playing));
         assert!(submits(true, &PlaybackState::Paused));

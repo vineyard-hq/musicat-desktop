@@ -170,7 +170,7 @@ mod preview;
 mod sync;
 mod together;
 
-use preview::{End, Held, Preview, PutBack};
+use preview::{End, Held, Preview, PutBack, Taken};
 
 pub(crate) use together::Hold;
 
@@ -1407,7 +1407,7 @@ pub struct Playback {
     reloading: bool,
     /// Counts the plays taken up since launch, so lyrics can tell one hearing of a song from the
     /// next. Only [`Self::take_up_occurrence`] moves it, which a reload, a seek or a pause never
-    /// reaches.
+    /// reaches, and a preview put back returns it to the play the preview interrupted.
     plays: u64,
     /// Whether playback stopped on a stale session and continues once it reconnects.
     awaiting_reconnect: bool,
@@ -2217,6 +2217,10 @@ impl Playback {
                 at: self.live_position(),
                 playing: self.wants_playing(),
                 track: Box::new(track),
+                taken: Taken {
+                    occurrence: self.loaded.clone(),
+                    play: self.plays,
+                },
             },
         }
     }
@@ -2243,16 +2247,31 @@ impl Playback {
                 self.seek_next = None;
                 self.seek_target = None;
             }
-            PutBack::Track { track, at, resume } => self.put_back(*track, at, resume, cx),
+            PutBack::Track {
+                track,
+                at,
+                resume,
+                taken,
+            } => self.put_back(*track, at, resume, taken, cx),
         }
         cx.notify();
     }
 
     /// Loads `track` again at `at` after a preview, held paused the way a restored session is,
-    /// and plays it on when `resume` says so. The play it was is carried on, never begun again.
-    /// A track that cannot be held stays paused there until play loads it.
-    fn put_back(&mut self, track: Track, at: Duration, resume: bool, cx: &mut Context<Self>) {
+    /// and plays it on when `resume` says so. The play it was is carried on, never begun again:
+    /// it plays as the occurrence and play number it was `taken` up as, which the preview's own
+    /// load replaced. A track that cannot be held stays paused there until play loads it.
+    fn put_back(
+        &mut self,
+        track: Track,
+        at: Duration,
+        resume: bool,
+        taken: Taken,
+        cx: &mut Context<Self>,
+    ) {
         self.halt();
+        self.loaded = taken.occurrence;
+        self.plays = taken.play;
         self.track = Some(track);
         self.intent = Intent::Pause;
         self.pressed = None;
