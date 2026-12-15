@@ -888,7 +888,9 @@ impl<S: TableSource> TableDelegate<S> {
             .iter()
             .enumerate()
             .filter(|(ix, spec)| {
-                spec.sortable && self.source.sorts_by(spec.field, self.fills(*ix), cx)
+                spec.sortable
+                    && (active.as_ref().is_some_and(|sort| sort.column == spec.key)
+                        || self.source.sorts_by(spec.field, self.fills(*ix), cx))
             })
             .map(|(_, spec)| SortAxis {
                 key: spec.key,
@@ -3647,6 +3649,24 @@ mod tests {
             assert_eq!(table.row_count(), 500);
             assert_eq!(table.kept().len(), 1000);
             assert_eq!(table.kept()[..3], [0, 1, 2]);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_hidden_column_still_offers_its_active_sort(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            let mut table = TableDelegate::new(Notes, px(800.), cx);
+            table.cycle("note", cx);
+            table.set_query("odd", cx);
+            assert!(
+                table
+                    .sortables(cx)
+                    .iter()
+                    .any(|axis| axis.key == "note" && axis.order.is_some())
+            );
+            table.set_sorting(None, cx);
+            assert!(!table.sortables(cx).iter().any(|axis| axis.key == "note"));
         });
     }
 

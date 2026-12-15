@@ -1012,7 +1012,7 @@ impl TableSource for TrackSource {
         if field == TrackField::Random {
             return false;
         }
-        if field == TrackField::LikedAt {
+        if rows.is_empty() && field == TrackField::LikedAt {
             return self
                 .is_liked
                 .as_ref()
@@ -1027,6 +1027,7 @@ impl TableSource for TrackSource {
             TrackField::Artists => shown.any(|track| !track.artists.is_empty()),
             TrackField::Album => shown.any(|track| !track.album.is_empty()),
             TrackField::Genre => shown.any(|track| !track.genres.is_empty()),
+            TrackField::LikedAt => shown.any(|track| self.liked_at(track, cx).is_some()),
             TrackField::AddedAt => shown.any(|track| self.provider.added_at(track, cx).is_some()),
             TrackField::PlayedAt => shown.any(|track| track.added_at.is_some()),
             TrackField::AddedBy => shown.any(|track| track.meta.added_by.is_some()),
