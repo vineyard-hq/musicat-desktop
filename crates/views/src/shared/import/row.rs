@@ -21,8 +21,9 @@ pub(super) const ORIGINAL: f32 = 0.4;
 /// How strongly a row shows while a choice for it is being applied.
 const BUSY: f32 = 0.6;
 
-/// A review row. From `Room::Wide` up the original stands on the left and the match on the
-/// right, and below that the match stands under the original. Find another opens under both.
+/// A review row. From `Room::Wide` up the original, the match and the controls share one line,
+/// from `Room::Roomy` the two sides stand as columns over the controls, and below that
+/// everything stands in one column. Find another opens under all of it.
 #[derive(IntoElement)]
 pub struct ReviewRow {
     base: Div,
@@ -33,6 +34,34 @@ pub struct ReviewRow {
     find_focus: Option<FocusHandle>,
     row_focus: Option<FocusHandle>,
     labelled: bool,
+}
+
+/// How a row lays out its two sides and its controls for the room the page has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    /// From `Room::Wide` up: the original, the match and the controls on one line.
+    Line,
+    /// From `Room::Roomy`: the two sides as columns, the controls under them.
+    Columns,
+    /// Below that: the original, the match and the controls one under the other.
+    Stacked,
+}
+
+impl Layout {
+    fn of(room: Room) -> Self {
+        match room {
+            room if room.fits(Room::Wide) => Self::Line,
+            room if room.fits(Room::Roomy) => Self::Columns,
+            _ => Self::Stacked,
+        }
+    }
+}
+
+/// Whether a row's Find another is open, and how many times it has been opened.
+#[derive(Clone, Copy, Default)]
+struct Opening {
+    open: bool,
+    times: u64,
 }
 
 impl ReviewRow {
@@ -117,9 +146,14 @@ impl RenderOnce for ReviewRow {
         let find_focus = focus("find-focus", find_focus, true);
         let row_focus = focus("row-focus", row_focus, false);
         let pair_focus = focus("pair-focus", None, false);
-        let wide = Chrome::room(window, cx).fits(Room::Wide);
-        let open = window.use_keyed_state(named("open"), cx, |_, _| false);
-        let opened = *open.read(cx);
+        let layout = Layout::of(Chrome::room(window, cx));
+        // whether Find another is open, and how many times it has opened, which names each
+        // opening afresh so it starts again from the matcher's songs and the first words
+        let open = window.use_keyed_state(named("open"), cx, |_, _| Opening::default());
+        let Opening {
+            open: opened,
+            times,
+        } = *open.read(cx);
         let spoken = entry.original.spoken();
         let busy = entry.busy;
         let proposed = entry.proposal.is_some();
@@ -146,9 +180,12 @@ impl RenderOnce for ReviewRow {
             let find_another = handlers.find_another.clone();
             let entry = entry.id;
             move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
-                let opening = !*open.read(cx);
+                let opening = !open.read(cx).open;
                 open.update(cx, |open, cx| {
-                    *open = opening;
+                    open.open = opening;
+                    if opening {
+                        open.times += 1;
+                    }
                     cx.notify();
                 });
                 if opening && let Some(find_another) = &find_another {
@@ -225,7 +262,6 @@ impl RenderOnce for ReviewRow {
             .items_center()
             .gap(theme.metrics.pad)
             .px(theme.metrics.pad)
-            .when(wide, |this| this.justify_end())
             .when(busy, |this| this.child(Spinner::new(named("busy"))))
             .children(accept)
             .child(find)
@@ -241,63 +277,75 @@ impl RenderOnce for ReviewRow {
                 .text_color(theme.muted_foreground)
                 .spoken(named("doubt"))
         });
-        let found = match entry.proposal.clone() {
-            Some(proposal) => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .when(labelled, |side| {
-                    side.child(
-                        Label::new(t!("import-review-best"))
-                            .eyebrow()
-                            .px(theme.metrics.pad),
-                    )
-                })
-                .child(
-                    CandidateLine::new(("import-proposal", key), proposal)
-                        .preview(handlers.preview.clone())
-                        .disabled(busy),
-                )
-                .children(doubt)
-                .into_any_element(),
-            None => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(theme.metrics.list_row)
-                        .px(theme.metrics.pad)
-                        .text_size(theme.text(Text::Label))
-                        .text_color(theme.muted_foreground)
-                        .child(Label::new(t!("import-review-none")).spoken(named("none"))),
-                )
-                .children(doubt)
-                .into_any_element(),
-        };
-        let matched = div()
+        // a row that names its sides names this one too when nothing was found, so the original
+        // always stands beside a "Suggested match"
+        let found = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .min_w_0()
-            .child(found)
-            .child(actions);
+            .when(labelled, |side| {
+                side.child(
+                    Label::new(t!("import-review-best"))
+                        .eyebrow()
+                        .px(theme.metrics.pad),
+                )
+            })
+            .child(match entry.proposal.clone() {
+                Some(proposal) => CandidateLine::new(("import-proposal", key), proposal)
+                    .preview(handlers.preview.clone())
+                    .disabled(busy)
+                    .into_any_element(),
+                None => div()
+                    .flex()
+                    .items_center()
+                    .h(theme.metrics.list_row)
+                    .px(theme.metrics.pad)
+                    .text_size(theme.text(Text::Label))
+                    .text_color(theme.muted_foreground)
+                    .child(Label::new(t!("import-review-none")).spoken(named("none")))
+                    .into_any_element(),
+            })
+            .children(doubt);
 
-        let pair = match wide {
-            true => div()
+        let pair = match layout {
+            // one line: the original, the match and its reason, then the controls, centred on
+            // the songs' line
+            Layout::Line => div()
                 .flex()
                 .items_start()
                 .gap(theme.metrics.inset)
                 .child(original.w(relative(ORIGINAL)).flex_none())
-                .child(matched.flex_1()),
-            false => div()
+                .child(found.flex_1())
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(theme.metrics.list_row)
+                        .child(actions),
+                ),
+            // the two sides as equal columns, each under its own name, with the controls below
+            Layout::Columns => div()
+                .flex()
+                .flex_col()
+                .gap(theme.metrics.pad)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(theme.metrics.inset)
+                        .child(original.flex_1())
+                        .child(found.flex_1()),
+                )
+                .child(actions),
+            Layout::Stacked => div()
                 .flex()
                 .flex_col()
                 .gap(theme.metrics.pad)
                 .child(original)
-                .child(matched),
+                .child(found)
+                .child(actions),
         }
         .when(busy, |pair| pair.opacity(BUSY))
         .keeps_in_view(
@@ -310,11 +358,13 @@ impl RenderOnce for ReviewRow {
 
         let finder = opened.then(|| {
             let open = open.clone();
-            FindAnother::new(named("find-another"), entry.clone())
+            let part =
+                ElementId::NamedChild(Arc::new(named("find-another")), times.to_string().into());
+            FindAnother::new(part, entry.clone())
                 .handlers(handlers.clone())
                 .on_close(move |window, cx| {
                     open.update(cx, |open, cx| {
-                        *open = false;
+                        open.open = false;
                         cx.notify();
                     });
                     find_focus.focus(window, cx);

@@ -9,8 +9,8 @@ use gpui::prelude::*;
 use gpui::{App, Div, ElementId, Focusable as _, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use ui::{
-    ActiveTheme as _, Button, Dismiss, FORM_CONTEXT, InfoCard, Input, Label, NextField,
-    PreviousField, Spinner, Submit, Text, single_line,
+    ActiveTheme as _, Button, Dismiss, FORM_CONTEXT, InfoCard, Input, Label, Spinner, Submit, Text,
+    single_line,
 };
 
 use super::candidate::CandidateLine;
@@ -90,6 +90,11 @@ impl RenderOnce for FindAnother {
             let _ = input.focus_handle(cx).tab_stop(true);
             input
         });
+        // The entry keeps the answer of its last search after the part closes, so the part shows
+        // it only once a search was sent since it opened. Until then it offers the matcher's own
+        // songs again, under the words it started from.
+        let asked = window.use_keyed_state(named("asked"), cx, |_, _| false);
+        let searched = *asked.read(cx);
         let ask = {
             let field = field.clone();
             let search = handlers.search.clone();
@@ -99,6 +104,10 @@ impl RenderOnce for FindAnother {
                 if text.is_empty() {
                     return;
                 }
+                asked.update(cx, |asked, cx| {
+                    *asked = true;
+                    cx.notify();
+                });
                 if let Some(search) = &search {
                     search(entry, &text, window, cx);
                 }
@@ -107,7 +116,11 @@ impl RenderOnce for FindAnother {
         let submit = ask.clone();
 
         // a search's answer takes the place of what the matcher kept, a few at a time
-        let (picks, eyebrow): (Vec<Candidate>, SharedString) = match &entry.search {
+        let search_state = match searched {
+            true => entry.search.clone(),
+            false => Search::Idle,
+        };
+        let (picks, eyebrow): (Vec<Candidate>, SharedString) = match &search_state {
             Search::Found(found) if !found.is_empty() => (
                 found.iter().take(SHOWN).cloned().collect(),
                 t!("import-review-results"),
@@ -173,7 +186,7 @@ impl RenderOnce for FindAnother {
                 )
         });
 
-        let status = match &entry.search {
+        let status = match &search_state {
             Search::Searching => Some(
                 div()
                     .flex()
@@ -205,14 +218,6 @@ impl RenderOnce for FindAnother {
             .on_action(move |_: &Submit, window, cx| {
                 cx.stop_propagation();
                 submit(window, cx);
-            })
-            .on_action(|_: &NextField, window, cx| {
-                cx.stop_propagation();
-                window.focus_next(cx);
-            })
-            .on_action(|_: &PreviousField, window, cx| {
-                cx.stop_propagation();
-                window.focus_prev(cx);
             })
             .flex()
             .items_center()
