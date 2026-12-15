@@ -100,9 +100,12 @@ pub(super) struct Page {
     pub rows: Vec<SourceRecording>,
 }
 
-/// Reads a catalog answer, turning the errors it may send instead of data into a typed error.
+/// Reads a catalog answer, turning the errors it may send instead of data into a typed error. An
+/// answer with neither errors nor `data` is in a shape this does not know, never an empty page.
 pub(super) fn catalog(body: &str) -> Result<Catalog, RetrieveError> {
-    let catalog: Catalog = serde_json::from_str(body).map_err(|_| changed("catalog json"))?;
+    let value: Value = serde_json::from_str(body).map_err(|_| changed("catalog json"))?;
+    let has_data = value.get("data").is_some_and(Value::is_array);
+    let catalog = Catalog::deserialize(value).map_err(|_| changed("catalog json"))?;
     if let Some(error) = catalog.errors.first() {
         log::warn!(
             "import: apple music catalog refused: {} {}",
@@ -115,6 +118,9 @@ pub(super) fn catalog(body: &str) -> Result<Catalog, RetrieveError> {
             "429" => RetrieveError::RateLimited { retry_after: None },
             _ => RetrieveError::Changed,
         });
+    }
+    if !has_data {
+        return Err(changed("catalog data"));
     }
     Ok(catalog)
 }
@@ -384,6 +390,9 @@ mod tests {
             Err(RetrieveError::NotFound)
         ));
         assert!(matches!(catalog("<html>"), Err(RetrieveError::Changed)));
+        // a page without its data is not an empty last page, though an empty list still is one
+        assert!(matches!(catalog("{}"), Err(RetrieveError::Changed)));
+        assert!(catalog(r#"{"data":[]}"#).is_ok_and(|page| page.data.is_empty()));
     }
 
     #[test]

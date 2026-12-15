@@ -33,13 +33,6 @@ pub(crate) fn completeness(
     plan::completeness(expected, read, stopped)
 }
 
-/// Whether a read that ended with `read` rows at [`MAX_SONGS`] left part of the list behind,
-/// given the length the source stated: a list stated to fit was read to its end.
-pub(crate) fn cut(read: usize, expected: Option<u32>) -> Option<Shortfall> {
-    let fits = expected.is_some_and(|expected| read >= expected as usize);
-    (read >= MAX_SONGS && !fits).then_some(Shortfall::SourceLimit)
-}
-
 /// Every field a source gave for one recording, by the source's own name and in its order.
 #[derive(Default)]
 pub(crate) struct Raw(Vec<(String, String)>);
@@ -107,17 +100,18 @@ mod tests {
                 why: Shortfall::Changed
             }
         );
+        // a read cut at the cap with a page still to come stays partial even when a stale count
+        // says the rows are all of it
+        let cut = Some(Shortfall::SourceLimit);
+        let stated = Some(MAX_SONGS as u32);
         assert_eq!(
-            completeness(MAX_SONGS, None, cut(MAX_SONGS, None), Shortfall::PageFailed),
+            completeness(MAX_SONGS, stated, cut, Shortfall::PageFailed),
             Completeness::Partial {
                 read: MAX_SONGS as u32,
                 expected: None,
                 why: Shortfall::SourceLimit
             }
         );
-        let stated = Some(MAX_SONGS as u32);
-        assert_eq!(cut(MAX_SONGS, stated), None);
-        assert_eq!(cut(MAX_SONGS - 1, None), None);
     }
 
     #[test]

@@ -152,13 +152,14 @@ impl AppleMusic {
 
     /// Reads the whole of `source` through the catalog, following each page's `next` until a
     /// page names none, or until the most pages a read takes. A `next` that is not a catalog
-    /// path is not followed. An error comes back with the songs read before it.
+    /// path is not followed. The flag says the read stopped at [`read::MAX_SONGS`] with more to
+    /// come. An error comes back with the songs read before it.
     async fn full(
         &self,
         source: &SourceRef,
         token: &str,
         stop: Option<&AtomicBool>,
-    ) -> Result<(Resource, Vec<SourceRecording>), (Vec<SourceRecording>, RetrieveError)> {
+    ) -> Result<(Resource, Vec<SourceRecording>, bool), (Vec<SourceRecording>, RetrieveError)> {
         let store = storefront(source);
         let path = match source.list {
             ListKind::Album => format!(
@@ -184,7 +185,7 @@ impl AppleMusic {
             .ok_or((Vec::new(), RetrieveError::NotFound))?;
         if source.list == ListKind::Track {
             let song = parse::song(&head);
-            return Ok((head, vec![song]));
+            return Ok((head, vec![song], false));
         }
         let tracks = head
             .relationships
@@ -196,7 +197,7 @@ impl AppleMusic {
         let mut pages = 1;
         while let Some(path) = next.take() {
             if rows.len() >= read::MAX_SONGS {
-                break;
+                return Ok((head, rows, true));
             }
             pages += 1;
             if pages > read::max_pages(PAGE) || !path.starts_with(CATALOG_PATH) {
@@ -220,7 +221,7 @@ impl AppleMusic {
             rows.extend(page.data.iter().map(parse::song));
             next = page.next;
         }
-        Ok((head, rows))
+        Ok((head, rows, false))
     }
 
     /// Reads `source` whole, through the catalog when it can. Nothing is sent once `stop` is set.
@@ -257,13 +258,10 @@ impl AppleMusic {
         }
         let expected_from_page = page.as_ref().and_then(|page| page.total);
         match (full, page) {
-            (Some(Ok((head, rows))), page) => {
+            (Some(Ok((head, rows, cut))), page) => {
                 let attributes = head.attributes;
                 let stated = attributes.track_count.or(expected_from_page);
-                let stopped = match source.list {
-                    ListKind::Track => None,
-                    _ => read::cut(rows.len(), stated),
-                };
+                let stopped = cut.then_some(Shortfall::SourceLimit);
                 let expected = match (source.list, stopped) {
                     (ListKind::Track, _) => Some(1),
                     (_, Some(_)) => stated,
@@ -286,6 +284,12 @@ impl AppleMusic {
             (Some(Err((_, error))), None) => Err(error),
             (None, None) => Err(token.err().unwrap_or(RetrieveError::Changed)),
             (full, Some(page)) => {
+                // a throttled catalog, or its throttled token, is waited out unless the page
+                // holds the whole list anyway
+                let refused = match &full {
+                    Some(Err((_, error))) => Some(*error),
+                    _ => token.as_ref().err().copied(),
+                };
                 let (read, why) = match full {
                     Some(Err((rows, error))) => (rows, shortfall(error)),
                     _ => (Vec::new(), Shortfall::SourceLimit),
@@ -298,6 +302,11 @@ impl AppleMusic {
                 // a page that states no count cannot show whether its rows are all of them
                 if page.total.is_none() {
                     return Err(RetrieveError::Changed);
+                }
+                if let Some(limited @ RetrieveError::RateLimited { .. }) = refused
+                    && page.total.is_some_and(|total| rows.len() < total as usize)
+                {
+                    return Err(limited);
                 }
                 Ok(retrieved(
                     page.name,
@@ -577,6 +586,17 @@ mod tests {
             .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.entries.len(), 2);
+
+        // a later page that is throttled, while the public page lists 3 of 4: waited out
+        let apple = reading(|| head(NEXT), |_| reply(429, ""), asked());
+        let read = apple
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .err();
+        assert!(
+            matches!(read, Some(RetrieveError::RateLimited { .. })),
+            "{read:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
