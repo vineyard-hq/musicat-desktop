@@ -767,6 +767,39 @@ mod tests {
     }
 
     #[test]
+    fn the_same_concert_in_other_small_words_agrees() {
+        for (own, theirs) in [
+            ("Song (Live at Wembley)", "Song (Live from Wembley)"),
+            ("Song (Live at the Wembley)", "Song - Live in Wembley"),
+            (
+                "Song (En Vivo en el Wembley)",
+                "Song (En Vivo desde Wembley)",
+            ),
+        ] {
+            let mut live = source(own, "Artist", 200);
+            live.album = Some("Live at Wembley".to_owned());
+            let outcome = decided(
+                &live,
+                &[song("same", theirs, "Artist", "Live at Wembley", 200)],
+            );
+            assert_eq!(picked(&outcome), Some("same"), "{own} for {theirs}");
+        }
+        let mut live = source("Song (Live at Wembley)", "Artist", 200);
+        live.album = Some("Live".to_owned());
+        let outcome = decided(
+            &live,
+            &[song(
+                "other",
+                "Song (Live from Tokyo)",
+                "Artist",
+                "Live",
+                200,
+            )],
+        );
+        assert!(!confident(&outcome));
+    }
+
+    #[test]
     fn a_near_title_on_the_same_album_still_needs_the_code() {
         let mut tender = source("Love Me Tender Now", "Artist", 200);
         tender.album = Some("Album".to_owned());

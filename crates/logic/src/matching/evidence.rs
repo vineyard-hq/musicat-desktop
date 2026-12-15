@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
+use music::Version;
 use music::import::{Explicit, SourceRecording};
+use music::version;
 
 use super::artists::{self, Agreement, Name};
 use super::catalog::{Candidate, Upload};
@@ -11,6 +13,14 @@ use super::form::Form;
 use super::normalise::numbers;
 use super::policy::Policy;
 use super::script;
+
+/// The small words that introduce a venue in a live or session mark, in the languages the
+/// version vocabulary reads, so `Live at Wembley` and `Live from Wembley` name one concert.
+const VENUE_WORDS: &[&str] = &[
+    "at", "from", "in", "on", "the", "en", "el", "la", "los", "las", "de", "del", "desde", "em",
+    "no", "na", "do", "da", "o", "a", "ao", "al", "dal", "di", "il", "lo", "au", "le", "les", "du",
+    "im", "aus", "vom", "am", "der", "die", "das",
+];
 
 /// How the core titles compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,7 +287,7 @@ fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
     if source.versions().is_empty() || source.title.marks == found.title.marks {
         return VersionMatch::Equal;
     }
-    match album == AlbumMatch::Equal && !conflict(&source.title.marks, &found.title.marks) {
+    match album == AlbumMatch::Equal && !conflict(source, found) {
         true => VersionMatch::Equal,
         false => VersionMatch::SameKind,
     }
@@ -285,19 +295,28 @@ fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
 
 /// Whether two titles name their versions in conflicting words: each says something the other
 /// does not, as `Japanese Ver.` and `Korean Ver.` or two remixers do. `Live` beside `Live at
-/// Wembley` does not conflict, since one only says more.
-fn conflict(one: &[String], other: &[String]) -> bool {
-    let words = |marks: &[String]| -> Vec<String> {
-        marks
-            .iter()
-            .flat_map(|mark| mark.split(' '))
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    let (one, other) = (words(one), words(other));
+/// Wembley` does not conflict, since one only says more. The small words that introduce a venue
+/// are left out.
+fn conflict(one: &Form, other: &Form) -> bool {
+    let (one, other) = (words(&one.title.marks), words(&other.title.marks));
     let within = |some: &[String], all: &[String]| some.iter().all(|word| all.contains(word));
     !within(&one, &other) && !within(&other, &one)
+}
+
+/// The words of version marks, without the small words that introduce a venue in a live or
+/// session mark.
+fn words(marks: &[String]) -> Vec<String> {
+    marks
+        .iter()
+        .flat_map(|mark| {
+            let performed = version::named_by(mark)
+                .iter()
+                .any(|version| matches!(version, Version::Live | Version::Session));
+            mark.split(' ')
+                .filter(move |word| !word.is_empty() && !(performed && VENUE_WORDS.contains(word)))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// How every artist each side credits compares with the other side's. A credit is matched when
