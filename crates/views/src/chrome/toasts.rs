@@ -535,13 +535,12 @@ impl ToastStack {
                 }),
                 Toast::detail,
             )
-            .when_some(toast.action.as_ref(), |card, action| {
-                match (&action.url, &action.target) {
-                    (Some(_), _) => card.action_icon("icons/square-arrow-out-up-right.svg"),
-                    (None, Some(_)) => card.action_icon("icons/external-link.svg"),
-                    (None, None) => card,
-                }
-            })
+            // only an action that opens a web page wears the arrow out; one that goes somewhere
+            // in the app reads as a plain button
+            .when_some(
+                toast.action.as_ref().filter(|action| action.url.is_some()),
+                |card, _| card.action_icon("icons/square-arrow-out-up-right.svg"),
+            )
             .map(|card| match toast.outcome {
                 Outcome::Plain => card,
                 Outcome::Done => card
