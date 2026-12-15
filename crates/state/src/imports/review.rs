@@ -510,6 +510,8 @@ impl Imports {
             this.update(cx, |this, cx| {
                 this.review.retry_task = None;
                 this.taken_in(reopened, scope.as_deref(), cx);
+                // a Try again that could not reopen the import offers itself again
+                cx.notify();
             })
             .ok();
         }));
