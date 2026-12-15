@@ -138,8 +138,8 @@ fn extinf(rest: &str) -> Info {
         .split_whitespace()
         .next()
         .and_then(|seconds| seconds.parse::<f64>().ok())
-        .filter(|seconds| *seconds > 0.0 && seconds.is_finite())
-        .map(Duration::from_secs_f64);
+        .filter(|seconds| *seconds > 0.0)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
     let display = display.trim().to_owned();
     let (artist, title) = match display.split_once(" - ") {
         Some((artist, title)) if !artist.trim().is_empty() && !title.trim().is_empty() => {
@@ -196,6 +196,13 @@ mod tests {
         assert_eq!(decode(b"Beyonc\xE9 \x93hi\x94 \x96"), "Beyoncé “hi” –");
         assert_eq!(decode(b"\xFF\xFEh\x00\xE9\x00"), "hé");
         assert_eq!(decode(b"\xFE\xFF\x00h\x00\xE9"), "hé");
+    }
+
+    #[test]
+    fn a_length_too_large_to_hold_is_left_unknown() {
+        for line in ["#EXTINF:1e30,Song", "#EXTINF:18446744073709551616,Song"] {
+            assert_eq!(extinf(&line[HEADER_INFO.len()..]).duration, None, "{line}");
+        }
     }
 
     #[test]

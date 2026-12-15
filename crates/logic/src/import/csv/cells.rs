@@ -12,6 +12,19 @@ const SPOTIFY_ID: usize = 22;
 /// many seconds, and few last this many milliseconds.
 const MILLISECONDS_ABOVE: u64 = 10_000;
 
+/// Acts whose own name holds a comma, which an export that joins artists with commas without
+/// escaping them would otherwise split.
+const COMMA_NAMES: &[&str] = &[
+    "Earth, Wind & Fire",
+    "Crosby, Stills, Nash & Young",
+    "Crosby, Stills & Nash",
+    "Emerson, Lake & Palmer",
+    "Blood, Sweat & Tears",
+    "Peter, Paul and Mary",
+    "Peter, Bjorn and John",
+    "Now, Now",
+];
+
 /// The unit a column's header gives its lengths in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Unit {
@@ -37,7 +50,9 @@ pub(super) fn duration(cell: &str, unit: Unit) -> Option<Duration> {
     if cell.contains(':') {
         let mut seconds = 0u64;
         for part in cell.split(':') {
-            seconds = seconds.checked_mul(60)? + part.trim().parse::<u64>().ok()?;
+            seconds = seconds
+                .checked_mul(60)?
+                .checked_add(part.trim().parse::<u64>().ok()?)?;
         }
         return (seconds > 0).then(|| Duration::from_secs(seconds));
     }
@@ -195,8 +210,28 @@ fn escaped_commas(cell: &str) -> Vec<String> {
     names
 }
 
+/// Whether the comma at byte `at` of `cell` belongs to a name: one followed by a space and
+/// `The`, as in `Tyler, The Creator`, or one of an act in [`COMMA_NAMES`].
+fn inside_name(cell: &str, at: usize) -> bool {
+    let article = cell[at + 1..]
+        .strip_prefix(' ')
+        .and_then(|after| after.get(..4))
+        .is_some_and(|word| word.eq_ignore_ascii_case("the "));
+    // ASCII lowercasing keeps every byte where it was
+    let lower = cell.to_ascii_lowercase();
+    article
+        || COMMA_NAMES.iter().any(|name| {
+            let name = name.to_ascii_lowercase();
+            lower
+                .match_indices(&name)
+                .any(|(start, _)| (start..start + name.len()).contains(&at))
+        })
+}
+
 fn positive_seconds(seconds: f64) -> Option<Duration> {
-    (seconds > 0.0 && seconds.is_finite()).then(|| Duration::from_secs_f64(seconds))
+    (seconds > 0.0)
+        .then(|| Duration::try_from_secs_f64(seconds).ok())
+        .flatten()
 }
 
 fn positive_milliseconds(milliseconds: f64) -> Option<Duration> {
@@ -227,6 +262,17 @@ mod tests {
         assert_eq!(duration("", Unit::Unstated), None);
         assert_eq!(duration("soon", Unit::Unstated), None);
         assert_eq!(duration("0", Unit::Unstated), None);
+    }
+
+    #[test]
+    fn a_length_too_large_to_hold_reads_as_none() {
+        assert_eq!(duration("1e300", Unit::Unstated), None);
+        assert_eq!(duration("1e300", Unit::Milliseconds), None);
+        assert_eq!(
+            duration("307445734561825860:18446744073709551615", Unit::Unstated),
+            None
+        );
+        assert_eq!(duration("inf", Unit::Seconds), None);
     }
 
     #[test]
