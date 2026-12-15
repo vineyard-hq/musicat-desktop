@@ -71,9 +71,10 @@ impl RenderOnce for ImportLine {
         let Some(progress) = given.or_else(|| imports.read(cx).progress(&playlist)) else {
             return base.into_any_element();
         };
+        let stage = Stage::of(progress, imports.read(cx).queued(&playlist));
         let theme = cx.theme();
-        let spoken = progress_text(progress, false);
-        let text = progress_text(progress, compact);
+        let spoken = stage.text(false);
+        let text = stage.text(compact);
         // a row or a page holds one line, so ids of its own are unique among its siblings
         base.id("import-progress")
             .role(Role::Status)
@@ -116,23 +117,88 @@ impl RenderOnce for ImportLine {
     }
 }
 
-/// What the line says of how far the import has got, in the short form a tile has room for
-/// when `short` is set.
-fn progress_text(progress: ImportProgress, short: bool) -> SharedString {
-    match (progress.waiting, progress.total, short) {
-        (true, _, false) => t!("playlist-importing-paused"),
-        (true, _, true) => t!("playlist-importing-paused-short"),
-        (false, 0, false) => t!("playlist-importing-reading"),
-        (false, 0, true) => t!("playlist-importing-reading-short"),
-        (false, total, false) => t!(
-            "playlist-importing",
-            count = progress.written as usize,
-            total = total as usize
-        ),
-        (false, total, true) => t!(
-            "playlist-importing-short",
-            count = progress.written as usize,
-            total = total as usize
-        ),
+/// Where an import stands, as its line tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Waiting for another import to finish before it starts.
+    Queued,
+    /// Waiting for a connection or a retry of its own.
+    Paused,
+    /// The list is still being read, so there is no count to give yet.
+    Reading,
+    /// `added` songs of the list's `total` are in the playlist.
+    Adding { added: u32, total: u32 },
+}
+
+impl Stage {
+    /// Where an import that has got as far as `progress` stands, `queued` behind another one.
+    fn of(progress: ImportProgress, queued: bool) -> Self {
+        match (queued, progress.waiting, progress.total) {
+            (true, _, _) => Self::Queued,
+            (false, true, _) => Self::Paused,
+            (false, false, 0) => Self::Reading,
+            (false, false, total) => Self::Adding {
+                added: progress.written,
+                total,
+            },
+        }
+    }
+
+    /// What the line says, in the short form a tile has room for when `short` is set.
+    fn text(self, short: bool) -> SharedString {
+        match (self, short) {
+            (Self::Queued, false) => t!("playlist-importing-queued"),
+            (Self::Queued, true) => t!("playlist-importing-queued-short"),
+            (Self::Paused, false) => t!("playlist-importing-paused"),
+            (Self::Paused, true) => t!("playlist-importing-paused-short"),
+            (Self::Reading, false) => t!("playlist-importing-reading"),
+            (Self::Reading, true) => t!("playlist-importing-reading-short"),
+            (Self::Adding { added, total }, false) => t!(
+                "playlist-importing",
+                count = added as usize,
+                total = total as usize
+            ),
+            (Self::Adding { added, total }, true) => t!(
+                "playlist-importing-short",
+                count = added as usize,
+                total = total as usize
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(written: u32, total: u32, waiting: bool) -> ImportProgress {
+        ImportProgress {
+            written,
+            total,
+            waiting,
+        }
+    }
+
+    #[test]
+    fn an_import_behind_another_says_it_waits_for_it_rather_than_that_it_paused() {
+        assert_eq!(Stage::of(progress(0, 0, true), true), Stage::Queued);
+        assert_eq!(Stage::of(progress(0, 120, true), true), Stage::Queued);
+        assert_eq!(Stage::of(progress(3, 120, true), false), Stage::Paused);
+    }
+
+    #[test]
+    fn a_list_still_being_read_gives_no_numbers() {
+        assert_eq!(Stage::of(progress(0, 0, false), false), Stage::Reading);
+    }
+
+    #[test]
+    fn a_running_import_counts_songs_added_of_the_whole_list() {
+        assert_eq!(
+            Stage::of(progress(45, 150, false), false),
+            Stage::Adding {
+                added: 45,
+                total: 150
+            }
+        );
     }
 }

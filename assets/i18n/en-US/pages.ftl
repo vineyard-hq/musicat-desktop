@@ -369,11 +369,14 @@ playlist-importing-reading = Importing · reading the list
 playlist-importing-paused = Import paused · trying again soon
 playlist-importing-short = Importing · { $count } of { $total }
 playlist-importing-reading-short = Importing · reading
-playlist-importing-paused-short = Waiting to import
+playlist-importing-paused-short = Import paused
+playlist-importing-queued = Waiting for another import to finish
+playlist-importing-queued-short = Waiting for another import
 playlist-import-stop = Stop import
 
 # import review
 import-review-title = Not added yet
+import-review-title-notes = About this import
 import-review-count = { $count }
 import-review-heading-named =
     { $count ->
@@ -389,6 +392,11 @@ import-review-unavailable =
     { $count ->
         [one] 1 song is no longer available
        *[other] { $count } songs are no longer available
+    }
+import-review-repeats =
+    { $count ->
+        [one] 1 song appears more than once in the list and was added once
+       *[other] { $count } songs appear more than once in the list and were added once
     }
 import-review-entry = { $song }, not added yet
 import-review-song = { $title } by { $artists }

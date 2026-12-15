@@ -56,11 +56,14 @@ impl PlaylistReview {
         self
     }
 
-    /// Whether the section has songs to show for `playlist`, rows or only the count of songs no
-    /// longer available, which a page asks before it brings the section into view.
+    /// Whether the section has anything to say for `playlist`: rows, or only the counts of songs
+    /// no longer available and of songs the list repeats, which a page asks before it brings the
+    /// section into view.
     pub(crate) fn shown(playlist: &ItemId, cx: &App) -> bool {
         let imports = Musicat::global(cx).imports.read(cx);
-        !imports.unresolved(playlist).is_empty() || imports.unavailable_unnamed(playlist) > 0
+        !imports.unresolved(playlist).is_empty()
+            || imports.unavailable_unnamed(playlist) > 0
+            || imports.repeats(playlist) > 0
     }
 
     /// Ends the preview the section started, if one plays, and puts back what the listener had
@@ -97,6 +100,7 @@ impl RenderOnce for PlaylistReview {
         let held = imports.read(cx);
         let unresolved = held.unresolved(&playlist);
         let unnamed = held.unavailable_unnamed(&playlist);
+        let repeats = held.repeats(&playlist);
         let (retrying, choosing) = (held.retrying(), held.choosing());
         let entries: Vec<ReviewEntry> = unresolved
             .iter()
@@ -106,12 +110,13 @@ impl RenderOnce for PlaylistReview {
             Rc::new(unresolved.iter().map(|entry| entry.key().clone()).collect());
 
         let mut section = base
-            .when(!entries.is_empty() || unnamed > 0, |this| {
+            .when(!entries.is_empty() || unnamed > 0 || repeats > 0, |this| {
                 let mut handlers = handlers(&imports, &playback, &playlist, keys);
                 handlers.reveal = reveal;
                 this.child(
                     ImportReview::new(id, Rc::new(entries))
                         .unavailable(unnamed)
+                        .repeats(repeats)
                         .retrying(retrying)
                         .choosing(choosing)
                         .when_some(exit, ImportReview::exit)

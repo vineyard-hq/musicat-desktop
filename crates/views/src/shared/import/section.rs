@@ -15,9 +15,10 @@ use super::row::{ORIGINAL, ReviewRow, from};
 use crate::chrome::Chrome;
 
 /// The recordings of an import that were not added, under a heading with their count and one
-/// quiet line saying why, each as a [`ReviewRow`] with a rule between them, and one plain line
-/// counting the songs no longer available that cannot be looked for. With neither it draws
-/// nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
+/// quiet line saying why, each as a [`ReviewRow`] with a rule between them, one plain line
+/// counting the songs no longer available that cannot be looked for and one counting the songs
+/// the list repeats, which went in once. With no rows the heading reads as a note about the
+/// import rather than a list to work through, and with nothing to say it draws nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
 /// control or before its first, hand the focus to the `exit` the page gives, such as its song
 /// list. From `Room::Wide` up the two sides are named once, over the rows. With a retry handler
 /// the heading offers Try again for the whole section.
@@ -27,6 +28,7 @@ pub struct ImportReview {
     base: Div,
     entries: Rc<Vec<ReviewEntry>>,
     unavailable: usize,
+    repeats: usize,
     handlers: ReviewHandlers,
     retrying: bool,
     choosing: bool,
@@ -67,6 +69,7 @@ impl ImportReview {
             base: div(),
             entries,
             unavailable: 0,
+            repeats: 0,
             handlers: ReviewHandlers::default(),
             retrying: false,
             choosing: false,
@@ -83,6 +86,13 @@ impl ImportReview {
     /// the section counts in one line rather than a row each.
     pub fn unavailable(mut self, count: usize) -> Self {
         self.unavailable = count;
+        self
+    }
+
+    /// How many songs the list names more than once, which went into the playlist once and the
+    /// section says in one quiet line, so a playlist shorter than its list is never unexplained.
+    pub fn repeats(mut self, count: usize) -> Self {
+        self.repeats = count;
         self
     }
 
@@ -120,12 +130,13 @@ impl RenderOnce for ImportReview {
             mut base,
             entries,
             unavailable,
+            repeats,
             handlers,
             retrying,
             choosing,
             exit,
         } = self;
-        if entries.is_empty() && unavailable == 0 {
+        if entries.is_empty() && unavailable == 0 && repeats == 0 {
             return div().into_any_element();
         }
         let theme = *cx.theme();
@@ -135,7 +146,11 @@ impl RenderOnce for ImportReview {
         let listed = total > 0;
         // the heading counts every song not in the playlist, the counted ones included
         let counted = total + unavailable;
-        let title = t!("import-review-title");
+        // with no song to pick a match for, the section only tells what became of the list
+        let title = match listed {
+            true => t!("import-review-title"),
+            false => t!("import-review-title-notes"),
+        };
         let wide = Chrome::room(window, cx).fits(Room::Wide);
 
         // each row's Find another keeps its focus here, so the section can hand the focus on
@@ -188,13 +203,17 @@ impl RenderOnce for ImportReview {
                     .text_size(theme.text(Text::Large))
                     .font_weight(FontWeight::SEMIBOLD)
                     .heading("import-review-heading", 2)
-                    .said(t!("import-review-heading-named", count = counted)),
+                    .when(listed, |label| {
+                        label.said(t!("import-review-heading-named", count = counted))
+                    }),
             )
-            .child(
-                Label::new(t!("import-review-count", count = counted))
-                    .text_size(theme.text(Text::Large))
-                    .text_color(theme.muted_foreground),
-            )
+            .when(listed, |this| {
+                this.child(
+                    Label::new(t!("import-review-count", count = counted))
+                        .text_size(theme.text(Text::Large))
+                        .text_color(theme.muted_foreground),
+                )
+            })
             .when_some(handlers.retry.clone().filter(|_| listed), |this, retry| {
                 this.child(div().flex_1()).child(
                     Button::new("import-review-retry")
@@ -231,6 +250,14 @@ impl RenderOnce for ImportReview {
                 .text_size(theme.text(Text::Label))
                 .text_color(theme.muted_foreground)
                 .spoken("import-review-unavailable")
+        });
+        // songs the list names more than once, which the playlist holds once
+        let repeated = (repeats > 0).then(|| {
+            Label::new(t!("import-review-repeats", count = repeats))
+                .icon("icons/info.svg")
+                .text_size(theme.text(Text::Label))
+                .text_color(theme.muted_foreground)
+                .spoken("import-review-repeats")
         });
         // the two sides are named once over the rows when they stand side by side
         let columns = (wide && listed).then(|| {
@@ -320,6 +347,7 @@ impl RenderOnce for ImportReview {
             .child(heading)
             .children(explain)
             .children(gone)
+            .children(repeated)
             .children(columns)
             .when(listed, |section| {
                 section.child(
