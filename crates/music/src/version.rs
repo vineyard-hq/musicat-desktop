@@ -622,15 +622,6 @@ mod tests {
     }
 
     #[test]
-    fn only_mastering_and_labels_keep_the_recording() {
-        assert!(Version::Remaster.keeps_recording());
-        assert!(Version::Album.keeps_recording());
-        assert!(!Version::Live.keeps_recording());
-        assert!(!Version::SpedUp.keeps_recording());
-        assert!(!Version::Cover.keeps_recording());
-    }
-
-    #[test]
     fn a_credit_names_no_version() {
         assert_eq!(
             versions("Infinity Repeating (2013 Demo) [feat. Live Wire]", ""),

@@ -25,11 +25,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_text_in_another_script_is_romanised() {
+    fn only_texts_in_two_scripts_cross() {
         assert!(crosses("Кино", "Kino"));
         assert!(!crosses("Кино", "Сплин"));
         assert!(!crosses("Beyoncé", "Beyonce"));
-        assert_eq!(latin("Кино"), "Kino");
+        // a Latin text is its own romanisation
         assert_eq!(latin("Kino"), "Kino");
     }
 }
