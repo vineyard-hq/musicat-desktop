@@ -8,7 +8,7 @@ use music::features::{UploadHit, UploadSearch};
 use music::{Track, TrackId};
 
 use super::{
-    SEARCH_TRACK_LIMIT, STUB_CHUNK_SIZE, Transport, WireTrack, fetch, fetch_collection,
+    SEARCH_TRACK_LIMIT, STUB_CHUNK_SIZE, Transport, WireTrack, fetch_collection, hydrate_track_ids,
     parse_numeric_id, remember_track,
 };
 use crate::Client;
@@ -55,19 +55,17 @@ impl UploadSearch for Client {
             return Ok(Vec::new());
         }
         self.prepare().await?;
+        // a row the batch gives in part is read whole, and one it leaves out is asked for alone,
+        // so only an upload SoundCloud says is gone is left out, never one it skipped
         let mut tracks = Vec::new();
         for chunk in ids.chunks(STUB_CHUNK_SIZE) {
-            let listed = chunk
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let rows: Vec<WireTrack> = fetch(self, "/tracks", &[("ids", listed.as_str())])
+            let rows = hydrate_track_ids(self, chunk)
                 .await
                 .context("cannot look up SoundCloud uploads")?;
             tracks.extend(
-                rows.iter()
-                    .filter(|wire| wire.numeric_id().is_some_and(|id| chunk.contains(&id)))
+                chunk
+                    .iter()
+                    .filter_map(|id| rows.get(id))
                     .filter_map(availability),
             );
         }
