@@ -1285,6 +1285,9 @@ impl Root {
             self.screens
                 .home
                 .update(cx, |view, cx| view.set_visible(false, cx));
+            self.screens
+                .song_detail
+                .update(cx, |detail, cx| detail.set_shown(false, cx));
             self.view = RootView::Fullscreen;
             self.announce_fullscreen(true, cx);
             self.pending = Some(Focus::Fullscreen);
@@ -1312,6 +1315,13 @@ impl Root {
         self.screens
             .home
             .update(cx, |view, cx| view.set_visible(home, cx));
+        // the song page stops its reads while another page shows, and `open` below picks them
+        // up when it shows again
+        if !matches!(page, Destination::Song(_)) {
+            self.screens
+                .song_detail
+                .update(cx, |detail, cx| detail.set_shown(false, cx));
+        }
         let kept = (settings || closing) && self.screens.beneath.as_ref() == Some(&page);
         // Only `open_search` hands the search field the keyboard, so coming back to the page from
         // fullscreen or through history leaves the field alone.
@@ -1328,6 +1338,13 @@ impl Root {
         // the page beneath keeps its listing claimed while settings stand over it, since the
         // workspace holds back the list keys while a dialog is up, so closing finds them working
         if kept {
+            // a song page kept under settings that opened over fullscreen was hidden there, so it
+            // picks up what hiding stopped, while one that stayed on show asks nothing again
+            if matches!(page, Destination::Song(_)) {
+                self.screens
+                    .song_detail
+                    .update(cx, |detail, cx| detail.set_shown(true, cx));
+            }
             cx.notify();
             return shell;
         }
