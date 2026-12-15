@@ -1693,7 +1693,12 @@ impl Writer {
             }
             // songs left for the listener need the playlist too: they are reviewed on its page
             if settled && counts.wanted == 0 && counts.unresolved == 0 {
-                return Err(Halt::Fail(Failure::Empty));
+                // a list read only in part may hold songs past where the read stopped, so it is
+                // never reported as a list with no songs: it ends with no playlist and says so
+                return match cut_short(job.completeness) {
+                    true => Ok(false),
+                    false => Err(Halt::Fail(Failure::Empty)),
+                };
             }
             if !self.create(job, run).await? {
                 return Ok(true);
@@ -2478,6 +2483,17 @@ async fn before(job: &Job, run: &Run) -> std::result::Result<update::Before, Hal
     Ok(update::Before::new(kept, |id| key(run, id)))
 }
 
+/// Whether the read of a list stopped before its end, as opposed to a whole read or a file some
+/// of whose rows could not be brought in, which the card named before the import began.
+fn cut_short(completeness: Completeness) -> bool {
+    match completeness {
+        Completeness::Partial { why, .. } => {
+            !matches!(why, Shortfall::Rows { .. } | Shortfall::Unreadable)
+        }
+        Completeness::Whole | Completeness::Unknown => false,
+    }
+}
+
 /// What a read that failed means for the job: a lost connection or a pacing service waits, a
 /// list that is gone, private or too long fails, and anything else, a page Musicat could not
 /// read or an error it does not know, is tried again a few times.
@@ -2698,6 +2714,18 @@ fn ended_toast(job: &Job) -> Toast {
                 .number("local", local as usize)
                 .number("full", counts.full as usize)
                 .note("toast-import-rows-note")
+        }
+        // a list read only in part whose songs read none could go in made no playlist, and says
+        // so rather than that the list has no songs
+        (_, completeness)
+            if !job.created
+                && counts.written + counts.wanted + counts.unresolved + counts.full == 0
+                && cut_short(completeness) =>
+        {
+            Toast::new(outcome, "toast-import-partial-none")
+                .name(job.name.clone())
+                .number("unavailable", counts.unavailable as usize)
+                .note("toast-import-partial-unavailable-note")
         }
         // a partial read is never presented as complete, even when the playlist also filled
         // rows of a file that could not be read are no songs, so the count stays the file's
@@ -3296,6 +3324,37 @@ mod tests {
             toast.note.as_ref().map(|note| note.as_ref()),
             Some("toast-import-partial-cut")
         );
+    }
+
+    #[test]
+    fn a_partial_read_whose_songs_are_all_unavailable_is_not_an_empty_list() {
+        let cut = plan::completeness(Some(50), 3, Some(Shortfall::PageFailed));
+        assert!(cut_short(cut));
+        assert!(!cut_short(Completeness::Whole));
+        assert!(!cut_short(Completeness::Unknown));
+        let rows = Shortfall::Rows {
+            unreadable: 2,
+            local: 0,
+        };
+        assert!(!cut_short(plan::completeness(None, 3, Some(rows))));
+        // the writer makes no playlist, and the job ends needing attention rather than failed
+        let mut part = job(1, "one");
+        part.created = false;
+        part.phase = Phase::NeedsAttention;
+        part.completeness = cut;
+        part.counts = Counts {
+            entries: 3,
+            unavailable: 3,
+            ..Counts::default()
+        };
+        let toast = ended_toast(&part);
+        assert_eq!(toast.key.as_ref(), "toast-import-partial-none");
+        assert_eq!(ended_outcome(&part), Outcome::Warning);
+        assert!(toast.action.is_none());
+        let note = note_text(&toast);
+        assert!(note.contains("None of the 3 songs"), "{note}");
+        assert!(note.contains("only part of the list"), "{note}");
+        assert!(!note.contains("no songs"), "{note}");
     }
 
     #[test]

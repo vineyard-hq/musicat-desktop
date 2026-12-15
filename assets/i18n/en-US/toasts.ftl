@@ -328,6 +328,11 @@ toast-import-some-repeats = { $count } of { $total ->
    *[other] { " · " }{ $repeats } repeats kept once
 }
 toast-import-partial = Playlist partly imported
+toast-import-partial-none = Nothing imported from { $name }
+toast-import-partial-unavailable-note = { $unavailable ->
+    [one] The only song Musicat reached isn't available anymore
+   *[other] None of the { $unavailable } songs Musicat reached are available anymore
+} · Musicat reached only part of the list
 toast-import-partial-note = { $count } of { $total ->
     [one] { $total } song added
    *[other] { $total } songs added
