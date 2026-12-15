@@ -5543,7 +5543,18 @@ impl Playback {
         if !reloads_without(self.lane(), self.active_engine().is_some()) {
             return;
         }
-        self.load_from(&track, at, Start::Pick, cx);
+        self.reload(&track, at, Start::Pick, cx);
+    }
+
+    /// Loads the track already taken up again, as `load_from` does, keeping the occurrence it
+    /// plays as: the queue's cursor may since sit on another copy of it, after a skip refused
+    /// before it loaded, or on the same entry renamed by a queue edit. A reload turned down may
+    /// pass over to the next song, which keeps the occurrence it was taken up as.
+    fn reload(&mut self, track: &Track, at: Duration, start: Start, cx: &mut Context<Self>) {
+        let kept = self.loaded.clone();
+        if self.load_from(track, at, start, cx) {
+            self.loaded = kept;
+        }
     }
 
     /// Has the engine fetch the restored track and hold it paused at `resume_at`, so the first
@@ -6057,7 +6068,12 @@ impl Playback {
         self.fetch = None;
         // a seek still pending on the track that failed says nothing about the next one
         self.seek_target = None;
-        self.track = self.playable_next(cx);
+        let next = self.playable_next(cx);
+        self.loaded = None;
+        if let Some(track) = &next {
+            self.take_up_occurrence(track, cx);
+        }
+        self.track = next;
         if self.track.is_some() {
             self.hold(Duration::ZERO, cx);
             self.remember(true, cx);
@@ -6249,16 +6265,9 @@ impl Playback {
         self.queue.read(cx).play_uid()
     }
 
-    /// Whether the queue still holds occurrence `uid`, heard, current or to come. A queue edit
-    /// such as a reset can swap the playing occurrence for another without restarting the song,
-    /// and the one it replaced is gone from the queue.
-    pub fn holds_occurrence(&self, uid: &str, cx: &App) -> bool {
-        self.queue.read(cx).position(uid).is_some()
-    }
-
-    /// The queue occurrence of the track last taken up to play. Unlike [`Self::occurrence`] it
-    /// stays put through a skip refused before it loads and through queue edits, so it names
-    /// the play being heard.
+    /// The queue occurrence of the track last taken up to play or held. Unlike
+    /// [`Self::occurrence`] it stays put through a skip refused before it loads, through queue
+    /// edits and through reloads, so it names the play being heard.
     pub fn loaded_occurrence(&self) -> Option<&str> {
         self.loaded.as_deref()
     }
@@ -6945,7 +6954,7 @@ impl Playback {
         if let Some(track) = current
             && playing == Some(true)
         {
-            self.load_from(&track, at, Start::Pick, cx);
+            self.reload(&track, at, Start::Pick, cx);
         }
     }
 
@@ -7575,7 +7584,7 @@ impl Playback {
             Toasts::about(Outcome::Failed, "toast-throttled", provider, cx);
         }
         self.blocked_until = Some(Instant::now() + wait);
-        self.load_from(&track, at, Start::Retry, cx);
+        self.reload(&track, at, Start::Retry, cx);
     }
 
     /// Holds the track the provider would not load because it refuses the network the app
