@@ -91,9 +91,8 @@ pub(crate) struct QueuePanel {
     scroll: UniformListScrollHandle,
     scrollbar: Entity<Scrollbar>,
     past_len: usize,
-    /// The id of the steered device's track the list was last pinned for, or `None` over this
-    /// app's own queue. A change pins the now-playing row again.
-    queue_track: Option<music::TrackId>,
+    /// Track and occurrence last shown, so Previous can select another copy of the same song.
+    queue_track: Option<(music::TrackId, Option<String>)>,
     anchor: bool,
     /// The last pin while it has not landed yet, cleared once it does.
     queue_pin: Option<Pinned>,
@@ -777,19 +776,16 @@ impl Render for QueuePanel {
             self.dragged_queue = None;
         }
 
-        // Only a song moving into the history pins the playing row again, so removing a played
-        // song keeps the queue where the listener scrolled it.
-        if sections.past > self.past_len {
+        // Removing a played row shortens history without changing the current occurrence.
+        let current = listing
+            .track(QueuePosition::Current, cx)
+            .and_then(|track| track.id)
+            .map(|id| (id, listing.uid(QueuePosition::Current, cx)));
+        if sections.past > self.past_len || self.queue_track != current {
             self.anchor = true;
         }
         self.past_len = sections.past;
-        let queue_track = listing
-            .track(QueuePosition::Current, cx)
-            .and_then(|track| track.id);
-        if self.queue_track != queue_track {
-            self.queue_track = queue_track;
-            self.anchor = true;
-        }
+        self.queue_track = current;
         self.settle_pin(&sections, cx);
         if self.anchor {
             self.pin(&sections, window, cx);
