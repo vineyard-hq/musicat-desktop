@@ -98,6 +98,10 @@ pub const REVIEW_CONTEXT: &str = "ImportReview";
 /// The context of a page that shows such a review, where Tab in its song list hands the focus
 /// on to the review. Tab anywhere else on the page does what it does on any page.
 pub const REVIEW_PAGE_CONTEXT: &str = "ImportReviewPage";
+/// The context of one row of that review. While the row itself holds the focus, Enter steps into
+/// its first control, Up and Down walk the rows and Space does nothing, rather than
+/// playing and pausing or walking the song list above.
+pub const REVIEW_ROW_CONTEXT: &str = "ImportReviewRow";
 
 /// The context of a grid of tiles that holds the focus, such as the library's albums. The arrow
 /// keys walk its tiles, Home and End go to either end, the page keys a screenful, and Enter and
@@ -292,6 +296,10 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("shift-tab", PreviousField, Some(REVIEW_CONTEXT)),
         KeyBinding::new("tab", NextField, Some(&review_hand_off())),
         KeyBinding::new("shift-tab", PreviousField, Some(&review_hand_off())),
+        KeyBinding::new("enter", Activate, Some(REVIEW_ROW_CONTEXT)),
+        KeyBinding::new("space", NoAction, Some(REVIEW_ROW_CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(REVIEW_ROW_CONTEXT)),
+        KeyBinding::new("up", SelectPrevious, Some(REVIEW_ROW_CONTEXT)),
         KeyBinding::new("space", Activate, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("+", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
@@ -393,16 +401,45 @@ mod tests {
         assert_eq!(keys, [(false, "tab"), (true, "tab")]);
     }
 
-    /// The action Tab or Shift-Tab runs with `contexts` focused, as the keymap resolves it.
-    fn tab_in(shift: bool, contexts: &[&str]) -> Option<&'static str> {
+    /// The action `typed` runs with `contexts` focused, or None when nothing or `NoAction` takes it.
+    fn runs(typed: &'static str, contexts: &[&str]) -> Option<&'static str> {
         let keymap = gpui::Keymap::new(shared());
-        let typed = match shift {
-            true => "shift-tab",
-            false => "tab",
-        };
         let (bindings, _) =
             keymap.bindings_for_input(&[gpui::Keystroke::parse(typed).unwrap()], &stack(contexts));
         bindings.first().map(|binding| binding.action().name())
+    }
+
+    #[test]
+    fn a_review_row_takes_enter_space_and_the_arrows_from_the_page() {
+        let row = [
+            WORKSPACE_CONTEXT,
+            REVIEW_PAGE_CONTEXT,
+            REVIEW_CONTEXT,
+            REVIEW_ROW_CONTEXT,
+        ];
+        assert_eq!(runs("enter", &row), Some(gpui::Action::name(&Activate)));
+        assert_eq!(runs("down", &row), Some(gpui::Action::name(&SelectNext)));
+        assert_eq!(runs("up", &row), Some(gpui::Action::name(&SelectPrevious)));
+        // Space no longer plays and pauses from a row
+        assert_eq!(runs("space", &row), None);
+        // a button in the row still takes Enter and Space for itself
+        let button = [
+            WORKSPACE_CONTEXT,
+            REVIEW_PAGE_CONTEXT,
+            REVIEW_CONTEXT,
+            REVIEW_ROW_CONTEXT,
+            PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(runs("enter", &button), None);
+        assert_eq!(runs("space", &button), None);
+    }
+
+    /// The action Tab or Shift-Tab runs with `contexts` focused, as the keymap resolves it.
+    fn tab_in(shift: bool, contexts: &[&str]) -> Option<&'static str> {
+        match shift {
+            true => runs("shift-tab", contexts),
+            false => runs("tab", contexts),
+        }
     }
 
     #[test]

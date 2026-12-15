@@ -813,6 +813,19 @@ mod tests {
             assert!(bound("space", contexts).is_empty(), "{contexts:?}");
             assert!(bound("enter", contexts).is_empty(), "{contexts:?}");
         }
+        // a row of the review holding the focus itself takes Space from play and pause too, and
+        // Down from the song list above it
+        let row = [
+            WORKSPACE_CONTEXT,
+            crate::REVIEW_PAGE_CONTEXT,
+            crate::REVIEW_CONTEXT,
+            crate::REVIEW_ROW_CONTEXT,
+        ];
+        assert!(bound("space", &row).is_empty());
+        assert_eq!(
+            bound("down", &row).first().map(String::as_str),
+            Some(ui::SelectNext.name())
+        );
         // a text field in a dialog still submits it with Enter, and Escape on a button still
         // dismisses the dialog
         let field = [WORKSPACE_CONTEXT, ui::FORM_CONTEXT, INPUT_CONTEXT];

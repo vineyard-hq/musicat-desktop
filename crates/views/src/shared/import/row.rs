@@ -9,7 +9,7 @@ use gpui::{App, Div, ElementId, FocusHandle, StyleRefinement, Window, div, relat
 use i18n::t;
 use music::import::SourceKind;
 use ui::InSet as _;
-use ui::{ActiveTheme as _, Button, Label, Room, Spinner, Text};
+use ui::{Activate, ActiveTheme as _, Button, Label, Room, Spinner, Text};
 
 use super::candidate::{CandidateLine, SongLine};
 use super::entry::{ReviewEntry, ReviewHandlers};
@@ -379,6 +379,15 @@ impl RenderOnce for ReviewRow {
             .role(Role::ListItem)
             .aria_label(t!("import-review-entry", song = spoken.as_ref()))
             .set_index(place)
+            .key_context(input::REVIEW_ROW_CONTEXT)
+            // Enter on the row itself steps into its first control, Accept or Find another
+            .on_action({
+                let row_focus = row_focus.clone();
+                move |_: &Activate, window, cx| match row_focus.is_focused(window) {
+                    true => window.focus_next(cx),
+                    false => cx.propagate(),
+                }
+            })
             .flex()
             .flex_col()
             .gap(theme.metrics.pad)

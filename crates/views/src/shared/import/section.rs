@@ -8,7 +8,8 @@ use gpui::prelude::*;
 use gpui::{App, Div, ElementId, FocusHandle, FontWeight, StyleRefinement, Window, div, relative};
 use i18n::t;
 use ui::{
-    ActiveTheme as _, Button, InSet as _, Label, NextField, PreviousField, Room, Separator, Text,
+    ActiveTheme as _, Button, InSet as _, Label, NextField, PreviousField, Room, SelectNext,
+    SelectPrevious, Separator, Text,
 };
 
 use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
@@ -391,6 +392,21 @@ impl RenderOnce for ImportReview {
             })
         };
         let walk_back = walk.clone();
+        // Up and Down on a row holding the focus itself go to the row above or below, and past
+        // either end on to whatever the page does with them
+        let step_row = |down: bool, rows: Vec<FocusHandle>| {
+            move |window: &mut Window, cx: &mut App| {
+                let at = rows.iter().position(|row| row.is_focused(window));
+                match neighbour(at, rows.len(), down) {
+                    Some(next) => window.focus(&rows[next], cx),
+                    None => cx.propagate(),
+                }
+            }
+        };
+        let (row_down, row_up) = (
+            step_row(true, rows_held.clone()),
+            step_row(false, rows_held),
+        );
 
         let mut section = base
             .id(id.clone())
@@ -412,6 +428,8 @@ impl RenderOnce for ImportReview {
                         .role(Role::List)
                         .aria_label(title)
                         .set_size(total)
+                        .on_action(move |_: &SelectNext, window, cx| row_down(window, cx))
+                        .on_action(move |_: &SelectPrevious, window, cx| row_up(window, cx))
                         .flex()
                         .flex_col()
                         .when(!wide, |list| list.pt_3())
@@ -483,6 +501,16 @@ fn hand_on(
     held.update(cx, |held, _| held.0 = now);
 }
 
+/// The row a step up or `down` from the row at `at` among `count` rows, or None when no row has
+/// the focus or the step leaves the list.
+fn neighbour(at: Option<usize>, count: usize, down: bool) -> Option<usize> {
+    let at = at?;
+    match down {
+        true => (at + 1 < count).then_some(at + 1),
+        false => at.checked_sub(1),
+    }
+}
+
 /// The row, by its place among the `left` rows still there, that takes the focus from the row at
 /// `place` once that one left: the row now standing there, or the last row when it was the last.
 /// None once no row is left.
@@ -498,6 +526,18 @@ mod tests {
     fn the_focus_moves_to_the_row_taking_the_place_of_the_one_that_left() {
         assert_eq!(successor(0, 2), Some(0));
         assert_eq!(successor(2, 2), Some(1));
+    }
+
+    #[test]
+    fn up_and_down_walk_the_rows_and_leave_them_past_either_end() {
+        // Down from the first row goes to the second, not to the song list above
+        assert_eq!(neighbour(Some(0), 3, true), Some(1));
+        assert_eq!(neighbour(Some(1), 3, false), Some(0));
+        // past either end the keys go on to the page
+        assert_eq!(neighbour(Some(0), 3, false), None);
+        assert_eq!(neighbour(Some(2), 3, true), None);
+        // with a control inside a row focused rather than the row, the keys go on as before
+        assert_eq!(neighbour(None, 3, true), None);
     }
 
     #[test]
