@@ -15,6 +15,7 @@ mod item_id;
 pub mod link;
 pub mod lyrics_wire;
 mod models;
+pub mod musicbrainz;
 pub mod order;
 pub mod outside;
 pub mod pace;
