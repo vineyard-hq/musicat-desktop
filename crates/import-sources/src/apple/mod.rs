@@ -222,13 +222,16 @@ impl AppleMusic {
         match (full, page) {
             (Some(Ok((head, rows))), page) => {
                 let attributes = head.attributes;
-                let expected = match source.list {
-                    ListKind::Track => Some(1),
+                let stated = attributes.track_count.or(expected_from_page);
+                let stopped = match source.list {
+                    ListKind::Track => None,
+                    _ => read::cut(rows.len(), stated),
+                };
+                let expected = match (source.list, stopped) {
+                    (ListKind::Track, _) => Some(1),
+                    (_, Some(_)) => stated,
                     // the catalog's pages ended on their own, so without a count the rows are it
-                    _ => attributes
-                        .track_count
-                        .or(expected_from_page)
-                        .or_else(|| u32::try_from(rows.len()).ok()),
+                    (_, None) => stated.or_else(|| u32::try_from(rows.len()).ok()),
                 };
                 let name = attributes
                     .name
@@ -240,7 +243,7 @@ impl AppleMusic {
                     page.and_then(|page| page.artwork),
                     expected,
                     rows,
-                    Shortfall::SourceLimit,
+                    (stopped, Shortfall::SourceLimit),
                 ))
             }
             (Some(Err((_, error))), None) => Err(error),
@@ -264,7 +267,7 @@ impl AppleMusic {
                     page.artwork,
                     page.total,
                     rows,
-                    why,
+                    (None, why),
                 ))
             }
         }
@@ -379,19 +382,21 @@ fn storefront(source: &SourceRef) -> &str {
     source.region.as_deref().unwrap_or(STOREFRONT)
 }
 
+/// A list read from `rows`, numbered in order. `stopped` says why the read ended early when it
+/// did, and `gap` why a read that ran to its end still falls short of `expected`.
 fn retrieved(
     name: String,
     owner: Option<String>,
     artwork: Option<String>,
     expected: Option<u32>,
     mut rows: Vec<SourceRecording>,
-    short: Shortfall,
+    (stopped, gap): (Option<Shortfall>, Shortfall),
 ) -> Retrieved {
     for (at, row) in rows.iter_mut().enumerate() {
         row.position = at as u32;
     }
     Retrieved {
-        completeness: read::completeness(rows.len(), expected, short),
+        completeness: read::completeness(rows.len(), expected, stopped, gap),
         name,
         owner,
         artwork,

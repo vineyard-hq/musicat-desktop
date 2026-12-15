@@ -249,7 +249,8 @@ impl Deezer {
             completeness: read::completeness(
                 entries.len(),
                 expected,
-                short.unwrap_or(Shortfall::SourceLimit),
+                short,
+                Shortfall::SourceLimit,
             ),
             name: playlist.title,
             owner: playlist.creator.map(|creator| creator.name),
@@ -272,7 +273,8 @@ impl Deezer {
             completeness: read::completeness(
                 entries.len(),
                 expected,
-                short.unwrap_or(Shortfall::SourceLimit),
+                short,
+                Shortfall::SourceLimit,
             ),
             name: album.title,
             owner: Some(album.artist.name),
@@ -290,7 +292,7 @@ impl Deezer {
             owner: entry.primary().map(str::to_owned),
             artwork: entry.artwork.clone(),
             expected: Some(1),
-            completeness: read::completeness(1, Some(1), Shortfall::SourceLimit),
+            completeness: read::completeness(1, Some(1), None, Shortfall::SourceLimit),
             entries: vec![entry],
         })
     }
@@ -700,10 +702,10 @@ mod tests {
                 .any(|(key, value)| key == "readable" && value == "false")
         );
         assert_eq!(
-            read::completeness(rows.len(), Some(3), Shortfall::SourceLimit),
+            read::completeness(rows.len(), Some(3), None, Shortfall::SourceLimit),
             Completeness::Whole
         );
-        assert!(read::completeness(2, Some(3), Shortfall::PageFailed).is_short());
+        assert!(read::completeness(2, Some(3), None, Shortfall::PageFailed).is_short());
     }
 
     #[test]

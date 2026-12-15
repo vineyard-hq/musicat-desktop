@@ -404,6 +404,7 @@ mod tests {
             read::completeness(
                 page.rows.len(),
                 page.total,
+                None,
                 music::import::Shortfall::SourceLimit
             )
             .is_short()

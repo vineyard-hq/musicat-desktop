@@ -267,22 +267,23 @@ impl Spotify {
             _ => None,
         };
         let embedded = embed.rows;
-        let (name, owner, artwork, expected, mut rows, short) = match full {
+        let (name, owner, artwork, expected, mut rows, (stopped, gap)) = match full {
             Some(Ok((head, mut rows))) => {
                 refine(&mut rows, &embedded);
-                let short = match rows.len() >= read::MAX_SONGS {
-                    true => Shortfall::SourceLimit,
-                    false => Shortfall::PageFailed,
-                };
-                // the loop ended on the list's own end, so without a stated length the rows are it
-                let total = head.total.or_else(|| u32::try_from(rows.len()).ok());
+                let stopped = read::cut(rows.len(), head.total);
+                // a loop that ended on the list's own end read all of it, so without a stated
+                // length the rows are it
+                let total = head.total.or_else(|| match stopped {
+                    Some(_) => None,
+                    None => u32::try_from(rows.len()).ok(),
+                });
                 (
                     head.name,
                     head.owner.or(embed.owner),
                     head.artwork.or(embed.artwork),
                     total,
                     rows,
-                    short,
+                    (stopped, Shortfall::PageFailed),
                 )
             }
             failed => {
@@ -317,14 +318,21 @@ impl Spotify {
                 if total.is_none() {
                     return Err(RetrieveError::Changed);
                 }
-                (embed.name, embed.owner, embed.artwork, total, rows, why)
+                (
+                    embed.name,
+                    embed.owner,
+                    embed.artwork,
+                    total,
+                    rows,
+                    (None, why),
+                )
             }
         };
         for (at, row) in rows.iter_mut().enumerate() {
             row.position = at as u32;
         }
         Ok(Retrieved {
-            completeness: read::completeness(rows.len(), expected, short),
+            completeness: read::completeness(rows.len(), expected, stopped, gap),
             name,
             owner,
             artwork,
@@ -345,7 +353,7 @@ impl Spotify {
             owner: song.primary().map(str::to_owned),
             artwork: song.artwork.clone().or(embed.artwork),
             expected: Some(1),
-            completeness: read::completeness(1, Some(1), Shortfall::SourceLimit),
+            completeness: read::completeness(1, Some(1), None, Shortfall::SourceLimit),
             entries: rows,
         })
     }

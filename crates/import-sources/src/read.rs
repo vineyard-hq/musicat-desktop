@@ -3,24 +3,34 @@
 
 use std::fmt::Display;
 
-use music::import::{Completeness, Shortfall};
+use music::import::{Completeness, Shortfall, plan};
 
 /// The most recordings one list is read to. A longer list stops there and says so.
 pub(crate) const MAX_SONGS: usize = 20_000;
 
-/// How much of a list `read` rows make when the source says it holds `expected`. A list whose
-/// length nothing states is `Unknown`, and a short one is `Partial` for the reason `short`.
-pub(crate) fn completeness(read: usize, expected: Option<u32>, short: Shortfall) -> Completeness {
+/// How much of a list `read` rows make when the source says it holds `expected`. A read that
+/// `stopped` early is `Partial` for that reason whatever the source stated. One that ran to the
+/// list's end is `Partial` for the reason `gap` when the source stated more, and `Unknown` when
+/// nothing states the length.
+pub(crate) fn completeness(
+    read: usize,
+    expected: Option<u32>,
+    stopped: Option<Shortfall>,
+    gap: Shortfall,
+) -> Completeness {
     let read = u32::try_from(read).unwrap_or(u32::MAX);
-    match expected {
-        None => Completeness::Unknown,
-        Some(expected) if read >= expected => Completeness::Whole,
-        Some(expected) => Completeness::Partial {
-            read,
-            expected: Some(expected),
-            why: short,
-        },
-    }
+    let stopped = match (expected, stopped) {
+        (Some(expected), None) if read < expected => Some(gap),
+        (_, stopped) => stopped,
+    };
+    plan::completeness(expected, read, stopped)
+}
+
+/// Whether a read that ended with `read` rows at [`MAX_SONGS`] left part of the list behind,
+/// given the length the source stated: a list stated to fit was read to its end.
+pub(crate) fn cut(read: usize, expected: Option<u32>) -> Option<Shortfall> {
+    let fits = expected.is_some_and(|expected| read >= expected as usize);
+    (read >= MAX_SONGS && !fits).then_some(Shortfall::SourceLimit)
 }
 
 /// Every field a source gave for one recording, by the source's own name and in its order.
@@ -62,7 +72,7 @@ mod tests {
     #[test]
     fn a_short_read_is_partial_and_an_unstated_length_is_unknown() {
         assert_eq!(
-            completeness(100, Some(150), Shortfall::SourceLimit),
+            completeness(100, Some(150), None, Shortfall::SourceLimit),
             Completeness::Partial {
                 read: 100,
                 expected: Some(150),
@@ -70,13 +80,37 @@ mod tests {
             }
         );
         assert_eq!(
-            completeness(151, Some(150), Shortfall::Changed),
+            completeness(151, Some(150), None, Shortfall::Changed),
             Completeness::Whole
         );
         assert_eq!(
-            completeness(3, None, Shortfall::Changed),
+            completeness(3, None, None, Shortfall::Changed),
             Completeness::Unknown
         );
+    }
+
+    #[test]
+    fn a_read_that_stopped_early_is_partial_whatever_the_source_stated() {
+        let stopped = Some(Shortfall::Changed);
+        assert_eq!(
+            completeness(150, Some(150), stopped, Shortfall::SourceLimit),
+            Completeness::Partial {
+                read: 150,
+                expected: None,
+                why: Shortfall::Changed
+            }
+        );
+        assert_eq!(
+            completeness(MAX_SONGS, None, cut(MAX_SONGS, None), Shortfall::PageFailed),
+            Completeness::Partial {
+                read: MAX_SONGS as u32,
+                expected: None,
+                why: Shortfall::SourceLimit
+            }
+        );
+        let stated = Some(MAX_SONGS as u32);
+        assert_eq!(cut(MAX_SONGS, stated), None);
+        assert_eq!(cut(MAX_SONGS - 1, None), None);
     }
 
     #[test]
