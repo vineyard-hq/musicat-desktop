@@ -132,8 +132,8 @@ putting it back would replace something newer still, under a hidden `.settings.j
 log gives. If `settings.json` cannot be read or parsed, Musicat leaves it in
 place, writes nothing and keeps settings from saving, even if `settings.toml` is deleted. Fix
 the file and restart to try again. If `settings.toml` cannot be written, Musicat uses the
-settings it read and leaves `settings.json` where it is. A later save then writes
-`settings.toml` but leaves `settings.json` alone. Once `settings.toml` exists, Musicat
+settings it read, leaves `settings.json` where it is and saves no changes, so a restart tries
+the move again. Once `settings.toml` exists, Musicat
 ignores `settings.json`. Older builds read only `settings.json`, so to go back to one, copy the
 backup this move made back to `settings.json` first. That is `settings.json.old`, or the
 numbered name the log gives when an earlier backup took it. If the move left `settings.json` in

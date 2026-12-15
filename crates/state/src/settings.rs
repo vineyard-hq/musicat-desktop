@@ -3912,8 +3912,8 @@ fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(
             backup.display(),
             path.display()
         );
-        write_settings(&kept, previous, Publish::Replace).context("cannot back up settings")?;
-        return write_settings(&settings, bytes, Publish::Replace);
+        write_resolved(&kept, previous, Publish::Replace).context("cannot back up settings")?;
+        return write_resolved(&settings, bytes, Publish::Replace);
     }
     let publish = match previous {
         Some(_) => Publish::Replace,
@@ -3975,9 +3975,14 @@ fn write_settings(path: &Path, bytes: &[u8], publish: Publish) -> Result<()> {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
             .context("cannot create settings file, one appeared meanwhile");
     }
-    let path = write_target(path)?;
+    write_resolved(&write_target(path)?, bytes, publish)
+}
+
+/// Writes settings as [`write_settings`] does to `path`, a [`write_target`] the caller already
+/// resolved, so a link changed since then is never followed to somewhere else.
+fn write_resolved(path: &Path, bytes: &[u8], publish: Publish) -> Result<()> {
     let parent = path.parent().context("cannot find settings directory")?;
-    match fs::metadata(&path) {
+    match fs::metadata(path) {
         Ok(metadata) => anyhow::ensure!(
             !metadata.permissions().readonly(),
             "cannot write read-only settings file"
@@ -4006,11 +4011,11 @@ fn write_settings(path: &Path, bytes: &[u8], publish: Publish) -> Result<()> {
         .context("cannot sync temporary settings file")?;
     match publish {
         Publish::Replace => temporary
-            .persist(&path)
+            .persist(path)
             .map_err(|error| error.error)
             .context("cannot replace settings file")?,
         Publish::New => temporary
-            .persist_noclobber(&path)
+            .persist_noclobber(path)
             .map_err(|error| error.error)
             .context("cannot create settings file")?,
     };

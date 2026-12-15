@@ -218,12 +218,27 @@ fn keep(old: &Path, legacy: &Legacy) -> std::io::Result<Option<PathBuf>> {
 /// there after the read, and goes back under its own name without replacing a file newer still.
 fn retire(old: &Path, legacy: &Legacy) -> std::io::Result<Retired> {
     let folder = old.parent().unwrap_or_else(|| Path::new("."));
-    // the placeholder reserves a name no other program writes to, and the move replaces it
+    // the placeholder reserves a name no other program writes to, and the move replaces it; it
+    // is kept before anything moves onto it, so no failure later can remove what was moved
     let aside = tempfile::Builder::new()
         .prefix(".settings.json.")
         .tempfile_in(folder)?
-        .into_temp_path();
-    fs::rename(old, &aside)?;
+        .into_temp_path()
+        .keep()
+        .map_err(|error| error.error)?;
+    if let Err(error) = fs::rename(old, &aside) {
+        if let Err(error) = fs::remove_file(&aside) {
+            log::debug!("settings: cannot remove {}: {error}", aside.display());
+        }
+        return Err(error);
+    }
+    settle(old, aside, legacy)
+}
+
+/// Decides what becomes of `aside`, where `old` was just moved: removed when it is still what
+/// was read, otherwise put back under `old` when nothing is there, or left where it is. Whatever
+/// fails, a file that is not what was read is never removed.
+fn settle(old: &Path, aside: PathBuf, legacy: &Legacy) -> std::io::Result<Retired> {
     let same = match &legacy.link {
         Some(link) => fs::read_link(&aside).is_ok_and(|now| &now == link),
         None => {
@@ -232,22 +247,21 @@ fn retire(old: &Path, legacy: &Legacy) -> std::io::Result<Retired> {
         }
     };
     if same {
-        aside.close()?;
+        fs::remove_file(&aside)?;
         sync_folder(old);
         return Ok(Retired::Removed);
     }
     // a hard link puts it back only where nothing is, unlike a move, which replaces
     match fs::hard_link(&aside, old) {
         Ok(()) => {
-            if let Err(error) = aside.close() {
-                log::debug!("settings: cannot remove a moved settings.json: {error}");
+            if let Err(error) = fs::remove_file(&aside) {
+                log::debug!("settings: cannot remove {}: {error}", aside.display());
             }
             sync_folder(old);
             Ok(Retired::Replaced)
         }
         Err(error) => {
             log::debug!("settings: cannot put a newer settings.json back: {error}");
-            let aside = aside.keep().map_err(|error| error.error)?;
             sync_folder(old);
             Ok(Retired::Aside(aside))
         }
@@ -428,6 +442,41 @@ mod tests {
 
         assert_eq!(retire(&old, &legacy).unwrap(), Retired::Removed);
         assert!(fs::symlink_metadata(&old).is_err());
+        assert_eq!(set_aside(directory.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_newer_settings_json_that_cannot_be_put_back_stays_aside() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join(LEGACY_FILE);
+        let aside = directory.path().join(".settings.json.moved");
+        // what was moved aside is newer than what was read, and something newer still took the
+        // name meanwhile, so putting it back fails
+        fs::write(&aside, "newer").unwrap();
+        fs::write(&old, "newest").unwrap();
+        let legacy = Legacy {
+            bytes: b"read".to_vec(),
+            link: None,
+        };
+
+        assert_eq!(
+            settle(&old, aside.clone(), &legacy).unwrap(),
+            Retired::Aside(aside.clone())
+        );
+        assert_eq!(fs::read_to_string(&aside).unwrap(), "newer");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "newest");
+    }
+
+    #[test]
+    fn a_settings_json_that_cannot_be_moved_aside_leaves_nothing_behind() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join(LEGACY_FILE);
+        let legacy = Legacy {
+            bytes: b"read".to_vec(),
+            link: None,
+        };
+
+        assert!(retire(&old, &legacy).is_err());
         assert_eq!(set_aside(directory.path()), Vec::<PathBuf>::new());
     }
 

@@ -29,6 +29,14 @@ struct Section {
     open: bool,
 }
 
+/// One step from the root of the file down to a nested value: a key of a table, or the place
+/// of a table in an array of tables, such as one equalizer profile.
+#[derive(Clone, Copy, Debug)]
+enum Step<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
 /// Every table in the order a new file lists them.
 const SECTIONS: &[Section] = &[
     Section {
@@ -399,11 +407,17 @@ pub(super) fn write(values: &Values, previous: &str) -> serde_json::Result<Strin
                 || (placed(section.table, key)
                     && (now.get(key).is_some() || reads(section.table, key, item)))
         };
-        let path = [section.table];
+        let path = [Step::Key(section.table)];
         prune(table, now, &all, &path, &owned, &changed);
         for (key, item) in wanted {
             match table.get_mut(&key) {
-                Some(held) => merge(held, item, &now[&key], &all, &[section.table, &key]),
+                Some(held) => merge(
+                    held,
+                    item,
+                    &now[&key],
+                    &all,
+                    &[Step::Key(section.table), Step::Key(&key)],
+                ),
                 None => _ = table.insert(&key, item),
             }
         }
@@ -547,29 +561,36 @@ fn sparse(now: &Json, default: &Json) -> Option<Json> {
 
 /// Replaces `held` with `new`, the changed part of `now`, keeping the comments around a value
 /// and the keys of a table that still read as `now` does, and leaving a value that already reads
-/// the same untouched. A table the user wrote inline stays inline. `all` is every value as the
-/// file lays them out and `path` the keys down to `held`, for [`owned_within`].
-fn merge(held: &mut Item, new: Item, now: &Json, all: &Json, path: &[&str]) {
+/// the same untouched. A table the user wrote inline stays inline, and each table of an array of
+/// tables, such as an equalizer profile, keeps the keys only a newer Musicat has. `all` is every
+/// value as the file lays them out and `path` the steps down to `held`, for [`owned_within`].
+fn merge(held: &mut Item, new: Item, now: &Json, all: &Json, path: &[Step]) {
     if same(&item_json(held), &item_json(&new)) {
         return;
     }
-    let inline = held.is_inline_table();
-    let new = match (held.as_table_like_mut(), new) {
-        (Some(held), Item::Table(new)) => {
-            let changed: Vec<&str> = new.iter().map(|(key, _)| key).collect();
-            let owned = |key: &str, item: &Item| owned_within(now, all, path, key, item);
-            prune(held, now, all, path, &owned, &changed);
-            for (key, item) in new {
-                let inner_path = [path, &[key.as_str()]].concat();
-                match held.get_mut(&key) {
-                    Some(inner) => merge(inner, item, &now[&key], all, &inner_path),
-                    None => _ = held.insert(&key, item),
+    // a list of tables nested in a setting comes as a list of inline tables, which goes where
+    // the user wrote an array of tables as one too
+    let new = match held.is_array_of_tables() {
+        true => as_tables(new),
+        false => new,
+    };
+    let new = match (&mut *held, new) {
+        // a list that only grew keeps its tables in place, so each keeps what this build skips;
+        // one that shrank cannot say which table went, so it is written anew
+        (Item::ArrayOfTables(tables), Item::ArrayOfTables(new)) if new.len() >= tables.len() => {
+            for (index, new) in new.into_iter().enumerate() {
+                let path = [path, &[Step::Index(index)]].concat();
+                match tables.get_mut(index) {
+                    Some(table) => merge_table(table, new, &now[index], all, &path, false),
+                    None => tables.push(new),
                 }
             }
-            // an inline table holds no comments, so spacing its keys evenly again after one is
-            // added or taken away loses nothing and leaves no stray space
-            if inline {
-                held.fmt();
+            return;
+        }
+        (held, Item::Table(new)) if held.is_table_like() => {
+            let inline = held.is_inline_table();
+            if let Some(held) = held.as_table_like_mut() {
+                merge_table(held, new, now, all, path, inline);
             }
             return;
         }
@@ -587,6 +608,51 @@ fn merge(held: &mut Item, new: Item, now: &Json, all: &Json, path: &[&str]) {
     }
 }
 
+/// `item` as an array of tables when it is a list of inline tables, or as it is. An empty list
+/// stays a list, since an empty array of tables writes nothing at all.
+fn as_tables(item: Item) -> Item {
+    let Item::Value(Value::Array(items)) = item else {
+        return item;
+    };
+    if items.is_empty() || !items.iter().all(Value::is_inline_table) {
+        return Item::Value(Value::Array(items));
+    }
+    let mut tables = ArrayOfTables::new();
+    for item in items {
+        if let Value::InlineTable(table) = item {
+            tables.push(table.into_table());
+        }
+    }
+    Item::ArrayOfTables(tables)
+}
+
+/// Merges the table `new` into `held` as [`merge`] does: the keys this build owns follow `now`,
+/// and any other key stays with its comments. `inline` says the user wrote `held` on one line.
+fn merge_table(
+    held: &mut dyn TableLike,
+    new: Table,
+    now: &Json,
+    all: &Json,
+    path: &[Step],
+    inline: bool,
+) {
+    let changed: Vec<&str> = new.iter().map(|(key, _)| key).collect();
+    let owned = |key: &str, item: &Item| owned_within(now, all, path, key, item);
+    prune(held, now, all, path, &owned, &changed);
+    for (key, item) in new {
+        let inner_path = [path, &[Step::Key(key.as_str())]].concat();
+        match held.get_mut(&key) {
+            Some(inner) => merge(inner, item, &now[&key], all, &inner_path),
+            None => _ = held.insert(&key, item),
+        }
+    }
+    // an inline table holds no comments, so spacing its keys evenly again after one is added or
+    // taken away loses nothing and leaves no stray space
+    if inline {
+        held.fmt();
+    }
+}
+
 /// Removes the keys of `table` that `owned` claims and that no longer read as `now`, apart from
 /// those in `changed`, which a merge rewrites. A table under such a key, inline or not, loses
 /// only its stale keys, as [`owned_within`] tells them, and goes once none are left. `all` is
@@ -595,7 +661,7 @@ fn prune(
     table: &mut dyn TableLike,
     now: &Json,
     all: &Json,
-    path: &[&str],
+    path: &[Step],
     owned: &dyn Fn(&str, &Item) -> bool,
     changed: &[&str],
 ) {
@@ -615,7 +681,7 @@ fn prune(
             Some(inner) => {
                 let before = inner.len();
                 let now = &now[&key];
-                let path = [path, &[key.as_str()]].concat();
+                let path = [path, &[Step::Key(key.as_str())]].concat();
                 let owned = |key: &str, item: &Item| owned_within(now, all, &path, key, item);
                 prune(inner, now, all, &path, &owned, &[]);
                 if inline && inner.len() != before {
@@ -635,14 +701,14 @@ fn prune(
 /// value of `now`, as every field of a fixed setting does, or this build reads it, as it does an
 /// entry of a map. A field only a newer Musicat has does neither, so a save leaves it and its
 /// comments for the build that reads it.
-fn owned_within(now: &Json, all: &Json, path: &[&str], key: &str, item: &Item) -> bool {
+fn owned_within(now: &Json, all: &Json, path: &[Step], key: &str, item: &Item) -> bool {
     now.get(key).is_some() || reads_within(all, path, key, item)
 }
 
 /// Whether this build reads `item` under `key` at `path` of `all`, every value as the file lays
 /// them out, as anything but what `all` reads as. Like [`reads`], an item that keeps the values
 /// from reading counts as read, so a value of the wrong kind still goes.
-fn reads_within(all: &Json, path: &[&str], key: &str, item: &Item) -> bool {
+fn reads_within(all: &Json, path: &[Step], key: &str, item: &Item) -> bool {
     let read = |nested: &Json| {
         serde_json::from_value::<Values>(flatten(nested))
             .ok()
@@ -651,12 +717,16 @@ fn reads_within(all: &Json, path: &[&str], key: &str, item: &Item) -> bool {
     let mut with = all.clone();
     let mut slot = &mut with;
     for step in path {
-        let Json::Object(fields) = slot else {
-            return true;
+        slot = match (slot, step) {
+            (Json::Object(fields), Step::Key(key)) => fields
+                .entry(*key)
+                .or_insert_with(|| Json::Object(Map::new())),
+            (Json::Array(items), Step::Index(index)) => match items.get_mut(*index) {
+                Some(item) => item,
+                None => return true,
+            },
+            _ => return true,
         };
-        slot = fields
-            .entry(*step)
-            .or_insert_with(|| Json::Object(Map::new()));
     }
     let Json::Object(fields) = slot else {
         return true;
@@ -667,12 +737,15 @@ fn reads_within(all: &Json, path: &[&str], key: &str, item: &Item) -> bool {
 }
 
 /// Whether what the file holds still reads as `now`. A table the file spells out only in part
-/// agrees when each key it does hold agrees.
+/// agrees when each key it does hold agrees, and a list when each of its items agrees.
 fn agrees(held: &Json, now: &Json) -> bool {
     match (held, now) {
         (Json::Object(held), Json::Object(now)) => held
             .iter()
             .all(|(key, value)| agrees(value, now.get(key).unwrap_or(&Json::Null))),
+        (Json::Array(held), Json::Array(now)) => {
+            held.len() == now.len() && held.iter().zip(now).all(|(held, now)| agrees(held, now))
+        }
         _ => same(held, now),
     }
 }
@@ -1177,6 +1250,53 @@ theme_overrides = { background = \"#000000\", glow = \"#ffffff\" }
         let text = write(&values, previous).unwrap();
         assert!(text.contains("glow = \"#ffffff\""), "{text}");
         assert!(!text.contains("background"), "{text}");
+    }
+
+    #[test]
+    fn a_save_leaves_fields_a_newer_musicat_adds_to_an_equalizer_profile() {
+        let previous = "\
+[[equalizer.profiles]]
+name = \"Warm\"
+preamp = -2.0
+# only a newer Musicat has this
+colour = \"amber\"
+
+[[equalizer.profiles.filters]]
+kind = \"peak\"
+frequency = 100.0
+gain = 3.0
+q = 1.0
+enabled = true
+slope = 12
+";
+        let mut values = read(previous).unwrap().settled();
+        values.gapless = false;
+        let text = write(&values, previous).unwrap();
+        assert!(text.contains("colour = \"amber\""), "{text}");
+        assert!(text.contains("# only a newer Musicat has this"), "{text}");
+        assert!(text.contains("slope = 12"), "{text}");
+        assert!(text.contains("gapless = false"), "{text}");
+        assert_eq!(
+            json(&read(&text).unwrap().settled().equalizer_profiles).unwrap(),
+            json(&values.equalizer_profiles).unwrap()
+        );
+
+        // a changed profile and one added after it keep the fields only a newer Musicat has
+        let mut changed = json(&values).unwrap();
+        let profiles = changed["equalizer_profiles"].as_array_mut().unwrap();
+        profiles[0]["name"] = "Warmer".into();
+        profiles.push(profiles[0].clone());
+        profiles[1]["name"] = "Copy".into();
+        let values: Values = serde_json::from_value(changed).unwrap();
+        let text = write(&values, &text).unwrap();
+        assert!(text.contains("name = \"Warmer\""), "{text}");
+        assert!(text.contains("name = \"Copy\""), "{text}");
+        assert_eq!(text.matches("colour = \"amber\"").count(), 1, "{text}");
+        assert_eq!(text.matches("slope = 12").count(), 1, "{text}");
+        assert_eq!(
+            json(&read(&text).unwrap().settled().equalizer_profiles).unwrap(),
+            json(&values.equalizer_profiles).unwrap()
+        );
     }
 
     #[test]
