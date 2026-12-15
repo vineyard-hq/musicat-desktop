@@ -1957,22 +1957,30 @@ fn ended_toast(job: &Job) -> Toast {
         (Phase::Stopped, _) => Toast::new(Outcome::Info, "toast-import-stopped")
             .count(counts.written as usize)
             .note("toast-import-stopped-note"),
+        // a partial read is never presented as complete, even when the playlist also filled
+        (_, Completeness::Partial { read, expected, .. }) => {
+            let full = counts.full > 0;
+            let toast = Toast::new(Outcome::Warning, "toast-import-partial")
+                .count(read as usize)
+                .number("full", counts.full as usize);
+            match (expected, full) {
+                (Some(expected), false) => toast
+                    .number("total", expected as usize)
+                    .note("toast-import-partial-note"),
+                (Some(expected), true) => toast
+                    .number("total", expected as usize)
+                    .note("toast-import-partial-full-note"),
+                (None, false) => toast.note("toast-import-partial-cut"),
+                (None, true) => toast.note("toast-import-partial-full-cut"),
+            }
+            .lasting()
+        }
         // a full playlist is said plainly, since trying again would not help
         _ if counts.full > 0 => Toast::new(Outcome::Warning, "toast-import-full")
             .name(job.name.clone())
             .count(counts.full as usize)
             .note("toast-import-full-note")
             .lasting(),
-        (_, Completeness::Partial { read, expected, .. }) => {
-            let toast = Toast::new(Outcome::Warning, "toast-import-partial").count(read as usize);
-            match expected {
-                Some(expected) => toast
-                    .number("total", expected as usize)
-                    .note("toast-import-partial-note"),
-                None => toast.note("toast-import-partial-cut"),
-            }
-            .lasting()
-        }
         // an update counts only the songs it put in itself, not those carried over
         _ if job.refresh => {
             let added = counts.written.saturating_sub(counts.carried);
@@ -2304,5 +2312,33 @@ mod tests {
             toast.note.as_ref().map(|note| note.as_ref()),
             Some("toast-import-partial-cut")
         );
+    }
+
+    #[test]
+    fn a_partial_read_that_filled_the_playlist_says_both() {
+        let mut update = job(1, "one");
+        update.refresh = true;
+        update.phase = Phase::Done;
+        update.counts.full = 3;
+        update.completeness =
+            plan::completeness(Some(500), 200, Some(music::import::Shortfall::PageFailed));
+        let toast = ended_toast(&update);
+        assert_eq!(toast.key.as_ref(), "toast-import-partial");
+        assert_eq!(toast.count, Some(200));
+        assert!(toast.numbers.contains(&("total", 500)));
+        assert!(toast.numbers.contains(&("full", 3)));
+        assert_eq!(
+            toast.note.as_ref().map(|note| note.as_ref()),
+            Some("toast-import-partial-full-note")
+        );
+        update.completeness =
+            plan::completeness(None, 200, Some(music::import::Shortfall::PageFailed));
+        assert_eq!(
+            ended_toast(&update).note.as_ref().map(|note| note.as_ref()),
+            Some("toast-import-partial-full-cut")
+        );
+        // a whole read that filled the playlist still says it is full
+        update.completeness = Completeness::Whole;
+        assert_eq!(ended_toast(&update).key.as_ref(), "toast-import-full");
     }
 }

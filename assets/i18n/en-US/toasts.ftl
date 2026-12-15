@@ -325,6 +325,17 @@ toast-import-partial-cut = { $count ->
     [one] Only the first song could be read
    *[other] Only the first { $count } songs could be read
 }
+toast-import-partial-full-note = { $count } of { $total } songs could be read. { $full ->
+    [one] 1 song didn't fit. Make room, then add it under Not added yet
+   *[other] { $full } songs didn't fit. Make room, then add them under Not added yet
+}
+toast-import-partial-full-cut = { $count ->
+    [one] Only the first song could be read
+   *[other] Only the first { $count } songs could be read
+}. { $full ->
+    [one] 1 song didn't fit. Make room, then add it under Not added yet
+   *[other] { $full } songs didn't fit. Make room, then add them under Not added yet
+}
 toast-import-updated = Playlist updated
 toast-import-updated-added = { $count ->
     [0] No new songs to add
