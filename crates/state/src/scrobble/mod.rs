@@ -703,7 +703,9 @@ impl Scrobbling {
             return;
         }
         let playback = self.playback.read(cx);
-        let current = playback.track().and_then(|track| track.id.as_ref()) == self.current_track();
+        // a preview of the same song is no part of this play
+        let current = playback.previewing().is_none()
+            && playback.track().and_then(|track| track.id.as_ref()) == self.current_track();
         let playing = current && *playback.state() == PlaybackState::Playing;
         let submits = submits(current, playback.state());
         if current {

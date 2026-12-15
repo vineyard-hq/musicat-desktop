@@ -1473,6 +1473,10 @@ impl Listening {
     /// Follows playback here: a state waiting for its track to come up, a change to share, and a
     /// track that just loaded, which is brought in step while a seek still costs nothing heard.
     fn on_playback(&mut self, cx: &mut Context<Self>) {
+        // a preview is heard here alone, and the session hears again once it is over
+        if self.playback.read(cx).previewing().is_some() {
+            return;
+        }
         self.notice_failure(cx);
         let loading = self.playback.read(cx).is_loading();
         let loaded = std::mem::replace(&mut self.loading, loading) && !loading;

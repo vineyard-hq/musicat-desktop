@@ -296,6 +296,10 @@ impl Discord {
     }
 
     fn publish(&mut self, cx: &mut Context<Self>) {
+        // a preview is no listen, so the status keeps the listener's own track meanwhile
+        if self.playback.read(cx).previewing().is_some() {
+            return;
+        }
         let shown = self.shown(cx);
         self.sender.send_if_modified(|current| {
             let changed = *current != shown;
