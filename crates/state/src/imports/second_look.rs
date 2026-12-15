@@ -351,6 +351,9 @@ pub(super) async fn look(
     };
     let mut enriched = Enriched::new(&source);
     let mut learned = false;
+    // a catalog that cannot be asked now, after another already answered, ends the asking but
+    // not the look: what came in is tried first, and the song waits only if that settles nothing
+    let mut cut = None;
     for enricher in enrichers {
         if stopped() {
             return Looked::Stopped;
@@ -366,7 +369,15 @@ pub(super) async fn look(
                 learned = true;
             }
             Err(EnrichError::NotFound) => {}
+            Err(EnrichError::Offline) if learned => {
+                cut = Some(Lookup::Offline);
+                break;
+            }
             Err(EnrichError::Offline) => return Looked::Cut(Lookup::Offline),
+            Err(EnrichError::RateLimited { retry_after }) if learned => {
+                cut = Some(Lookup::Throttled { retry_after });
+                break;
+            }
             Err(EnrichError::RateLimited { retry_after }) => {
                 return Looked::Cut(Lookup::Throttled { retry_after });
             }
@@ -385,6 +396,9 @@ pub(super) async fn look(
         if let Err(why) = keep(&mut verdict, again.verdict) {
             return Looked::Cut(why);
         }
+    }
+    if let Some(why) = cut.filter(|_| !settled(&verdict)) {
+        return Looked::Cut(why);
     }
     Looked::Done { described, verdict }
 }
