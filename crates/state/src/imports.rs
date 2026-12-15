@@ -61,6 +61,11 @@ const TICK: Duration = Duration::from_millis(250);
 /// than any wait a throttling service can ask for.
 const STALL: Duration = Duration::from_secs(10 * 60);
 
+/// How many waits in a row a job may make for a pacing or unreachable service while the app is
+/// online, none of them getting anywhere, before it is set aside so the next import can start.
+/// With the waits between runs this is about half an hour.
+const WAITS: usize = 8;
+
 /// How long typing in the link field has to pause before a whole link's card is asked for.
 const PAUSE: Duration = Duration::from_millis(400);
 
@@ -196,6 +201,8 @@ enum Failure {
     Gone,
     /// The account refused the playlist or its songs.
     Refused,
+    /// A service kept asking Musicat to wait, so the import was set aside.
+    Busy,
 }
 
 /// What became of one entry of the list.
@@ -319,18 +326,24 @@ enum Next {
     Finish,
     /// The listener stopped the job while the run went on, so it ends as stopped.
     Stop,
+    /// The job waited too often in a row while online without getting anywhere. It runs once
+    /// more without reading or looking anything up: what was decided goes in, what was not is
+    /// left for review, or the job fails when its list was never read.
+    SetAside,
     /// The job failed too often in a row and ends as failed.
     GiveUp,
     /// The job goes again after `delay`.
     Wait { delay: Duration },
 }
 
-/// The retries of the running job: how many in a row it waited for, and how many of those were
-/// for a failure other than a lost connection. Both start again whenever a run saves progress.
+/// The retries of the running job: how many in a row it waited for, how many of those were for
+/// a failure other than a lost connection, and how many were waits for a pacing or unreachable
+/// service while the app was online. All start again whenever a run saves progress.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Retries {
     attempt: usize,
     tries: usize,
+    waits: usize,
 }
 
 /// What one run of a job needs, gathered on the app thread.
@@ -349,6 +362,9 @@ struct Run {
     stop: Arc<AtomicBool>,
     /// Set once the run saved a decision, a written song or a read list.
     progressed: Arc<AtomicBool>,
+    /// Whether the job was set aside after waiting too long: the run reads and looks up
+    /// nothing, writes what was decided and leaves the rest for review.
+    aside: bool,
 }
 
 /// The imports of the signed-in account. One runs at a time; the rest wait their turn.
@@ -375,6 +391,8 @@ pub struct Imports {
     /// Set while the running job waits for a connection or a retry.
     waiting: bool,
     retries: Retries,
+    /// The job set aside after waiting too long, which its next run ends.
+    aside: Option<String>,
     preview_task: Option<Task<()>>,
     start_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
@@ -439,6 +457,7 @@ impl Imports {
             stop: Arc::new(AtomicBool::new(false)),
             waiting: false,
             retries: Retries::default(),
+            aside: None,
             preview_task: None,
             start_task: None,
             load_task: None,
@@ -1099,6 +1118,7 @@ impl Imports {
         self.text.clear();
         self.waiting = false;
         self.retries = Retries::default();
+        self.aside = None;
         self.preview_task = None;
         self.start_task = None;
         self.load_task = None;
@@ -1160,6 +1180,7 @@ impl Imports {
             scope,
             stop: self.stop.clone(),
             progressed: Arc::new(AtomicBool::new(false)),
+            aside: self.aside.as_deref() == Some(job.id.as_str()),
         };
         self.announce(&job, cx);
         let id = job.id.clone();
@@ -1174,7 +1195,8 @@ impl Imports {
     /// on writing after Stop.
     fn ended(&mut self, id: &str, ended: Ended, cx: &mut Context<Self>) {
         self.run_task = None;
-        match self.retries.after(ended, self.stop.load(Ordering::Relaxed)) {
+        let (stopped, online) = (self.stop.load(Ordering::Relaxed), !Network::lost(cx));
+        match self.retries.after(ended, stopped, online) {
             Next::Nothing => {}
             Next::Finish => self.finish(id, None, cx),
             Next::Stop => match self.jobs.iter().position(|job| job.id == id) {
@@ -1184,6 +1206,19 @@ impl Imports {
             Next::GiveUp => {
                 log::warn!("imports: giving up after {TRIES} failures in a row");
                 self.finish(id, Some(Failure::Changed), cx);
+            }
+            // a job set aside already that still gets nowhere ends, so the queue moves on
+            Next::SetAside if self.aside.as_deref() == Some(id) => {
+                log::warn!("imports: a job set aside still waits, so it ends");
+                self.finish(id, Some(Failure::Busy), cx);
+            }
+            Next::SetAside => {
+                log::warn!(
+                    "imports: waited {WAITS} times in a row without getting anywhere, so the \
+                     import is set aside"
+                );
+                self.aside = Some(id.to_owned());
+                self.run(cx);
             }
             Next::Wait { delay } => {
                 self.waiting = true;
@@ -1201,6 +1236,9 @@ impl Imports {
     /// how it ended and starts the next.
     fn finish(&mut self, id: &str, failure: Option<Failure>, cx: &mut Context<Self>) {
         self.retries = Retries::default();
+        if self.aside.as_deref() == Some(id) {
+            self.aside = None;
+        }
         if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
             let mut job = self.jobs.remove(index);
             if let Some(failure) = failure {
@@ -1383,6 +1421,7 @@ impl Failure {
             Self::Empty => "empty",
             Self::Gone => "gone",
             Self::Refused => "refused",
+            Self::Busy => "busy",
         }
     }
 
@@ -1393,6 +1432,7 @@ impl Failure {
             Self::Empty,
             Self::Gone,
             Self::Refused,
+            Self::Busy,
         ]
         .into_iter()
         .find(|failure| failure.key() == key)
@@ -1415,14 +1455,16 @@ impl Failure {
             Self::Empty => "toast-import-failed-empty",
             Self::Gone => "toast-import-failed-gone",
             Self::Refused => "toast-import-failed-refused",
+            Self::Busy => "toast-import-failed-busy",
         }
     }
 }
 
 impl Retries {
     /// What follows a run that ended as `ended`, with `stopped` set when the listener pressed
-    /// Stop while it went on, counting the wait when one follows.
-    fn after(&mut self, ended: Ended, stopped: bool) -> Next {
+    /// Stop while it went on and `online` when the app has a connection, counting the wait when
+    /// one follows. A wait for a lost connection is never counted: no import can run without one.
+    fn after(&mut self, ended: Ended, stopped: bool, online: bool) -> Next {
         let (counted, progressed) = match ended {
             Ended::Gone => return Next::Nothing,
             Ended::Over => {
@@ -1447,6 +1489,13 @@ impl Retries {
             return Next::GiveUp;
         }
         self.tries += usize::from(counted);
+        if !counted && online {
+            self.waits += 1;
+            if self.waits >= WAITS {
+                *self = Self::default();
+                return Next::SetAside;
+            }
+        }
         let delay = RETRY_BACKOFF[self.attempt.min(RETRY_BACKOFF.len() - 1)];
         self.attempt += 1;
         Next::Wait { delay }
@@ -1554,6 +1603,8 @@ async fn carry(
             // a file is read once, when it is chosen; its entries are saved before the job is
             return Err(Halt::Fail(Failure::Changed));
         }
+        // a list never read has nothing to leave for review
+        Phase::Retrieving if run.aside => return Err(Halt::Fail(Failure::Busy)),
         Phase::Retrieving => retrieve(job, run, this, cx).await?,
         _ => {
             let (database, id) = (run.database.clone(), job.id.clone());
@@ -1842,7 +1893,9 @@ async fn matching(
     this: &WeakEntity<Imports>,
     cx: &mut AsyncApp,
 ) -> std::result::Result<bool, Halt> {
-    look_up_songs(job, run, entries).await?;
+    if !run.aside {
+        look_up_songs(job, run, entries).await?;
+    }
     // an update leaves out what an earlier import into the same playlist put in, and a row an
     // earlier import decided keeps that decision rather than being matched again
     let before = before(job, run).await?;
@@ -1884,6 +1937,15 @@ async fn matching(
         .collect();
     publish(job, entries, this, cx)?;
     if wanted.is_empty() {
+        return Ok(false);
+    }
+    if run.aside {
+        log::warn!(
+            "imports: the import was set aside, so the {} songs still waiting are left for review",
+            wanted.len()
+        );
+        put_aside(job, run, entries).await?;
+        publish(job, entries, this, cx)?;
         return Ok(false);
     }
     let catalog = run.catalog.clone().ok_or(Halt::Retry)?;
@@ -1943,6 +2005,10 @@ async fn matching(
                 if heard.elapsed() >= STALL {
                     matcher.abort();
                     stalled = true;
+                    log::warn!(
+                        "imports: the matcher decided nothing for {STALL:?}, so the songs still \
+                         waiting are left for review and the import ends"
+                    );
                     put_aside(job, run, entries).await?;
                     break;
                 }
@@ -2015,8 +2081,8 @@ async fn matching(
 }
 
 /// Leaves every entry still undecided for the listener, as a job whose matcher decided nothing
-/// for [`STALL`] is put aside: each keeps its place for review, and the job ends so the next
-/// import can start.
+/// for [`STALL`], or that waited [`WAITS`] times, is put aside: each keeps its place for review,
+/// and the job ends so the next import can start.
 async fn put_aside(job: &Job, run: &Run, entries: &mut [Entry]) -> std::result::Result<(), Halt> {
     let mut changed = Vec::new();
     for entry in entries
@@ -2027,11 +2093,6 @@ async fn put_aside(job: &Job, run: &Run, entries: &mut [Entry]) -> std::result::
         entry.matcher = Some(MATCHER);
         changed.push(entry.clone());
     }
-    log::warn!(
-        "imports: the matcher decided nothing for {STALL:?}, so the {} songs still waiting are \
-         left for review and the import ends",
-        changed.len()
-    );
     save_entries(run, job, &changed).await
 }
 
@@ -3047,13 +3108,62 @@ mod tests {
             counted: false,
             progressed: false,
         };
-        assert_eq!(retries.after(failed, true), Next::Stop);
-        assert_eq!(retries.after(offline, true), Next::Stop);
+        assert_eq!(retries.after(failed, true, true), Next::Stop);
+        assert_eq!(retries.after(offline, true, true), Next::Stop);
         assert_eq!(retries, Retries::default());
-        assert!(matches!(retries.after(failed, false), Next::Wait { .. }));
+        assert!(matches!(
+            retries.after(failed, false, true),
+            Next::Wait { .. }
+        ));
         // a run that finished before it saw the stop is over as it is
-        assert_eq!(retries.after(Ended::Over, true), Next::Finish);
-        assert_eq!(retries.after(Ended::Gone, true), Next::Nothing);
+        assert_eq!(retries.after(Ended::Over, true, true), Next::Finish);
+        assert_eq!(retries.after(Ended::Gone, true, true), Next::Nothing);
+    }
+
+    #[test]
+    fn waits_that_get_nowhere_while_online_set_the_job_aside() {
+        let wait = |progressed| Ended::Wait {
+            counted: false,
+            progressed,
+        };
+        let mut retries = Retries::default();
+        for _ in 0..WAITS - 1 {
+            assert!(matches!(
+                retries.after(wait(false), false, true),
+                Next::Wait { .. }
+            ));
+        }
+        // waits while offline never count: no import can run without a connection
+        for _ in 0..WAITS * 2 {
+            assert!(matches!(
+                retries.after(wait(false), false, false),
+                Next::Wait { .. }
+            ));
+        }
+        assert_eq!(retries.waits, WAITS - 1);
+        assert_eq!(retries.after(wait(false), false, true), Next::SetAside);
+        assert_eq!(retries, Retries::default());
+        // a wait after a run that got somewhere starts the count again
+        for _ in 0..WAITS * 3 {
+            assert!(matches!(
+                retries.after(wait(true), false, true),
+                Next::Wait { .. }
+            ));
+        }
+        assert_eq!(retries.waits, 1);
+        // and a failure counted on its own does not add to the waits
+        assert!(matches!(
+            retries.after(
+                Ended::Wait {
+                    counted: true,
+                    progressed: false
+                },
+                false,
+                true
+            ),
+            Next::Wait { .. }
+        ));
+        assert_eq!(retries.waits, 1);
     }
 
     #[test]
@@ -3065,37 +3175,38 @@ mod tests {
         let mut retries = Retries::default();
         for _ in 0..TRIES - 1 {
             assert!(matches!(
-                retries.after(failed(false), false),
+                retries.after(failed(false), false, true),
                 Next::Wait { .. }
             ));
         }
         assert_eq!(retries.tries, TRIES - 1);
         // one more without progress would give up; with progress the count starts over
         assert!(matches!(
-            retries.after(failed(true), false),
+            retries.after(failed(true), false, true),
             Next::Wait { .. }
         ));
         assert_eq!(
             retries,
             Retries {
                 attempt: 1,
-                tries: 1
+                tries: 1,
+                waits: 0,
             }
         );
         // many hiccups apart from each other never add up
         for _ in 0..TRIES * 3 {
             assert!(matches!(
-                retries.after(failed(true), false),
+                retries.after(failed(true), false, true),
                 Next::Wait { .. }
             ));
         }
         for _ in 0..TRIES - 2 {
             assert!(matches!(
-                retries.after(failed(false), false),
+                retries.after(failed(false), false, true),
                 Next::Wait { .. }
             ));
         }
-        assert_eq!(retries.after(failed(false), false), Next::GiveUp);
+        assert_eq!(retries.after(failed(false), false, true), Next::GiveUp);
         // a lost connection never counts toward giving up
         let mut retries = Retries::default();
         for _ in 0..TRIES * 2 {
@@ -3103,7 +3214,10 @@ mod tests {
                 counted: false,
                 progressed: false,
             };
-            assert!(matches!(retries.after(offline, false), Next::Wait { .. }));
+            assert!(matches!(
+                retries.after(offline, false, false),
+                Next::Wait { .. }
+            ));
         }
     }
 

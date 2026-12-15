@@ -430,6 +430,7 @@ toast-import-failed-changed = The service kept answering in a way Musicat can't 
 toast-import-failed-empty = There were no songs Musicat could bring over
 toast-import-failed-gone = The playlist was deleted while it was being filled
 toast-import-failed-refused = Your account wouldn't take the playlist
+toast-import-failed-busy = The service kept asking Musicat to wait. Try again later
 toast-import-full = { $name } is full
 toast-import-full-note = { $count ->
     [one] 1 song didn't fit. Make room, then add it under Not added yet
