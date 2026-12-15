@@ -8,6 +8,13 @@ use music::import::{Completeness, Shortfall, plan};
 /// The most recordings one list is read to. A longer list stops there and says so.
 pub(crate) const MAX_SONGS: usize = 20_000;
 
+/// The most pages a list served `rows` rows a page is read through: twice what
+/// [`MAX_SONGS`] takes, so a service handing out far smaller pages than it should stops the
+/// read rather than running it to thousands of requests.
+pub(crate) const fn max_pages(rows: usize) -> usize {
+    2 * MAX_SONGS.div_ceil(rows)
+}
+
 /// How much of a list `read` rows make when the source says it holds `expected`. A read that
 /// `stopped` early is `Partial` for that reason whatever the source stated. One that ran to the
 /// list's end is `Partial` for the reason `gap` when the source stated more, and `Unknown` when

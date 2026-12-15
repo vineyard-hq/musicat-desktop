@@ -65,7 +65,6 @@ pub(crate) enum Cut {
 /// A request as a fake transport sees it.
 #[cfg(test)]
 pub(crate) struct Asked {
-    pub method: reqwest::Method,
     pub url: String,
     pub body: Option<String>,
 }
@@ -218,7 +217,6 @@ impl Http {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
             let asked = Asked {
-                method: request.method().clone(),
                 url: request.url().to_string(),
                 body: request
                     .body()

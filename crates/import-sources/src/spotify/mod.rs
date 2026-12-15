@@ -220,7 +220,13 @@ impl Spotify {
         let mut head: Option<Listing> = None;
         let mut renewed = false;
         let mut offset = 0;
+        let mut pages = 0;
         loop {
+            // a list that keeps naming pages past what any read takes is not one Spotify serves
+            pages += 1;
+            if pages > read::max_pages(PAGE as usize) {
+                return Err(stopped(rows, total, RetrieveError::Changed));
+            }
             let listing = match self.query(source, &queries, token, offset).await {
                 Ok(listing) => listing,
                 // the ids rotate with Spotify's releases, so a stale one is read again once
@@ -309,7 +315,10 @@ impl Spotify {
                     .ok()
                     .and_then(|page| parse::page(page, &uri(source)).ok());
                 let total = total.or_else(|| listing.as_ref().and_then(|listing| listing.total));
+                let queried = got.len();
                 let rows = longest(got, listing.map(|listing| listing.rows), embedded);
+                // the query's rows, cut where it stopped, stay partial however many they are
+                let stopped = (queried > 0 && rows.len() == queried).then_some(why);
                 // an embed shorter than its limit is the whole list; at the limit with no stated
                 // length, nothing can tell a whole list from a cut one
                 let total = total.or_else(|| {
@@ -324,7 +333,7 @@ impl Spotify {
                     embed.artwork,
                     total,
                     rows,
-                    (None, why),
+                    (stopped, why),
                 )
             }
         };
@@ -519,4 +528,160 @@ fn longest(
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use music::import::Completeness;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::http::Reply;
+    use crate::http::tests::reply;
+
+    const ID: &str = "37i9dQZF1DX4UtSsGT1Sbe";
+
+    fn fixture(name: &str) -> String {
+        let path = format!("{}/fixtures/spotify/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The embed page of the playlist, listing `count` songs.
+    fn embed(count: usize) -> String {
+        let html = fixture("embed_playlist.html");
+        let marker = r#"type="application/json">"#;
+        let start = html.find(marker).unwrap() + marker.len();
+        let end = start + html[start..].find("</script>").unwrap();
+        let mut data: Value = serde_json::from_str(&html[start..end]).unwrap();
+        let list = &mut data["props"]["pageProps"]["state"]["data"]["entity"]["trackList"];
+        let first = list[0].clone();
+        *list = Value::Array(
+            (0..count)
+                .map(|at| {
+                    let mut row = first.clone();
+                    row["uri"] = json!(format!("spotify:track:{at:0>22}"));
+                    row
+                })
+                .collect(),
+        );
+        format!("{}{}{}", &html[..start], data, &html[end..])
+    }
+
+    /// A page of the web player's query stating `total` songs, with the fixture's three rows or
+    /// none, naming the page from `next` when given.
+    fn query(total: u32, rows: bool, next: Option<u32>) -> Result<Reply, ()> {
+        let mut answer: Value = serde_json::from_str(&fixture("pathfinder_playlist.json")).unwrap();
+        let content = &mut answer["data"]["playlistV2"]["content"];
+        content["totalCount"] = json!(total);
+        content["pagingInfo"]["nextOffset"] = json!(next);
+        if !rows {
+            content["items"] = json!([]);
+        }
+        reply(200, &answer.to_string())
+    }
+
+    /// A reader whose embed lists `embedded` songs, whose page answers when `page`, and whose
+    /// query answers `pages` by offset.
+    fn reading(
+        embedded: usize,
+        page: bool,
+        pages: impl Fn(u64) -> Result<Reply, ()> + Send + Sync + 'static,
+    ) -> Spotify {
+        let script = format!(
+            r#"a("queryPlaylist","query","{0}"),b("queryAlbum","query","{0}")"#,
+            "ab".repeat(32)
+        );
+        Spotify {
+            http: Http::fake(move |asked| {
+                let url = asked.url.as_str();
+                if url.starts_with(QUERY) {
+                    let body: Value = serde_json::from_str(asked.body.as_deref().unwrap()).unwrap();
+                    return pages(body["variables"]["offset"].as_u64().unwrap());
+                }
+                if url.ends_with(".js") {
+                    return reply(200, &script);
+                }
+                if url.contains("/embed/") {
+                    return reply(200, &embed(embedded));
+                }
+                match page {
+                    true => reply(200, &fixture("page_playlist.html")),
+                    false => reply(404, ""),
+                }
+            }),
+            queries: Mutex::new(None),
+            token: Mutex::new(None),
+        }
+    }
+
+    fn playlist() -> SourceRef {
+        SourceRef {
+            kind: SourceKind::Spotify,
+            list: ListKind::Playlist,
+            id: ID.to_owned(),
+            region: None,
+        }
+    }
+
+    fn partial(read: &Retrieved) -> bool {
+        matches!(read.completeness, Completeness::Partial { .. })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_through_the_query_is_whole_only_when_every_page_came() {
+        let spotify = reading(3, true, |offset| match offset {
+            0 => query(6, true, Some(3)),
+            _ => query(6, true, None),
+        });
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert_eq!(read.completeness, Completeness::Whole);
+        assert_eq!(read.entries.len(), 6);
+
+        // the last page keeps failing
+        let spotify = reading(3, true, |offset| match offset {
+            0 => query(6, true, Some(3)),
+            _ => reply(500, ""),
+        });
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+
+        // an empty page that names another
+        let spotify = reading(3, true, |offset| match offset {
+            0 => query(6, true, Some(3)),
+            _ => query(6, false, Some(6)),
+        });
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+
+        // the pages end before the count the list states
+        let spotify = reading(3, true, |_| query(50, true, None));
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        assert_eq!(read.expected, Some(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_embed_alone_is_whole_only_below_its_limit() {
+        // neither the page nor the query can be read, so the embed is all there is
+        let spotify = reading(99, false, |_| reply(500, ""));
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert_eq!(read.completeness, Completeness::Whole);
+        assert_eq!(read.entries.len(), 99);
+
+        // at its limit with nothing stating a count, a whole list and a cut one look the same
+        let spotify = reading(EMBED_LIMIT, false, |_| reply(500, ""));
+        let read = spotify.retrieve(&playlist()).await.err();
+        assert_eq!(read, Some(RetrieveError::Changed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_never_stops_naming_pages_stops_at_the_page_cap() {
+        let spotify = reading(3, true, |offset| {
+            query(u32::MAX, true, Some(u32::try_from(offset).unwrap() + 3))
+        });
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        // the embed, the page, the script and the capped pages
+        assert_eq!(spotify.sent(), 3 + read::max_pages(PAGE as usize) as u64);
+    }
 }

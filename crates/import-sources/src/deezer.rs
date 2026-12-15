@@ -196,15 +196,16 @@ impl Deezer {
     }
 
     /// Reads every page of a list's songs from `path`, which takes `index` and `limit`. The
-    /// loop ends only on a page without a `next`, or on a typed error; a page that fails once
-    /// the first has been read ends the read as partial for that reason.
+    /// loop ends on a page without a `next`, on a typed error, or at the most pages or rows a
+    /// read takes; a page that fails once the first has been read ends the read as partial for
+    /// that reason.
     async fn rows(
         &self,
         path: &str,
     ) -> Result<(Vec<Row>, Option<u32>, Option<Shortfall>), RetrieveError> {
         let mut rows = Vec::new();
         let mut total = None;
-        loop {
+        for _ in 0..read::max_pages(PAGE) {
             let page = match self
                 .fetch::<Page>(&format!("{path}?index={}&limit={PAGE}", rows.len()))
                 .await
@@ -234,6 +235,8 @@ impl Deezer {
                 return Ok((rows, total, Some(Shortfall::SourceLimit)));
             }
         }
+        log::warn!("import: deezer kept naming more pages past any list's end");
+        Ok((rows, total, Some(Shortfall::Changed)))
     }
 
     async fn playlist(&self, id: &str) -> Result<Retrieved, RetrieveError> {
@@ -593,6 +596,105 @@ mod tests {
     use music::import::Completeness;
 
     use super::*;
+    use crate::http::tests::reply;
+
+    /// A reader of a playlist of `stated` songs whose pages `page` answers by their index.
+    fn reading(
+        stated: u32,
+        page: impl Fn(usize) -> Result<crate::http::Reply, ()> + Send + Sync + 'static,
+    ) -> Deezer {
+        Deezer {
+            http: Http::fake(move |asked| {
+                let url = Url::parse(&asked.url).unwrap();
+                match url.path() {
+                    "/playlist/1" => {
+                        reply(200, &format!(r#"{{"title":"P","nb_tracks":{stated}}}"#))
+                    }
+                    "/playlist/1/tracks" => {
+                        let index = link::query(&url, "index").unwrap_or_default();
+                        page(index.parse().unwrap())
+                    }
+                    _ => reply(404, ""),
+                }
+            }),
+        }
+    }
+
+    /// A page of `count` songs from `from`, naming the next page when `more`.
+    fn page(from: usize, count: usize, total: u32, more: bool) -> Result<crate::http::Reply, ()> {
+        let rows: Vec<String> = (from..from + count)
+            .map(|id| {
+                format!(
+                    r#"{{"id":{},"title":"Song {id}","artist":{{"name":"A"}}}}"#,
+                    id + 1
+                )
+            })
+            .collect();
+        let next = match more {
+            true => format!(
+                r#","next":"https://api.deezer.com/playlist/1/tracks?index={}""#,
+                from + count
+            ),
+            false => String::new(),
+        };
+        reply(
+            200,
+            &format!(r#"{{"data":[{}],"total":{total}{next}}}"#, rows.join(",")),
+        )
+    }
+
+    fn playlist() -> SourceRef {
+        SourceRef {
+            kind: SourceKind::Deezer,
+            list: ListKind::Playlist,
+            id: "1".to_owned(),
+            region: None,
+        }
+    }
+
+    fn partial(read: &Retrieved) -> bool {
+        matches!(read.completeness, Completeness::Partial { .. })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_is_whole_only_when_every_page_came_and_matches_the_count() {
+        let deezer = reading(4, |index| page(index, 2, 4, index == 0));
+        let read = deezer.retrieve(&playlist()).await.unwrap();
+        assert_eq!(read.completeness, Completeness::Whole);
+        assert_eq!(read.entries.len(), 4);
+        assert_eq!(deezer.sent(), 3);
+
+        // the last page keeps failing
+        let deezer = reading(4, |index| match index {
+            0 => page(0, 2, 4, true),
+            _ => reply(500, ""),
+        });
+        let read = deezer.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        assert_eq!(read.entries.len(), 2);
+
+        // an empty page that names another
+        let deezer = reading(4, |index| match index {
+            0 => page(0, 2, 4, true),
+            _ => page(2, 0, 4, true),
+        });
+        let read = deezer.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+
+        // the pages end before the count the list states
+        let deezer = reading(5, |_| page(0, 2, 5, false));
+        let read = deezer.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_never_stops_naming_pages_stops_at_the_page_cap() {
+        let deezer = reading(u32::MAX, |index| page(index, 1, u32::MAX, true));
+        let read = deezer.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        assert_eq!(read.entries.len(), read::max_pages(PAGE));
+        assert_eq!(deezer.sent(), 1 + read::max_pages(PAGE) as u64);
+    }
 
     fn fixture(name: &str) -> String {
         let path = format!("{}/fixtures/deezer/{name}", env!("CARGO_MANIFEST_DIR"));

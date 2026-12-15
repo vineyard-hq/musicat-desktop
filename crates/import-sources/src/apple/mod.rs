@@ -35,6 +35,11 @@ const TOKEN_MARGIN: u64 = 600;
 /// The fewest characters after `pl.` a playlist id has: a user's `u-` and twelve more, an
 /// editorial one 32. A shorter one is still being typed and is not asked about.
 const PLAYLIST_ID: usize = 12;
+/// Rows the catalog serves a page.
+const PAGE: usize = 100;
+/// What every catalog path starts with. A `next` the catalog names is followed only when it
+/// does, so the token is never sent to another host.
+const CATALOG_PATH: &str = "/v1/";
 /// Hosts whose links name Apple Music lists.
 const HOSTS: [&str; 4] = [
     "music.apple.com",
@@ -127,7 +132,8 @@ impl AppleMusic {
     }
 
     /// Reads the whole of `source` through the catalog, following each page's `next` until a
-    /// page names none. An error comes back with the songs read before it.
+    /// page names none, or until the most pages a read takes. A `next` that is not a catalog
+    /// path is not followed. An error comes back with the songs read before it.
     async fn full(
         &self,
         source: &SourceRef,
@@ -167,9 +173,15 @@ impl AppleMusic {
             .ok_or((Vec::new(), RetrieveError::Changed))?;
         let mut rows: Vec<SourceRecording> = tracks.data.iter().map(parse::song).collect();
         let mut next = tracks.next;
+        let mut pages = 1;
         while let Some(path) = next.take() {
             if rows.len() >= read::MAX_SONGS {
                 break;
+            }
+            pages += 1;
+            if pages > read::max_pages(PAGE) || !path.starts_with(CATALOG_PATH) {
+                log::warn!("import: apple music named a next page it does not serve");
+                return Err((rows, RetrieveError::Changed));
             }
             let join = match path.contains('?') {
                 true => '&',
@@ -253,9 +265,10 @@ impl AppleMusic {
                     Some(Err((rows, error))) => (rows, shortfall(error)),
                     _ => (Vec::new(), Shortfall::SourceLimit),
                 };
-                let rows = match read.len() > page.rows.len() {
-                    true => read,
-                    false => page.rows,
+                // the catalog's rows, cut where it stopped, stay partial however many they are
+                let (rows, stopped) = match read.len() > page.rows.len() {
+                    true => (read, Some(why)),
+                    false => (page.rows, None),
                 };
                 // a page that states no count cannot show whether its rows are all of them
                 if page.total.is_none() {
@@ -267,7 +280,7 @@ impl AppleMusic {
                     page.artwork,
                     page.total,
                     rows,
-                    (None, why),
+                    (stopped, why),
                 ))
             }
         }
@@ -422,7 +435,154 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use music::import::Completeness;
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::http::Reply;
+    use crate::http::tests::reply;
+
+    fn fixture(name: &str) -> String {
+        let path = format!("{}/fixtures/apple/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The catalog's first answer for the playlist: its three songs stated, two of them listed,
+    /// and `next` as the path of the rest.
+    fn head(next: &str) -> Result<Reply, ()> {
+        let mut answer: Value = serde_json::from_str(&fixture("amp_playlist.json")).unwrap();
+        answer["data"][0]["relationships"]["tracks"]["next"] = json!(next);
+        reply(200, &answer.to_string())
+    }
+
+    /// A later page of the catalog, with the fixture's song or none, naming `next` when given.
+    fn tracks(song: bool, next: Option<&str>) -> Result<Reply, ()> {
+        let mut answer: Value = serde_json::from_str(&fixture("amp_tracks.json")).unwrap();
+        if !song {
+            answer["data"] = json!([]);
+        }
+        answer["next"] = json!(next);
+        reply(200, &answer.to_string())
+    }
+
+    /// A reader whose catalog answers `head` first and `rest` for every later page, keeping
+    /// every address it was asked for in `asked`.
+    fn reading(
+        first: impl Fn() -> Result<Reply, ()> + Send + Sync + 'static,
+        rest: impl Fn(&str) -> Result<Reply, ()> + Send + Sync + 'static,
+        asked: Arc<Mutex<Vec<String>>>,
+    ) -> AppleMusic {
+        AppleMusic {
+            http: Http::fake(move |request| {
+                let url = request.url.as_str();
+                asked.lock().unwrap().push(url.to_owned());
+                if url.starts_with(SITE) && url.ends_with(".js") {
+                    return reply(200, &fixture("script.js"));
+                }
+                if url.starts_with(SITE) {
+                    return reply(200, &fixture("page_playlist.html"));
+                }
+                match url.contains("/tracks") {
+                    true => rest(url),
+                    false => first(),
+                }
+            }),
+            token: Mutex::new(None),
+        }
+    }
+
+    fn playlist() -> SourceRef {
+        SourceRef {
+            kind: SourceKind::AppleMusic,
+            list: ListKind::Playlist,
+            id: "pl.1a781a94089a474bbf7efdddc4cf6c94".to_owned(),
+            region: None,
+        }
+    }
+
+    const NEXT: &str =
+        "/v1/catalog/us/playlists/pl.1a781a94089a474bbf7efdddc4cf6c94/tracks?offset=100";
+
+    fn partial(read: &Retrieved) -> bool {
+        matches!(read.completeness, Completeness::Partial { .. })
+    }
+
+    fn asked() -> Arc<Mutex<Vec<String>>> {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_through_the_catalog_is_whole_only_when_every_page_came() {
+        let apple = reading(|| head(NEXT), |_| tracks(true, None), asked());
+        let read = apple.retrieve(&playlist()).await.unwrap();
+        assert_eq!(read.completeness, Completeness::Whole);
+        assert_eq!(read.entries.len(), 3);
+
+        // the last page keeps failing
+        let apple = reading(|| head(NEXT), |_| reply(500, ""), asked());
+        let read = apple.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+
+        // an empty page that names another
+        let more = format!("{NEXT}0");
+        let apple = reading(|| head(NEXT), move |_| tracks(false, Some(&more)), asked());
+        let read = apple.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+
+        // the pages end before the count the playlist states
+        let apple = reading(|| head(NEXT), |_| tracks(false, None), asked());
+        let read = apple.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        assert_eq!(read.entries.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_next_page_off_the_catalog_is_never_asked_for() {
+        let seen = asked();
+        let apple = reading(
+            || head("@elsewhere.example/v1/steal"),
+            |_| tracks(true, None),
+            seen.clone(),
+        );
+        let read = apple.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|url| !url.contains("elsewhere")),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_never_stops_naming_pages_stops_at_the_page_cap() {
+        let seen = asked();
+        let apple = reading(
+            || head(NEXT),
+            |url| {
+                let offset: usize = url
+                    .split("offset=")
+                    .nth(1)
+                    .and_then(|rest| rest.split('&').next())
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let next = format!("{}{}", &NEXT[..NEXT.len() - 3], offset + 100);
+                tracks(true, Some(&next))
+            },
+            seen.clone(),
+        );
+        let read = apple.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        let pages = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|url| url.starts_with(CATALOG))
+            .count();
+        assert_eq!(pages, read::max_pages(PAGE));
+    }
 
     fn named(text: &str) -> Option<Recognised> {
         recognise(&link::pasted(text).unwrap())
