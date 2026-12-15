@@ -161,7 +161,7 @@ pub(super) fn ttml_lyrics(origin: &Path, text: &str) -> Option<ttml::Sheet> {
     if !text.starts_with("<tt") && !text.starts_with("<?xml") {
         return None;
     }
-    let sheet = match ttml::parse(text) {
+    let sheet = match ttml::parse_with_composer(text) {
         Ok(sheet) => sheet,
         Err(error) => {
             log::warn!(

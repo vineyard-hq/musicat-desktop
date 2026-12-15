@@ -87,7 +87,9 @@ cargo run --locked -p probe --example lyrics_replay -- replay 50 --db target/bas
 
 Keep the candidate file under an ignored directory with the recording. It
 contains lyrics. Supply one JSON object per sample key, including misses and
-failures. These are synthetic examples of the three supported outcomes.
+failures. Each row is limited to 1 MiB. To bound repeated timestamps before
+parsing LRC, the probe also charges each line's byte length once per opening
+square bracket against a separate 1 MiB limit per sheet.
 
 ```jsonl
 {"key":"one","outcome":"hit","ms":240,"title":"Song","artist":"Band","album":"Record","duration_ms":180000,"format":"lrc","lyrics":"[00:01.00]Example"}
@@ -100,6 +102,8 @@ or recording duration. Never substitute the query's duration or the last vocal
 stamp. Measure `ms` from lookup start through the reply, including any search.
 Keep attribution and the original responses privately with the experiment.
 The probe prints no candidate lyrics and gives the source no trust bonus.
+Local TTML and offline samples can include Better Lyrics Composer songwriter
+credits. The worker keeps its existing credits and reply budget.
 Without a recording duration a candidate can improve a fallback, but it
 cannot qualify for immediate display as an excellent match.
 

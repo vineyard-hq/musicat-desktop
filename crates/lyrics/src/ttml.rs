@@ -26,7 +26,17 @@ impl From<Lyrics> for Sheet {
     }
 }
 
+/// Keep the worker's existing songwriter list within its shared reply budget.
 pub fn parse(xml: &str) -> Result<Sheet> {
+    decode(xml, false)
+}
+
+/// Local files and offline samples can also include Better Lyrics Composer credits.
+pub fn parse_with_composer(xml: &str) -> Result<Sheet> {
+    decode(xml, true)
+}
+
+fn decode(xml: &str, composer: bool) -> Result<Sheet> {
     let document = Document::parse(xml).context("cannot read the ttml")?;
     let singers = singers(&document);
     let lead = lead(&document, &singers);
@@ -55,7 +65,7 @@ pub fn parse(xml: &str) -> Result<Sheet> {
 
     Ok(Sheet {
         lyrics,
-        writers: writers(&document),
+        writers: writers(&document, composer),
     })
 }
 
@@ -65,11 +75,16 @@ fn paragraphs<'a>(document: &'a Document<'a>) -> impl Iterator<Item = Node<'a, '
 
 /// Keep the original credits first. Better Lyrics Composer stores additional
 /// songwriters alongside unrelated metadata such as the submitter.
-fn writers(document: &Document) -> Vec<String> {
+fn writers(document: &Document, composer: bool) -> Vec<String> {
     let original = document
         .descendants()
         .filter(|node| named(*node, "songwriter"))
-        .filter_map(|node| node.text());
+        .filter_map(|node| node.text())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if !composer {
+        return original.map(str::to_owned).collect();
+    }
     let composed = document
         .root()
         .children()
@@ -82,12 +97,13 @@ fn writers(document: &Document) -> Vec<String> {
         .filter(|node| {
             node.has_tag_name((COMPOSER, "meta")) && node.attribute("key") == Some("songwriter")
         })
-        .filter_map(|node| node.attribute("value"));
+        .filter_map(|node| node.attribute("value"))
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
     let mut seen = HashSet::new();
     original
         .chain(composed)
-        .map(str::trim)
-        .filter(|name| !name.is_empty() && seen.insert(*name))
+        .filter(|name| seen.insert(*name))
         .map(str::to_owned)
         .collect()
 }
@@ -277,7 +293,7 @@ mod tests {
         let xml = format!(
             r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:c="https://composer.betterlyrics.org/ttml" xmlns:o="https://example.invalid/other"><head>{head}</head>{body}</tt>"#
         );
-        parse(&xml).expect("synthetic ttml parses")
+        parse_with_composer(&xml).expect("synthetic ttml parses")
     }
 
     #[test]
@@ -305,6 +321,11 @@ mod tests {
         assert_eq!(
             sheet(head, BODY).writers,
             ["Apple Synthetic", "Shared Synthetic", "Composer Only"]
+        );
+        let xml = format!(r#"<tt xmlns:c="{COMPOSER}"><head>{head}</head>{BODY}</tt>"#);
+        assert_eq!(
+            parse(&xml).unwrap().writers,
+            ["Apple Synthetic", "Shared Synthetic"]
         );
     }
 

@@ -260,9 +260,17 @@ fn parse(row: &[u8]) -> Result<(String, Sample)> {
             ensure!(album.as_ref().is_none_or(|album| !album.trim().is_empty()));
             ensure!(duration_ms != Some(0));
             let sheet = match format.as_str() {
-                "ttml" => lyrics::ttml::parse(&lyrics)?,
+                "ttml" => lyrics::ttml::parse_with_composer(&lyrics)?,
                 "lrc" => {
-                    let lines = lyrics::lrc::parse(lyrics.trim_start_matches('\u{feff}'));
+                    let lrc = lyrics.trim_start_matches('\u{feff}');
+                    // Each leading timestamp copies the line and its word timings.
+                    // Charge the whole line for every possible stamp before parsing.
+                    let mut remaining = MAX_ROW;
+                    for line in lrc.lines() {
+                        let bytes = line.len().saturating_mul(line.matches('[').count());
+                        remaining = remaining.checked_sub(bytes).context("oversized LRC")?;
+                    }
+                    let lines = lyrics::lrc::parse(lrc);
                     ensure!(!lines.is_empty());
                     Lyrics::Synced {
                         lines: lines.into(),
@@ -445,6 +453,14 @@ mod tests {
 
     #[test]
     fn an_oversized_row_or_file_fails() {
+        let repeated = format!("{}{}", "[00:01.00]".repeat(80), "x".repeat(16 * 1024));
+        assert!(read(file(&[hit_row("a", "lrc", &repeated, "")]).path()).is_err());
+        let chorus = hit_row("a", "lrc", "[00:01.00][00:05.00]Example", "");
+        let Sample::Hit { hit, .. } = parse(chorus.as_bytes()).unwrap().1 else {
+            unreachable!()
+        };
+        assert!(matches!(hit.lyrics, Lyrics::Synced { lines } if lines.len() == 2));
+
         let long = format!(r#"{{"key":"{}","outcome":"failed"}}"#, "k".repeat(MAX_ROW));
         assert!(read(file(&[long]).path()).is_err());
         let many: Vec<String> = (0..=MAX_ENTRIES)
