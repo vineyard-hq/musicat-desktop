@@ -346,6 +346,11 @@ toast-import-failed-changed = The service kept answering in a way Musicat can't 
 toast-import-failed-empty = There were no songs Musicat could bring over
 toast-import-failed-gone = The playlist was deleted while it was being filled
 toast-import-failed-refused = Your account wouldn't take the playlist
+toast-import-full = { $name } is full
+toast-import-full-note = { $count ->
+    [one] 1 song didn't fit. Make room, then add it under Not added yet
+   *[other] { $count } songs didn't fit. Make room, then add them under Not added yet
+}
 toast-open-playlist = Open playlist
 toast-import-review = { $review ->
     [one] Review 1 song
@@ -353,6 +358,7 @@ toast-import-review = { $review ->
 }
 toast-import-review-added = Added { $name } near its original place
 toast-import-review-refused = The playlist wouldn't take { $name }
+toast-import-review-full = The playlist is full, so { $name } didn't fit
 toast-import-review-failed = Couldn't add { $name }. Try again in a moment
 toast-import-review-skipped = Skipped { $name }
 toast-import-review-skip-failed = Couldn't skip { $name }

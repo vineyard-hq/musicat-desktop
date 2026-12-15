@@ -148,6 +148,8 @@ enum EntryOutcome {
     Unresolved,
     /// The account would not take the song.
     Refused,
+    /// The playlist was full, so the song was left out. It keeps its pick for the listener.
+    Full,
     /// The listener left it out on review. An update of the same list leaves it out again.
     Skipped,
     /// An earlier import of the same list into the same playlist put the song in already, so
@@ -187,6 +189,8 @@ struct Counts {
     repeats: u32,
     refused: u32,
     unresolved: u32,
+    /// Songs left out because the playlist was full.
+    full: u32,
     skipped: u32,
 }
 
@@ -1130,6 +1134,7 @@ impl Counts {
                 EntryOutcome::Unavailable => counts.unavailable += 1,
                 EntryOutcome::Repeat { .. } => counts.repeats += 1,
                 EntryOutcome::Refused => counts.refused += 1,
+                EntryOutcome::Full => counts.full += 1,
                 EntryOutcome::Ambiguous | EntryOutcome::Unresolved => counts.unresolved += 1,
                 EntryOutcome::Skipped => counts.skipped += 1,
                 EntryOutcome::Pending => {}
@@ -1216,10 +1221,11 @@ async fn carry(
         return stopped(job, run, &entries, this, cx).await;
     }
     let counts = Counts::of(&entries);
-    job.phase = match job.completeness.is_short() || counts.refused + counts.unresolved > 0 {
-        true => Phase::NeedsAttention,
-        false => Phase::Done,
-    };
+    job.phase =
+        match job.completeness.is_short() || counts.refused + counts.unresolved + counts.full > 0 {
+            true => Phase::NeedsAttention,
+            false => Phase::Done,
+        };
     save_job(run, job).await?;
     publish(job, &entries, this, cx)
 }
@@ -1246,6 +1252,9 @@ struct Writer {
     /// Whether what the playlist already holds was read back this run, so a write whose answer
     /// was lost counts as written.
     reconciled: bool,
+    /// Whether a write found the playlist full, after which the songs still to go in are left
+    /// for the listener without another write that could not take them.
+    full: bool,
 }
 
 impl Writer {
@@ -1254,6 +1263,7 @@ impl Writer {
             writes: 0,
             since: Instant::now(),
             reconciled: false,
+            full: false,
         }
     }
 
@@ -1305,6 +1315,16 @@ impl Writer {
                 .map(|(index, _)| index)
                 .take(plan::batch(self.writes))
                 .collect();
+            if self.full && !ready.is_empty() {
+                let mut changed = Vec::with_capacity(ready.len());
+                for index in ready {
+                    entries[index].outcome = EntryOutcome::Full;
+                    changed.push(entries[index].clone());
+                }
+                save_entries(run, job, &changed).await?;
+                publish(job, entries, this, cx)?;
+                continue;
+            }
             if !plan::due(ready.len(), self.writes, self.since.elapsed(), settled) {
                 return Ok(false);
             }
@@ -1356,7 +1376,7 @@ impl Writer {
     /// Places the entries at `ready` beside their written neighbours, and keeps which of them
     /// the account took.
     async fn write(
-        &self,
+        &mut self,
         job: &Job,
         run: &Run,
         entries: &mut [Entry],
@@ -1393,18 +1413,21 @@ impl Writer {
             })
             .await?
         };
-        let answered: HashSet<TrackId> = answered.iter().map(|id| key(run, id)).collect();
+        let placed: HashSet<TrackId> = answered.placed.iter().map(|id| key(run, id)).collect();
+        let no_room: HashSet<TrackId> = answered.no_room.iter().map(|id| key(run, id)).collect();
+        self.full |= !no_room.is_empty();
         let mut changed = Vec::with_capacity(ready.len());
         for index in ready {
             let entry = &mut entries[index];
-            let taken = entry
+            let id = entry
                 .pick
                 .as_ref()
                 .and_then(|track| track.id.as_ref())
-                .is_some_and(|id| answered.contains(&key(run, id)));
-            match taken {
-                true => entry.written = true,
-                false => entry.outcome = EntryOutcome::Refused,
+                .map(|id| key(run, id));
+            match id {
+                Some(id) if placed.contains(&id) => entry.written = true,
+                Some(id) if no_room.contains(&id) => entry.outcome = EntryOutcome::Full,
+                _ => entry.outcome = EntryOutcome::Refused,
             }
             changed.push(entry.clone());
         }
@@ -1920,6 +1943,12 @@ fn ended_toast(job: &Job) -> Toast {
         (Phase::Stopped, _) => Toast::new(Outcome::Info, "toast-import-stopped")
             .count(counts.written as usize)
             .note("toast-import-stopped-note"),
+        // a full playlist is said plainly, since trying again would not help
+        _ if counts.full > 0 => Toast::new(Outcome::Warning, "toast-import-full")
+            .name(job.name.clone())
+            .count(counts.full as usize)
+            .note("toast-import-full-note")
+            .lasting(),
         (_, Completeness::Partial { read, expected, .. }) => {
             let toast = Toast::new(Outcome::Warning, "toast-import-partial").count(read as usize);
             match expected {
@@ -2045,11 +2074,12 @@ mod tests {
             entry(2, EntryOutcome::Repeat { of: 0 }, false),
             entry(3, EntryOutcome::Unavailable, false),
             entry(4, EntryOutcome::Refused, false),
+            entry(5, EntryOutcome::Full, false),
         ];
         assert_eq!(
             Counts::of(&entries),
             Counts {
-                entries: 5,
+                entries: 6,
                 written: 1,
                 wanted: 2,
                 carried: 0,
@@ -2057,6 +2087,7 @@ mod tests {
                 repeats: 1,
                 refused: 1,
                 unresolved: 0,
+                full: 1,
                 skipped: 0,
             }
         );

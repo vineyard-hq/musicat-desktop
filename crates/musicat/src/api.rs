@@ -19,7 +19,7 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
     CollectionRadio, DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps,
-    ManagedPlaylistCovers, OutsideInPlaylists, Placed, PlaybackSync, PlaylistManagement,
+    ManagedPlaylistCovers, OutsideInPlaylists, Placed, Placement, PlaybackSync, PlaylistManagement,
     PlaylistOrder, PlaylistPatch, Radio, ServerShares, SongFavorites, TrackClassification,
 };
 use music::{
@@ -1497,7 +1497,7 @@ impl music::features::PlaylistImport for AccountApi {
 
     /// A write the listener's own edit beat to the playlist is read and made again, a few
     /// times, before the conflict is handed back.
-    async fn place(&self, playlist_id: &str, songs: &[Placed]) -> Result<Vec<TrackId>> {
+    async fn place(&self, playlist_id: &str, songs: &[Placed]) -> Result<Placement> {
         let id = playlist_uuid(playlist_id)?;
         let wanted: Vec<(Row, &Placed)> = songs
             .iter()
@@ -1510,18 +1510,18 @@ impl music::features::PlaylistImport for AccountApi {
             })
             .collect();
         if wanted.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Placement::default());
         }
         let mut tries = 0;
         loop {
             tries += 1;
             let sheet = self.sheet(id).await?;
-            let (updated, held) = placed(sheet.tracks, &wanted);
+            let (updated, placement) = placed(sheet.tracks, &wanted);
             let Some(updated) = updated else {
-                return Ok(held);
+                return Ok(placement);
             };
             match self.replace_tracks(id, sheet.revision, &updated).await {
-                Ok(_) => return Ok(held),
+                Ok(_) => return Ok(placement),
                 Err(error) if Conflict::of(&error) && tries < PLACE_TRIES => {
                     log::info!("playlists: the playlist changed under an import write, again");
                 }
@@ -2092,9 +2092,9 @@ fn distinct_songs(ids: impl Iterator<Item = TrackId>) -> Result<Vec<TrackId>> {
 
 /// `rows` with each of `wanted` put after the nearest of its `after` songs still there, else
 /// before the nearest of its `before` songs, else at the end, and the songs of `wanted` the
-/// list holds afterwards. A song the list holds already keeps its place. `None` when nothing
-/// is new.
-fn placed(mut rows: Vec<Row>, wanted: &[(Row, &Placed)]) -> (Option<Vec<Row>>, Vec<TrackId>) {
+/// list holds afterwards. A song the list holds already keeps its place, and a new one that
+/// would take the list past [`SONGS`] is left out and named as such. `None` when nothing is new.
+fn placed(mut rows: Vec<Row>, wanted: &[(Row, &Placed)]) -> (Option<Vec<Row>>, Placement) {
     let place_of = |rows: &[Row], song: &TrackId| {
         let key = native(song.clone()).membership_key().into_owned();
         rows.iter().position(|row| {
@@ -2103,12 +2103,15 @@ fn placed(mut rows: Vec<Row>, wanted: &[(Row, &Placed)]) -> (Option<Vec<Row>>, V
         })
     };
     let mut changed = false;
-    let mut held = Vec::with_capacity(wanted.len());
+    let mut placement = Placement::default();
     for (row, song) in wanted {
-        if let Some(id) = row.track_id() {
-            held.push(id);
+        let held = rows.iter().any(|kept| kept.same(row));
+        if !held && rows.len() >= SONGS {
+            placement.no_room.extend(row.track_id());
+            continue;
         }
-        if rows.iter().any(|kept| kept.same(row)) {
+        placement.placed.extend(row.track_id());
+        if held {
             continue;
         }
         let at = song
@@ -2124,7 +2127,7 @@ fn placed(mut rows: Vec<Row>, wanted: &[(Row, &Placed)]) -> (Option<Vec<Row>>, V
         rows.insert(at, row.clone());
         changed = true;
     }
-    (changed.then_some(rows), held)
+    (changed.then_some(rows), placement)
 }
 
 /// Derive the acknowledgement from the same revision and normalized rows as the write.
@@ -2418,10 +2421,40 @@ mod tests {
         ];
         let (rows, held) = placed(held, &wanted);
         assert_eq!(ids(&rows.unwrap()), [A, B, D, C]);
-        assert_eq!(held, [song(B), song(D), song(A)]);
+        assert_eq!(held.placed, [song(B), song(D), song(A)]);
+        assert!(held.no_room.is_empty());
 
         let (rows, _) = placed(vec![row(YOUTUBE_MUSIC, A)], &wanted[2..]);
         assert!(rows.is_none());
+    }
+
+    #[test]
+    fn an_import_write_leaves_out_what_a_full_playlist_has_no_room_for() {
+        let id = |n: usize| format!("{n:011}");
+        let song = |n: usize| TrackId::Provider(id(n));
+        let anywhere = Placed {
+            track: Track::default(),
+            after: Vec::new(),
+            before: Vec::new(),
+        };
+        let wanted = [
+            (row(YOUTUBE_MUSIC, &id(SONGS + 1)), &anywhere),
+            (row(YOUTUBE_MUSIC, &id(1)), &anywhere),
+            (row(YOUTUBE_MUSIC, &id(SONGS + 2)), &anywhere),
+        ];
+        // one place left: the first new song takes it, a held song stays, the next is left out
+        let almost: Vec<Row> = (1..SONGS).map(|n| row(YOUTUBE_MUSIC, &id(n))).collect();
+        let (rows, placement) = placed(almost, &wanted);
+        assert_eq!(rows.unwrap().len(), SONGS);
+        assert_eq!(placement.placed, [song(SONGS + 1), song(1)]);
+        assert_eq!(placement.no_room, [song(SONGS + 2)]);
+
+        // a full playlist is not written at all, so nothing is sent to fail again
+        let full: Vec<Row> = (1..=SONGS).map(|n| row(YOUTUBE_MUSIC, &id(n))).collect();
+        let (rows, placement) = placed(full, &wanted);
+        assert!(rows.is_none());
+        assert_eq!(placement.placed, [song(1)]);
+        assert_eq!(placement.no_room, [song(SONGS + 1), song(SONGS + 2)]);
     }
 
     #[test]

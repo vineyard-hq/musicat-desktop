@@ -58,6 +58,16 @@ pub struct Unresolved {
     busy: bool,
 }
 
+/// How putting a chosen song into the playlist went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chosen {
+    Added,
+    /// The playlist would not take the song.
+    Refused,
+    /// The playlist was full.
+    Full,
+}
+
 /// What a choice teaches the matcher about one song for the entry's recording.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Decision {
@@ -108,9 +118,13 @@ impl Unresolved {
         &self.entry.original
     }
 
-    /// The likeliest song, or `None` when nothing came close.
+    /// The likeliest song, or `None` when nothing came close. A song a full playlist left out
+    /// is proposed again as it was matched.
     pub fn proposal(&self) -> Option<Candidate> {
-        if self.entry.outcome != EntryOutcome::Ambiguous {
+        if !matches!(
+            self.entry.outcome,
+            EntryOutcome::Ambiguous | EntryOutcome::Full
+        ) {
             return None;
         }
         self.entry
@@ -165,7 +179,7 @@ impl Unresolved {
         !entry.written
             && matches!(
                 entry.outcome,
-                EntryOutcome::Ambiguous | EntryOutcome::Unresolved
+                EntryOutcome::Ambiguous | EntryOutcome::Unresolved | EntryOutcome::Full
             )
     }
 
@@ -376,7 +390,7 @@ impl Imports {
     /// the quieter button beside it just opens the playlist. The toast then stays until it is
     /// dismissed.
     pub(super) fn offer_review(&self, toast: Toast, job: &Job, cx: &mut Context<Self>) -> Toast {
-        let unresolved = job.counts.unresolved;
+        let unresolved = job.counts.unresolved + job.counts.full;
         if !job.created || unresolved == 0 || matches!(job.phase, Phase::Failed | Phase::Stopped) {
             return toast;
         }
@@ -522,17 +536,22 @@ impl Imports {
                         .await?
                     };
                     let wanted = song_key(identity.as_ref(), &id);
-                    if !answered
-                        .iter()
-                        .any(|got| song_key(identity.as_ref(), got) == wanted)
-                    {
-                        return Ok(false);
+                    let named = |songs: &[TrackId]| {
+                        songs
+                            .iter()
+                            .any(|got| song_key(identity.as_ref(), got) == wanted)
+                    };
+                    if named(&answered.no_room) {
+                        return Ok(Chosen::Full);
+                    }
+                    if !named(&answered.placed) {
+                        return Ok(Chosen::Refused);
                     }
                     join(io.spawn_blocking(move || {
                         store::resolve(&database, &scope, &job, &entry, &decisions)
                     }))
                     .await?;
-                    anyhow::Ok(true)
+                    anyhow::Ok(Chosen::Added)
                 }
                 .await;
                 this.update(cx, |this, cx| {
@@ -552,21 +571,25 @@ impl Imports {
         key: &ReviewKey,
         playlist: &str,
         name: String,
-        placed: Result<bool>,
+        placed: Result<Chosen>,
         cx: &mut Context<Self>,
     ) {
         self.review.writes.retain(|(held, _)| held != key);
         match placed {
-            Ok(true) => {
+            Ok(Chosen::Added) => {
                 self.review.entries.retain(|held| held.key != *key);
                 Toasts::about(Outcome::Done, "toast-import-review-added", name, cx);
                 self.changed(playlist, false, cx);
             }
-            Ok(false) => {
+            Ok(refused) => {
                 if let Some(held) = self.held_mut(key) {
                     held.busy = false;
                 }
-                Toasts::about(Outcome::Failed, "toast-import-review-refused", name, cx);
+                let message = match refused {
+                    Chosen::Full => "toast-import-review-full",
+                    _ => "toast-import-review-refused",
+                };
+                Toasts::about(Outcome::Failed, message, name, cx);
             }
             Err(error) => {
                 log::warn!("imports: cannot add a reviewed song: {error:#}");

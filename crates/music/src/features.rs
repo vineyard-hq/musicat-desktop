@@ -346,11 +346,22 @@ pub trait PlaylistImport: Send + Sync {
 
     /// Adds `songs` in one read and one write: each after the nearest of its `after` songs still
     /// in the playlist, else before the nearest of its `before` songs, else at the end. A song
-    /// the playlist holds already keeps its place. Answers the songs it put in.
-    async fn place(&self, playlist_id: &str, songs: &[Placed]) -> Result<Vec<TrackId>>;
+    /// the playlist holds already keeps its place. A song that would take the playlist past
+    /// [`limit`](Self::limit) is left out rather than failing the write, so the same write is
+    /// never sent again to fail the same way.
+    async fn place(&self, playlist_id: &str, songs: &[Placed]) -> Result<Placement>;
 
     /// The most songs one playlist holds.
     fn limit(&self) -> usize;
+}
+
+/// What a [`PlaylistImport::place`] did with the songs it was given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placement {
+    /// The songs the playlist holds afterwards, those it held already included.
+    pub placed: Vec<TrackId>,
+    /// The songs left out because the playlist was full.
+    pub no_room: Vec<TrackId>,
 }
 
 /// One song an import puts in a playlist, with the written songs it belongs beside.
