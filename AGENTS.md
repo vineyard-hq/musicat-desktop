@@ -186,13 +186,12 @@ cargo clippy --workspace --all-targets
 The devShell brings cargo, clippy and rustfmt of the pinned `rust-toolchain.toml`. The flake's
 default package compiles the working tree. CI caches the `stable` branch, the `nightly` branch and
 main on musicat.cachix.org.
-A debug build runs as the `dev` instance, with folders, an instance pipe and a vault keychain entry
-apart from the installed Musicat, so it starts signed out and never touches the person's own data.
-Non-default instances use a separate keychain entry for each issuer, client ID and API
-address selected at launch. The default instance uses a single entry.
-`MUSICAT_INSTANCE=<name>` picks another instance for any build, and `MUSICAT_INSTANCE=default` the
-person's own. Every folder, the pipe and the keychain entry come from `instance::Instance`; never
-spell the folder name anywhere else.
+
+Debug builds use the isolated `dev` profile. Set `MUSICAT_INSTANCE=<name>` to choose
+another profile. `default` uses the installed app’s data and a single saved sign-in.
+Other profiles keep sign-ins separate by connection settings. Always get folder,
+pipe and keychain names from `instance::Instance`.
+
 `.cargo/config.toml` links with mold on `x86_64-unknown-linux-gnu`, so mold must be on PATH, or
 build with `RUSTFLAGS=""`.
 `dx serve --hot-patch` patches a running debug build in about a second on every save. The first
