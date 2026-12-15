@@ -201,9 +201,9 @@ impl PlaylistSource {
     ) -> AnyElement {
         let theme = *cx.theme();
         match cell.field {
-            PlaylistField::Cover => ArtworkCell::new(&cell, arriving.artwork.clone())
-                .fallback(PinKind::Playlist.icon())
-                .into_any_element(),
+            PlaylistField::Cover => {
+                ArtworkCell::new(&cell, arriving.artwork.clone()).into_any_element()
+            }
             PlaylistField::Name => TextCell::new(&cell, arriving.name.clone())
                 .text_color(theme.foreground)
                 .into_any_element(),

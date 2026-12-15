@@ -37,7 +37,9 @@ impl ImportLine {
         self
     }
 
-    /// Leaves the turning ring out, so the words alone fill a tile's narrow line.
+    /// Leaves the turning ring out and says how far the import has got in its shortest words,
+    /// "Importing · 45 of 150", so the line fits a tile's width. Screen readers still hear the
+    /// long form.
     pub fn compact(mut self) -> Self {
         self.compact = true;
         self
@@ -70,11 +72,12 @@ impl RenderOnce for ImportLine {
             return base.into_any_element();
         };
         let theme = cx.theme();
-        let text = progress_text(progress);
+        let spoken = progress_text(progress, false);
+        let text = progress_text(progress, compact);
         // a row or a page holds one line, so ids of its own are unique among its siblings
         base.id("import-progress")
             .role(Role::Status)
-            .aria_label(text.clone())
+            .aria_label(spoken)
             .flex()
             .items_center()
             .gap_2()
@@ -98,9 +101,9 @@ impl RenderOnce for ImportLine {
             )
             .when(stop, |line| {
                 line.child(
+                    // drawn like the page's other quiet buttons beside it, so it reads as one
                     Button::new("stop-import")
-                        .ghost()
-                        .small()
+                        .outline()
                         .reachable()
                         .flex_none()
                         .label(t!("playlist-import-stop"))
@@ -113,13 +116,21 @@ impl RenderOnce for ImportLine {
     }
 }
 
-/// What the line says of how far the import has got.
-fn progress_text(progress: ImportProgress) -> SharedString {
-    match (progress.waiting, progress.total) {
-        (true, _) => t!("playlist-importing-paused"),
-        (false, 0) => t!("playlist-importing-reading"),
-        (false, total) => t!(
+/// What the line says of how far the import has got, in the short form a tile has room for
+/// when `short` is set.
+fn progress_text(progress: ImportProgress, short: bool) -> SharedString {
+    match (progress.waiting, progress.total, short) {
+        (true, _, false) => t!("playlist-importing-paused"),
+        (true, _, true) => t!("playlist-importing-paused-short"),
+        (false, 0, false) => t!("playlist-importing-reading"),
+        (false, 0, true) => t!("playlist-importing-reading-short"),
+        (false, total, false) => t!(
             "playlist-importing",
+            count = progress.written as usize,
+            total = total as usize
+        ),
+        (false, total, true) => t!(
+            "playlist-importing-short",
             count = progress.written as usize,
             total = total as usize
         ),

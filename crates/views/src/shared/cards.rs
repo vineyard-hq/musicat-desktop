@@ -114,8 +114,8 @@ pub(crate) fn playlist_card(
 pub(crate) fn arriving_playlist_card(id: impl Into<ElementId>, arriving: &ImportArriving) -> Card {
     Card::new(id, SharedString::from(arriving.name.clone()))
         .aria_description(t!("kind-playlist"))
+        // the same stand-in as any other playlist without a cover, so the tile keeps it on
         .cover(arriving.artwork.clone())
-        .fallback(PinKind::Playlist.icon())
         .weight(FontWeight::SEMIBOLD)
         .bare_meta(
             ImportLine::new(arriving.playlist.clone())
