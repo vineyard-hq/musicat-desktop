@@ -65,9 +65,10 @@ struct Reply {
 #[cfg(test)]
 type Fake = Box<dyn Fn(&str) -> Result<Reply, String> + Send + Sync>;
 
+/// An ISRC's recordings. The list is required: an answer without it is in a shape this does not
+/// know, never a recording with none.
 #[derive(Deserialize)]
 struct IsrcAnswer {
-    #[serde(default)]
     recordings: Vec<Recording>,
 }
 
@@ -88,9 +89,10 @@ struct Credited {
     name: String,
 }
 
+/// An artist search's answers. The list is required, so an answer in an unknown shape is never
+/// remembered as a name nobody answers to.
 #[derive(Deserialize)]
 struct ArtistAnswer {
-    #[serde(default)]
     artists: Vec<Artist>,
 }
 
@@ -380,12 +382,15 @@ fn chosen(source: &SourceRecording, recordings: Vec<Recording>) -> Option<Found>
                 (Some(_), None) => Duration::MAX,
                 (None, _) => Duration::ZERO,
             })?;
+    // only every candidate measured, and within the slack of each other, agree on a length: one
+    // without a length leaves the length unknown, whichever order the answer lists them in
     let lengths: Vec<_> = candidates.iter().filter_map(length).collect();
-    let agreed = lengths.iter().all(|one| {
-        lengths
-            .iter()
-            .all(|other| one.abs_diff(*other) <= LENGTH_SLACK)
-    });
+    let agreed = lengths.len() == candidates.len()
+        && lengths.iter().all(|one| {
+            lengths
+                .iter()
+                .all(|other| one.abs_diff(*other) <= LENGTH_SLACK)
+        });
     Some(Found {
         how: How::Isrc,
         id: best.id.clone(),
@@ -531,6 +536,24 @@ mod tests {
         assert_eq!(found.duration, None);
         assert_eq!(found.year, Some(1987));
         assert!(chosen(&source(None), Vec::new()).is_none());
+    }
+
+    #[test]
+    fn a_take_without_a_length_leaves_the_length_unknown_in_either_order() {
+        let measured = r#"{"id":"a","length":200000,"artist-credit":[{"name":"Rick Astley"}]}"#;
+        let unmeasured = r#"{"id":"b","artist-credit":[{"name":"Rick Astley"}]}"#;
+        for (first, second) in [(measured, unmeasured), (unmeasured, measured)] {
+            let body = format!(r#"{{"recordings":[{first},{second}]}}"#);
+            let found = chosen(&source(None), recordings(&body)).unwrap();
+            assert_eq!(found.duration, None);
+        }
+    }
+
+    #[test]
+    fn an_answer_without_its_list_is_not_an_empty_one() {
+        assert!(serde_json::from_str::<IsrcAnswer>("{}").is_err());
+        assert!(serde_json::from_str::<ArtistAnswer>("{}").is_err());
+        assert!(serde_json::from_str::<ArtistAnswer>(r#"{"artists":[]}"#).is_ok());
     }
 
     #[test]

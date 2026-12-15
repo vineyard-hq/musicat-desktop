@@ -210,7 +210,9 @@ impl Http {
                 if last {
                     return Err(RetrieveError::Offline);
                 }
-                tokio::time::sleep(wait).await;
+                // a 503 may say when to come back, which is kept to when it is not too long
+                let after = reply.retry_after.filter(|after| *after <= LONGEST_WAIT);
+                tokio::time::sleep(after.unwrap_or(wait).max(wait)).await;
                 wait *= 2;
                 continue;
             }
