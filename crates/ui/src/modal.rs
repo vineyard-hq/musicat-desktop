@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::button::Button;
 use crate::form::{FORM_CONTEXT, Submit};
-use crate::input::FocusAfterFrame as _;
+use crate::input::{FocusAfterFrame as _, FocusFallback};
 use crate::linger::Linger;
 use crate::menu::{ESCAPE_KEY, menu_open};
 use crate::metrics::{Rounding, Text, snapped};
@@ -176,11 +176,13 @@ struct Drawn {
     own: FocusHandle,
     /// The caller's focus handle, which stands for the dialog when it has one.
     given: RefCell<Option<FocusHandle>>,
-    /// Where focus was before Tab moved it into a dialog that has no focus of its own, handed
-    /// back when the dialog closes. A caller's focus handle restores focus itself.
+    /// Where focus was before a dialog that has no focus of its own took it, handed back when
+    /// the dialog closes. A caller's focus handle restores focus itself.
     opener: RefCell<Option<FocusHandle>>,
     /// Whether focus was inside the dialog when it last drew.
     held: Cell<bool>,
+    /// Whether the dialog has drawn before, so it takes the keyboard only as it opens.
+    shown: Cell<bool>,
 }
 
 impl Drawn {
@@ -429,7 +431,7 @@ impl RenderOnce for Modal {
             |window, cx: &mut Context<Drawn>| {
                 cx.on_release_in(window, |drawn, window, cx| {
                     if let Some(opener) = drawn.opener.take().filter(|_| drawn.held.get()) {
-                        opener.focus_after_frame(window, cx);
+                        give_back(opener, window, cx);
                     }
                 })
                 .detach();
@@ -438,6 +440,7 @@ impl RenderOnce for Modal {
                     given: RefCell::default(),
                     opener: RefCell::default(),
                     held: Cell::new(false),
+                    shown: Cell::new(false),
                 }
             },
         );
@@ -445,6 +448,11 @@ impl RenderOnce for Modal {
         let own = drawn.read(cx).own.clone();
         let held = own.contains_focused(window, cx);
         drawn.read(cx).held.set(held);
+        // A dialog with no focus of its own takes the keyboard as it opens, so a key never
+        // presses the control behind it that held focus.
+        if focus.is_none() && !drawn.read(cx).shown.replace(true) {
+            take_keyboard(drawn.downgrade(), window, cx);
+        }
         track_open(window_id, drawn.downgrade(), cx);
         let mark = LATEST.with(|latest| {
             latest.set(latest.get() + 1);
@@ -713,6 +721,12 @@ impl RenderOnce for Modal {
                 .key_context(context)
                 .track_focus(&own)
                 .map(walked)
+                // Enter gives the dialog's default answer, or nothing, never the page's
+                .on_action(move |_: &Submit, window, cx| {
+                    if let Some(submit) = &submit {
+                        submit(&(), window, cx);
+                    }
+                })
                 .child(popup)
                 .into_any_element(),
         }
@@ -784,6 +798,41 @@ fn step_within(scope: &FocusHandle, forward: bool, window: &mut Window, cx: &mut
             None => first = Some(focused),
         }
     }
+}
+
+/// Moves the keyboard onto a dialog with no focus of its own once its first frame has drawn,
+/// keeping where it was to hand back when the dialog closes. Focus already inside stays put.
+/// Running after the frame lets a menu that opened the dialog hand its own focus back first,
+/// so the dialog keeps the menu's trigger rather than the closed menu.
+fn take_keyboard(drawn: WeakEntity<Drawn>, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| {
+        let Some(drawn) = drawn.upgrade() else {
+            return;
+        };
+        let own = drawn.read(cx).own.clone();
+        if own.contains_focused(window, cx) {
+            return;
+        }
+        let from = window.focused(cx);
+        window.focus(&own, cx);
+        drawn.read(cx).opener.replace(from);
+    });
+}
+
+/// Hands focus back to `opener` once a dialog that held it closes, unless something else has
+/// taken it since, such as a dialog that replaced this one. An opener no longer drawn leaves
+/// the keyboard to the focus fallback.
+fn give_back(opener: FocusHandle, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| {
+        let focused = window.focused(cx);
+        if focused.is_some() && focused != FocusFallback::get(cx) {
+            return;
+        }
+        window.focus(&opener, cx);
+        if window.focused(cx).is_none() {
+            FocusFallback::release(window, cx);
+        }
+    });
 }
 
 /// Records `drawn` as an open modal in `window` and prunes any modals that stopped rendering.
@@ -978,6 +1027,80 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.update(|window, _| page_focus.is_focused(window)));
+    }
+
+    /// A page control that holds focus and answers Enter, under a focusless dialog while
+    /// `open`, whose default answer is recorded in `submitted`.
+    struct Opener {
+        target: FocusHandle,
+        open: bool,
+        pressed: Rc<Cell<bool>>,
+        submitted: Rc<Cell<bool>>,
+    }
+
+    impl Render for Opener {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let pressed = self.pressed.clone();
+            let submitted = self.submitted.clone();
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .key_context("Target")
+                        .track_focus(&self.target)
+                        .on_action(move |_: &crate::Activate, _, _| pressed.set(true))
+                        .size_4(),
+                )
+                .when(self.open, |this| {
+                    this.child(
+                        Modal::new("clear", "Clear")
+                            .action(button("cancel"))
+                            .on_submit(move |_, _, _| submitted.set(true)),
+                    )
+                })
+        }
+    }
+
+    #[gpui::test]
+    async fn a_focusless_dialog_takes_the_keyboard_and_hands_it_back(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", crate::Activate, Some("Target")),
+                gpui::KeyBinding::new("enter", Submit, Some(DIALOG_CONTEXT)),
+            ])
+        });
+        let (host, cx) = cx.add_window_view(|_, cx| Opener {
+            target: cx.focus_handle().tab_stop(true),
+            open: false,
+            pressed: Rc::default(),
+            submitted: Rc::default(),
+        });
+        cx.run_until_parked();
+        let target = host.read_with(cx, |host, _| host.target.clone());
+        focus_on(cx, &target);
+
+        host.update(cx, |host, cx| {
+            host.open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Enter reaches the dialog's default answer, never the control behind it
+        walk(cx, "enter");
+        host.read_with(cx, |host, _| {
+            assert!(!host.pressed.get());
+            assert!(host.submitted.get());
+        });
+
+        host.update(cx, |host, cx| {
+            host.open = false;
+            cx.notify();
+        });
+        // the frame without the dialog draws on the next update, and the focus moves after it
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| target.is_focused(window)));
     }
 
     /// A settings dialog with one control and a focusless confirmation over it.

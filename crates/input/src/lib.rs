@@ -106,10 +106,10 @@ pub fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyB
 }
 
 /// Where the keys walk the list a page shows: on the page itself, away from any text field,
-/// menu, form, table or search of its own, each of which answers them first.
+/// menu, form, table, search or dialog of its own, each of which answers them first.
 fn browsing() -> String {
     format!(
-        "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT}"
+        "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT} && !{DIALOG_CONTEXT}"
     )
 }
 
@@ -260,6 +260,7 @@ fn shared() -> Vec<KeyBinding> {
         // a dialog walks its own controls, after any form inside it had the chance to
         KeyBinding::new("tab", NextControl, Some(DIALOG_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousControl, Some(DIALOG_CONTEXT)),
+        KeyBinding::new("enter", Submit, Some(DIALOG_CONTEXT)),
         KeyBinding::new("enter", Submit, form),
         KeyBinding::new("escape", Dismiss, form),
         KeyBinding::new("tab", NextField, form),
