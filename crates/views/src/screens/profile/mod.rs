@@ -23,7 +23,7 @@ use gpui::{
 use i18n::t;
 use logic::profile::{CardKind, Draft, Layout, Range, plays_since};
 use music::{ItemId, UserProfile};
-use state::{PlaybackState, Session, SessionState, Sonora};
+use state::{Playback, PlaybackState, Session, SessionState, Sonora};
 use ui::{
     ActiveTheme as _, Button, Input, Label, ModalFocus, Popovers, Room, Scrollbar, Text, Vacancy,
     corners,
@@ -48,6 +48,9 @@ pub(crate) struct ProfileView {
     /// What playback showed when this page last redrew for it, so a notify that changes none
     /// of it, such as a volume step, leaves the page alone.
     playback_status: PlaybackStatus,
+    /// Whether the hero last drew the mark for something playing, which follows the player's
+    /// actual state rather than the press the status above tracks.
+    listening: bool,
     session: Entity<Session>,
     /// The menus of the cards.
     popovers: Popovers,
@@ -132,8 +135,12 @@ impl ProfileView {
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         cx.observe(&history, |_, _, cx| cx.notify()).detach();
         let current_playback = playback_status(&playback, cx);
+        let listening = playing(&playback, cx);
         cx.observe(&playback, |this, playback, cx| {
-            if this.playback_status.changed(&playback, cx) {
+            let listening = playing(&playback, cx);
+            let moved = this.listening != listening;
+            this.listening = listening;
+            if this.playback_status.changed(&playback, cx) || moved {
                 cx.notify();
             }
         })
@@ -150,6 +157,7 @@ impl ProfileView {
         }
         Self {
             playback_status: current_playback,
+            listening,
             session,
             popovers: Popovers::default(),
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(me)),
@@ -285,7 +293,7 @@ impl ProfileView {
         };
         let theme = *cx.theme();
         let sonora = Sonora::global(cx);
-        let listening = matches!(sonora.playback.read(cx).state(), PlaybackState::Playing);
+        let listening = playing(&sonora.playback, cx);
         let plays = plays_since(sonora.history.read(cx).tracks(), Range::Month.since(now()));
 
         let mut strip = HeroMetaStrip::new();
@@ -505,4 +513,9 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_secs() as i64)
         .unwrap_or_default()
+}
+
+/// Whether the player is playing now, which the hero marks.
+fn playing(playback: &Entity<Playback>, cx: &App) -> bool {
+    matches!(playback.read(cx).state(), PlaybackState::Playing)
 }
