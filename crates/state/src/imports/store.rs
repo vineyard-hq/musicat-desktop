@@ -596,8 +596,9 @@ pub(super) fn kept_before(database: &Database, playlist: &str, job: &str) -> Res
 }
 
 /// The latest import of `scope` into `playlist` that made it, with its source, as long as it is
-/// over, or `None` while it runs or when there is none. An update that failed before it saved
-/// any entries is passed over, so the import before it keeps its songs to review. Its entries
+/// over, or `None` while it runs or when there is none. An update that failed or was stopped
+/// before it saved any entries is passed over, so the import before it keeps its songs to
+/// review. Its entries
 /// are read with [`entries`].
 pub(super) fn latest(
     database: &Database,
@@ -609,7 +610,7 @@ pub(super) fn latest(
         .query_row(
             "SELECT id, source, phase FROM import_jobs jobs
              WHERE scope = ?1 AND playlist_id = ?2 AND created = 1
-                 AND NOT (phase = 'failed' AND NOT EXISTS
+                 AND NOT (phase IN ('failed', 'stopped') AND NOT EXISTS
                      (SELECT 1 FROM import_entries entries WHERE entries.job = jobs.id))
              ORDER BY started_at DESC, rowid DESC LIMIT 1",
             params![scope, playlist],
@@ -1542,13 +1543,14 @@ mod tests {
         let mut doubted = entry(0, "one", false);
         doubted.outcome = EntryOutcome::Ambiguous;
         save_entries(&database, &scope, "a", &[doubted]).unwrap();
-        let update = |id: &str, at| {
-            let mut job = job(id, Phase::Failed, true);
+        let updating = |id: &str, at, phase| {
+            let mut job = job(id, phase, true);
             job.playlist = "playlist-of-a".to_owned();
             job.refresh = true;
             job.started_at = at;
             job
         };
+        let update = |id: &str, at| updating(id, at, Phase::Failed);
         // the update failed reading the list, before any entry of its own was saved
         save_job(&database, &scope, &update("b", 2)).unwrap();
         let found = |database: &Database| {
@@ -1557,8 +1559,11 @@ mod tests {
                 .map(|(id, _)| id)
         };
         assert_eq!(found(&database).as_deref(), Some("a"));
+        // nor does one stopped before it read anything
+        save_job(&database, &scope, &updating("s", 3, Phase::Stopped)).unwrap();
+        assert_eq!(found(&database).as_deref(), Some("a"));
         // one that saved its own entries before failing replaced the queue, and offers none
-        save_job(&database, &scope, &update("c", 3)).unwrap();
+        save_job(&database, &scope, &update("c", 4)).unwrap();
         save_entries(&database, &scope, "c", &[entry(0, "one", true)]).unwrap();
         assert_eq!(found(&database), None);
     }
