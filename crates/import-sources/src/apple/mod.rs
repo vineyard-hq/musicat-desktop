@@ -53,7 +53,7 @@ impl AppleMusic {
         Self::paced(client, GAP)
     }
 
-    /// Like [`AppleMusic::new`], with requests at least `gap` apart, for checks that must go slower.
+    /// Like [`AppleMusic::new`], with requests at least `gap` apart, for checks that go slower.
     pub fn paced(client: reqwest::Client, gap: Duration) -> Self {
         Self {
             http: Http::new(client, gap.max(GAP)),
@@ -216,7 +216,11 @@ impl AppleMusic {
                 let attributes = head.attributes;
                 let expected = match source.list {
                     ListKind::Track => Some(1),
-                    _ => attributes.track_count.or(expected_from_page),
+                    // the catalog's pages ended on their own, so without a count the rows are it
+                    _ => attributes
+                        .track_count
+                        .or(expected_from_page)
+                        .or_else(|| u32::try_from(rows.len()).ok()),
                 };
                 let name = attributes
                     .name
@@ -242,6 +246,10 @@ impl AppleMusic {
                     true => read,
                     false => page.rows,
                 };
+                // a page that states no count cannot show whether its rows are all of them
+                if page.total.is_none() {
+                    return Err(RetrieveError::Changed);
+                }
                 Ok(retrieved(
                     page.name,
                     page.owner,

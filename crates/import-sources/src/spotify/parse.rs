@@ -659,7 +659,10 @@ mod tests {
 
     #[test]
     fn a_removed_row_is_kept_as_unavailable() {
-        let row = serde_json::json!({ "__typename": "NotFound", "uri": "spotify:track:39lSeqnyjZJejRuaREfyLL" });
+        let row = serde_json::json!({
+            "__typename": "NotFound",
+            "uri": "spotify:track:39lSeqnyjZJejRuaREfyLL",
+        });
         let recording = playlist_row(&row);
         assert_eq!(recording.availability, Availability::Unavailable);
         assert!(recording.id.is_some());

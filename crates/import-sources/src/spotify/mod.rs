@@ -34,6 +34,8 @@ const GAP: Duration = Duration::from_millis(200);
 const PAGE: u32 = 100;
 /// Metadata requests in flight at once. They still start [`GAP`] apart.
 const IN_FLIGHT: usize = 4;
+/// The most rows an embed page lists.
+const EMBED_LIMIT: usize = 100;
 /// Metadata failures in a row after which the rest of a list is left without it.
 const METADATA_GIVE_UP: usize = 8;
 
@@ -287,11 +289,13 @@ impl Spotify {
                     true => Shortfall::SourceLimit,
                     false => Shortfall::PageFailed,
                 };
+                // the loop ended on the list's own end, so without a stated length the rows are it
+                let total = head.total.or_else(|| u32::try_from(rows.len()).ok());
                 (
                     head.name,
                     head.owner.or(embed.owner),
                     head.artwork.or(embed.artwork),
-                    head.total,
+                    total,
                     rows,
                     short,
                 )
@@ -320,6 +324,14 @@ impl Spotify {
                     .and_then(|page| parse::page(page, &uri(source)).ok());
                 let total = total.or_else(|| listing.as_ref().and_then(|listing| listing.total));
                 let rows = longest(got, listing.map(|listing| listing.rows), embed.rows);
+                // an embed shorter than its limit is the whole list; at the limit with no stated
+                // length, nothing can tell a whole list from a cut one
+                let total = total.or_else(|| {
+                    (rows.len() < EMBED_LIMIT).then(|| u32::try_from(rows.len()).ok())?
+                });
+                if total.is_none() {
+                    return Err(RetrieveError::Changed);
+                }
                 (embed.name, embed.owner, embed.artwork, total, rows, why)
             }
         };
