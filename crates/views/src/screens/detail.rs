@@ -48,9 +48,6 @@ use crate::shared::tracks::{
 };
 
 const PINNED: [&str; 3] = ["cover", "title", "name"];
-/// The place of the Not added yet section among the page's children: after the stage, the
-/// countdown's slot and the table.
-const REVIEW_PLACE: usize = 3;
 
 enum Saveable {
     Album(Album),
@@ -1047,34 +1044,38 @@ impl Render for DetailView {
         let review = self
             .review_playlist(cx)
             .filter(|id| PlaylistReview::shown(id, cx));
+        let page = Page::new("detail-page", &self.scrollbar)
+            .hold()
+            .pt(inset)
+            .pb(inset)
+            .child(stage)
+            // The countdown keeps its place while it is away, so the table stays the page's
+            // third child and its rows are measured from the same child each frame.
+            .child(div().when_some(countdown, |this, pill| {
+                this.flex().px(inset).pb_6().child(pill)
+            }))
+            .table(&self.table);
+        // the section follows the table
+        let review_place = page.next_place();
         if let Some(id) = &review {
-            self.reveal(id, window, cx);
+            self.reveal(id, review_place, window, cx);
         }
 
         div()
             .relative()
             .size_full()
             .when(review.is_some(), |this| {
-                this.key_context(input::REVIEW_CONTEXT)
+                this.key_context(input::REVIEW_PAGE_CONTEXT)
                     .on_action(|_: &NextField, window, cx| window.focus_next(cx))
                     .on_action(|_: &PreviousField, window, cx| window.focus_prev(cx))
             })
             .child(
-                Page::new("detail-page", &self.scrollbar)
-                    .hold()
-                    .pt(inset)
-                    .pb(inset)
-                    .child(stage)
-                    // The countdown keeps its place while it is away, so the table stays the
-                    // page's third child and its rows are measured from the same child each frame.
-                    .child(div().when_some(countdown, |this, pill| {
-                        this.flex().px(inset).pb_6().child(pill)
-                    }))
-                    .table(&self.table)
+                page
                     // the section keeps its place when it is away, so the children after the
                     // table stay where they are
                     .child(div().when_some(review, |this, id| {
-                        this.px(inset)
+                        this.key_context(input::REVIEW_CONTEXT)
+                            .px(inset)
                             .pt_10()
                             .child(PlaylistReview::new("import-review", id))
                     }))
@@ -1103,9 +1104,9 @@ impl DetailView {
         detail.id().cloned()
     }
 
-    /// Brings the Not added yet section into view once it is laid out, when Review on an
-    /// import's toast asked for it.
-    fn reveal(&self, playlist: &ItemId, window: &mut Window, cx: &App) {
+    /// Brings the Not added yet section, the page's child at `place`, into view once it is laid
+    /// out, when Review on an import's toast asked for it.
+    fn reveal(&self, playlist: &ItemId, place: usize, window: &mut Window, cx: &App) {
         let imports = Musicat::global(cx).imports.clone();
         if !imports.read(cx).revealing(playlist) {
             return;
@@ -1115,10 +1116,9 @@ impl DetailView {
             imports.update(cx, |imports, _| imports.revealed());
             bar.update(cx, |bar, _| {
                 let scroll = bar.scroll().clone();
-                let (Some(first), Some(section)) = (
-                    scroll.bounds_for_item(0),
-                    scroll.bounds_for_item(REVIEW_PLACE),
-                ) else {
+                let (Some(first), Some(section)) =
+                    (scroll.bounds_for_item(0), scroll.bounds_for_item(place))
+                else {
                     return;
                 };
                 let reach = scroll.max_offset().y;
