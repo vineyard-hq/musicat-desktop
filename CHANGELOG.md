@@ -17,6 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Use keyboard shortcuts to open Home, Recents and library pages.
 - Show a local song in its folder from the song page.
 - Drag selected songs together into a playlist or the queue.
+- Pick several songs in the queue with Ctrl or Shift and drag them to a new place together.
+- Drag several picked songs to a new place in a playlist at once.
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Press Enter in Search to browse results by song, artist, album or playlist.
 - Clear all recent searches with one click.
