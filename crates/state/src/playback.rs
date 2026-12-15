@@ -110,9 +110,7 @@ enum Intent {
 /// What follows a track that failed to load or reopen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AfterFailure {
-    /// The listener paused: the track and its place are kept, and play asks for it again.
-    Keep,
-    /// Too many failed in a row: the next track is held paused.
+    /// The listener paused, or too many failed in a row: the next track is held paused.
     HoldNext,
     /// Repeat one: the same track again.
     Again,
@@ -144,8 +142,7 @@ impl Intent {
     /// failed in a row.
     fn after_failure(self, exhausted: bool, repeat: Repeat) -> AfterFailure {
         match (self.sounds(), exhausted, repeat) {
-            (false, _, _) => AfterFailure::Keep,
-            (true, true, _) => AfterFailure::HoldNext,
+            (false, _, _) | (true, true, _) => AfterFailure::HoldNext,
             (true, false, Repeat::One) => AfterFailure::Again,
             (true, false, _) => AfterFailure::Advance,
         }
@@ -7245,14 +7242,6 @@ impl Playback {
                 self.state = PlaybackState::Loading;
                 log::warn!("playback: the provider went stale, waiting for a reconnect");
             }
-            // a listener who paused keeps the track where it was asked for, and play asks again
-            BackendEvent::Unavailable { .. }
-                if self.track.is_some()
-                    && self.intent.after_failure(false, self.repeat) == AfterFailure::Keep =>
-            {
-                log::warn!("playback: the track failed while paused, waiting for play");
-                self.hold(self.position, cx);
-            }
             BackendEvent::Unavailable { timed_out, .. } => {
                 let failed = self.track.take();
                 let target = failed.as_ref().and_then(song_target);
@@ -7306,7 +7295,7 @@ impl Playback {
                 }
                 cx.emit(PlaybackEvent::EndedPlayback);
                 match self.intent.after_failure(exhausted, self.repeat) {
-                    AfterFailure::Keep | AfterFailure::HoldNext => self.hold_next(cx),
+                    AfterFailure::HoldNext => self.hold_next(cx),
                     AfterFailure::Again => self.segue_queue(cx),
                     AfterFailure::Advance => self.advance(failed, cx),
                 }
@@ -9888,7 +9877,7 @@ mod tests {
 
     /// Nothing starts or moves on by itself while the listener's latest word is pause: an engine
     /// rebuilt under a pause it has yet to confirm stays paused, as does one rebuilt after a
-    /// reconnect, and a track that fails while paused is kept rather than passed over.
+    /// reconnect, and a track that fails to load while paused holds the next one paused.
     #[test]
     fn nothing_starts_or_moves_on_while_the_listener_paused() {
         let live = [
@@ -9909,7 +9898,7 @@ mod tests {
             for repeat in [Repeat::Off, Repeat::All, Repeat::One] {
                 assert_eq!(
                     Intent::Pause.after_failure(exhausted, repeat),
-                    AfterFailure::Keep
+                    AfterFailure::HoldNext
                 );
             }
         }

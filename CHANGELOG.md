@@ -142,7 +142,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A YouTube Music or SoundCloud song streamed as one file now carries on after its connection drops for up to about 45 seconds instead of being skipped after 20.
 - Stopping, skipping or seeking a YouTube Music song that waits on a stalled connection now takes effect at once, and a YouTube Music song whose connection breaks is reported as failed instead of ending early.
-- Pausing while a song waits on a slow connection now pauses at once, stays paused when the output device changes, and the song carries on from the same spot when you resume.
+- Pausing while a song waits on a slow connection now pauses at once and stays paused when the output device changes or the app reconnects.
+- A song whose connection breaks partway through while paused now waits for you to press play before moving on.
 - Password fields no longer copy or cut their text to the clipboard.
 - History offers Try again when it cannot load.
 - Opening another album or playlist no longer keeps the filter text from the last one.
