@@ -13,7 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Use Listen together with a Musicat account to share playback and a queue, then return to your own queue when you leave.
 - Undo and redo typing in text fields with Ctrl+Z and Ctrl+Y or Ctrl+Shift+Z, or Cmd+Z and Cmd+Shift+Z on macOS.
 - Import a playlist in New playlist from a YouTube Music, YouTube, SoundCloud, Spotify, Apple Music or Deezer link, or from a CSV or M3U file, while you keep listening.
-- Review the songs an import wasn't sure about under the playlist, with a preview of each, and accept, swap or skip them.
+- Review the songs an import wasn't sure about under the playlist, preview the playable suggestions outside Listen Together, and accept, swap or skip them.
 - Update a playlist you imported earlier, keeping the songs you added or took out.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
 - Read listeners' comments on SoundCloud and YouTube Music songs in the Comments panel, with long comments folded behind Read more and timed comments popping up in the lower third as the song plays.
