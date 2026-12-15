@@ -1176,7 +1176,10 @@ async fn dispatch<F: Fetch>(
                 // state to rebuild it, and playback would stay silent.
                 let Some(join) = join else {
                     if gone.try_recv().is_ok() {
-                        events.send(PlaybackEvent::OutputChanged { heard: heard.position(&cue) }).ok();
+                        // a first write the audio thread sent before it ended has been heard,
+                        // so the mark says where playback stands, not the seek it settles
+                        flush_first_write(&mut held, &mut written, &cue, &mut announcing, &events);
+                        events.send(PlaybackEvent::OutputChanged { heard: lost_position(announcing.as_ref(), &heard, &cue) }).ok();
                         return;
                     }
                     break;
@@ -1583,11 +1586,41 @@ async fn dispatch<F: Fetch>(
             }
             lost = gone.recv() => {
                 if lost.is_some() {
-                    events.send(PlaybackEvent::OutputChanged { heard: heard.position(&cue) }).ok();
+                    // a first write that came in as the loss did has been heard, unless a join
+                    // still waiting claims it for the track that follows
+                    if joined.is_empty() {
+                        flush_first_write(&mut held, &mut written, &cue, &mut announcing, &events);
+                    }
+                    events.send(PlaybackEvent::OutputChanged { heard: lost_position(announcing.as_ref(), &heard, &cue) }).ok();
                 }
                 return;
             }
         }
+    }
+}
+
+/// Where playback stood when the output was lost, for the rebuild to reload: where a seek or
+/// load not yet heard asked to go, as the announcement still owed for it says, and otherwise what
+/// the output last drew. A seek clears the count of what was drawn before the audio thread moves
+/// the heard mark, so until then the mark would put the reload back where the old decoder began.
+fn lost_position(
+    announcing: Option<&PlaybackEvent>,
+    heard: &Heard,
+    cue: &Cue,
+) -> Option<(TrackId, Duration)> {
+    match announcing {
+        Some(
+            PlaybackEvent::Playing {
+                id: Some(id), at, ..
+            }
+            | PlaybackEvent::Paused {
+                id: Some(id), at, ..
+            }
+            | PlaybackEvent::Seeked {
+                id: Some(id), at, ..
+            },
+        ) => Some((id.clone(), *at)),
+        _ => heard.position(cue),
     }
 }
 
@@ -3577,6 +3610,84 @@ mod tests {
         let (cue, _written) = Cue::new();
         cue.arm();
         assert_eq!(mark.at(&cue), Duration::from_secs(10));
+    }
+
+    /// An output lost before a seek or a load is heard reloads where it asked to go, not where
+    /// the old decoder began, which is all the heard mark gives once the seek cleared the count.
+    /// Once the seek is heard, or with nothing owed, the mark says where playback stands.
+    #[test]
+    fn a_lost_output_reloads_at_a_seek_not_yet_heard() {
+        let one = || TrackId::from("one");
+        let request = PlayRequest::fresh();
+        let mark = |base| Mark {
+            load: LoadId(1),
+            id: one(),
+            request,
+            channels: 2,
+            rate: 48_000,
+            base,
+            offset: 0,
+        };
+        let (cue, mut written) = Cue::new();
+        let heard = Heard::default();
+        heard.set(Some(mark(Duration::from_secs(10))));
+        assert_eq!(
+            lost_position(None, &heard, &cue),
+            Some((one(), Duration::from_secs(10)))
+        );
+
+        cue.clear();
+        let sought = PlaybackEvent::Seeked {
+            id: Some(one()),
+            request,
+            at: Duration::from_secs(90),
+        };
+        assert_eq!(
+            lost_position(Some(&sought), &heard, &cue),
+            Some((one(), Duration::from_secs(90)))
+        );
+        // a second seek before the first is heard moves the announcement it still owes
+        let again = moved(sought, Duration::from_secs(120));
+        assert_eq!(
+            lost_position(Some(&again), &heard, &cue),
+            Some((one(), Duration::from_secs(120)))
+        );
+        // heard: the audio thread moved the mark and the announcement went out
+        heard.set(Some(mark(Duration::from_secs(120))));
+        assert_eq!(
+            lost_position(None, &heard, &cue),
+            Some((one(), Duration::from_secs(120)))
+        );
+
+        // a first write still queued when the audio thread ends settles the seek before the loss
+        let gate = SeekGate::default();
+        let (jobs, _rx) = channel::<Job<Clips>>();
+        let seq = gate.issue(&cue, &jobs, |seq| Job::Seek {
+            position: Duration::from_secs(150),
+            seq,
+        });
+        // the decoder landed just short of the target, which the mark knows and the seek does not
+        heard.set(Some(mark(Duration::from_secs(149))));
+        gate.arm(seq, &cue, false);
+        let (events, mut sent) = unbounded_channel();
+        let mut announcing = Some(moved(again, Duration::from_secs(150)));
+        flush_first_write(&mut None, &mut written, &cue, &mut announcing, &events);
+        assert!(announcing.is_none());
+        assert!(matches!(sent.try_recv(), Ok(PlaybackEvent::Seeked { .. })));
+        assert_eq!(
+            lost_position(announcing.as_ref(), &heard, &cue),
+            Some((one(), Duration::from_secs(149)))
+        );
+
+        let start = PlaybackEvent::Paused {
+            id: Some(TrackId::from("two")),
+            request,
+            at: Duration::from_secs(30),
+        };
+        assert_eq!(
+            lost_position(Some(&start), &heard, &cue),
+            Some((TrackId::from("two"), Duration::from_secs(30)))
+        );
     }
 
     #[test]
