@@ -171,12 +171,17 @@ shared library so their metadata never reaches outside lyrics services.
 
 ## Playback and history sync
 
+On startup, Desktop shows the account’s saved queue while it checks which songs are
+still playable. If the connection fails, Desktop retries the checks and missing song
+details when the network returns. This local restore works with cross-device sync off.
+
 When `GET /me` reports `playback_sync`, the Musicat session registers `HistorySync` and
 `PlaybackSync`. **Sync playback and history** in **Settings → Account** defaults to on and
 applies only to this device; turning it off cancels active sync tasks and switches history
 to local-only mode without deleting remote data.
 
-- **Listening history.** Syncs up to 5,000 recent plays per account (`GET`/`POST`/`DELETE /history`)
+- **Listening history.** A play counts once it reaches the same listening threshold
+  used for scrobbling. Desktop syncs up to 5,000 recent plays per account (`GET`/`POST`/`DELETE /history`)
   with server generation tokens. Eligible plays, single deletes and clears go through a
   per-account SQLite outbox in `state.sqlite` and retry with backoff (5 s–300 s), on
   reconnect and across restarts, reconciling `409` stale-generation conflicts before

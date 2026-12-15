@@ -7,7 +7,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/vineyard-hq/musicat-desktop/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/vineyard-hq/musicat-desktop/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-534dff?style=flat-square)](COPYING)
 
-**A desktop music player for Windows, macOS and Linux.**
+**Play local files, YouTube Music and SoundCloud on Windows, macOS and Linux.**
 
 </div>
 
@@ -19,32 +19,30 @@
 | macOS | Install Xcode and [Rust](https://rustup.rs/). |
 | Linux | Run `nix develop` in the repository root to load Rust and the native dependencies. |
 
-Run this command from the repository root.
+From the repository root, run
 
 ```sh
 cargo run --locked --release --package musicat-desktop
 ```
 
-If your account disappears after an update, **check for offline downloads or an
-unfinished sign-out before signing in again**. A new sign-in can replace the old
-credential. See [Recover a saved sign-in](docs/ARCHITECTURE.md#recover-a-saved-sign-in).
-
-To reconnect, use a build that targets `https://api.musicat.studio`, remove any
-outdated `MUSICAT_API_URL` override and restart. Sign in through your browser if prompted.
+If an update leaves you signed out, [check your saved sign-in](docs/ARCHITECTURE.md#recover-a-saved-sign-in)
+before signing in again.
 
 ## Linux
 
-Musicat plays through ALSA, so on a desktop running a sound server it needs the ALSA plugin for
-that server:
+<details>
+<summary>Packages for audio and YouTube Music sign-in</summary>
 
-| Sound server | Arch | Debian and Ubuntu | Fedora |
+Install the ALSA plugin for your sound server. For YouTube Music sign-in,
+install WebKitGTK to use the in-app browser or paste cookies instead.
+
+| Distribution | PipeWire | PulseAudio | WebKitGTK 4.1 |
 | --- | --- | --- | --- |
-| PipeWire | `pipewire-alsa` | `pipewire-alsa` | `pipewire-alsa` |
-| PulseAudio | `pulseaudio-alsa` | `libasound2-plugins` | `alsa-plugins-pulseaudio` |
+| Arch | `pipewire-alsa` | `pulseaudio-alsa` | `webkit2gtk-4.1` |
+| Debian and Ubuntu | `pipewire-alsa` | `libasound2-plugins` | `libwebkit2gtk-4.1-0` |
+| Fedora | `pipewire-alsa` | `alsa-plugins-pulseaudio` | `webkit2gtk4.1` |
 
-Signing in to YouTube Music in a browser window needs WebKitGTK 4.1: `webkit2gtk-4.1` on Arch,
-`libwebkit2gtk-4.1-0` on Debian and Ubuntu, and `webkit2gtk4.1` on Fedora. Without it, paste your
-cookies instead.
+</details>
 
 ## Contributing
 

@@ -32,14 +32,11 @@ it. If the flag is missing or false, Desktop hides the control.
    and brings the listener's own queue back rather than joining afresh. Joining by code is only
    ever the listener's own decision.
 
-For a local test, set `MUSICAT_API_URL` to the test API before starting a debug
-build, then sign in with a test account. By default, Desktop uses the WebSocket
-address returned with the ticket.
-
-To override that address, also set `MUSICAT_LISTEN_TOGETHER_URL` before launch.
-This changes only the destination. Desktop still gets the ticket from the configured
-API. Use a trusted test endpoint that shares the test API’s ticket secret. Never
-put the secret in Desktop or send a production ticket to a test endpoint.
+For a [local test](ARCHITECTURE.md#local-development), sign in to the test API with a
+test account. Desktop normally connects to the address in the ticket response.
+Only debug builds honor `MUSICAT_LISTEN_TOGETHER_URL`. Set it before launch to
+change where Desktop sends the ticket. Use a trusted endpoint paired with the test API. Never send a
+production ticket to a test endpoint.
 
 ## Keeping in step
 
@@ -79,15 +76,14 @@ connected. The server refuses a second announcement of the same end as stale.
   song.
 - While in a session the listener's own queue and place are put aside, the queue is not saved for
   the next launch, and cross-device playback sync neither reads nor writes.
-- Leaving, being removed, or the session ending stops the session's songs, calls off whatever was
-  under way for them, and brings the listener's own queue back whole, history and suggestions
-  included, paused where it was, to the account and provider it was taken from. Local files that
-  account deleted meanwhile stay out of it, and when the song that played went with its file, the
-  next one waits paused at its beginning. A queue that never showed before joining, as when its
-  songs could not be checked, stays saved for the account rather than saved over as empty. An Undo on a queue toast from before joining or
-  leaving does nothing afterwards. After a switch to the session's provider, that
-  provider's own saved queue comes back instead. Cross-device sync then starts over from the
-  server.
+- When you leave, are removed or the session ends, Desktop restores your queue, history
+  and suggestions, paused at your previous position. Desktop clears its pending session
+  state, but the connection can still send queued requests as it closes.
+  Deleted local files stay out of the queue. If you deleted the current file, the next song
+  waits at the beginning. If you switched providers, Desktop restores that provider’s queue.
+- Desktop resumes pending queue checks and looks up missing song details after leaving.
+  Cross-device sync reads the latest state again. An **Undo** from before joining or leaving
+  cannot change the restored queue.
 - Signing out leaves the session, and drops a start or join on its way, without bringing the
   queue back: it waits for its own account. The sign-out that a switch to the session's provider
   begins with is not a reason to leave.
