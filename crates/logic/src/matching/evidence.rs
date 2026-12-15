@@ -145,13 +145,13 @@ pub struct Evidence {
     pub length: Length,
     /// The two lengths, when both are known.
     pub lengths: Option<(Duration, Duration)>,
-    /// Whether the source's length came only from a catalog's text search, so it ranks but
+    /// Whether the source's length came from a catalog rather than the source, so it ranks but
     /// proves nothing.
-    pub length_searched: bool,
+    pub length_borrowed: bool,
     pub album: AlbumMatch,
-    /// Whether the source's album came only from a catalog's text search, held like
-    /// [`Evidence::length_searched`].
-    pub album_searched: bool,
+    /// Whether the source's album came from a catalog rather than the source, held like
+    /// [`Evidence::length_borrowed`].
+    pub album_borrowed: bool,
     pub explicit: ExplicitMatch,
     /// Whether the candidate is as explicit as the source prefers: explicit for an explicit
     /// source or one that does not say, clean for a clean source.
@@ -214,8 +214,9 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
     let isrc = match (&source.isrc, &found.isrc) {
         (Some(one), Some(other)) if one == other => {
             let near = matches!(title, TitleMatch::Equal | TitleMatch::Near);
-            let short =
-                lengths.is_some_and(|(one, other)| one.abs_diff(other) <= policy.isrc_length);
+            // a length a catalog gave for the code may be another take's, so it vouches for nothing
+            let short = !source.catalog_length
+                && lengths.is_some_and(|(one, other)| one.abs_diff(other) <= policy.isrc_length);
             match near && short {
                 true => IsrcMatch::Equal,
                 false => IsrcMatch::Unchecked,
@@ -242,9 +243,9 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
         featured: featured(source, found),
         length,
         lengths,
-        length_searched: source.searched_length,
+        length_borrowed: source.catalog_length,
         album,
-        album_searched: source.searched_album,
+        album_borrowed: source.catalog_album,
         explicit: explicit(source.explicit, found.explicit),
         explicit_preferred: match source.explicit {
             Explicit::No => found.explicit == Explicit::No,

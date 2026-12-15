@@ -1167,6 +1167,58 @@ mod tests {
         );
     }
 
+    /// The second reviewer's case: a source with an ISRC but no length or album, and a catalog
+    /// that answered for that ISRC with a length. One ISRC can stand for takes of different
+    /// lengths and a catalog may answer with any release, so a same-title candidate without an
+    /// ISRC of that length is still only a proposal.
+    #[test]
+    fn a_length_a_catalog_gave_for_the_isrc_never_decides_on_its_own() {
+        use music::import::Isrc;
+        use music::import::enrich::{Catalog, Fact, How, Origin};
+        let mut candidate = by(song("take", "Song"), "Artist", "Some Release");
+        candidate.track.duration = Duration::from_secs(230);
+        let catalog = Scripted {
+            songs: vec![candidate],
+            ..Scripted::default()
+        };
+        let mut source = recording("Song", "s1");
+        source.duration = None;
+        source.isrc = Isrc::new("USUM71703861");
+        let by_isrc = Origin::Catalog {
+            catalog: Catalog::Deezer,
+            how: How::Isrc,
+        };
+        let enriched = Enriched {
+            duration: Some(Fact {
+                value: Duration::from_secs(230),
+                from: by_isrc,
+            }),
+            ..Enriched::default()
+        };
+        let import = import(&catalog, Memory::default());
+        let again = block_on(import.again(&source, &enriched));
+        match again.outcome() {
+            Some(Outcome::Ambiguous { best, doubts, .. }) => {
+                assert_eq!(best.track.id, Some(TrackId::Provider("take".to_owned())));
+                assert!(doubts.contains(&Doubt::UnknownLength), "{doubts:?}");
+            }
+            other => panic!("a catalog's length decided on its own: {other:?}"),
+        }
+        // nor does an album that catalog named
+        let enriched = Enriched {
+            album: Some(Fact {
+                value: "Some Release".to_owned(),
+                from: by_isrc,
+            }),
+            ..enriched
+        };
+        let again = block_on(import.again(&source, &enriched));
+        assert!(
+            !matches!(again.outcome(), Some(Outcome::Confident { .. })),
+            "{again:?}"
+        );
+    }
+
     #[test]
     fn enrichment_never_replaces_what_the_source_said_nor_trusts_a_found_isrc() {
         use music::import::Isrc;

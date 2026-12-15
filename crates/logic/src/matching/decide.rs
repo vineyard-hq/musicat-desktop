@@ -264,23 +264,24 @@ pub fn held_back_by_length(
 }
 
 /// Whether the evidence removes a candidate from being proposed: another title, another main
-/// artist, another version, a length far off, or an imitation. A length only a text search gave
-/// may belong to another take, so it never removes a candidate.
+/// artist, another version, a length far off, or an imitation. A length only a catalog gave may
+/// belong to another take, so it never removes a candidate.
 fn vetoed(evidence: &Evidence) -> bool {
     evidence.title == TitleMatch::Different
         || evidence.primary == ArtistMatch::Differ
         || evidence.versions == VersionMatch::Differ
-        || (evidence.length == Length::Far && !evidence.length_searched)
+        || (evidence.length == Length::Far && !evidence.length_borrowed)
         || evidence.imitation
 }
 
 /// Why a candidate that survived the vetoes is not confident on its own evidence. Empty when
 /// every confident condition holds; the gap and the songs already taken are judged apart. A
-/// length or album only a text search gave backs nothing, so the doubt it would lift stays.
+/// length or album only a catalog gave backs nothing, so the doubt it would lift stays: neither
+/// a cross-script or other-name agreement, a SoundCloud upload nor an unknown length.
 fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
     let mut doubts = Vec::new();
-    let album = evidence.album == AlbumMatch::Equal && !evidence.album_searched;
-    let tight = evidence.length == Length::Tight && !evidence.length_searched;
+    let album = evidence.album == AlbumMatch::Equal && !evidence.album_borrowed;
+    let tight = evidence.length == Length::Tight && !evidence.length_borrowed;
     let backed = tight && album;
     let release = album || evidence.isrc == IsrcMatch::Equal;
     if (evidence.title_romanised || evidence.primary == ArtistMatch::Romanised) && !backed {
@@ -305,8 +306,8 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
         doubts.push(Doubt::NearTitle);
     }
     match (evidence.length, evidence.lengths) {
-        (_, _) if evidence.length_searched && album => {}
-        (_, _) if evidence.length_searched => doubts.push(Doubt::UnknownLength),
+        (_, _) if evidence.length_borrowed && album => {}
+        (_, _) if evidence.length_borrowed => doubts.push(Doubt::UnknownLength),
         (Length::Tight, _) => {}
         (Length::Close, _) if album => {}
         (Length::Unknown, _) if album => {}
